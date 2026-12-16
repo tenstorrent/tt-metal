@@ -9,11 +9,18 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
+#include <nanobind/stl/vector.h>
 
 #include <tuple>
 #include <cstdint>
+#include <variant>
+#include <vector>
+
+#include <tt_stl/fmt.hpp>
 
 #include "ttnn/device.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 #include "groupnorm.hpp"
 #include "groupnorm_grid_utils.hpp"
@@ -22,6 +29,72 @@
 namespace ttnn::operations::normalization::detail {
 
 namespace {
+
+// Returns [output, mean, rstd] when return_mean_rstd is set, creating any of mean/rstd not passed.
+std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> group_norm_nanobind_wrapper(
+    const ttnn::Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<ttnn::Tensor>& input_mask,
+    const std::optional<ttnn::Tensor>& weight,
+    const std::optional<ttnn::Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<ttnn::Tensor>& negative_mask,
+    bool use_welford,
+    std::optional<ttnn::Tensor> mean,
+    std::optional<ttnn::Tensor> rstd,
+    bool return_mean_rstd) {
+    if (return_mean_rstd) {
+        // Checked here because the op's own checks run after these allocations.
+        TT_FATAL(input_tensor.logical_shape().rank() == 4, "group_norm: input tensor must have rank 4");
+        TT_FATAL(
+            input_tensor.storage_type() == StorageType::DEVICE,
+            "Invalid input tensor storage type: Input tensor must be on device. (storage type={})",
+            input_tensor.storage_type());
+        TT_FATAL(num_groups > 0, "num_groups must be greater than 0, got {}", num_groups);
+        // Like moreh_group_norm: input dtype and memory config. DRAM for sharded input, which the op rejects.
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, input_tensor.logical_shape()[0], static_cast<uint32_t>(num_groups)}),
+            tt::tt_metal::TensorLayout(
+                input_tensor.dtype(),
+                tt::tt_metal::PageConfig(Layout::TILE),
+                input_tensor.is_sharded() ? ttnn::DRAM_MEMORY_CONFIG : input_tensor.memory_config()));
+        for (auto* stat : {&mean, &rstd}) {
+            if (!stat->has_value()) {
+                *stat = ttnn::create_device_tensor(spec, input_tensor.device());
+            }
+        }
+    }
+    auto output = ttnn::group_norm(
+        input_tensor,
+        num_groups,
+        epsilon,
+        input_mask,
+        weight,
+        bias,
+        memory_config,
+        dtype,
+        core_grid,
+        inplace,
+        output_layout,
+        num_out_blocks,
+        compute_kernel_config,
+        negative_mask,
+        use_welford,
+        mean,
+        rstd);
+    if (!return_mean_rstd) {
+        return output;
+    }
+    return std::vector<ttnn::Tensor>{output, mean.value(), rstd.value()};
+}
+
 void bind_normalization_group_norm_operation(nb::module_& mod) {
     const auto* doc = R"doc(
                 Computes group_norm over :attr:`input_tensor`.
@@ -68,8 +141,13 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
                 negative_mask (ttnn.Tensor, optional): Defaults to `None`. Can be used only in row-major sharded input/output tensors. Created with ttnn.create_group_norm_input_negative_mask. Used to reduce the number of CB's used in the sharded version of the kernel. When no tensor is passed the op synthesizes the mask in L1 if and only if the program would otherwise not fit in L1.
                 use_welford (bool, optional): Defaults to `False`. If `True`, stable two-pass statistics with FP32 accumulation are used to compute the mean and variance. For non-tile-aligned ``H*W``, the operation falls back to the tile-reduction path so padding rows can be excluded correctly. The argument name is retained for compatibility.
 
+                mean (ttnn.Tensor, optional): Preallocated output for the per-group mean, written in place. Interleaved TILE tensor of shape ``[1, 1, N, num_groups]`` with the :attr:`input_tensor` dtype; it may live in DRAM or L1. Defaults to `None`.
+                rstd (ttnn.Tensor, optional): Preallocated output for the per-group reciprocal standard deviation ``1 / sqrt(var + epsilon)``, with the same requirements as :attr:`mean`. Defaults to `None`.
+
+                return_mean_rstd (bool, optional): When `True`, returns ``[output, mean, rstd]``. :attr:`mean` and :attr:`rstd` are used if passed; otherwise they are created with shape ``[1, 1, N, num_groups]`` and the :attr:`input_tensor` dtype and memory config. Defaults to `False`.
+
             Returns:
-                ttnn.Tensor: the output tensor.
+                ttnn.Tensor: the output tensor, or a list of ``[output, mean, rstd]`` when :attr:`return_mean_rstd` is `True`.
 
             Note:
                 The supported input data types and layouts:
@@ -122,12 +200,14 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
               - When generating inputs (e.g. weight, bias) for block sharded tensors, the number of cores in a column should draw upon core.x rather than core.y.
               - When generating inputs (e.g. weight, bias) for height sharded tensors, the number of cores in a column should be 1 rather than core.y.
               - Width-sharding is not supported
+              - :attr:`mean` and :attr:`rstd` are supported only for interleaved inputs with ``use_welford=False``.
+              - With float32 input, :attr:`mean` and :attr:`rstd` have TF32 precision (10-bit mantissa), the precision the op normalizes with.
         )doc";
 
     ttnn::bind_function<"group_norm">(
         mod,
         doc,
-        &ttnn::group_norm,
+        &group_norm_nanobind_wrapper,
         nb::arg("input_tensor"),
         nb::kw_only(),
         nb::arg("num_groups"),
@@ -143,7 +223,10 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("negative_mask") = nb::none(),
-        nb::arg("use_welford") = false);
+        nb::arg("use_welford") = false,
+        nb::arg("mean") = nb::none(),
+        nb::arg("rstd") = nb::none(),
+        nb::arg("return_mean_rstd") = false);
     mod.def(
         "create_group_norm_input_mask",
         [](std::int64_t num_channel,

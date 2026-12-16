@@ -67,11 +67,13 @@ def _ltx_checkpoint_cached(filename: str) -> bool:
 
 FAST_T2V_TIMING_LIMITS = {
     ((4, 8), 1088, 1920, 153): {
-        "Encoder": (0.23, 0.94),
+        # Re-centred on the scheduled sc1 runs (steady-state encoder about 0.17 s).
+        "Encoder": (0.11, 0.30),
         "Stage 1 denoise": (1.46, 2.76),
         "Latent upsample": (0.05, 0.22),
         "Stage 2 denoise": (1.81, 3.39),
-        "VAE decode": (0.62, 1.22),
+        # Scheduled sc1 runs measure about 0.59 s; upper bound unchanged.
+        "VAE decode": (0.40, 1.22),
         "Audio decode": (0.25, 0.47),
         "Total": (4.54, 8.57),
     },
@@ -698,6 +700,8 @@ def test_audio_decode_girl(mesh_device, sp_axis, tp_axis, num_links, dynamic_loa
         dit_parallel_config=pipeline.parallel_config,
         traced=pipeline._traced,
     )
+    pipeline.residency.register(pipeline.tt_mel_decoder, pipeline._audio_adapter.mel_decoder_spec)
+    pipeline.residency.register(pipeline.tt_vocoder_with_bwe, pipeline._audio_adapter.vocoder_spec)
     pipeline._prepare_audio_decoder()
 
     vps = VideoPixelShape(batch=1, frames=num_frames, height=height, width=width, fps=24)

@@ -37,7 +37,7 @@ NEAR_CAP_MAX_NEW = 200
 
 def _check_spec_memory(eng, model, nb):
     """Formula (config + tp only) must equal the bytes actually allocated, leaf by leaf."""
-    from models.demos.blackhole.qwen36.tt.spec_engine import paged_kv_dtype_bytes, spec_memory_costs
+    from models.demos.blackhole.qwen36.tt.spec_engine import spec_memory_costs
 
     tc = model.args.hf_config.get_text_config()
     want = spec_memory_costs(
@@ -46,9 +46,9 @@ def _check_spec_memory(eng, model, nb):
         eng.B,
         eng.K,
         block_size=eng.block_size,
-        kv_dtype_bytes=paged_kv_dtype_bytes(),
         nb=nb,
         num_layers=len(model.layers),
+        rope_table_rows=model.rope_table_rows(),
     )
     got = eng.measured_spec_bytes()
     mib = lambda d: {k: round(v / (1 << 20), 3) for k, v in d.items()}

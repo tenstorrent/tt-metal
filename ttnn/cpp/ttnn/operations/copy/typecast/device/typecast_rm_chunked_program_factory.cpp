@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "typecast_rm_chunked_program_factory.hpp"
+#include "typecast_kernel_format.hpp"
 
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -202,8 +203,10 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
 
     // Legacy set unpack_to_dest_mode[input_cb] = UnpackToDestFp32 when preserve_fp32_precision and
     // left every other CB at Default; the named equivalent is an UnpackToDest entry for the input DFB.
+    // On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
-    if (args.preserve_fp32_precision) {
+    if (args.preserve_fp32_precision ||
+        (device->arch() == tt::ARCH::QUASAR && cb_data_format_input == tt::DataFormat::Int32)) {
         unpack_modes.emplace(IN_DFB, tt::tt_metal::UnpackMode::UnpackToDest);
     } else if (args.fp32_dest_acc_en && cb_data_format_input == tt::DataFormat::Float32) {
         // Metal 2.0 requires an explicit entry for a consumed Float32 DFB under a 32-bit Dest, where
@@ -230,8 +233,12 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
             .compile_time_args =
                 {{"per_core_block_cnt", per_core_block_cnt},  // rows * total_chunks_per_row
                  {"per_core_block_dim", 1u},
-                 {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
-                 {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}},
+                 {"in_data_format",
+                  typecast_kernel_data_format(
+                      datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
+                 {"out_data_format",
+                  typecast_kernel_data_format(
+                      datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
             // No bfp_pack_precision_mode on Quasar (TT-2.x.x; MXFP replaces BFP). WH/BH keep the
             // legacy config, with the BFP pack knob in config_1xx.
             .hw_config = [&]() -> ComputeHardwareConfig {

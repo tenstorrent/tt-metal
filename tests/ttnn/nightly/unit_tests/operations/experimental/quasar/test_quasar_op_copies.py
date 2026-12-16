@@ -9,7 +9,8 @@ ring_attention_all_gather_async, rotate, topk_large_indices, upsample) under ttn
 
 test_quasar_op_copies_are_bound needs no device: it catches a copy that compiles but was never registered with Python.
 The device tests run a few of the copies whose host code was rewired onto other Quasar ops (upsample -> quasar
-untilize kernel; adaptive pools -> quasar pool_generic) against a torch reference.
+untilize kernel; adaptive pools -> quasar pool_generic) against a torch reference, plus one or two cases of each
+copy whose factories run Metal 2.0 kernels that differ from the original's.
 """
 
 import functools
@@ -97,8 +98,6 @@ QUASAR_OP_COPIES = (
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
             "recurrent_chunk_scan",
-            "relay_affine_prefix",
-            "select_final_carry",
             "sigmoid_gated_rms_norm",
             "summarize_chunk_recurrence",
         )
@@ -180,3 +179,220 @@ def test_quasar_adaptive_pool2d(device, pool_type, batch_size, channels, in_h, i
     actual = ttnn.to_torch(tt_output).float().reshape(1, 1, -1, channels)
 
     assert_with_pcc(expected, actual, 0.999)
+
+
+# Bilinear mode builds a halo from the scale factors before the device operation validates them.
+@pytest.mark.parametrize(
+    "scale_factor, message",
+    [(0, "scale_factor_h must be positive"), ([0.5, 1.0], "bilinear mode requires integer scale factors")],
+    ids=["zero", "fractional"],
+)
+def test_quasar_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_factor, message):
+    tt_input = ttnn.from_torch(
+        torch.randn(1, 4, 4, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.quasar.upsample(tt_input, scale_factor, mode="bilinear")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize(
+    "batch_size, channels, height, width, scale_h, scale_w",
+    [(1, 256, 4, 4, 3, 5), (7, 32, 7, 13, 5, 3)],
+)
+def test_quasar_upsample_bilinear(device, batch_size, channels, height, width, scale_h, scale_w):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("The copy's bilinear upsample TT_FATALs on Quasar: its packer misplaces sub-tile output entries")
+    from ttnn.operations.pool import golden_upsample
+
+    torch.manual_seed(0)
+    torch_input = torch.randn((batch_size, height, width, channels), dtype=torch.bfloat16)
+    expected = golden_upsample(input_tensor=torch_input, scale_factor=(scale_h, scale_w), mode="bilinear")
+
+    grid = device.compute_with_storage_grid_size()
+    nhw = batch_size * height * width
+    ncores = next(c for c in range(min(nhw, grid.x * grid.y), 0, -1) if nhw % c == 0)
+    shard_grid = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
+    sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (nhw // ncores, channels), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.experimental.quasar.to_memory_config(
+        ttnn.from_torch(torch_input, device=device, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=sharded
+    )
+    tt_output = ttnn.experimental.quasar.upsample(
+        tt_input,
+        (scale_h, scale_w),
+        mode="bilinear",
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False
+        ),
+    )
+    actual = ttnn.to_torch(ttnn.experimental.quasar.to_memory_config(tt_output, memory_config=ttnn.L1_MEMORY_CONFIG))
+
+    assert_with_pcc(expected, actual, 0.999)
+    assert torch.allclose(actual, expected, atol=1e-1, rtol=5e-2)
+
+
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1_input", "dram_input"])
+@pytest.mark.parametrize("B, C, HW", [(1, 3, 64), (2, 4, 128)])
+def test_quasar_convert_to_hwc(device, buffer_type, B, C, HW):
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, B, C, HW], dtype=torch.bfloat16)
+    expected = torch_input.transpose(2, 3).reshape(1, 1, B * HW, C)
+
+    # Output on two cores; an L1 input is sharded over the same cores, a DRAM input sits in one bank.
+    out_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    if buffer_type == ttnn.BufferType.L1:
+        in_grid, in_shard_width = out_grid, HW // 2
+    else:
+        in_grid, in_shard_width = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}), HW
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        buffer_type,
+        ttnn.ShardSpec(in_grid, (B * C, in_shard_width), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(out_grid, (B * HW // 2, 8), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.Tensor(
+        torch_input, ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, mem_config=input_mem_config
+    )
+    tt_output = ttnn.experimental.quasar.convert_to_hwc(tt_input, memory_config=output_mem_config, dtype=ttnn.bfloat16)
+
+    # Channels past C are padding to the 8-channel output row and are not written.
+    assert torch.equal(ttnn.to_torch(tt_output)[..., :C], expected)
+
+
+_BLACKHOLE_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole-only op")
+
+
+@_BLACKHOLE_ONLY
+@pytest.mark.parametrize("flavour", ["dsa", "msa"])
+def test_quasar_indexer_score(device, flavour):
+    """score[s, t] = sum over heads of (q . k) gated by w (DSA: relu, learned gates, all heads in one plane; MSA: raw
+    dot times a scale, two GQA groups). Key t is visible to query s iff t <= chunk_start + s."""
+    heads, dim, sq, t, chunk_start = 8, 128, 64, 256, 128
+    # All heads resident, two k tiles per chunk (MSA with several groups needs both).
+    program_config = ttnn._ttnn.operations.experimental.quasar.IndexerScoreProgramConfig(
+        q_chunk_size=32, k_chunk_size=64, head_group_size=0
+    )
+    g = torch.Generator().manual_seed(42)
+    q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, t, dim, generator=g, dtype=torch.bfloat16)
+    w = torch.randn(1, 1, sq, heads, generator=g, dtype=torch.bfloat16)
+    tt = lambda x: ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+
+    scores = (q.float() @ k.float()[:, 0].unsqueeze(1).transpose(-2, -1))[0]  # [heads, sq, t]
+    if flavour == "dsa":
+        out = ttnn.experimental.quasar.indexer_score_dsa(
+            tt(q), tt(k), tt(w), chunk_start_idx=chunk_start, program_config=program_config
+        )
+        expected = (torch.relu(scores) * w.float()[0, 0].T.unsqueeze(-1)).sum(0, keepdim=True)
+    else:
+        scale, num_groups = 0.125, 2
+        out = ttnn.experimental.quasar.indexer_score_msa(
+            tt(q), tt(k), chunk_start_idx=chunk_start, scale=scale, num_groups=num_groups, program_config=program_config
+        )
+        expected = (scores * scale).reshape(num_groups, heads // num_groups, sq, t).sum(1)
+    future = torch.arange(t).unsqueeze(0) > chunk_start + torch.arange(sq).unsqueeze(1)
+    expected = expected.masked_fill(future, float("-inf")).unsqueeze(0)
+    actual = ttnn.to_torch(out).float()
+
+    assert actual.shape == expected.shape
+    masked = expected == float("-inf")
+    assert torch.equal(actual <= torch.finfo(torch.bfloat16).min, masked)
+    assert_with_pcc(expected[~masked], actual[~masked], 0.999)
+
+
+@_BLACKHOLE_ONLY
+def test_quasar_topk_large_indices(device):
+    """Distinct bf16 values, so the top-k indices are unique. The shapes run back to back share one cached program
+    (the hash leaves out the shape)."""
+    for k, num_rows, n in [(512, 2, 1024), (256, 2, 513), (2048, 2, 4096)]:
+        hi16 = 0x3F80 + torch.arange(num_rows * n, dtype=torch.int32).reshape(num_rows, n)
+        torch_input = (hi16 << 16).view(torch.float32).to(torch.bfloat16)
+        torch_input = torch_input[:, torch.randperm(n, generator=torch.Generator().manual_seed(n))]
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        tt_indices = ttnn.experimental.quasar.topk_large_indices(tt_input, k=k)
+
+        assert tt_indices.dtype == ttnn.uint32 and list(tt_indices.shape) == [num_rows, k]
+        expected = torch.topk(torch_input.float(), k, dim=-1, largest=True, sorted=True).indices
+        assert torch.equal(ttnn.to_torch(tt_indices, dtype=torch.uint32).to(torch.int64), expected)
+
+
+@pytest.mark.parametrize(
+    "input_shape, out_channels, kernel_size, padding, padding_mode",
+    [
+        ((1, 32, 8, 10, 9), 64, (3, 3, 3), (0, 1, 1), "zeros"),
+        ((1, 64, 8, 10, 9), 32, (3, 3, 3), (0, 1, 1), "replicate"),
+    ],
+    ids=["zeros", "replicate"],
+)
+def test_quasar_conv3d(device, input_shape, out_channels, kernel_size, padding, padding_mode):
+    torch.manual_seed(42)
+    N, C, D, H, W = input_shape
+    conv = torch.nn.Conv3d(C, out_channels, kernel_size, padding=padding, padding_mode=padding_mode, bias=True)
+    torch_input = torch.randn(input_shape)
+    expected = conv(torch_input).detach()
+
+    # NCDHW -> NDHWC, channels padded to the 32-byte L1 alignment.
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 4, 1), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+    grid = device.compute_with_storage_grid_size()
+    config = ttnn._ttnn.operations.experimental.quasar.Conv3dConfig(
+        weights_dtype=ttnn.bfloat16,
+        output_layout=ttnn.ROW_MAJOR_LAYOUT,
+        C_in_block=32,
+        compute_with_storage_grid_size=(grid.x, grid.y),
+    )
+    tt_weight = ttnn.experimental.quasar.prepare_conv3d_weights(
+        weight_tensor=ttnn.from_torch(conv.weight.data, dtype=ttnn.bfloat16, pad_value=0),
+        groups=1,
+        C_in_block=32,
+        alignment=32,
+        device=device,
+    )
+    tt_bias = ttnn.from_torch(
+        conv.bias.data.reshape(1, -1), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, pad_value=0
+    )
+    tt_output = ttnn.experimental.quasar.conv3d(
+        input_tensor=tt_input,
+        weight_tensor=tt_weight,
+        device=device,
+        bias_tensor=tt_bias,
+        dtype=ttnn.bfloat16,
+        output_channels=out_channels,
+        kernel_size=kernel_size,
+        stride=(1, 1, 1),
+        groups=1,
+        padding=padding,
+        padding_mode=padding_mode,
+        config=config,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=False
+        ),
+    )
+    actual = ttnn.to_torch(tt_output, dtype=torch.float32).reshape(expected.permute(0, 2, 3, 4, 1).shape)
+
+    assert_with_pcc(expected, actual.permute(0, 4, 1, 2, 3), 0.999)
+
+
+@pytest.mark.parametrize("dim", [-2, -1, (-2, -1)], ids=["h", "w", "hw"])
+@pytest.mark.parametrize("dtype, rtol", [(ttnn.bfloat16, 1.6e-2), (ttnn.float32, 1e-4)], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("op", ["std", "var"])
+def test_quasar_std_var(device, dim, dtype, rtol, op):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("The copy's std/var TT_FATALs on Quasar: its Welford kernels return zeros there")
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    x = (torch.randn(1, 2, 30, 70) * 3 + 100.0).to(torch_dtype)
+    tt_x = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = getattr(torch, op)(x.double(), dim=dim, keepdim=True, correction=1)
+    actual = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(tt_x, dim=dim, keepdim=True)).double()
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=1e-3)

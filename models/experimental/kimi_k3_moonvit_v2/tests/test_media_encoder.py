@@ -30,6 +30,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     assert_quality,
     assert_same_as_untraced,
     random_array,
+    write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
@@ -72,9 +73,12 @@ def untraced_gather(media: KimiK3Media, item) -> torch.Tensor:
 @SYNTHETIC
 @REAL
 def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, tmp_path, expect_error):
-    weights_path = str(checkpoint_path()) if weights == REAL_MARK else write_checkpoint(reference, tmp_path)
+    if weights == REAL_MARK:
+        config, weights_path = MEDIA_CONFIG, str(checkpoint_path())
+    else:
+        config, weights_path = write_synthetic_tokenizer(tmp_path), write_checkpoint(reference, tmp_path)
     golden_model = to_fp32(copy.deepcopy(reference))
-    media = KimiK3Media(MEDIA_CONFIG)
+    media = KimiK3Media(config, weights_path=weights_path)
 
     media.load(mesh_device, weights_path, "image", {})
     try:
@@ -108,7 +112,8 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
 
 @SIMULATOR
 def test_load_rejects_one_chip(mesh_device, sp_axis, num_links, tmp_path, expect_error):
-    media = KimiK3Media(MEDIA_CONFIG)
+    config = write_synthetic_tokenizer(tmp_path)
+    media = KimiK3Media(config, weights_path=str(tmp_path))
     with expect_error(ValueError, r"sp factor 4 != mesh axis 1 size \(1, 1\)"):
         media.load(mesh_device, str(tmp_path), "image", {})
     media.load(None, "", "image", {"stub_embeddings": True})  # the failed load left nothing loaded

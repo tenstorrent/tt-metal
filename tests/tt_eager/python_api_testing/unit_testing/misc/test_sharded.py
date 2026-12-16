@@ -515,6 +515,62 @@ def test_interleaved_to_sharded_partial_same_padded_shape_different_alignment(de
         assert torch.equal(output, reference)
 
 
+# An input stored wider than its tile rounding (logical width 32, padded width 64) has the same padded shape as a
+# plain 64-wide input, but its output keeps the logical width and so has a narrower padded shape. The key covers
+# the output's padded shape, so the two inputs get separate programs (#59915). Height sharding can't reach this:
+# there the shard width, which is keyed, must equal the output width.
+@pytest.mark.parametrize(
+    "shard_scheme",
+    [ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED],
+    ids=["width", "block"],
+)
+def test_interleaved_to_sharded_partial_width_overpadded_input_gets_own_program(
+    device, shard_scheme, function_level_defaults
+):
+    num_slices = 2
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    torch.manual_seed(0)
+    torch_plain = torch.randn([1, 1, 64, 64]).bfloat16()
+    torch_overpadded = torch.randn([1, 1, 64, 64]).bfloat16()
+    tt_plain = ttnn.from_torch(
+        torch_plain, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config
+    )
+    # Logical width 32 stored at padded width 64.
+    tt_overpadded = ttnn.reshape(
+        ttnn.from_torch(torch_overpadded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config),
+        ttnn.Shape([1, 1, 64, 32]),
+        ttnn.Shape([1, 1, 64, 64]),
+    )
+    assert list(tt_plain.padded_shape) == list(tt_overpadded.padded_shape) == [1, 1, 64, 64]
+
+    def run(tt_input):
+        return ttnn.interleaved_to_sharded_partial(
+            tt_input,
+            (2, 1),
+            [32, 32],
+            num_slices,
+            0,
+            shard_scheme,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    entries_before = device.num_program_cache_entries()
+    out_plain = run(tt_plain)
+    out_overpadded = run(tt_overpadded)
+    assert device.num_program_cache_entries() - entries_before == 2
+
+    assert list(out_plain.padded_shape) == [1, 1, 32, 64]
+    assert list(out_overpadded.padded_shape) == [1, 1, 32, 32]
+    assert torch.equal(ttnn.to_torch(out_plain), torch_plain[:, :, :32, :])
+    assert torch.equal(ttnn.to_torch(out_overpadded), torch_overpadded[:, :, :32, :32])
+
+
 @pytest.mark.parametrize("H, W, num_cores, num_slices", [[32 * 32, 16 * 32, 64, 2], [2816, 16 * 32, 64, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",

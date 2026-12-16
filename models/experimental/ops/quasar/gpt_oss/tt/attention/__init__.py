@@ -4,6 +4,7 @@
 import ttnn
 
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 
 from .config import AttentionConfig, ProgramConfig
 from .decode import decode_forward
@@ -77,6 +78,7 @@ class Attention:
             weight_dtype=weight_dtype,
             tensor_cache_path=tensor_cache_path,
         )
+        self.weights = prefetch.prepare_attention_weights(self.weights)
 
         # Initialize KV cache
         if create_kv_cache:

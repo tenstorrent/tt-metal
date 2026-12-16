@@ -21,7 +21,7 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.kda.components.test_recurrence import _run_recurrence, _to_device
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_accurate
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDA_CHUNK_SIZE
 
 pytestmark = run_for_blackhole()
@@ -183,14 +183,14 @@ def test_recurrence_edge_case_against_fp64_golden(
         output,
         name=f"{name} T{sequence} output",
         nrmse_threshold=output_threshold,
-        nrmse_keep_dims=(2,),
-        pcc_keep_dims=(2,),
+        pcc_threshold=0.999,
+        slice_dim=2,
     )
     assert_accurate(
         golden_state,
         state,
         name=f"{name} T{sequence} state",
         nrmse_threshold=state_threshold,
-        nrmse_keep_dims=(1,),
-        pcc_keep_dims=(1,),
+        pcc_threshold=0.999,
+        slice_dim=1,
     )

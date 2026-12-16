@@ -33,7 +33,38 @@ the bank count and every bank serves the same bytes.
 The reads are the core's NCRISC's, on NOC0 beside the x forwarder; each slot's cores are the gate/up cores fewest NOC0
 hops from the bank's anchor, its optimal worker core (`get_optimal_dram_bank_to_logical_worker_assignment`; hops from
 `experimental::Device::get_worker_noc_hop_distance`, the reads' response direction), all (slot, core) pairs taken
-nearest first.
+nearest first, then swapped between slots while that lowers the worst slot's mean hops (min-max). Every core waits for
+the whole expert, so the slot whose readers are farthest on average is the one to improve - and nearest-first leaves the
+last bank the cores no other bank took. The swaps only change which core reads which slot, not the weights' layout.
+
+## Gate/up weight ring and column passes
+
+* The gate/up weight ring holds two experts' slices where they fit (with `pin`: the pinned expert's and a cycling one), else
+  the largest of 1.75 / 1.5 / 1.25 / 1 (`kGateUpRingExperts`). A ring that is not whole experts is a stream ring: block b
+  of the call's stream sits in slot b % ring (a load can wrap around the ring's end; `gate_up_weight_read.hpp` lands it
+  there, `gate_up_compute.cpp` reads it there), and the schedule stays in plain order - `plan.pin` is 0 below two whole
+  experts. One expert alone serialises the weight read and the compute (the next expert's blocks wait for the last row
+  tile); 1.75 hides most of it (Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K).
+* 16-column units wider than 4 tiles (Mistral Large 4's 6, MiniMax-M4's 5) would run a full-sync DST, whose matmul costs ~30%
+  more per tile. With one row tile a sub-block and an x ring of the whole K row they run in half-sync column passes (up to 4
+  units: 4+2 for 6, 2+3/3+2 for 5) (`plan.gate_up_col_pass_units`): each pass runs every K block over its columns, and the x blocks
+  stay in the ring until the last pass.
+
+## Down weight reads
+
+The down cores are the free cores in row-major order (row by row, left to right), with the DRAM banks' anchor cores and
+their east neighbours last. They are not picked by distance to DRAM: that would take exactly the anchor-side cores, and
+the combine places its ports on the cores the flat expert leaves free.
+
+Distance to DRAM is handled by where each down core's weights live: each core reads from the bank(s) nearest it,
+aiming at an even column load across the banks (a target a bank; leftover entries may push a bank past it). Its bank pattern (`down_bank_pattern`) has one entry per
+bank, entry j naming the bank of its blocks k with k % banks == j - most cores name one bank in every entry, the rest a
+few nearby banks. In each bank the core's blocks sit in order from its region base (`down_weight_region_base`); the
+exact layout is defined next to these fields in `flat_routed_expert_plan.hpp`.
+`down_weight_reader.cpp` reads by this layout and `flat_weight_regions` packs by it. The layout follows the plan - the
+chip's DRAM endpoints (firmware) and harvesting place the banks' anchors - so a cache of packed weights is keyed on the
+plan's packing fields (`down_bank_patterns`, `down_weight_region_bases`, `down_weight_regions_per_bank`), not on the
+layout options.
 
 ## Roles and kernels (`device/kernels`)
 
@@ -59,10 +90,10 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 * Sub-blocks up to 128 rows, the arena under its L1 budget (`arena_bytes`, default the L1 bank): 3 down-core h buffers,
   then 2, then fewer sub-block rows.
 
-| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 |
-|---|---|---|---|---|---|---|
-| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 |
-| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 |
+| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
+|---|---|---|---|---|---|---|---|---|
+| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units) | 64 x 5 (units) |
+| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 |
 
 ## FlatLayoutOptions
 

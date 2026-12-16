@@ -24,7 +24,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "tt_fabric_test_interfaces.hpp"
@@ -146,6 +146,11 @@ static const StringEnumMapper<MeshTrafficScope> mesh_scope_mapper({
     {"inter_mesh", MeshTrafficScope::INTER_MESH},
 });
 
+static const StringEnumMapper<TrafficSource> traffic_source_mapper({
+    {"device", TrafficSource::Device},
+    {"host_rdma", TrafficSource::HostRdma},
+});
+
 // Optimized string concatenation utility to avoid multiple allocations
 template <typename... Args>
 void append_with_separator(std::string& target, std::string_view separator, const Args&... args) {
@@ -261,6 +266,7 @@ inline TrafficPatternType merge_patterns(const TrafficPatternType& base, const T
     merged.atomic_inc_val = specific.atomic_inc_val.has_value() ? specific.atomic_inc_val : base.atomic_inc_val;
     merged.mcast_start_hops = specific.mcast_start_hops.has_value() ? specific.mcast_start_hops : base.mcast_start_hops;
     merged.vc_id = specific.vc_id.has_value() ? specific.vc_id : base.vc_id;
+    merged.source = specific.source.has_value() ? specific.source : base.source;
 
     // Special handling for nested destination
     if (specific.destination.has_value()) {
@@ -501,7 +507,10 @@ private:
 
     std::vector<ParsedTestConfig> expand_parametrizations(const ParsedTestConfig& raw_config);
 
-    void validate_pattern(const TrafficPatternConfig& pattern, const TestConfig& test) const;
+    void validate_pattern(
+        const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
+    void validate_host_rdma_pattern(
+        const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
     void validate_chip_unicast(
         const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
     void validate_chip_multicast(

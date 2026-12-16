@@ -29,238 +29,6 @@ COMPUTE_HIFI2 = ttnn.WormholeComputeKernelConfig(
     packer_l1_acc=True,
 )
 
-# Same as COMPUTE_HIFI2 except LoFi (used for BFP4 GDN in-proj in decode only).
-COMPUTE_LOFI = ttnn.WormholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.LoFi,
-    math_approx_mode=True,
-    fp32_dest_acc_en=True,
-    packer_l1_acc=True,
-)
-
-
-FABRIC_PAYLOAD_ENV = "QWEN36_FABRIC_PAYLOAD_BYTES"
-
-
-def fabric_router_config():
-    """QWEN36_FABRIC_PAYLOAD_BYTES (default 8192; 0 = the fabric default of 4352): max fabric packet payload for the
-    multi-device meshes, the value qwen38_27b_qb2 uses. Larger packets cut per-packet overhead in the decode
-    all-reduces: TP=8 decode 20.25 -> 19.87 ms/token at B=1 and 25.31 -> 24.92 at B=32 (15232, the Blackhole maximum,
-    is slower than 8192). Returns a ttnn.FabricRouterConfig for set_fabric_config, or None for the fabric default."""
-    payload = int(os.environ.get(FABRIC_PAYLOAD_ENV, "8192") or 0)
-    if payload <= 0:
-        return None
-    router = ttnn.FabricRouterConfig()
-    router.max_packet_payload_size_bytes = payload
-    return router
-
-
-def kv_cache_bf8_enabled():
-    """bf8 paged KV cache (the qwen38_27b_qb2 KV dtype): QWEN36_KV_BF8 (default 1; 0 = bf16 cache) keeps the
-    prefill Q in bf16, QWEN_SDPA_BF8=1 additionally casts the prefill Q to bf8. Halves KV memory and the SDPA reads
-    that grow with context: TP=8 B=1 decode 22.75 -> 21.55 ms/token at 64k and 24.19 -> 22.57 at 103k, unchanged
-    at 128 tokens; accuracy_512 96.88 -> 97.27, accuracy_1536 95.96 -> 95.70 (QWEN_SDPA_BF8: 96.29 / 95.64)."""
-    return os.environ.get("QWEN_SDPA_BF8", "0") == "1" or os.environ.get("QWEN36_KV_BF8", "1") == "1"
-
-
-LMHEAD_CFG_ENV = "QWEN36_LMHEAD_CFG"
-_LMHEAD_LOGGED = False
-
-
-def lm_head_compute_config():
-    """Compute kernel config for LM-head matmuls, chosen by QWEN36_LMHEAD_CFG.
-    "default" (or unset): None (ttnn default: HiFi2, bf16 dest accumulation for bf16 output).
-    "hifi2_fp32" / "hifi4_fp32": fp32 dest accumulation, packer_l1_acc."""
-    global _LMHEAD_LOGGED
-    mode = os.environ.get(LMHEAD_CFG_ENV, "default").strip().lower()
-    if mode == "default":
-        cfg = None
-    elif mode in ("hifi2_fp32", "hifi4_fp32"):
-        cfg = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2 if mode == "hifi2_fp32" else ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
-    else:
-        raise ValueError(f"{LMHEAD_CFG_ENV}={mode!r} invalid (default|hifi2_fp32|hifi4_fp32)")
-    if not _LMHEAD_LOGGED:
-        _LMHEAD_LOGGED = True
-        logger.info(f"LM head compute config ({LMHEAD_CFG_ENV}) = {mode}")
-    return cfg
-
-
-def lm_head_kwargs():
-    """ttnn.linear kwargs for LM head: empty for "default" so behavior is bit-identical."""
-    cfg = lm_head_compute_config()
-    return {} if cfg is None else {"compute_kernel_config": cfg}
-
-
-MLP_DECODE_DSHARD_ENV = "QWEN36_MLP_DECODE_DSHARD"
-_DSHARD_LOGGED = set()
-
-
-def _flag_logged(env, desc, default="0"):
-    on = os.environ.get(env, default) == "1"
-    if env not in _DSHARD_LOGGED:
-        _DSHARD_LOGGED.add(env)
-        logger.info(f"{desc}: {'on' if on else 'off'} ({env}={int(on)})")
-    return on
-
-
-def mlp_decode_dshard_enabled():
-    """QWEN36_MLP_DECODE_DSHARD (default 1; "0" disables): dense-MLP w1/w3 (TP=4 only) stored DRAM-WIDTH_SHARDED (N padded 4352 -> 4608) and run
-    with the 3-readers-per-bank DRAM-sharded matmul in decode (~-10 us per matmul). Dense TP layers only; prefill uses
-    the packed w_gate_up AGMM weight and never touches w1/w3.
-    Decode +3.5% at batch 1 and 32 on QB2; "0" restores the interleaved 1D-mcast gate/up."""
-    return _flag_logged(MLP_DECODE_DSHARD_ENV, "Dense-MLP decode DRAM-sharded gate/up", default="1")
-
-
-def ensure_memory_config(t, memory_config):
-    """as_tensor may hand back a cached tensor in a different memory layout than requested; re-shard if so."""
-    mc = t.memory_config()
-    if mc.memory_layout == memory_config.memory_layout and mc.buffer_type == memory_config.buffer_type:
-        return t
-    logger.warning(f"re-sharding cached weight {mc} -> {memory_config}")
-    new = ttnn.to_memory_config(t, memory_config)
-    ttnn.deallocate(t)
-    return new
-
-
-def l1_width_sharded_config(device, cores, width, height=TILE_SIZE):
-    """L1 WIDTH_SHARDED config: `cores` row-wise worker cores, [height, width] shard each."""
-    grid = ttnn.num_cores_to_corerangeset(cores, device.compute_with_storage_grid_size(), row_wise=True)
-    return ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(grid, [height, width], ttnn.ShardOrientation.ROW_MAJOR),
-    )
-
-
-def dram_width_sharded_config(device, k, width_per_bank):
-    """DRAM WIDTH_SHARDED config over the first row of DRAM banks: [k, width_per_bank] shard per bank."""
-    banks = device.dram_grid_size().x
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
-    return ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.BufferType.DRAM,
-        ttnn.ShardSpec(grid, [k, width_per_bank], ttnn.ShardOrientation.ROW_MAJOR),
-    )
-
-
-def pad_cols_per_device(t, tp, n_padded):
-    """[K, tp*n] -> [K, tp*n_padded]: zero-pad EACH device's column block (so a dim=-1 mesh shard gets n_padded cols)."""
-    k, total = t.shape
-    n = total // tp
-    if n == n_padded:
-        return t.contiguous()
-    return torch.nn.functional.pad(t.reshape(k, tp, n), (0, n_padded - n)).reshape(k, tp * n_padded).contiguous()
-
-
-BFP4_GDN_IN_ENV = "QWEN36_BFP4_GDN_IN"
-_BFP4_GDN_IN_LOGGED = False
-
-
-def bfp4_gdn_in_enabled():
-    """QWEN36_BFP4_GDN_IN (default 0): GDN input-projection weights in bfloat4_b (+ LoFi in decode only).
-    Opt-in because BFP4 here costs about 1 pt of accuracy_512 top-1 (98.63 -> 97.66) and about 0.065 of
-    B32 decode PCC, for +3.6% decode. Logs the choice once per process."""
-    global _BFP4_GDN_IN_LOGGED
-    on = os.environ.get(BFP4_GDN_IN_ENV, "0") == "1"
-    if not _BFP4_GDN_IN_LOGGED:
-        _BFP4_GDN_IN_LOGGED = True
-        if on:
-            logger.info(f"GDN in-proj weights: BFP4 + LOFI decode ({BFP4_GDN_IN_ENV}=1)")
-        else:
-            logger.info(f"GDN in-proj weights: BFP8 ({BFP4_GDN_IN_ENV}=0, default; =1 for BFP4 + LoFi decode)")
-    return on
-
-
-BFP4_ATTN_ENV = "QWEN36_BFP4_ATTN"
-_BFP4_ATTN_LOGGED = False
-
-
-def bfp4_attn_enabled():
-    """QWEN36_BFP4_ATTN (default 0, opt-in pending task evals): attention QKV and wo weights in bfloat4_b
-    (+ LoFi in decode only). +2.0% decode; accuracy_512 top-1 -0.19 on Qwen3.6, larger on Qwen3.8.
-    Logs the choice once per process."""
-    global _BFP4_ATTN_LOGGED
-    on = os.environ.get(BFP4_ATTN_ENV, "0") == "1"
-    if not _BFP4_ATTN_LOGGED:
-        _BFP4_ATTN_LOGGED = True
-        logger.info(f"Attention QKV/wo weights: {'BFP4 + LOFI decode' if on else 'BFP8'} ({BFP4_ATTN_ENV}={int(on)})")
-    return on
-
-
-BFP4_MLP_DOWN_ENV = "QWEN36_BFP4_MLP_DOWN"
-_BFP4_MLP_DOWN_LOGGED = False
-
-
-def bfp4_mlp_down_enabled():
-    """QWEN36_BFP4_MLP_DOWN (default 0, opt-in pending task evals): dense-MLP down_proj (w2) weights in bfloat4_b
-    instead of bfloat8_b. +4.4% decode; accuracy-neutral on Qwen3.6, not on Qwen3.8."""
-    return os.environ.get(BFP4_MLP_DOWN_ENV, "0") == "1"
-
-
-def resolve_mlp_down_dtype(down_dtype=None):
-    """Explicit `down_dtype` wins (MoE shared expert passes bfloat8_b); None -> decide from the flag.
-    Logs the dense-MLP choice once per process."""
-    global _BFP4_MLP_DOWN_LOGGED
-    if down_dtype is not None:
-        return down_dtype
-    on = bfp4_mlp_down_enabled()
-    if not _BFP4_MLP_DOWN_LOGGED:
-        _BFP4_MLP_DOWN_LOGGED = True
-        logger.info(f"MLP down weights: {'BFP4' if on else 'BFP8'} ({BFP4_MLP_DOWN_ENV}={'1' if on else '0'})")
-    return ttnn.bfloat4_b if on else ttnn.bfloat8_b
-
-
-BFP8_MLP_GATEUP_ENV = "QWEN36_MLP_GATEUP_BFP8"
-_BFP8_MLP_GATEUP_LOGGED = False
-
-
-def bfp8_mlp_gateup_enabled():
-    """QWEN36_MLP_GATEUP_BFP8 (default 1 (on); 0 reverts to bfloat4_b): dense-MLP gate/up (w1/w3, packed gate_up) weights in bfloat8_b instead of bfloat4_b."""
-    return os.environ.get(BFP8_MLP_GATEUP_ENV, "1") == "1"
-
-
-def resolve_mlp_gateup_dtype(gateup_dtype=None):
-    """Explicit `gateup_dtype` wins (MoE shared expert passes bfloat4_b); None -> decide from the flag.
-    Logs the dense-MLP choice once per process."""
-    global _BFP8_MLP_GATEUP_LOGGED
-    if gateup_dtype is not None:
-        return gateup_dtype
-    on = bfp8_mlp_gateup_enabled()
-    if not _BFP8_MLP_GATEUP_LOGGED:
-        _BFP8_MLP_GATEUP_LOGGED = True
-        logger.info(f"MLP gate/up weights: {'BFP8' if on else 'BFP4'} ({BFP8_MLP_GATEUP_ENV}={'1' if on else '0'})")
-    return ttnn.bfloat8_b if on else ttnn.bfloat4_b
-
-
-MLP_FIDELITY_ENV = "QWEN36_MLP_FIDELITY"
-_MLP_FIDELITY_LOGGED = False
-
-
-def mlp_fidelity(math_fidelity=None):
-    """QWEN36_MLP_FIDELITY (default hifi2; lofi still selectable): math fidelity of the dense-MLP matmuls (gate/up, down, fused swiglu AGMM;
-    prefill and decode). Values: lofi | hifi2 | hifi3 | hifi4. An explicit math_fidelity wins (MoE shared expert
-    passes LoFi). Logs the dense-MLP choice once per process."""
-    global _MLP_FIDELITY_LOGGED
-    if math_fidelity is not None:
-        return math_fidelity
-    name = os.environ.get(MLP_FIDELITY_ENV, "hifi2").strip().lower()
-    table = {
-        "lofi": ttnn.MathFidelity.LoFi,
-        "hifi2": ttnn.MathFidelity.HiFi2,
-        "hifi3": ttnn.MathFidelity.HiFi3,
-        "hifi4": ttnn.MathFidelity.HiFi4,
-    }
-    if name not in table:
-        raise ValueError(f"{MLP_FIDELITY_ENV}={name!r} invalid; expected one of {sorted(table)}")
-    if not _MLP_FIDELITY_LOGGED:
-        _MLP_FIDELITY_LOGGED = True
-        logger.info(f"MLP math fidelity: {name} ({MLP_FIDELITY_ENV})")
-    return table[name]
-
 
 # Grid helpers
 def prefill_grid_default():
@@ -316,9 +84,19 @@ def tp_reduce_scatter(partial, mesh, tt_ccl, args, dim=3, memory_config=ttnn.DRA
     return out
 
 
+# Workers per link and direction of a 1xN prefill reduce-scatter (tp_reduce_scatter of more than one tile row: the
+# MLP-down and attention-wo partials). These reduce-scatters are worker-bound at tt_all_reduce's 2;
+# reduce_scatter_minimal_async's own Blackhole default above 1 MB per link is 8. The ring sums a tile's partials in the
+# same order whatever the worker split, so the output does not change.
+PREFILL_RS_WORKERS_PER_LINK = 8
+
+
 def _tp_reduce_scatter(partial, mesh, tt_ccl, args, dim, memory_config):
     """tp_reduce_scatter without the bf8 option; consumes `partial`."""
     if not is_2d_mesh(mesh):
+        # A partial of at most one tile row (a decode or verify width) keeps tt_all_reduce's workers, so decode and its
+        # traces do not change. args.prefill_rs_hparams, when set, takes precedence.
+        rs = {} if partial.shape[-2] <= TILE_SIZE else {"num_workers_per_link": PREFILL_RS_WORKERS_PER_LINK}
         # tt_all_reduce takes cluster_axis=0 on 1xN to reach its reduce-scatter branch, but link discovery on that
         # size-1 axis falls back to 1 link (#58659); the TP ring is axis 1, so pass its link count explicitly.
         return tt_all_reduce(
@@ -331,7 +109,7 @@ def _tp_reduce_scatter(partial, mesh, tt_ccl, args, dim, memory_config):
             num_all_gather_links=tt_ccl.get_num_links(1),
             topology=args.ccl_topology(),
             memory_config=memory_config,
-            **prefill_rs_kwargs(args),
+            **{**rs, **prefill_rs_kwargs(args)},
         )
     # tt_all_reduce wants dims 0 and 1 to be 1
     shape = partial.shape
@@ -407,6 +185,16 @@ def aliases(a, b):
         return True
 
 
+def free_unless_view(src, out):
+    """Free ``src`` after an op that returned ``out`` from it, unless ``out`` is a view of ``src``.
+
+    ttnn.pad that adds no tile (the padding fits in ``src``'s tiles) fills the tile padding in place and returns a view
+    of the same buffer. ttnn.deallocate frees a buffer even while a view of it is live, and the next allocations can
+    then land on it before ``out`` is read. The owner of ``out`` frees the shared buffer."""
+    if not aliases(out, src):
+        ttnn.deallocate(src)
+
+
 def _find_largest_divisor(n, max_div=8):
     for d in range(max_div, 0, -1):
         if n % d == 0:
@@ -480,7 +268,7 @@ def create_matmul_1d_decode_progcfg(
     tall-narrow one (~2% on this matmul; see test_mlp_matmul_sweep wide1d_* vs forced1d_*). Default
     grid_w=8 preserves the legacy shaping for callers that don't pass the device width.
 
-    `max_in0_block_w` caps in0_block_w (largest divisor of k_tiles <= cap); default 8 = legacy."""
+    in0_block_w is the largest divisor of k_tiles up to `max_in0_block_w`."""
     cols = min(grid_w, num_cores)
     rows = math.ceil(num_cores / cols)
     m_tiles = math.ceil(m / TILE_SIZE)
@@ -777,12 +565,49 @@ def fused_norm_resources(tt_ccl, x, weight, num_links, cluster_axis=1):
     return pairs[idx]
 
 
-def fused_distributed_rmsnorm(x, weight, eps, tt_ccl, topology, compute_cfg, memory_config, cluster_axis=1):
+def prefill_options(args):
+    """args.prefill_options (Qwen36PrefillOptions), or the defaults for args without one."""
+    opts = getattr(args, "prefill_options", None)
+    if opts is None:
+        from models.demos.blackhole.qwen36.tt.model_config import Qwen36PrefillOptions
+
+        opts = Qwen36PrefillOptions()
+    return opts
+
+
+def norm_compute_cfg(args):
+    """RMSNorm compute config: HiFi4 + fp32 accumulation when args.prefill_options.exact_norms, else None (the op's).
+    HiFi2 truncates x*x and biases sum(x^2): 0.88% relative error vs fp32 on Qwen3.5-9B layer inputs (mean x^2 ~ 1e-4),
+    HiFi4 + fp32 0.29% (= the bf16 output rounding)."""
+    if not prefill_options(args).exact_norms:
+        return None
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
+
+
+def lm_head_kwargs(args):
+    """ttnn.linear kwargs for an LM-head matmul: args.prefill_options.lm_head_cfg "hifi2_fp32" / "hifi4_fp32" (that
+    fidelity, fp32 dest accumulation, packer L1 accumulation), or None: {} (the ttnn default)."""
+    mode = prefill_options(args).lm_head_cfg
+    if mode is None:
+        return {}
+    fid = {"hifi2_fp32": ttnn.MathFidelity.HiFi2, "hifi4_fp32": ttnn.MathFidelity.HiFi4}.get(mode)
+    if fid is None:
+        raise ValueError(f"lm_head_cfg={mode!r} invalid (None|hifi2_fp32|hifi4_fp32)")
+    cfg = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    )
+    return {"compute_kernel_config": cfg}
+
+
+def fused_distributed_rmsnorm(x, weight, eps, tt_ccl, topology, compute_cfg, memory_config, cluster_axis=1, dtype=None):
     """Prefill distributed RMSNorm as ONE op (stats partial sums + fabric all-gather + normalize) replacing
     rms_norm_pre_all_gather / all_gather_async / rms_norm_post_all_gather.
 
     x: hidden-fractured [1,1,S,dim/tp] bf16 TILE; weight: TILE [1,1,dim] (1+gamma) sharded on dim 2 -> [1,1,dim/tp] per
-    chip. Output dtype/placement match the 3-op path: x's dtype, `memory_config`. compute_cfg needs fp32_dest_acc_en."""
+    chip. Output dtype/placement match the 3-op path: x's dtype (or `dtype`), `memory_config`. compute_cfg needs
+    fp32_dest_acc_en."""
     sems, stats = fused_norm_resources(tt_ccl, x, weight, FUSED_NORM_LINKS, cluster_axis)
     return ttnn.experimental.dit_fused_distributed_rmsnorm(
         x,
@@ -792,7 +617,7 @@ def fused_distributed_rmsnorm(x, weight, eps, tt_ccl, topology, compute_cfg, mem
         topology=topology,
         epsilon=eps,
         weight=weight,
-        dtype=x.dtype,
+        dtype=dtype if dtype is not None else x.dtype,
         persistent_output_buffer=stats,
         num_preferred_links=FUSED_NORM_LINKS,
         memory_config=memory_config,
@@ -866,6 +691,75 @@ def prefill_sdpa_chunks(args, S, default_chunk, max_chunk=None):
     return min(q_chunk, cap), min(k_chunk, cap), bool(exp_approx)
 
 
+# Tuned launch configs of the prefill all_gather_minimal_matmul_async (all_gather_matmul_prefill,
+# all_gather_swiglu_prefill) per weight shape and row count: (swiglu, K, N per device), both rounded up to a tile (the
+# GDN in-projection is 2060 wide), -> {rows: (grid_x, grid_y, M_block, N_block, transpose)}. Qwen3.8-27B at TP=8: MLP
+# gate|up, GDN qkvzab, attention QKV, GDN out (column-parallel). 2 links, workers per link = ceil(in0 sender axis / 2)
+# (grid_x transposed, grid_y not), subblock (1, 4) and K_block = agmm_k_block_size(K per device) as the default config:
+# every output tile accumulates the same K blocks in the same order, so the output does not change. A shape or row
+# count without an entry, or an entry wider than the device grid, keeps the default config. Device ms per op on an
+# 8-chip Blackhole ring with a 12-wide grid (bf16 activation, bfloat8_b weight), default -> tuned:
+#   gate|up   8192: 3.03 -> 2.21  2048: 0.714 -> 0.586  1024: 0.414 -> 0.369  512: 0.297 -> 0.265  128: 0.286 -> 0.236
+#   qkvzab    8192: 1.64 -> 1.49  128: 0.109 -> 0.099
+#   attn qkv  8192: 1.63 -> 1.49  128: 0.107 -> 0.100
+#   gdn_out   8192: 1.65 -> 1.56  2048: 0.428 -> 0.409  1024: 0.226 -> 0.214
+_AGMM_TUNED = {
+    (True, 5120, 4352): {
+        128: (12, 9, 8, 16, False),
+        512: (12, 9, 8, 16, False),
+        1024: (12, 9, 8, 16, False),
+        2048: (11, 9, 8, 16, True),
+        8192: (12, 9, 8, 16, True),
+    },
+    (False, 5120, 2080): {128: (12, 9, 4, 8, False), 8192: (12, 9, 8, 8, True)},
+    (False, 5120, 2048): {128: (12, 9, 4, 8, False), 8192: (12, 9, 8, 16, True)},
+    (False, 6144, 640): {1024: (12, 9, 4, 8, True), 2048: (11, 9, 4, 8, True), 8192: (11, 9, 4, 8, True)},
+}
+_AGMM_TUNED_LOGGED = set()
+
+
+def agmm_tuned_config(rows, weight, k_local, swiglu, mesh_device):
+    """(MinimalMatmulConfig, num_links, num_workers_per_link, force_transpose) of the tuned prefill AGMM for this
+    weight and row count (_AGMM_TUNED), or None for the default config: no entry, a decode width, an entry wider than
+    the device grid, or a non-transposed entry that the op would transpose anyway because rows > N."""
+    if rows <= TILE_SIZE:
+        return None
+    key = (bool(swiglu), _roundup(int(weight.shape[-2]), TILE_SIZE), _roundup(int(weight.shape[-1]), TILE_SIZE))
+    entry = _AGMM_TUNED.get(key, {}).get(int(rows))
+    if entry is None:
+        return None
+    gx, gy, mb, nb, transpose = entry
+    full = mesh_device.compute_with_storage_grid_size()
+    if gx > full.x or gy >= full.y:  # the fabric muxes take the row below the compute grid
+        return None
+    if not transpose and rows > (key[2] // 2 if swiglu else key[2]):
+        return None  # force_transpose=False only means "do not force": the op transposes M > N itself
+    num_links = 2
+    workers = -(-(gx if transpose else gy) // num_links)
+    if key not in _AGMM_TUNED_LOGGED:
+        _AGMM_TUNED_LOGGED.add(key)
+        logger.info(f"prefill AGMM: tuned configs for swiglu={key[0]} K={key[1]} N={key[2]}")
+    cfg = ttnn.MinimalMatmulConfig(
+        M_block_size=mb,
+        K_block_size=agmm_k_block_size(k_local),
+        N_block_size=nb,
+        subblock_h=1,
+        subblock_w=4,
+        compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+    )
+    return cfg, num_links, workers, transpose
+
+
+def _agmm_config(S, weight, K_local, swiglu, tt_ccl, grid, M_block, N_block, config_override):
+    """(MinimalMatmulConfig, num_links, num_workers_per_link, force_transpose) of one prefill AGMM launch:
+    `config_override` when given (_agmm_launch_config), else the tuned config for the shape and row count, else the
+    default config."""
+    tuned = None if config_override else agmm_tuned_config(S, weight, K_local, swiglu, tt_ccl.mesh_device)
+    if tuned is not None:
+        return tuned
+    return (*_agmm_launch_config(K_local, grid, M_block, N_block, config_override), True)
+
+
 def all_gather_matmul_prefill(
     x,
     weight,
@@ -896,7 +790,7 @@ def all_gather_matmul_prefill(
         x4, persistent_output_buffer, bf8_tmp = _agmm_bf8_inputs(x4, tt_ccl, persistent_output_buffer)
     # AG-bound: 2 ethernet links parallelize the gather (P150x4 max; traced_8k TTFT win). grid.x must
     # = num_links*workers, and the 7-wide default (prime) forces 1 link -> widen to 8 (2 links, 4 workers).
-    cfg, num_links, workers = _agmm_launch_config(K_local, grid, 4, 8, config_override)
+    cfg, num_links, workers, transpose = _agmm_config(S, weight, K_local, False, tt_ccl, grid, 4, 8, config_override)
     out = ttnn.experimental.all_gather_minimal_matmul_async(
         input_tensor=x4,
         weight_tensor=weight,
@@ -909,7 +803,7 @@ def all_gather_matmul_prefill(
         cluster_axis=cluster_axis,
         memory_config=out_memory_config,
         dtype=ttnn.bfloat16,
-        force_transpose=True,
+        force_transpose=transpose,
         num_workers_per_link=workers,
         num_buffers_per_channel=8,
         persistent_output_buffer=persistent_output_buffer,
@@ -946,7 +840,7 @@ def all_gather_swiglu_prefill(
     bf8_tmp, gather_buf = None, None
     if act_bf8:
         x4, gather_buf, bf8_tmp = _agmm_bf8_inputs(x4, tt_ccl, None)
-    cfg, num_links, workers = _agmm_launch_config(K_local, grid, 8, 16, config_override)
+    cfg, num_links, workers, transpose = _agmm_config(S, weight, K_local, True, tt_ccl, grid, 8, 16, config_override)
     out = ttnn.experimental.all_gather_minimal_matmul_async(
         input_tensor=x4,
         weight_tensor=weight,
@@ -958,7 +852,7 @@ def all_gather_swiglu_prefill(
         cluster_axis=cluster_axis,
         memory_config=out_memory_config,
         dtype=ttnn.bfloat16,
-        force_transpose=True,
+        force_transpose=transpose,
         num_workers_per_link=workers,
         num_buffers_per_channel=8,
         fuse_swiglu=True,
@@ -1173,213 +1067,6 @@ def matmul_reduce_scatter_prefill(x, weight, tt_ccl, compute_cfg, topology, nd, 
         compute_kernel_config=compute_cfg,
     )
     return ttnn.clone(rs, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
-
-# ---------------------------------------------------------------------------------------------
-# Decode-only replicated-residual path: ONE all_reduce_async per row-parallel output instead of
-# [DistributedNorm all-gather + reduce-scatter] (4 CCLs/layer -> 2).
-#
-#   QWEN36_DECODE_ALLREDUCE=1 (default)  decode residual is REPLICATED full-width ([1,1,B,dim]) in L1
-#                                        WIDTH_SHARDED on a 10x4 = 40-core grid (shard [32, dim/40]).
-#                                        Norms are local sharded rms_norms, residual adds stay in L1, each
-#                                        row-parallel output is resharded to that layout and summed with
-#                                        ttnn.experimental.all_reduce_async into a persistent L1 buffer.
-#                                        The embedding is all-gathered once at model entry.
-#   QWEN36_DECODE_ALLREDUCE=0            restores the previous behaviour: decode residual is hidden-fractured
-#                                        ([1,1,B,dim/tp], DRAM); every norm all-gathers, every
-#                                        row-parallel output reduce-scatters.
-#   QWEN36_DECODE_AR_GDN_FP32=0 (default) GDN out-proj partial (fp32 in A) is cast to bf16 before the
-#                                        all-reduce (as the qwen38 QB2 port does).
-#   QWEN36_DECODE_AR_GDN_FP32=1          GDN partial all-reduced in fp32 (fp32 persistent buffer,
-#                                        fp32 dest accumulation); the residual add then mixes bf16 + fp32
-#                                        exactly like the reduce-scatter path does today.
-#
-# Prefill never reads these flags: it keeps the fractured residual and produces only KV / GDN state,
-# so the residual format is private to each forward. Dispatch inside the layer / final norm is on
-# the tensor itself (last dim == dim -> replicated), so a fractured input always takes the old path.
-# ---------------------------------------------------------------------------------------------
-DECODE_AR_ENV = "QWEN36_DECODE_ALLREDUCE"
-DECODE_AR_GDN_FP32_ENV = "QWEN36_DECODE_AR_GDN_FP32"
-_DAR_GRID = (10, 4)  # RES40 core grid (x, y)
-_DAR_UNSET = object()
-
-
-class DecodeResidualAllReduce:
-    """Replicated 40-core L1 decode residual + its norm / all-reduce / entry-gather helpers.
-
-    One instance per TT_CCL (see get_decode_allreduce), shared by every layer and the model so the
-    persistent all-reduce buffer is allocated exactly once, at construction (never inside a trace).
-    """
-
-    def __init__(self, mesh_device, args, tt_ccl, gdn_fp32=False):
-        self.mesh = mesh_device
-        self.tt_ccl = tt_ccl
-        self.dim = args.dim
-        self.tp = list(mesh_device.shape)[1]
-        self.topology = args.ccl_topology()
-        # Same link count the fractured path's AG/RS use on this mesh (tt_ccl.get_num_links(axis)).
-        self.num_links = tt_ccl.get_num_links(1)
-        self.gdn_fp32 = gdn_fp32
-
-        ncores = _DAR_GRID[0] * _DAR_GRID[1]
-        grid = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(_DAR_GRID[0] - 1, _DAR_GRID[1] - 1))}
-        )
-
-        def width_mem(width):
-            return ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-                ttnn.BufferType.L1,
-                ttnn.ShardSpec(grid, [TILE_SIZE, width], ttnn.ShardOrientation.ROW_MAJOR),
-            )
-
-        shard_w = self.dim // ncores
-        self.res_mem = width_mem(shard_w)  # RES40: [1,1,B<=32,dim] replicated residual
-        block_w = shard_w // TILE_SIZE
-        self.norm_pc = ttnn.LayerNormShardedMultiCoreProgramConfig(
-            compute_with_storage_grid_size=_DAR_GRID,
-            subblock_w=min(4, block_w),
-            block_h=1,
-            block_w=block_w,
-            inplace=False,
-        )
-        # all_reduce_async stages every device's partial in this buffer: [32, dim*tp] over the same 40
-        # cores (shard [32, dim*tp/40]); it must contain the output grid and be tp x the output shard.
-        buf_mem = width_mem(self.dim * self.tp // ncores)
-
-        def alloc(dtype):
-            return ttnn.empty(
-                [1, 1, TILE_SIZE, self.dim * self.tp],
-                dtype=dtype,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh_device,
-                memory_config=buf_mem,
-            )
-
-        self.buffer = alloc(ttnn.bfloat16)
-        self.buffer_fp32 = alloc(ttnn.float32) if gdn_fp32 else None
-
-    def enter(self, x):
-        """Model entry: hidden-fractured embedding [1,1,B,dim/tp] -> replicated [1,1,B,dim] in RES40."""
-        if x.shape[-2] > TILE_SIZE:
-            raise ValueError(f"QWEN36_DECODE_ALLREDUCE supports decode batch <= {TILE_SIZE}, got {x.shape[-2]}")
-        gathered = ttnn.experimental.all_gather_async(
-            x,
-            persistent_output_buffer=None,
-            dim=3,
-            multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(),
-            num_links=self.num_links,
-            topology=self.topology,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(),
-            chunks_per_sync=10,
-            num_workers_per_link=2,
-            num_buffers_per_channel=2,
-        )
-        out = ttnn.to_memory_config(gathered, self.res_mem)
-        if out is not gathered:
-            ttnn.deallocate(gathered)
-        return out
-
-    def rms_norm(self, x, norm):
-        """Local sharded rms_norm on a RES40 input with the replicated full-width (1+w) gamma of the
-        framework `RMSNorm` `norm` (same eps / HiFi2 + fp32-acc kernel config as the fractured path)."""
-        return ttnn.rms_norm(
-            x,
-            epsilon=norm.eps,
-            weight=norm.weight,
-            program_config=self.norm_pc,
-            memory_config=self.res_mem,
-            compute_kernel_config=norm.compute_kernel_config_hifi2,
-        )
-
-    def final_norm(self, x, norm, output_memory_config=ttnn.DRAM_MEMORY_CONFIG):
-        """Final norm before the LM head: local sharded norm, then the layout the LM head expects."""
-        normed = self.rms_norm(x, norm)
-        out = ttnn.to_memory_config(normed, output_memory_config)
-        if out is not normed:
-            ttnn.deallocate(normed)
-        return out
-
-    def add(self, a, b):
-        """Residual add; both operands (and the result) live in RES40."""
-        return ttnn.add(a, b, memory_config=self.res_mem)
-
-    def all_reduce(self, partial, keep_fp32=False):
-        """Sum the per-device row-parallel partial [1,1,B,dim] across the TP axis -> replicated RES40.
-
-        keep_fp32: the caller's partial is fp32 (GDN out-proj); honoured only when QWEN36_DECODE_AR_GDN_FP32=1,
-        otherwise it is cast to bf16 (the persistent buffer / CCL dtype) after the reshard to RES40.
-        """
-        use_fp32 = keep_fp32 and self.gdn_fp32
-        dtype = ttnn.float32 if use_fp32 else ttnn.bfloat16
-        shape = list(partial.shape)
-        if shape[0] != 1 or shape[1] != 1:
-            partial = ttnn.reshape(partial, (1, 1, shape[-4] * shape[-3] * shape[-2], shape[-1]))
-        packed = ttnn.to_memory_config(partial, self.res_mem)
-        if packed is not partial:
-            ttnn.deallocate(partial)
-        if packed.dtype != dtype:
-            cast = ttnn.typecast(packed, dtype)
-            ttnn.deallocate(packed)
-            packed = cast
-        extra = dict(fp32_dest_acc=True) if use_fp32 else {}
-        out = ttnn.experimental.all_reduce_async(
-            packed,
-            self.buffer_fp32 if use_fp32 else self.buffer,
-            cluster_axis=1,
-            mesh_device=self.mesh,
-            multi_device_global_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(1),
-            topology=self.topology,
-            num_links=self.num_links,
-            memory_config=self.res_mem,
-            **extra,
-        )
-        ttnn.deallocate(packed)
-        return out
-
-
-def get_decode_allreduce(args, tt_ccl):
-    """Shared DecodeResidualAllReduce for this TT_CCL (default on), or None when QWEN36_DECODE_ALLREDUCE=0 or the
-    configuration is unsupported (those keep the fractured-residual decode path unchanged).
-
-    Created on first call (layer / model construction) and cached on `tt_ccl`; every later caller gets the
-    same instance, so layers and the model always agree on the decode residual format.
-    """
-    if tt_ccl is None:
-        return None
-    cached = getattr(tt_ccl, "_qwen36_decode_ar", _DAR_UNSET)
-    if cached is not _DAR_UNSET:
-        return cached
-    inst = None
-    if os.environ.get(DECODE_AR_ENV, "1") == "1":
-        mesh = tt_ccl.mesh_device
-        shape = list(mesh.shape)
-        grid = mesh.compute_with_storage_grid_size()
-        ncores = _DAR_GRID[0] * _DAR_GRID[1]
-        reason = None
-        if len(shape) != 2 or shape[0] != 1 or shape[1] < 2 or shape[1] % 2:
-            reason = f"needs a (1, even N>=2) mesh, got {shape}"  # all_reduce_async: cluster_axis=1, even ring
-        elif args.dim % (ncores * TILE_SIZE):
-            reason = f"hidden dim {args.dim} is not tile-shardable over {ncores} cores"
-        elif getattr(args, "tile_padded_batch_rows", TILE_SIZE) != TILE_SIZE:
-            reason = f"max_batch_size {args.max_batch_size} > {TILE_SIZE} (RES40 shard height is one tile)"
-        elif getattr(args, "moe_num_experts", 0) > 0:
-            reason = "MoE layers' decode MLP still reduce-scatters into the fractured residual"
-        elif grid.x < _DAR_GRID[0] or grid.y < _DAR_GRID[1]:
-            reason = f"compute grid {grid.x}x{grid.y} is smaller than {_DAR_GRID[0]}x{_DAR_GRID[1]}"
-        if reason is not None:
-            logger.warning(f"{DECODE_AR_ENV}=1 ignored ({reason}); keeping the fractured-residual decode path")
-        else:
-            inst = DecodeResidualAllReduce(
-                mesh, args, tt_ccl, gdn_fp32=os.environ.get(DECODE_AR_GDN_FP32_ENV, "0") == "1"
-            )
-            logger.info(
-                f"{DECODE_AR_ENV}=1: decode uses the replicated 40-core L1 residual + all_reduce_async "
-                f"(gdn_fp32={inst.gdn_fp32}, num_links={inst.num_links}, topology={inst.topology})"
-            )
-    tt_ccl._qwen36_decode_ar = inst
-    return inst
 
 
 def sharded_decode_matmul(

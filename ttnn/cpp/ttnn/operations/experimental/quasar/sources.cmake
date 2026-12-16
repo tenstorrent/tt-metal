@@ -33,7 +33,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     reallocate/reallocate.hpp
     reduction/generic/generic_reductions.hpp
     to_device/to_device.hpp
-    typecast/typecast.hpp
     padded_slice/padded_slice.hpp
     slice_write/slice_write.hpp
     op_slicing/op_slicing.hpp
@@ -99,8 +98,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence.hpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu.hpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.hpp
-    kda/relay_affine_prefix/relay_affine_prefix.hpp
-    kda/select_final_carry/select_final_carry.hpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.hpp
     rotate/rotate.hpp
     topk_large_indices/device/topk_large_indices_device_operation.hpp
@@ -228,8 +225,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     matmul/device/config/matmul_program_config.cpp
     matmul/device/config/matmul_unified_plan.cpp
     matmul/device/utilities/matmul_utilities.cpp
-    matmul/device/sparse/sparse_matmul_device_operation.cpp
-    matmul/device/sparse/factory/sparse_matmul_multicore_reuse_mcast_1d_optimized.cpp
     matmul/device/factory/matmul_multicore_program_factory.cpp
     matmul/device/factory/matmul_multicore_reuse_optimized_program_factory.cpp
     matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
@@ -242,9 +237,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     reshape_view/reshape_common.cpp
     reshape_view/device/reshape_device_operation.cpp
     reshape_view/device/reshape_rm_program_factory.cpp
-    reshape_view/device/reshape_rm_metal2_program_factory.cpp
     reshape_view/device/reshape_tiled_program_factory.cpp
-    reshape_view/device/reshape_tiled_metal2_program_factory.cpp
     # untilize
     untilize/untilize.cpp
     untilize/device/untilize_device_operation.cpp
@@ -267,25 +260,17 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     to_layout/to_layout_op.cpp
     # reallocate (thin wrapper over quasar move; no device op / kernels)
     reallocate/reallocate.cpp
-    # reduction/generic (internal op; pool_sum used by quasar avg_pool2d — no nanobind)
+    # reduction/generic (pool_sum used by quasar avg_pool2d; std/var bound in std_var_nanobind.cpp)
     reduction/generic/generic_reductions.cpp
     reduction/generic/device/common.cpp
     reduction/generic/device/reduce_op.cpp
     reduction/generic/device/reduce_op_device_operation.cpp
     reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
-    reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
     reduction/generic/device/reduce_op_single_core_hw_program_factory.cpp
     reduction/generic/device/welford_reduce_device_operation.cpp
     reduction/generic/device/welford_reduce_program_factory.cpp
     # to_device (thin host->device transfer wrapper; no device op / kernels)
     to_device/to_device.cpp
-    # typecast (copy of operations/copy/typecast; device op + 3 CB program factories; no nanobind,
-    # called only internally by quasar pad's BFLOAT8_B path. DFB/metal2 kernel port is a follow-up.)
-    typecast/typecast.cpp
-    typecast/device/typecast_device_op.cpp
-    typecast/device/typecast_program_factory.cpp
-    typecast/device/typecast_rm_chunked_program_factory.cpp
-    typecast/device/typecast_sharded_program_factory.cpp
     # softmax (Quasar-native, last dim, three-pass streamed)
     softmax/softmax.cpp
     softmax/device/softmax_device_operation.cpp
@@ -460,12 +445,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_device_operation.cpp
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_program_factory.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_device_operation.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_program_factory.cpp
-    kda/relay_affine_prefix/relay_affine_prefix.cpp
-    kda/select_final_carry/device/select_final_carry_device_operation.cpp
-    kda/select_final_carry/device/select_final_carry_program_factory.cpp
-    kda/select_final_carry/select_final_carry.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_device_operation.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_program_factory.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.cpp
@@ -522,7 +501,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     to_layout/to_layout_nanobind.cpp
     reallocate/reallocate_nanobind.cpp
     to_device/to_device_nanobind.cpp
-    typecast/typecast_nanobind.cpp
+    reduction/generic/std_var_nanobind.cpp
     sharded_to_interleaved/sharded_to_interleaved_nanobind.cpp
     interleaved_to_sharded/interleaved_to_sharded_nanobind.cpp
     softmax/softmax_nanobind.cpp
@@ -580,8 +559,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence_nanobind.cpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu_nanobind.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan_nanobind.cpp
-    kda/relay_affine_prefix/relay_affine_prefix_nanobind.cpp
-    kda/select_final_carry/select_final_carry_nanobind.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm_nanobind.cpp
     ring_attention_all_gather_async/ring_attention_all_gather_async_nanobind.cpp
     rotate/rotate_nanobind.cpp

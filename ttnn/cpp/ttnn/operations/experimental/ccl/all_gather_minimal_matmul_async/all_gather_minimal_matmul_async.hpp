@@ -45,6 +45,11 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool fuse_swiglu = false,
     const std::vector<uint32_t>& chunk_sizes = {},
     std::optional<bool> transpose_core_grid = std::nullopt,
-    bool use_mcast = false);
+    bool use_mcast = false,
+    bool gather_in1 = false,
+    bool transpose_b = false,
+    bool swiglu_last_chunk = false,
+    std::optional<float> situ_beta = std::nullopt,
+    std::optional<float> situ_linear_beta = std::nullopt);
 
 }  // namespace ttnn

@@ -24,6 +24,7 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
+from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
 from .common import create_fractal_image
 from .common_av import (
     artifact_dir,
@@ -67,9 +68,13 @@ def _reference() -> MiniMaxH3Reference:
 )
 @pytest.mark.parametrize("attention", ["vsa", "dense"])
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device, reset_seeds):
+def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device, reset_seeds, monkeypatch):
     """`vsa` is the export's trained attention; `dense` drops the trained gates and runs every block, as a baseline."""
     export = _export_dir()
+    if attention == "dense":
+        monkeypatch.setenv(VSA_SPARSITY_ENV, "0")
+    else:
+        monkeypatch.delenv(VSA_SPARSITY_ENV, raising=False)
     # The init warmup walks the whole ref2va ladder; skipping it only saves warmup time, since the compile pass
     # below already warms the one rung this case lands on.
     pipeline = MiniMaxH3PDDPipeline.create_pipeline(
@@ -79,7 +84,6 @@ def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
         task="ref2va",
         pdd_export_dir=export,
-        vsa_config=MiniMaxH3PDDPipeline.export_vsa_config(export) if attention == "vsa" else None,
     )
     steps = pipeline.pdd.num_forwards + 1
     kwargs = dict(references=[_reference()], num_frames=num_frames, height=height, width=width, seed=SEED)

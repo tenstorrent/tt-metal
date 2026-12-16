@@ -12,12 +12,7 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-    nrmse,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
     kda_device_params,
@@ -26,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reconstruct_sp_tp_tensor,
     reconstruct_state_at_sp_rank,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, nrmse
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDAProgramConfig, KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -38,26 +34,26 @@ _SP4_MESH_SHAPE = (4, 4)
 pytestmark = run_for_blackhole()
 
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
-# LoudBox with TP on either axis, and one 4x4 prefill stage (a Galaxy tray half) with its deployed layout:
-# TP=4 on the axis-0 line, SP=4 on the axis-1 ring.
+# LoudBox, and one 4x4 prefill stage (a Galaxy tray half) with its deployed layout: SP=4 on the axis-0 line,
+# TP=4 on the axis-1 ring.
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0",
+            id="4x4-torus-x",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0",
+            id="4x4-torus-xy",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -178,24 +174,24 @@ def test_sp_explicit_grouping_matches_reference(
     "mesh_device,device_params,tensor_parallel_axis,summary_group_chunks,splits",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 1, 8, (2048, 3072), id="2x4-tp1-uneven-split"),
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, 10, (2560, 2560), id="2x4-tp0-even-split"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, 10, (2560, 2560), id="4x2-SP4-even-split"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             10,
             (2560, 2560),
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0-even-split",
+            id="4x4-torus-x-even-split",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             10,
             (2560, 2560),
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0-even-split",
+            id="4x4-torus-xy-even-split",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -315,7 +311,7 @@ def test_sp_segmented_prefill_matches_one_shot(
         # ranks the outputs agree to one BF16 rounding of those entry states (output NRMSE on 2x4 1D: 5.7e-5 with an
         # [A | B] transport, 8.9e-6 with the complement form [E | B]); the carried states stay bit-identical.
         assert_accurate(one_shot, chunked, name=f"{label} chunked output", pcc_threshold=0.9999, nrmse_threshold=1e-4)
-        assert_bit_identical(one_shot_recurrent, chunked_recurrent, name=f"{label} chunked recurrent")
+        assert_equal(one_shot_recurrent, chunked_recurrent, name=f"{label} chunked recurrent", bitwise=True)
     else:
         # With four SP ranks that difference grows (output NRMSE between the two runs: 2.0e-4 on 4x4), so it is not a
         # fixed bound. What the segmented path must not do is be less accurate than the one-shot path: both are scored
@@ -355,7 +351,7 @@ def test_sp_segmented_prefill_matches_one_shot(
             f"{label} chunked recurrent NRMSE {chunked_state_error:.3e} vs the fp32 reference exceeds the one-shot "
             f"{one_shot_state_error:.3e} by more than {_CHUNKED_ERROR_MARGIN:.0e}"
         )
-    assert_bit_identical(one_shot_convolution, chunked_convolution, name=f"{label} chunked convolution")
+    assert_equal(one_shot_convolution, chunked_convolution, name=f"{label} chunked convolution", bitwise=True)
 
 
 @_ON_DISTRIBUTED_MESHES

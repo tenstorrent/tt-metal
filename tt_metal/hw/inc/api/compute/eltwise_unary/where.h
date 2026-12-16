@@ -26,6 +26,8 @@ namespace ckernel {
  *
  * @tparam data_format Template argument specifying the data type.
  * Supported data formats are: DataFormat::Int32, DataFormat::UInt32, DataFormat::UInt16
+ * On Quasar the supported data formats are the float and MX formats (Float16, Float16_b, Float32, Tf32, MxFp8R,
+ * MxFp8P) and DataFormat::Int32; other formats fail a static_assert. Quasar has no UInt32 data format.
  *
  * | Argument              | Description                                                              | Type     | Valid Range                                           | Required |
  * |-----------------------|--------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|

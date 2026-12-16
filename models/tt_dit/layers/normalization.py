@@ -725,6 +725,12 @@ class GroupNorm(Module):
                 self, batch_size, height * width, channels, self.max_block_rows
             )
         x = x.reshape([batch_size, 1, width * height, channels])
+        pad_channels = self.num_padded_channels - channels
+        if pad_channels > 0:
+            # ttnn.group_norm rejects a channel count that is not tile aligned. The weight, bias
+            # and mask already treat the zero channels as extra groups, so they do not change the
+            # stats of the real groups.
+            x = ttnn.pad(x, [(0, 0), (0, 0), (0, 0), (0, pad_channels)], value=0.0)
         kwargs = dict(
             weight=self.weight.data,
             bias=self.bias.data,
@@ -739,6 +745,8 @@ class GroupNorm(Module):
         if compute_kernel_config is not None:
             kwargs["compute_kernel_config"] = compute_kernel_config
         x = ttnn.group_norm(x, **kwargs)
+        if pad_channels > 0:
+            x = ttnn.slice(x, [0, 0, 0, 0], [batch_size, 1, width * height, channels])
         x = x.reshape([batch_size, height, width, channels])
 
         return _apply_activation_fn(x, self.activation_fn)

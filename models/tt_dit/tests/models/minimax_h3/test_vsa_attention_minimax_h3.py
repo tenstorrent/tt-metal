@@ -28,7 +28,9 @@ reports three numbers:
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 import statistics
 import time
 
@@ -49,6 +51,7 @@ from ....models.transformers.minimax_h3.attention_minimax_h3 import (
 from ....models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass, compute_topk
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
+from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
@@ -69,6 +72,7 @@ from .common import (
 )
 from .test_performance_minimax_h3 import _REF2VA_L1_SMALL
 from .test_transformer_minimax_h3 import logical_length_tensor
+from .vsa_campaign import CAMPAIGN_CASES, LOGGED_LAYOUTS, CampaignCase, campaign_layout, campaign_request_rejection
 from .vsa_oracle import VSA_INDEX_SENTINEL, coarse_output, coarse_scores, fine_attention_batched, select_index_rows
 
 MIN_PCC_GIVEN_MASK = 0.999
@@ -592,6 +596,18 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
     assert worst <= 2.0**-7, worst
 
 
+# The cases where VSA must beat dense, per (arch, mesh shape), keyed by the case's prefix_segments parameter: the
+# minimum speedup 1 - VSA / dense that `test_vsa_attention[vsa_vs_dense]` checks. Set well under the measured margins
+# (BH 4x8, one node, 130 W / 160 W: 15s-1344x768 -59 % / -53 %, ref2va-l-15s -39 % / -31 %), so only a regression in
+# the sparse path trips them. VSA_ATTENTION_MIN_SPEEDUP overrides the bar.
+VSA_MIN_SPEEDUP = {
+    ("blackhole", (4, 8)): {
+        (39, 0, 1206): 0.15,  # 15s-1344x768
+        CampaignCase("REF2VA-L", 15): 0.15,  # ref2va-l-15s
+    },
+}
+
+
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("prefix_segments", "grid", "rung"),
@@ -600,10 +616,13 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
         pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
         pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
         pytest.param((39, 0, 1206), (107, 24, 42), 120320, id="15s-1344x768"),
+        # The FastH3-Omni campaign: every H3 benchmark request at 5 / 10 / 15 s, its layout rebuilt from the request's
+        # input files (vsa_campaign.campaign_layout) and each arm padded as the pipeline pads it.
+        *[pytest.param(case, None, None, id=f"{case.name.lower()}-{case.seconds}s") for case in CAMPAIGN_CASES],
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
-@pytest.mark.parametrize("attention", ["dense", "vsa"])
+@pytest.mark.parametrize("attention", ["dense", "vsa", "vsa_vs_dense"])
 def test_vsa_attention(
     mesh_device,
     sp_axis,
@@ -618,15 +637,92 @@ def test_vsa_attention(
     perf_only,
     reset_seeds,
     monkeypatch,
+    request,
 ) -> None:
-    """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only."""
+    """One attention arm of one case (`_time_attention`); `vsa_vs_dense` times both arms of a case in VSA_MIN_SPEEDUP
+    on one node and fails when VSA is not faster than dense by at least that margin."""
+    run = functools.partial(
+        _time_attention,
+        mesh_device,
+        sp_axis,
+        tp_axis,
+        num_links,
+        topology,
+        is_fsdp,
+        prefix_segments,
+        grid,
+        rung,
+        perf_only=perf_only,
+        monkeypatch=monkeypatch,
+        request=request,
+    )
+    if attention != "vsa_vs_dense":
+        run(attention=attention)
+        return
+    arch = str(mesh_device.arch()).split(".")[-1].lower()
+    min_speedup = VSA_MIN_SPEEDUP.get((arch, tuple(mesh_device.shape)), {}).get(prefix_segments)
+    if not perf_only or min_speedup is None:
+        pytest.skip("vsa_vs_dense runs perf only, on the cases VSA_MIN_SPEEDUP lists for this arch and mesh")
+    min_speedup = float(os.environ.get("VSA_ATTENTION_MIN_SPEEDUP") or min_speedup)
+    dense, vsa = run(attention="dense"), run(attention="vsa")
+    speedup = 1 - vsa / dense
+    logger.info(
+        f"VSA {vsa:.2f} ms vs dense {dense:.2f} ms: {100 * speedup:.1f} % faster (min {100 * min_speedup:.0f} %)"
+    )
+    assert speedup >= min_speedup, (
+        f"VSA {vsa:.2f} ms vs dense {dense:.2f} ms is {100 * speedup:.1f} % faster, "
+        f"under the {100 * min_speedup:.0f} % this case must clear"
+    )
+
+
+def _time_attention(
+    mesh_device,
+    sp_axis,
+    tp_axis,
+    num_links,
+    topology,
+    is_fsdp,
+    prefix_segments,
+    grid,
+    rung,
+    *,
+    attention,
+    perf_only,
+    monkeypatch,
+    request,
+) -> float | None:
+    """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+    Returns the warm-run median (perf only).
+
+    Every run logs one ``VSA_ATTENTION_RESULT`` line (arch, mesh, test id, arm, rows, prefix share, padded length, the
+    requested TDP limit, warm-run timing, and for VSA perf runs the prepass / sparse op times on their own), so one parser turns
+    any set of runs, on either arch, into the VSA vs dense table. ``VSA_ATTENTION_REPEATS=N`` times N more warm runs.
+    """
     if attention == "dense" and not perf_only:
         pytest.skip("the oracle is VSA; dense attention correctness is test_minimax_h3_attention")
     vsa = attention == "vsa"
     sp = tuple(mesh_device.shape)[sp_axis]
     tp = tuple(mesh_device.shape)[tp_axis]
-    assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    if isinstance(prefix_segments, CampaignCase):
+        case = prefix_segments
+        if not perf_only:
+            pytest.skip("campaign cases are perf only; test_vsa_fine_attention checks correctness at these lengths")
+        assets, weights = os.environ.get("H3BENCH_ASSETS"), os.environ.get("MINIMAX_H3_MODEL_PATH")
+        if assets and weights:
+            if (rejection := campaign_request_rejection(case.name, assets=assets, weights=weights)) is not None:
+                pytest.skip(f"the pipeline rejects {case.name}: {rejection}")
+            prefix_segments, grid = campaign_layout(case.name, case.seconds, assets=assets, weights=weights)
+        else:
+            prefix_segments, grid = LOGGED_LAYOUTS[(case.name, case.seconds)]
     seq_len = sum(prefix_segments) + math.prod(grid)
+    if rung is None:  # campaign case: the pipeline pads VSA to its tiles' minimum, dense to the packed length
+        rung = padded_sequence_length(vsa_min_padded_len(prefix_segments, grid, sp) if vsa else seq_len, sp)
+    else:
+        assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    logger.info(
+        f"case: {seq_len} rows, {sum(prefix_segments)} prefix ({100 * sum(prefix_segments) / seq_len:.1f} %), "
+        f"{attention} padded to {rung}"
+    )
 
     torch.manual_seed(0)
     torch_model = TorchMiniMaxH3Attention(
@@ -740,9 +836,66 @@ def test_vsa_attention(
     tt_out = run_attention()
     host_ms["warm run"] = (time.perf_counter() - t0) * 1e3
     signpost("stop")
+    repeats = int(os.environ.get("VSA_ATTENTION_REPEATS", "0"))
+    times = [host_ms["warm run"]]
+    if repeats:  # N more warm runs for a median / min / max
+        times = []
+        for _ in range(repeats):
+            ttnn.deallocate(tt_out)
+            t0 = time.perf_counter()
+            tt_out = run_attention()
+            times.append((time.perf_counter() - t0) * 1e3)
+
+    def timed(fn) -> float:
+        """Median host time of `fn` (already warm), over the same number of runs as the layer."""
+        samples = []
+        for _ in range(max(repeats, 1)):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            out = fn()
+            ttnn.synchronize_device(mesh_device)
+            samples.append((time.perf_counter() - t0) * 1e3)
+            ttnn.deallocate(out)
+        return statistics.median(samples)
+
+    breakdown = ""
+    if vsa and perf_only:  # check mode wraps _sparse_attention to capture the mask, so time the pieces in perf only
+        # The two VSA pieces on their own, on Q / K / V sharded as the module shards them: the pre-pass (pooling,
+        # coarse attention, top-k block mask) and the sparse op (fine attention over the kept blocks and the exempt
+        # rows). The rest of the layer (projections, norms, RoPE, gate, to_out) is what is left of the layer time.
+        qkv = [
+            bf16_tensor_2dshard(
+                torch.randn(1, NUM_HEADS, rung, HEAD_DIM), device=mesh_device, shard_mapping={sp_axis: 2, tp_axis: 1}
+            )
+            for _ in range(3)
+        ]
+
+        def prepass_only() -> ttnn.Tensor:
+            routing = tt_model.vsa_prepass(*qkv)
+            ttnn.deallocate(routing["coarse_out"])
+            return routing["block_mask"]
+
+        routing = tt_model.vsa_prepass(*qkv)
+        ttnn.deallocate(prepass_only())
+        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing))
+        breakdown = (
+            f" prepass_ms={timed(prepass_only):.3f}"
+            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing)):.3f}"
+        )
+        for tensor in (*qkv, routing["block_mask"], routing["coarse_out"]):
+            ttnn.deallocate(tensor)
+
+    mesh = f"{'x'.join(map(str, tuple(mesh_device.shape)))}_sp{sp_axis}_tp{tp_axis}_nl{num_links}_fsdp{int(is_fsdp)}"
+    logger.info(
+        f"VSA_ATTENTION_RESULT arch={str(mesh_device.arch()).split('.')[-1].lower()} mesh={mesh} "
+        f"id={request.node.callspec.id} arm={attention} rows={seq_len} prefix_rows={sum(prefix_segments)} "
+        f"prefix_pct={100 * sum(prefix_segments) / seq_len:.1f} padded={rung} "
+        f"tdp_w={os.environ.get('TT_METAL_TDP_LIMIT_WATTS', 'default')} n={len(times)} "
+        f"median_ms={statistics.median(times):.3f} min_ms={min(times):.3f} max_ms={max(times):.3f}{breakdown}"
+    )
     logger.info(f"{attention} host times:\n" + format_host_times(host_ms))
     if perf_only:
-        return
+        return statistics.median(times)
 
     dims = [None, None]
     dims[sp_axis] = 2
@@ -774,3 +927,19 @@ def test_vsa_attention(
     )
     assert pcc_given_mask >= MIN_PCC_GIVEN_MASK, pcc_given_mask
     assert selection_agreement >= MIN_SELECTION_AGREEMENT, selection_agreement
+
+
+@pytest.mark.parametrize(("case", "seconds"), list(LOGGED_LAYOUTS), ids=[f"{c}-{s}s" for c, s in LOGGED_LAYOUTS])
+def test_campaign_layout_from_inputs(case, seconds) -> None:
+    """A benchmark request's layout rebuilt from its input files equals what the pipeline packed for it. Host only."""
+    assets, weights = os.environ.get("H3BENCH_ASSETS"), os.environ.get("MINIMAX_H3_MODEL_PATH")
+    if not assets or not weights:
+        pytest.skip("set H3BENCH_ASSETS and MINIMAX_H3_MODEL_PATH")
+    if (rejection := campaign_request_rejection(case, assets=assets, weights=weights)) is not None:
+        pytest.skip(f"the pipeline rejects {case}: {rejection}")
+    segments, grid = campaign_layout(case, seconds, assets=assets, weights=weights)
+    want_segments, want_grid = LOGGED_LAYOUTS[(case, seconds)]
+    assert grid == want_grid, (grid, want_grid)
+    assert (
+        segments == want_segments
+    ), f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"

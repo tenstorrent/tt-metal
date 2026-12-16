@@ -30,50 +30,47 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
+    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     {
         START_PERF_MEASURE("INIT")
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
-            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
-        if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
-        {
-            _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-                static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-        }
-        else
-        {
-            _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
-        }
+        // compute_kernel_hw_startup configures both unpackers; copy_init then inits a one-tile unpack.
+        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
 
         if constexpr (unpack_to_dest)
         {
             // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
             // bank offset reset to 0 keeps every section at DEST tile 0.
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
+            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape);
         }
         else
         {
-            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
-                bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape, 1 /*num_tiles*/);
         }
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
         // writes before TILE_LOOP. UNPACK is only a dest client on UNP_DEST.
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            if constexpr (unpack_to_dest)
+            if constexpr (unpack_to_dest && sfpu_pass)
             {
                 set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
+            }
+            else if constexpr (unpack_to_dest)
+            {
+                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
             }
             else
             {
@@ -108,13 +105,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t section = 0; section < num_sections; ++section)
                 {
                     const std::uint32_t l1_tile_idx = section * section_tiles;
-                    if constexpr (unpack_to_dest)
+                    // copy_tile unpacks one tile per call.
+                    for (std::uint32_t tile = 0; tile < section_tiles; ++tile)
                     {
-                        _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, section_tiles);
-                    }
-                    else
-                    {
-                        _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx, ckernel::DEFAULT_TENSOR_SHAPE);
+                        if constexpr (unpack_to_dest)
+                        {
+                            _llk_unpack_unary_operand_to_dest_tile_(l1_tile_idx + tile, tile /*dst_tile_idx*/, tensor_shape);
+                        }
+                        else
+                        {
+                            _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx + tile, tensor_shape);
+                        }
                     }
                     if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -136,6 +137,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 #include "sfpu_operations_quasar.h"
 
@@ -149,7 +151,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -158,6 +159,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     const DataFormat src_format     = static_cast<DataFormat>(formats.math);
     const DataFormat sfpu_in_format = static_cast<DataFormat>(formats.sfpu_src);
@@ -167,6 +169,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+
+        // copy_init's datacopy init: the ALU config, then (except for unpack to dest) the datacopy MOP.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
         if constexpr (!unpack_to_dest)
         {
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
@@ -174,8 +180,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
         // the INIT zone before the measured TILE_LOOP.
-        _llk_math_eltwise_sfpu_init_();
-        test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE>();
+        if constexpr (sfpu_pass)
+        {
+            if constexpr (!test_utils::unary_sfpu_init_runs_sfpu_init(SFPU_UNARY_OPERATION))
+            {
+                _llk_math_eltwise_sfpu_init_();
+            }
+            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE>();
+        }
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
         // writes before TILE_LOOP.
@@ -183,7 +195,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             // The dvalid chain must match UNPACK exactly. On the FPU path T1 is
             // both the datacopy producer and the SFPU producer.
-            if constexpr (unpack_to_dest)
+            if constexpr (!sfpu_pass)
+            {
+                // A CLEARDVALID last pulse does not wait on the client's dvalid condition, so an SFPU stage with no
+                // SFPU dest access would run ahead of its producer and deadlock the chain.
+                set_up_zero_dest_dvalid_handshake_for_sfpu();
+                if constexpr (!unpack_to_dest)
+                {
+                    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+                }
+            }
+            else if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
             }
@@ -227,34 +249,37 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                     }
                 }
-                for (std::uint32_t i = 0; i < section_tiles; ++i)
+                if constexpr (sfpu_pass)
                 {
-                    if constexpr (SFPU_UNARY_OPERATION == SfpuType::reshuffle_rows)
+                    for (std::uint32_t i = 0; i < section_tiles; ++i)
                     {
-                        // (input, accumulator) tile pairs; the kernel skips a 16-byte header before the mask.
-                        if (i % 2 == 0)
+                        if constexpr (SFPU_UNARY_OPERATION == SfpuType::reshuffle_rows)
                         {
-                            test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
-                                DST_INDEX + i /*dst_index*/,
-                                sfpu_in_format,
-                                true /*first*/,
-                                5.0f /*fill_const_value*/,
-                                buffer_B[0] - RESHUFFLE_MASK_HEADER_BYTES /*idx_addr*/);
+                            // (input, accumulator) tile pairs; the kernel skips a 16-byte header before the mask.
+                            if (i % 2 == 0)
+                            {
+                                test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
+                                    DST_INDEX + i /*dst_index*/,
+                                    sfpu_in_format,
+                                    true /*first*/,
+                                    5.0f /*fill_const_value*/,
+                                    buffer_B[0] - RESHUFFLE_MASK_HEADER_BYTES /*idx_addr*/);
+                            }
+                        }
+                        else
+                        {
+                            test_utils::call_unary_sfpu_operation_quasar<
+                                SFPU_UNARY_OPERATION,
+                                dest_sync,
+                                is_fp32_dest_acc_en,
+                                APPROX_MODE,
+                                SFPU_TEST_ITERATIONS,
+                                TYPECAST_IN_FORMAT,
+                                TYPECAST_OUT_FORMAT>(DST_INDEX + i, sfpu_in_format);
                         }
                     }
-                    else
-                    {
-                        test_utils::call_unary_sfpu_operation_quasar<
-                            SFPU_UNARY_OPERATION,
-                            dest_sync,
-                            is_fp32_dest_acc_en,
-                            APPROX_MODE,
-                            SFPU_ITERATIONS,
-                            TYPECAST_IN_FORMAT,
-                            TYPECAST_OUT_FORMAT>(DST_INDEX + i, sfpu_in_format);
-                    }
                 }
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && sfpu_pass)
                 {
                     _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
                 }
@@ -285,7 +310,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -293,6 +317,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     {
         START_PERF_MEASURE("INIT")
@@ -308,13 +333,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
             // Declare the same dvalid client chain that UNPACK and MATH use.
-            if constexpr (unpack_to_dest)
+            if constexpr (unpack_to_dest && sfpu_pass)
             {
                 set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
             }
-            else
+            else if constexpr (unpack_to_dest)
+            {
+                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+            }
+            else if constexpr (sfpu_pass)
             {
                 set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+            }
+            else
+            {
+                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
             }
         }
         else
@@ -335,10 +368,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                    // Drain this bank's dest-waited pack before issuing the next.
-                    // Queuing all LOOP_FACTOR packs into one tensix_sync makes the
-                    // TILE_LOOP ZONE_END wall-clock read return 0 on long SFPU ops.
-                    ckernel::wait_pack_idle();
                 }
             }
         }

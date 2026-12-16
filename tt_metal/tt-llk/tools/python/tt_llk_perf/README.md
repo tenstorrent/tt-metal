@@ -24,3 +24,25 @@ Consumers: `tools/tracy/perf_counter_analysis.py` (metal profiler) and
 `setup.py` installs the package; the LLK pytest plugin puts `tools/python` on
 `sys.path`. Adding a counter needs no Python change: the names are parsed from
 the headers. Adding a metric means one formula plus one `METRIC_LABELS` entry.
+
+RISC-V performance monitor: `headers.riscv_event_tables(arch)` and `riscv_select_events(arch, kind, select)` parse
+the `riscv_pmc_*.h` tables (core kinds `baby`, `trisc`, `dm`); `riscv_pmc.py` decodes the profiler markers
+9092 to 9096 into event names; `riscv_metrics.py` derives IPC, stall and per-instruction metrics (kept out of
+`metrics.py`, whose keys are the warehouse metric catalog). Adding an event needs no Python change.
+
+NoC interface counters: `headers.noc_counter_table(arch)` and `noc_selected_counters(arch, group_mask)` parse the
+`noc_counters_*.h` headers (capture order, NoC count, data word bytes, marker ids); `noc_counters.py` decodes the profiler markers
+9100 to 9116 into per-NoC counts; `noc_metrics.py` derives byte and request totals. Adding a counter needs no Python
+change.
+- `dram_counters.py` decodes `dram_traffic.csv` and `dram_idle.csv` of `TT_METAL_PROFILE_DRAM_COUNTERS` into bytes per DRAM tile
+  and per program (`per_program`), subtracting the idle drift model; `headers.dram_counter_table(arch)`,
+  `headers.dram_layout(arch)` and `headers.dram_capture_constants()` parse `dram_counters_*.h`. Reference: `docs/performance_counters/dram_counters.md`.
+- `eth_counters.py` decodes `eth_traffic.csv`, `eth_run.csv` and `eth_idle.csv` of `TT_METAL_PROFILE_ETH_COUNTERS` into wire bytes,
+  resends and drops per ethernet core and per program (`per_program`) or per device run (`per_run`), subtracting the
+  idle rate of the queue registers; `headers.eth_tx_queue_table(arch)`, `eth_rx_queue_table`, `eth_l1_table`,
+  `eth_layout` and `eth_capture_constants` parse `eth_counters_*.h`. Reference: `docs/performance_counters/eth_counters.md`.
+
+NoC router counters: `router_counters.py` decodes the profiler markers into counts per port, or per port and virtual
+channel, and `router_metrics.py` derives the output and input totals; the tables and marker ids come through
+`headers.router_*`. `tile_launch.py` has the launch grouping and pair unpacking common to the tile-wide counter decoders.
+Reference: `docs/performance_counters/router_counters.md`.

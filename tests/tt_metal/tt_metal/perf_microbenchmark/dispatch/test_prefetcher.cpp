@@ -539,8 +539,8 @@ protected:
         cmds.push_back(CommandBuilder::build_dispatch_terminate(metal_ctx));
         cmds.push_back(CommandBuilder::build_prefetch_terminate(metal_ctx));
     }
-    virtual void* get_completion_queue_buffer() { return mgr_->get_completion_queue_ptr(fdcq_->id()); }
-    virtual uint32_t get_completion_queue_buffer_size() { return mgr_->get_completion_queue_size(fdcq_->id()); }
+    virtual void* get_completion_queue_buffer() { return cq_->completion_queue_ptr(); }
+    virtual uint32_t get_completion_queue_buffer_size() { return cq_->completion_queue_size(); }
 
     uint32_t get_page_size() const { return page_size_; }
     uint32_t get_num_pages() const { return num_pages_; }
@@ -764,7 +764,7 @@ private:
         DeviceCommandCalculator exec_buf_calc(metal_ctx);
         exec_buf_calc.add_prefetch_exec_buf();
         uint32_t cmd_size = exec_buf_calc.write_offset_bytes();
-        void* cmd_buffer_base = mgr_->issue_queue_reserve(cmd_size, fdcq_->id());
+        void* cmd_buffer_base = cq_->issue_queue_reserve(cmd_size);
         // Use DeviceCommand helper (HugepageDeviceCommand) to write to the issue queue memory
         HugepageDeviceCommand exec_cmd(metal_ctx, cmd_buffer_base, cmd_size);
         exec_cmd.add_prefetch_exec_buf(
@@ -774,17 +774,17 @@ private:
         device_data.overflow_check(device_);
 
         // Submit and execute commands
-        mgr_->issue_queue_push_back(exec_cmd.write_offset_bytes(), fdcq_->id());
+        cq_->issue_queue_push_back(exec_cmd.write_offset_bytes());
 
         // Write the commands to the device-side fetch queue with STALL FLAG
         bool stall_prefetcher = true;  // true with exec buff execution
         const auto start = std::chrono::steady_clock::now();
-        mgr_->fetch_queue_reserve_back(fdcq_->id());
-        mgr_->fetch_queue_write(cmd_size, fdcq_->id(), stall_prefetcher);
+        cq_->fetch_queue_reserve_back();
+        cq_->fetch_queue_write(cmd_size, stall_prefetcher);
 
         // Wait for completion of the issued commands
         if (wait_for_completion) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(mesh_device_->mesh_command_queue(0));
         } else if (wait_for_host_writes) {
             uint32_t total_expected_cq_payload = device_data.size() * sizeof(uint32_t);
             // For host writes, wait until expected data is written into completion queue by dispatcher
@@ -2094,7 +2094,7 @@ protected:
         device_ = remote_device_;
         // We need access to remote chips issue queue to execute commands like
         // CQ_PREFETCH_CMD_RELAY_LINEAR_H in PREFETCH_H (channel 1 region)
-        mgr_ = &remote_device_->sysmem_manager();
+        cq_ = &host_cq(*remote_device_, fdcq_->id());
 
         // Execution through exec_buf is always disabled for standalone commands like
         // CQ_PREFETCH_CMD_RELAY_LINEAR_H
@@ -2685,6 +2685,108 @@ public:
 // Stresses the prefetcher "issue queue -> device" path by issuing large paged DRAM writes with inline host payload.
 class PrefetcherThroughputTestFixture : public BasePrefetcherTestFixture {};
 
+// Places a relay-inline header so it ends exactly where the exec_buf's first fetch into the cmddat_q ends, which
+// leaves its whole payload in the next fetch: the remaining == 0 wrap in process_exec_buf_relay_inline_cmd and
+// process_exec_buf_relay_inline_noflush_cmd. Host commands are PCIe-aligned and a header is 16 B, so a header never
+// ends on the (aligned) fetch boundary by itself: the filler before it strides past its own end to put the header
+// there, and the command after it strides 16 B further to realign the stream. The watcher flags a zero-length NOC
+// write as a sanitize error, so the fixture turns it on.
+class PrefetcherExecBufRelayInlineAtFetchEndTestFixture : public BasePrefetcherTestFixture {
+protected:
+    void SetUp() override {
+        watcher_previous_enabled_ = MetalContext::instance().rtoptions().get_watcher_enabled();
+        MetalContext::instance().rtoptions().set_watcher_enabled(true);
+        BasePrefetcherTestFixture::SetUp();
+    }
+
+    void TearDown() override {
+        BasePrefetcherTestFixture::TearDown();
+        MetalContext::instance().rtoptions().set_watcher_enabled(watcher_previous_enabled_);
+    }
+
+    void run_relay_inline_header_at_fetch_end_test(bool noflush) {
+        TT_FATAL(use_exec_buf_, "The relay-inline fetch-end test requires use_exec_buf=true");
+        constexpr uint32_t initial_exec_buf_fetch_bytes = 16 * 1024;  // INITIAL_FETCH_SIZE in cq_prefetch.cpp
+        constexpr uint32_t boundary_payload_bytes = 64;
+
+        const CoreCoord first_worker = this->worker_start();
+        const CoreRange worker_range = this->worker_range(first_worker, /*multi_core=*/false);
+        const uint32_t l1_base = device_->allocator_impl()->get_base_allocator_addr(HalMemType::L1);
+        const CoreCoord first_virt_worker = device_->virtual_core_from_logical_core(first_worker, CoreType::WORKER);
+        const uint32_t noc_xy = device_->get_noc_unicast_encoding(k_dispatch_downstream_noc, first_virt_worker);
+        Common::DeviceData device_data(
+            device_, worker_range, l1_base, dram_base_, nullptr, false, get_dram_data_size_words(), cfg_);
+        auto& metal_ctx = MetalContext::instance(extract_context_id(device_));
+
+        auto linear_write = [&](uint32_t size_bytes) {
+            const std::vector<uint32_t> payload = payload_generator_->generate_payload(size_bytes);
+            const uint32_t addr = device_data.get_result_data_addr(first_worker, 0);
+            Common::DeviceDataUpdater::update_linear_write(payload, device_data, worker_range, /*is_mcast=*/false);
+            return Common::CommandBuilder::build_linear_write_command<true, true>(
+                metal_ctx, payload, worker_range, /*is_mcast=*/false, noc_xy, addr, size_bytes);
+        };
+        // Appends cmd to the stream; extra_stride > 0 moves the next command that many bytes past cmd's end.
+        std::vector<uint8_t> stream;
+        auto append = [&](const HostMemDeviceCommand& cmd, uint32_t extra_stride) {
+            const size_t start = stream.size();
+            const auto* bytes = static_cast<const uint8_t*>(cmd.data());
+            stream.insert(stream.end(), bytes, bytes + cmd.size_bytes());
+            if (extra_stride > 0) {
+                auto* prefetch_cmd = reinterpret_cast<CQPrefetchCmd*>(stream.data() + start);
+                TT_FATAL(
+                    prefetch_cmd->base.cmd_id == CQ_PREFETCH_CMD_RELAY_INLINE, "Only a RELAY_INLINE is re-strided");
+                prefetch_cmd->relay_inline.stride += extra_stride;
+                stream.resize(stream.size() + extra_stride, 0);
+            }
+        };
+
+        // Filler: a PCIe-aligned linear write that ends one PCIe alignment before the fetch end, re-strided so the
+        // next header starts sizeof(CQPrefetchCmd) bytes before it.
+        const uint32_t filler_bytes = initial_exec_buf_fetch_bytes - host_alignment_;
+        HostMemDeviceCommand filler = linear_write(filler_bytes - sizeof(CQPrefetchCmd) - sizeof(CQDispatchCmdLarge));
+        TT_FATAL(
+            filler.size_bytes() == filler_bytes, "Filler is {} B, expected {} B", filler.size_bytes(), filler_bytes);
+        append(filler, host_alignment_ - sizeof(CQPrefetchCmd));
+        TT_FATAL(
+            stream.size() + sizeof(CQPrefetchCmd) == initial_exec_buf_fetch_bytes, "Header does not end at fetch end");
+        const size_t boundary_offset = stream.size();
+
+        if (noflush) {
+            // RELAY_INLINE_NOFLUSH sends the write header (all in the next fetch); RELAY_PAGED sends a DRAM page.
+            const uint32_t page_size = get_page_size();
+            const uint32_t addr = device_data.get_result_data_addr(first_worker, 0);
+            HostMemDeviceCommand cmd = CommandBuilder::build_prefetch_relay_paged<false, false>(
+                metal_ctx, noc_xy, addr, /*start_page=*/0, dram_base_, page_size, /*pages_in_chunk=*/1);
+            const auto dram_channel = device_->allocator_impl()->get_dram_channel_from_bank_id(/*bank_id=*/0);
+            const CoreCoord bank_core = device_->logical_core_from_dram_channel(dram_channel);
+            DeviceDataUpdater::update_paged_dram_read(
+                worker_range, device_data, bank_core, /*bank_id=*/0, /*bank_offset=*/0, page_size / sizeof(uint32_t));
+            append(cmd, 0);
+        } else {
+            append(linear_write(boundary_payload_bytes), 0);
+        }
+        const auto* boundary_cmd = reinterpret_cast<const CQPrefetchCmd*>(stream.data() + boundary_offset);
+        TT_FATAL(
+            boundary_cmd->base.cmd_id ==
+                (noflush ? CQ_PREFETCH_CMD_RELAY_INLINE_NOFLUSH : CQ_PREFETCH_CMD_RELAY_INLINE),
+            "Unexpected command {} at the fetch end",
+            static_cast<uint32_t>(boundary_cmd->base.cmd_id));
+
+        // Realign the rest of the stream (exec_buf wait and end) to the PCIe alignment.
+        append(linear_write(l1_alignment_), sizeof(CQPrefetchCmd));
+        TT_FATAL(stream.size() % host_alignment_ == 0, "Stream of {} B is not PCIe-aligned", stream.size());
+
+        HostMemDeviceCommand stream_cmd(metal_ctx, stream.size());
+        stream_cmd.add_data(stream.data(), stream.size(), stream.size());
+        std::vector<HostMemDeviceCommand> commands;
+        commands.push_back(std::move(stream_cmd));
+        execute_generated_commands(commands, device_data, worker_range.size(), /*num_iterations=*/1);
+    }
+
+private:
+    bool watcher_previous_enabled_{};
+};
+
 // Slow Dispatch Prefetcher Tests
 // Validates cq_prefetch.cpp (IS_D_VARIANT=1) in isolation without FD infrastructure.
 // Two modes via PagedReadParams::use_exec_buf:
@@ -3155,7 +3257,7 @@ public:
     // survives validation, and the completion region the dispatcher actually writes into.
     void dirty_host_completion_buffer(void* completion_queue_buffer, uint32_t size_bytes) override {
         PrefetcherHostTestFixture::dirty_host_completion_buffer(completion_queue_buffer, size_bytes);
-        if (mgr_->is_dram_backed()) {
+        if (cq_backing(*device_).is_dram_backed()) {
             std::vector<uint32_t> dirty(size_bytes / sizeof(uint32_t), HOST_DATA_DIRTY_PATTERN);
             tt::tt_metal::MetalContext::instance().get_cluster().write_dram_vec(
                 dirty.data(), size_bytes, this->device_->id(), completion_dram_channel(), completion_dram_addr());
@@ -3169,15 +3271,14 @@ public:
     // tail + head ring segments into one contiguous staging span. Padding past the written span keeps
     // its dirty fill.
     void refresh_completion_data() override {
-        const uint8_t cq_id = fdcq_->id();
         std::atomic<bool> exit_condition{false};
         const auto [write_ptr_16B, write_toggle] =
-            Common::split_ptr_toggle(mgr_->completion_queue_wait_front(cq_id, exit_condition));
+            Common::split_ptr_toggle(cq_->completion_queue_wait_front(exit_condition));
         const uint32_t write_ptr_bytes = write_ptr_16B << 4;
-        const uint32_t read_ptr_bytes = mgr_->get_completion_queue_read_ptr(cq_id);
-        const uint32_t read_toggle = mgr_->get_completion_queue_read_toggle(cq_id);
-        const uint32_t completion_base = mgr_->get_issue_queue_limit(cq_id);
-        const uint32_t completion_limit = mgr_->get_completion_queue_limit(cq_id);
+        const uint32_t read_ptr_bytes = cq_->completion_queue_read_ptr();
+        const uint32_t read_toggle = cq_->completion_queue_read_toggle();
+        const uint32_t completion_base = cq_->issue_queue_limit();
+        const uint32_t completion_limit = cq_->completion_queue_limit();
         uint32_t bytes_written = 0;
         if (write_toggle == read_toggle) {
             if (write_ptr_bytes > read_ptr_bytes) {
@@ -3207,7 +3308,7 @@ public:
 private:
     // Copy dst.size() bytes out of the completion region, starting region_offset bytes past its base.
     void read_completion_region(uint32_t region_offset, std::span<uint8_t> dst) {
-        if (mgr_->is_dram_backed()) {
+        if (cq_backing(*device_).is_dram_backed()) {
             tt::tt_metal::slow_dispatch::ReadFromDeviceDRAMChannel(
                 *this->device_, completion_dram_channel(), completion_dram_addr() + region_offset, dst);
             return;
@@ -3218,19 +3319,17 @@ private:
     // Host address of the completion region base. Only call this when the CQ is host-backed: the
     // DRAM-backed form of get_completion_queue_ptr mirrors the whole region through DRAM on every call,
     // which this fixture avoids by reading back only the written span.
-    uint8_t* completion_region_host_ptr() const {
-        return static_cast<uint8_t*>(mgr_->get_completion_queue_ptr(fdcq_->id()));
-    }
+    uint8_t* completion_region_host_ptr() const { return static_cast<uint8_t*>(cq_->completion_queue_ptr()); }
 
-    // DRAM address of the completion region base, matching SystemMemoryManager::get_completion_queue_ptr.
+    // DRAM address of the completion region base.
     uint32_t completion_dram_addr() const {
         const uint8_t cq_id = fdcq_->id();
-        const SystemMemoryCQInterface& cq_iface = mgr_->get_cq_interfaces()[cq_id];
-        return mgr_->get_dram_region_base_addr() + tt::tt_metal::get_relative_cq_offset(cq_id, mgr_->get_cq_size()) +
-               cq_iface.cq_start + cq_iface.command_issue_region_size;
+        const SystemMemoryCQInterface& cq_iface = cq_->cq_interface();
+        return cq_backing(*device_).cq_base_addr(cq_id, /*channel=*/0) + cq_iface.cq_start +
+               cq_iface.command_issue_region_size;
     }
     int completion_dram_channel() const {
-        return this->device_->allocator_impl()->get_dram_channel_from_bank_id(mgr_->get_dram_region_bank_id());
+        return this->device_->allocator_impl()->get_dram_channel_from_bank_id(CqBacking::kDramBankId);
     }
 
     std::vector<uint8_t> quasar_completion_buf_;
@@ -3497,7 +3596,6 @@ protected:
         TT_FATAL(!use_exec_buf_, "Issue queue wrap stress test must submit commands directly to the issue queue");
 
         constexpr uint32_t transfer_size_bytes = 16384;
-        const uint8_t cq_id = fdcq_->id();
         const CoreCoord first_worker = this->worker_start();
         const CoreRange worker_range = this->worker_range(first_worker, /*multi_core=*/false);
         const uint32_t l1_base = device_->allocator_impl()->get_base_allocator_addr(HalMemType::L1);
@@ -3513,10 +3611,10 @@ protected:
         DeviceCommandCalculator barrier_calc(metal_ctx);
         barrier_calc.add_dispatch_wait();
         const uint32_t barrier_bytes = barrier_calc.write_offset_bytes();
-        const uint32_t issue_alignment = mgr_->is_dram_backed()
+        const uint32_t issue_alignment = cq_backing(*device_).is_dram_backed()
                                              ? MetalContext::instance().hal().get_alignment(HalMemType::DRAM)
                                              : MetalContext::instance().hal().get_alignment(HalMemType::HOST);
-        const uint32_t issue_limit = mgr_->get_issue_queue_limit(cq_id);
+        const uint32_t issue_limit = cq_->issue_queue_limit();
 
         // Deterministic prefix / post-wrap payloads. Every write targets the same L1 address, so replaying
         // them is idempotent and only the surviving last write has to be validated.
@@ -3544,7 +3642,7 @@ protected:
         // boundary, then submits one command that has to wrap - i.e. exactly one ring wrap per iteration.
         const uint32_t num_iterations = get_num_iterations();
         for (uint32_t iter = 0; iter < num_iterations; ++iter) {
-            const uint32_t write_ptr = mgr_->get_issue_queue_write_ptr(cq_id);
+            const uint32_t write_ptr = cq_->issue_queue_write_ptr();
             TT_FATAL(write_ptr < issue_limit, "Issue queue write pointer must be below its limit");
             const uint32_t tail_bytes = issue_limit - write_ptr;
 
@@ -3564,7 +3662,7 @@ protected:
                 tail_bytes,
                 prefix_cmd_bytes);
 
-            const bool toggle_before = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const bool toggle_before = cq_->cq_interface().issue_fifo_wr_toggle;
             execute_generated_commands(
                 {make_command(prefix_payload, write_addr)},
                 device_data,
@@ -3572,8 +3670,8 @@ protected:
                 prefix_iterations,
                 /*wait_for_completion=*/false);
 
-            const uint32_t pre_wrap_write_ptr = mgr_->get_issue_queue_write_ptr(cq_id);
-            const bool pre_wrap_toggle = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const uint32_t pre_wrap_write_ptr = cq_->issue_queue_write_ptr();
+            const bool pre_wrap_toggle = cq_->cq_interface().issue_fifo_wr_toggle;
             TT_FATAL(pre_wrap_toggle == toggle_before, "Issue queue wrapped while filling the deterministic prefix");
 
             execute_generated_commands(
@@ -3583,8 +3681,8 @@ protected:
                 1,
                 /*wait_for_completion=*/true);
 
-            const uint32_t post_wrap_write_ptr = mgr_->get_issue_queue_write_ptr(cq_id);
-            const bool post_wrap_toggle = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const uint32_t post_wrap_write_ptr = cq_->issue_queue_write_ptr();
+            const bool post_wrap_toggle = cq_->cq_interface().issue_fifo_wr_toggle;
             EXPECT_NE(post_wrap_toggle, pre_wrap_toggle);
             EXPECT_LT(post_wrap_write_ptr, pre_wrap_write_ptr);
         }
@@ -3601,17 +3699,16 @@ protected:
     void run_completion_queue_wrap_stress_test() {
         TT_FATAL(!use_exec_buf_, "Completion queue wrap stress test must submit commands directly to the issue queue");
 
-        const uint8_t cq_id = fdcq_->id();
         const uint32_t completion_queue_size = get_completion_queue_buffer_size();
         constexpr uint32_t completion_page_size = DispatchSettings::TRANSFER_PAGE_SIZE;
         const uint32_t total_pages = completion_queue_size / completion_page_size;
-        const uint32_t completion_base = mgr_->get_issue_queue_limit(cq_id);
-        const uint32_t completion_limit = mgr_->get_completion_queue_limit(cq_id);
+        const uint32_t completion_base = cq_->issue_queue_limit();
+        const uint32_t completion_limit = cq_->completion_queue_limit();
         // The iteration bookkeeping assumes the completion ring starts drained at its base.
         TT_FATAL(
-            mgr_->get_completion_queue_read_ptr(cq_id) == completion_base,
+            cq_->completion_queue_read_ptr() == completion_base,
             "Completion queue wrap stress test expects the ring to start empty at its base (read ptr {}, base {})",
-            mgr_->get_completion_queue_read_ptr(cq_id),
+            cq_->completion_queue_read_ptr(),
             completion_base);
 
         const CoreCoord first_worker = this->worker_start();
@@ -3633,10 +3730,10 @@ protected:
         // from-the-base chunk to drain the ring exactly.
         const auto drain_completion_pages = [&](uint32_t pages) {
             while (pages > 0) {
-                const uint32_t read_ptr = mgr_->get_completion_queue_read_ptr(cq_id);
+                const uint32_t read_ptr = cq_->completion_queue_read_ptr();
                 const uint32_t pages_to_limit = (completion_limit - read_ptr) / completion_page_size;
                 const uint32_t chunk = std::min(pages, pages_to_limit);
-                mgr_->completion_queue_pop_front(chunk, cq_id);
+                cq_->completion_queue_pop_front(chunk);
                 pages -= chunk;
             }
         };
@@ -3680,7 +3777,7 @@ protected:
                 /*num_iterations=*/1,
                 /*wait_for_completion=*/false,
                 /*wait_for_host_writes=*/true);
-            const uint32_t pre_wrap_ptr_and_toggle = mgr_->completion_queue_wait_front(cq_id, exit_condition);
+            const uint32_t pre_wrap_ptr_and_toggle = cq_->completion_queue_wait_front(exit_condition);
             drain_completion_pages(fill_pages);
 
             // Phase 2: a single write whose padded footprint spans the region end, forcing the device
@@ -3718,7 +3815,7 @@ protected:
                 /*num_iterations=*/1,
                 /*wait_for_completion=*/false,
                 /*wait_for_host_writes=*/true);
-            const uint32_t post_wrap_ptr_and_toggle = mgr_->completion_queue_wait_front(cq_id, exit_condition);
+            const uint32_t post_wrap_ptr_and_toggle = cq_->completion_queue_wait_front(exit_condition);
             const auto pre_wrap = Common::split_ptr_toggle(pre_wrap_ptr_and_toggle);
             const auto post_wrap = Common::split_ptr_toggle(post_wrap_ptr_and_toggle);
             EXPECT_NE(pre_wrap.toggle, post_wrap.toggle);
@@ -4032,7 +4129,7 @@ TEST_P(PrefetcherThroughputTestFixture, HostToDRAMPagedWriteThroughput) {
     const uint64_t total_cmd_bytes =
         (static_cast<uint64_t>(num_iterations) * per_iter_total) + barrier_calc.write_offset_bytes();
 
-    void* cmd_buffer_base = mgr_->issue_queue_reserve(total_cmd_bytes, fdcq_->id());
+    void* cmd_buffer_base = cq_->issue_queue_reserve(total_cmd_bytes);
     HugepageDeviceCommand dc(metal_ctx, cmd_buffer_base, total_cmd_bytes);
 
     std::vector<uint32_t> entry_sizes;
@@ -4054,14 +4151,14 @@ TEST_P(PrefetcherThroughputTestFixture, HostToDRAMPagedWriteThroughput) {
     device_data.overflow_check(device_);
 
     // Submit and execute commands
-    mgr_->issue_queue_push_back(dc.write_offset_bytes(), fdcq_->id());
+    cq_->issue_queue_push_back(dc.write_offset_bytes());
 
     const auto start = std::chrono::steady_clock::now();
     for (const uint32_t sz : entry_sizes) {
-        mgr_->fetch_queue_reserve_back(fdcq_->id());
-        mgr_->fetch_queue_write(sz, fdcq_->id());
+        cq_->fetch_queue_reserve_back();
+        cq_->fetch_queue_write(sz, /*stall_prefetcher=*/false);
     }
-    distributed::Finish(mesh_device_->mesh_command_queue());
+    distributed::Finish(mesh_device_->mesh_command_queue(0));
     const auto end = std::chrono::steady_clock::now();
 
     const std::chrono::duration<double> elapsed = end - start;
@@ -4094,6 +4191,19 @@ TEST_P(PrefetcherThroughputTestFixture, HostToDRAMPagedWriteThroughput) {
             EXPECT_GE(cmd_stream_bw_gib_s, min_bw) << "Command-stream throughput regression";
         }
     }
+}
+
+TEST_P(PrefetcherExecBufRelayInlineAtFetchEndTestFixture, RelayInlineHeaderAtFetchEnd) {
+    log_info(
+        tt::LogTest, "PrefetcherExecBufRelayInlineAtFetchEndTestFixture - RelayInlineHeaderAtFetchEnd - Test Start");
+    run_relay_inline_header_at_fetch_end_test(/*noflush=*/false);
+}
+
+TEST_P(PrefetcherExecBufRelayInlineAtFetchEndTestFixture, RelayInlineNoflushHeaderAtFetchEnd) {
+    log_info(
+        tt::LogTest,
+        "PrefetcherExecBufRelayInlineAtFetchEndTestFixture - RelayInlineNoflushHeaderAtFetchEnd - Test Start");
+    run_relay_inline_header_at_fetch_end_test(/*noflush=*/true);
 }
 
 // Quasar simulator FD tests — the default FD fixtures skip on Quasar simulator and these skip on WH/BH.
@@ -4491,6 +4601,17 @@ INSTANTIATE_TEST_SUITE_P(
             DEFAULT_ITERATIONS,
             DEVICE_DATA_SIZE_LARGE / sizeof(uint32_t),  // 20MB in words
             false}),
+    [](const testing::TestParamInfo<PagedReadParams>& info) {
+        return std::to_string(info.param.page_size) + "B_" + std::to_string(info.param.num_pages) + "pages_" +
+               std::to_string(info.param.num_iterations) + "iter_" + std::to_string(info.param.dram_data_size_words) +
+               "words_" + (info.param.use_exec_buf ? "use_exec_buf_enabled" : "use_exec_buf_disabled");
+    });
+
+// PrefetcherExecBufRelayInlineAtFetchEndTestFixture tests - exec buf only, one DRAM page of source data
+INSTANTIATE_TEST_SUITE_P(
+    PrefetcherTests,
+    PrefetcherExecBufRelayInlineAtFetchEndTestFixture,
+    ::testing::Values(PagedReadParams{DRAM_PAGE_SIZE_DEFAULT, 1, 1, DRAM_PAGE_SIZE_DEFAULT / sizeof(uint32_t), true}),
     [](const testing::TestParamInfo<PagedReadParams>& info) {
         return std::to_string(info.param.page_size) + "B_" + std::to_string(info.param.num_pages) + "pages_" +
                std::to_string(info.param.num_iterations) + "iter_" + std::to_string(info.param.dram_data_size_words) +

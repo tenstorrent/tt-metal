@@ -6,6 +6,7 @@
 
 #include "eth_chan_noc_mapping.h"
 #include "internal/ethernet/tunneling.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_context_switch.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "internal/dataflow/dataflow_api_addrgen.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
@@ -84,7 +85,7 @@ __attribute__((optimize("Os"))) inline void wait_for_notification(
         // context switch while waiting to allow slow dispatch traffic to go through
 
 #if (defined(COMPILE_FOR_AERISC) && (PHYSICAL_AERISC_ID == 0)) || !defined(ARCH_BLACKHOLE)
-        run_routing();
+        fabric_run_routing();
 #endif
     }
 }

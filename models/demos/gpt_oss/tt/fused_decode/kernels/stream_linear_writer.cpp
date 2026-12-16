@@ -133,8 +133,9 @@ void kernel_main() {
     const auto s_sin = TensorAccessor(sin_args, get_arg_val<uint32_t>(7), 2048);
     const auto s_pos = TensorAccessor(pos_args, get_arg_val<uint32_t>(8), 64);
     const auto s_pt = TensorAccessor(pt_args, get_arg_val<uint32_t>(9), 64);
-    const auto s_kc = TensorAccessor(kc_args, get_arg_val<uint32_t>(10), kv_tile_bytes);
-    const auto s_vc = TensorAccessor(vc_args, get_arg_val<uint32_t>(11), kv_tile_bytes);
+    constexpr uint32_t kvc_tile_bytes = kv_tile_bytes;  // K / V cache tiles: BFP8_b, like the rotation tiles
+    const auto s_kc = TensorAccessor(kc_args, get_arg_val<uint32_t>(10), kvc_tile_bytes);
+    const auto s_vc = TensorAccessor(vc_args, get_arg_val<uint32_t>(11), kvc_tile_bytes);
     // Output column of weight slot c (runtime args 12..: the slot order of fused_decode/stream.py qkv_column_order).
     auto slot_column = [](uint32_t c) -> uint32_t { return get_arg_val<uint32_t>(12 + c); };
 #endif
@@ -169,10 +170,12 @@ void kernel_main() {
     // Before the activation (none of this depends on it, and a fused boundary is still running): RoPE inputs for
     // compute: [I, T] and the position's cos / sin rows (row 0 of the first user's [32, head_dim] shard: 16 values in
     // face 0, 16 in face 1 of each 32-wide tile).
-    cb_reserve_back(cb_rot, 2);
+    constexpr uint32_t rot_tiles = 2;  // [I, T]
+    cb_reserve_back(cb_rot, rot_tiles);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
-    noc_async_read(s_rot.get_noc_addr(0), rot_l1, kv_tile_bytes);
-    noc_async_read(s_rot.get_noc_addr(1), rot_l1 + kv_tile_bytes, kv_tile_bytes);
+    for (uint32_t i = 0; i < rot_tiles; ++i) {
+        noc_async_read(s_rot.get_noc_addr(i), rot_l1 + i * kv_tile_bytes, kv_tile_bytes);
+    }
     cb_reserve_back(cb_cs, 2 * head_tiles);
     const uint32_t cs_l1 = get_write_ptr(cb_cs);
     for (uint32_t t = 0; t < head_tiles; ++t) {
@@ -210,12 +213,12 @@ void kernel_main() {
     for (uint32_t c = 0; c < cols; ++c) {
         const uint32_t n = slot_column(c);
         if (n >= q_cols && n < n_tiles) {
-            noc_async_read(kv_cache_addr(n), kv_l1 + (1 + c) * kv_tile_bytes, kv_tile_bytes);
+            noc_async_read(kv_cache_addr(n), kv_l1 + (1 + c) * kvc_tile_bytes, kvc_tile_bytes);
         }
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
-    cb_push_back(cb_rot, 2);
+    cb_push_back(cb_rot, rot_tiles);
     cb_push_back(cb_cs, 2 * head_tiles);
 #elif defined(QKV_ROPE_KV)
     // rows token rows at positions pos[0..rows) (consecutive, one user: DFlash verify). cos / sin: row-major tables,
@@ -228,10 +231,12 @@ void kernel_main() {
     constexpr uint32_t off_cs = 192;  // [pos page | page-table chunk 0 | chunk 1 | cos rows | sin rows]
     static_assert(off_cs + 2 * rows * rope_row <= scr_pages * kv_tile_bytes, "rope scratch");
     static_assert(rows <= 32 && rows <= block_size, "rows span at most two 32-row cache tiles");
-    cb_reserve_back(cb_rot, 2);
+    constexpr uint32_t rot_tiles = 2;  // [I, T]
+    cb_reserve_back(cb_rot, rot_tiles);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
-    noc_async_read(s_rot.get_noc_addr(0), rot_l1, kv_tile_bytes);
-    noc_async_read(s_rot.get_noc_addr(1), rot_l1 + kv_tile_bytes, kv_tile_bytes);
+    for (uint32_t i = 0; i < rot_tiles; ++i) {
+        noc_async_read(s_rot.get_noc_addr(i), rot_l1 + i * kv_tile_bytes, kv_tile_bytes);
+    }
     cb_reserve_back(cb_kv, scr_pages + 2 * cols);
     const uint32_t kv_l1 = get_write_ptr(cb_kv);
     noc_async_read(s_pos.get_noc_addr(0), kv_l1, 64);
@@ -292,7 +297,7 @@ void kernel_main() {
     };
     noc_async_read_barrier();
     invalidate_l1_cache();
-    cb_push_back(cb_rot, 2);
+    cb_push_back(cb_rot, rot_tiles);
     cb_push_back(cb_cs, 2 * head_tiles);
     // this core's K / V cache tiles (read-modify-write of the block rows): issued once x is in (below), they are
     // first needed when the first K / V column comes out
@@ -333,18 +338,19 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     constexpr uint32_t gather_pages = x_pages > 0 ? x_pages : 1;
+    constexpr uint32_t x_src_bytes = kx * tiny_bytes;
     if constexpr (x_pages == 0) {
         // page by page: x may be sharded over the boundary helpers (fused_decode/boundary.py)
 #ifdef BND_PH
         // sharded over the helpers, BND_PH pages each and contiguous in a helper's L1: one read per helper (the
         // sharded accessor's per-page address math made the 23 page reads take ~2 us)
-        for (uint32_t off = 0; off < kx * tiny_bytes; off += BND_PH * 2048) {
-            const uint32_t n = kx * tiny_bytes - off < BND_PH * 2048 ? kx * tiny_bytes - off : BND_PH * 2048;
+        for (uint32_t off = 0; off < x_src_bytes; off += BND_PH * 2048) {
+            const uint32_t n = x_src_bytes - off < BND_PH * 2048 ? x_src_bytes - off : BND_PH * 2048;
             noc_async_read(s_x.get_noc_addr(off / 2048), x_l1 + off, n);
         }
 #else
-        for (uint32_t p = 0; p * 2048 < kx * tiny_bytes; ++p) {
-            const uint32_t n = kx * tiny_bytes - p * 2048 < 2048 ? kx * tiny_bytes - p * 2048 : 2048;
+        for (uint32_t p = 0; p * 2048 < x_src_bytes; ++p) {
+            const uint32_t n = x_src_bytes - p * 2048 < 2048 ? x_src_bytes - p * 2048 : 2048;
             noc_async_read(s_x.get_noc_addr(p), x_l1 + p * 2048, n);
         }
 #endif
@@ -455,9 +461,18 @@ void kernel_main() {
         if (n < n_tiles) {
             const uint32_t src = get_read_ptr(cb_out);
             if constexpr (out_mode == 4 && rows == 1) {
+#ifdef ROUTER_FAST_TOPK
+                // DECODE_ROUTER_FAST_TOPK (fused_decode/config.py, on in the release settings): one-pass top-4, same
+                // bytes
+                invalidate_l1_cache();  // src was written by the packer
+                router_topk::topk_softmax_fast<q_cols, k_cols>(
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src),
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(exp_chunks));
+#else
                 router_topk::topk_softmax<q_cols, k_cols>(
                     reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src),
                     reinterpret_cast<volatile tt_l1_ptr uint16_t*>(exp_chunks));
+#endif
                 noc_async_write(exp_chunks, s_out.get_noc_addr(0), chunk);
                 noc_async_write(exp_chunks + chunk, s_k.get_noc_addr(0), chunk);
             } else if constexpr (out_mode == 4) {
@@ -481,8 +496,21 @@ void kernel_main() {
                     noc_semaphore_wait_min(split, 1);
                     invalidate_l1_cache();
                     uint32_t slot[32];
+#ifdef MOE_EXACT_TOP1
+                    // exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): per row, as one-user decode, the top-1
+                    // expert (ids[r * topk]) exact and the others GPTQ-rounded (router_topk::union_ids_exact: an
+                    // expert that is one row's top-1 and another row's rank 2..4 gets an exact and a rounded entry).
+                    // Word 31 of the union buffer = the exact entries; the gate|up / down cores read their exact
+                    // MXFP4 split parts, the others the GPTQ-rounded part.
+                    uint32_t slot_r[32];
+                    uint32_t xmask = 0;
+                    const uint32_t u = router_topk::union_ids_exact<q_cols, rows>(
+                        ids, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks), slot, slot_r, xmask);
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31] = xmask;
+#else
                     const uint32_t u = router_topk::union_ids<q_cols, rows>(
                         ids, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks), slot);
+#endif
                     noc_async_write(exp_chunks, s_out.get_noc_addr(0), 128);
                     volatile tt_l1_ptr uint32_t* ctr =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(5));
@@ -500,8 +528,13 @@ void kernel_main() {
                     router_topk::rows_softmax<q_cols>(0, rows / 2, keys, wq);
                     noc_semaphore_wait_min(split, 2);
                     invalidate_l1_cache();
+#ifdef MOE_EXACT_TOP1
+                    router_topk::union_weights_exact<q_cols, rows>(
+                        u, slot, slot_r, ids, wq, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128));
+#else
                     router_topk::union_weights<q_cols, rows>(
                         u, slot, ids, wq, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128));
+#endif
                     noc_async_write(exp_chunks + 128, s_k.get_noc_addr(0), 64 * rows);
                     noc_async_write_barrier();
                     for (uint32_t i = 0; i < n_rel; ++i) {
@@ -602,10 +635,10 @@ void kernel_main() {
 #if defined(QKV_ROPE_KV) && ROWS == 1
             else if (n >= q_cols) {
                 // K (rotated) / V row -> row r of its prefetched paged cache tile, written back.
-                const uint32_t tile_l1 = kv_l1 + (1 + c) * kv_tile_bytes;
+                const uint32_t tile_l1 = kv_l1 + (1 + c) * kvc_tile_bytes;
                 invalidate_l1_cache();  // src was written by the packer
                 bfp8_write_row(tile_l1, src, src + 32, r % 32);
-                noc_async_write(tile_l1, kv_cache_addr(n), kv_tile_bytes);
+                noc_async_write(tile_l1, kv_cache_addr(n), kvc_tile_bytes);
             }
 #elif defined(QKV_ROPE_KV)
             else if (n >= q_cols) {
@@ -753,7 +786,25 @@ void kernel_main() {
                     cnt[i] += wts[r * 32 + i] != 0 ? 1 : 0;
                 }
             }
+#ifdef MOE_EXACT_TOP1
+            // exact top-1 layers: rank by the rows whose top-1 the expert is first, then by all rows (an exact expert
+            // reads 1.55x the bytes of a rounded one, so its prefetch saves the most; measured 0.08 ms per round over
+            // ranking by all rows alone at P = 2, dflash/moe_fused.py SPLIT_PRED_P)
+            {
+                volatile tt_l1_ptr uint32_t* top_ids =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128 + 64 * rows + 128);
+                const uint32_t xm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31];
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t id = top_ids[r * q_cols];
+                    for (uint32_t i = 0; i < u; ++i) {
+                        // (on the expert's exact entry: router_topk::union_ids_exact may also give it a rounded one)
+                        cnt[i] += uni[1 + i] == id && ((xm >> i) & 1) ? 64 : 0;
+                    }
+                }
+            }
+#endif
             uint32_t pick[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            uint32_t pick_slot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             for (uint32_t k = 0; k < MOE_PRED && k < u; ++k) {
                 uint32_t best = 32;
                 for (uint32_t i = 0; i < u; ++i) {
@@ -766,6 +817,7 @@ void kernel_main() {
                     }
                 }
                 pick[k] = uni[1 + best];
+                pick_slot[k] = best;
             }
             const uint32_t pred_addr = get_arg_val<uint32_t>(7 + 2 * n);
             noc_semaphore_wait(
@@ -775,6 +827,13 @@ void kernel_main() {
             for (uint32_t k = 0; k < 8; ++k) {
                 pr[k] = pick[k];
             }
+#ifdef MOE_EXACT_TOP1
+            // bit 16: the prediction is some row's top-1 here (cnt >= 64): prefetch its exact parts, else its rounded
+            // part (moe_order::make_order_split)
+            for (uint32_t k = 0; k < MOE_PRED && k < u; ++k) {
+                pr[k] = pick[k] | (cnt[pick_slot[k]] >= 64 ? 0x10000u : 0u);
+            }
+#endif
         }
 #endif
     }

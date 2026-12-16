@@ -67,6 +67,15 @@ pytest models/demos/vision/detection/rtdetr/tests/latency.py::test_rtdetr_v2_bat
 - [VALIDATION.md](VALIDATION.md) records P100a PCC, latency and detection
   agreement, with its base commit.
 
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
+| Peak DRAM | 281.5 MiB, one 1x3x640x640 image |
+| Layers | full depth: the 2 cores run the whole model, `RTDETR_NUM_LAYERS` is not needed |
+
 ## Testing
 
 - Use the following command to run every PCC test:

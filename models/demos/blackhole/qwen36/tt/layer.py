@@ -10,6 +10,7 @@ import ttnn
 from models.common.rmsnorm import RMSNorm
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention import AttentionConfig, Qwen36GatedAttention
+from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
 from models.demos.blackhole.qwen36.tt.gdn import GDNConfig, Qwen36GatedDeltaNet
 from models.demos.blackhole.qwen36.tt.mlp import Qwen36MLP
 from models.demos.blackhole.qwen36.utils.substate import substate
@@ -20,8 +21,10 @@ class _FusedDistRMSNorm(RMSNorm):
     """RMSNorm whose PREFILL distributed path is the single fused dit_fused_distributed_rmsnorm op
     (args.prefill_fused_dist_norm, see tpc.fused_distributed_rmsnorm). Decode keeps the replicated-weight rms_norm."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, out_dtype=None, compute_cfg=None, **kwargs):
         super().__init__(**kwargs)
+        self.out_dtype = out_dtype  # None = the input's dtype
+        self.compute_cfg = compute_cfg  # None = the caller's
         # The fused op wants gamma TILE [1,1,dim] sharded on dim 2 (weight_distributed is ROW_MAJOR [1,1,dim/32,32]).
         dim, device, cache = kwargs["dim"], kwargs["device"], kwargs.get("weight_cache_path")
         name = f"{kwargs['state_dict_prefix']}{kwargs['weight_key']}.weight"
@@ -50,7 +53,14 @@ class _FusedDistRMSNorm(RMSNorm):
         shape = tuple(inp.shape)
         x = inp if len(shape) == 4 else ttnn.reshape(inp, (1,) * (4 - len(shape)) + shape)  # the op needs rank 4
         out = tpc.fused_distributed_rmsnorm(
-            x, self.weight_fused, epsilon, self.tt_ccl, self.ccl_topology, compute_kernel_config, mc
+            x,
+            self.weight_fused,
+            epsilon,
+            self.tt_ccl,
+            self.ccl_topology,
+            self.compute_cfg or compute_kernel_config,
+            mc,
+            dtype=self.out_dtype,
         )
         return out if len(shape) == 4 else ttnn.reshape(out, shape)
 
@@ -69,6 +79,8 @@ class Qwen36DecoderLayer:
         self.tt_ccl = tt_ccl
         self.num_devices = getattr(args, "num_devices", 1)
         self.is_full_attention = args.is_full_attention_layer(layer_num)
+        # Shared with the model (one per TT_CCL): its persistent buffer is allocated here, before any trace.
+        self._decode_ar = get_decode_allreduce(args, tt_ccl) if self.num_devices > 1 else None
 
         prefix = f"layers.{layer_num}"
 
@@ -89,12 +101,6 @@ class Qwen36DecoderLayer:
             (not self.is_full_attention and getattr(args, "gdn_qkvz_weight_memcfg", None) is not None)
             or (self.is_full_attention and getattr(args, "attn_qkv_fused_weight_memcfg", None) is not None)
         )
-        # QWEN36_DECODE_ALLREDUCE=1 (decode only): replicated 40-core L1 residual + one all_reduce_async per
-        # row-parallel output (see tp_common.DecodeResidualAllReduce). None when off/unsupported; the shared
-        # persistent buffer is allocated here, at construction, never inside a trace. Prefill never uses it.
-        from models.demos.blackhole.qwen36.tt import tp_common as _tpc
-
-        self._decode_ar = _tpc.get_decode_allreduce(args, tt_ccl) if self.num_devices > 1 else None
         self.attention_norm = self._make_norm(
             mesh_device,
             args,
@@ -189,8 +195,14 @@ class Qwen36DecoderLayer:
         # 2D (rows, tp) mesh that mixes the rows' tokens, so only the fused norm (TP-axis gather) is correct there.
         if tpc.is_2d_mesh(mesh_device) and not fused:
             raise ValueError("2D meshes need the fused distributed RMSNorm (QWEN36_FUSED_DIST_NORM=1)")
+        fused_kw = {}
+        if fused:
+            # bf8 out: every prefill consumer (bf8 AGMM / all-gather) casts to bf8 anyway
+            bf8 = tpc.prefill_options(args).fused_norm_bf8 and getattr(args, "prefill_agmm_bf8", False)
+            fused_kw = dict(out_dtype=ttnn.bfloat8_b if bf8 else None, compute_cfg=tpc.norm_compute_cfg(args))
         norm_cls = _FusedDistRMSNorm if fused else RMSNorm
         norm = norm_cls(
+            **fused_kw,
             device=mesh_device,
             dim=args.dim,
             state_dict=state_dict,
@@ -228,7 +240,6 @@ class Qwen36DecoderLayer:
         chunk_start_idx_tensor=None,
         valid_len=None,
         gdn_collect=False,
-        gdn_masks=None,
         gdn_recurrent=False,
         gdn_seed=False,
         decode_cfg=False,
@@ -239,19 +250,35 @@ class Qwen36DecoderLayer:
         n_users=1,
         state_blk_idx=None,
         conv_sel=None,
-        prefill_group=None,
         gdn_capture_state=True,
         gdn_carry_state=True,
         sp=None,
+        gdn_checkpoint=None,
+        kv_only=False,
+        gdn_masks=None,
+        gdn_resume=None,
     ):
-        # prefill_group (TP prefill only): dict for a GROUPED short prefill of Bg users x Tb bucket rows laid out
-        # user-major in x [1,1,Bg*Tb,dim]: keys Bg, Tb, cos, sin, csi, full_pts / chunk_pts (per-user device page
-        # tables), gdn_masks, gdn_scratch ({id(gdn layer): alloc_group_scratch(Bg)}). Full attention runs per user on
-        # its row slice (own KV pages), GDN runs once for the whole group (forward_prefill_group).
+        # gdn_resume (TP prefill): GDN layers prefill one bucket row resumed from a prefix state, traced
+        # (TPGatedDeltaNet.forward_prefill_group): dict with keys Tb, gdn_masks, gdn_scratch / gdn_init ({id(gdn layer):
+        # alloc_group_scratch(1) / its {"rec", "hist"}}). Full attention takes page_table / chunk_page_table /
+        # chunk_start_idx_tensor as for any paged prefill chunk.
         # Validate up front: attention/norm treat non-"prefill" as decode while the MoE experts
         # treat non-"decode" as prefill, so an unsupported mode would split the two down opposite
         # paths. Fail fast instead.
         assert mode in ("decode", "prefill"), f"mode must be 'decode' or 'prefill', got {mode!r}"
+        # gdn_checkpoint: a gdn.tp.PrefillCheckpoint, gdn_masks: a gdn.tp.PrefillMasks, for the TP single-sequence GDN
+        # prefill (forward_prefill).
+        if (gdn_checkpoint is not None or gdn_masks is not None) and (
+            self.is_full_attention or self.num_devices < 2 or mode != "prefill" or gdn_recurrent or gdn_collect
+        ):
+            raise ValueError("gdn_checkpoint and gdn_masks need a GDN layer in a TP single-sequence prefill")
+        # kv_only (the MTP drafter's KV maintenance and prompt KV warm-up): run the attention only as far as its paged
+        # KV write and return None; the residual, the ffn norm and the MLP would only feed an output that no caller
+        # reads.
+        if kv_only and not (
+            self.is_full_attention and self.num_devices > 1 and (mode == "decode" or page_table is not None)
+        ):
+            raise ValueError("kv_only needs a TP full-attention decode or paged prefill")
         # gdn_seed: the spec loop's seed step (one row per user, T = 1). Outside GDN it is the verify
         # body at T = 1; GDN takes forward_seed_recurrent because the ring and E_prev do not exist
         # until capture_verify_trace allocates them.
@@ -270,13 +297,15 @@ class Qwen36DecoderLayer:
         # full-dim activation they expect. This is the weight-load amortization that makes verifying
         # K+1 tokens cost ~one decode step instead of ~K+1.
         _norm_mode = Mode.DECODE if (decode_cfg or mode != "prefill") else Mode.PREFILL
-        # Replicated-residual decode (QWEN36_DECODE_ALLREDUCE=1): dispatch on the tensor itself — a full-width
-        # input is the replicated RES40 residual; a fractured one (flag off, or a caller that bypassed the model
-        # entry) takes the unchanged fractured path below.
-        _dar = self._decode_ar
-        if _dar is not None and not (mode == "decode" and x.shape[-1] == self.args.dim):
-            _dar = None
-        _dar_kw = {"decode_ar": _dar} if _dar is not None else {}
+        # A full-width input in a decode-mode forward is the replicated residual of
+        # decode_allreduce.DecodeResidualAllReduce, which only the MTP verify enters; a fractured one takes the path
+        # below.
+        dar = self._decode_ar
+        if dar is not None and not (_norm_mode == Mode.DECODE and x.shape[-1] == self.args.dim):
+            dar = None
+        verify = spec_verify_mode if self.is_full_attention else (gdn_recurrent and not gdn_seed)
+        if dar is not None and not verify:
+            raise ValueError("the replicated decode residual reaches a layer only in the MTP verify")
         if self.num_devices > 1:
             # TP: DistributedNorm uses the framework's per-norm memory configs.
             _attn_norm_config = self.args.get_norm_config("attn", _norm_mode)
@@ -300,37 +329,18 @@ class Qwen36DecoderLayer:
             _attn_norm_config = _ff_norm_config = (
                 {"output_mem_config": ttnn.L1_MEMORY_CONFIG} if mode == "decode" else None
             )
-        if _dar is not None:
-            attn_input = _dar.rms_norm(x, self.attention_norm.norm)
+        if dar is not None:
+            attn_input = dar.rms_norm(x, self.attention_norm.norm)
+            dar_kw = {"decode_ar": dar.with_residual(x)}
         else:
             attn_input = self.attention_norm(x, mode=_norm_mode, norm_config=_attn_norm_config)
+            dar_kw = {}
 
         if self.num_devices > 1:
             # TP modules: input is the gathered (full-dim) norm output [1,1,B/S,dim];
             # output is fractured along dim=3. cos/sin are in rope_tp format.
             if self.is_full_attention:
-                if mode == "prefill" and prefill_group is not None:
-                    pg = prefill_group
-                    Bg, Tb = pg["Bg"], pg["Tb"]
-                    D = attn_input.shape[-1]
-                    outs = []
-                    for i in range(Bg):
-                        xi = ttnn.slice(attn_input, (0, 0, i * Tb, 0), (1, 1, (i + 1) * Tb, D))
-                        oi = self.attention.forward_prefill_paged(
-                            xi,
-                            pg["cos"],
-                            pg["sin"],
-                            pg["full_pts"][i],
-                            chunk_page_table=pg["chunk_pts"][i],
-                            chunk_start_idx=0,
-                            chunk_start_idx_tensor=pg["csi"],
-                        )
-                        ttnn.deallocate(xi)
-                        outs.append(oi)
-                    attn_output = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                    for oi in outs:
-                        ttnn.deallocate(oi)
-                elif mode == "prefill":
+                if mode == "prefill":
                     # Contract/vLLM path supplies a page_table → paged KV prefill; the
                     # demo path (no page_table) uses the internal concat caches.
                     if page_table is not None:
@@ -343,6 +353,7 @@ class Qwen36DecoderLayer:
                             chunk_start_idx=chunk_start_idx if chunk_start_idx is not None else 0,
                             chunk_start_idx_tensor=chunk_start_idx_tensor,
                             sp=sp,
+                            kv_only=kv_only,
                         )
                     else:
                         attn_output = self.attention.forward_prefill(attn_input, cos, sin)
@@ -361,22 +372,24 @@ class Qwen36DecoderLayer:
                         alias_kv_write=alias_kv_write,
                         spec_verify_mode=spec_verify_mode,
                         spec_page_table=spec_page_table,
-                        **_dar_kw,
                         spec_n_users=n_users,
                         spec_user_page_table=spec_user_page_table,
+                        kv_only=kv_only,
+                        **dar_kw,
                     )
             else:
                 # GDN carries its recurrent/conv state internally (capture_state on
                 # prefill, read on decode); it has no paged KV, so page_table is N/A.
-                if mode == "prefill" and prefill_group is not None:
-                    pg = prefill_group
+                if mode == "prefill" and gdn_resume is not None:
+                    gr = gdn_resume
                     attn_output = self.attention.forward_prefill_group(
                         attn_input,
-                        pg["Bg"],
-                        pg["Tb"],
-                        pg["gdn_masks"],
-                        pg["gdn_scratch"][id(self.attention)],
+                        1,
+                        gr["Tb"],
+                        gr["gdn_masks"],
+                        gr["gdn_scratch"][id(self.attention)],
                         chunk_size=chunk_size,
+                        init=gr["gdn_init"][id(self.attention)],
                     )
                 elif mode == "prefill":
                     if gdn_recurrent and gdn_seed:
@@ -395,6 +408,7 @@ class Qwen36DecoderLayer:
                             n_users=n_users,
                             state_blk_idx=state_blk_idx,
                             conv_sel=conv_sel,
+                            **dar_kw,
                         )
                     elif gdn_collect:
                         # Batched per-user prefill: stash this user's from-scratch state for
@@ -403,8 +417,6 @@ class Qwen36DecoderLayer:
                             attn_input, chunk_size=chunk_size, valid_len=valid_len
                         )
                     else:
-                        # gdn_masks: persistent device masks of the traced masked-bucket prefill (None: unchanged call).
-                        _gm = {"prefill_masks": gdn_masks} if gdn_masks is not None else {}
                         attn_output = self.attention.forward_prefill(
                             attn_input,
                             chunk_size=chunk_size,
@@ -412,10 +424,11 @@ class Qwen36DecoderLayer:
                             capture_state=gdn_capture_state,
                             carry_state=gdn_carry_state,
                             sp=sp,
-                            **_gm,
+                            checkpoint=gdn_checkpoint,
+                            masks=gdn_masks,
                         )
                 else:
-                    attn_output = self.attention.forward_decode(attn_input, row_pos=position_tensor, **_dar_kw)
+                    attn_output = self.attention.forward_decode(attn_input)
         elif self.is_full_attention:
             attn_output = self.attention.forward(
                 attn_input,
@@ -433,19 +446,26 @@ class Qwen36DecoderLayer:
                 attn_input, mode=deltanet_mode, chunk_size=chunk_size, valid_len=valid_len
             )
         ttnn.deallocate(attn_input)
+        if kv_only:
+            return None
 
-        h = _dar.add(x, attn_output) if _dar is not None else ttnn.add(x, attn_output)
+        if dar is not None:
+            h = attn_output  # the all-reduce added x
+            ff_input = dar.rms_norm(h, self.ffn_norm.norm)
+            ff_output = self.feed_forward.forward(ff_input, mode=mode, decode_ar=dar.with_residual(h))
+            ttnn.deallocate(ff_input)
+            ttnn.deallocate(h)
+            return ff_output
+
+        h = ttnn.add(x, attn_output)
         ttnn.deallocate(attn_output)
 
-        if _dar is not None:
-            ff_input = _dar.rms_norm(h, self.ffn_norm.norm)
-        else:
-            ff_input = self.ffn_norm(h, mode=_norm_mode, norm_config=_ff_norm_config)
+        ff_input = self.ffn_norm(h, mode=_norm_mode, norm_config=_ff_norm_config)
 
-        ff_output = self.feed_forward.forward(ff_input, mode=mode, **_dar_kw)
+        ff_output = self.feed_forward.forward(ff_input, mode=mode)
         ttnn.deallocate(ff_input)
 
-        output = _dar.add(h, ff_output) if _dar is not None else ttnn.add(h, ff_output)
+        output = ttnn.add(h, ff_output)
         ttnn.deallocate(h)
         ttnn.deallocate(ff_output)
 

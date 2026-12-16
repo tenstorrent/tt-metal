@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "impl/emulation/emule_hooks.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
@@ -9,6 +10,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
+#include <fmt/ranges.h>
 #include "tt_metal/detail/reports/memory_reporter.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <numeric>
@@ -71,7 +73,9 @@
 #include "program_device_map.hpp"
 #include "program_impl.hpp"
 #include "slow_dispatch.hpp"
+#include "kernel_config_buffer_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/experimental/kernel_cores.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/overloaded.hpp>
@@ -114,11 +118,16 @@ namespace {
 
 using namespace tt::tt_metal;
 
-size_t get_ringbuffer_size(IDevice* device, HalProgrammableCoreType programmable_core_type) {
+// `runs_on_dispatch_cores`: see ProgramImpl::set_runs_on_dispatch_cores.
+size_t get_ringbuffer_size(
+    IDevice* device, HalProgrammableCoreType programmable_core_type, bool runs_on_dispatch_cores = false) {
     const auto& hal = MetalContext::instance(extract_context_id(device)).hal();
     if (programmable_core_type == HalProgrammableCoreType::TENSIX) {
-        return device->allocator_impl()->get_config().l1_unreserved_base -
-               hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
+        const DeviceAddr window_end =
+            runs_on_dispatch_cores
+                ? hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED)
+                : device->allocator_impl()->get_config().l1_unreserved_base;
+        return window_end - hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
     }
     return hal.get_dev_size(programmable_core_type, HalL1MemAddrType::KERNEL_CONFIG);
 }
@@ -240,6 +249,28 @@ void validate_kernel_placement(bool force_slow_dispatch, std::shared_ptr<Kernel>
     }
 };
 
+// Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
+// compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
+// width formats that are supported mostly in tt-metal. This conservative check fires whenever a
+// compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
+// a given kernel actually reads, so we err on the side of catching the misconfiguration.
+void check_fp8_dest_acc(const Kernel& kernel, const JitBuildOptions& build_options) {
+    if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
+         build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
+        kernel.get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
+        std::any_of(
+            build_options.hlk_desc.buf_dataformat_arr.begin(),
+            build_options.hlk_desc.buf_dataformat_arr.end(),
+            tt::is_fp8_format)) {
+        TT_FATAL(
+            build_options.fp32_dest_acc_en,
+            "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
+            "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
+            "an 8-bit float format. Kernel: {}",
+            kernel.name());
+    }
+}
+
 }  // namespace
 
 namespace tt::tt_metal {
@@ -265,7 +296,8 @@ void generate_kernel_source_files(
 
 // Returns true if every expected ELF for this kernel is already present locally and still valid, so
 // the client can skip the remote round-trip (preprocess + RPC + ELF transfer) entirely and let
-// read_binaries() load the cached ELF.
+// read_binaries() load the cached ELF. The reuse sidecar lists the kernel's generated sources as
+// dependencies, so call this only after generate_kernel_source_files().
 bool remote_kernel_cached(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
     uint32_t core_type = MetalContext::instance(kernel->get_context_id())
                              .hal()
@@ -463,7 +495,10 @@ std::optional<std::string> ensure_kernel_binaries(
 
 namespace experimental {
 
-void ClearKernelCache() { jit_build_cache_clear(); }
+void ClearKernelCache() {
+    jit_build_cache_clear();
+    RemoteCompileCoordinator::clear_dedup_cache();
+}
 
 }  // namespace experimental
 
@@ -842,7 +877,8 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
         const size_t crta_words =
             static_cast<size_t>(layout.vararg_section_offset) + schema->num_common_runtime_varargs;
 
-        // Per-node RTAs: [ named | per-node tensor bindings | varargs ], with the vararg count from the schema.
+        // Per-node RTAs: [ named | per-node tensor bindings | fabric connections | varargs ], with the vararg count
+        // from the schema.
         const size_t rta_vararg_offset = kernel->get_rta_layout().vararg_section_offset;
 
         // Reserve unique RTAs first so set_common_runtime_args can validate against
@@ -865,6 +901,8 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
             std::vector<uint32_t> zeros(rta_words, 0u);
             kernel->set_runtime_args(core, zeros);
         }
+        // Fabric connection words are fixed at construction, so they do not depend on Program::set_program_run_args.
+        kernel->write_fabric_connection_runtime_args();
 
         if (crta_words == 0) {
             continue;
@@ -876,6 +914,42 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
         std::vector<uint32_t> zeros(crta_words, 0u);
         kernel->set_common_runtime_args(zeros);
     }
+}
+
+std::vector<ProgramImpl::DeviceSpecificRuntimeArgs> ProgramImpl::device_specific_runtime_args(
+    const distributed::MeshCoordinateRange& range) const {
+    std::vector<DeviceSpecificRuntimeArgs> runs;
+    for (const auto& kernels_of_core_type : this->kernels_) {
+        for (const auto& [kernel_handle, kernel] : kernels_of_core_type) {
+            for (const auto& handle : kernel->fabric_connection_binding_handles()) {
+                for (const CoreCoord& node : kernel->logical_cores()) {
+                    const std::vector<uint32_t>& own_words = handle.words_by_device.front().second.at(node);
+                    DeviceSpecificRuntimeArgs run{
+                        .kernel = kernel_handle,
+                        .core = node,
+                        .first_word = handle.rta_word,
+                        .num_words = static_cast<uint32_t>(own_words.size())};
+                    bool differs = false;
+                    for (const auto& coord : range) {
+                        const auto device = std::ranges::find(
+                            handle.words_by_device, coord, [](const auto& entry) { return entry.first; });
+                        TT_FATAL(
+                            device != handle.words_by_device.end(),
+                            "Program {} was not built to run on device {}",
+                            this->id,
+                            coord);
+                        const std::vector<uint32_t>& words = device->second.at(node);
+                        differs = differs || words != own_words;
+                        run.values_in_range_order.insert(run.values_in_range_order.end(), words.begin(), words.end());
+                    }
+                    if (differs) {
+                        runs.push_back(std::move(run));
+                    }
+                }
+            }
+        }
+    }
+    return runs;
 }
 
 void ProgramImpl::register_tensor_parameter(
@@ -1015,6 +1089,18 @@ const std::vector<ProgramImpl::DFBStorageBinding>& ProgramImpl::get_dfb_storage_
 std::vector<detail::KernelMeta> experimental::collect_kernel_meta(
     const Program& program, distributed::MeshDevice& mesh_device) {
     return program.impl().collect_kernel_meta(&mesh_device);
+}
+
+CoreRangeSet experimental::GetKernelCores(const Program& program) { return program.impl().tensix_kernel_cores(); }
+
+CoreRangeSet ProgramImpl::tensix_kernel_cores() const {
+    const uint32_t index =
+        MetalContext::instance(context_id_).hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    CoreRangeSet cores;
+    for (const auto& [handle, kernel] : kernels_.at(index)) {
+        cores = cores.merge(kernel->core_range_set());
+    }
+    return cores;
 }
 
 std::vector<detail::KernelMeta> ProgramImpl::collect_kernel_meta(IDevice* device) const {
@@ -2995,8 +3081,8 @@ void detail::ProgramImpl::set_cb_data_fmt_and_tile(
 }
 
 void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
-    // Mock/emulated devices don't dispatch to hardware, skip dispatch data population
-    if (tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware take no dispatch commands
+    if (!tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().runs_dispatch_firmware()) {
         return;
     }
 
@@ -3191,6 +3277,32 @@ uint32_t& detail::ProgramImpl::get_program_config_size(uint32_t programmable_cor
     return this->program_config_sizes_[programmable_core_type_index];
 }
 
+namespace {
+
+// The objects whose configs fast dispatch writes to the kernel-config ring of every core they are on: WORKER
+// semaphores (it writes no ETH ones) and circular and dataflow buffers. Calls visit(cores, name) for each, where
+// name() describes the object for an error message.
+template <typename Visit>
+void for_each_dispatched_object(const detail::ProgramImpl& program, Visit&& visit) {
+    for (const Semaphore& semaphore : program.semaphores()) {
+        if (semaphore.core_type() == CoreType::WORKER) {
+            visit(semaphore.core_range_set(), [&] { return fmt::format("semaphore {}", semaphore.id()); });
+        }
+    }
+    for (const auto& circular_buffer : program.circular_buffers()) {
+        visit(circular_buffer->core_ranges(), [&] {
+            const auto& indices = circular_buffer->buffer_indices();
+            return fmt::format(
+                "circular buffer (indices {})", fmt::join(std::set<uint32_t>(indices.begin(), indices.end()), ", "));
+        });
+    }
+    for (const auto& dataflow_buffer : program.dataflow_buffers()) {
+        visit(dataflow_buffer->core_ranges, [&] { return fmt::format("dataflow buffer {}", dataflow_buffer->id); });
+    }
+}
+
+}  // namespace
+
 const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(const IDevice* device) {
     const auto& metal_ctx = MetalContext::instance(context_id_);
     const auto& hal = metal_ctx.hal();
@@ -3230,11 +3342,36 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
             }
             TT_FATAL(
                 num_intersections == num_cores,
-                "Kernel group cores do not match sub device cores for programmable core type {}",
-                enchantum::to_string(core_type));
+                "Kernel group cores do not match sub device cores for programmable core type {}: program {} has "
+                "kernels on {}, in no sub-device of the loaded sub-device manager",
+                enchantum::to_string(core_type),
+                this->get_id(),
+                [&] {  // evaluated only on failure
+                    CoreRangeSet kernel_cores;
+                    for (const auto& kg : program_kgs) {
+                        kernel_cores = kernel_cores.merge(kg->core_ranges);
+                    }
+                    for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                        kernel_cores = kernel_cores.subtract(
+                            device->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)}));
+                    }
+                    return kernel_cores.str();
+                }());
         };
         find_sub_device_ids(HalProgrammableCoreType::TENSIX);
         find_sub_device_ids(HalProgrammableCoreType::ACTIVE_ETH);
+        // Objects place the program too: their configs are ordered only against the program's own sub-device, so on
+        // another sub-device's cores they would overwrite the configs of whatever runs there. Unlike kernels, objects
+        // may sit on worker cores in no sub-device, where nothing runs.
+        for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& /*name*/) {
+            for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                const SubDeviceId sub_device_id{static_cast<unsigned char>(i)};
+                if (cores.intersects(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id))) {
+                    used_sub_device_ids.insert(sub_device_id);
+                }
+            }
+        });
+        // A program on several sub-devices, or on none, is refused when its workload is dispatched.
         auto [sub_device_ids, _] = sub_device_ids_map.insert_or_assign(
             sub_device_manager_id, std::vector<SubDeviceId>(used_sub_device_ids.begin(), used_sub_device_ids.end()));
         return sub_device_ids->second;
@@ -3242,21 +3379,31 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
     return sub_device_ids->second;
 }
 
-void detail::ProgramImpl::allocate_kernel_bin_buf_on_device(IDevice* device) {
-    // Allocate the DRAM kernel binary buffer for this program on the specified device, if not previously allocated.
-    // We allocate program binaries top down to minimize fragmentation with other buffers in DRAM, which are typically
-    // allocated bottom up
-    std::size_t binary_data_size_bytes = this->program_transfer_info.binary_data.size() * sizeof(uint32_t);
-    if (!this->kernels_buffer_.contains(device->id()) and binary_data_size_bytes) {
-        std::shared_ptr<Buffer> kernel_bin_buf = BufferImpl::create(
-            device,
-            binary_data_size_bytes,
-            HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
-            BufferType::DRAM,
-            std::nullopt,
-            false);
-        this->kernels_buffer_[device->id()] = kernel_bin_buf;
+std::string detail::ProgramImpl::describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id) {
+    const auto& hal = MetalContext::instance(context_id_).hal();
+    std::vector<std::string> placed;
+    for (const auto core_type : {HalProgrammableCoreType::TENSIX, HalProgrammableCoreType::ACTIVE_ETH}) {
+        const auto core_type_index = hal.get_programmable_core_type_index(core_type);
+        if (core_type_index == -1) {
+            continue;
+        }
+        CoreRangeSet kernel_cores;
+        for (const auto& kg : this->get_kernel_groups(core_type_index)) {
+            kernel_cores = kernel_cores.merge(kg->core_ranges);
+        }
+        kernel_cores = kernel_cores.intersection(device->worker_cores(core_type, sub_device_id));
+        if (!kernel_cores.empty()) {
+            placed.push_back(fmt::format("{} kernels on {}", enchantum::to_string(core_type), kernel_cores.str()));
+        }
     }
+    for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& name) {
+        const CoreRangeSet cores_there =
+            cores.intersection(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id));
+        if (!cores_there.empty()) {
+            placed.push_back(fmt::format("{} on {}", name(), cores_there.str()));
+        }
+    });
+    return fmt::format("{}", fmt::join(placed, ", "));
 }
 
 void ProgramImpl::generate_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache) {
@@ -3374,25 +3521,37 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         return;
     }
     ScopedBusyClock compile_busy(kProgramCompileBusy);
-    // Clear the determined sub_device_ids when we compile the program for the first time
-    // This way, determine_sub_device_ids is forced to recalculate with the finalized information on the used cores
+    // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
+    // last kernels and objects.
     if (compiled_.empty()) {
-        this->sub_device_ids_[device->id()].erase(device->get_active_sub_device_manager_id());
+        this->sub_device_ids_.clear();
     }
 
     Inspector::program_compile_started(this, device, build_env.build_key());
 
-    // Currently JIT compile on Quasar mock devices is non functional
-    if (cluster.get_target_device_type() == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR) {
-        compiled_.insert(build_env.build_key());
-        Inspector::program_compile_finished(this, device, build_env.build_key());
-        return;
-    }
+    auto validate_kernel_placements = [&]() {
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+            }
+        }
+    };
 
-    // Emule never links a real RISC-V kernel binary -- DispatchCompiledProgramToDevice already skips
-    // this function for Emule, JIT-compiling to x86 in execute_program_emulated instead. Eager callers
-    // (the Metal 2.0 Program/MeshWorkload constructors) reach compile() directly, so skip here too.
+    // An emulated device builds its kernels for the host (tt-emule's JIT), not as RISC-V binaries. It runs the
+    // placement and FP8 checks of the silicon path below, so a program silicon rejects is rejected here too.
     if (cluster.get_target_device_type() == tt::TargetDevice::Emule) {
+        validate_kernel_placements();
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                JitBuildOptions build_options(build_env.build_env);
+                kernel->set_build_options(build_options);
+                this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                check_fp8_dest_acc(*kernel, build_options);
+            }
+        }
+        Program program(shared_from_this());
+        emule::compile_program(device, program, build_env);
         compiled_.insert(build_env.build_key());
         Inspector::program_compile_finished(this, device, build_env.build_key());
         return;
@@ -3416,25 +3575,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
         this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
 
-        // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
-        // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
-        // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
-        // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
-        // a given kernel actually reads, so we err on the side of catching the misconfiguration.
-        if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
-             build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
-            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
-            std::any_of(
-                build_options.hlk_desc.buf_dataformat_arr.begin(),
-                build_options.hlk_desc.buf_dataformat_arr.end(),
-                is_fp8_format)) {
-            TT_FATAL(
-                build_options.fp32_dest_acc_en,
-                "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
-                "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
-                "an 8-bit float format. Kernel: {}",
-                kernel->name());
-        }
+        check_fp8_dest_acc(*kernel, build_options);
 
         auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
 
@@ -3455,11 +3596,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
     // locals it still references, and a throw after a remote submit would leave its dedup entry pending.
-    for (const auto& kernels : kernels_) {
-        for (const auto& [id, kernel] : kernels) {
-            validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
-        }
-    }
+    validate_kernel_placements();
 
     if (remote_enabled) {
         // Remote path: prep and submit are sequential.  Parallelism is on compilation which happens on the remote
@@ -3489,15 +3626,34 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
                 auto [build_options, kernel_hash] = prep_kernel(kernel);
-                // Skip the remote round-trip when the ELF is already validly cached locally.
-                if (!remote_kernel_cached(device, kernel)) {
-                    coordinator.submit(kernel_hash, [&]() {
-                        generate_kernel_source_files(device, build_options, kernel);
-                        return build_kernel_descriptor(device, kernel, build_options, kernel_hash);
-                    });
-                    if (preprocess_and_ship) {
-                        preprocessed_kernels.push_back(kernel);
+                const auto result = coordinator.submit(kernel_hash, [&]() -> std::optional<KernelCompileDescriptor> {
+                    // Generate first, as the local path does before build(): the reuse check
+                    // validates the generated sources too, and a cache that was warmed elsewhere
+                    // ships only the ELFs and their sidecars.
+                    generate_kernel_source_files(device, build_options, kernel);
+                    // Skip the remote round-trip when the ELF is already validly cached locally.
+                    if (remote_kernel_cached(device, kernel)) {
+                        return std::nullopt;
                     }
+                    return build_kernel_descriptor(device, kernel, build_options, kernel_hash);
+                });
+                // Feed the JIT cache stats, as build() does on the local path: a kernel sent to a
+                // server is a miss of the local cache, a reused one is a hit.
+                const uint32_t num_binaries = kernel->expected_num_binaries();
+                switch (result) {
+                    case RemoteCompileCoordinator::SubmitResult::Sent:
+                        BuildCacheTelemetry::inst().record_compile(num_binaries, num_binaries);
+                        // The reuse sidecar is written once, by the submission that sent the kernel.
+                        if (preprocess_and_ship) {
+                            preprocessed_kernels.push_back(kernel);
+                        }
+                        break;
+                    case RemoteCompileCoordinator::SubmitResult::Reused:
+                        BuildCacheTelemetry::inst().record_compile(num_binaries, 0);
+                        break;
+                    case RemoteCompileCoordinator::SubmitResult::Deduplicated:
+                        BuildCacheTelemetry::inst().record_jit_once_dedup();
+                        break;
                 }
                 // Always recorded: cached kernels still need read_binaries() to load the on-disk ELF.
                 submitted_kernels.emplace_back(kernel, std::move(build_options));
@@ -3729,6 +3885,11 @@ std::vector<std::reference_wrapper<const Semaphore>> detail::ProgramImpl::semaph
     return semaphores;
 }
 
+uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramConfig& program_config) {
+    return std::max(program_config.kernel_text_offset, kernel_text_end(kernel_group)) -
+           program_config.kernel_text_offset;
+}
+
 bool detail::ProgramImpl::is_finalized() const { return this->finalized_; }
 void detail::ProgramImpl::set_finalized() { this->finalized_ = true; }
 
@@ -3741,15 +3902,16 @@ const ProgramTransferInfo& detail::ProgramImpl::get_program_transfer_info() cons
     return program_transfer_info;
 }
 
-std::shared_ptr<Buffer> ProgramImpl::get_kernels_buffer(IDevice* device) const noexcept {
-    if (auto it = kernels_buffer_.find(device->id()); it != kernels_buffer_.end()) {
+std::shared_ptr<Buffer> ProgramImpl::get_kernels_buffer(const distributed::MeshDevice& mesh_device) const noexcept {
+    if (auto it = kernels_buffer_.find(mesh_device.id()); it != kernels_buffer_.end()) {
         return it->second;
     }
     return nullptr;
 }
 
-void detail::ProgramImpl::set_kernels_bin_buffer(const std::shared_ptr<Buffer>& buffer) {
-    kernels_buffer_.insert({buffer->device()->id(), buffer});
+void detail::ProgramImpl::set_kernels_bin_buffer(
+    const distributed::MeshDevice& mesh_device, const std::shared_ptr<Buffer>& buffer) {
+    kernels_buffer_.insert({mesh_device.id(), buffer});
 }
 
 std::unordered_map<uint64_t, ProgramCommandSequence>&
@@ -3814,16 +3976,16 @@ void detail::ProgramImpl::finalize_offsets(IDevice* device) {
     set_finalized();
 }
 
-// Compute relative offsets (wrt the start of the kernel config ring buffer) and sizes of all
-// program data structures in L1. Will be used when assembling dispatch commands for this program
-uint32_t detail::ProgramImpl::finalize_program_offsets(
+// Compute relative offsets (wrt the start of the kernel config block) and sizes of all program data
+// structures in L1, per programmable core type. Will be used when assembling dispatch commands.
+std::vector<detail::ProgramOffsetsState> detail::ProgramImpl::compute_program_offsets_and_size(
     ContextId context_id,
     IDevice* device,
     const KernelsGetter& kernels_getter,
     const KernelGroupsGetter& kernel_groups_getter,
     const SemaphoresGetter& semaphores_getter,
     ttsl::Span<ProgramImpl*> programs) {
-    ProgramOffsetsState state;
+    std::vector<ProgramOffsetsState> states;
 
     const MetalContext& metal_ctx = MetalContext::instance(context_id);
     const auto& hal = metal_ctx.hal();
@@ -3842,8 +4004,9 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
         }
     }
 
+    states.reserve(hal.get_programmable_core_type_count());
     for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
-        HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(index);
+        ProgramOffsetsState& state = states.emplace_back();
         state.offset = program_dispatch::finalize_rt_args(
             metal_ctx,
             kernels_getter(index),
@@ -3908,21 +4071,33 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
             state.kernel_text_size);
 
         TT_ASSERT(state.offset == tt::align(state.offset, hal.get_alignment(HalMemType::L1)));
+    }
+    return states;
+}
 
-        size_t max_size = get_ringbuffer_size(device, programmable_core_type);
+uint32_t detail::ProgramImpl::finalize_program_offsets(
+    ContextId context_id,
+    IDevice* device,
+    const KernelsGetter& kernels_getter,
+    const KernelGroupsGetter& kernel_groups_getter,
+    const SemaphoresGetter& semaphores_getter,
+    ttsl::Span<ProgramImpl*> programs) {
+    const MetalContext& metal_ctx = MetalContext::instance(context_id);
+    const auto& hal = metal_ctx.hal();
+
+    const std::vector<ProgramOffsetsState> states = compute_program_offsets_and_size(
+        context_id, device, kernels_getter, kernel_groups_getter, semaphores_getter, programs);
+
+    for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
+        HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(index);
+        const ProgramOffsetsState& state = states[index];
+
+        size_t max_size = get_ringbuffer_size(
+            device, programmable_core_type, !programs.empty() && programs.front()->runs_on_dispatch_cores_);
         const auto breakdown = [&] {
             return program_config_breakdown(
                 metal_ctx, programmable_core_type, state, kernel_groups_getter(index), kernels_getter(index));
         };
-
-        TT_FATAL(
-            state.offset <= max_size,
-            "Program size ({}) too large for kernel config buffer ({}) on {}, {} B over:{}",
-            state.offset,
-            max_size,
-            enchantum::to_string(programmable_core_type),
-            state.offset - max_size,
-            format_rows(breakdown()));
 
         // Recorded here, not per program: `state` is computed once per core type and then copied
         // into every program in the span, so recording inside the loop below would log the same
@@ -3941,10 +4116,12 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
             record_size("program_config_size.dataflow_buffer", state.dfb_size);
             record_size("program_config_size.kernel_text", state.kernel_text_size);
             record_size("program_config_size.total", state.offset);
-            // Bytes left in the kernel config buffer; its min is how close any program came to the
-            // TT_FATAL above. Core types the program doesn't use (offset 0) are skipped: their headroom
-            // is the whole buffer, which would only inflate the metric's mean and max.
-            if (state.offset != 0) {
+            // Bytes left in the kernel config buffer; its min is how close any program came to failing
+            // check_kernel_config_fits. Core types the program doesn't use (offset 0) are skipped:
+            // their headroom is the whole buffer, which would only inflate the metric's mean and max. So is
+            // a block that outgrows the window, as one that runs from a kernel config buffer may: it has no
+            // headroom there.
+            if (state.offset != 0 && state.offset <= max_size) {
                 const auto limit = static_cast<uint32_t>(max_size);
                 const uint32_t headroom = limit - state.offset;
                 record_size("program_config_size.headroom", headroom);
@@ -3974,6 +4151,106 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
         max_program_sizeB = std::max(max_program_sizeB, binary_sizeB);
     }
     return max_program_sizeB;
+}
+
+void detail::ProgramImpl::check_kernel_config_fits(
+    IDevice* device, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    if (!is_finalized()) {
+        return;
+    }
+    detail::KernelsGetter kernels_getter =
+        [this](uint32_t index) -> std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& {
+        return this->get_kernels(index);
+    };
+    detail::KernelGroupsGetter kernel_groups_getter =
+        [this](uint32_t index) -> std::vector<std::shared_ptr<KernelGroup>>& { return this->get_kernel_groups(index); };
+    check_kernel_config_fits(
+        extract_context_id(device), device, kernels_getter, kernel_groups_getter, *this, kernel_config_buffer);
+}
+
+bool detail::ProgramImpl::fits_kernel_config_window(ContextId context_id, IDevice* device, const ProgramImpl& program) {
+    const auto& hal = MetalContext::instance(context_id).hal();
+    for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
+        if (program.program_config_sizes_[index] >
+            get_ringbuffer_size(device, hal.get_programmable_core_type(index), program.runs_on_dispatch_cores_)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void detail::ProgramImpl::check_kernel_config_fits(
+    ContextId context_id,
+    IDevice* device,
+    const KernelsGetter& kernels_getter,
+    const KernelGroupsGetter& kernel_groups_getter,
+    const ProgramImpl& program,
+    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    const MetalContext& metal_ctx = MetalContext::instance(context_id);
+    const auto& hal = metal_ctx.hal();
+    for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
+        const HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(index);
+        const ProgramConfig& config = program.get_program_config(index);
+        // With a kernel config buffer, the Tensix kernel binaries run from it, and the rest of the block, everything
+        // before the text section, stays in the window.
+        const bool binaries_in_buffer =
+            kernel_config_buffer != nullptr && programmable_core_type == HalProgrammableCoreType::TENSIX;
+        const uint32_t size = binaries_in_buffer ? config.kernel_text_offset : program.program_config_sizes_[index];
+        const size_t max_size = get_ringbuffer_size(device, programmable_core_type, program.runs_on_dispatch_cores_);
+        if (size > max_size) {
+            // The layout finalize stored on the program, for the breakdown.
+            ProgramOffsetsState state;
+            state.offset = program.program_config_sizes_[index];
+            state.rta_offset = config.rta_offset;
+            state.sem_offset = config.sem_offset;
+            state.sem_size = config.sem_size;
+            state.cb_offset = config.cb_offset;
+            state.cb_size = config.cb_size;
+            state.local_cb_size = config.local_cb_size;
+            state.dfb_offset = config.dfb_offset;
+            state.dfb_size = config.dfb_size;
+            state.cross_node_dfb_offset = config.cross_node_dfb_offset;
+            state.prefetcher_pipe_offset = config.prefetcher_pipe_offset;
+            state.kernel_text_offset = config.kernel_text_offset;
+            state.kernel_text_size = config.kernel_text_size;
+            TT_THROW(
+                "Program size ({}{}) too large for kernel config buffer ({}) on {}, {} B over:{}",
+                size,
+                binaries_in_buffer ? ", without the kernel binaries the allocated kernel config buffer holds" : "",
+                max_size,
+                enchantum::to_string(programmable_core_type),
+                size - max_size,
+                format_rows(program_config_breakdown(
+                    metal_ctx, programmable_core_type, state, kernel_groups_getter(index), kernels_getter(index))));
+        }
+        if (!binaries_in_buffer) {
+            continue;
+        }
+        // Each core holds only its kernel group's binaries, in a shard sized for them.
+        const ChipId device_id = device->id();
+        for (const auto& kernel_group : kernel_groups_getter(index)) {
+            const uint32_t footprint = kernel_text_footprint(*kernel_group, config);
+            for (const CoreCoord& core : corerange_to_cores(kernel_group->core_ranges)) {
+                const experimental::KernelConfigBufferImpl::Shards* shards =
+                    kernel_config_buffer->find(device_id, core);
+                TT_FATAL(
+                    shards != nullptr,
+                    "Allocated kernel config buffer has no shard on device {} core {}, where the program runs a "
+                    "kernel",
+                    device_id,
+                    core);
+                TT_FATAL(
+                    footprint <= shards->size,
+                    "Kernel binaries ({}) too large for allocated kernel config buffer ({}) on device {} core {}, {} B "
+                    "over",
+                    footprint,
+                    shards->size,
+                    device_id,
+                    core,
+                    footprint - shards->size);
+            }
+        }
+    }
 }
 
 std::unordered_map<uint64_t, ProgramCommandSequence>&

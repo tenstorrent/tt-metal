@@ -265,6 +265,7 @@ def test_reduce_quasar(
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
@@ -283,7 +284,6 @@ def test_reduce_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(tile_shape.total_num_faces()),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -364,7 +364,7 @@ REDUCE_TO_ONE_TILE_COUNTS = [8, 16]
     reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
     pool_type=POOL_TYPES,
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
-    tile_count=runtime(REDUCE_TO_ONE_TILE_COUNTS),
+    tile_cnt=runtime(REDUCE_TO_ONE_TILE_COUNTS),
 )
 def test_reduce_quasar_multi_tile_to_one(
     formats,
@@ -372,7 +372,7 @@ def test_reduce_quasar_multi_tile_to_one(
     reduce_dim,
     pool_type,
     dest_sync,
-    tile_count,
+    tile_cnt,
 ):
     """Reduce N > 1 tiles into one DEST tile for every pool type and reduce dimension."""
     test_reduce_quasar(
@@ -386,7 +386,7 @@ def test_reduce_quasar_multi_tile_to_one(
         dest_sync,
         [PerfRunType.L1_TO_L1],
         1,
-        input_dimensions=[32 * tile_count, 32],
+        input_dimensions=[32 * tile_cnt, 32],
     )
 
 
@@ -443,7 +443,7 @@ _ARCH = get_chip_architecture()
 @pytest.mark.quasar
 @pytest.mark.skipif(
     _ARCH != ChipArchitecture.QUASAR or is_4row_arch(),
-    reason="MxFp4_2x GAPOOL reduce is not implemented on this architecture",
+    reason="MxFp4_2x register formats do not exist on the 4-row Quasar variant (no FP4 packing in its source registers)",
 )
 @parametrize(
     register_format_hint=[DataFormat.MxFp4_2x_A, DataFormat.MxFp4_2x_B],
@@ -467,7 +467,7 @@ _ARCH = get_chip_architecture()
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
-def test_reduce_quasar_mxfp4_2x_gapool(
+def test_reduce_mxfp4_2x_gapool_quasar(
     register_format_hint,
     formats,
     dest_acc,
@@ -519,6 +519,7 @@ def test_reduce_quasar_mxfp4_2x_gapool(
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
@@ -533,7 +534,6 @@ def test_reduce_quasar_mxfp4_2x_gapool(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(tile_shape.total_num_faces()),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

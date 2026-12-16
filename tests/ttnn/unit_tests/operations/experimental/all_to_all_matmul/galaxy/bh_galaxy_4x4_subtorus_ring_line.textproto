@@ -1,0 +1,12 @@
+# The 16-chip 4x4 sub-torus of one Blackhole Galaxy (ASICs 3, 4, 7, 8 of trays 1-4) opened with a ring on axis 0 only:
+# FABRIC_2D_TORUS_Y, axis 1 a line (its wrap cables unused). See run_galaxy_4x4.sh (layout ring_line).
+
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 4, 4 ] dim_types: [ RING, LINE ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }

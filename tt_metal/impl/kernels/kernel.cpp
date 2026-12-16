@@ -206,7 +206,8 @@ Kernel::Kernel(
 void Kernel::register_kernel_with_watcher() {
     auto& watcher = MetalContext::instance(context_id_).watcher_server();
     if (!watcher) {
-        // Null for mock and emulated targets (no watcher created); nothing to register.
+        // The watcher exists on every target while the context is initialized. Outside that (only a mock or
+        // emulated program is built without an initialized device) there is nothing to register.
         TT_FATAL(
             MetalContext::instance(context_id_).get_cluster().is_mock_or_emulated(),
             "Watcher server is unavailable, and the target is not a mock or emulated device");
@@ -408,6 +409,22 @@ void Kernel::process_global_semaphore_binding_handles(
     std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)> callback) const {
     for (const auto& handle : this->global_semaphore_binding_handles_) {
         callback(handle.accessor_name, handle.addr_crta_word);
+    }
+}
+
+void Kernel::process_fabric_connection_binding_handles(
+    std::function<void(const std::string& accessor_name, uint32_t rta_word, uint32_t num_targets)> callback) const {
+    for (const auto& handle : this->fabric_connection_binding_handles_) {
+        callback(handle.accessor_name, handle.rta_word, handle.num_targets);
+    }
+}
+
+void Kernel::write_fabric_connection_runtime_args() {
+    for (const auto& handle : this->fabric_connection_binding_handles_) {
+        for (const CoreCoord& node : this->logical_cores()) {
+            std::ranges::copy(
+                handle.words_by_device.front().second.at(node), this->runtime_args_data(node).data() + handle.rta_word);
+        }
     }
 }
 
@@ -809,6 +826,14 @@ uint64_t Kernel::compute_hash() const {
     for (const auto& handle : this->global_semaphore_binding_handles_) {
         hasher.update(handle.accessor_name);
         hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
+    }
+    // Fabric connection binding handles: the first RTA word and the number of targets are baked into the generated
+    // `fabric::` token. The connection words are runtime args, so they are not part of the cache key.
+    hasher.update(static_cast<uint64_t>(this->fabric_connection_binding_handles_.size()));
+    for (const auto& handle : this->fabric_connection_binding_handles_) {
+        hasher.update(handle.accessor_name);
+        hasher.update(static_cast<uint64_t>(handle.rta_word));
+        hasher.update(static_cast<uint64_t>(handle.num_targets));
     }
     // PrefetcherPipe binding handles: the slot id is baked into the generated `pipe::` token.
     hasher.update(static_cast<uint64_t>(this->prefetcher_pipe_binding_handles_.size()));

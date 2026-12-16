@@ -8,14 +8,20 @@
 // pop comes from producer NEO (w + (k mod C/W) * W). Hart w therefore drains NEOs w, w+W, ... in strict
 // rotation, one tile each (the mirror of the reader's producer-side rotation).
 //
-// Output tiles arrive per row in order 0..Wt-1. Every NEO runs rounds = ceil(NCHt / C) rows; NEO t's row
-// in round k is row_start + k*C + t when real, else NEO 0's row of that round (the compute recomputed it,
-// so the bytes are identical to what NEO 0's drain stores).
+// Output tiles arrive per row in the reader's order (0..Nt-1, or see MASK_PADDED_DATA below). Every NEO runs
+// rounds = ceil(NCHt / C) rows; NEO t's row in round k is row_start + k*C + t when real, else NEO 0's row of that round
+// (the compute recomputed it, so the bytes are identical to what NEO 0's drain stores).
 //
 // dfb::out uses implicit sync (noc.async_write<TXN_ID>, DM0 ISR acks credits back to the packer); the drain
 // and write flush run in ~DataflowBuffer().
 //
-// Compile-time args: Wt, compute_threads   Runtime args: row_start, NCHt
+// MASK_PADDED_DATA: the compute emits each row's padded (last) tile first, so output tile 0 of a row is
+// stored at tile Nt-1 and tiles 1..Nt-1 at 0..Nt-2.
+//
+// SOFTMAX_DIM_H (softmax over dim -2): a "row" is one tile-column, addressed as in the reader.
+//
+// Compile-time args: Nt, Wt, compute_threads   Runtime args: row_start, NCHt
+// Defines: MASK_PADDED_DATA, SOFTMAX_DIM_H
 
 #include <cstdint>
 
@@ -30,8 +36,16 @@
 void kernel_main() {
     const uint32_t row_start = get_arg(args::row_start);
     const uint32_t NCHt = get_arg(args::NCHt);
-    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t Nt = get_arg(args::Nt);
     constexpr uint32_t C = get_arg(args::compute_threads);
+#ifdef SOFTMAX_DIM_H
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t tile_stride = Wt;
+    auto first_page = [](uint32_t row) __attribute__((always_inline)) { return (row / Wt) * Nt * Wt + row % Wt; };
+#else
+    constexpr uint32_t tile_stride = 1;
+    auto first_page = [](uint32_t row) __attribute__((always_inline)) { return row * Nt; };
+#endif
 
     const uint32_t w = get_my_thread_id();
     const uint32_t W = get_num_threads();
@@ -48,11 +62,18 @@ void kernel_main() {
         return row_start + (local < NCHt ? local : k * C);
     };
 
+#ifdef MASK_PADDED_DATA
+    auto tile_of = [](uint32_t q) __attribute__((always_inline)) { return q == 0 ? Nt - 1 : q - 1; };
+#else
+    auto tile_of = [](uint32_t q) __attribute__((always_inline)) { return q; };
+#endif
+
     for (uint32_t k = 0; k < rounds; ++k) {
-        for (uint32_t q = 0; q < Wt; ++q) {
+        for (uint32_t q = 0; q < Nt; ++q) {
             // One tile from each NEO of the group, in ring rotation order.
             for (uint32_t j = 0; j < group; ++j) {
-                noc.async_write<NocOptions::TXN_ID>(out, out_acc, {}, {.page_id = row_of(w + j * W, k) * Wt + q});
+                noc.async_write<NocOptions::TXN_ID>(
+                    out, out_acc, {}, {.page_id = first_page(row_of(w + j * W, k)) + tile_of(q) * tile_stride});
             }
         }
     }

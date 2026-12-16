@@ -27,6 +27,8 @@ import csv
 import math
 import operator
 import os
+import re
+import time
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import product
@@ -470,7 +472,8 @@ DEFAULT_PCC_THRESHOLD = 0.994
 DEFAULT_RMSE_THRESHOLD = 0.05
 # fp32_dest_acc_en=True routes cb_sum_A/B and cb_qk_im through fp32 CBs so the running
 # softmax denominator and QK intermediates keep fp32 precision through the ring loop.
-# The tighter threshold catches regressions that would silently drop those CBs back to bf16.
+# The tighter threshold catches regressions that would silently drop those CBs back to bf16. streaming_fp32_dest keeps
+# both in bf16 CBs and is held to the same threshold.
 DEFAULT_PCC_THRESHOLD_FP32 = 0.997
 NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK = 32
 
@@ -580,6 +583,7 @@ class RingJointSDPARuntime:
     worker_sub_device_id: object
     ccl_semaphore_handles: object
     compute_kernel_config: object
+    sub_device_manager_id: object = None
 
 
 def fence_persistent_buffers(mesh_device):
@@ -602,6 +606,7 @@ def open_ring_joint_sdpa_runtime(
     full_mesh: bool = False,
     num_global_semaphores: int = 3,
     fabric_config: ttnn.FabricConfig = None,
+    sub_device_skips_last_row: bool = False,
 ):
     if full_mesh:
         # The caller asks for a full-mesh gather; the op resolves whether that route closes.
@@ -639,8 +644,9 @@ def open_ring_joint_sdpa_runtime(
         mesh_device = ttnn.open_mesh_device(**mesh_device_kwargs)
 
         full_compute_grid = mesh_device.compute_with_storage_grid_size()
+        last_row = full_compute_grid.y - (2 if sub_device_skips_last_row else 1)
         ccl_sub_device_crs = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, full_compute_grid.y - 1))}
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, last_row))}
         )
         worker_sub_device = ttnn.SubDevice([ccl_sub_device_crs])
         worker_sub_device_id = ttnn.SubDeviceId(0)
@@ -657,6 +663,7 @@ def open_ring_joint_sdpa_runtime(
             sdpa_compute_grid=(mesh_config.sdpa_cols, mesh_config.grid_rows),
             ccl_column=mesh_config.ccl_column,
             worker_sub_device_id=worker_sub_device_id,
+            sub_device_manager_id=sub_device_manager,
             ccl_semaphore_handles=create_global_semaphores(
                 mesh_device, ccl_sub_device_crs, 0, count=num_global_semaphores
             ),
@@ -863,7 +870,11 @@ def call_sdpa(
     kv_cache_layer_idx=None,
     circular_kv_cache=False,
     kv_valid_end_tensor=None,
+    ccl_core_grid_offset=None,
+    output_concat_heads=False,
+    v_heads_in_row=False,
 ):
+    """The all-gather runs on column ccl_column, or row-major from ccl_core_grid_offset when given."""
     tt_out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         tt_q,
         tt_k,
@@ -887,8 +898,8 @@ def call_sdpa(
         mesh_device=mesh_device,
         topology=topology,
         subdevice_id=worker_sub_device_id,
-        ccl_core_grid_offset=(ccl_column, 0),
-        use_column_major_ccl=True,
+        ccl_core_grid_offset=(ccl_column, 0) if ccl_core_grid_offset is None else ccl_core_grid_offset,
+        use_column_major_ccl=ccl_core_grid_offset is None,
         scale=scale,
         kv_cache_batch_idx=kv_cache_batch_idx,
         kv_actual_isl=kv_actual_isl,
@@ -900,6 +911,8 @@ def call_sdpa(
         kv_cache_layer_idx=kv_cache_layer_idx,
         circular_kv_cache=circular_kv_cache,
         kv_valid_end_tensor=kv_valid_end_tensor,
+        output_concat_heads=output_concat_heads,
+        v_heads_in_row=v_heads_in_row,
     )
     return tt_out
 
@@ -1233,6 +1246,7 @@ def run_ring_joint_sdpa_model_configs(
     runtime: RingJointSDPARuntime = None,
     fp32_dest_acc_en: bool = False,
     use_attention_sink: bool = False,
+    streaming_fp32_dest: bool = False,
 ):
     """Run all q/k configs for one model while reusing shared inputs, mesh setup, and reference data."""
     qk_configs = list(qk_configs)
@@ -1412,6 +1426,7 @@ def run_ring_joint_sdpa_model_configs(
                 q_chunk_size=q_chunk_size,
                 k_chunk_size=k_chunk_size,
                 exp_approx_mode=False,
+                streaming_fp32_dest=streaming_fp32_dest,
             )
 
             reference_output = None
@@ -5687,6 +5702,624 @@ def test_ring_joint_attention_sdpa_accuracy(model_name, fp32_dest_acc_en):
     )
 
 
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_accuracy(model_name):
+    """streaming_fp32_dest at the fp32-dest thresholds."""
+    model = MODEL_CONFIGS[model_name]
+    qk_configs = get_model_qk_configs(model, fp32_dest_acc_en=True)
+    assert qk_configs, f"{model.name}: no q/k config fits with fp32 dest"
+    # The output depends on k_chunk_size only: one q chunk per k chunk is enough
+    q_chunk = min(q for q, _ in qk_configs)
+    run_ring_joint_sdpa_model_configs(
+        MESH_CONFIG,
+        model,
+        [(q, k) for q, k in qk_configs if q == q_chunk],
+        pcc_threshold=DEFAULT_PCC_THRESHOLD_FP32,
+        rmse_threshold=DEFAULT_RMSE_THRESHOLD,
+        fp32_dest_acc_en=True,
+        streaming_fp32_dest=True,
+    )
+
+
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_determinism(model_name):
+    """Two calls on the streaming fp32-dest path give identical bytes."""
+    model = MODEL_CONFIGS[model_name]
+    run_ring_joint_sdpa_model_configs(
+        MESH_CONFIG,
+        model,
+        get_model_qk_configs(model, fp32_dest_acc_en=True)[:1],
+        num_iterations=2,
+        fp32_dest_acc_en=True,
+        streaming_fp32_dest=True,
+    )
+
+
+def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
+    """wan2_2 inputs on the runtime's mesh; returns run(inputs=(Q, K, V), **program_config_kwargs) -> output, the
+    reference and (Q, K, V). Every call's inputs and output land on new addresses (earlier calls' tensors stay
+    allocated, and run asserts it), so a repeated call is a program-cache hit with moved buffers."""
+    assert not model.is_causal and not model.is_balanced
+    mesh_device = runtime.mesh_device
+    nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
+    sq = model.seq_len * mesh_config.sp_size
+    q_chunk_size, k_chunk_size = get_model_qk_configs(model)[0]
+    full_grid = mesh_device.compute_with_storage_grid_size()
+    grid = (full_grid.x, full_grid.y - 1)
+    torch.manual_seed(1234)
+    Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
+    K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
+    V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
+
+    dims = [None, None]
+    dims[runtime.sp_axis] = 2
+    gathered_dims = [None, None]
+    if mesh_config.tp_size > 1:
+        dims[runtime.tp_axis] = 1
+        gathered_dims[runtime.tp_axis] = 1
+
+    def to_device(t, dtype, shard_dims):
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+        )
+
+    p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, gathered_dims)
+    p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, gathered_dims)
+    fence_persistent_buffers(mesh_device)
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims]))
+
+    live = []
+
+    def run(inputs=(Q, K, V), **config):
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+            **config,
+        )
+        tt_inputs = [
+            to_device(t, dtype, dims) for t, dtype in zip(inputs, (model.q_dtype, model.kv_dtype, model.kv_dtype))
+        ]
+        earlier = {t.buffer_address() for t in live}
+        assert not earlier & {t.buffer_address() for t in tt_inputs}, "an input landed on an earlier call's address"
+        live.extend(tt_inputs)
+        tt_out = call_sdpa(
+            *tt_inputs,
+            sq,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=None,
+            ccl_core_grid_offset=(0, grid[1]),
+        )
+        assert tt_out.buffer_address() not in earlier, "the output landed on an earlier call's address"
+        live.append(tt_out)
+        return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
+
+    return run, torch_sdpa_reference(Q, K, V, is_causal=False), (Q, K, V)
+
+
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(model_name):
+    """With fp32 dest, streaming_fp32_dest changes the compute path: same inputs, different bytes (the streaming path
+    packs a bf16 score block), both at the fp32-dest thresholds."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=True)
+    try:
+        run, reference, _ = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
+        legacy = run()
+        streaming = run(streaming_fp32_dest=True)
+        assert_pcc_rmse(reference, legacy, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "legacy fp32 dest")
+        assert_pcc_rmse(reference, streaming, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "streaming_fp32_dest")
+        assert not torch.equal(legacy, streaming), "streaming_fp32_dest gave the legacy path's bytes"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
+    """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
+    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte. A program-cache hit with
+    new inputs at new addresses matches their own reference: buffers move on a hit, the CCL row's cores included. A
+    start column inside the all-gather's cores is refused."""
+    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run, reference, inputs = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, model)
+        all_gather_cores = 2 * runtime.num_links
+        rectangle = run()
+        assert_pcc_rmse(reference, rectangle, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "rectangle")
+        entries = runtime.mesh_device.num_program_cache_entries()
+        with_ccl_row = run(ccl_row_sdpa_start_x=all_gather_cores)
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL row did not get its own program"
+        assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
+        new_inputs = tuple(torch.randn_like(t) for t in inputs)
+        new_reference = torch_sdpa_reference(*new_inputs, is_causal=False)
+        hit = run(new_inputs, ccl_row_sdpa_start_x=all_gather_cores)
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL-row call missed the cache"
+        assert_pcc_rmse(new_reference, hit, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "CCL-row hit, new inputs")
+        assert torch.equal(run(new_inputs), hit), "the CCL-row cache hit differs from the rectangle on its inputs"
+        with expect_error(RuntimeError, "overlap the all-gather cores"):
+            run(ccl_row_sdpa_start_x=all_gather_cores - 1)
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
+    """output_concat_heads writes the heads side by side, [B, 1, N, NH * DH]: byte for byte what nlp_concat_heads makes
+    of the default [B, NH, N, DH] output. v_heads_in_row reads V (and its gathered buffer) as [B, 1, N, NH * DH], the
+    QKV projection's layout: the output equals the default byte for byte."""
+    mesh_config = MESH_CONFIG
+    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+    assert not model.is_causal and not model.is_balanced
+    nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
+    sq = model.seq_len * mesh_config.sp_size
+    q_chunk_size, k_chunk_size = get_model_qk_configs(model)[0]
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+        mesh_device = runtime.mesh_device
+        torch.manual_seed(1234)
+        Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
+        K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
+        V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
+
+        def mesh_dims(seq_dim, heads_dim):  # SP shards the sequence, TP the heads (dim 1, or dim 3 side by side)
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return dims
+
+        def to_device(t, dtype, shard_dims):
+            return ttnn.from_torch(
+                t,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+            )
+
+        tt_q = to_device(Q, model.q_dtype, mesh_dims(2, 1))
+        tt_k = to_device(K, model.kv_dtype, mesh_dims(2, 1))
+        tt_v = to_device(V, model.kv_dtype, mesh_dims(2, 1))
+        p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, mesh_dims(None, 1))
+        p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, mesh_dims(None, 1))
+        fence_persistent_buffers(mesh_device)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+        )
+
+        def run(out_heads_dim, v=tt_v, buf_v=p_buf_v, **kwargs):
+            tt_out = call_sdpa(
+                tt_q,
+                tt_k,
+                v,
+                sq,
+                is_causal=False,
+                is_balanced=False,
+                p_buf_k=p_buf_k,
+                p_buf_v=buf_v,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                sp_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                worker_sub_device_id=runtime.worker_sub_device_id,
+                ccl_column=runtime.ccl_column,
+                **kwargs,
+            )
+            dims = mesh_dims(2, out_heads_dim)
+            composer = ttnn.create_mesh_composer(
+                mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims])
+            )
+            return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
+
+        default = run(1)
+        side_by_side = default.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhq * model.d_v)
+        assert torch.equal(run(3, output_concat_heads=True), side_by_side), "output_concat_heads changed the output"
+        assert nhq == nhk == nhv, "v_heads_in_row is MHA only"
+        v_row = V.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhv * model.d_v)
+        tt_v_row = to_device(v_row, model.kv_dtype, mesh_dims(2, 3))
+        p_buf_v_row = to_device(torch.zeros_like(v_row), model.kv_dtype, mesh_dims(None, 3))
+        fence_persistent_buffers(mesh_device)
+        in_row = run(1, v=tt_v_row, buf_v=p_buf_v_row, v_heads_in_row=True)
+        assert torch.equal(in_row, default), "v_heads_in_row changed the output"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+# One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
+# to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
+# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
+# "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row; "sub_device_skips_last_row":
+# the worker sub-device leaves out the CCL row. "heads": local heads (one
+# MHA head takes the shared-K chain). "d": the head dim, "chunked": Q half as long as K (chunked prefill),
+# "metadata": pass slot_id and kv_actual_isl_tensor, "sink": an attention sink (its own checks pass: fp32 dest off),
+# "bf8_kv": K, V and their buffers in bf8. The latent-V and missing-V refusals are C++-only (no Python call reaches them):
+# RingJointSdpaCclRowTest covers them. kv_valid_end_tensor never reaches these checks: without the metadata path
+# validate_metadata_tensors refuses it first.
+OPT_IN_REFUSALS = {
+    "concat_joint": ({"output_concat_heads": True, "joint": True}, "output_concat_heads: no joint inputs"),
+    "concat_sliding": (
+        {"output_concat_heads": True, "sliding_window_size": 128},
+        "output_concat_heads: self-attention only, not with the sliding-window",
+    ),
+    "concat_cross": ({"output_concat_heads": True, "is_cross": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_actual_isl": (
+        {"output_concat_heads": True, "kv_actual_isl": 256},
+        "output_concat_heads: self-attention only",
+    ),
+    "concat_chunked": ({"output_concat_heads": True, "chunked": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_cache_batch_idx": (
+        {"output_concat_heads": True, "kv_cache_batch_idx": 0},
+        "output_concat_heads: self-attention only",
+    ),
+    "concat_causal": ({"output_concat_heads": True, "is_causal": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_gqa": ({"output_concat_heads": True, "gqa": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_sink": ({"output_concat_heads": True, "sink": True}, "output_concat_heads: self-attention only"),
+    "concat_head_dim_80": (
+        {"output_concat_heads": True, "d": 80},
+        "output_concat_heads: the V head dim must be a multiple",
+    ),
+    "in_row_joint": ({"v_heads_in_row": True, "v": "row", "joint": True}, "v_heads_in_row: no joint inputs"),
+    "in_row_sliding": (
+        {"v_heads_in_row": True, "v": "row", "sliding_window_size": 128},
+        "v_heads_in_row: self-attention only, not with the sliding-window",
+    ),
+    "in_row_cross": ({"v_heads_in_row": True, "v": "row", "is_cross": True}, "v_heads_in_row: self-attention only"),
+    "in_row_chunked": ({"v_heads_in_row": True, "v": "row", "chunked": True}, "v_heads_in_row: self-attention only"),
+    "in_row_kv_actual_isl": (
+        {"v_heads_in_row": True, "v": "row", "kv_actual_isl": 256},
+        "v_heads_in_row: self-attention only",
+    ),
+    "in_row_metadata": ({"v_heads_in_row": True, "v": "row", "metadata": True}, "v_heads_in_row: self-attention only"),
+    "in_row_causal": (
+        {"v_heads_in_row": True, "v": "row", "is_causal": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_balanced": (
+        {"v_heads_in_row": True, "v": "row", "is_balanced": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_sink": ({"v_heads_in_row": True, "v": "row", "sink": True}, "v_heads_in_row: self-attention only"),
+    "in_row_head_dim_80": (
+        {"v_heads_in_row": True, "v": "row", "d": 80},
+        "v_heads_in_row: the head dim must be a multiple",
+    ),
+    "in_row_head_major_v": ({"v_heads_in_row": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
+    "in_row_gqa": ({"v_heads_in_row": True, "v": "row", "gqa": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
+    "in_row_head_major_buffer": ({"v_heads_in_row": True, "v": "row_v_only"}, "the gathered V buffer must have V's"),
+    "in_row_dynamic_local_n": (
+        {"v_heads_in_row": True, "v": "row", "dynamic_local_n": True},
+        "dynamic_local_n is not supported with v_heads_in_row",
+    ),
+    "streaming_bf16_dest": ({"streaming_fp32_dest": True}, "streaming_fp32_dest requires fp32_dest_acc_en=true"),
+    "streaming_k_splits": (
+        {"fp32": True, "streaming_fp32_dest": True, "k_splits": 2},
+        "streaming_fp32_dest is not supported with k_splits > 1",
+    ),
+    "streaming_causal": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_causal": True},
+        "streaming_fp32_dest supports non-causal, unbalanced attention only",
+    ),
+    "streaming_balanced": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_balanced": True},
+        "streaming_fp32_dest supports non-causal, unbalanced attention only",
+    ),
+    "streaming_gqa": (
+        {"fp32": True, "streaming_fp32_dest": True, "gqa": True},
+        "streaming_fp32_dest supports MHA with its own V only",
+    ),
+    "streaming_joint": (
+        {"fp32": True, "streaming_fp32_dest": True, "joint": True},
+        "streaming_fp32_dest does not support joint tensors",
+    ),
+    "streaming_cross": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_cross": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_sliding": (
+        {"fp32": True, "streaming_fp32_dest": True, "sliding_window_size": 128},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_kv_actual_isl": (
+        {"fp32": True, "streaming_fp32_dest": True, "kv_actual_isl": 256},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_chunked": (
+        {"fp32": True, "streaming_fp32_dest": True, "chunked": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_bf8_kv": (
+        {"fp32": True, "streaming_fp32_dest": True, "bf8_kv": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_dynamic_local_n": (
+        {"fp32": True, "streaming_fp32_dest": True, "dynamic_local_n": True},
+        "streaming_fp32_dest does not support dynamic_local_n",
+    ),
+    "streaming_matmul_fidelity": (
+        {"fp32": True, "streaming_fp32_dest": True, "matmul_math_fidelity": ttnn.MathFidelity.LoFi},
+        "streaming_fp32_dest does not support matmul_math_fidelity",
+    ),
+    "ccl_row_column_major": ({"x0": 4, "column_major": True}, "needs the all-gather on the row right below"),
+    "ccl_row_start_past_grid": ({"x0": "grid"}, "needs a start column < grid.x"),
+    "ccl_row_overlap": ({"x0": "overlap"}, "overlap the all-gather cores"),
+    "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_k_splits": ({"x0": 4, "k_splits": 2}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_full_height": ({"x0": 4, "full_height": True}, "are not all worker cores of the op's sub-device"),
+    "ccl_row_outside_sub_device": (
+        {"x0": 4, "sub_device_skips_last_row": True},
+        "are not all worker cores of the op's sub-device",
+    ),
+    "ccl_row_shared_k": ({"x0": 4, "heads": 1}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_sliding": ({"x0": 4, "sliding_window_size": 128}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_dynamic_local_n": (
+        {"x0": 4, "dynamic_local_n": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_kv_actual_isl": (
+        {"x0": 4, "kv_actual_isl": 256},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_cross": (
+        {"x0": 4, "is_cross": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_chunked": (
+        {"x0": 4, "chunked": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_sink": (
+        {"x0": 4, "sink": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_causal": ({"x0": 4, "is_causal": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
+    "ccl_row_balanced": (
+        {"x0": 4, "is_balanced": True},
+        "ccl_row_sdpa_start_x supports non-causal, unbalanced attention",
+    ),
+    "ccl_row_joint": ({"x0": 4, "joint": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
+}
+
+
+@pytest.fixture(scope="class")
+def refusal_runtime(request):
+    """One runtime per (fp32_dest_acc_en, sub_device_skips_last_row) pair (request.param) for the refusal cases, which run
+    no kernels: pytest groups the cases by it and closes one before opening the next, so no mesh outlives the class."""
+    fp32_dest_acc_en, sub_device_skips_last_row = request.param
+    runtime = open_ring_joint_sdpa_runtime(
+        MESH_CONFIG, fp32_dest_acc_en=fp32_dest_acc_en, sub_device_skips_last_row=sub_device_skips_last_row
+    )
+    yield runtime
+    close_ring_joint_sdpa_runtime(runtime)
+
+
+class TestRingJointSdpaOptInRefusals:
+    @pytest.mark.parametrize(
+        "refusal_runtime, case",
+        [
+            ((change.get("fp32", False), change.get("sub_device_skips_last_row", False)), case)
+            for case, (change, _) in OPT_IN_REFUSALS.items()
+        ],
+        indirect=["refusal_runtime"],
+        ids=list(OPT_IN_REFUSALS),
+    )
+    def test_ring_joint_attention_sdpa_opt_in_refusals(self, expect_error, refusal_runtime, case):
+        """Each refusal of the four opt-ins fires on its own input, matched by its own text."""
+        change, message = OPT_IN_REFUSALS[case]
+        mesh_config = MESH_CONFIG
+        runtime = refusal_runtime
+        mesh_device = runtime.mesh_device
+        local_heads, d = change.get("heads", 2), change.get("d", 128)
+        sq = 256 * mesh_config.sp_size
+        nhq = local_heads * mesh_config.tp_size
+        nhkv = nhq // 2 if change.get("gqa") else nhq
+
+        def to_device(t, seq_dim, heads_dim, mapper=None, dtype=ttnn.bfloat16):
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return ttnn.from_torch(
+                t,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=mapper
+                or ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+            )
+
+        tt_q = to_device(fa_rand(BATCH_SIZE, nhq, sq // 2 if change.get("chunked") else sq, d), 2, 1)
+        kv_dtype = ttnn.bfloat8_b if change.get("bf8_kv") else ttnn.bfloat16
+        tt_k = to_device(fa_rand(BATCH_SIZE, nhkv, sq, d), 2, 1, dtype=kv_dtype)
+        p_buf_k = to_device(torch.zeros(BATCH_SIZE, nhkv, sq, d), None, 1, dtype=kv_dtype)
+        v = fa_rand(BATCH_SIZE, nhkv, sq, d)
+        v_row = v.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhkv * d)
+        layout = change.get("v")
+        tt_v = to_device(v_row, 2, 3, dtype=kv_dtype) if layout else to_device(v, 2, 1, dtype=kv_dtype)
+        p_buf_v = (
+            to_device(torch.zeros_like(v_row), None, 3, dtype=kv_dtype)
+            if layout == "row"
+            else to_device(torch.zeros_like(v), None, 1, dtype=kv_dtype)
+        )
+        sink = to_device(torch.zeros(1, nhq, 1, 1), None, 1) if change.get("sink") else None
+        joint = [None] * 3
+        if change.get("joint"):
+            replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+            joint = [to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate) for nh in (nhq, nhkv, nhkv)]
+        logical_n = sq
+        if change.get("dynamic_local_n"):
+            logical_n = ttnn.from_torch(
+                torch.tensor([sq], dtype=torch.int64).reshape(1, 1, 1, 1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+        slot_id = kv_actual_isl_tensor = None
+        if change.get("metadata"):
+            slot_id, kv_actual_isl_tensor = (_make_ring_mla_scalar_tensor(mesh_device, value) for value in (0, sq))
+        x0 = change.get("x0")
+        grid, ccl_offset, column_major = runtime.sdpa_compute_grid, (runtime.ccl_column, 0), True
+        if x0 is not None and not change.get("column_major"):
+            full = mesh_device.compute_with_storage_grid_size()
+            grid, column_major = (full.x, full.y if change.get("full_height") else full.y - 1), False
+            ccl_offset = (0, grid[1])
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+            k_splits=change.get("k_splits", 1),
+            matmul_math_fidelity=change.get("matmul_math_fidelity"),
+            streaming_fp32_dest=change.get("streaming_fp32_dest", False),
+            ccl_row_sdpa_start_x={"grid": grid[0], "overlap": 2 * runtime.num_links - 1}.get(x0, x0),
+        )
+        with expect_error(RuntimeError, re.escape(message)):
+            ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                tt_q,
+                tt_k,
+                tt_v,
+                *joint,
+                persistent_output_buffer_k=p_buf_k,
+                persistent_output_buffer_v=p_buf_v,
+                joint_strategy="rear",
+                logical_n=logical_n,
+                is_causal=change.get("is_causal", False),
+                is_balanced=change.get("is_balanced", False),
+                is_cross=change.get("is_cross", False),
+                kv_actual_isl=change.get("kv_actual_isl"),
+                kv_cache_batch_idx=change.get("kv_cache_batch_idx"),
+                slot_id=slot_id,
+                kv_actual_isl_tensor=kv_actual_isl_tensor,
+                sliding_window_size=change.get("sliding_window_size"),
+                attention_sink=sink,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=ccl_offset,
+                use_column_major_ccl=column_major,
+                dynamic_local_n=change.get("dynamic_local_n", False),
+                output_concat_heads=change.get("output_concat_heads", False),
+                v_heads_in_row=change.get("v_heads_in_row", False),
+            )
+
+
+def test_ring_joint_attention_sdpa_served_flux3_klein_config():
+    """The ring call FLUX 3 Klein serves: fp32 dest with streaming_fp32_dest, ccl_row_sdpa_start_x, V in row, the
+    concat-heads output, approximate exp, q 224 / k 512 with more Q chunks than cores, and logical_n as a device tensor
+    ending inside the last device's rows. Checked against an fp64 reference on sampled query rows."""
+    mesh_config = MESH_CONFIG
+    runtime = open_ring_joint_sdpa_runtime(mesh_config, fp32_dest_acc_en=True)
+    try:
+        mesh_device = runtime.mesh_device
+        nh, d, pad = 6 * mesh_config.tp_size, 128, 704
+        sq = 4480 * mesh_config.sp_size
+        logical_n = sq - pad
+        torch.manual_seed(1234)
+        Q, K, V = (torch.randn(BATCH_SIZE, nh, sq, d) for _ in range(3))
+        v_row = V.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nh * d)
+
+        def mesh_dims(seq_dim, heads_dim):
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return dims
+
+        def to_device(t, seq_dim, heads_dim):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_dims(seq_dim, heads_dim)
+                ),
+            )
+
+        tt_q, tt_k = to_device(Q, 2, 1), to_device(K, 2, 1)
+        tt_v = to_device(v_row, 2, 3)
+        p_buf_k = to_device(torch.zeros_like(K), None, 1)
+        p_buf_v = to_device(torch.zeros_like(v_row), None, 3)
+        fence_persistent_buffers(mesh_device)
+        logical_n_tensor = ttnn.from_torch(
+            torch.tensor([logical_n], dtype=torch.int64).reshape(1, 1, 1, 1),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        full = mesh_device.compute_with_storage_grid_size()
+        grid = (full.x, full.y - 1)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=224,
+            k_chunk_size=512,
+            exp_approx_mode=True,
+            min_blocked_pack_tiles=2,
+            streaming_fp32_dest=True,
+            ccl_row_sdpa_start_x=2 * runtime.num_links,
+        )
+        tt_out = call_sdpa(
+            tt_q,
+            tt_k,
+            tt_v,
+            logical_n_tensor,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=None,
+            ccl_core_grid_offset=(0, grid[1]),
+            output_concat_heads=True,
+            v_heads_in_row=True,
+        )
+        composer = ttnn.create_mesh_composer(
+            mesh_device, ttnn.MeshComposerConfig(*[-1 if dim is None else dim for dim in mesh_dims(2, 3)])
+        )
+        out = ttnn.to_torch(tt_out, mesh_composer=composer)
+        rows = torch.linspace(0, logical_n - 1, 64).long()
+        got = out[0, 0, rows].reshape(len(rows), nh, d).permute(1, 0, 2).double()
+        scores = torch.einsum("hrd,hkd->hrk", Q[0][:, rows].double(), K[0][:, :logical_n].double()) / d**0.5
+        expected = torch.einsum("hrk,hkd->hrd", torch.softmax(scores, dim=-1), V[0][:, :logical_n].double())
+        assert_pcc_rmse(expected, got, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "served FLUX 3 Klein config")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.parametrize(
     "b,sq,nhq,nhk,d_q,d_k,d_v,q_chunk_size,k_chunk_size,is_balanced,q_dtype,kv_dtype",
     RING_MLA_TEST_CONFIGS,
@@ -7443,9 +8076,8 @@ def test_is_supported_ring_joint_head_mode(nhq, nhk, nhv, supported):
     [
         (False, True, False, "GQA with joint tensors"),
         (True, True, True, "attention_sink does not support joint attention tensors"),
-        (True, False, False, "attention_sink is supported only for causal attention"),
     ],
-    ids=["gqa_joint", "sink_joint", "sink_noncausal"],
+    ids=["gqa_joint", "sink_joint"],
 )
 def test_ring_joint_attention_gqa_with_joint_tensors_rejected(
     expect_error, use_attention_sink, include_joint_tensors, is_causal, expected_message
@@ -7732,6 +8364,160 @@ def test_ring_joint_attention_rotated_q_sink_accuracy_and_cache_reuse(q_chunk_si
         )
     finally:
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+def run_ring_joint_non_causal(
+    runtime,
+    mesh_config,
+    *,
+    heads_per_chip,
+    local_seq,
+    pad_rows,
+    q_chunk_size,
+    k_chunk_size,
+    kv_dtype=ttnn.bfloat16,
+    use_attention_sink=False,
+    program_config_kwargs=None,
+    inputs=None,
+    check_rows=None,
+    timed_iterations=0,
+):
+    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call)."""
+    sp, tp = mesh_config.sp_size, mesh_config.tp_size
+    nh, sq = heads_per_chip * tp, local_seq * sp
+    logical_n = sq - pad_rows
+    head_dim = 128
+    mesh_device = runtime.mesh_device
+    torch.manual_seed(1234)
+    if inputs is None:
+        inputs = tuple(fa_rand(1, nh, sq, head_dim) for _ in range(3))
+    Q, K, V = inputs
+    sink = None
+    if use_attention_sink:
+        sink = torch.linspace(-4.0, 12.0, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
+
+    tp_dim = 1 if tp > 1 else None
+
+    def to_device(t, dtype, seq_dim):
+        dims = [None, None]
+        dims[runtime.tp_axis], dims[runtime.sp_axis] = tp_dim, seq_dim
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+        )
+
+    tt_Q = to_device(Q, ttnn.bfloat16, 2)
+    tt_K, tt_V = (to_device(t, kv_dtype, 2) for t in (K, V))
+    gather_k, gather_v = (to_device(torch.zeros(1, nh, sq, head_dim), kv_dtype, None) for _ in range(2))
+    fence_persistent_buffers(mesh_device)
+    tt_sink = to_device(sink, ttnn.bfloat16, None) if sink is not None else None
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+        **(program_config_kwargs or {}),
+    )
+
+    def run():
+        return call_sdpa(
+            tt_Q,
+            tt_K,
+            tt_V,
+            logical_n,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=gather_k,
+            p_buf_v=gather_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=runtime.ccl_column,
+            attention_sink=tt_sink,
+        )
+
+    tt_out = run()
+    ms = None
+    if timed_iterations:
+        ttnn.synchronize_device(mesh_device)
+        start = time.perf_counter()
+        for _ in range(timed_iterations):
+            tt_out = run()
+        ttnn.synchronize_device(mesh_device)
+        ms = (time.perf_counter() - start) * 1000 / timed_iterations
+    dims = [-1, -1]
+    dims[runtime.tp_axis], dims[runtime.sp_axis] = 1, 2
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*dims))
+    out = ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :logical_n].float()
+
+    rows = torch.arange(logical_n) if check_rows is None else torch.randperm(logical_n)[:check_rows].sort().values
+    kv_ref = [t[:, :, :logical_n] for t in (K, V)]
+    if kv_dtype == ttnn.bfloat8_b:  # compare with what the device holds
+        kv_ref = [ttnn.to_torch(ttnn.from_torch(t, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT)) for t in kv_ref]
+    ref = torch_sdpa_reference(*(t.bfloat16().float() for t in [Q[:, :, rows]] + kv_ref), attention_sink=sink)
+    assert_pcc_rmse(
+        ref.float(),
+        out[:, :, rows],
+        DEFAULT_PCC_THRESHOLD,
+        DEFAULT_RMSE_THRESHOLD,
+        f"non-causal ring SDPA {heads_per_chip}h x {sq - pad_rows} rows q{q_chunk_size} k{k_chunk_size} "
+        f"kv {kv_dtype} sink {use_attention_sink} {program_config_kwargs or ''}",
+    )
+    if ms is not None:
+        logger.info(f"non-causal ring SDPA {sq - pad_rows} rows {program_config_kwargs or ''}: {ms:.3f} ms per call")
+    return out, ms
+
+
+# padded: logical_n falls inside a tile, with partial Q and K chunks.
+NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
+NON_CAUSAL_SHAPE_AXIS = dict(zip(["aligned", "padded"], NON_CAUSAL_SHAPES))
+
+
+def ci_cases(axes, ci_ids):
+    """pytest.params of the product of axes ({id: values}), ids joined with "-"; on CI only those in ci_ids."""
+    cases = [
+        pytest.param(*(v for _, vals in combo for v in vals), id="-".join(i for i, _ in combo))
+        for combo in product(*(axis.items() for axis in axes))
+    ]
+    return [c for c in cases if os.environ.get("CI") != "true" or c.id in ci_ids]
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"sink": (ttnn.bfloat16, True), "bf8_kv": (ttnn.bfloat8_b, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"sink-aligned", "bf8_kv_sink-padded"},
+    ),
+)
+def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink
+):
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
 
 
 @pytest.mark.timeout(1200)
@@ -9606,6 +10392,59 @@ def test_ring_joint_attention_dynamic_local_n_rehashes_on_width_change():
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
 
+@pytest.mark.timeout(1800)
+def test_ring_joint_attention_dynamic_local_n_rehashes_on_output_concat_heads():
+    """The dynamic-length program hash keys output_concat_heads: the same inputs with the heads written side by side
+    build a new program (a reused one would write the default head layout), and their output is the default's heads
+    side by side."""
+    mesh_config = _h3_dynamic_mesh_config()
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+        mesh = runtime.mesh_device
+        heads = H3_DYNAMIC_CHAIN_HEADS_PER_CHIP * mesh_config.tp_size
+        rows = 16 * 32 * mesh_config.sp_size
+        torch.manual_seed(1234)
+        q, k, v = (torch.randn(1, heads, rows, H3_DYNAMIC_HEAD_DIM, dtype=torch.bfloat16) for _ in range(3))
+        tt_q, tt_k, tt_v, logical_n = _h3_dynamic_device_inputs(runtime, q, k, v, rows)
+        gather_k, gather_v = _h3_dynamic_gather_buffers(
+            runtime,
+            mesh_config,
+            H3_DYNAMIC_HEAD_DIM,
+            heads_per_chip=H3_DYNAMIC_CHAIN_HEADS_PER_CHIP,
+            capacity_tiles=H3_DYNAMIC_CHAIN_CAPACITY_TILES,
+        )
+        semaphores = _h3_dynamic_semaphores(runtime)
+
+        def run(**overrides):
+            return _h3_dynamic_op(
+                runtime,
+                tt_q,
+                tt_k,
+                tt_v,
+                logical_n,
+                gather_k,
+                gather_v,
+                semaphores,
+                qk_chunks=H3_DYNAMIC_QK_CHUNKS["long"],
+                **overrides,
+            )
+
+        mesh.disable_and_clear_program_cache()
+        mesh.enable_program_cache()
+        default = _h3_dynamic_to_torch(runtime, run())
+        entries = mesh.num_program_cache_entries()
+        out = run(output_concat_heads=True)
+        assert mesh.num_program_cache_entries() == entries + 1, "output_concat_heads reused the default program"
+        dims = [None, None]
+        dims[runtime.tp_axis] = 3
+        dims[runtime.sp_axis] = 2
+        composer = ttnn.create_mesh_composer(mesh, ttnn.MeshComposerConfig(dims[0], dims[1]))
+        side_by_side = default.permute(0, 2, 1, 3).reshape(1, 1, rows, heads * H3_DYNAMIC_HEAD_DIM)
+        assert torch.equal(ttnn.to_torch(out, mesh_composer=composer), side_by_side), "output_concat_heads layout"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
 # Causal dynamic_local_n. The gqa variants are the MiniMax-H3 prompt encoder's call on the 4x8: 16 Q / 2 K / 2 V
 # heads per chip, 1..20 tile rows per chip. Per variant: (Q heads, K/V heads) per chip, (q_chunk, k_chunk).
 H3_CAUSAL_DYNAMIC_VARIANTS = {
@@ -9906,4 +10745,367 @@ def test_ring_joint_sdpa_cache_hit_uses_new_semaphores(sliding):
             f"max |call 2 - call 1| = {max((out_b[i] - out_a[i]).abs().max().item() for i in differ)}"
         )
     finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
+def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(topology, expect_error):
+    """A first call that passes one buffer as both Q and K builds an entry whose buffer bindings cannot be re-patched
+    (the binding resolver bails on the alias). A same-shape hit with distinct tensors must then raise, as the
+    descriptor adapter does for an op without an override, instead of running on the first call's addresses."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology, num_global_semaphores=3)
+    mesh_device = runtime.mesh_device
+    try:
+        sp_dims = [None, None]
+        sp_dims[runtime.sp_axis] = 2
+        buf_dims = [None, None]
+        if MESH_CONFIG.tp_size > 1:
+            sp_dims[runtime.tp_axis] = 1
+            buf_dims[runtime.tp_axis] = 1
+
+        def to_mesh(t, dims):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+            )
+
+        b, nh, d = 1, 4 * MESH_CONFIG.tp_size, 128
+        sq = 256 * MESH_CONFIG.sp_size
+        tt_q, tt_k, tt_v = (to_mesh(fa_rand(b, nh, sq, d), sp_dims) for _ in range(3))
+        p_buf_k = to_mesh(torch.zeros(b, nh, sq, d), buf_dims)
+        p_buf_v = to_mesh(torch.zeros(b, nh, sq, d), buf_dims)
+        fence_persistent_buffers(mesh_device)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+
+        def run(q, k):
+            call_sdpa(
+                q,
+                k,
+                tt_v,
+                sq,
+                is_causal=False,
+                is_balanced=False,
+                p_buf_k=p_buf_k,
+                p_buf_v=p_buf_v,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                sp_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                worker_sub_device_id=runtime.worker_sub_device_id,
+                ccl_column=runtime.ccl_column,
+            )
+            ttnn.synchronize_device(mesh_device)
+
+        run(tt_q, tt_q)
+        entries = mesh_device.num_program_cache_entries()
+        with expect_error(RuntimeError, "passed the same buffer in more than one tensor slot"):
+            run(tt_q, tt_k)
+        assert mesh_device.num_program_cache_entries() == entries, "the second call must be a program-cache hit"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
+@pytest.mark.parametrize("joint_seq_len", [0, 128], ids=["no_joint", "joint"])
+def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
+    """Program-cache hits whose tensors sit at new addresses with new contents. A hit re-patches every buffer binding;
+    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time (Ring with a joint sequence
+    only, which has every slot), and finally run on reallocated tensors. Each output must match torch and, byte for
+    byte, a fresh-cache run of the same inputs. Ring merges the per-chip programs into one; on Linear the ends'
+    runtime-arg counts differ, the merge declines and the hits patch per-chip programs."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology)
+    mesh_device = runtime.mesh_device
+    try:
+        b, nh, d = 1, 4 * MESH_CONFIG.tp_size, 128
+        sq = 256 * MESH_CONFIG.sp_size
+        sp_dims, buf_dims, joint_dims = [None, None], [None, None], [None, None]
+        sp_dims[runtime.sp_axis] = 2
+        if MESH_CONFIG.tp_size > 1:
+            for dims in (sp_dims, buf_dims, joint_dims):
+                dims[runtime.tp_axis] = 1
+        slot_dims = {"q": sp_dims, "k": sp_dims, "v": sp_dims, "buf_k": buf_dims, "buf_v": buf_dims}
+        slot_seq = {"q": sq, "k": sq, "v": sq, "buf_k": sq, "buf_v": sq}
+        if joint_seq_len:
+            slot_dims.update(joint_q=joint_dims, joint_k=joint_dims, joint_v=joint_dims)
+            slot_seq.update(joint_q=joint_seq_len, joint_k=joint_seq_len, joint_v=joint_seq_len)
+
+        def tensor_set():
+            host = {name: torch.randn(b, nh, seq, d) for name, seq in slot_seq.items()}
+            dev = {
+                name: ttnn.from_torch(
+                    t,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(
+                        mesh_device, mesh_shape=tuple(mesh_device.shape), dims=slot_dims[name]
+                    ),
+                )
+                for name, t in host.items()
+            }
+            return host, dev
+
+        torch.manual_seed(1234)
+        sets = {"A": tensor_set(), "B": tensor_set()}
+        fence_persistent_buffers(mesh_device)
+        shared = [n for n in slot_dims if sets["A"][1][n].buffer_address() == sets["B"][1][n].buffer_address()]
+        assert not shared, f"sets A and B share addresses for {shared}"
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+
+        def run(pick):
+            dev = {name: sets[pick[name]][1][name] for name in slot_dims}
+            out, joint_out, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                dev["q"],
+                dev["k"],
+                dev["v"],
+                dev.get("joint_q"),
+                dev.get("joint_k"),
+                dev.get("joint_v"),
+                persistent_output_buffer_k=dev["buf_k"],
+                persistent_output_buffer_v=dev["buf_v"],
+                joint_strategy="rear",
+                logical_n=sq,
+                is_causal=False,
+                is_balanced=False,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=(runtime.ccl_column, 0),
+                use_column_major_ccl=True,
+            )
+            ttnn.synchronize_device(mesh_device)
+            return out, joint_out
+
+        def per_device(outs):
+            return [[ttnn.to_torch(t) for t in ttnn.get_device_tensors(o)] for o in outs if o is not None]
+
+        out_dims, joint_out_dims = [None, None], [None, None]
+        out_dims[runtime.sp_axis] = 2
+        joint_out_dims[runtime.sp_axis] = 0  # the joint output is replicated over the ring: stack the copies on batch
+        if MESH_CONFIG.tp_size > 1:
+            out_dims[runtime.tp_axis] = joint_out_dims[runtime.tp_axis] = 1
+
+        def composer(dims):
+            return ttnn.create_mesh_composer(
+                mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims])
+            )
+
+        def fresh_run(pick, label):
+            """A fresh-cache run of `pick`, checked against torch; returns its per-device outputs."""
+            mesh_device.disable_and_clear_program_cache()
+            mesh_device.enable_program_cache()
+            out, joint_out = run(pick)
+            host = {name: sets[pick[name]][0][name] for name in slot_dims}
+
+            def sequence(name):
+                return torch.cat([host[name]] + ([host[f"joint_{name}"]] if joint_seq_len else []), dim=2)
+
+            reference = torch_sdpa_reference(sequence("q"), sequence("k"), sequence("v"), is_causal=False)
+            tt_out = ttnn.to_torch(out, mesh_composer=composer(out_dims))[:, :, :sq]
+            assert_pcc_rmse(reference[:, :, :sq], tt_out, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, label)
+            if joint_seq_len:
+                for copy in ttnn.to_torch(joint_out, mesh_composer=composer(joint_out_dims))[:, :, :joint_seq_len]:
+                    assert_pcc_rmse(
+                        reference[0, :, sq:], copy, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, f"{label} joint"
+                    )
+            return per_device((out, joint_out))
+
+        def assert_matches_fresh(got, fresh, label):
+            differ = [
+                (o, dev)
+                for o in range(len(fresh))
+                for dev in range(len(fresh[o]))
+                if not torch.equal(got[o][dev], fresh[o][dev])
+            ]
+            assert not differ, f"{label}: (output, device) pairs differ from a fresh-cache run: {differ[:8]}"
+
+        all_a = {name: "A" for name in slot_dims}
+        picks = [all_a, {name: "B" for name in slot_dims}, all_a]
+        if topology == Topology.Ring and joint_seq_len:
+            picks += [{**all_a, name: "B"} for name in slot_dims]
+        fresh = [fresh_run(pick, f"call {i} {pick}") for i, pick in enumerate(picks)]
+
+        def hit(pick):
+            entries = mesh_device.num_program_cache_entries()
+            outs = run(pick)
+            assert mesh_device.num_program_cache_entries() == entries, f"{pick} was not a program-cache hit"
+            return outs
+
+        mesh_device.disable_and_clear_program_cache()
+        mesh_device.enable_program_cache()
+        hit_outs = [run(picks[0])] + [hit(pick) for pick in picks[1:]]  # all kept alive: each output at a new address
+        for i, (pick, outs) in enumerate(zip(picks, hit_outs)):
+            assert_matches_fresh(per_device(outs), fresh[i], f"call {i} {pick}")
+
+        sets["C"] = tensor_set()  # allocated before A is freed, so no slot can land on an address it held
+        fence_persistent_buffers(mesh_device)
+        old = {sets[k][1][n].buffer_address() for k in "AB" for n in slot_dims}
+        reused = [n for n in slot_dims if sets["C"][1][n].buffer_address() in old]
+        assert not reused, f"the reallocated set reuses earlier addresses for {reused}"
+        for t in sets.pop("A")[1].values():
+            ttnn.deallocate(t)
+        all_c = {name: "C" for name in slot_dims}
+        realloc_hit = per_device(hit(all_c))
+        assert_matches_fresh(realloc_hit, fresh_run(all_c, "reallocated"), "reallocated")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.timeout(1800)
+def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
+    """A hit re-patches the merged program's buffer addresses, and dispatch retargets runtime args at the first
+    enqueue, in a trace capture and when cached command sequences are rebuilt. So the hits here alternate the tensor
+    sets around a trace capture + replay, under another sub-device manager (its own command sequences) and after
+    switching back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run of the same inputs."""
+    runtime = open_ring_joint_sdpa_runtime(
+        MESH_CONFIG, topology=Topology.Ring, trace_region_size=RING_JOINT_TRACE_REGION_SIZE
+    )
+    mesh_device = runtime.mesh_device
+    trace_id = None
+    try:
+        b, nh, d = 1, 4 * MESH_CONFIG.tp_size, 128
+        sq = 256 * MESH_CONFIG.sp_size
+        sp_dims, buf_dims = [None, None], [None, None]
+        sp_dims[runtime.sp_axis] = 2
+        if MESH_CONFIG.tp_size > 1:
+            sp_dims[runtime.tp_axis] = buf_dims[runtime.tp_axis] = 1
+        slot_dims = {"q": sp_dims, "k": sp_dims, "v": sp_dims, "buf_k": buf_dims, "buf_v": buf_dims}
+
+        def tensor_set():
+            return {
+                name: ttnn.from_torch(
+                    torch.randn(b, nh, sq, d),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+                )
+                for name, dims in slot_dims.items()
+            }
+
+        torch.manual_seed(1234)
+        sets = {"A": tensor_set(), "B": tensor_set()}
+        fence_persistent_buffers(mesh_device)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+
+        def launch(name):
+            t = sets[name]
+            out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                t["q"],
+                t["k"],
+                t["v"],
+                None,
+                None,
+                None,
+                persistent_output_buffer_k=t["buf_k"],
+                persistent_output_buffer_v=t["buf_v"],
+                joint_strategy="rear",
+                logical_n=sq,
+                is_causal=False,
+                is_balanced=False,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=(runtime.ccl_column, 0),
+                use_column_major_ccl=True,
+            )
+            return out
+
+        def per_device(out):
+            return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(out)]
+
+        def run(name):
+            out = launch(name)
+            ttnn.synchronize_device(mesh_device)
+            return per_device(out)
+
+        fresh = {}
+        for name in sets:
+            mesh_device.disable_and_clear_program_cache()
+            mesh_device.enable_program_cache()
+            fresh[name] = run(name)
+        assert any(not torch.equal(x, y) for x, y in zip(fresh["A"], fresh["B"])), "sets A and B give equal outputs"
+
+        def check(got, name, label):
+            differ = [dev for dev, (x, y) in enumerate(zip(got, fresh[name])) if not torch.equal(x, y)]
+            assert not differ, f"{label}: devices {differ[:8]} differ from a fresh-cache run of set {name}"
+
+        def hit(name, label):
+            entries = mesh_device.num_program_cache_entries()
+            got = run(name)
+            assert mesh_device.num_program_cache_entries() == entries, f"{label} was not a program-cache hit"
+            check(got, name, label)
+
+        mesh_device.disable_and_clear_program_cache()
+        mesh_device.enable_program_cache()
+        check(run("A"), "A", "miss")
+        hit("B", "hit before the trace")
+
+        entries = mesh_device.num_program_cache_entries()
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        traced = launch("A")
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        assert mesh_device.num_program_cache_entries() == entries, "the trace capture was not a program-cache hit"
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        check(per_device(traced), "A", "trace replay")
+        hit("B", "hit after the trace capture")
+        hit("A", "second hit after the trace capture")
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        check(per_device(traced), "A", "trace replay after eager hits")
+        ttnn.release_trace(mesh_device, trace_id)
+        trace_id = None
+
+        full_grid = mesh_device.compute_with_storage_grid_size()
+        crs = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_grid.x - 1, full_grid.y - 1))}
+        )
+        other = mesh_device.create_sub_device_manager([ttnn.SubDevice([crs])], 0)
+        mesh_device.load_sub_device_manager(other)
+        mesh_device.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
+        hit("B", "hit under another sub-device manager")
+        hit("A", "second hit under another sub-device manager")
+        mesh_device.load_sub_device_manager(runtime.sub_device_manager_id)
+        mesh_device.set_sub_device_stall_group([runtime.worker_sub_device_id])
+        mesh_device.remove_sub_device_manager(other)
+        hit("B", "hit after a sub-device manager change")
+        hit("A", "second hit after a sub-device manager change")
+    finally:
+        if trace_id is not None:
+            ttnn.release_trace(mesh_device, trace_id)
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)

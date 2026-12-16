@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -98,11 +99,11 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
 _K31_MLA_ROWS = [2, 6]
 _K31_KDA_ROWS = [0, 1, 3, 4, 5]
 # The stage layouts K3.1 runs: one 8x4 stage per galaxy (SP on axis 0, 5120-token chunks, TP-replicated table) and
-# the manifest's 4x4 stage (SP on the axis-1 ring, 2560-token chunks, KV TP-deduped over all 16 chips, as the
+# the manifest's 4x4 stage (SP on the axis-0 line, 2560-token chunks, KV TP-deduped over all 16 chips, as the
 # runner allocates it).
 _K31_LAYOUTS = [
     pytest.param(SimpleNamespace(mesh=(8, 4), sp_axis=0, chunk=5120, tp_deduped=False), id="8x4-sp0"),
-    pytest.param(SimpleNamespace(mesh=(4, 4), sp_axis=1, chunk=2560, tp_deduped=True), id="4x4-sp1"),
+    pytest.param(SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560, tp_deduped=True), id="4x4"),
 ]
 
 
@@ -244,8 +245,7 @@ def test_kimi_k31_index_and_kda_share_one_table(tmp_path, monkeypatch, layout):
 def _assert_token_runs_on_their_sp_tp_chips(table, layout):
     """Each 32-token run of kvpe and index sits on the chips of its SP index s, the run's 1/sp of the chunk, at
     mesh coordinate s on the SP axis: all tp chips of that SP row when TP-replicated, and when TP-deduped only TP
-    index t, the run's 1/(sp*tp) of the chunk. On the 4x4 stage (SP on axis 1) that is chip (t, s); a builder
-    that read mesh rows as SP rows would put it on (s, t)."""
+    index t, the run's 1/(sp*tp) of the chunk: chip (s, t) with SP on mesh axis 0."""
     sp_axis = layout.sp_axis
     sp, tp = layout.mesh[sp_axis], layout.mesh[1 - sp_axis]
     run = 32
@@ -286,3 +286,75 @@ def test_full_mesh_gather_of_a_striped_cache_is_refused_with_sp_on_axis_1(expect
         assert_full_mesh_stripe_order(striped, 1, "test")
     # Sharded on one axis (rank-1 topology): no full-mesh ordering to get wrong.
     assert_full_mesh_stripe_order(_with_distribution_rank(1), 1, "test")
+
+
+@pytest.mark.parametrize(
+    "mesh_shape,sp_axis,stored_heads",
+    [pytest.param((8, 4), 0, 3, id="8x4-sp0"), pytest.param((4, 4), 0, 6, id="4x4")],
+)
+def test_kimi_k3_kda_slab_must_match_the_geometry(
+    tmp_path, monkeypatch, expect_error, mesh_shape, sp_axis, stored_heads
+):
+    """The walk strides each slab by the geometry's stored heads (96 / (SP * TP): 3 on 8x4, 6 on 4x4), so a slab sized
+    otherwise would publish wrong addresses; the table build refuses it."""
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
+    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
+
+    cache = SimpleNamespace(shape=(1, 1, 32, 32), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x10000)
+    kda_layout = [{"rank": 0, "first_layer": 0, "count": 1, "base_addr": 0x20000}]
+    monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", lambda **kwargs: None)
+    monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_kda", lambda **kwargs: None)
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: False)
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+
+    def build(stored_heads):
+        geometry = KdaContractGeometry.from_kda_config(
+            kimi_k3_kda_config(), mesh_shape=mesh_shape, sp_axis=sp_axis, tp_axis=1 - sp_axis
+        )
+        # Real ttnn.Shape, as a device slab reports it: it indexes but does not slice.
+        slab = SimpleNamespace(shape=ttnn.Shape([1, stored_heads, 128, 128]), buffer_aligned_page_size=lambda: 4096)
+        convolution = SimpleNamespace(
+            shape=ttnn.Shape([1, 6 * stored_heads, 192]), buffer_aligned_page_size=lambda: 384
+        )
+        spec = kv_chunk_table.KdaTableSpec(
+            geometry=geometry,
+            recurrent=slab,
+            convolution=convolution,
+            recurrent_layout=kda_layout,
+            convolution_layout=kda_layout,
+            layer_rows=[0],
+        )
+        return kv_chunk_table._build_and_serialize_merged_kv_chunk_table(
+            mesh_device=None,
+            caches=[("kvpe", cache), ("kda_recurrent", spec), ("kda_convolution", spec)],
+            seq_len=32,
+            num_layers=2,
+            mesh_shape=mesh_shape,
+            sp_axis=sp_axis,
+            tp_axis=1 - sp_axis,
+            num_users=1,
+            path=str(tmp_path / f"k3_{stored_heads}.pb"),
+            stage_layouts=[[{"rank": 0, "first_layer": 0, "count": 1, "base_addr": 0x10000}]],
+            kvpe_layer_rows=[1],
+        )
+
+    # The KDA configs decode agrees on (tt-blaze cache_migration.py), unchanged by storing each head on one chip.
+    tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(build(stored_heads=stored_heads))
+    assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01", "02"]
+    published = [
+        (
+            table.config(i).tensor_type,
+            table.config(i).max_sequence_length,
+            table.config(i).chunk_n_tokens,
+            table.config(i).chunk_size_bytes,
+        )
+        for i in (1, 2)
+    ]
+    assert published == [(tensor_type.Snapshot, 36_864, 96, 16_384), (tensor_type.Snapshot, 36_864, 64, 384)]
+    # A slab holding a TP column's full 24 heads per chip (the pre-sharding size, TP4 on both layouts) is refused.
+    with expect_error(
+        AssertionError,
+        re.escape(f"slab holds (24, 128, 128) per layer but the geometry stores ({stored_heads}, 128, 128)"),
+    ):
+        build(stored_heads=24)

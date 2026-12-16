@@ -215,42 +215,24 @@ MESH_CONFIGS = [
     ),
 ]
 
-# test_forward_pass also runs SP on mesh axis 1 (TP on axis 0), the 4x4-stage layout. The 4x2 LoudBox
-# entry keeps TP=4 there, so it is the transposed twin of fabric2d-mesh-2x4.
+# test_forward_pass also runs the 4x4-stage layout.
 FORWARD_PASS_MESH_CONFIGS = [pytest.param(*p.values, 0, marks=p.marks, id=p.id) for p in MESH_CONFIGS] + [
-    pytest.param(
-        (4, 2),
-        fabric2d_device_params(),
-        2,
-        1,
-        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-        id="fabric2d-mesh-4x2-sp1",
-    ),
-    # Galaxy with SP=4 on mesh axis 1 and TP=8 on axis 0.
-    pytest.param(
-        (8, 4),
-        torus_xy_device_params(),
-        2,
-        1,
-        marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-        id="torus-xy-8x4-sp1",
-    ),
-    # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+    # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
     pytest.param(
         (4, 4),
         torus_x_device_params(),
         2,
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id="torus-x-4x4",
     ),
     pytest.param(
         (4, 4),
         torus_xy_device_params(),
         2,
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-xy-4x4-sp1",
+        id="torus-xy-4x4",
     ),
 ]
 

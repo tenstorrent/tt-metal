@@ -40,7 +40,7 @@
 //
 // On WH/BH that is a save/restore of the partials CB's fifo_rd_ptr/fifo_wr_ptr. Quasar compute has no
 // cb_interface (it tracks DFB state in g_dfb_interface), so the equivalent position is the DFB ring
-// state: tc_slots[].cursor_entry_idx (plus wr_entry_ptr for the packer); the byte offset is derived
+// state: tc_slots[].wr_entry_idx / rd_entry_idx (plus wr_entry_ptr for the packer); the byte offset is derived
 // from it. Those advance only via dfb_advance_slot() on push_back/pop_front, so
 // snapshotting and restoring them reproduces the rewind exactly. The PARTIALS_* macros below abstract
 // the two arches; the *_WR/_RD variants are only ever expanded inside PACK()/UNPACK(); the _WR ones also
@@ -56,14 +56,14 @@ using PartialsRingPos = QsrDfbRingPos;
 // Quasar has no evil_set_*; snapshot/restore the DFB ring via get_local_dfb_interface.
 // Macros take a DataflowBuffer so call sites match the WH/BH evil_* path.
 // [#48552] f6b15a widened DFBTCSlot.ring_size to uint32 and REMOVED wr_offset/rd_offset -- the cursor
-// byte-offset is now DERIVED from cursor_entry_idx (dfb_slot_cursor_offset_units). The partials-rewind
-// snapshot/restore therefore only needs cursor_entry_idx; restoring it restores the derived offset.
+// byte-offset is now DERIVED from the entry cursor (dfb_slot_cursor_offset_units). The partials-rewind
+// snapshot/restore therefore only needs that cursor; restoring it restores the derived offset.
 // (PartialsRingPos.offset[] is now unused.)
 #define QSR_SNAPSHOT_WR(pos, dfb)                                         \
     do {                                                                  \
         LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
         for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].cursor_entry_idx;        \
+            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].wr_entry_idx;        \
         }                                                                 \
         (pos).entry_ptr = _qd.wr_entry_ptr;                               \
         (pos).tc_idx = _qd.tc_idx;                                        \
@@ -72,7 +72,7 @@ using PartialsRingPos = QsrDfbRingPos;
     do {                                                                  \
         LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
         for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            _qd.tc_slots[_qi].cursor_entry_idx = (pos).entry_idx[_qi];        \
+            _qd.tc_slots[_qi].wr_entry_idx = (pos).entry_idx[_qi];        \
         }                                                                 \
         _qd.wr_entry_ptr = (pos).entry_ptr;                               \
         _qd.tc_idx = (pos).tc_idx;                                        \
@@ -81,7 +81,7 @@ using PartialsRingPos = QsrDfbRingPos;
     do {                                                                  \
         LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
         for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].cursor_entry_idx;        \
+            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].rd_entry_idx;        \
         }                                                                 \
         (pos).tc_idx = _qd.tc_idx;                                        \
     } while (0)
@@ -89,7 +89,7 @@ using PartialsRingPos = QsrDfbRingPos;
     do {                                                                  \
         LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
         for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            _qd.tc_slots[_qi].cursor_entry_idx = (pos).entry_idx[_qi];        \
+            _qd.tc_slots[_qi].rd_entry_idx = (pos).entry_idx[_qi];        \
         }                                                                 \
         _qd.tc_idx = (pos).tc_idx;                                        \
     } while (0)
@@ -324,7 +324,13 @@ void kernel_main() {
     constexpr uint32_t out_subblock_num_tiles = get_arg(args::out_subblock_num_tiles);
     constexpr bool height_sharded = get_arg(args::height_sharded);
     constexpr bool untilize_out = get_arg(args::untilize_out);
+#ifdef SKIP_ACT_MCAST
+    // Block-sharded with the act mcast skipped: there is no ACT DFB; the matmul reads the block this kernel
+    // just tilized into ACT_TILIZED (the legacy factory overlapped ACT onto ACT_TILIZED for this case).
+    constexpr uint32_t in0_cb_id = dfb::act_tilized;
+#else
     constexpr uint32_t in0_cb_id = dfb::act;
+#endif
     constexpr uint32_t in1_cb_id = dfb::weights;
     // in0_pretilize_cb_id is the row-major tilize input, used only on the !height_sharded (mcast) path.
     // The factory binds dfb::act_row_major and defines HAS_ACT_ROW_MAJOR only on that path; on the
@@ -385,7 +391,12 @@ void kernel_main() {
         (split_reader && !split_reader_cb_shared) ? reader_num_h_subblocks / 2 : 0;
     constexpr uint32_t in0_num_subblocks_read = reader_num_h_subblocks - in0_num_subblocks_read_last;
 
+    DataflowBuffer cb_tilized_in0(tilized_in0_cb_id);
+#ifdef SKIP_ACT_MCAST
+    auto& cb_in0 = cb_tilized_in0;  // one object per DFB, so producer and consumer share its ring state
+#else
     DataflowBuffer cb_in0(in0_cb_id);
+#endif
 #ifdef SPLIT_READER
     DataflowBuffer cb_in0_second_reader(in0_cb_second_reader_id);
 #endif
@@ -394,7 +405,6 @@ void kernel_main() {
 #else
     auto& cb_in0_pretilize = cb_in0;
 #endif
-    DataflowBuffer cb_tilized_in0(tilized_in0_cb_id);
     auto& cb_mm_in0 = height_sharded ? cb_tilized_in0 : cb_in0;
     DataflowBuffer cb_in1(in1_cb_id);
     DataflowBuffer cb_matmul_partials(matmul_partials_cb);
@@ -847,10 +857,16 @@ void kernel_main() {
 #ifdef FUSE_BIAS
     if constexpr (fuse_bias) {
         // The writer pushes the bias row once; it is waited and read by tile offset for every block but
-        // never popped. Pop it so the buffer is left balanced.
-        cb_bias.wait_front(bias_ntiles_w);
-        dummy_unpack(bias_cb_id);
-        cb_bias.pop_front(bias_ntiles_w);
+        // never popped. Pop it so the buffer is left balanced. A skip_compute core never reads the bias and its
+        // writer (skip_work) never pushes it.
+#ifdef CHECK_SKIP_COMPUTE
+        if (!skip_compute)
+#endif
+        {
+            cb_bias.wait_front(bias_ntiles_w);
+            dummy_unpack(bias_cb_id);
+            cb_bias.pop_front(bias_ntiles_w);
+        }
     }
 #endif
 }  // void kernel_main()

@@ -12,8 +12,8 @@ import types
 
 import pytest
 
-# Not part of the installed ``ttml`` wheel. examples/qwen3 also ships a top-level ``train`` module and
-# other tests put that dir on sys.path, so force ours to the front and evict a stale cache hit.
+# Not part of the installed ``ttml`` wheel, so force this dir to the front of sys.path and evict a ``train`` or
+# ``callbacks`` module that another test may have imported from elsewhere.
 _TRAIN_EXAMPLE_DIR = os.path.realpath(
     os.path.join(os.path.dirname(__file__), "..", "..", "sources", "examples", "train")
 )
@@ -28,9 +28,13 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
+from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
+    DeviceConfig,
     TrainingConfig,
+    build_collate,
     build_lr_lambda,
+    init_context_parallel,
     resolve_data_parallel_axes,
     resolve_effective_max_steps,
     resolve_warmup_steps,
@@ -189,3 +193,16 @@ def _mesh(**axes):
 )
 def test_data_parallel_size_counts_only_batch_sharding_axes(axes, expected_axes, expected_size):
     assert resolve_data_parallel_axes(_mesh(**axes)) == (expected_axes, expected_size)
+
+
+def test_context_parallel_rejects_non_llama(expect_error):
+    device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
+    with expect_error(NotImplementedError, "llama only"):
+        init_context_parallel(device_cfg, "gpt2")
+
+
+def test_build_collate_takes_the_cp_collate_under_cp():
+    device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
+    collate, data_parallel_size = build_collate(_mesh(cp=2), _config(), device_cfg, seq_len=64)
+    assert collate.func is causal_lm_cp_collate_fn
+    assert data_parallel_size == 1

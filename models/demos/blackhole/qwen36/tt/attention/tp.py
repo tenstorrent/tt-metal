@@ -12,11 +12,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import (
-    apply_partial_rope_decode,
-    apply_partial_rope_decode_single,
-    apply_partial_rope_prefill,
-)
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.tt_transformers.tt.ccl import tt_all_reduce
 
 
@@ -50,8 +46,6 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
     tw = {}
     # Column-parallel q/k/v: fused [q+gate|k|v] per device, or separate DRAM-sharded weights.
     # Distinct cache names — as_tensor reload ignores requested memcfg.
-    # QKV + wo weight dtype (QWEN36_BFP4_ATTN, default off): BFP8; =1 -> BFP4. Cache stems unchanged (dtype is in the file name).
-    _attn_dtype = ttnn.bfloat4_b if tpc.bfp4_attn_enabled() else ttnn.bfloat8_b
     fused_qkv = getattr(args, "attn_qkv_fused_weight_memcfg", None) is not None
     # De-interleave [q,gate] per head → contiguous q/gate slices (avoids ~5.3ms relayout).
     qg_deint = fused_qkv
@@ -93,7 +87,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
             dim=-1,
             memory_config=ttnn.DRAM_MEMORY_CONFIG if _proj1d else args.attn_qkv_fused_weight_memcfg,
             cache_path=c(_base + (".il" if _proj1d else ".dramshard")),
-            dtype=_attn_dtype,
+            dtype=ttnn.bfloat8_b,
         )
     else:
         qkv_sharded = getattr(args, "attn_qg_weight_memcfg", None) is not None
@@ -107,7 +101,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
             dim=-1,
             memory_config=qg_mc,
             cache_path=c("wqkv" + tag),
-            dtype=_attn_dtype,
+            dtype=ttnn.bfloat8_b,
         )
         # k_proj/v_proj are the KV-replicated weights: shard_w splits tp*head_dim rows evenly, so
         # each device lands on its GQA-assigned head instead of a fraction of one.
@@ -117,7 +111,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
             dim=-1,
             memory_config=k_mc,
             cache_path=c("wk" + tag),
-            dtype=_attn_dtype,
+            dtype=ttnn.bfloat8_b,
         )
         tw["wv"] = tpc.shard_w(
             v_proj,
@@ -125,7 +119,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
             dim=-1,
             memory_config=v_mc,
             cache_path=c("wv" + tag),
-            dtype=_attn_dtype,
+            dtype=ttnn.bfloat8_b,
         )
     # Row-parallel wo (reduce-scatter after): DRAM-width-sharded like the in-proj — decode tput win.
     wo_sharded = getattr(args, "attn_wo_weight_memcfg", None) is not None
@@ -135,7 +129,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
         dim=0,
         memory_config=args.attn_wo_weight_memcfg if wo_sharded else ttnn.DRAM_MEMORY_CONFIG,
         cache_path=c("wo.dramshard" if wo_sharded else "wo"),
-        dtype=_attn_dtype,
+        dtype=ttnn.bfloat8_b,
     )
     # QK norms: HF-correct zero-centered (1+weight), used uniformly at prefill AND decode
     tw["q_norm"] = tpc.replicate(state_dict["q_norm.weight"].to(torch.float32) + 1.0, mesh, None)
@@ -153,7 +147,6 @@ class TPAttention:
         self.tt_ccl = tt_ccl
         self.B = args.max_batch_size
         self._kv_shard_cfg_cache = {}  # active-width B -> KV-update height shard cfg (bucketed decode)
-        self._kv_key_cfg_cache = {}  # active-width B -> K-input height shard cfg for the fused K+V update (lean decode)
         # (T per user, n_users) -> fused spec-verify SDPA (progcfg, groups, tiles); None = no fit
         self._spec_sdpa_cfg_cache = {}
         self.NH = args.n_local_heads
@@ -161,10 +154,10 @@ class TPAttention:
         self.HD = args.head_dim
         self.scale = self.HD**-0.5
         self.rope_dim = args.rope_head_dim
-        self.compute_cfg = tpc.COMPUTE_HIFI2  # SDPA + all prefill matmuls
-        # DECODE-only QKV / wo matmul configs: LoFi with BFP4 weights (QWEN36_BFP4_ATTN), else unchanged.
-        self.qkv_cfg = tpc.COMPUTE_LOFI if tpc.bfp4_attn_enabled() else self.compute_cfg
-        self.wo_cfg = tpc.COMPUTE_LOFI if tpc.bfp4_attn_enabled() else self.compute_cfg
+        self.compute_cfg = tpc.COMPUTE_HIFI2
+        # prefill q / k RMSNorm compute config (args.prefill_options.exact_norms); empty = the ttnn default
+        _ncfg = tpc.norm_compute_cfg(args)
+        self._norm_kw = {} if _ncfg is None else {"compute_kernel_config": _ncfg}
         # bf8 SDPA (QWEN_SDPA_BF8=1): bf8 Q + bf8 KV; keeps HiFi2 (HiFi4 was slower)
         self._sdpa_bf8 = os.environ.get("QWEN_SDPA_BF8", "0") == "1"
         # Must match load_attention_weights_tp gates
@@ -180,8 +173,6 @@ class TPAttention:
         # Per-instance override for the decode SDPA's max_cores_per_head_batch (None = the ttnn
         # default of 16). Only the MTP drafter sets it — see Qwen36MTP.__init__.
         self.decode_sdpa_max_cores = None
-        # False: forward_decode keeps the legacy path even where the lean one is eligible (see _decode_lean_eligible).
-        self.lean_decode = True
         self.k_caches = None
         self.v_caches = None
         # External paged KV cache (vLLM/contract path); internal caches kept for demo fallback
@@ -195,19 +186,17 @@ class TPAttention:
         self.paged_v = v_cache
         self.use_paged = True
 
-    def _qkv(self, x, decode_qkv3_l1=False):
+    def _qkv(self, x, qkv3_l1=False):
         """Q+gate/K/V projections → (qg, kp, vp). Fused path: one matmul, then slice.
 
-        decode_qkv3_l1: lean decode only -- land the short-lived q|k|v block in L1 straight from the slice
-        (it feeds nlp_create_qkv_heads_decode, which must read L1; see _forward_decode_lean). The default
-        keeps the legacy DRAM qkv3 that _make_heads_decode copies to L1."""
+        qkv3_l1: decode only; the fused q|k|v block lands in L1 for a caller that hands it straight to the decode
+        head split, which reads L1 (see _forward_verify)."""
         tw = self.tw
-        _cfg = self.qkv_cfg if x.shape[-2] <= tpc.TILE_SIZE else self.compute_cfg  # decode vs prefill
         if not self._fused_qkv:
             return (
-                self._col_proj(x, tw["wqkv"], self.args.attn_qg_progcfg, _cfg),
-                self._col_proj(x, tw["wk"], self.args.attn_k_progcfg, _cfg),
-                self._col_proj(x, tw["wv"], self.args.attn_v_progcfg, _cfg),
+                self._col_proj(x, tw["wqkv"], self.args.attn_qg_progcfg),
+                self._col_proj(x, tw["wk"], self.args.attn_k_progcfg),
+                self._col_proj(x, tw["wv"], self.args.attn_v_progcfg),
             )
         # Prefill: x is K-sharded (norm skipped its AG) -> fused all-gather + QKV matmul. Output stays
         # DRAM: L1 clashes with a downstream matmul's CBs (verified; full-attn has more L1 pressure here).
@@ -269,11 +258,11 @@ class TPAttention:
                 x,
                 tw["wqkv_fused"],
                 self.args.attn_qkv_decode_1d_progcfg,
-                self.qkv_cfg,
+                self.compute_cfg,
                 out_memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
         else:
-            qkv = self._col_proj(x, tw["wqkv_fused"], self.args.attn_qkv_fused_progcfg, _cfg)
+            qkv = self._col_proj(x, tw["wqkv_fused"], self.args.attn_qkv_fused_progcfg)
         # Fused weight is [q|k|v|gate] (prepare_attn_qkv_deint): the q|k|v block is contiguous, so
         # return it whole (no gate wedged between q and k → no re-concat in _make_heads*). Gate is
         # the trailing block. Sentinel: vp=None flags the fused/contiguous layout to _make_heads*.
@@ -281,15 +270,11 @@ class TPAttention:
         gate_dim = self.NH * self.HD
         sh = list(qkv.shape)
         # qkv3 short-lived (split by _make_heads then freed) -> L1 in PREFILL only; decode keeps DRAM
-        # (L1 qkv3 breaks the decode trace -- presumably because _make_heads_decode's to_memory_config(L1->L1) is
-        # an alias that its deallocate then frees; the lean decode path slices into L1 itself and never takes
-        # that copy).
-        # gate lives across SDPA (post-concat) -> always DRAM.
-        _qkv3_mc = (
-            tpc.prefill_act_mem(sh[2], ttnn.L1_MEMORY_CONFIG)
-            if sh[2] > tpc.TILE_SIZE
-            else (ttnn.L1_MEMORY_CONFIG if decode_qkv3_l1 else ttnn.DRAM_MEMORY_CONFIG)
-        )
+        # (L1 qkv3 breaks the decode trace). gate lives across SDPA (post-concat) -> always DRAM.
+        if sh[2] > tpc.TILE_SIZE:
+            _qkv3_mc = tpc.prefill_act_mem(sh[2], ttnn.L1_MEMORY_CONFIG)
+        else:
+            _qkv3_mc = ttnn.L1_MEMORY_CONFIG if qkv3_l1 else ttnn.DRAM_MEMORY_CONFIG
         qkv3 = ttnn.slice(qkv, (0, 0, 0, 0), (sh[0], sh[1], sh[2], qkv3_dim), memory_config=_qkv3_mc)
         gate = ttnn.slice(qkv, (0, 0, 0, qkv3_dim), (sh[0], sh[1], sh[2], qkv3_dim + gate_dim))
         ttnn.deallocate(qkv)
@@ -313,20 +298,27 @@ class TPAttention:
             )
         return cache[n]
 
-    def _col_proj(self, x, weight, decode_progcfg, compute_cfg=None):
+    def _col_proj(self, x, weight, decode_progcfg):
         """Column-parallel projection; DRAM-sharded decode matmul when enabled."""
-        cfg = self.compute_cfg if compute_cfg is None else compute_cfg
         if not self._dram_sharded:
-            return ttnn.linear(x, weight, compute_kernel_config=cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return ttnn.linear(x, weight, compute_kernel_config=self.compute_cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return tpc.sharded_decode_matmul(
             x,
             weight,
-            cfg,
+            self.compute_cfg,
             decode_progcfg,
             self.args.act_shard_hidden,
             self.args.prefill_progcfg,
             self.args.dim,
         )
+
+    def _wo_res40(self, x, weight, decode_ar):
+        """The wo partial in the replicated decode residual's RES40 layout (ResidualAllReduce.out_matmul in
+        decode_allreduce.py), or None: only for a step that ends in that all-reduce, and only where _wo_proj takes the
+        1D decode matmul, whose K loop the RES40 matmul repeats."""
+        if decode_ar is None or not getattr(self.args, "proj_1d_decode", False):
+            return None
+        return decode_ar.out_matmul(x, weight, self.compute_cfg)
 
     def _wo_proj(self, x, weight):
         """Row-parallel output projection: DRAM-sharded decode/prefill matmul (K=attn_out_dim_tp),
@@ -337,7 +329,7 @@ class TPAttention:
                 x,
                 weight,
                 self.args.attn_wo_decode_1d_progcfg,
-                self.wo_cfg,
+                self.compute_cfg,
                 out_memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
         if not self._wo_sharded:
@@ -359,11 +351,11 @@ class TPAttention:
                     program_config=pc,
                     memory_config=tpc.prefill_act_mem(x.shape[-2], ttnn.L1_MEMORY_CONFIG),
                 )
-            return ttnn.linear(x, weight, compute_kernel_config=self.wo_cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return ttnn.linear(x, weight, compute_kernel_config=self.compute_cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return tpc.sharded_decode_matmul(
             x,
             weight,
-            self.wo_cfg if x.shape[-2] <= tpc.TILE_SIZE else self.compute_cfg,
+            self.compute_cfg,
             self.args.attn_wo_progcfg,
             self.args.act_shard_attn_out,
             self.args.prefill_progcfg,
@@ -536,12 +528,12 @@ class TPAttention:
 
         _qk_mc = tpc.prefill_act_mem(S, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048
         q = ttnn.multiply(
-            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["q_norm"],
             memory_config=_qk_mc,
         )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
@@ -614,49 +606,6 @@ class TPAttention:
             self._kv_shard_cfg_cache[B] = cfg
         return cfg
 
-    def _kv_key_shard_cfg(self, B):
-        """Height shard (one 32-row tile per user) for the K input of paged_fused_update_cache.
-
-        paged_fused_update_cache needs its two inputs on DISJOINT core sets of equal size. nlp_create_qkv_heads_decode
-        leaves V on cores [0, B) (row-wise from (0,0)); K goes to cores [B, 2B) of the same row-wise numbering,
-        e.g. core (1,0) at B=1 (the layout models/demos/qwen38_27b_qb2 `_full_decode` uses). Shard i <-> user i."""
-        cfg = self._kv_key_cfg_cache.get(B)
-        if cfg is None:
-            grid = self.mesh.compute_with_storage_grid_size()
-            cores = ttnn.CoreRangeSet(
-                {
-                    ttnn.CoreRange(ttnn.CoreCoord(i % grid.x, i // grid.x), ttnn.CoreCoord(i % grid.x, i // grid.x))
-                    for i in range(B, 2 * B)
-                }
-            )
-            cfg = ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                ttnn.BufferType.L1,
-                ttnn.ShardSpec(cores, [ttnn.TILE_SIZE, self.HD], ttnn.ShardOrientation.ROW_MAJOR),
-            )
-            self._kv_key_cfg_cache[B] = cfg
-        return cfg
-
-    def _decode_lean_eligible(self, B, use_paged):
-        """Per-call dispatch for the lean decode path (_forward_decode_lean).
-
-        QWEN36_ATTN_DECODE_LEAN: "1" (default) -> lean path; anything else (e.g. "0") -> the legacy path in
-        forward_decode, untouched. The lean path needs the paged KV cache (paged_fused_update_cache), the
-        fused [q|k|v|gate] weight (contiguous q|k|v block) and the nlp decode head split, and 2B cores for the
-        disjoint V/K shard grids. QWEN36_ATTN_DECODE_LEAN_MAX_B (default 32) caps the width it serves, e.g.
-        =1 to keep B > 1 on the legacy path. No persistent state differs between the paths (same caches, same
-        weights), so dispatching per call from x.shape is safe."""
-        if os.environ.get("QWEN36_ATTN_DECODE_LEAN", "1") != "1":
-            return False
-        if not self.lean_decode:
-            return False
-        if not (use_paged and self._fused_qkv and self._use_nlp_decode_heads):
-            return False
-        if B > int(os.environ.get("QWEN36_ATTN_DECODE_LEAN_MAX_B", "32")):
-            return False
-        grid = self.mesh.compute_with_storage_grid_size()
-        return 2 * B <= grid.x * grid.y
-
     def _kv_group_plan(self, B_total, n_users):
         """``(n_users, T)`` when the aliased KV write can go out as T grouped calls of ``n_users``
         rows each, or None when the caller must keep the per-row loop.
@@ -725,43 +674,122 @@ class TPAttention:
             return
 
         n_users, T = plan
-        _tile = ttnn.TILE_SIZE
-        _nb = page_table.shape[-1]
-        # One user per core, as the plain n_users-wide decode write does.
-        _kv_cfg = self._kv_shard_cfg(n_users)
         assert spec_user_page_table is None or spec_user_page_table.shape[0] == n_users, (
             f"spec_user_page_table must have one row per user: got "
             f"{tuple(spec_user_page_table.shape)} for {n_users} users"
         )
-        # [1, B_total, 32, HD] -> [1, n_users, T*32, HD]: same tile order (tile u*T + j becomes
+        self._write_kv_groups(
+            keys, values, k_p, v_p, cur_pos_tt, n_users, T, page_table=page_table, user_page_table=spec_user_page_table
+        )
+
+    def _write_kv_groups(self, keys, values, k, v, cur_pos_tt, n_users, T, page_table=None, user_page_table=None):
+        """The grouped aliased KV write (see _write_kv_aliased): T paged_update_cache calls per cache, call j
+        writing row u*T + j of every user u, so no two cores of one call share a cache tile.
+
+        Consumes ``k`` / ``v`` ([1, n_users*T, heads, HD] TILE interleaved, rows user-major). ``heads`` is the
+        cache's NKV or the 32 of a zero pad: the operation copies only the first NKV rows of each row's tile, so
+        the pad rows never reach the cache.
+
+        Call j's positions are a strided slice of ``cur_pos_tt``. Its page table is ``user_page_table`` ([n_users, nb])
+        when given, else a strided slice of ``page_table`` ([n_users*T, nb]).
+        """
+        HD = self.HD
+        B_total = n_users * T
+        _tile = ttnn.TILE_SIZE
+        # One user per core, as the plain n_users-wide decode write does.
+        _kv_cfg = self._kv_shard_cfg(n_users)
+        # [1, B_total, heads, HD] -> [1, n_users, T*32, HD]: same tile order (tile u*T + j becomes
         # (u, j)), so an explicit padded shape takes reshape's tile-view path, a metadata alias at the
         # same address. Compare addresses and free both handles if it is ever a copy: an un-freed
         # buffer inside a captured trace grows the trace region.
         _view = ttnn.Shape([1, n_users, T * _tile, HD])
         _srcs = []
-        for _t in (k_p, v_p):
+        for _t in (k, v):
             _v = ttnn.reshape(_t, _view, _view)
             _srcs.append((_v, None if tpc.aliases(_v, _t) else _t))
-        (k_p, k_orig), (v_p, v_orig) = _srcs
+        (k, k_orig), (v, v_orig) = _srcs
         for j in range(T):
             r0 = j * _tile
             # Strided (j, j+T, j+2T, ...): never full-span (j < T <= B_total), so safe to deallocate.
             pos_j = ttnn.slice(cur_pos_tt, (j,), (B_total,), (T,))
-            pt_j = spec_user_page_table
+            pt_j = user_page_table
             if pt_j is None:
-                pt_j = ttnn.slice(page_table, (j, 0), (B_total, _nb), (T, 1))
-            for _cache, _src in ((keys, k_p), (values, v_p)):
+                pt_j = ttnn.slice(page_table, (j, 0), (B_total, page_table.shape[-1]), (T, 1))
+            for _cache, _src in ((keys, k), (values, v)):
                 grp = ttnn.slice(_src, (0, 0, r0, 0), (1, n_users, r0 + _tile, HD))
                 grp_sh = ttnn.to_memory_config(grp, _kv_cfg)
                 ttnn.deallocate(grp)
                 ttnn.experimental.paged_update_cache(_cache, grp_sh, update_idxs_tensor=pos_j, page_table=pt_j)
                 ttnn.deallocate(grp_sh)
             ttnn.deallocate(pos_j)
-            if spec_user_page_table is None:
+            if user_page_table is None:
                 ttnn.deallocate(pt_j)
-        for _t in (k_p, v_p, k_orig, v_orig):
+        for _t in (k, v, k_orig, v_orig):
             if _t is not None:
                 ttnn.deallocate(_t)
+
+    def _kv_rows_shard_cfg(self, first_core, n_users, rows):
+        """Height shard of ``rows`` rows per user, one user per core, on cores [first_core, first_core + n_users) of the
+        row-wise numbering over the full grid width. Shard i is user i."""
+        cache = getattr(self, "_kv_rows_cfg_cache", None)
+        if cache is None:
+            cache = self._kv_rows_cfg_cache = {}
+        key = (first_core, n_users, rows)
+        if key not in cache:
+            grid = self.mesh.compute_with_storage_grid_size()
+            if first_core + n_users > grid.x * grid.y:
+                raise ValueError(f"cores [{first_core}, {first_core + n_users}) exceed the {grid.x}x{grid.y} grid")
+            cores = ttnn.CoreRangeSet(
+                {
+                    ttnn.CoreRange(ttnn.CoreCoord(i % grid.x, i // grid.x), ttnn.CoreCoord(i % grid.x, i // grid.x))
+                    for i in range(first_core, first_core + n_users)
+                }
+            )
+            cache[key] = ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(cores, [rows, self.HD], ttnn.ShardOrientation.ROW_MAJOR),
+            )
+        return cache[key]
+
+    def _write_kv_multirow(self, k, v, cur_pos_tt, n_users, T, user_page_table):
+        """The verify's KV write as ONE paged_fused_update_cache(rows_per_user=T) for K and V.
+
+        Consumes ``k`` / ``v`` ([1, n_users*T, heads, HD] TILE interleaved, rows user-major; ``heads`` as in
+        _write_kv_groups). Both are viewed as [1, n_users, T*32, HD] (tile (u, j) is row u*T + j, same bytes) and
+        height sharded one user per core, T tiles each: V on cores [0, n_users), K on [n_users, 2*n_users), so the two
+        sets are disjoint, as the op needs. Core u writes user u's T rows at ``cur_pos_tt[u*T + j]`` through row u of
+        ``user_page_table``, one read-modify-write per distinct cache tile. The rows, positions and the
+        untilize / retilize are those of the T grouped calls, so the cache bytes are the same; rows of different users
+        must not share a cache tile (spec_kv_write_conflicts with across_calls=True).
+        """
+        HD = self.HD
+        rows = T * ttnn.TILE_SIZE
+        if cur_pos_tt.shape[-1] != n_users * T:
+            raise ValueError(f"multi-row KV write: {tuple(cur_pos_tt.shape)} positions for {n_users} x {T} rows")
+        # Same tile view as _write_kv_groups: a metadata alias, or a copy whose source is freed too.
+        _view = ttnn.Shape([1, n_users, rows, HD])
+        _srcs = []
+        for _t in (k, v):
+            _v = ttnn.reshape(_t, _view, _view)
+            _srcs.append((_v, None if tpc.aliases(_v, _t) else _t))
+        (k_v, k_orig), (v_v, v_orig) = _srcs
+        k_sh = ttnn.to_memory_config(k_v, self._kv_rows_shard_cfg(n_users, n_users, rows))
+        v_sh = ttnn.to_memory_config(v_v, self._kv_rows_shard_cfg(0, n_users, rows))
+        for _t in (k_v, v_v, k_orig, v_orig):
+            if _t is not None:
+                ttnn.deallocate(_t)
+        ttnn.experimental.paged_fused_update_cache(
+            self.paged_k,
+            k_sh,
+            self.paged_v,
+            v_sh,
+            update_idxs_tensor=cur_pos_tt,
+            page_table=user_page_table,
+            rows_per_user=T,
+        )
+        ttnn.deallocate(k_sh)
+        ttnn.deallocate(v_sh)
 
     # Fused spec-verify SDPA (spec_multi_pos_tiles=Tg): the T=K+1 candidates ride B batch rows of Tg
     # 32-row Q tiles each (candidate c = b*Tg + j) instead of T batch rows, so each row's KV cache
@@ -803,18 +831,24 @@ class TPAttention:
         the per-user split alone, so the L1 table is keyed on it. Multi-user verify repeats the same
         split per user: groups = n_users * table_groups. Rows are user-major, so group g belongs to
         user g // table_groups and its Tg row-tiles are that user's candidates [j*Tg, (j+1)*Tg).
+
+        ``spec_sdpa_split_users`` (set by Qwen36Model.prepare_verify_trace to the decode width): a verify of fewer
+        users keeps the cores per group of that many, so each group's KV range is split and reduced as in the
+        full-width verify and its rows round the same way.
         """
-        key = (T, n_users)
+        split_users = max(int(n_users), int(getattr(self, "spec_sdpa_split_users", 0) or 0))
+        key = (T, n_users, split_users)
         if key not in self._spec_sdpa_cfg_cache:
             plan = None
             fit = self._SPEC_SDPA_L1_FIT.get(T)
             if fit is not None:
                 groups, max_cores, k_chunk = fit
                 grid = self.mesh.compute_with_storage_grid_size()
+                split_groups = groups * split_users
                 groups *= n_users
                 # The grid is divided across all groups (8 users at T=4: 110 // 8 = 13 cores/head),
                 # capped at the table's 1-user count, which is the one known to fit L1.
-                max_cores = min(max_cores, max(1, (grid.x * grid.y) // groups))
+                max_cores = min(max_cores, max(1, (grid.x * grid.y) // split_groups))
                 plan = (
                     ttnn.SDPAProgramConfig(
                         compute_with_storage_grid_size=(grid.x, grid.y),
@@ -837,11 +871,127 @@ class TPAttention:
             return False
         return self._spec_sdpa_plan(T) is not None
 
+    def _spec_pack_heads(self, tiles):
+        """``spec_pack_heads`` for the fused spec SDPA of _forward_verify: NH, so that the op puts a group's ``tiles``
+        candidates x NH q rows into one 32-row q tile, or 0 (one q row-tile per candidate) when they do not fit. The op
+        gives each candidate NH rounded up to an even row count, and needs NH <= 16. The valid output rows are the same
+        bytes either way; packing only removes the q rows that are padding from the per-chunk work."""
+        NH = self.NH
+        if NH > ttnn.TILE_SIZE // 2 or tiles * (NH + NH % 2) > ttnn.TILE_SIZE:
+            return 0
+        return NH
+
     def spec_sdpa_groups(self, T, n_users=1):
         """Batch rows (= page-table rows) the fused spec-verify SDPA wants at ``n_users`` users x T
         candidates; 1 when the fused path is off (the legacy call ignores the spec page table
         entirely)."""
         return self._spec_sdpa_plan(T, n_users)[1] if self.spec_sdpa_enabled(T) else 1
+
+    def _forward_verify_ok(self, B, page_table, alias_kv_write, spec_page_table, spec_n_users, spec_user_page_table):
+        """Whether a spec_verify_mode forward_decode of B rows takes _forward_verify: paged KV, the fused
+        [q|k|v|gate] weight, B = spec_n_users users x T >= 2 candidates in one tile of rows with a fused spec SDPA
+        plan and its group page table, the per-user page table, strided slices (the grouped KV write of the body
+        that a refused verify runs), and 2 x spec_n_users cores for the multi-row KV write."""
+        if not (self.use_paged and page_table is not None and alias_kv_write):
+            return False
+        if not (self._fused_qkv and self._use_nlp_decode_heads and KV_GROUP_WRITE_OK):
+            return False
+        n = spec_n_users
+        if n < 1 or B % n or B > tpc.TILE_SIZE or B // n < 2:
+            return False
+        grid = self.mesh.compute_with_storage_grid_size()
+        if 2 * n > grid.x * grid.y:
+            return False
+        plan = self._spec_sdpa_plan(B // n, n)
+        if plan is None or spec_page_table is None or spec_page_table.shape[0] != plan[1]:
+            return False
+        return spec_user_page_table is not None and spec_user_page_table.shape[0] == n
+
+    def _forward_verify(
+        self,
+        x,
+        cur_pos_tt,
+        cos_tt,
+        sin_tt,
+        spec_page_table,
+        spec_n_users,
+        spec_user_page_table,
+        decode_ar,
+    ):
+        """forward_decode's verify branch with fewer data-movement ops. The arithmetic ops, their inputs and their
+        order are that branch's, so the output and the KV cache bytes are the same:
+          * the q|k|v slice lands in L1, where the decode head split reads it (no DRAM-to-L1 copy);
+          * the gate stays [1, 1, B, NH*HD] and multiplies the attention output after the head concat, which only
+            moves bytes (no reshape of the gate to [1, B, NH, HD]; sigmoid and multiply are element-wise);
+          * k and v reach the KV write without the zero pad to 32 rows (see _write_kv_groups);
+          * the KV write is one paged_fused_update_cache(rows_per_user=T) for K and V (_write_kv_multirow) instead of
+            T paged_update_cache calls per cache; the cache bytes are the same;
+          * the fused spec SDPA packs each group's candidates x NH q rows into one q tile (_spec_pack_heads). Its valid
+            output rows are the unpacked call's bytes, and the head concat reads only those rows.
+        cos / sin come as [1, 1, B * TILE_SIZE, rope_dim] (Qwen36Model.rope_lookup(row_view=True)), so
+        apply_partial_rope_decode rotates q and k in the row view, with no transpose and no cos / sin reshape."""
+        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
+        B = x.shape[-2]
+        T = B // spec_n_users
+        _L1 = ttnn.L1_MEMORY_CONFIG
+
+        qkv3, gate, _ = self._qkv(x, qkv3_l1=True)
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
+            qkv3, num_heads=NH, num_kv_heads=NKV, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
+        )
+        ttnn.deallocate(qkv3)
+        q = ttnn.sharded_to_interleaved(q, _L1)
+        k = ttnn.sharded_to_interleaved(k, _L1)
+        v = ttnn.sharded_to_interleaved(v, _L1)
+
+        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=_L1), tw["q_norm"], memory_config=_L1)
+        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=_L1), tw["k_norm"], memory_config=_L1)
+        q = apply_partial_rope_decode(q, cos_tt, sin_tt, NH, B, self.rope_dim)
+        k = apply_partial_rope_decode(k, cos_tt, sin_tt, NKV, B, self.rope_dim)
+
+        self._write_kv_multirow(k, v, cur_pos_tt, spec_n_users, T, spec_user_page_table)
+
+        spec_cfg, groups, tiles = self._spec_sdpa_plan(T, spec_n_users)
+        # The same bytes re-viewed as groups x Tg row-tiles (see forward_decode's fused branch).
+        spec_shape = ttnn.Shape([1, groups, tiles * ttnn.TILE_SIZE, HD])
+        q = ttnn.reshape(q, spec_shape, spec_shape)
+        attn_out = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            q,
+            self.paged_k,
+            self.paged_v,
+            page_table_tensor=spec_page_table,
+            cur_pos_tensor=cur_pos_tt,
+            scale=self.scale,
+            program_config=spec_cfg,
+            memory_config=_L1,
+            spec_multi_pos_tiles=tiles,
+            spec_pack_heads=self._spec_pack_heads(tiles),
+        )
+        ttnn.deallocate(q)
+        attn_out = ttnn.reshape(attn_out, ttnn.Shape([1, B, NH, HD]), ttnn.Shape([1, B, ttnn.TILE_SIZE, HD]))
+
+        attn_flat = self._concat_heads_decode(attn_out, B)  # consumes attn_out -> [1, B, NH*HD] L1
+        gate_flat = ttnn.reshape(gate, (1, B, NH * HD))  # a view of gate
+        gated_flat = ttnn.multiply(attn_flat, ttnn.sigmoid(gate_flat, memory_config=_L1), memory_config=_L1)
+        ttnn.deallocate(attn_flat)
+        ttnn.deallocate(gate)
+
+        wo_partial = self._wo_res40(gated_flat, tw["wo"], decode_ar)
+        if wo_partial is None:
+            wo_partial = self._wo_proj(gated_flat, tw["wo"])
+            wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
+        ttnn.deallocate(gated_flat)
+        if decode_ar is not None:
+            return decode_ar.all_reduce(wo_partial)
+        return tt_all_reduce(
+            wo_partial,
+            self.mesh,
+            self.tt_ccl,
+            cluster_axis=0,
+            dim=3,
+            topology=self.args.ccl_topology(),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
     def forward_decode(
         self,
@@ -850,17 +1000,18 @@ class TPAttention:
         cos_tt,
         sin_tt,
         page_table=None,
-        decode_ar=None,
         alias_kv_write=False,
         spec_verify_mode=False,
         spec_page_table=None,
         spec_n_users=1,
         spec_user_page_table=None,
+        kv_only=False,
+        decode_ar=None,
     ):
         """One decode step for B "users".
 
-        decode_ar: tp_common.DecodeResidualAllReduce (QWEN36_DECODE_ALLREDUCE=1) -> x is the replicated
-        residual-norm output and the wo partial is all-reduced (replicated RES40) instead of reduce-scattered.
+        decode_ar: a decode_allreduce.ResidualAllReduce when x is the norm of the replicated decode residual; it sums
+        the wo partials and adds the residual instead of the reduce-scatter.
 
         alias_kv_write: the B rows are NOT independent users — they all belong to ONE sequence and
         therefore share ONE page table (identical rows), the way the speculative verify runs its
@@ -884,6 +1035,11 @@ class TPAttention:
         ``page_table`` equals row u of this table for every (u, j): true for the verify, not for the
         reseed (whose padding rows point at a scratch block). None derives each group's table from
         ``page_table`` with a strided slice.
+
+        kv_only (the MTP drafter's KV maintenance, paged only): write K and V exactly as the full step does, then return
+        None; the attention output would only feed a block output that no caller reads.
+
+        A verify that _forward_verify_ok accepts runs _forward_verify instead of the body below.
         """
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         # Active decode width, taken from the input (x is [1,1,B,dim_frac]). Normally == self.B.
@@ -891,10 +1047,27 @@ class TPAttention:
         # the KV-update shard config below run at this width, and the paged SDPA reads only these B
         # users' pages via the width-B page_table. The B==self.B path is byte-identical to before.
         B = x.shape[-2]
+        if (
+            spec_verify_mode
+            and not kv_only
+            and self._forward_verify_ok(
+                B, page_table, alias_kv_write, spec_page_table, spec_n_users, spec_user_page_table
+            )
+        ):
+            return self._forward_verify(
+                x,
+                cur_pos_tt,
+                cos_tt,
+                sin_tt,
+                spec_page_table,
+                spec_n_users,
+                spec_user_page_table,
+                decode_ar,
+            )
         _L1 = ttnn.L1_MEMORY_CONFIG  # keep decode head-prep + attn output L1-resident
         use_paged = self.use_paged and page_table is not None
-        if not alias_kv_write and not spec_verify_mode and self._decode_lean_eligible(B, use_paged):
-            return self._forward_decode_lean(x, cur_pos_tt, cos_tt, sin_tt, page_table, decode_ar)
+        if kv_only and not use_paged:
+            raise ValueError("kv_only writes the paged KV cache: it needs a page_table")
         if not use_paged and self.k_caches is None:
             self.reset_state()
 
@@ -969,8 +1142,9 @@ class TPAttention:
             keys, values = self.paged_k, self.paged_v
             k_p = ttnn.pad(k, [1, B, 32, HD], [0, 0, 0, 0], 0.0, memory_config=_L1)
             v_p = ttnn.pad(v, [1, B, 32, HD], [0, 0, 0, 0], 0.0, memory_config=_L1)
-            ttnn.deallocate(k)
-            ttnn.deallocate(v)
+            # NKV < 32 rows already fill their tiles, so the pad is a view of k / v; the KV write frees it.
+            tpc.free_unless_view(k, k_p)
+            tpc.free_unless_view(v, v_p)
             if alias_kv_write and B > 1:
                 self._write_kv_aliased(
                     keys,
@@ -995,6 +1169,10 @@ class TPAttention:
                 ttnn.experimental.paged_update_cache(values, v_sh, update_idxs_tensor=cur_pos_tt, page_table=page_table)
                 ttnn.deallocate(k_sh)
                 ttnn.deallocate(v_sh)
+            if kv_only:
+                ttnn.deallocate(q)
+                ttnn.deallocate(gate)
+                return None
             # The paged SDPA-decode derives its batch from the PAGE TABLE's row count and does not
             # check it against Q or cur_pos: a mismatch reads out of bounds silently.
             assert B == page_table.shape[0] == cur_pos_tt.shape[-1], (
@@ -1063,8 +1241,8 @@ class TPAttention:
                 v_h = ttnn.slice(v, (0, 0, h, 0), (1, B, h + 1, HD))
                 k_hp = ttnn.pad(k_h, [1, B, 32, HD], [0, 0, 0, 0], 0.0)
                 v_hp = ttnn.pad(v_h, [1, B, 32, HD], [0, 0, 0, 0], 0.0)
-                ttnn.deallocate(k_h)
-                ttnn.deallocate(v_h)
+                tpc.free_unless_view(k_h, k_hp)
+                tpc.free_unless_view(v_h, v_hp)
                 _kv_cfg = self._kv_shard_cfg(B)
                 k_sh = ttnn.to_memory_config(k_hp, _kv_cfg)
                 v_sh = ttnn.to_memory_config(v_hp, _kv_cfg)
@@ -1112,116 +1290,11 @@ class TPAttention:
         else:
             gated_flat = ttnn.reshape(gated, (1, B, NH * HD))
             ttnn.deallocate(gated)
-        wo_partial = self._wo_proj(gated_flat, tw["wo"])
+        wo_partial = self._wo_res40(gated_flat, tw["wo"], decode_ar)
+        if wo_partial is None:
+            wo_partial = self._wo_proj(gated_flat, tw["wo"])
+            wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
         ttnn.deallocate(gated_flat)
-        wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
-        if decode_ar is not None:
-            return decode_ar.all_reduce(wo_partial)
-        return tt_all_reduce(
-            wo_partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-
-    def _forward_decode_lean(self, x, cur_pos_tt, cos_tt, sin_tt, page_table, decode_ar=None):
-        """Paged gated-attention decode with the leaner op sequence of models/demos/qwen38_27b_qb2 `_full_decode`.
-
-        Same math as the legacy forward_decode paged branch, fewer ops (B=1, one layer, attention-internal):
-          * q|k|v sliced straight into L1 for nlp_create_qkv_heads_decode (no DRAM qkv3 + to_memory_config copy);
-          * V stays height-sharded from the head split (no sharded_to_interleaved / pad / interleaved_to_sharded);
-          * q/k RMSNorm with the (1+w) weight fused into rms_norm (no `* (1+w)` multiplies);
-          * B == 1 partial-RoPE without transposes (apply_partial_rope_decode_single); B > 1 keeps
-            apply_partial_rope_decode (needs per-user cos/sin);
-          * ONE paged_fused_update_cache for K and V (K on cores [B, 2B), V on [0, B); no ttnn.pad);
-          * gate applied on the flat [1,B,NH*HD] SDPA output with sigmoid fused into the multiply (no gate-to-heads
-            reshape, no separate sigmoid, no nlp_concat_heads_decode chain).
-        The QKV matmul, SDPA program config, wo matmul and the all-reduce are unchanged.
-        """
-        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
-        B = x.shape[-2]
-        _L1 = ttnn.L1_MEMORY_CONFIG
-
-        # q|k|v block (contiguous in the fused [q|k|v|gate] weight) in L1, gate (trailing block) in DRAM.
-        qkv3, gate, _ = self._qkv(x, decode_qkv3_l1=True)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-            qkv3, num_heads=NH, num_kv_heads=NKV, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
-        )
-        ttnn.deallocate(qkv3)
-        # rms_norm / rope need interleaved q,k; v stays sharded on cores [0, B) for the fused cache update.
-        q = ttnn.sharded_to_interleaved(q, _L1)
-        k = ttnn.sharded_to_interleaved(k, _L1)
-
-        # QK norm with the HF-correct (1+w) weight fused (tw["q_norm"]/["k_norm"] already hold 1+w).
-        q = ttnn.rms_norm(q, epsilon=1e-6, weight=tw["q_norm"], memory_config=_L1)
-        k = ttnn.rms_norm(k, epsilon=1e-6, weight=tw["k_norm"], memory_config=_L1)
-
-        if B == 1:
-            # q -> DRAM: paged SDPA decode requires a DRAM-interleaved (or sharded) Q, as in qwen38's `_rope_decode`.
-            q = apply_partial_rope_decode_single(
-                q, cos_tt, sin_tt, self.rope_dim, memory_config=_L1, out_memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            k = apply_partial_rope_decode_single(k, cos_tt, sin_tt, self.rope_dim, memory_config=_L1)
-        else:
-            q = apply_partial_rope_decode(q, cos_tt, sin_tt, NH, B, self.rope_dim)
-            k = apply_partial_rope_decode(k, cos_tt, sin_tt, NKV, B, self.rope_dim)
-
-        # One fused K+V paged update. Inputs may carry unpadded NKV rows: the op reads only row h (< NKV) of each
-        # user's 32-row tile. Casts to the cache dtype (bf16 / bf8) itself. Free K/V right after: SDPA below runs
-        # with no sharded L1 tensors alive on cores 0..2B-1.
-        k_sh = ttnn.to_memory_config(k, self._kv_key_shard_cfg(B))
-        ttnn.deallocate(k)
-        ttnn.experimental.paged_fused_update_cache(
-            self.paged_k, k_sh, self.paged_v, v, update_idxs_tensor=cur_pos_tt, page_table=page_table
-        )
-        ttnn.deallocate(k_sh)
-        ttnn.deallocate(v)
-
-        # Same SDPA-decode program config / full-grid choice as the legacy paged branch (see the comment there).
-        _sdpa_grid = self.mesh.compute_with_storage_grid_size()
-        sdpa_dec_cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(_sdpa_grid.x, _sdpa_grid.y),
-            exp_approx_mode=False,
-            q_chunk_size=0,
-            k_chunk_size=0,
-            **({} if self.decode_sdpa_max_cores is None else {"max_cores_per_head_batch": self.decode_sdpa_max_cores}),
-        )
-        attn_out = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-            q,
-            self.paged_k,
-            self.paged_v,
-            page_table_tensor=page_table,
-            cur_pos_tensor=cur_pos_tt,
-            scale=self.scale,
-            program_config=sdpa_dec_cfg,
-            memory_config=_L1,
-        )
-        ttnn.deallocate(q)
-
-        # Head-major flatten of the SDPA output [1,B,NH,HD] -> [1,B,NH*HD] (col h*HD+d = head h, dim d) is exactly
-        # the column order of the de-interleaved gate block (prepare_attn_qkv_deint: all_gate = head-major), so the
-        # sigmoid(gate) multiply runs on the flat tensors; gate [1,1,B,NH*HD] -> [1,B,NH*HD] is a pure view.
-        attn_flat = ttnn.reshape(attn_out, (1, B, NH * HD), memory_config=_L1)
-        ttnn.deallocate(attn_out)
-        gate_flat = ttnn.reshape(gate, (1, B, NH * HD))
-        if os.environ.get("QWEN36_ATTN_DECODE_LEAN_FUSED_SIGMOID", "1") == "1":
-            gated_flat = ttnn.multiply(
-                attn_flat,
-                gate_flat,
-                input_tensor_b_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)],
-                memory_config=_L1,
-            )
-        else:  # debug fallback (e.g. to bisect a NaN): separate sigmoid + multiply, same flat layout
-            gated_flat = ttnn.multiply(attn_flat, ttnn.sigmoid(gate_flat, memory_config=_L1), memory_config=_L1)
-        ttnn.deallocate(attn_flat)
-        ttnn.deallocate(gate)  # gate_flat is a view of it
-
-        wo_partial = self._wo_proj(gated_flat, tw["wo"])
-        ttnn.deallocate(gated_flat)
-        wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
         if decode_ar is not None:
             return decode_ar.all_reduce(wo_partial)
         return tt_all_reduce(
@@ -1245,12 +1318,16 @@ class TPAttention:
         chunk_start_idx_tensor=None,
         user_id=0,
         sp=None,
+        kv_only=False,
     ):
         """Paged-KV prefill for one chunk: fill cache + chunked SDPA over prior chunks.
 
         x is K-sharded when the fused in-proj path is active (same contract as ``forward_prefill``).
         chunk_start_idx_tensor: optional device offset for FLEXIBLE chunked SDPA (one program
         per trace/bucket). chunk_start_idx (int) still sizes the page table host-side.
+        kv_only (the MTP drafter's prompt KV warm-up): compute and write K and V into the paged cache by the same
+        operations, then return None; Q and the gate are freed unused (no Q norm or RoPE, SDPA, gate, wo or
+        reduce-scatter).
         sp: tt/sp.py SeqParallel: x holds this mesh row's S of the R*S tokens of a from-zero-state sequence split over
         the rows. K/V are all-gathered over the rows so the cache fill writes all R*S tokens (chunk_page_table must
         cover them) and the chunked SDPA runs this row's queries; chunk_start_idx_tensor holds this row's offset r*S.
@@ -1259,6 +1336,8 @@ class TPAttention:
         (a from-zero single-pass prefill that is never decoded from).
         """
         assert self.use_paged and self.paged_k is not None, "forward_prefill_paged requires a bound paged KV cache"
+        if kv_only and sp is not None:
+            raise ValueError("kv_only writes the K and V of one sequence; it takes no sequence-parallel split")
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         if chunk_start_idx is None:
             chunk_start_idx = 0
@@ -1269,17 +1348,23 @@ class TPAttention:
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
 
         _qk_mc = tpc.prefill_act_mem(S, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048
-        q = ttnn.multiply(
-            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
-            tw["q_norm"],
-            memory_config=_qk_mc,
-        )
+        if kv_only:
+            # Q and the gate feed only the SDPA and the gate multiply; K and V are separate head-split outputs.
+            ttnn.deallocate(q)
+            ttnn.deallocate(gate_flat)
+        else:
+            q = ttnn.multiply(
+                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
+                tw["q_norm"],
+                memory_config=_qk_mc,
+            )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
-        q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
+        if not kv_only:
+            q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
         S_kv = S  # K/V rows this call writes to the cache
@@ -1307,8 +1392,8 @@ class TPAttention:
         k_paged, v_paged = self.paged_k, self.paged_v
         block_size = k_paged.shape[2]
         if not sp_windowed:  # windowed: k/v stay as gathered, the SDPA reads them directly (no cache fill)
-            # paged_fill_cache doesn't cast: cast K/V to the bound cache's dtype (bf8 when the model allocated it under
-            # kv_cache_bf8_enabled(); a caller-allocated bf16 cache is filled as bf16)
+            # paged_fill_cache doesn't cast: cast K/V to the bound cache's dtype (bf8 under QWEN_SDPA_BF8, or a
+            # caller-allocated bf8 cache)
             if k.dtype != k_paged.dtype:
                 _k8 = ttnn.typecast(k, k_paged.dtype)
                 ttnn.deallocate(k)
@@ -1332,6 +1417,8 @@ class TPAttention:
                 ttnn.deallocate(v_fill)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
+        if kv_only:
+            return None
 
         # Chunked SDPA over paged cache; keep Q bf16 unless bf8 mode (QWEN_SDPA_BF8=1), which also
         # makes the KV cache bf8 -> full bf8 matmul

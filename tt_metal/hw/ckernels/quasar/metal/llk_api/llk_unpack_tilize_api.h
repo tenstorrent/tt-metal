@@ -79,7 +79,8 @@ inline void llk_unpack_tilize_block(
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
     const LocalDFBInterface& local_dfb = get_local_dfb_interface(operand_id);
-    const std::uint32_t rd_entry_idx = local_dfb.tc_slots[local_dfb.tc_idx].cursor_entry_idx;
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb, "unpack_tilize_block");
+    const std::uint32_t rd_entry_idx = local_dfb.tc_slots[local_dfb.tc_idx].rd_entry_idx;
 
     // Compute how many l1_index units fit in one DFB entry.
     const std::uint32_t entry_size_16B = local_dfb.entry_size;  // DFB entry size in 16B
@@ -160,6 +161,7 @@ inline void llk_unpack_tilizeA_B_init(
     [[maybe_unused]] constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
     [[maybe_unused]] constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    llk_unpack_set_unp1_format(operandB_id);
 
 #if defined(REDUCE_OP)
     _llk_unpack_reduce_col_tilizeA_strided_init_<REDUCE_OP>(bfd_a, bfd_b, ct_dim, tensor_shape_A);
@@ -219,8 +221,10 @@ inline void llk_unpack_tilizeA_B(
 
     const LocalDFBInterface& local_dfb_interface_a = get_local_dfb_interface(operandA_id);
     const LocalDFBInterface& local_dfb_interface_b = get_local_dfb_interface(operandB_id);
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_tilizeA_B operandA");
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_tilizeA_B operandB");
 
-    const std::uint32_t rd_entry_idx_a = local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].cursor_entry_idx;
+    const std::uint32_t rd_entry_idx_a = local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx;
     // Compute how many l1_index units fit in one DFB entry.
     // _llk_unpack_reduce_col_tilizeA_strided_ internally scales
     // l1_index by num_faces_c_dim, so one l1_index unit = num_faces_c_dim face-rows in L1.
@@ -232,7 +236,7 @@ inline void llk_unpack_tilizeA_B(
     const std::uint32_t l1_index_a = rd_entry_idx_a * l1_index_per_entry + tile_index_a;
 
     const std::uint32_t l1_index_b =
-        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].cursor_entry_idx + tile_index_b;
+        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx + tile_index_b;
 
     WAYPOINT("UPTW");
 

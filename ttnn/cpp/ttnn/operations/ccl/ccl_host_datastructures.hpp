@@ -160,18 +160,21 @@ public:
 
         num_buffers_per_channel(num_buffers_per_channel),
         chip_id(chip_id) {
-        TT_ASSERT(num_buffers_per_channel > 0);
+        TT_FATAL(num_buffers_per_channel > 0, "num_buffers_per_channel should be positive but is zero");
         TT_ASSERT(local_buffer_addresses.size() == local_semaphore_addresses.size());
         active_channels.reserve(num_channel_buffers);
-        TT_ASSERT(eth_buffer_size_bytes < 163000);
+        TT_FATAL(
+            eth_buffer_size_bytes < 163000,
+            "eth_buffer_size_bytes ({}) should be less than 163000 but isn't",
+            eth_buffer_size_bytes);
         log_trace(tt::LogOp, "EriscDatamoverBuilder:");
         for (const auto& addr : local_semaphore_addresses) {
-            TT_ASSERT(addr > 0);
+            TT_FATAL(addr > 0, "semaphore address should be positive but is zero");
             TT_ASSERT(addr % 16 == 0);
             log_trace(tt::LogOp, "\tsemaphore_address: {}", addr);
         }
         for (const auto& addr : local_buffer_addresses) {
-            TT_ASSERT(addr > 0);
+            TT_FATAL(addr > 0, "buffer address should be positive but is zero");
             TT_ASSERT(addr % 16 == 0);
             log_trace(tt::LogOp, "\tbuffer_address: {}", addr);
         }
@@ -202,8 +205,16 @@ public:
         log_trace(tt::LogOp, "\tbuffer_address: {}", local_buffer_addresses.at(channel));
         log_trace(tt::LogOp, "\tsemaphore_address: {}", local_semaphore_addresses.at(channel));
         log_trace(tt::LogOp, "\tnum_workers: {}", worker_coords.size());
-        TT_ASSERT(local_buffer_addresses.size() > channel);
-        TT_ASSERT(local_semaphore_addresses.size() > channel);
+        TT_FATAL(
+            local_buffer_addresses.size() > channel,
+            "channel ({}) should be less than local_buffer_addresses.size() ({}) but isn't",
+            channel,
+            local_buffer_addresses.size());
+        TT_FATAL(
+            local_semaphore_addresses.size() > channel,
+            "channel ({}) should be less than local_semaphore_addresses.size() ({}) but isn't",
+            channel,
+            local_semaphore_addresses.size());
 
         return ChannelBufferInterface{
             channel, local_buffer_addresses.at(channel), local_semaphore_addresses.at(channel)};
@@ -240,8 +251,16 @@ public:
         log_trace(tt::LogOp, "\tchannel: {}", active_channels.back().channel);
         log_trace(tt::LogOp, "\tnum_workers: {}", worker_coords.size());
         log_trace(tt::LogOp, "\tis_sender: {}", active_channels.back().is_sender ? 1 : 0);
-        TT_ASSERT(local_buffer_addresses.size() > channel);
-        TT_ASSERT(local_semaphore_addresses.size() > channel);
+        TT_FATAL(
+            local_buffer_addresses.size() > channel,
+            "channel ({}) should be less than local_buffer_addresses.size() ({}) but isn't",
+            channel,
+            local_buffer_addresses.size());
+        TT_FATAL(
+            local_semaphore_addresses.size() > channel,
+            "channel ({}) should be less than local_semaphore_addresses.size() ({}) but isn't",
+            channel,
+            local_semaphore_addresses.size());
         return ChannelBufferInterface{
             channel, local_buffer_addresses.at(channel), local_semaphore_addresses.at(channel)};
     }

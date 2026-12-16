@@ -18,7 +18,7 @@ ttnn.ne compares values, not bits: a NaN never equals itself (so a NaN fails the
   * traced vs eager: the first replay must equal the eager reference.
 
 Prefixes, checked in this order on one built case per scenario:
-  * zero: the perf gate's caches, zero-initialised. The indexer then scores the whole prefix equally, so top-k breaks
+  * zero: zero-initialised caches. The indexer then scores the whole prefix equally, so top-k breaks
     many ties.
   * filled: then the prefix written by real chunk forwards of distinct inputs, as in production (warm only: the long
     prefix would take 100 forwards). Not for the GLM-5.3 shared layer: its top-k comes from a full layer's forward at

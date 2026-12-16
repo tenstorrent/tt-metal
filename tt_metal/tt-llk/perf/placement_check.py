@@ -295,7 +295,7 @@ _SECTIONS = (
         "Slower at some code positions only: the move follows where the code sits, not what it does. For a "
         "TILE_LOOP row, the loop code also did not change. This is real hardware behaviour (branch predictor, "
         "instruction fetch or similar), reported so it is not hidden.",
-        False,
+        True,
     ),
     (
         "not-reproduced",
@@ -369,11 +369,9 @@ def render(results, arch, limit_note=""):
             + [head, rule]
             + [_row(r, fixed.get(r["module"], ())) for r in rows[:_TOP_N]]
         )
-        if folded:
-            lines += ["", "<details>", f"<summary>{caption}</summary>", ""] + table
-            lines += ["", "</details>"]
-        else:
-            lines += ["", f"### {caption}", ""] + table
+        details = "<details>" if folded else "<details open>"
+        lines += ["", details, f"<summary>{caption}</summary>", ""] + table
+        lines += ["", "</details>"]
     return "\n".join(lines)
 
 

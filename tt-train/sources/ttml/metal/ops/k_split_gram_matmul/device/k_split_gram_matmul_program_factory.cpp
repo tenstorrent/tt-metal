@@ -231,8 +231,8 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
     const DataMovementConfigDescriptor risc_0_config{.processor = DataMovementProcessor::RISCV_0, .noc = noc_0};
     const DataMovementConfigDescriptor risc_1_config{.processor = DataMovementProcessor::RISCV_1, .noc = noc_1};
 
-    auto* const in_buffer = input.buffer();
-    auto* const out_buffer = output.buffer();
+    const auto& in_tensor = input.mesh_tensor();
+    const auto& out_tensor = output.mesh_tensor();
 
     const std::string base = "tt-train/sources/ttml/metal/ops/k_split_gram_matmul/device/kernels/";
     const std::string sender_path = base + "mcast_sender.cpp";
@@ -301,7 +301,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
             M_block,
             num_n_blocks,
             kReduceAckSemId};
-        TensorAccessorArgs(*in_buffer).append_to(ct);
+        TensorAccessorArgs(in_tensor).append_to(ct);
         desc.kernels.push_back(make_kernel_descriptor(
             sender_path, make_core_range_set({{0, 0}}), ct, {{"SENDER_REDUCE_SEND", "1"}}, risc_0_config));
     }
@@ -320,7 +320,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
             cb_size,
             num_m_blocks,
             num_n_blocks};
-        TensorAccessorArgs(*in_buffer).append_to(ct);
+        TensorAccessorArgs(in_tensor).append_to(ct);
         desc.kernels.push_back(
             make_kernel_descriptor(sender_path, make_core_range_set(row_senders), ct, {}, risc_0_config));
     }
@@ -339,7 +339,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
             cb_size,
             num_m_blocks,
             num_n_blocks};
-        TensorAccessorArgs(*in_buffer).append_to(ct);
+        TensorAccessorArgs(in_tensor).append_to(ct);
         desc.kernels.push_back(
             make_kernel_descriptor(sender_path, make_core_range_set(col_senders), ct, {}, risc_1_config));
     }
@@ -384,7 +384,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
             M_block,
             num_n_blocks,
             kReduceAckSemId};
-        TensorAccessorArgs(*out_buffer).append_to(ct);
+        TensorAccessorArgs(out_tensor).append_to(ct);
         return ct;
     };
 
@@ -509,8 +509,8 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
         num_m_blocks,
         M_block,
         num_n_blocks};
-    TensorAccessorArgs(*in_buffer).append_to(ct_dram);
-    TensorAccessorArgs(*out_buffer).append_to(ct_dram);
+    TensorAccessorArgs(in_tensor).append_to(ct_dram);
+    TensorAccessorArgs(out_tensor).append_to(ct_dram);
     auto dram_defines = std::map<std::string, std::string>{};
     if (mirror_active)
         dram_defines["MIRROR_OUTPUT"] = "1";
@@ -566,7 +566,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
         auto helper_p = device->worker_core_from_logical_core({grid_dim, 0});
         desc.kernels[kRowSenderReduceKernel].emplace_runtime_args(
             tt::tt_metal::CoreCoord{0, 0},
-            {in_buffer,
+            {in_tensor,
              (uint32_t)row_lower_start_p.x,
              (uint32_t)row_lower_start_p.y,
              (uint32_t)row_lower_end_p.x,
@@ -603,7 +603,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
         auto row_upper_end_p = device->worker_core_from_logical_core(row_upper_end_log);
         desc.kernels[kRowSenderKernel].emplace_runtime_args(
             sender_core,
-            {in_buffer,
+            {in_tensor,
              (uint32_t)row_lower_start_p.x,
              (uint32_t)row_lower_start_p.y,
              (uint32_t)row_lower_end_p.x,
@@ -645,7 +645,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
         uint32_t loopback = (x == 0) ? 1u : 0u;
         desc.kernels[kColSenderKernel].emplace_runtime_args(
             sender_core,
-            {in_buffer,
+            {in_tensor,
              (uint32_t)col_lower_start_p.x,
              (uint32_t)col_lower_start_p.y,
              (uint32_t)col_lower_end_p.x,
@@ -689,7 +689,7 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
                 KernelDescriptor::RTArgList rt;
                 rt.push_back((uint32_t)row_sender_p.x);
                 rt.push_back((uint32_t)row_sender_p.y);
-                rt.push_back(out_buffer);
+                rt.push_back(out_tensor);
                 rt.push_back(M_start_tile);
                 rt.push_back(N_start_tile);
                 rt.push_back(M_tiles);
@@ -741,10 +741,10 @@ tt::tt_metal::ProgramDescriptor KSplitGramMatmulProgramFactory::create_descripto
         // RISCV_1: DRAM reader + output writer for diagonal block G[y,y]
         desc.kernels[kHelperDramReaderKernel].emplace_runtime_args(
             helper_core,
-            {in_buffer,
+            {in_tensor,
              y * Mpc,  // tile_offset_row
              K_tiles,
-             out_buffer,
+             out_tensor,
              y * Mpc,  // M_start_tile (diagonal)
              y * Mpc,  // N_start_tile (diagonal)
              M_tiles,

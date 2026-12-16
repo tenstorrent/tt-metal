@@ -11,7 +11,7 @@ class Missing(KeyError):
 
 
 class StoreUnavailable(RuntimeError):
-    """The embedding store cannot be reached."""
+    """The embedding store cannot serve a request, or a whole batch."""
 
 
 class FetchRequest(NamedTuple):
@@ -33,16 +33,16 @@ class EmbeddingReader(Protocol):
 
     def fetch(self, media_key: bytes) -> memoryview:
         """The stored value under media_key, in the model's format, as a borrowed view (see the class docstring).
-        Raises Missing or StoreUnavailable."""
+        Raises Missing, StoreUnavailable, or ValueError for a key the store rejects."""
 
-    def fetch_batch(self, requests: Sequence[FetchRequest]) -> list[memoryview]:
-        """The requested bytes for each request, in order, for a forward that holds several requests' media, as
-        borrowed views (see the class docstring). Raises Missing or StoreUnavailable for the first request that
-        fails, failing the whole batch."""
+    def fetch_batch(self, requests: Sequence[FetchRequest]) -> list[memoryview | Exception]:
+        """For each request, in order, its bytes as a borrowed view (see the class docstring), or the error that
+        failed that request alone: Missing, StoreUnavailable, or ValueError for a request the store rejects. Raises
+        StoreUnavailable only when the whole batch fails."""
 
     def size(self, media_key: bytes) -> int:
-        """Bytes stored under media_key, e.g. to size a staging buffer before fetching. Raises Missing or
-        StoreUnavailable."""
+        """Bytes stored under media_key, e.g. to size a staging buffer before fetching. Raises Missing,
+        StoreUnavailable, or ValueError for a key the store rejects."""
 
     def close(self) -> None:
         """Leaves the store; later reads raise StoreUnavailable. Views a fetch returned may be invalid afterwards."""

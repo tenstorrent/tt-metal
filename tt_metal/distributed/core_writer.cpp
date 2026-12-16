@@ -63,7 +63,9 @@ void CoreWriter::write(const void* data, uint32_t num_bytes, uint64_t addr) cons
     if (window_ != nullptr) {
         window_->write_block(addr, data, num_bytes);
     } else {
-        cluster_.write_core(data, num_bytes, tt_cxy_pair(chip_, virtual_core_), addr + l1_offset_);
+        // Strict: write_core defaults to Relaxed for a DRAM core, which would let a count overtake the data it counts.
+        cluster_.write_core(
+            data, num_bytes, tt_cxy_pair(chip_, virtual_core_), addr + l1_offset_, tt::umd::IoOrdering::Strict);
     }
 }
 

@@ -22,7 +22,16 @@
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
 inline constexpr uint32_t kTile = 2048;         // bf16 tile bytes (rows are handled as flat tiles)
+// CB_FINISHED's pages: one finished token's accumulator-local index per 32-byte page. 4 pages, more than the output
+// CB's 2 rows, so the index queue never stalls the compute before the row queue would
+inline constexpr uint32_t kFinishedCbPages = 4;
 inline constexpr uint32_t kNumHeaders = 8;      // rotating row headers per destination chip (row_header_count)
+// Split rows (a row as row_pieces > 1 fabric packets): 16 headers. A port flushes before it reuses a header, so 8
+// headers hold only 2 rows of 3 pieces between flushes (GLM-5.3 4x4 [RING,RING] 10240 at the default 4352 B payload:
+// the combine 1572 -> 1469 us with 16; no change at 2 pieces). Whole rows keep 8: the headers' L1 comes out of the
+// rings.
+inline constexpr uint32_t kNumHeadersSplit = 16;
+constexpr uint32_t row_header_count(uint32_t row_pieces) { return row_pieces > 1 ? kNumHeadersSplit : kNumHeaders; }
 inline constexpr uint32_t kHeaderStride = 128;  // bytes between them (row_header_stride)
 // the MISC block of the state (its words: kernels/dataflow/combine_formats.hpp, which the kernels include for them)
 inline constexpr uint32_t kMiscBytes = combine_formats::kMiscBytes;
@@ -104,7 +113,7 @@ struct StateLayout {
     uint32_t grants_per_source = 0;
     bool operator==(const StateLayout&) const = default;
 };
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source = 0);
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source = 0, uint32_t row_headers = kNumHeaders);
 
 // _acc_cbs: an accumulator's CB bytes (CB_TAB, CB_ROW, CB_META, CB_ACC, CB_OUT, CB_W; each 64 B aligned).
 uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t NT, uint32_t rows = 2, uint32_t tab = kTabCbBytes);
@@ -145,7 +154,8 @@ CombineLayout combine_l1_layout(
     uint32_t depth = 8,
     uint32_t local_ring_slots_reserved = 8,
     bool shared_landing = false,
-    uint32_t pool_slots = 0);
+    uint32_t pool_slots = 0,
+    uint32_t row_headers = kNumHeaders);
 
 enum class CombineMode : uint8_t { PortsApart = 0, AccOnPorts = 1 };
 
@@ -205,7 +215,8 @@ CombineAuto combine_auto(
     uint32_t a_max = kAccMax,
     std::optional<CombineMode> mode = std::nullopt,
     CombineLanding landing = CombineLanding::Rings,
-    uint32_t pool_slots = 0);
+    uint32_t pool_slots = 0,
+    uint32_t row_headers = kNumHeaders);
 
 // The credit policy: a port returns a source's credits once it consumed return_credits_after_rows of its rows; its
 // idle credit snapshots are batched (idle_snapshot_rows rows, or idle_snapshot_age_cycles cycles old). The kernels

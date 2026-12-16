@@ -184,6 +184,17 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
             tensors_args.input_tensor.dtype() == DataType::BFLOAT8_B,
         "Input tensor must be FLOAT32, BFLOAT16, or BFLOAT8_B, got: {}",
         tensors_args.input_tensor.dtype());
+    // FLOAT32 on the attention-optimized factories needs an FP32 Dest unless fast_and_approximate_mode allows the
+    // FPU path. The general factories reject FLOAT32 without an FP32 Dest themselves; Quasar has only the FPU path.
+    const auto factory = select_program_factory(attributes, tensors_args);
+    const bool has_fp32_sfpu_path = std::holds_alternative<SoftmaxProgramFactoryAttentionOptimized>(factory) ||
+                                    std::holds_alternative<SoftmaxShardedProgramFactoryAttentionOptimized>(factory);
+    TT_FATAL(
+        tensors_args.input_tensor.dtype() != DataType::FLOAT32 || attributes.fast_and_approximate_mode ||
+            ttnn::get_fp32_dest_acc_en(attributes.compute_kernel_config) || !has_fp32_sfpu_path ||
+            tensors_args.input_tensor.device()->arch() == tt::ARCH::QUASAR,
+        "softmax: FLOAT32 input requires fp32_dest_acc_en=True in compute_kernel_config, or "
+        "fast_and_approximate_mode=True for the FPU path");
 
     // subblock_w == 0 reaches `block_w % subblock_w` in the mask branch below, a modulo by zero on
     // the host that kills the process with SIGFPE, so the zero check runs here, ahead of both branches.
@@ -376,24 +387,6 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                     shard_width,
                     input_shape[-1]);
 
-                if (attributes.is_scale_causal_mask_hw_dims_softmax && a.is_sharded()) {
-                    // The reader's mask cursor advances once per core of the program grid, in row-major order.
-                    const auto& shard_grid = a.shard_spec()->grid;
-                    const auto grid_w = program_config.compute_with_storage_grid_size.x;
-                    const auto num_shards = shard_grid.num_cores();
-                    bool shards_lead_grid = true;
-                    for (uint32_t i = 0; i < num_shards && shards_lead_grid; i++) {
-                        shards_lead_grid = shard_grid.contains(CoreCoord{i % grid_w, i / grid_w});
-                    }
-                    TT_FATAL(
-                        shards_lead_grid,
-                        "Scale causal mask HW dims softmax needs its {} shards on the first {} cores of the program "
-                        "grid in row-major order, starting at (0, 0); got shard grid {}",
-                        num_shards,
-                        num_shards,
-                        shard_grid);
-                }
-
                 if (tensors_args.mask.has_value()) {
                     const auto& mask = tensors_args.mask.value();
                     TT_FATAL(
@@ -537,7 +530,8 @@ Tensor softmax(
     int8_t dim,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     check_input_on_device(input_tensor);
 
     const auto compute_kernel_config_val = softmax_init_compute_kernel_config(
@@ -548,7 +542,10 @@ Tensor softmax(
 
     const auto rank = input_tensor.logical_shape().size();
     const auto dim_calculated = dim < 0 ? rank + dim : dim;
-    if (rank > 4) {
+    // Above rank 4, an FP32 softmax over W folds the leading dims into 4D, where the attention-optimized factory computes
+    // FP32 on the SFPU, and reshapes back. Other dtypes keep the general W kernel and its results.
+    const bool fold_fp32_w = input_tensor.dtype() == DataType::FLOAT32 && dim_calculated == rank - 1;
+    if (rank > 4 && !fold_fp32_w) {
         // General-purpose softmax
         return ttnn::prim::softmax(
             SoftmaxOperationType::Softmax,
@@ -563,10 +560,12 @@ Tensor softmax(
             /*compute_kernel_config=*/compute_kernel_config_val,
             /*is_scale_causal_mask_hw_dims_softmax=*/false,
             /*numeric_stable=*/numeric_stable,
-            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+            /*fast_and_approximate_mode=*/fast_and_approximate_mode);
     }
 
-    auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_tensor);
+    auto input_tensor_4D = rank > 4 ? ttnn::operations::data_movement::squeeze_from_ND_to_4D(input_tensor)
+                                    : ttnn::unsqueeze_to_4D(input_tensor);
     const auto dim_adjusted = dim < 0 ? input_tensor_4D.logical_shape().size() + dim : dim + (4 - rank);
     if (dim_adjusted == rank - 1) {
         // Input tensor formatting
@@ -595,10 +594,11 @@ Tensor softmax(
             /*compute_kernel_config=*/compute_kernel_config_val,
             /*is_scale_causal_mask_hw_dims_softmax=*/false,
             /*numeric_stable=*/numeric_stable,
-            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+            /*fast_and_approximate_mode=*/fast_and_approximate_mode);
     }
     // General-purpose softmax
-    return ttnn::prim::softmax(
+    auto output_tensor = ttnn::prim::softmax(
         SoftmaxOperationType::Softmax,
         /*input_tensor=*/input_tensor_4D,
         /*dim=*/dim_adjusted,
@@ -611,7 +611,9 @@ Tensor softmax(
         /*compute_kernel_config=*/compute_kernel_config_val,
         /*is_scale_causal_mask_hw_dims_softmax=*/false,
         /*numeric_stable=*/numeric_stable,
-        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+        /*fast_and_approximate_mode=*/fast_and_approximate_mode);
+    return rank > 4 ? output_tensor.reshape(input_tensor.logical_shape()) : output_tensor;
 }
 
 Tensor scale_mask_softmax(
@@ -621,7 +623,8 @@ Tensor scale_mask_softmax(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool is_causal_mask,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     check_input_on_device(input_tensor);
 
     const auto compute_kernel_config_val = softmax_init_compute_kernel_config(
@@ -688,7 +691,8 @@ Tensor scale_mask_softmax(
             /*compute_kernel_config=*/compute_kernel_config_val,
             /*is_scale_causal_mask_hw_dims_softmax=*/false,
             /*numeric_stable=*/numeric_stable,
-            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+            /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+            /*fast_and_approximate_mode=*/fast_and_approximate_mode);
     }
 
     // Operation
@@ -705,7 +709,8 @@ Tensor scale_mask_softmax(
         /*compute_kernel_config=*/compute_kernel_config_val,
         /*is_scale_causal_mask_hw_dims_softmax=*/false,
         /*numeric_stable=*/numeric_stable,
-        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+        /*fast_and_approximate_mode=*/fast_and_approximate_mode);
 }
 
 Tensor softmax_in_place(
@@ -713,7 +718,8 @@ Tensor softmax_in_place(
     int8_t dim,
     SoftmaxProgramConfig program_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     check_input_on_device(input_tensor);
 
     const auto compute_kernel_config_val = softmax_init_compute_kernel_config(
@@ -746,7 +752,8 @@ Tensor softmax_in_place(
         /*compute_kernel_config=*/compute_kernel_config_val,
         /*is_scale_causal_mask_hw_dims_softmax=*/false,
         /*numeric_stable=*/numeric_stable,
-        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+        /*fast_and_approximate_mode=*/fast_and_approximate_mode);
 }
 
 Tensor scale_mask_softmax_in_place(
@@ -756,7 +763,8 @@ Tensor scale_mask_softmax_in_place(
     SoftmaxProgramConfig program_config,
     bool is_causal_mask,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     check_input_on_device(input_tensor);
 
     const auto compute_kernel_config_val = softmax_init_compute_kernel_config(
@@ -810,7 +818,8 @@ Tensor scale_mask_softmax_in_place(
         /*compute_kernel_config=*/compute_kernel_config_val,
         /*is_scale_causal_mask_hw_dims_softmax=*/false,
         /*numeric_stable=*/numeric_stable,
-        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+        /*fast_and_approximate_mode=*/fast_and_approximate_mode);
 }
 
 Tensor scale_causal_mask_hw_dims_softmax_in_place(
@@ -819,7 +828,8 @@ Tensor scale_causal_mask_hw_dims_softmax_in_place(
     const std::optional<const Tensor>& mask,
     SoftmaxProgramConfig program_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable) {
+    bool numeric_stable,
+    bool fast_and_approximate_mode) {
     check_input_on_device(input_tensor);
 
     const auto compute_kernel_config_val = softmax_init_compute_kernel_config(
@@ -844,7 +854,8 @@ Tensor scale_causal_mask_hw_dims_softmax_in_place(
         /*compute_kernel_config=*/compute_kernel_config_val,
         /*is_scale_causal_mask_hw_dims_softmax=*/true,
         /*numeric_stable=*/numeric_stable,
-        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value());
+        /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
+        /*fast_and_approximate_mode=*/fast_and_approximate_mode);
 }
 
 Tensor softmax(
@@ -860,7 +871,8 @@ Tensor softmax(
     DeviceComputeKernelConfig compute_kernel_config,
     bool is_scale_causal_mask_hw_dims_softmax,
     bool numeric_stable,
-    bool has_explicit_compute_kernel_config) {
+    bool has_explicit_compute_kernel_config,
+    bool fast_and_approximate_mode) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             softmax_type,
@@ -873,7 +885,8 @@ Tensor softmax(
             compute_kernel_config,
             is_scale_causal_mask_hw_dims_softmax,
             numeric_stable,
-            has_explicit_compute_kernel_config},
+            has_explicit_compute_kernel_config,
+            fast_and_approximate_mode && input_tensor.dtype() == DataType::FLOAT32},
         SoftmaxInputs{input_tensor, mask});
 }
 }  // namespace ttnn::prim

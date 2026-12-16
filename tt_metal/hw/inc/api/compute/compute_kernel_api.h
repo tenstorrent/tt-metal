@@ -101,13 +101,19 @@
 #define PACK(...)
 #endif
 
+// Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
+#if defined(ARCH_QUASAR) && defined(TRISC_ISOLATE_SFPU)
+#define SFPU(...) __VA_ARGS__
+#else
+#define SFPU(...)
+#endif
+
 #ifdef TRISC_UNPACK
 #include "llk_unpack_common_api.h"
 #include "llk_unpack_AB_matmul_api.h"
 #include "llk_unpack_A_api.h"
 #ifndef ARCH_QUASAR
 #include "llk_unpack_AB_api.h"
-#include "llk_unpack_reduce_api.h"
 #include "llk_unpack_tilize_api.h"
 #endif
 #include "llk_io_unpack.h"
@@ -976,9 +982,9 @@ ALWI void sfpu_add_top_row_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(add_top_ro
  * Return value: None
  */
 ALWI void dbg_halt() {
-    PACK(dbg_thread_halt<PackThreadId>());
-    UNPACK(dbg_thread_halt<UnpackThreadId>());
-    MATH(dbg_thread_halt<MathThreadId>());
+    PACK(dbg_thread_halt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_halt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_halt<ThreadId::MathThreadId>());
 }
 
 /**
@@ -987,9 +993,9 @@ ALWI void dbg_halt() {
  * Return value: None
  */
 ALWI void dbg_unhalt() {
-    PACK(dbg_thread_unhalt<PackThreadId>());
-    UNPACK(dbg_thread_unhalt<UnpackThreadId>());
-    MATH(dbg_thread_unhalt<MathThreadId>());
+    PACK(dbg_thread_unhalt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_unhalt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_unhalt<ThreadId::MathThreadId>());
 }
 
 // clang-format off

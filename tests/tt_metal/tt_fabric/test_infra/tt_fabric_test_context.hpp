@@ -33,6 +33,7 @@
 #include "tt_fabric_test_code_profiler.hpp"
 #include "tt_fabric_telemetry_manager.hpp"
 #include "tt_fabric_test_constants.hpp"
+#include "tt_fabric_test_host_rdma.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -117,6 +118,11 @@ public:
         const tt::tt_fabric::fabric_tests::AllocatorPolicies& policies,
         bool use_dynamic_policies = true);
 
+    // Splits senders whose configs exceed one core's fast paths across more cores
+    // (DynamicPolicyManager::split_senders_to_fit_core_limits). Runs before prepare_for_test, whose policy counts the
+    // pieces.
+    void split_senders_to_fit_core_limits(TestConfig& config) const;
+
     void prepare_for_test(const TestConfig& config);
 
     uint32_t get_randomized_master_seed() const { return fixture_->get_randomized_master_seed(); }
@@ -137,6 +143,13 @@ public:
     void compile_programs();
 
     void launch_programs() { fixture_->run_programs(); }
+
+    // Host RDMA traffic (source: host_rdma). Both do nothing for a test without any.
+    // - start_host_traffic_services: call before launch_programs, with the programs compiled.
+    // - drive_host_traffic: call between launch_programs and wait_for_programs. The host issues the requests while
+    //   the kernels run, and returns once every request has completed.
+    void start_host_traffic_services();
+    void drive_host_traffic() { host_rdma_driver_.drive(); }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }
 
@@ -239,17 +252,21 @@ private:
 
     void setup_latency_test_workers(TestConfig& config);
 
-    void create_latency_kernels_for_device(TestDevice& test_device);
-
     LatencyResultsManager::LatencyWorkerLocation get_latency_sender_location();
 
     LatencyResultsManager::LatencyWorkerLocation get_latency_receiver_location();
 
     void add_traffic_config(const TestTrafficConfig& traffic_config);
+    void add_host_rdma_traffic_config(
+        const TestTrafficConfig& traffic_config,
+        const FabricNodeId& dst_node_id,
+        tt::tt_fabric::fabric_tests::TestTrafficReceiverConfig receiver_config);
 
     void initialize_memory_maps();
 
     void update_memory_maps(const tt::tt_fabric::fabric_tests::AllocatorPolicies& policies);
+    tt::tt_fabric::fabric_tests::AllocatorPolicies size_receiver_rings_to_fill_l1(
+        tt::tt_fabric::fabric_tests::AllocatorPolicies policies) const;
 
     void validate_packet_sizes_for_policy(const TestConfig& config, uint32_t payload_chunk_size);
 
@@ -301,6 +318,14 @@ private:
     std::unique_ptr<EthCoreBufferReadback> eth_readback_;
     std::unique_ptr<CodeProfiler> code_profiler_;
     std::unique_ptr<TelemetryManager> telemetry_manager_;
+    tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
+    // A host RDMA flow whose stimulus core may still get more flows, which decides where the flow's ring lies.
+    struct PendingHostRdmaFlow {
+        tt::tt_fabric::fabric_tests::HostRdmaFlow flow;
+        CoreCoord src_logical_core;
+        uint32_t stimulus_flow_idx = 0;
+    };
+    std::vector<PendingHostRdmaFlow> pending_host_rdma_flows_;
 
     // Getter for lazy initialization of eth_readback_
     EthCoreBufferReadback& get_eth_readback() {

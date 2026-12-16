@@ -15,6 +15,7 @@ they skip before the mesh opens - a 2x4 corner of a Galaxy does not open (its fa
 handshake; tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py skips its LoudBox cases the same
 way)."""
 
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -59,6 +60,7 @@ class Model:
     score: str  # "Sigmoid" | "SqrtSoftplus"
     route_scale: float
     latent: int | None = None
+    split_rows: int = 0  # MOE_BLOCK_SPLIT_ROWS (GLM-5.3: 1; Kimi-K3 leaves it unset)
 
     def dims(self):
         if self.act == "situ":
@@ -90,8 +92,19 @@ class Model:
 
 
 MODELS = {
-    "glm53": Model(E=256, K=8, H=6144, I=2048, Is=2048, act="silu", score="Sigmoid", route_scale=2.5),
-    "k3": Model(E=896, K=16, H=7168, I=3072, Is=6144, act="situ", score="Sigmoid", route_scale=1.0, latent=3584),
+    "glm53": Model(E=256, K=8, H=6144, I=2048, Is=2048, act="silu", score="Sigmoid", route_scale=2.5, split_rows=1),
+    "k3": Model(
+        E=896,
+        K=16,
+        H=7168,
+        I=3072,
+        Is=6144,
+        act="situ",
+        score="Sigmoid",
+        route_scale=1.0,
+        latent=3584,
+        split_rows=0,
+    ),
 }
 
 
@@ -117,8 +130,40 @@ class Case:
 CASES = [Case("glm53", 640), Case("glm53", 384)]
 
 
+# Combine-row fabric payload. Source: models/demos/deepseek_v3_d_p/tt/moe_impl.py
+_FABRIC_DEFAULT_PAYLOAD = 4352
+_SPLIT_ROWS_ENV = "MOE_BLOCK_SPLIT_ROWS"
+_SPLIT_ROWS_VALUES = ("0", "1", "3")
+_split_rows_override_logged = False
+
+
+def _resolve_split_rows(own: int) -> int:
+    global _split_rows_override_logged
+    v = os.environ.get(_SPLIT_ROWS_ENV, "").strip()
+    if not v:
+        return own
+    if v not in _SPLIT_ROWS_VALUES:
+        raise ValueError(
+            f"${_SPLIT_ROWS_ENV}={os.environ[_SPLIT_ROWS_ENV]!r}: must be one of {', '.join(_SPLIT_ROWS_VALUES)} "
+            "(or unset for the model's own MOE_BLOCK_SPLIT_ROWS)"
+        )
+    split = int(v)
+    if split != own and not _split_rows_override_logged:
+        _split_rows_override_logged = True
+        logger.info(f"${_SPLIT_ROWS_ENV}={split} overrides MOE_BLOCK_SPLIT_ROWS={own}")
+    return split
+
+
+def _fabric_payload(emb_dim: int, split: int) -> int:
+    if split == 3:
+        return _FABRIC_DEFAULT_PAYLOAD
+    row_bytes = emb_dim if split else 2 * emb_dim
+    return max(4096, (row_bytes + 32 + 63) // 64 * 64)
+
+
 def _payload(model):
-    return (2 * model.routed_width + 32 + 63) // 64 * 64  # (moe_impl.moe_block_fabric_payload)
+    # (the payload the model opens with: one combine row, or the split row of a model that splits its rows)
+    return _fabric_payload(model.routed_width, _resolve_split_rows(model.split_rows))
 
 
 def _device_params(model):

@@ -11,7 +11,7 @@
 #include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 #include "tt_metal/fabric/graph/graph_fabric_build_session.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "dispatch/kernel_config/relay_mux.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <enchantum/enchantum.hpp>
@@ -126,6 +126,9 @@ void FabricBuilder::create_routers() {
                 device_->id(), eth_chan, control_plane.routing_direction_to_eth_direction(direction));
             routers_.insert({eth_chan, make_router(location)});
         }
+    }
+    for (const auto& location : perimeter_router_locations()) {
+        routers_.insert({location.eth_chan, make_router(location)});
     }
 
     // Configure dispatch links
@@ -333,6 +336,9 @@ std::unique_ptr<FabricBuildSession> create_fabric_build_session(FabricContext& f
     if (fabric_context.get_rtoptions().get_fabric_graph_builder()) {
         return std::make_unique<graph::GraphFabricBuildSession>(fabric_context);
     }
+    TT_FATAL(
+        !fabric_context.get_rtoptions().get_fabric_inter_domain(),
+        "inter-domain fabric needs the graph builder (TT_METAL_FABRIC_GRAPH_BUILDER=1)");
     return std::make_unique<FabricBuildSession>();
 }
 
