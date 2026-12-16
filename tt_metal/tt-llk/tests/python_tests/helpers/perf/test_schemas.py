@@ -2829,7 +2829,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -2862,6 +2862,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {
@@ -2872,6 +2873,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"
         },
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_unary_datacopy_quasar": {
         "version": 6,
