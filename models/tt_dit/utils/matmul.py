@@ -826,7 +826,8 @@ def get_matmul_config(
     `_ROW_INDEPENDENT_CONFIGS` where the table has it, and an untuned one
     otherwise (see `_row_independent_matmul_config`).
     """
-    if row_independent and core_grid is not None:
+    if row_independent:
+        assert core_grid is not None, "row_independent needs the core grid"
         return _row_independent_matmul_config(K, N, core_grid, mesh_shape)
     return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
 
