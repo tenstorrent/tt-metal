@@ -1,0 +1,12 @@
+card-plain4-s42	t1966q/wav/cardp/plain4-s42.npy	-	-	plain	42	4	long	card plain first+last
+hybrid-plain4-s42	t1966q/wav/hybp/plain4-s42.npy	-	-	plain	42	4	long	hybrid plain first+last
+card-plain4-s45	t1966q/wav/cardp/plain4-s45.npy	-	-	plain	45	4	long	card plain first+last
+hybrid-plain4-s45	t1966q/wav/hybp/plain4-s45.npy	-	-	plain	45	4	long	hybrid plain first+last
+card-plain4-s47	t1966q/wav/cardp/plain4-s47.npy	-	-	plain	47	4	long	card plain first+last
+hybrid-plain4-s47	t1966q/wav/hybp/plain4-s47.npy	-	-	plain	47	4	long	hybrid plain first+last
+card-short-f4-s42	t1966q/wav/cardv/short-f4-s42.npy	-	-	voice	42	4	short	card ref2va file
+card-long-f4-s42	t1966q/wav/cardv/long-f4-s42.npy	-	-	voice	42	4	long	card ref2va file
+card-short-f4-s45	t1966q/wav/cardv/short-f4-s45.npy	-	-	voice	45	4	short	card ref2va file
+card-long-f4-s45	t1966q/wav/cardv/long-f4-s45.npy	-	-	voice	45	4	long	card ref2va file
+card-short-f4-s47	t1966q/wav/cardv/short-f4-s47.npy	-	-	voice	47	4	short	card ref2va file
+card-long-f4-s47	t1966q/wav/cardv/long-f4-s47.npy	-	-	voice	47	4	long	card ref2va file

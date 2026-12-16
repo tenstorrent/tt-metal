@@ -41,3 +41,8 @@ Same pass line as above, on plain first + last (no voice), card against hybrid, 
 - Luma lines are read on raw clips; the serving host corrects them for users. A miss is reported with numbers, not as a verdict on A.
 - Recipe labels: 4-forward one pass = served for text streams/quality high and for reference + voice jobs, NOT what users get for pictures-only fast; 3+1 Euler = what users get for quality 'fast' with pictures (998618dae9).
 - Staging: out/q/, out/r/ under data/t1966; stage scripts stage-q.sh, stage-r.sh (written next), rows in data/t1966/rows, sheet in private/t1966-card-file/plain4b/.
+
+## 12-16 08:20 PST (run 7947)
+- Job Q = broker job 063 (blx04, ended 08:06:34 rc 0): out/q/{card-plain4,hybrid-plain4,card-voice4} (3+3+6 clips). Job R = broker job 065 queued at 08:06 behind sulphur's 064 (chain1966c waits; r.state).
+- Reads detached from run 7947: q-sound (stage-q.sh -> data/t1966/rows/q/{out,readp.jsonl,readv.jsonl}), pic-q-plain (pairs-plain4b.tsv -> data/t1966/pic/plain4b, sheet private/t1966-card-file/plain4b), pic-q-voice (pairs-voice4b.tsv: hybrid slot = the card's plain twin of the same seed, card slot = card voice clip; ghost/dip/luma read only, not a hybrid comparison -> data/t1966/pic/voice4b, sheet .../voice4b).
+- Next: table1966.py-style tables from the rows, ghost yes/no per clip from frames 24/120/last on the sheets, sample-word counts (readfolder1973/reftable1973 per run 7919 COMMANDS note), post 'ROWS card file plain 2' and 'ROWS card file voice 2' by 09:00 PST; then job R reads (stage for r clips), then 'ROWS line length test' needs the len job (59 done? check chain1966l2).
