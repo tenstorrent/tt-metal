@@ -4625,6 +4625,16 @@ namespace ttnn::experimental::prim::automatmul::cost2d {
 // shuffled map names (WeightLayout::l1_bank_core); core (x, y) at NoC (phys_x[x], y + 2) (HRV). Response packets carry
 // noc::flits(page) flits, writes noc::wr_flits(page). Streams that are not L1-interleaved add nothing (0 when the map is
 // unknown). A bound: the busiest link carries its flits back to back at best (DESIGN 2.43 NWT-3).
+// NWT-3 (DESIGN 2.43): two measured rates of L1-to-L1 page streams on a Blackhole die.
+// RD1_L1: the in0 RISC's (NCRISC, NoC1) L1 page reads stream at ~10 B per cycle per reader whatever else runs (Measured:
+// exabox 286023 / 286127 zones, I0_READ 16 KB in 1572-1922 cycles on B4 / PV, 8 KB in 752 on QKt, 48 KB in 7545 on B4
+// SPLIT; tt-metal's NoC1 reader is faster on PV: the cause is open, NWT-3b).
+// L1_SAT: one NoC's L1-interleaved page stream across the die saturates at ~590 B per cycle (FITTED: 286127 TT2 G96
+// fp32 B384, NoC0's 31.0 MB in 52.5k cycles; the core-count scan of the same job shows the knee: 455 / 574 / 660 / 700
+// B/cycle at 32 / 48 / 64 / 96 cores). The max-link-load bound (l1_link_flits) is 2.2x below it: the wormhole network
+// saturates well under its links' capacity (congestion, not derived: NWT-3a).
+constexpr double RD1_L1_B_CLK = 10.0, L1_SAT_B_CLK = 590.0;
+
 struct L1Links {
     double rd = 0.0, wr = 0.0, all = 0.0;  // the busiest link: the reads alone, the output writes alone, both
 };
@@ -4777,13 +4787,14 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double fw = double(noc::flits(double(w_tb))), fa = double(noc::flits(atb));
                         const double fo = noc::wr_flits(ocb);
                         const double nreq = double(ibw * pcn), nin0 = double(Mt * ibw);
-                        const double in0_l1 = !io.din ? std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1, nin0 * fa)
+                        const double in0_l1 = !io.din ? std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1, nin0 * atb / RD1_L1_B_CLK)
                                                       : std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1,
                                                                  nin0 * atb / C::LINK_B_CLK);
                         double in1 = 0.0, in0 = in0_l1, lat_first = lat;
                         if (v_split) {
                             const double ne = std::ceil(nreq / 2.0), no = nreq - ne;
-                            in1 = std::max(C::C_ISS1_BLK + lat + ne * fw, C::C_ISS0_BLK + lat + nin0 * fa + no * fw);
+                            in1 = std::max(C::C_ISS1_BLK + lat + ne * fw,
+                                           C::C_ISS0_BLK + lat + (nin0 * atb + no * double(w_tb)) / RD1_L1_B_CLK);
                             in0 = 0.0;
                             lat_first = 0.0;
                         } else if (v_tt2) {
@@ -4802,7 +4813,14 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                               (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                         const double dram_c = dram_b / (8.0 * C::CH_PG_GBPS) * f + tail;
-                        double tc = std::max(core, dram_c);
+                        // the die's L1 streams per NoC against L1_SAT: NoC0 the weight (its even half with SPLIT) and
+                        // the output writes, NoC1 the activation (re-read by the s column cores) and SPLIT's odd half
+                        const double wb = v_in ? 0.0 : double(B) * Kt * Nt * w_tb;
+                        const double ab = (!io.din && !io.in_mh) ? double(B) * Mt * Kt * atb * double(s) : 0.0;
+                        const double ob = !io.dout ? double(B) * Mt * Nt * ocb : 0.0;
+                        const double n0b = (v_split ? wb / 2 : wb) + ob, n1b = ab + (v_split ? wb / 2 : 0.0);
+                        const double sat = lat + std::max(n0b, n1b) / L1_SAT_B_CLK + comp;
+                        double tc = std::max({core, dram_c, sat});
                         if (!best || period(tc / fk, uint32_t(cores)) < best->first * (1 - TIE)) {
                             const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in);
                             auto it = link_cache.find(key);
@@ -4838,10 +4856,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             vs[0] = BL1_INPLACE | BL1_WFLUSH;
                             nv = 1;
                         } else {
-                            vs[0] = BL1_WFLUSH;
-                            vs[1] = BL1_TT2 | BL1_WFLUSH;
-                            vs[2] = BL1_SPLIT | BL1_TT2 | BL1_WFLUSH;
-                            nv = 3;
+                            // (no read-ahead pipe for an L1 weight: two blocks in flight per core measured 1.52x slower
+                            // than one on B384, 59.2 vs 38.9 us, 286127; tt-metal's two-slot read instead)
+                            vs[0] = BL1_TT2 | BL1_WFLUSH;
+                            vs[1] = BL1_SPLIT | BL1_TT2 | BL1_WFLUSH;
+                            nv = 2;
                         }
                     }
                     for (int vi = 0; vi < nv; ++vi) {

@@ -901,6 +901,11 @@ def test_io_batched_weight_l1(device, case):
         mc = ttnn.L1_MEMORY_CONFIG
     t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
     a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
+    if os.environ.get("AMM_NWT3", "0") != "1":  # (refused until NWT-3's device validation lands; AMM_NWT3=1 runs it)
+        with pytest.raises(ValueError, match="NWT-3"):
+            amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
+                       memory_config=ttnn.L1_MEMORY_CONFIG)
+        return
     y = amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
                    memory_config=ttnn.L1_MEMORY_CONFIG)
     w = amm._raw_weight(t, "HiFi2", c["trb"])
@@ -916,6 +921,8 @@ def test_io_batched_weight_l1_inplace_moves(device):
     """NWT-3 INPLACE: a batch-sharded L1 weight is the program's in1 CB (globally allocated on the shards). The cached
     program serves every same-spec weight: the CB's address follows the call's weight (native_override), so a second
     weight at another address, then the first again, all compute with their own values (none reads a moved shard)."""
+    if os.environ.get("AMM_NWT3", "0") != "1":
+        pytest.skip("batched L1 weights are refused until NWT-3's device validation lands (AMM_NWT3=1 runs it)")
     B, M, K, N = 8, 32, 256, 128
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
     mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
