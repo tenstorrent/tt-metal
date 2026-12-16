@@ -1,0 +1,22 @@
+Request: voice jobs with start + last can go on the ErosMax fast split with a new voice under the 0.5 s line, if the worker also runs the voice encoder's time split. This is the hand-over (FastH3 task #1942, order of the owner's agent, message id 6481). Nothing was changed on a serving box; every switch below is yours to turn.
+
+What to set
+1. Tree: ltx-rt https://github.com/tenstorrent/tt-metal/commit/6e3ab229be9b or later (measured at tip https://github.com/tenstorrent/tt-metal/commit/c43101b15110). It holds b660986d6069 (the small stage takes start + last + voice) and 5b8e5dee0004, the fix for the hang your pin names (a halo row wider than a fabric packet is sent in pieces). Served tree 54bc1bd94258 holds none of these.
+2. Voice encoder's time split: a load-time key, read once when the pipeline is built, not a request key. Host setting MINIMAX_H3_AUDIO_T_SHARD=1 at worker start (it wins over your pin at ltx_server/config.py:2464), or drop the pin: from 6e3ab229be9b the 4x8 preset turns the split on when the key is unset.
+3. Request keys, as you send them for the plain fast clip: MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_LOWRES_STEPS=3 MINIMAX_H3_REFINE_STEPS=2, with SPLIT_VOICE on (h3.py:724).
+4. Warm: MINIMAX_H3_WARMUP_SPLIT_VOICE holding those request keys, as handed over before. With the encoder split on the warm took 88.6 s at load against 34.2 s off: 58.6 s of it was the first reference encode compiling the split encoder's kernels (this job's kernel cache had never run it). One load each, so the figure with a filled kernel cache is not measured; expect the first load after the switch to pay the compile.
+
+Rows: blx04 broker job 962, one job, the three arms as three processes of it, 10 s 1344x768, start + last, 3 small + 2 full forwards, 3 timed clips an arm. Every timed clip sent a new voice (the recording rolled by n seconds, same length) and new pictures (shifted 16 n px): no input cache hit, 0 of 3 voices had an earlier clip's bytes.
+- plain split twin: 9.43 s (9.43, 9.44, 9.43)
+- voice, encoder split off: 10.06 s (10.08, 10.11, 10.00), gap +0.63 s, over the line. Reference encode 0.99 s, voice alone 0.67 s.
+- voice, encoder split on: 9.57 s (9.54, 9.62, 9.55), gap +0.13 s, under the line. Reference encode 0.43 s, voice alone 0.13 s.
+- same voice from a new file (1 clip an arm): off 9.24 s, on 9.42 s.
+Where the +0.13 s sits (on minus plain): voice encode +0.13, sound decode +0.34, text encode, upscale, export and other +0.09, forwards -0.39 (the voice form ran 721 / 1937 ms a small / full forward, the plain form 778 / 2137, as in the earlier jobs); 0.04 s is rounding of the stage means. So the voice-only stages add about 0.5 s and the faster forwards give 0.4 s back.
+No hang with the split on: 6 clips, 3 new-voice encodes each after sound decodes, on the fabric's default 4352 B payload (the case of the hang). Program cache misses on timed clips: 0 in all arms.
+Caveats: one job on blx04, not a quiet box (host load1 23-24 during plain, 23-29 during off, 41-49 during on), AICLK 1212-1350 at load, 3 timed clips an arm, raw rows.
+
+Sound, split on against off, same seed and voice: the clips are the same byte for byte, picture and sound, on 6 of 6 seeds, so level (-21.4 to -18.0 dB), clipped samples (0 to 2) and noise floor (-70 to -90 dB) are equal. Speaker similarity to the sent voice is low on both arms (mean span cosine 0.06, 0.68 keeps a voice): that is task #1946's open bug, the encoder split does not change it.
+
+Table: /home/smarton/fasth3/data/t1942/rows-time1/time.md, sound table: /home/smarton/fasth3/data/t1942/rows-snd/snd-table.md (blx04).
+
+[Authored by AI]

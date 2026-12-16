@@ -113,7 +113,7 @@
   warm, rows) if a new voice lands under 0.5 s with the split on and the sound check holds, a ROWS note that it went out,
   obligations receipts, result.json (`message` for the chat, no_push).
 
-## State 00:20 PST 12-16 (run 7789): job 962 ended 0, rows read, ROWS note posted by the rows step
+## State 00:11 PST 12-16 (run 7789): job 962 ended 0, rows read, ROWS note posted by the rows step
 
 - Job 962 on blx04 (00:01:13-00:09:24 PST, exit 0, one try): folder `/home/smarton/fasth3/data/t1942/out/time3-j962/{plain,voice8,voice}`, table `/home/smarton/fasth3/data/t1942/rows-time1/time.md`, note `rows-time1/note.txt` (posted).
 - a clips (new pictures, new voice a clip, 3 an arm): p32 9.43 s; vs (encoder split off) 10.06 s, gap +0.63 (over the 0.5 s line); vs8 (on) 9.57 s, gap +0.13 (under). b clip (same voice, new file, 1 an arm): vs 9.24, vs8 9.42.
@@ -123,3 +123,15 @@
 - Caveats: blx04, one job, load1 23-49 (p32 23-24, vs 23-29, vs8 41-49), AICLK 1212-1350, no QUIET row on blx04.
 - Tree: the split's device hang (serving's pin, config.py:2460) was fixed by 5b8e5dee0004; 6e3ab229be9b turns the 4x8 preset's split on again and holds b660986d6069 (split-voice form); c17e9ede81bb is its test. Served tree 54bc1bd94258 holds none of them. Lowest commit for the hand-over: 6e3ab229be9b; tested at tip c43101b15110.
 - Next: sound check (snd1942t.py prep, rows1886.py ecapa, snd1942t.py table; commands in the section above), note to sulphur, ROWS note that it went out, remove the kit on yyz2-c21u08 and close ledger entry 10929, receipts for o956 / o953 / o951, sheet README line, result.json (message for the chat, no_push).
+
+## State 00:21 PST 12-16 (run 7789): sound check done, hand-over out, c21 kit removed, repeat job 970 runs
+
+- Sound check (rows-snd on blx04, `tt-project/t1942/results/sound-job962.md`): clips of the encoder split on and off are byte-identical on 6 of 6 seeds (mp4 sha256, and the raw tracks: max difference 0), so level, clipping and noise are equal. Speaker similarity 0.06 on both arms (task 1946's bug). A different voice does change the clip (sheet clips male3-vs-s42 against voiceB-vs-s42 differ), so the identity is the encoder split being exact, not the voice being ignored.
+- Hand-over: note ab2c8d2f5c876a59 to sulphur, sent 00:16 PST, read by its daemon; text in `tt-project/t1942/results/handover-sulphur-ab2c8d2f5c876a59.txt`. One loose label in it: "forwards -0.39" is the denoise stages' net (forwards -0.59, their set-up +0.20); the sum and the gap are right.
+- ROWS notes: timing (by the rows step), hand-over, kit removal, and a correction of two times I wrote wrong (00:38 and 00:42 for 00:16 and 00:17).
+- yyz2-c21u08: my folder /mnt/raid/smarton/fasth3-c21u08/t1942 removed 00:17 PST (free 167071M -> 167340M), ledger entry 10929 closed. Receipt filed for o953.
+- Sheet: README section and time-job962.md, sound-job962-encoder-split.md in /home/smarton/fasth3/private/erosmax-fast-voice-split/.
+- Box hours: blx04 513 s, job 962 (written by the chain).
+- Repeat: blx04 broker job 970, submitted 00:18:55 PST, same command as 962 (chain tm4, label time4, one try), detached step `t1942-time4` (rc `tt-project/state/runs/7789/t1942-time4.rc`). It gives the load and warm seconds with the kernel cache filled and 3 more timed clips an arm. Folder `/home/smarton/fasth3/data/t1942/out/time4-j970`.
+- Next: when 970 ends, `fasth3-cpu python job/time1942.py <data>/out/time4-j970 <data>/rows-time2`; read warm seconds of voice8 and the gaps; a ROWS note; a short second note to sulphur only if the warm figure or the gap changes what it was told; receipts o956, o951; result.json (message for the chat, no_push).
+- Open cuts seen in job 962 (not started here): sound decode 0.40 s on the voice form against 0.06 s plain (0.34 s a clip); set-up +0.20 s on the voice form; the plain form's forwards 0.59 s a clip slower than the voice form's (778 / 2137 against 721 / 1937 ms).
