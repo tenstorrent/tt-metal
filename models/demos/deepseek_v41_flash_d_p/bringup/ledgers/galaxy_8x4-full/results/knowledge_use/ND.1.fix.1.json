@@ -1,0 +1,24 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "ND.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T10:47:27",
+  "head": "21d8e8539da",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/LONG_GOLDENS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.4_golden.sh",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ND.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_packed_l02.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py"
+  ]
+ }
+}

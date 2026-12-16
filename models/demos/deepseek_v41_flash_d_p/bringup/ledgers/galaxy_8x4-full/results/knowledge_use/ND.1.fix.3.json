@@ -1,0 +1,61 @@
+{
+ "used": [
+  {
+   "id": "DS41-590",
+   "how": "PathCount sets the BSEL_CHECK list slot in place (enter/exit restore), not monkeypatch.setitem",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "BSEL_CHECK hooked in both the held indexer type's block_topk globals and the current module's",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-380",
+   "how": "same reason: a hook on the reloaded module alone would miss the held model's indexers (0 calls)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which counters say a long path ran per chunk (BSEL_CHECK, single_gather.STATS['chunks'], gather_hide.STATS['engine_chunks']): added a row to the model's repo_map.md"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; the fixed draws are real serving chunks, nothing padded"
+  },
+  {
+   "id": "OV-155",
+   "answer": "done",
+   "evidence": "continued from the kept test_no_rebuild.py edits; the overseer's spec / GL.4 files not touched"
+  },
+  {
+   "id": "OV-156",
+   "answer": "done",
+   "evidence": "(1) per-chunk block / engine counts asserted on every long chunk; gate log: block [3,3] on every long draw, engine [0,0]@786432, [1,1]@1M single and long4x2k. (2) docstring now says long4x2k uses a random subset of the shared PACKED_SLOTS. (3) WALLS_FRESH_SLOTS only reaches params.num_users -> DS41ContractKV, which the test allocates after the load; no tt/ code reads num_users at load, and the test does not declare it a BATCH_ITEM_VAR (set by monkeypatch inside the test); 24 <= serving 32. no_rebuild_long_s = 1.4 s; test wall after load 246.7 s (273.2 s before ND.1, 282.9 s attempt 1; compile spread)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "ND.1",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T11:26:24",
+  "head": "6e297238259",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ND.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/ND.1.fix.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py"
+  ]
+ }
+}

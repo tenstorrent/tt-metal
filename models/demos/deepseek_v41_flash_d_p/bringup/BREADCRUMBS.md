@@ -1155,3 +1155,42 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   - smoke: `SMOKE=1 RUNGS=s4096_c2048_l02_r0 bash models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.4_golden.sh`;
   - bgdepyc01: LONG_GOLDENS.md "Packed 4x2k";
   - gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GL.4 --spec $BRINGUP_SPEC --check`.
+
+## ND.1 fix (attempts 1-2): fixed long draws in the no-rebuild check (OWNER 2026-12-16)
+- `tests/test_no_rebuild.py` now runs FIXED long draws next to the AgentX ones (14k..534k), each with its real previous
+  chunk first:
+  - LONG_SINGLE: single requests at histories 786432 and 1024000, steady and resumed (write_start = start + 128), in
+    4 slots after every other slot (LONG_SLOTS; WALLS_FRESH_SLOTS 20 -> 24, below serving's 32). They count with the
+    single draws (builds == 0).
+  - LONG_PACKED: one packed 4x2k draw with histories (393216, 655424, 852032, 1015808), all 64-aligned and
+    >= GATHER_ENGINE_MIN_HIST. It counts as its own packed path `long4x2k` (strict: builds == 0).
+  - PathCount asserts the paths ran, using test_long_paths_consistency's counters: BSEL_CHECK calls (block top-k) > 0
+    on every long draw; single_gather.STATS["chunks"] == the chunks single_gather.use picks (forced to 2 of 2 for the
+    1M draws at chunk >= 8192, 0 at 786432); gather_hide.STATS["engine_chunks"] == 2 on long4x2k. BSEL_CHECK is
+    hooked in place on both the held type's globals and the module's (DS41-311 / DS41-590).
+  - Metrics: no_rebuild_long_paths (1 / 0, plus why), no_rebuild_long_rows, no_rebuild_long_s.
+- Warm-up unchanged. runtime.compile already covers the long paths: 0 builds on every long draw. No rebuild was found.
+- Attempt 1's run (same test code; 10:46): long rows block top-k 6 calls each; engine 0 / 0 at 786k, 2 / 2 at 1M
+  single, 2 on long4x2k; every path PASS. Test wall after load 282.9 s vs 273.2 s before (IX.7); the timed long
+  chunks take 1.7 s, and compile time varies between runs (117 vs 130 s).
+- Per-chunk values (rule 20): none changed. Test-only: the new draws reach the device as the existing ones do
+  (C.payload_tensor / runtime.make_packed_input before the count).
+- No model code touched.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate ND.1 --spec $BRINGUP_SPEC --check`.
+
+## ND.1 fix attempt 3: per-chunk path asserts (OV-156)
+- (1) PathCount counts each chunk: rows carry `block_topk_per_chunk` / `engine_per_chunk`. long_bad needs block top-k
+  > 0 on EVERY chunk of every long draw, and engine == single_gather.use(start, chunk) per chunk (at chunk >= 8192 the
+  1M chunks must take it: a decline fails). long4x2k needs exactly 2 chunks, block > 0 and packed engine == 1 on each.
+- (2) The docstring said long4x2k used a slot no other draw writes. Fixed: its slots are a random subset of
+  PACKED_SLOTS, which the other packed paths also write.
+- (3) WALLS_FRESH_SLOTS 20 -> 24 changes neither the load key nor anything sized at load. It is set by monkeypatch
+  inside the test, after the batch process picked its model (not a BATCH_ITEM_VAR here). It reaches only
+  params.num_users, which the model and runtime never read: grep finds num_users only in kv_contract.py and the
+  adapter's slot asserts. The KV cache is allocated by the test after the load (adapter.allocate_kv_cache), at
+  24 <= serving's default 32 slots.
+- Gate run (11:20): PASS. Per chunk: block top-k 3 / 3 on every long chunk; engine [0, 0] at 786432, [1, 1] at 1M
+  single (steady and resumed), [1, 1] on long4x2k. 0 builds everywhere.
+- no_rebuild_long_s = 1.4 s. Test wall after load: 246.7 s, vs 273.2 s before ND.1 (IX.7) and 282.9 s in attempt 1.
+  The difference is runtime.compile's run-to-run spread (88.8 s here vs 117-130 s), not the draws.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate ND.1 --spec $BRINGUP_SPEC --check`.

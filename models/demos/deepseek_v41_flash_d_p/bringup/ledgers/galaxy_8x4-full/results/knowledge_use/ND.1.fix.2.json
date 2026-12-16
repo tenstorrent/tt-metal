@@ -1,0 +1,67 @@
+{
+ "used": [
+  {
+   "id": "DS41-590",
+   "how": "PathCount sets the BSEL_CHECK list slot in place (enter/exit restore), not monkeypatch.setitem",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "BSEL_CHECK hooked in both the held indexer type's block_topk globals and the current module's",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-589",
+   "how": "explains why AgentX draws miss the long paths; fixed histories chosen at 786432 / 1024000 so the shipped thresholds take them, nothing forced",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-581",
+   "how": "the packed long draw's every segment >= 393216 so gather_engine.pick fires on both chunks (prev chunk too) whatever the rule mode",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-348",
+   "how": "long draws in their own slots (LONG_SLOTS) after the pool and the on/off slots, so the on/off comparison slots stay never-written",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which counters say 'block top-k ran' / 'gather engine ran' per chunk (BSEL_CHECK, single_gather.STATS['chunks'], gather_hide.STATS['engine_chunks'], one per chunk) is only in test_long_paths_consistency.py, no repo_map row"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; nothing padded or inflated (fixed draws are real serving chunks)"
+  },
+  {
+   "id": "OV-155",
+   "answer": "done",
+   "evidence": "continued from attempt 1's test_no_rebuild.py edits (kept as they were); overseer's spec.yaml / GL.4 / LONG_GOLDENS / packed golden files not touched"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "ND.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T11:17:58",
+  "head": "6e297238259",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/TESTS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ND.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/ND.1.fix.2.json"
+  ]
+ }
+}

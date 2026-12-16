@@ -47,6 +47,23 @@ Metrics: no_rebuild_pass_<path> (1 / 0; also single<chunk> for the single-reques
 program_builds_after_warmup_<path> (program-cache entries + prepare_program calls in the path's fresh chunks),
 packed_ids_uploads_<path>, no_rebuild_rows_<path>, no_rebuild_probe_<path> (the ops that built).
 
+ND.1 (OWNER 2026-12-16: the long-history paths always covered): the AgentX draws (14k..534k) reach the single gather
+engine (from SINGLE_GATHER_ENGINE_MIN_HIST 917504, chunk >= SINGLE_GATHER_MIN_CHUNK 8192) never and the block top-k
+(INDEXER_BLOCK_SELECT_MIN 262144 keys, from end 524288 single) only by chance, so FIXED long draws run next to them,
+each with its real previous chunk first; the single ones in slots no other draw writes (LONG_SLOTS), long4x2k in a
+random subset of the packed pool (PACKED_SLOTS: the other packed paths write those slots too, as serving reuses
+slots):
+    long_steady / long_resumed   a single request at histories 786432 and 1024000 (LONG_SINGLE; resumed:
+                                 write_start = start + 128), counted with the single draws (builds == 0)
+    long4x2k                     one packed 4x2k draw, every segment history >= 393216 (GATHER_ENGINE_MIN_HIST, the
+                                 packed engine rule; LONG_PACKED), counted as its own packed path
+and the paths are ASSERTED to have run (the counters tests/packed/test_long_paths_consistency.py uses: indexer
+BSEL_CHECK calls = block top-k calls; single_gather.STATS["chunks"], gather_hide.STATS["engine_chunks"] = chunks the
+engine took), PER CHUNK (OV-156): the block top-k on every chunk of every long draw, the single engine on both
+chunks of the 1M draws (at chunk 8192; at other chunks as single_gather.use says) and none at 786432 unless the rule
+says so, the packed engine on both chunks of long4x2k. Metrics: no_rebuild_long_paths (1 / 0), no_rebuild_long_rows (block / engine counts a draw and a
+chunk), no_rebuild_long_s.
+
 PB.NR (OWNER 2026-11-21): asserted always: the single-request path builds nothing (no_rebuild_pass_single<chunk> == 1).
 The packed paths (PACKED_PATHS) are RECORDED (PASS / FAIL, their build count and the probe's ops, and
 packed_fallback_chunks_<path>: chunks that did not run the one call, 0 by construction since PB.9G), and asserted only
@@ -114,6 +131,51 @@ PACKED_PATHS = (
     ("lanes8mix", (200, 1, 1024, 777, 40, 1500, 256, 1000)),
 )
 PACKED_KINDS = ("steady", "resumed", "steady")
+# ND.1 (OWNER 2026-12-16): FIXED long draws (module docstring), slots LONG_SLOTS after every other slot
+LONG_SINGLE = ((786432, "long_steady"), (786432, "long_resumed"), (1024000, "long_steady"), (1024000, "long_resumed"))
+LONG_SLOTS = len(LONG_SINGLE)
+LONG_PACKED = ("long4x2k", (2048,) * 4, (393216, 655424, 852032, 1015808))  # (64-aligned, all >= 393216)
+
+
+class PathCount:
+    """ND.1: the long-history paths' "ran" counters while installed (test_long_paths_consistency's): ``block`` the
+    block top-k calls (indexer BSEL_CHECK, called after every block top-k; no device op, no host read), ``engine()`` the
+    chunks the single (single_gather.STATS["chunks"]) and packed (gather_hide.STATS["engine_chunks"]) engines took."""
+
+    def __init__(self, model):
+        import importlib
+
+        tt = "models.demos.deepseek_v41_flash_d_p.tt"
+        self.SG = importlib.import_module(f"{tt}.single_gather")
+        self.GH = importlib.import_module(f"{tt}.gather_hide")
+        IX = importlib.import_module(f"{tt}.indexer")
+        # (DS41-380 / DS41-311: a held model's indexers may keep an earlier module object's globals after an in-place
+        # reload: hook BSEL_CHECK in the held type's block_topk globals AND the current module's, in place, DS41-590)
+        lists = [vars(IX)["BSEL_CHECK"]] + [
+            type(b.indexer).block_topk.__globals__["BSEL_CHECK"]
+            for b in model.blocks.values()
+            if getattr(b, "indexer", None) is not None and hasattr(type(b.indexer), "block_topk")
+        ]
+        self.lists = list({id(x): x for x in lists}.values())
+        self.block, self.undo = 0, []
+
+    def __call__(self, ix, logits, out, keys_vl):
+        self.block += 1
+
+    def engine(self) -> tuple[int, int]:
+        return int(self.SG.STATS.get("chunks", 0)), int(self.GH.STATS.get("engine_chunks", 0))
+
+    def __enter__(self):
+        for x in self.lists:
+            self.undo.append((x, x[0]))
+            x[0] = self
+        return self
+
+    def __exit__(self, *exc):
+        for x, old in reversed(self.undo):
+            x[0] = old
+        self.undo.clear()
+        return False
 
 
 class Uploads:
@@ -191,6 +253,15 @@ def _draws(chunk: int, hi: int) -> list:
     return out
 
 
+def _long_draws(chunk: int, base: int) -> list:
+    """ND.1: the fixed long single draws (LONG_SINGLE), slots base .. base + LONG_SLOTS - 1, previous chunk first."""
+    out = []
+    for n, (h, kind) in enumerate(LONG_SINGLE):
+        ws = h + REPLAY if kind == "long_resumed" else None
+        out.append((kind, base + n, [(h - chunk, h, None), (h, h + chunk, ws)]))
+    return out
+
+
 def _payload(mesh, text, s: int, e: int, chunk: int, sp: int):
     from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
     from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
@@ -252,7 +323,9 @@ def test_no_rebuild(mesh_device, monkeypatch):
     packed_check = chunk == 8192 and settings.get("PACKED") == "on"  # PB.9C (module docstring)
     strict = os.environ.get("NO_REBUILD_PACKED_STRICT", "0") == "1"  # PB.NR: assert the packed paths too
     print(f"NO_REBUILD_PACKED_STRICT={int(strict)}")
-    monkeypatch.setenv("WALLS_FRESH_SLOTS", str(SLOTS + (PACKED_SLOTS if packed_check else 0)))
+    long_base = SLOTS + (PACKED_SLOTS if packed_check else 0)  # ND.1: the long single draws' slots, after every other
+    monkeypatch.setenv("WALLS_FRESH_SLOTS", str(long_base + LONG_SLOTS))
+    t_test = time.time()
     t0 = time.time()
     runtime, adapter, hf, params = _runtime(mesh_device, layers, chunk, cap)
     model = runtime.model
@@ -270,16 +343,23 @@ def test_no_rebuild(mesh_device, monkeypatch):
         model.sync()
         print(f"runtime.compile in {time.time() - t0:.1f} s")
         draws = _draws(chunk, hi)
+        assert hi >= max(h for h, _ in LONG_SINGLE), f"the slot's last chunk start {hi} < the long draws' histories"
+        draws += _long_draws(chunk, long_base)  # ND.1: fixed long histories, counted with the random ones
         for _, slot, _ in draws:  # (a serving process holds every slot's state after its first request: untimed)
             runtime.state(kv, slot)
         uploads = Uploads(chunk)
         pc = F.PrepCount()
         n_chunks, rows = 0, []
         e0 = cache_entries(mesh_device)
-        with F.BuildProbe(mesh_device) as pb:
+        paths = PathCount(model)
+        t_long = 0.0
+        with F.BuildProbe(mesh_device) as pb, paths:
             for kind, slot, chunks in draws:
                 b0, p0, u0 = cache_entries(mesh_device), pc.n, uploads.n
+                k0, (g0, _), t1 = paths.block, paths.engine(), time.time()
+                per_block, per_engine = [], []  # (OV-156: each chunk's block top-k calls and engine chunks)
                 for s, e, ws in chunks:
+                    kc, (gc, _) = paths.block, paths.engine()
                     inp = _payload(mesh_device, text, s, e, chunk, sp)  # (the engine's H2D: before the count)
                     with pc, uploads:
                         runtime.prefill_chunk(
@@ -288,6 +368,8 @@ def test_no_rebuild(mesh_device, monkeypatch):
                     model.sync()
                     ttnn.deallocate(inp)
                     n_chunks += 1
+                    per_block.append(paths.block - kc)
+                    per_engine.append(paths.engine()[0] - gc)
                 row = {
                     "kind": kind,
                     "slot": slot,
@@ -295,7 +377,13 @@ def test_no_rebuild(mesh_device, monkeypatch):
                     "builds": cache_entries(mesh_device) - b0,
                     "prepared": pc.n - p0,
                     "ids_uploads": uploads.n - u0,
+                    "block_topk_calls": paths.block - k0,
+                    "engine_chunks": paths.engine()[0] - g0,
+                    "block_topk_per_chunk": per_block,
+                    "engine_per_chunk": per_engine,
                 }
+                if kind.startswith("long_"):
+                    t_long += time.time() - t1
                 rows.append(row)
                 print(f"NO_REBUILD {row}", flush=True)
         built = cache_entries(mesh_device) - e0
@@ -312,10 +400,14 @@ def test_no_rebuild(mesh_device, monkeypatch):
         metrics.record("no_rebuild_probe", pb.summary(20))
 
         packed = {}
-        if packed_check:  # PB.9C / PB.9G: the packed paths (one a layout)
-            for path, lens in PACKED_PATHS:
+        if packed_check:  # PB.9C / PB.9G: the packed paths (one a layout); ND.1: LONG_PACKED last (fixed histories)
+            for path, lens, fixed in [(p, l, None) for p, l in PACKED_PATHS] + [LONG_PACKED]:
                 try:
-                    packed[path] = _packed_path(runtime, kv, mesh_device, text, path, lens, hi)
+                    t1 = time.time()
+                    with paths:
+                        packed[path] = _packed_path(runtime, kv, mesh_device, text, path, lens, hi, fixed, paths)
+                    if fixed is not None:
+                        t_long += time.time() - t1
                 except Exception as e:  # noqa: BLE001 (a path that fails on fresh chunks: recorded FAIL, not hidden)
                     if F.is_hang(e) or strict:
                         raise
@@ -349,6 +441,47 @@ def test_no_rebuild(mesh_device, monkeypatch):
                 if snap is not None:
                     snap["POS_DYNAMIC"] = pos
         diff = float((got["on"] - got["off"]).abs().max())
+        # ND.1: the long paths ran where the draws were meant to reach them (module docstring)
+        long_bad = []
+        for row in rows:
+            if not row["kind"].startswith("long_"):
+                continue
+            starts = [s for s, _, _ in row["chunks"]]
+            h = starts[-1]
+            # OV-156: per chunk, so one chunk silently dropping a path fails (every chunk of a long draw ends past
+            # the single block top-k rule, 524288)
+            for c, (s, nb) in enumerate(zip(starts, row["block_topk_per_chunk"])):
+                if nb <= 0:
+                    long_bad.append(f"single {row['kind']}@{h} chunk {c} (start {s}): the block top-k did not run")
+            for c, (s, ne) in enumerate(zip(starts, row["engine_per_chunk"])):
+                want = int(paths.SG.use(s, chunk))
+                if chunk >= 8192 and h >= 1024000 and not want:  # (the gate's chunk: the 1M draws take it every chunk)
+                    long_bad.append(f"single {row['kind']}@{h} chunk {c} (start {s}): single_gather.use declines it")
+                    want = 1
+                if ne != want:
+                    long_bad.append(
+                        f"single {row['kind']}@{h} chunk {c} (start {s}): the gather engine took {ne} chunks, want {want}"
+                    )
+        lp = packed.get(LONG_PACKED[0])
+        if packed_check:
+            if lp is None or "rows" not in lp:
+                long_bad.append(f"{LONG_PACKED[0]}: did not run ({lp})")
+            else:
+                for row in lp["rows"]:  # OV-156: every chunk (the previous and the draw's own)
+                    if len(row["engine_per_chunk"]) != 2:
+                        long_bad.append(f"{LONG_PACKED[0]}: {len(row['engine_per_chunk'])} chunks, want 2")
+                    for c, (nb, ne) in enumerate(zip(row["block_topk_per_chunk"], row["engine_per_chunk"])):
+                        if nb <= 0:
+                            long_bad.append(f"{LONG_PACKED[0]} chunk {c}: the block top-k did not run")
+                        if ne != 1:
+                            long_bad.append(f"{LONG_PACKED[0]} chunk {c}: the packed gather engine took {ne} chunks")
+        metrics.record("no_rebuild_long_paths", int(not long_bad), why="; ".join(long_bad)[:500])
+        metrics.record(
+            "no_rebuild_long_rows",
+            [r for r in rows if r["kind"].startswith("long_")] + (lp["rows"] if lp and "rows" in lp else []),
+        )
+        metrics.record("no_rebuild_long_s", round(t_long, 1))
+        print(f"NO_REBUILD long draws: {t_long:.1f} s; paths {'ran' if not long_bad else long_bad}", flush=True)
         metrics.record("no_rebuild_on_off_max_abs_diff", diff)
         print(f"NO_REBUILD on vs off (pulled-back chunk {chunks[-1]}): max |diff| {diff}", flush=True)
     finally:
@@ -365,6 +498,7 @@ def test_no_rebuild(mesh_device, monkeypatch):
     for path, v in packed.items():  # PB.NR: the per-path verdict, recorded above; asserted only when strict
         print(f"NO_REBUILD VERDICT {path}: {'PASS' if v['pass'] else 'FAIL'} ({v['builds']} builds)", flush=True)
     print(f"NO_REBUILD VERDICT single{chunk}: {'PASS' if builds == 0 else 'FAIL'} ({builds} builds)", flush=True)
+    print(f"NO_REBUILD test wall after load: {time.time() - t_test:.1f} s (long draws {t_long:.1f} s)", flush=True)
     assert builds == 0, f"{builds} programs built after warm-up on fresh serving chunks: {pb.summary(8)}"
     if strict:
         bad = {k: v for k, v in packed.items() if v["builds"] != 0}
@@ -372,11 +506,14 @@ def test_no_rebuild(mesh_device, monkeypatch):
     if pos == "on":
         assert uploads.n == 0, f"{uploads.n} ids uploads in {n_chunks} chunks (POS_DYNAMIC=on reorders on the device)"
     assert diff == 0, f"POS_DYNAMIC on vs off differ: max |diff| {diff}"
+    assert not long_bad, f"the long-history paths did not run where the fixed long draws need them: {long_bad}"
 
 
-def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
+def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int, fixed=None, paths=None) -> dict:
     """PB.9C: one packed path's fresh chunks through runtime.prefill_packed (module docstring) -> {"builds", "pass",
-    "rows"}; records no_rebuild_pass_<path>, program_builds_after_warmup_<path>, packed_ids_uploads_<path>."""
+    "rows"}; ND.1: ``fixed`` (segment histories) one steady draw at them instead of the AgentX draws; ``paths`` a
+    PathCount (each row's block top-k calls and packed engine chunks); records no_rebuild_pass_<path>, program_builds_after_warmup_<path>, packed_ids_uploads_<path>.
+    """
     import random
 
     import ttnn
@@ -390,11 +527,15 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
     pool = list(range(SLOTS, SLOTS + PACKED_SLOTS))
     n = len(lens)
     draws = []
-    for j, kind in enumerate(PACKED_KINDS):
-        d = F.Draw(525200 + 100 * j + 10 * n + sum(lens) % 7)
+    for j, kind in enumerate(PACKED_KINDS if fixed is None else ("steady",)):
+        d = F.Draw(525200 + 100 * j + 10 * n + sum(lens) % 7 + (0 if fixed is None else 31))
         rnd = random.Random(d.seed)
         slots = rnd.sample(pool, n)  # (a new subset of the pool in a new order every draw)
-        hs = [d.history(lo=max(lens), hi=hi - max(lens)) for _ in range(n)]
+        if fixed is None:
+            hs = [d.history(lo=max(lens), hi=hi - max(lens)) for _ in range(n)]
+        else:
+            hs = [int(h) for h in fixed]
+            assert len(hs) == n and all(h % 64 == 0 and max(lens) <= h <= hi - max(lens) for h in hs), (hs, hi)
         draws.append((kind, slots, hs))
     uploads = Uploads(chunk)
     pc = F.PrepCount()
@@ -405,7 +546,10 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
         with F.BuildProbe(mesh) as pb:
             for kind, slots, hs in draws:
                 b0, q0, v0 = cache_entries(mesh), pc.n, uploads.n
+                k0, (_, g0) = (paths.block, paths.engine()) if paths is not None else (0, (0, 0))
+                per_block, per_engine = [], []  # (OV-156: each chunk's block top-k calls and engine chunks)
                 for prev in (True, False):
+                    kc, (_, gc) = (paths.block, paths.engine()) if paths is not None else (0, (0, 0))
                     segs, ids = [], []
                     for k in range(n):
                         m = -(-lens[k] // 64) * 64 if prev else lens[k]  # (the previous chunk: whole kv blocks)
@@ -420,6 +564,9 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
                     model.sync()
                     ttnn.deallocate(inp)
                     nch += 1
+                    if paths is not None:
+                        per_block.append(paths.block - kc)
+                        per_engine.append(paths.engine()[1] - gc)
                 row = {
                     "kind": kind,
                     "slots": slots,
@@ -428,6 +575,11 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
                     "prepared": pc.n - q0,
                     "ids_uploads": uploads.n - v0,
                 }
+                if paths is not None:
+                    row["block_topk_calls"] = paths.block - k0
+                    row["engine_chunks"] = paths.engine()[1] - g0
+                    row["block_topk_per_chunk"] = per_block
+                    row["engine_per_chunk"] = per_engine
                 rows.append(row)
                 print(f"NO_REBUILD {path} {row}", flush=True)
         pb.print(f"no_rebuild {path}")

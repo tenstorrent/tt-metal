@@ -755,3 +755,9 @@ remote was 7b10bb24cb9 at hand-off, local ahead (ledger / skill / framework comm
 - 10:25 owner YES to fixed long draws in the no-rebuild check. Task ND.1 written (held, tasks.yaml is locked while GL.5
   runs): /scratch/dnijemcevic/handoff_20261216_ix6/ND.1_held_task.yaml. Append to tasks.yaml when the run stops after GL.4,
   then resume --until ND.1. Gate: test_no_rebuild.py only (+ the framework's determinism unit).
+- 10:45 GL.4 PASS 5f6d6ee7914 (packed 4x2k golden script + one-chunk packed device test; non-model: framework BRINGUP_ART/GOLDEN/HF env
+  overrides, smoke rungs, text_offset in golden dir names; reported). test-reviewer on the packed device test: KEEP + one missing
+  assert (packed threshold provenance), queued as a note for GL.6 (the packed device check, queued when the goldens are back).
+  ND.1 (fixed long draws, owner YES) appended 21d8e8539da, resume --until ND.1.
+- 11:02 owner (Mac): GL.4 offsets -> 0/8192/16384/24576 (1M-extendable), 1M resume from 512k state verified bit-exact on CPU (both passes); committed+pushed 6e297238259; intake re-approved on the owner's word; ND.1 resumed.
+- 11:24 ND.1 attempt 3 model load: host RAM 324/377 GB used, 47 GB available

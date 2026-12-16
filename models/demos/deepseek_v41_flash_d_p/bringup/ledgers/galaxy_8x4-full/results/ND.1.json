@@ -1,0 +1,1707 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-16T11:17:28",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-16T11:17:25",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-16T11:17:28",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-16T11:17:28",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-16T11:17:28",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-16T11:17:28",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-16T11:17:25",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-16T11:17:28",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-16T11:17:25",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-16T11:17:28",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-16T11:17:28",
+   "value": 193.2
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-16T11:17:28",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-16T11:17:42",
+   "value": 2
+  },
+  "ids_uploads_per_chunk": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0.0
+  },
+  "ids_uploads_per_chunk_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0.0
+  },
+  "model_loads": {
+   "by": "",
+   "ns": 1797419650512026248,
+   "pid": 259822,
+   "t": "2026-12-16T11:14:10",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "",
+   "ns": 1797420220849373905,
+   "pid": 302310,
+   "t": "2026-12-16T11:23:40",
+   "total": 2,
+   "value": 1
+  },
+  "no_rebuild_cache_entries_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  },
+  "no_rebuild_chunks_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 24
+  },
+  "no_rebuild_long_paths_tagentic_cc": {
+   "t": "2026-12-16T11:25:21",
+   "value": 1,
+   "why": ""
+  },
+  "no_rebuild_long_rows_tagentic_cc": {
+   "t": "2026-12-16T11:25:21",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       778240,
+       786432,
+       null
+      ],
+      [
+       786432,
+       794624,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "long_steady",
+     "prepared": 0,
+     "slot": 20
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       778240,
+       786432,
+       null
+      ],
+      [
+       786432,
+       794624,
+       786560
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "long_resumed",
+     "prepared": 0,
+     "slot": 21
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       1015808,
+       1024000,
+       null
+      ],
+      [
+       1024000,
+       1032192,
+       null
+      ]
+     ],
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "ids_uploads": 0,
+     "kind": "long_steady",
+     "prepared": 0,
+     "slot": 22
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       1015808,
+       1024000,
+       null
+      ],
+      [
+       1024000,
+       1032192,
+       1024128
+      ]
+     ],
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "ids_uploads": 0,
+     "kind": "long_resumed",
+     "prepared": 0,
+     "slot": 23
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      393216,
+      655424,
+      852032,
+      1015808
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      19,
+      14,
+      16,
+      15
+     ]
+    }
+   ]
+  },
+  "no_rebuild_long_s_tagentic_cc": {
+   "t": "2026-12-16T11:25:21",
+   "value": 1.4
+  },
+  "no_rebuild_on_off_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-16T11:25:21",
+   "value": 0.0
+  },
+  "no_rebuild_pass_lanes2x3k": {
+   "t": "2026-12-16T11:25:18",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x1600s": {
+   "t": "2026-12-16T11:25:15",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x2k": {
+   "t": "2026-12-16T11:25:14",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes6mix": {
+   "t": "2026-12-16T11:25:16",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8mix": {
+   "t": "2026-12-16T11:25:20",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8x1k": {
+   "t": "2026-12-16T11:25:19",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": 1
+  },
+  "no_rebuild_pass_long4x2k": {
+   "t": "2026-12-16T11:25:20",
+   "value": 1
+  },
+  "no_rebuild_pass_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 1
+  },
+  "no_rebuild_pass_one1600": {
+   "t": "2026-12-16T11:25:17",
+   "value": 1
+  },
+  "no_rebuild_pass_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": 1
+  },
+  "no_rebuild_pass_one4k": {
+   "t": "2026-12-16T11:25:16",
+   "value": 1
+  },
+  "no_rebuild_pass_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 1
+  },
+  "no_rebuild_pass_single8192": {
+   "t": "2026-12-16T11:25:13",
+   "value": 1
+  },
+  "no_rebuild_pass_single8192_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 1
+  },
+  "no_rebuild_prepares_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  },
+  "no_rebuild_probe_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": []
+  },
+  "no_rebuild_probe_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": []
+  },
+  "no_rebuild_probe_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": []
+  },
+  "no_rebuild_probe_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": []
+  },
+  "no_rebuild_probe_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": []
+  },
+  "no_rebuild_probe_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": []
+  },
+  "no_rebuild_probe_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": []
+  },
+  "no_rebuild_probe_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": []
+  },
+  "no_rebuild_probe_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": []
+  },
+  "no_rebuild_probe_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": []
+  },
+  "no_rebuild_rows_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      239104,
+      393024
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      15,
+      13
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      781440,
+      12800
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      15,
+      11
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      20096,
+      360832
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      18
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": [
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      31680,
+      85760,
+      104576,
+      327552,
+      304704
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      16,
+      11,
+      14,
+      13
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      157056,
+      61440,
+      13504,
+      137472,
+      42304
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      19,
+      15,
+      17,
+      11,
+      14
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      12544,
+      272768,
+      329728,
+      46912,
+      212224
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      14,
+      16,
+      17,
+      12
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": [
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      6912,
+      69888,
+      34304,
+      191744
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      15,
+      12,
+      17
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      82688,
+      184512,
+      506560,
+      110336
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      16,
+      17,
+      11,
+      13
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      124672,
+      229824,
+      132224,
+      930496
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18,
+      11,
+      16,
+      14
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      27584,
+      101376,
+      255552,
+      582784,
+      177856,
+      117568
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      17,
+      15,
+      16,
+      11,
+      19
+     ]
+    },
+    {
+     "block_topk_calls": 3,
+     "block_topk_per_chunk": [
+      3,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 1,
+     "engine_per_chunk": [
+      1,
+      0
+     ],
+     "histories": [
+      134848,
+      494336,
+      217216,
+      133952,
+      7488,
+      150080
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      18,
+      12,
+      15,
+      17,
+      14,
+      11
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      6720,
+      192704,
+      244736,
+      100416,
+      171840,
+      92480
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      17,
+      16,
+      14,
+      18,
+      13
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      250368,
+      67264,
+      64640,
+      6656,
+      119616,
+      507520,
+      924608,
+      29056
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      15,
+      19,
+      18,
+      11,
+      16,
+      14,
+      17,
+      13
+     ]
+    },
+    {
+     "block_topk_calls": 3,
+     "block_topk_per_chunk": [
+      3,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 1,
+     "engine_per_chunk": [
+      1,
+      0
+     ],
+     "histories": [
+      110848,
+      98752,
+      246720,
+      313024,
+      968960,
+      32256,
+      190976,
+      311936
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      17,
+      16,
+      18,
+      12,
+      19,
+      11,
+      15,
+      13
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      214784,
+      171584,
+      547712,
+      45696,
+      33536,
+      129792,
+      215168,
+      10240
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      19,
+      11,
+      16,
+      12,
+      14,
+      17,
+      15,
+      18
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      49664,
+      80128,
+      139712,
+      570688,
+      174400,
+      151168,
+      295808,
+      100736
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      14,
+      15,
+      19,
+      18,
+      17,
+      16,
+      13,
+      11
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      34176,
+      176000,
+      17984,
+      196864,
+      243328,
+      47424,
+      124224,
+      187776
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      13,
+      11,
+      18,
+      15,
+      17,
+      12,
+      19,
+      14
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      137024,
+      228928,
+      129216,
+      927296,
+      387136,
+      265984,
+      61376,
+      97536
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18,
+      19,
+      16,
+      17,
+      14,
+      13,
+      12,
+      15
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": [
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "histories": [
+      393216,
+      655424,
+      852032,
+      1015808
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      19,
+      14,
+      16,
+      15
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": [
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      122816
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      251328
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      21632
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": [
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      24000
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      50240
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      14
+     ]
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "histories": [
+      804224
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      16
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": [
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       90112,
+       98304,
+       null
+      ],
+      [
+       98304,
+       106496,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "aligned",
+     "prepared": 0,
+     "slot": 1
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       20160,
+       28352,
+       null
+      ],
+      [
+       28352,
+       36544,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slot": 2
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       525696,
+       533888,
+       null
+      ],
+      [
+       533888,
+       542080,
+       534016
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slot": 3
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       261312,
+       269504,
+       null
+      ],
+      [
+       269504,
+       269604,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "partial",
+     "prepared": 0,
+     "slot": 4
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       111360,
+       119552,
+       null
+      ],
+      [
+       113664,
+       121843,
+       119552
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "pulled",
+     "prepared": 0,
+     "slot": 5
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       79488,
+       87680,
+       null
+      ],
+      [
+       87680,
+       87700,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "acks_only",
+     "prepared": 0,
+     "slot": 6
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       220480,
+       228672,
+       null
+      ],
+      [
+       228672,
+       236864,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slot": 7
+    },
+    {
+     "block_topk_calls": 0,
+     "block_topk_per_chunk": [
+      0,
+      0
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       6336,
+       14528,
+       null
+      ],
+      [
+       14528,
+       19276,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "partial",
+     "prepared": 0,
+     "slot": 8
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       778240,
+       786432,
+       null
+      ],
+      [
+       786432,
+       794624,
+       null
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "long_steady",
+     "prepared": 0,
+     "slot": 20
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       778240,
+       786432,
+       null
+      ],
+      [
+       786432,
+       794624,
+       786560
+      ]
+     ],
+     "engine_chunks": 0,
+     "engine_per_chunk": [
+      0,
+      0
+     ],
+     "ids_uploads": 0,
+     "kind": "long_resumed",
+     "prepared": 0,
+     "slot": 21
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       1015808,
+       1024000,
+       null
+      ],
+      [
+       1024000,
+       1032192,
+       null
+      ]
+     ],
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "ids_uploads": 0,
+     "kind": "long_steady",
+     "prepared": 0,
+     "slot": 22
+    },
+    {
+     "block_topk_calls": 6,
+     "block_topk_per_chunk": [
+      3,
+      3
+     ],
+     "builds": 0,
+     "chunks": [
+      [
+       1015808,
+       1024000,
+       null
+      ],
+      [
+       1024000,
+       1032192,
+       1024128
+      ]
+     ],
+     "engine_chunks": 2,
+     "engine_per_chunk": [
+      1,
+      1
+     ],
+     "ids_uploads": 0,
+     "kind": "long_resumed",
+     "prepared": 0,
+     "slot": 23
+    }
+   ]
+  },
+  "packed_fallback_chunks_lanes2x3k": {
+   "t": "2026-12-16T11:25:18",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x1600s": {
+   "t": "2026-12-16T11:25:15",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x2k": {
+   "t": "2026-12-16T11:25:14",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes6mix": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8mix": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8x1k": {
+   "t": "2026-12-16T11:25:19",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": 0
+  },
+  "packed_fallback_chunks_long4x2k": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "packed_fallback_chunks_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "packed_fallback_chunks_one1600": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "packed_fallback_chunks_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "packed_fallback_chunks_one4k": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "packed_fallback_chunks_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "packed_ids_uploads_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": 0.0
+  },
+  "packed_ids_uploads_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0.0
+  },
+  "packed_ids_uploads_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0.0
+  },
+  "packed_ids_uploads_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0.0
+  },
+  "program_builds_after_warmup_lanes2x3k": {
+   "t": "2026-12-16T11:25:18",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-16T11:25:18",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x1600s": {
+   "t": "2026-12-16T11:25:15",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-16T11:25:15",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x2k": {
+   "t": "2026-12-16T11:25:14",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:14",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes6mix": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes6mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8mix": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8mix_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8x1k": {
+   "t": "2026-12-16T11:25:19",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-16T11:25:19",
+   "value": 0
+  },
+  "program_builds_after_warmup_long4x2k": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "program_builds_after_warmup_long4x2k_tagentic_cc": {
+   "t": "2026-12-16T11:25:20",
+   "value": 0
+  },
+  "program_builds_after_warmup_one1600": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "program_builds_after_warmup_one1600_tagentic_cc": {
+   "t": "2026-12-16T11:25:17",
+   "value": 0
+  },
+  "program_builds_after_warmup_one4k": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "program_builds_after_warmup_one4k_tagentic_cc": {
+   "t": "2026-12-16T11:25:16",
+   "value": 0
+  },
+  "program_builds_after_warmup_serving": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  },
+  "program_builds_after_warmup_serving_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  },
+  "program_builds_after_warmup_single8192": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  },
+  "program_builds_after_warmup_single8192_tagentic_cc": {
+   "t": "2026-12-16T11:25:13",
+   "value": 0
+  }
+ },
+ "task": "ND.1"
+}
