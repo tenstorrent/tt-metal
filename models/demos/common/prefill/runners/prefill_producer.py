@@ -908,6 +908,12 @@ def _local_host_name(multi_host_stages: bool):
     return host_name_of_tag(_host_tag_int()) if multi_host_stages else None
 
 
+def _local_group_nodes(table, group_index, local_host):
+    """A seam rank's device map can include the peer's chips. Use the same host filter for probes and reads."""
+    nodes = table.get_device_group(group_index).fabric_node_ids
+    return [node for node in nodes if local_host is None or table.get_host(node) == local_host]
+
+
 def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
     """Raw bytes of the chunk at each position of one layer, from a single batched read. ``local_host``: the
     table's name for this host; a chunk whose chips the table places on another host comes back as None, and
@@ -917,9 +923,7 @@ def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_
     for loc in locs:
         if loc.device_group_index in unique_ids:
             continue
-        nodes = list(table.get_device_group(loc.device_group_index).fabric_node_ids)
-        if local_host is not None:
-            nodes = [node for node in nodes if table.get_host(node) == local_host]
+        nodes = _local_group_nodes(table, loc.device_group_index, local_host)
         unique_ids[loc.device_group_index] = _resolve_unique_id(nodes, device_map) if nodes else None
     present = [loc for loc in locs if unique_ids[loc.device_group_index] is not None]
     sizes = [loc.size_bytes for loc in present]
@@ -1728,10 +1732,14 @@ def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> boo
     # subset of the stage's chips (and thus a subset of positions within each chunk).
     step = max(int(cfg.chunk_n_tokens), 1)
     probe_end = min(int(cfg.max_sequence_length), max(CHUNK_SIZE, step))
+    local_host = _local_host_name(_MULTI_HOST_STAGES)
     for pos in range(0, probe_end, step):
         try:
             loc = kv_table.lookup(last_layer, pos, slot_id, config_id)
-            _resolve_unique_id(kv_table.get_device_group(loc.device_group_index).fabric_node_ids, device_map)
+            nodes = _local_group_nodes(kv_table, loc.device_group_index, local_host)
+            if not nodes:
+                continue
+            _resolve_unique_id(nodes, device_map)
             return True
         except KeyError:
             continue

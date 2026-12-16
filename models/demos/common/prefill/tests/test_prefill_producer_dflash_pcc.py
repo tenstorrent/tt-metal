@@ -77,7 +77,7 @@ def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
     assert not prefill_producer._verify_resident_slots(table, stats, 0.99, {1: str(tmp_path)})
 
 
-def test_dflash_caches_are_local_handles_dflash_latent():
+def test_dflash_caches_are_local_handles_dflash_latent(monkeypatch):
     """``_dflash_caches_are_local`` must recognize MLA's single ``dflash_latent`` config on the tail host
     and return False on non-tail hosts whose local device_map lacks the tail's chips."""
     cfg = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
@@ -92,7 +92,9 @@ def test_dflash_caches_are_local_handles_dflash_latent():
     other_loc.noc_addr = 0x1000
     other_loc.size_bytes = 19584
     tail_loc = ttnn.experimental.disaggregation.KvCacheLocation()
-    tail_loc.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(7), 3)])
+    tail_node = ttnn.FabricNodeId(ttnn.MeshId(7), 3)
+    table.set_fabric_node_host(tail_node, host_name="host-0000000a")
+    tail_loc.device_group_index = table.add_device_group([tail_node])
     tail_loc.noc_addr = 0x2000
     tail_loc.size_bytes = 19584
     for layer in range(93, 98):
@@ -100,6 +102,13 @@ def test_dflash_caches_are_local_handles_dflash_latent():
 
     assert prefill_producer._dflash_caches_are_local(table, {(7, 3): 3}, slot_id=1) is True
     assert prefill_producer._dflash_caches_are_local(table, {(0, 0): 0}, slot_id=1) is False
+
+    # Both seam ranks can resolve the published replica, but only its host can read it.
+    monkeypatch.setattr(prefill_producer, "_MULTI_HOST_STAGES", True)
+    monkeypatch.setattr(prefill_producer, "_host_tag_int", lambda: 10)
+    assert prefill_producer._dflash_caches_are_local(table, {(7, 3): 3}, slot_id=1) is True
+    monkeypatch.setattr(prefill_producer, "_host_tag_int", lambda: 11)
+    assert prefill_producer._dflash_caches_are_local(table, {(7, 3): 3}, slot_id=1) is False
 
 
 def test_dflash_latent_seam_host_probing_and_masked_pcc(tmp_path):
