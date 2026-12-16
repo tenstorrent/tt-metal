@@ -690,6 +690,10 @@ REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
         # 2-4 kHz -11.95 -> -12.24; no clipped sample after, peak and noise not higher, speech onset moved 20 ms,
         # the picture the same bytes, the clip 14.4 -> 14.2 s.
         (8, 8, 3, "lcm"),
+        # The picker's 4 (4 + 3 forwards with LCM, blx04 job 161, Momo seed 42, same noise): side against mid whole
+        # -15.87 -> -19.55 dB, 1-2 kHz -11.02 -> -17.07, 2-4 kHz -10.47 -> -12.47; peak -0.93 -> -1.46, speech onset
+        # moved 20 ms, the picture the same bytes, the clip 11.8 -> 11.6 s.
+        (4, 4, 3, "lcm"),
     ),
 }
 
