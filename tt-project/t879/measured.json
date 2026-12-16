@@ -25,9 +25,9 @@
   "task": 966
  },
  "beyond-list": {
-  "measured_s": 0.666,
-  "commit": "4af6a1471e5b",
-  "task": 1972,
+  "measured_s": 0.676,
+  "commit": "48f12d1a5835",
+  "task": 1970,
   "entries": {
    "1962": {
     "measured_s": 0.098,
@@ -49,6 +49,10 @@
    "1972": {
     "measured_s": 0.3,
     "commit": "4af6a1471e5b"
+   },
+   "1970": {
+    "measured_s": 0.01,
+    "commit": "48f12d1a5835"
    }
   }
  },
