@@ -123,12 +123,3 @@ def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=No
         for chip, (expected, actual) in enumerate(zip(eager, replayed, strict=True)):
             check_output(expected, actual, name=f"traced vs eager on chip {chip}")
     return untraced, traced_ms, min(comp_pcc(a, b)[1] for a, b in zip(eager, replayed, strict=True))
-
-
-def measure_roles(case, roles, *, transformer_block=False):
-    """Prepare each role immediately before timing it, since preparation changes the incoming prefix."""
-    measured = {}
-    for role in roles:
-        step = case.role_steps(role, transformer_block=transformer_block)
-        measured[role] = measure_host(case.mesh, step, attach=case.attach, detach=case.detach)
-    return measured

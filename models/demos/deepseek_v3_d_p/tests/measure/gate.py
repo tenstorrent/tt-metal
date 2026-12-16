@@ -4,7 +4,7 @@
 """The perf gate: a two-sided band per mode (untraced ±5%, traced ±3%). Faster than the band fails too ("re-centre
 it"). A mode without a target only reports."""
 
-from models.common.ci_failure import PerfGateFailure, assert_perf_gate
+from models.common.ci_failure import assert_perf_gate
 
 MODES = ("untraced", "traced")
 MARGIN = {"untraced": 0.05, "traced": 0.03}
@@ -41,14 +41,3 @@ def gate(label, results, trace_pcc=None, correctness=()):
     if correctness:
         raise AssertionError(f"{label}: " + "; ".join(correctness + bands))
     assert_perf_gate(not bands, f"{label}: " + "; ".join(bands))
-
-
-def gate_roles(roles):
-    """Report all timing misses as one deterministic failure. Propagate correctness and runtime errors."""
-    timing_failures = []
-    for label, results, trace_pcc in roles:
-        try:
-            gate(label, results, trace_pcc=trace_pcc)
-        except PerfGateFailure as error:
-            timing_failures.append(str(error))
-    assert_perf_gate(not timing_failures, "\n".join(timing_failures))

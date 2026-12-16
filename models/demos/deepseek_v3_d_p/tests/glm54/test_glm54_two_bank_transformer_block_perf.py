@@ -24,6 +24,7 @@ import pytest
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     CACHE_LAYERS,
     CAPTURE_MODEL,
@@ -37,8 +38,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_moe_impl
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_layer_state_dict, glm_random_moe_weights
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES
-from models.demos.deepseek_v3_d_p.tests.measure.report import report_roles
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_roles
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CHUNK_TOKENS,
