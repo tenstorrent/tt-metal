@@ -14,7 +14,10 @@ the latent KV cache.
 ## Indexer precision
 
 `SparseMLAReference` defaults to BF16 indexer projections and BF16 keys. To compare
-key storage formats, pass `indexer_precision=IndexerPrecision(compute_dtype=torch.float32,
+key storage formats with fixed FP32 projections, use
+`IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BF16)`
+for the high-precision reference. Its cache rounds keys to BF16 before scoring.
+For matched precision, pass `indexer_precision=IndexerPrecision(compute_dtype=torch.float32,
 cache_dtype=IndexerCacheDtype.BFP4)` or use `IndexerCacheDtype.BFP8`. Both simulate
 storage in the Hadamard basis and score the restored keys in FP32. These settings
 require a Hadamard indexer and `simulate_fp8=False`. MLA precision stays unchanged.

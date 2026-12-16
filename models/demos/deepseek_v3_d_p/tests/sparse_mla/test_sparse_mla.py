@@ -12,6 +12,8 @@ path separate while reusing the same TT execution helper and the production mesh
 / fabric axes from the dense MLA tests.
 """
 
+from functools import partial
+
 import pytest
 import torch
 from loguru import logger
@@ -444,6 +446,40 @@ def run_sparse_mla_determinism_case(
     logger.info(f"[{variant.name}] sparse MLA determinism complete")
 
 
+# GLM 8x4, seed 42, 5 x 1024 rows. Key PCC floor, NRMSE ceiling and top-k recall floor.
+# Device / CPU storage, FP32 CPU projections. Measured worst PCC / NRMSE over
+# both 64-channel halves of each chunk
+# and mean recall over 3072 competitive rows. Both BFP8 comparisons support the same limits.
+# For BFP4 vs BF16 allow 25% more PCC loss, 12% more NRMSE and 31% more misses.
+_GLM_INDEX_THRESHOLDS = {
+    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BF16): (0.9998, 0.020, 0.985),  # 0.999924 / 0.012601 / 0.991103
+    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BFP8): (0.9998, 0.020, 0.985),  # 0.999907 / 0.013809 / 0.991070
+    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BF16): (0.9800, 0.240, 0.930),  # 0.984074 / 0.214178 / 0.946527
+    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BFP4): (0.9965, 0.085, 0.970),  # 0.998280 / 0.058629 / 0.982463
+}
+
+
+def _assert_glm_accuracy(ref, output, index, selections, chunk, device_dtype, cpu_dtype):
+    pcc, nrmse, recall = _GLM_INDEX_THRESHOLDS[device_dtype, cpu_dtype]
+    label = f"GLM indexer device={device_dtype.name} CPU={cpu_dtype.name}"
+    _, message = assert_with_pcc(ref.output.unsqueeze(0), output, SPARSE_OUTPUT_PCC)
+    logger.info(f"{label} output PCC: {message}")
+    failures = []
+    for start in range(0, len(index), chunk):
+        rows = slice(start, start + chunk)
+        result = measure_index_keys(
+            ref.index[0, rows],
+            index[rows],
+            name=f"{label} keys at {start}",
+            pcc_threshold=pcc,
+            nrmse_threshold=nrmse,
+        )
+        logger.info(f"{label} keys at {start}: min PCC={result.pcc:.6f}, max NRMSE={result.nrmse:.6f}")
+        failures.extend(result.failures)
+    assert_index_selection(ref.topk, selections, recall_threshold=recall)
+    assert not failures, failures
+
+
 def run_sparse_mla_chunked_case(
     variant,
     config,
@@ -456,8 +492,8 @@ def run_sparse_mla_chunked_case(
     ds_repo,
     ds_input,
     sp_axis=0,
-    indexer_precision: IndexerPrecision = IndexerPrecision(),
-    collect_topk: bool = False,
+    index_dtype: IndexerCacheDtype = IndexerCacheDtype.BFP8,
+    compare_index_precision: bool = False,
 ):
     """Sparse chunked prefill on nonzero user slot: compare ttMLA against MLACPU sparse chunked truth."""
     # Anchor mesh (TP>=2) and seq/SP validity are guaranteed by _sparse_cases (no runtime skips).
@@ -494,11 +530,9 @@ def run_sparse_mla_chunked_case(
         tp_axis=tp_axis,
     )
 
-    # The default BF16 functional reference checks BFP8 device keys.
-    cache_dtype = indexer_precision.cache_dtype
-    index_dtype = ttnn.bfloat4_b if cache_dtype is IndexerCacheDtype.BFP4 else ttnn.bfloat8_b
+    device_dtype = {IndexerCacheDtype.BFP8: ttnn.bfloat8_b, IndexerCacheDtype.BFP4: ttnn.bfloat4_b}[index_dtype]
     tt_index_kv_cache = _init_index_kv_cache(
-        config, mesh_device, seq_len, mesh_shape, sp_axis, slot_num=num_users, tp_axis=tp_axis, dtype=index_dtype
+        config, mesh_device, seq_len, mesh_shape, sp_axis, slot_num=num_users, tp_axis=tp_axis, dtype=device_dtype
     )
     logger.debug(f"[{variant.name}] sparse MLA chunked: constructing TT module and indexed RoPE tensors")
     mla_tt = ttMLA(
@@ -522,7 +556,7 @@ def run_sparse_mla_chunked_case(
     shard_dims = [None, None]
     shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
 
-    assert tt_index_kv_cache.dtype == index_dtype
+    assert tt_index_kv_cache.dtype == device_dtype
     outs, selections = [], []
     num_chunks = (seq_len + chunk - 1) // chunk
     for chunk_idx, s in enumerate(range(0, seq_len, chunk)):
@@ -542,9 +576,9 @@ def run_sparse_mla_chunked_case(
             actual_start=s,
             cache_user_id=cache_user_id,
             index_kv_cache=tt_index_kv_cache,
-            return_indexer_indices=collect_topk,
+            return_indexer_indices=compare_index_precision,
         )
-        if collect_topk:
+        if compare_index_precision:
             from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
                 device_selection,
                 topk_rows,
@@ -562,7 +596,8 @@ def run_sparse_mla_chunked_case(
 
     cache_dir = cpu_ref_cache_dir(variant)
     logger.info(f"[{variant.name}] sparse MLA chunked: running CPU reference")
-    ref = run_cpu_reference_chunked(
+    reference = partial(
+        run_cpu_reference_chunked,
         config,
         weights,
         hidden,
@@ -570,9 +605,10 @@ def run_sparse_mla_chunked_case(
         chunk,
         cache_dir,
         cache_tag=f"{src_tag}_funcidx",
-        indexer_precision=indexer_precision,
-        collect_topk=collect_topk,
+        collect_topk=compare_index_precision,
     )
+    high_precision = IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BF16)
+    ref = reference(indexer_precision=high_precision) if compare_index_precision else reference()
 
     for s in range(0, seq_len, chunk):
         _, m = comp_pcc(ref.output[:, s : s + chunk], tt_output[0, :, s : s + chunk], 0)
@@ -601,41 +637,19 @@ def run_sparse_mla_chunked_case(
     idx_nat = _collect_index_cache_natural(
         tt_index_kv_cache, mesh_device, config, chunk, cache_batch_idx=index_cache_batch_idx, sp_axis=sp_axis
     )
-    if cache_dtype is not IndexerCacheDtype.BFP4:
-        # Keep the original BFP8-vs-BF16 gates in addition to the matched-precision checks.
-        baseline = ref
-        if cache_dtype is IndexerCacheDtype.BFP8:
-            baseline = run_cpu_reference_chunked(
-                config, weights, hidden, seq_len, chunk, cache_dir, cache_tag=f"{src_tag}_funcidx"
-            )
-            assert_with_pcc(baseline.output.unsqueeze(0), tt_output, SPARSE_OUTPUT_PCC)
-        _, idx_pcc = assert_with_pcc(baseline.index[0, :seq_len], idx_nat[:seq_len], SPARSE_INDEX_PCC)
+    # Keep the full-cache BFP8 regression check against BF16 keys on every mesh.
+    if index_dtype is IndexerCacheDtype.BFP8:
+        _, idx_pcc = assert_with_pcc(ref.index[0, :seq_len], idx_nat[:seq_len], SPARSE_INDEX_PCC)
         logger.info(f"[{variant.name}] Chunked indexer cache PCC: {idx_pcc}")
-    if cache_dtype is not IndexerCacheDtype.BF16:
-        # GLM 8x4, seed 42, 2026-12-15: one run per format, 5 x 1024 rows, two 64-channel
-        # halves per chunk. Worst PCC / NRMSE and mean recall on the 3072 rows with >2048 keys.
-        # Allow about 2x the correlation loss, 1.5x the relative error and 1.7x the miss rate.
-        pcc, nrmse, recall = {
-            IndexerCacheDtype.BFP8: (0.9998, 0.020, 0.985),  # measured 0.999907 / 0.013809 / 0.991070
-            IndexerCacheDtype.BFP4: (0.9965, 0.085, 0.970),  # measured 0.998280 / 0.058629 / 0.982463
-        }[cache_dtype]
-        checks = []
-        for s in range(0, seq_len, chunk):
-            result = measure_index_keys(
-                ref.index[0, s : s + chunk],
-                idx_nat[s : s + chunk],
-                name=f"CPU {cache_dtype.name} keys at {s}",
-                pcc_threshold=pcc,
-                nrmse_threshold=nrmse,
-            )
-            logger.info(f"Indexer cache at {s}: min PCC={result.pcc:.6f}, max NRMSE={result.nrmse:.6f}")
-            checks.extend(result.failures)
-        if collect_topk:
-            assert_index_selection(ref.topk, torch.cat(selections), recall_threshold=recall)
-        assert not checks, checks
 
-    _, pcc_message = assert_with_pcc(ref.output.unsqueeze(0), tt_output, SPARSE_OUTPUT_PCC)
-    logger.info(f"[{variant.name}] Chunked output PCC: {pcc_message}")
+    if compare_index_precision:
+        topk = torch.cat(selections)
+        matched = reference(indexer_precision=IndexerPrecision(compute_dtype=torch.float32, cache_dtype=index_dtype))
+        _assert_glm_accuracy(ref, tt_output, idx_nat[:seq_len], topk, chunk, index_dtype, IndexerCacheDtype.BF16)
+        _assert_glm_accuracy(matched, tt_output, idx_nat[:seq_len], topk, chunk, index_dtype, index_dtype)
+    else:
+        _, pcc_message = assert_with_pcc(ref.output.unsqueeze(0), tt_output, SPARSE_OUTPUT_PCC)
+        logger.info(f"[{variant.name}] Chunked output PCC: {pcc_message}")
     ttnn.synchronize_device(mesh_device)
     logger.info(f"[{variant.name}] sparse MLA chunked complete")
 
@@ -1348,43 +1362,39 @@ def test_sparse_mla_dispatch_layers_chunked(
 
 def _chunked_cases():
     """(case, chunk): every case at 1024, plus 1280 where it tiles the SP x TP stripe."""
-    out = []
-    for c in SPARSE_CHUNKED_CASES:
-        sp, tp = c.values[1]
+    for case in SPARSE_CHUNKED_CASES:
+        variant, (sp, tp) = case.values[:2]
         for chunk in (1024, 1280):
-            if chunk == 1024 or chunk % (ttnn.TILE_SIZE * sp * tp) == 0:
-                chunk_id = "c1k" if chunk == 1024 else f"c{chunk}"
-                # One matched pair on the GLM CI mesh. Keep all other variants and KV formats unchanged.
-                anchor = c.values[0] == "glm_5_3" and (sp, tp) == (8, 4) and chunk == 1024
-                for fmt in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8):
-                    matched = anchor and fmt == MlaKvCacheFormat.BF16_RM
-                    label = "kv_bf16" if fmt == MlaKvCacheFormat.BF16_RM else "kv_scaled_fp8"
-                    precisions = (
-                        (
-                            IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP8),
-                            IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP4),
-                        )
-                        if matched
-                        else (IndexerPrecision(),)
-                    )
-                    for precision in precisions:
-                        suffix = "-index_bfp4" if precision.cache_dtype is IndexerCacheDtype.BFP4 else ""
-                        out.append(
-                            pytest.param(
-                                *c.values,
-                                chunk,
-                                fmt,
-                                precision,
-                                matched,
-                                marks=c.marks,
-                                id=f"{label}-{chunk_id}-{c.id}{suffix}",
-                            )
-                        )
-    return out
+            if chunk != 1024 and chunk % (ttnn.TILE_SIZE * sp * tp):
+                continue
+            chunk_id = "c1k" if chunk == 1024 else f"c{chunk}"
+            dual = variant == "glm_5_3" and (sp, tp) == (8, 4) and chunk == 1024
+            args = (*case.values, chunk)
+            bf16_id = f"kv_bf16-{chunk_id}-{case.id}"
+            yield pytest.param(
+                *args, MlaKvCacheFormat.BF16_RM, IndexerCacheDtype.BFP8, dual, marks=case.marks, id=bf16_id
+            )
+            if dual:
+                yield pytest.param(
+                    *args,
+                    MlaKvCacheFormat.BF16_RM,
+                    IndexerCacheDtype.BFP4,
+                    True,
+                    marks=case.marks,
+                    id=f"{bf16_id}-index_bfp4",
+                )
+            yield pytest.param(
+                *args,
+                MlaKvCacheFormat.SCALED_FP8,
+                IndexerCacheDtype.BFP8,
+                False,
+                marks=case.marks,
+                id=f"kv_scaled_fp8-{chunk_id}-{case.id}",
+            )
 
 
 @pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params, chunk, cache_format, indexer_precision, collect_topk",
+    "variant, mesh_device, seq_len, device_params, chunk, cache_format, index_dtype, compare_index_precision",
     _chunked_cases(),
     indirect=["variant", "mesh_device", "device_params"],
 )
@@ -1395,8 +1405,8 @@ def test_sparse_mla_chunked(
     seq_len,
     chunk,
     cache_format,
-    indexer_precision,
-    collect_topk,
+    index_dtype,
+    compare_index_precision,
     device_params,
     variant,
     config_only,
@@ -1416,8 +1426,8 @@ def test_sparse_mla_chunked(
         ds_checkpoint,
         ds_repo,
         ds_input,
-        indexer_precision=indexer_precision,
-        collect_topk=collect_topk,
+        index_dtype=index_dtype,
+        compare_index_precision=compare_index_precision,
     )
 
 
