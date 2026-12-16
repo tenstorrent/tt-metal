@@ -39,6 +39,7 @@ class Qwen38ForCausalLM:
         "supports_prefix_caching": False,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         "max_device_top_k": 32,
         "supports_device_penalties": False,
         # The TT plugin applies this before opening the mesh, like text_demo.py's configure_fabric().
@@ -75,6 +76,7 @@ class Qwen38ForCausalLM:
         self.prefill_startup_warmup = os.getenv("QWEN_PREFILL_STARTUP_WARMUP", "0") == "1"
         self.device_grammar_enabled = False
         self._pending_deferred_decode = None
+        self._deferred_sampling_failed = False
 
     # vLLM inspects this protocol before selecting the TT loader. Execution is
     # through the TT plugin's prefill/decode APIs, never the GPU forward API.
@@ -217,6 +219,7 @@ class Qwen38ForCausalLM:
         empty_slots=None,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
         self._cache(kv_cache)
         ends = torch.as_tensor(prompt_lens).reshape(-1).tolist()
         starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
@@ -268,6 +271,7 @@ class Qwen38ForCausalLM:
         defer_device_sampling=False,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
         if self._pending_deferred_decode is not None:
             raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
         self._cache(kv_cache)
@@ -309,6 +313,38 @@ class Qwen38ForCausalLM:
         if read_from_device:
             return self.process_decode_output_host(self.read_decode_output(result), is_tokens=True)
         return result
+
+    def sample_deferred_decode(self, payload, sampling_params, *, grammar_bitmask=None):
+        """Sample the pending deferred decode once, masked when ``grammar_bitmask`` is given.
+
+        A stale payload raises and leaves the pending one intact. Any later failure
+        blocks all further prefill and decode: the model replay was already submitted.
+        """
+        self._raise_if_deferred_sampling_failed()
+        if payload is not self._pending_deferred_decode:
+            raise RuntimeError("Deferred decode payload is stale or was already consumed")
+        self._pending_deferred_decode = None
+        try:
+            grammar = grammar_bitmask is not None
+            if sampling_params is None:
+                raise ValueError("Deferred sampling requires device sampling parameters")
+            if grammar:
+                if not self.device_grammar_enabled:
+                    raise RuntimeError("A grammar mask requires enable_device_grammar")
+                if sampling_params.enable_log_probs is not None and any(sampling_params.enable_log_probs):
+                    raise ValueError("Device grammar sampling does not return logprobs")
+                self.generator.sampler.validate_grammar_bitmask(grammar_bitmask)
+            self._sampling(sampling_params, reset=payload.reset, output_positions=payload.output_positions)
+            if grammar:
+                self.generator.sampler.update_grammar_bitmask(grammar_bitmask)
+            return self.generator.sample_decode(grammar=grammar)
+        except BaseException:
+            self._deferred_sampling_failed = True
+            raise
+
+    def _raise_if_deferred_sampling_failed(self):
+        if self._deferred_sampling_failed:
+            raise RuntimeError("A deferred decode failed after submission; restart the model runner")
 
     def read_decode_output(self, tt_out, async_read=False):
         if isinstance(tt_out, torch.Tensor):

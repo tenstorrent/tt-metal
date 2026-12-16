@@ -49,6 +49,20 @@ class FakeGenerator:
         self.tokens = torch.tensor([[701], [702]], dtype=torch.int32)[:batch_size]
         self.positions = torch.tensor([64, 96], dtype=torch.int32)[:batch_size]
         self.output = object()
+        self.sampler = SimpleNamespace(
+            enable_device_grammar=lambda: self.events.append("enable-grammar"),
+            validate_grammar_bitmask=self._validate_mask,
+            update_grammar_bitmask=lambda mask: self.events.append("mask"),
+        )
+
+    def _validate_mask(self, mask):
+        self.events.append("validate")
+        if not mask.any():
+            raise ValueError("mask allows no token")
+
+    def sample_decode(self, *, grammar=False, read_from_device=False):
+        self.events.append("grammar-sample" if grammar else "sample")
+        return self.output
 
     def _copy(self, host, target, counter):
         target.copy_(host)
@@ -82,7 +96,9 @@ class AdapterHostTests(unittest.TestCase):
         self.gen = FakeGenerator()
         self.adapter = Qwen38ForCausalLM(self.gen, 2, 128)
         self.adapter.cache = self.gen.cache
-        self.params = SimpleNamespace(temperature=[0.0, 0.0], top_k=[1, 1], top_p=[1.0, 1.0], seed=[3, 5])
+        self.params = SimpleNamespace(
+            temperature=[0.0, 0.0], top_k=[1, 1], top_p=[1.0, 1.0], seed=[3, 5], enable_log_probs=None
+        )
         # Enter steady decode without constructing hardware or staging host inputs.
         self.adapter._decode_bound = True
         self.adapter._sampling(self.params)
@@ -134,6 +150,64 @@ class AdapterHostTests(unittest.TestCase):
         self.assertIsNotNone(self.gen.calls[-1]["tokens"])
         self.assertEqual(self.gen.calls[-1]["active_slots"], [0, 1])
         self.assertNotIn("sampling", self.gen.events)
+
+    def deferred(self, **kwargs):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True, **kwargs)
+        self.gen.events.clear()
+        return payload
+
+    def test_deferred_sample_binds_the_captured_reset_uploads_the_mask_and_samples_once(self):
+        self.adapter.enable_device_grammar()
+        payload = self.deferred(reset_batch=True)
+        mask = torch.full((2, 4), -1, dtype=torch.int32)
+
+        self.assertIs(self.adapter.sample_deferred_decode(payload, self.params, grammar_bitmask=mask), self.gen.output)
+
+        self.assertEqual(self.gen.events, ["validate", "sampling", "mask", "grammar-sample"])
+        self.assertEqual(self.gen.sampling["seed"][:2], [3 + 64, 5 + 96])
+        with self.assertRaisesRegex(RuntimeError, "stale or was already consumed"):
+            self.adapter.sample_deferred_decode(payload, self.params, grammar_bitmask=mask)
+        self.assertIs(self.decode(), self.gen.output)
+
+    def test_deferred_sample_without_a_mask_replays_the_plain_sampler(self):
+        payload = self.deferred()
+        self.assertIs(self.adapter.sample_deferred_decode(payload, self.params), self.gen.output)
+        self.assertEqual(self.gen.events, ["sample"])
+
+    def test_a_stale_payload_keeps_the_pending_one(self):
+        payload = self.deferred()
+        with self.assertRaisesRegex(RuntimeError, "stale or was already consumed"):
+            self.adapter.sample_deferred_decode(adapter_module.DeferredDecode(False, None), self.params)
+        self.assertIs(self.adapter._pending_deferred_decode, payload)
+        self.assertEqual(self.gen.events, [])
+
+    def test_a_failed_deferred_sample_changes_no_sampler_state_and_blocks_later_calls(self):
+        self.adapter.enable_device_grammar()
+        payload = self.deferred()
+        with self.assertRaisesRegex(ValueError, "mask allows no token"):
+            self.adapter.sample_deferred_decode(
+                payload, self.params, grammar_bitmask=torch.zeros(2, 4, dtype=torch.int32)
+            )
+        self.assertEqual(self.gen.events, ["validate"])
+
+        for call in (
+            self.decode,
+            lambda: self.adapter.sample_deferred_decode(payload, self.params),
+            lambda: self.adapter.prefill_forward(None, None, self.gen.cache, [1]),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(RuntimeError, "restart the model runner"):
+                    call()
+
+    def test_a_grammar_sample_with_logprobs_is_rejected_before_sampler_state_changes(self):
+        self.adapter.enable_device_grammar()
+        payload = self.deferred()
+        params = SimpleNamespace(**{**vars(self.params), "enable_log_probs": [True, False]})
+        with self.assertRaisesRegex(ValueError, "does not return logprobs"):
+            self.adapter.sample_deferred_decode(
+                payload, params, grammar_bitmask=torch.full((2, 4), -1, dtype=torch.int32)
+            )
+        self.assertEqual(self.gen.events, [])
 
     def test_growth_refreshes_pages_and_preserves_device_token_position(self):
         grown = self.table.clone()

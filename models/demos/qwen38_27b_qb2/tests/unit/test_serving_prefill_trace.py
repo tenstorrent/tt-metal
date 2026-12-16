@@ -512,6 +512,7 @@ class ServingPrefillAdapterTests(unittest.TestCase):
             _table=lambda table, slots: self.table,
             _sampling=sample,
             _decode_bound=True,
+            _raise_if_deferred_sampling_failed=lambda: None,
             read_decode_output=lambda output: output,
             process_decode_output_host=lambda output, **kwargs: output,
         )

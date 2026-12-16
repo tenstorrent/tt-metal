@@ -646,7 +646,7 @@ class Qwen38Generator:
             ttnn.end_trace_capture(self.mesh, open_trace, cq_id=0)
             open_trace = None
             if grammar:
-                # The mask is applied to a copy, so both samplers read the same unmasked logits.
+                # Masking can write into ``logits``; each decode step replays only one of the two samplers.
                 open_trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
                 captured.append(open_trace)
                 grammar_sample_trace = open_trace
