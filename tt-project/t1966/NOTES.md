@@ -14,3 +14,10 @@ voice B + first + last, one pass, 8 forwards, prompts long/short, seeds 43/46/44
 ## Pass line for the picture read (12-16 PST, run 7906; written before any clip was opened, not to be rewritten)
 The card's file is not worse than the hybrid on any of these rows beyond the spread between seeds, and shows no visible artifact.
 Rows: luma fit (frames 0, 8, 24, 120, last; raw clips), sharpness of frames 0-24 as share of the picture's, hair- and edge-scale detail in the subject window, still-pixel flicker, last frame against the last picture, background stability.
+
+## 12-16 06:55 PST (run 7917)
+- Job A4 = broker job 049 (blx04, ended 06:47 PST rc 0): 9 clips, out/a4/card-voice4 (6) and out/a4/hybrid-voice4 (long, 3). Hybrid short at 4 forwards = job 033 (t1964 pj/voice8).
+- Reads detached from run 7917: a4read (stage-a4.sh: whose1959 + read1966 on yyz2-c31u02 -> data/t1966/rows/a4/{out,read.jsonl,read.log}) and pic4 (stage-pic1966.sh voice4 -> data/t1966/pic/voice4, sheet /home/smarton/fasth3/private/t1966-card-file/voice4).
+- Job P: chain1966b.sh (still running) retries every 30 s at the blx04 submit check ('held by a live stream'); state data/t1966/p.state.
+- Coordinator order 06:49 PST: 'ROWS card file 4 forwards' leads with (a) words of the reference sample per clip, card against hybrid, quoted with where they sit, count of clips with any; (b) loudness per clip (LUFS, card minus hybrid) and peaks, and what makes the card quieter on the short prompt; then extra words; say whether the 11-word line is spoken in full. 'ROWS card file plain' must say per clip whether the prompt holds the spoken line, and keep P's sound files and Whisper word lists.
+- Next: tables from rows/a4/read.jsonl; pic4 rows; post notes by 07:30 PST.
