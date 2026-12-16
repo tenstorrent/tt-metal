@@ -33,13 +33,16 @@ def _check(device, x, latent, wq_a, norm, wq_b, eps, positions, theta, scaling) 
         ("rotated", tail, first[1][..., -64:]),
     ):
         assert expected.shape == actual.shape
+        # Blackhole e1d1cffe099 device.OfzZvH, worst PCC / NRMSE / relative Linf over 32 rows each.
+        # Synthetic (2 heads) 0.999975 / 0.00798 / 0.0301, Frozen L2 chunk 10 (64 heads)
+        # 0.999980 / 0.00863 / 0.0881. Grade each token, head and rotation region separately.
         result = measure_accuracy(
             expected.flatten(0, -2),
             actual.float().flatten(0, -2),
             name=name,
-            pcc_threshold=0.99,
-            nrmse_threshold=0.1,
-            linf_threshold=2,
+            pcc_threshold=0.9999,
+            nrmse_threshold=0.015,
+            linf_threshold=0.15,
             slice_dim=0,
         )
         print(name, result)
