@@ -2236,8 +2236,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_Long) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     // S=2048: 128-row chunks of four pieces at 256-row steps and of up to eight at 128-row steps (a piece
-    // needs two steps, so eight pieces need sixteen steps), 64-row chunks of two, the shape rule's own pick,
-    // and on 48 cores.
+    // needs two steps, so eight pieces need sixteen steps). 64-row chunks cut on the full grid and on fewer
+    // cores are what the blocking SplitUnits rows run at S = 1024, so they are not repeated at this length.
     const SDPATestConfig base{
         .batch_size = 1U,
         .sequence_length = 2048U,
@@ -2248,7 +2248,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_Long) {
         .mask_type = ttml::metal::AttentionMaskType::Causal,
         .test_name = "ChunkKnobs_SplitUnits_Long"};
     // {128, 128, 1, 8, 0} is left to run_split_vs_unsplit below rather than swept as well.
-    run_chunk_knob_sweep(base, {{128, 256, 1, 4, 0}, {64, 128, 1, 2, 0}, {64, 128, 1, 0, 48}});
+    run_chunk_knob_sweep(base, {{128, 256, 1, 4, 0}});
     run_split_vs_unsplit(base, {128, 128, 1, 8, 0});
 }
 
@@ -3053,8 +3053,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultFitsLargeHeadDim) {
     EXPECT_EQ(host_schedule(pinned).num_slots, 0U);
 }
 
-// The D=1024 shapes above on device. The host-side checks are what guard the behaviour this is about (the
-// pick giving up the cut rather than refusing the shape); running the two of them costs 9.6 s, so nightly.
+// The default-pick D=1024 shape above on device. The host-side checks are what guard the behaviour this is
+// about (the pick giving up the cut rather than refusing the shape), so only the pick runs, nightly.
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_DefaultWideHeadsRunUncut) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     const SDPATestConfig wide{
@@ -3066,11 +3066,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_DefaultWideHeadsRunUn
         .num_key_heads = 2U,
         .mask_type = ttml::metal::AttentionMaskType::Causal,
         .test_name = "ChunkKnobs_DefaultWideHeadsRunUncut"};
-    SDPATestConfig pinned = wide;
-    pinned.program_config = {.q_chunk_size = 32U, .k_chunk_size = 32U, .heads_per_item = 1U};
-    pinned.test_name = "ChunkKnobs_PinnedWideHeadsRunUncut";
     run_sdpa_test(wide);
-    run_sdpa_test(pinned);
 }
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Rejected) {
@@ -3938,16 +3934,14 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitEdge_BatchGQAGat
 
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitEdge_DefaultPickFewHeads) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // The production pick (all knobs 0) on the tensor-parallel shapes that cut, against the pick with cutting
+    // The production pick (all knobs 0) on two tensor-parallel shapes that cut, against the pick with cutting
     // off; whatever the pick chooses must match the uncut run. The D=256 row is the Qwen3.8 TP4 training
     // shape, which the pick cuts on a 110-core grid and which is the only split coverage of vWt = 8
-    // partials (a partial row of 10 tiles); every other split test here runs vWt = 4 or less.
-    for (const auto [heads, kv, S, D] : std::vector<std::array<uint32_t, 4>>{
-             {4U, 1U, 4096U, 128U},
-             {8U, 2U, 2048U, 128U},
-             {2U, 2U, 2048U, 64U},
-             {1U, 1U, 4096U, 64U},
-             {6U, 1U, 1024U, 256U}}) {
+    // partials (a partial row of 10 tiles); every other split test here runs vWt = 4 or less. The GQA row
+    // is Llama-3-8B TP4. Three more rows (S = 4k, D = 64 and one head) took 50 s of the p100 nightly leg
+    // and cut as the blocking SplitUnits rows do.
+    for (const auto [heads, kv, S, D] :
+         std::vector<std::array<uint32_t, 4>>{{8U, 2U, 2048U, 128U}, {6U, 1U, 1024U, 256U}}) {
         SDPATestConfig base{
             .batch_size = 1U,
             .sequence_length = S,
