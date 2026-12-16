@@ -31,7 +31,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -40,23 +39,27 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
 
+    static_assert(!(REINIT_PER_TILE && tilize_en), "per-tile init reissue covers the unpack_A copy only");
+    const auto unpack_A_init = [&]()
+    {
+        _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+            0 /* transpose_of_faces */,
+            0 /* within_face_16x16_transpose */,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            formats.unpack_A_src,
+            formats.unpack_A_dst);
+    };
     {
         START_PERF_MEASURE("INIT")
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+        // The op init production reissues on every copy_tile_init / tilize_init, after the one-off hw_configure.
         if constexpr (!tilize_en)
         {
-            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
-            _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                0 /* transpose_of_faces */,
-                0 /* within_face_16x16_transpose */,
-                ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
-                formats.unpack_A_src,
-                formats.unpack_A_dst);
+            unpack_A_init();
         }
         else
         {
-            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
             _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
         }
         PROFILER_SYNC();
@@ -85,6 +88,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < num_tiles; ++i)
                     {
+                        if constexpr (REINIT_PER_TILE)
+                        {
+                            unpack_A_init();
+                        }
                         _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                             L1_ADDRESS(buffer_A[i]), formats.unpack_A_src, formats.unpack_A_dst);
                     }
@@ -140,7 +147,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -151,18 +157,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
+    const auto datacopy_init = [&]()
     {
-        START_PERF_MEASURE("INIT")
-        // hw_configure first, as in a compute kernel: it sets the Src zero flag from the operand formats, and the
-        // datacopy init must leave the flag the copy needs.
-        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        if constexpr (!tilize_en)
+        {
+            // copy_tile_init also sets the Src zero flag: clear for an ELWADD copy, else from the CB's unpack dst
+            // format. tilize_init does not.
+            _configure_datacopy_a2d_zero_flag_state_<is_fp32_dest_acc_en, is_int_fpu_en>(formats.unpack_A_dst);
+        }
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
             DataCopyType::A2D,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             is_int_fpu_en,
             llk_test_pack_mode_v<false, tilize_en>>(tensor_shape, formats.math);
-        _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+    };
+    {
+        START_PERF_MEASURE("INIT")
+        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        static_assert(!(PRESERVE_ZERO_FLAG_FIRST && tilize_en), "only the copy init sets the zero flag; tilize_init does not");
+        if constexpr (PRESERVE_ZERO_FLAG_FIRST)
+        {
+            // Leave the Src zero flag at preserve, as transpose_dest or the reduce mov phase would, so the copy init
+            // must flush it: otherwise an fp8 zero reads back as 2^-15 in fp32 Dest.
+            math::_configure_preserve_zero_flag_state_();
+        }
+        datacopy_init();
         PROFILER_SYNC();
     }
     {
@@ -180,12 +201,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
-                            _llk_math_eltwise_unary_datacopy_wrapper_<
-                                DataCopyType::A2D,
-                                DstSync::SyncHalf,
-                                is_fp32_dest_acc_en,
-                                BroadcastType::NONE,
-                                unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                            if constexpr (REINIT_PER_TILE)
+                            {
+                                datacopy_init();
+                            }
+                            _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                                DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
                         }
                     }
                 }
@@ -198,8 +219,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             // Unpack-to-dest fills dest in unpack; math has no source consumer
-            // and must not wait on unpack dvalids.
-            if constexpr (!unpack_to_dest)
+            // and must not wait on unpack dvalids, so its per-tile reinit
+            // variant times the reissued init alone.
+            if constexpr (!unpack_to_dest || REINIT_PER_TILE)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                 {
@@ -208,14 +230,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
                             LLK_ASSERT(
-                                (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                                 "tile_num exceeds max dest tiles");
-                            _llk_math_eltwise_unary_datacopy_wrapper_<
-                                DataCopyType::A2D,
-                                DstSync::SyncHalf,
-                                is_fp32_dest_acc_en,
-                                BroadcastType::NONE,
-                                unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                            if constexpr (REINIT_PER_TILE)
+                            {
+                                datacopy_init();
+                            }
+                            if constexpr (!unpack_to_dest)
+                            {
+                                _llk_math_eltwise_unary_datacopy_wrapper_<
+                                    DataCopyType::A2D,
+                                    dest_sync,
+                                    is_fp32_dest_acc_en,
+                                    BroadcastType::NONE,
+                                    unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                            }
                         }
                     }
                 }
@@ -227,20 +256,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block_num = 0; block_num < NUM_BLOCKS; ++block_num)
                 {
-                    _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
+                    _llk_math_wait_for_dest_available_<dest_sync>();
                     for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                     {
                         LLK_ASSERT(
-                            (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        _llk_math_eltwise_unary_datacopy_wrapper_<
-                            DataCopyType::A2D,
-                            DstSync::SyncHalf,
-                            is_fp32_dest_acc_en,
-                            BroadcastType::NONE,
-                            unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                        if constexpr (REINIT_PER_TILE)
+                        {
+                            datacopy_init();
+                        }
+                        _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                            DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
                     }
-                    _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
@@ -262,7 +291,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -274,7 +302,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false, tilize_en>>(
             formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
-        _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+        _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
     {
@@ -291,15 +319,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                     {
                         LLK_ASSERT(
-                            (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             DST_INDEX + tile_num, L1_ADDRESS(buffer_Res[block_num * NUM_TILES_IN_BLOCK + tile_num]));
                     }
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)
                     {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }
@@ -314,12 +342,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                     {
                         LLK_ASSERT(
-                            (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             DST_INDEX + tile_num, L1_ADDRESS(buffer_Res[block_num * NUM_TILES_IN_BLOCK + tile_num]));
                     }
-                    _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }

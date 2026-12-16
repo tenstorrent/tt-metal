@@ -68,6 +68,7 @@ void ValidateProgramSpec(
 struct ValidationContext {
     const ProgramSpec& spec;
     const CollectedSpecData& collected;
+    bool uses_flat_addressing = false;
 };
 
 // kernel_spec.cpp

@@ -47,7 +47,6 @@ static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses th
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
 
@@ -140,14 +139,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
+
+    if constexpr (!CONFIGURE_REMAP)
+    {
+        // Skip-remap callers (conv3d) rely on an earlier op having enabled the
+        // Dest remap. Stand in for that op here, outside the zones, so INIT
+        // measures only the skip-remap init.
+        _llk_math_reconfig_remap_(true /* remap_enable */);
+    }
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        llk_math_fast_untilize_init();
+        if constexpr (CONFIGURE_REMAP)
+        {
+            llk_math_fast_untilize_init();
+        }
+        else
+        {
+            llk_math_fast_untilize_init_skip_remap();
+        }
         PROFILER_SYNC();
     }
     {
@@ -224,7 +237,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
 

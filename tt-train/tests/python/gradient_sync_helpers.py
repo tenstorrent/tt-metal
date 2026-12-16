@@ -10,16 +10,11 @@ cancel partly, which is where a bf16 sum loses bits.
 
 from __future__ import annotations
 
-import ml_dtypes
 import numpy as np
 import ttnn
 import ttml
+from tensor_helpers import to_bf16
 from ttml.modules import LinearLayer
-
-
-def to_bf16(values: np.ndarray) -> np.ndarray:
-    """Round float32 to the nearest bf16 (ties to even), returned as float32."""
-    return np.asarray(values, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
 
 
 def make_gradients(rows: int, cols: int, seed: int, devices: int = 2) -> np.ndarray:

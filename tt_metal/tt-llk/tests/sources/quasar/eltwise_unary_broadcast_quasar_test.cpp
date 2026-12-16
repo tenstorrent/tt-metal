@@ -29,7 +29,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t INPUT_NUM_BLOCKS         = params.INPUT_NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const int num_faces_r_dim_A                  = params.num_faces_r_dim_A;
@@ -77,7 +76,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack);
+            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack, tensor_shape);
         }
         else
         {
@@ -126,7 +125,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // One section: tile t of the block at DEST tile t, then the dest-dvalid hand-off to math.
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
-                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile);
+                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile, tensor_shape);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -174,7 +173,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t num_faces                 = params.num_faces;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t INPUT_NUM_BLOCKS          = params.INPUT_NUM_BLOCKS;
@@ -296,7 +294,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res                     = params.buffer_Res;

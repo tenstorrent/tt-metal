@@ -29,14 +29,18 @@ test in the same xdist worker.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
-from helpers import variant_collapse_check
+from helpers import harness_files, variant_collapse_check
 from helpers.llk_params import DestSync, PackerReluType, PerfRunType
 from helpers.perf.core import PerfConfig, PerfReport
-from helpers.test_config import BuildMode, TestConfig
+from helpers.test_config import BuildMode, CoverageBuild, TestConfig
 from helpers.test_variant_parameters import (
     COMPRESSED_META,
+    DEST_INDEX,
     DEST_SYNC,
     LOOP_FACTOR,
     QUASAR_VARIANT,
@@ -51,6 +55,7 @@ SEARCH_DIR_STATE = (
     "EXTRA_INCLUDE_APPEND",
     "EXTRA_SRC_INCLUDE_PREPEND",
     "EXTRA_SRC_INCLUDE_APPEND",
+    "EXTRA_LINKER_SCRIPT_DIRS",
 )
 
 DRIVER = "sources/eltwise_unary_datacopy_test.cpp"
@@ -123,11 +128,11 @@ def test_runtime_parameter_order_changes_the_variant_id():
         configuration.generate_variant_hash()
         return configuration.variant_id
 
-    assert runtime_variant_id([LOOP_FACTOR(1), TILE_COUNT(8)]) != runtime_variant_id(
-        [TILE_COUNT(8), LOOP_FACTOR(1)]
+    assert runtime_variant_id([DEST_INDEX(1), TILE_COUNT(8)]) != runtime_variant_id(
+        [TILE_COUNT(8), DEST_INDEX(1)]
     )
-    assert runtime_variant_id([TILE_COUNT(8), LOOP_FACTOR(1)]) == runtime_variant_id(
-        [TILE_COUNT(1), LOOP_FACTOR(4)]
+    assert runtime_variant_id([TILE_COUNT(8), DEST_INDEX(1)]) == runtime_variant_id(
+        [TILE_COUNT(1), DEST_INDEX(4)]
     ), "runtime values alone must keep sharing one ELF"
 
 
@@ -135,6 +140,12 @@ def template_variant_id(templates) -> str:
     configuration = TestConfig(DRIVER, templates=templates, skip_build_header=True)
     configuration.generate_variant_hash()
     return configuration.variant_id
+
+
+def test_loop_factor_changes_the_template_variant_id():
+    assert template_variant_id([LOOP_FACTOR(1)]) != template_variant_id(
+        [LOOP_FACTOR(2)]
+    )
 
 
 def test_report_only_templates_do_not_change_the_variant_id():
@@ -349,6 +360,100 @@ def test_registered_search_dirs_change_the_variant_id(isolated_search_dirs, in_t
         ids.append(variant_id())
 
     assert len(set(ids)) == len(ids), f"variant ids collided: {ids}"
+
+
+def test_a_helpers_tree_replaces_the_linker_scripts_it_has(
+    isolated_search_dirs, tmp_path, monkeypatch
+):
+    """A suite's own memory map; the rest stay the harness's. Absolute: the link runs in ``$LLK_HOME/tests``."""
+    (tmp_path / "helpers/ld").mkdir(parents=True)
+    (tmp_path / "helpers/ld/brisc.ld").touch()
+    monkeypatch.chdir(tmp_path)
+    TestConfig.add_helpers_tree("helpers")
+
+    assert TestConfig.linker_script("brisc.ld") == tmp_path / "helpers/ld/brisc.ld"
+    assert (
+        TestConfig.linker_script("sections.ld")
+        == TestConfig.LINKER_SCRIPTS / "sections.ld"
+    )
+
+
+def test_a_checkout_harness_builds_with_the_helpers_of_llk_home(tmp_path, monkeypatch):
+    """The SFPU report tool runs one harness checkout on two trees; each side's device code must be its own."""
+    assert not harness_files.harness_is_installed()
+    assert harness_files.build_helpers_tree(tmp_path) == tmp_path / "tests/helpers"
+
+    # The call, not only the function: setup_paths is where a session's device code is chosen. It assigns
+    # class attributes only, so the session's own are put back whatever it set.
+    for name, value in list(vars(TestConfig).items()):
+        if name.isupper():
+            monkeypatch.setattr(TestConfig, name, value)
+    TestConfig.setup_paths(tmp_path)
+
+    helpers = tmp_path / "tests/helpers"
+    assert TestConfig.HELPERS == helpers
+    assert TestConfig.RISCV_SOURCES == helpers / "src"
+    assert TestConfig.LINKER_SCRIPTS == helpers / "ld"
+
+
+def _installed_harness(site: Path, monkeypatch, counters: str = "") -> None:
+    """An installed harness under ``site``, with ``INCLUDES`` as ``setup_compilation_options`` orders them."""
+    root = site / "tt_llk_harness/llk_home"
+    for relative, name in (
+        (harness_files.BUNDLED_HELPERS_INCLUDE, "counters.h"),
+        (harness_files.BUNDLED_TOOLS_INCLUDE, "perf_counters/perf.h"),
+    ):
+        header = root / relative / name
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text(counters)
+    monkeypatch.setattr(harness_files, "_CHECKOUT_ROOT", site / "no-checkout")
+    monkeypatch.setattr(harness_files, "_INSTALLED_ROOT", root)
+    monkeypatch.setattr(
+        TestConfig,
+        "INCLUDES",
+        [
+            f"-I{root / harness_files.BUNDLED_HELPERS_INCLUDE}",
+            "-I../common",
+            f"-I{root / harness_files.BUNDLED_TOOLS_INCLUDE}",
+        ],
+    )
+
+
+def test_the_variant_id_does_not_follow_the_installation(
+    isolated_search_dirs, tmp_path, monkeypatch
+):
+    """A consumer in another environment must find the ELFs a producer built with the same wheel."""
+    _installed_harness(tmp_path / "producer", monkeypatch)
+    assert harness_files.harness_is_installed()
+    produced = variant_id()
+
+    _installed_harness(tmp_path / "consumer", monkeypatch)
+    assert variant_id() == produced
+
+    # Another wheel is another build: the id follows the headers, not their path.
+    _installed_harness(tmp_path / "other-wheel", monkeypatch, counters="// changed\n")
+    assert variant_id() != produced
+
+
+@_IN_TREE_REGIMES
+def test_linker_script_dirs_change_the_variant_id(
+    isolated_search_dirs, tmp_path, in_tree
+):
+    """The same headers and sources with and without the tree's ``ld/`` link differently.
+
+    CONSUME mode finds its ELF by the id, so the two must not share one.
+    """
+    clear_search_dirs(in_tree)
+    TestConfig.add_include_dirs(tmp_path / "include")
+    TestConfig.add_src_include_dirs(tmp_path / "src")
+    without_linker_scripts = variant_id()
+
+    # The same two dirs again, so the tree's ld/ is the only thing that differs.
+    TestConfig.add_helpers_tree(tmp_path)
+
+    assert variant_id() != without_linker_scripts
+    TestConfig.EXTRA_LINKER_SCRIPT_DIRS.clear()
+    assert variant_id() == without_linker_scripts
 
 
 @_IN_TREE_REGIMES
@@ -627,3 +732,310 @@ def test_the_variant_directory_carries_no_shell_metacharacters():
     )
 
     assert re.fullmatch(r"sources/[A-Za-z0-9._+-]+", key), key
+
+
+# --------------------------------------------------------------------------- #
+# A TRISC reused from another variant must be the TRISC that variant builds.
+# --------------------------------------------------------------------------- #
+
+SFPI_GXX = Path(__file__).resolve().parents[2] / "sfpi/compiler/bin/riscv-tt-elf-g++"
+
+
+@pytest.fixture
+def build_trisc(tmp_path, monkeypatch):
+    compiler = [str(SFPI_GXX), "-mcpu=tt-wh-tensix"]
+    if not SFPI_GXX.exists():
+        compiler = [shutil.which("c++") or pytest.skip("no C++ compiler")]
+    monkeypatch.setattr(
+        TestConfig, "ARTEFACTS_DIR", tmp_path / "artefacts", raising=False
+    )
+    monkeypatch.setattr(TestConfig, "TESTS_WORKING_DIR", tmp_path, raising=False)
+
+    def build(variant, build_h, prelude="", use="0", files=(), flags=(), coverage=None):
+        (tmp_path / "prelude.h").write_text(prelude)
+        (tmp_path / "unit.cpp").write_text(
+            '#include "prelude.h"\n#include "build.h"\n'
+            f'extern "C" int use() {{ return {use}; }}\n'
+        )
+        variant_dir = tmp_path / "artefacts" / "test" / variant
+        (variant_dir / "elf").mkdir(parents=True, exist_ok=True)
+        (variant_dir / "build.h").write_text(build_h)
+        for name, text in files:
+            (variant_dir / name).write_text(text)
+        elf = variant_dir / "elf" / "trisc.o"
+        command = [*compiler, "-O2", "-g0", f"-I{tmp_path}", f"-I{variant_dir}", *flags]
+        command += ["-c", "-x", "c++", "-", "-o", str(elf)]
+        config = TestConfig.__new__(TestConfig)
+        config.test_name, config.variant_id = "test", variant
+        config.coverage_build = coverage or CoverageBuild.No
+        if coverage:
+            config._compile_kernel_part("trisc", command, '#include "unit.cpp"\n')
+        else:
+            config._compile_kernel_part_once(command, '#include "unit.cpp"\n')
+        subprocess.run(
+            command[:-1] + [str(tmp_path / "fresh.o")],
+            cwd=tmp_path,
+            input='#include "unit.cpp"\n',
+            text=True,
+            check=True,
+        )
+        return elf.read_bytes(), (tmp_path / "fresh.o").read_bytes()
+
+    return build
+
+
+@pytest.mark.parametrize(
+    "prelude, build_h, use",
+    [
+        pytest.param("", "constexpr int A = 1, B = {v};", "B", id="second-declarator"),
+        pytest.param(
+            "", "constexpr int A = 1; constexpr int B = {v};", "B", id="two-per-line"
+        ),
+        pytest.param(
+            "", "constexpr int A = 1; // A\nconstexpr int B = {v};", "B", id="comment"
+        ),
+        pytest.param(
+            "", "constexpr struct S {{ int v; }} s{{{v}}};", "s.v", id="struct"
+        ),
+        pytest.param(
+            "",
+            "constexpr int f() noexcept {{ return 1; }}\nconstexpr int B = {v};",
+            "B",
+            id="function",
+        ),
+        pytest.param(
+            "#define M B",
+            "constexpr int B = {v};\nconstexpr int A = M;",
+            "A",
+            id="macro-value",
+        ),
+        pytest.param("#define M B", "constexpr int M = {v};", "B", id="macro-name"),
+        pytest.param(
+            "#define CAT(a, b) a##b",
+            "constexpr int AB = {v};\nconstexpr int C = CAT(A, B);",
+            "C",
+            id="token-paste",
+        ),
+        pytest.param(
+            "#define M(x) x, B = x",
+            "constexpr int A = M({v});",
+            "B",
+            id="macro-declares",
+        ),
+        pytest.param(
+            "",
+            "constexpr int A = 1; // A\n  #define M {v}\nconstexpr int B = 0;",
+            "M",
+            id="indented-directive",
+        ),
+        pytest.param(
+            "", "constexpr int A = {v};\nconstexpr int B = A + 1;", "B", id="closure"
+        ),
+        pytest.param(
+            "",
+            lambda v: (
+                "#define M 1\nconstexpr int A = M;\n#undef M\n#define M 2\n"
+                if v == 1
+                else "#define M 1\n#undef M\n#define M 2\nconstexpr int A = M;\n"
+            ),
+            "A",
+            id="directive-order",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = __LINE__;",
+            "A",
+            id="line",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line",
+        ),
+        pytest.param(
+            "",
+            lambda v: (
+                "#define M 1\nconstexpr int A = M\n#undef M\n#define M 2\n+ 0;\n"
+                if v == 1
+                else "#define M 1\n#undef M\n#define M 2\nconstexpr int A = M\n+ 0;\n"
+            ),
+            "A",
+            id="directive-in-statement",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="multi-line-macro-call",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__\n#define CALL STR(",
+            "constexpr const char* T = CALL\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="macro-opens-a-call",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __LINE__;",
+            "A",
+            id="line-after-continuation",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr char P = ')';\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-char-literal",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR( /* ) */\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-comment",
+        ),
+        pytest.param(
+            "",
+            'constexpr const char* T = R"x( )\nconstexpr int Q = 0;\n'
+            'constexpr int B = {v};\n)x";',
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="raw-string-unbalanced",
+        ),
+        pytest.param(
+            "",
+            lambda v: f"constexpr int B = {'__COUNTER__' if v == 2 else 0};\n"
+            "constexpr int A = __COUNTER__;",
+            "A",
+            id="counter",
+        ),
+        pytest.param(
+            "",
+            'constexpr const char* A = R"(\n;\nconstexpr int B = {v};\n)";',
+            "[] { int s = 0; for (auto p = A; *p; ++p) s += *p; return s; }()",
+            id="raw-string",
+        ),
+    ],
+)
+def test_a_reused_trisc_is_the_trisc_its_variant_builds(
+    build_trisc, prelude, build_h, use
+):
+    variant = build_h if callable(build_h) else lambda v: build_h.format(v=v)
+    first, _ = build_trisc("first", variant(1), prelude, use)
+    second, fresh = build_trisc("second", variant(2), prelude, use)
+    assert second == fresh != first
+
+
+def test_a_command_line_macro_is_followed(build_trisc):
+    build_h = "constexpr int B = {v};\nconstexpr int A = M;"
+    first, _ = build_trisc("first", build_h.format(v=1), "", "A", flags=["-DM=B"])
+    second, fresh = build_trisc("second", build_h.format(v=2), "", "A", flags=["-DM=B"])
+    assert second == fresh != first
+
+
+@pytest.mark.parametrize("where", ["variant-dir", "command"])
+def test_files_the_compile_reads_are_keyed_by_content(build_trisc, tmp_path, where):
+    prelude = '#if __has_include("extra.h")\n#include "extra.h"\n#endif\n'
+    forced = tmp_path / "forced.h"
+    outputs = []
+    for variant, value in (("first", 1), ("second", 2)):
+        forced.write_text(f"#define X {value}\n")
+        files = [("extra.h", f"#define X {value}\n")] if where == "variant-dir" else []
+        flags = ["-include", str(forced)] if where == "command" else []
+        outputs.append(build_trisc(variant, "", prelude, "X", files, flags))
+    (first, _), (second, fresh) = outputs
+    assert second == fresh != first
+
+
+def test_the_driver_is_keyed_by_content(build_trisc):
+    first, _ = build_trisc("first", "", "", "1")
+    second, fresh = build_trisc("second", "", "", "2")
+    assert second == fresh != first
+
+
+def test_check_mode_fails_on_a_wrong_reused_trisc(build_trisc, tmp_path, monkeypatch):
+    objcopy = SFPI_GXX.with_name("riscv-tt-elf-objcopy")
+    if not SFPI_GXX.exists():
+        objcopy = shutil.which("objcopy") or pytest.skip("no objcopy")
+    monkeypatch.setattr(TestConfig, "OBJCOPY", str(objcopy), raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "check")
+    build_trisc("first", "constexpr int A = 1;", "", "A")
+    build_trisc("second", "constexpr int A = 1;", "", "A")
+    (cached,) = (tmp_path / "artefacts" / "trisc").glob("*.elf")
+    cached.write_bytes(build_trisc("third", "constexpr int A = 2;", "", "A")[0])
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        RuntimeError, match="LLK_TRISC_REUSE=check"
+    ):
+        build_trisc("fourth", "constexpr int A = 1;", "", "A")
+
+
+def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
+    for variant, value in (("first", 1), ("second", 2)):
+        build_trisc(
+            variant, f"constexpr int A = {value}; // A\nconstexpr int B = 3;", "", "B"
+        )
+    assert len(list((tmp_path / "artefacts" / "trisc").glob("*.elf"))) == 1
+
+
+@pytest.mark.parametrize(
+    "mode, options, reuse, coverage, reused",
+    [
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.No, True),
+        (BuildMode.DEFAULT, "", "1", CoverageBuild.No, True),
+        (BuildMode.CONSUME, "", "1", CoverageBuild.No, False),
+        # disable address error as -save-temps macro expansion makes it trigger
+        (
+            BuildMode.PRODUCE,
+            "-save-temps=obj  -Wno-error=address",
+            "1",
+            CoverageBuild.No,
+            False,
+        ),
+        (BuildMode.PRODUCE, "", "0", CoverageBuild.No, False),
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.Yes, False),
+    ],
+)
+def test_reuse_runs_only_where_it_is_on(
+    build_trisc, tmp_path, monkeypatch, mode, options, reuse, coverage, reused
+):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", mode)
+    monkeypatch.setattr(TestConfig, "OPTIONS_ALL", options)
+    monkeypatch.setenv("LLK_TRISC_REUSE", reuse)
+    build_trisc("first", "constexpr int A = 1;", "", "A", coverage=coverage)
+    assert any((tmp_path / "artefacts" / "trisc").glob("*.elf")) == reused
+
+
+def test_an_unknown_reuse_value_fails(build_trisc, monkeypatch):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "Check")
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="LLK_TRISC_REUSE"
+    ):
+        build_trisc("first", "constexpr int A = 1;", "", "A", coverage=CoverageBuild.No)

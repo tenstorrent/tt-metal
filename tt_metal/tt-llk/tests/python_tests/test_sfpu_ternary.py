@@ -6,6 +6,7 @@ import struct
 import pytest
 import torch
 from conftest import blackhole_only
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
@@ -296,6 +297,171 @@ def _run_sfpu_ternary(
     )
 
 
+# The kernel's float literal, as fp32.
+_LN_PI = 1.1447298858
+
+# Float32 bound, in ULPs of the largest term entering the kernel's last add. Blackhole measured
+# 1 (mac: SFPMAD is not an IEEE fused multiply-add for fp32 products; lgamma is exact). Wormhole
+# runs in CI only, so its bound is what a truncating or unfused SFPMAD reaches on these stimuli
+# (lgamma's two dependent adds reach 4).
+_F32_SCALE_ULPS = {ChipArchitecture.BLACKHOLE: 1, ChipArchitecture.WORMHOLE: 4}
+
+
+def _to_bf16_half_away(x32):
+    """fp32 -> bf16, rounding ties away from zero.
+
+    sfpi's RoundMode::Nearest is NearestAway on Wormhole and Blackhole, and the packer matched it
+    on Blackhole (the mac tie 0.962890625 becomes 0.96484375 there, not the even 0.9609375).
+    """
+    bits = x32.to(torch.float32).contiguous().view(torch.int32).to(torch.int64)
+    rounded = ((bits & 0xFFFFFFFF) + 0x8000) & 0xFFFF0000
+    rounded = torch.where(rounded >= 2**31, rounded - 2**32, rounded)
+    return rounded.to(torch.int32).view(torch.float32).to(torch.bfloat16)
+
+
+def _round_to_output(golden32, output_format):
+    """The kernel's fp32 result as the output format stores it."""
+    if output_format == DataFormat.Float16_b:
+        return _to_bf16_half_away(golden32)
+    return golden32.to(format_dict[output_format])
+
+
+def _kernel_mirror_check(formats, dest_acc, scale, special=None):
+    """check_result for a golden that repeats the kernel's fp32 arithmetic and its rounding.
+
+    - Float16_b with bf16 Dest: the kernel's own bf16 rounding, which the golden repeats: 0 ULP.
+    - Float16_b with fp32 Dest: the packer rounds instead: <= 1 ULP (Blackhole measured 0).
+    - Float32: <= _F32_SCALE_ULPS ULPs of *scale* (float64), the largest term entering the last
+      add, so a lane the add cancels is held to its operands' precision.
+    *special* masks lanes that must be +inf exactly; every other lane must be finite.
+    """
+
+    def check_result(golden_tensor, res_tensor):
+        finite = torch.ones_like(golden_tensor, dtype=torch.bool)
+        if special is not None:
+            assert torch.isposinf(
+                res_tensor[special]
+            ).all(), f"expected +inf on every special lane, got {res_tensor[special].unique()}"
+            finite = ~special
+        res, golden = res_tensor[finite], golden_tensor[finite]
+        assert torch.isfinite(res).all(), "inf or nan on a finite lane"
+        if formats.output_format == DataFormat.Float16_b:
+            max_ulp = 1 if dest_acc == DestAccumulation.Yes else 0
+            ulp_diff = (_ordered_bits(res) - _ordered_bits(golden)).abs()
+            assert (
+                ulp_diff.max() <= max_ulp
+            ), f"max ULP diff {ulp_diff.max()} exceeds {max_ulp}"
+            return
+        max_ulp = _F32_SCALE_ULPS[get_chip_architecture()]
+        error = (res.to(torch.float64) - golden.to(torch.float64)).abs() / _ulp_of(
+            scale[finite], torch.float32
+        )
+        assert (
+            error.max() <= max_ulp
+        ), f"error {error.max():.3f} ULP of the largest add term exceeds {max_ulp}"
+
+    return check_result
+
+
+def _mac_inputs(formats, input_dimensions):
+    """a, b, c uniform in [-1, 1) and a golden that rounds a * b + c once to fp32, then to the output.
+
+    bf16 products are exact in fp32, so on Float16_b the golden is the kernel's result bit
+    for bit. Returns the operands, golden, the max(|a * b|, |c|) scale for the Float32 bound
+    and no special lanes.
+    """
+    torch_format = format_dict[formats.input_format]
+    count = input_dimensions[0] * input_dimensions[1]
+    generator = torch.Generator().manual_seed(0)
+    src_A, src_B, src_C = (
+        (torch.rand(count, generator=generator, dtype=torch.float64) * 2 - 1).to(
+            torch_format
+        )
+        for _ in range(3)
+    )
+    a64, b64, c64 = (t.to(torch.float64) for t in (src_A, src_B, src_C))
+    golden = _round_to_output(
+        (a64 * b64 + c64).to(torch.float32), formats.output_format
+    )
+    scale = torch.maximum((a64 * b64).abs(), c64.abs())
+    return (
+        (src_A, src_B, src_C, golden),
+        scale,
+        None,
+    )
+
+
+def _lgamma_adjusted_inputs(formats, input_dimensions):
+    """Operands as ttnn.lgamma feeds lgamma_adjusted_tile, plus a golden mirroring the kernel.
+
+    in0 = lgamma(z) with z = 1 - x below 0.5 (the Stirling step's output), in1 = log|sin(pi x)|,
+    in2 = x. Random lanes keep x off the poles and take the kernel's fp32 arithmetic: x < 0.5
+    gives (ln(pi) - in1) - in0, otherwise in0. Six lanes in every 512 hit the special arms and
+    expect +inf, written directly:
+    - x = 0, -1, -2 with in1 = -inf: poles;
+    - x = -1e37 with in0 = +inf and in1 = -inf: an overflowing pole, NaN (inf - inf) unless
+      the pole override wins. Only the Float32 variant (unpacked straight to Dest) catches a
+      missing override: through the FPU datacopy Blackhole returned +inf there without it;
+    - x = +inf with in0 = 0: +inf only through the infinite-input override (production feeds
+      Stirling's NaN there, a finite in0 just keeps the unpack path free of NaN);
+    - x = -inf with in0 = +inf and in1 = -inf: both overrides.
+    Returns the operands, golden, the scale for the Float32 bound and the special-lane mask.
+    """
+    torch_format = format_dict[formats.input_format]
+    count = input_dimensions[0] * input_dimensions[1]
+    generator = torch.Generator().manual_seed(0)
+    x = (torch.rand(count, generator=generator, dtype=torch.float64) * 10 - 4).to(
+        torch_format
+    )
+    x64 = x.to(torch.float64)
+    x64 = torch.where((x64 <= 0) & ((x64 - x64.round()).abs() < 0.05), x64 + 0.25, x64)
+    x = x64.to(torch_format)
+    x64 = x.to(torch.float64)
+    z = torch.where(x64 < 0.5, 1.0 - x64, x64)
+    src_A = torch.lgamma(z).to(torch_format)
+    src_B = torch.log(torch.sin(torch.pi * x64).abs()).to(torch_format)
+    src_C = x
+
+    inf = torch.inf
+    # (x, in0, in1) per special lane.
+    specials = torch.tensor(
+        [
+            [0.0, 0.0, -inf],
+            [-1.0, 0.0, -inf],
+            [-2.0, 0.6931471805599453, -inf],
+            [-1e37, inf, -inf],
+            [inf, 0.0, 0.0],
+            [-inf, inf, -inf],
+        ],
+        dtype=torch.float64,
+    )
+    lane = torch.arange(count) % 512
+    special = lane < len(specials)
+    picked = specials[lane[special]].to(torch_format)
+    src_C[special], src_A[special], src_B[special] = picked.unbind(dim=1)
+
+    stirling, log_sin, x32 = (t.to(torch.float32) for t in (src_A, src_B, src_C))
+    reflected = (torch.tensor(_LN_PI, dtype=torch.float32) - log_sin) - stirling
+    golden = torch.where(x32 < 0.5, reflected, stirling)
+    golden[special] = inf
+    scale = torch.maximum(
+        torch.maximum(src_A.to(torch.float64).abs(), src_B.to(torch.float64).abs()),
+        torch.tensor(_LN_PI, dtype=torch.float64),
+    )
+    return (
+        (src_A, src_B, src_C, _round_to_output(golden, formats.output_format)),
+        scale,
+        special,
+    )
+
+
+# Ops checked against a kernel-mirroring golden instead of the accuracy contract.
+_KERNEL_MIRROR_INPUTS = {
+    MathOperation.SfpuMac: _mac_inputs,
+    MathOperation.SfpuLgammaAdjusted: _lgamma_adjusted_inputs,
+}
+
+
 @parametrize(
     formats=input_output_formats(
         [
@@ -310,7 +476,9 @@ def _run_sfpu_ternary(
         MathOperation.SfpuAddcmul,
         MathOperation.SfpuAddcdiv,
         MathOperation.SfpuLerp,
+        MathOperation.SfpuMac,
         MathOperation.SfpuSnakeBeta,
+        MathOperation.SfpuLgammaAdjusted,
     ],
     input_dimensions=_INPUT_DIMENSIONS,
 )
@@ -322,7 +490,20 @@ def test_sfpu_ternary(formats, dest_acc, mathop, input_dimensions):
     ):
         pytest.skip("Bfp8_b is only supported for addcmul")
 
-    _run_sfpu_ternary(formats, dest_acc, mathop, input_dimensions=input_dimensions)
+    explicit_inputs = check_result = None
+    if mathop in _KERNEL_MIRROR_INPUTS:
+        explicit_inputs, scale, special = _KERNEL_MIRROR_INPUTS[mathop](
+            formats, input_dimensions
+        )
+        check_result = _kernel_mirror_check(formats, dest_acc, scale, special)
+    _run_sfpu_ternary(
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions=input_dimensions,
+        explicit_inputs=explicit_inputs,
+        check_result=check_result,
+    )
 
 
 # Newton init must program vConstFloatPrgm0 itself (tt-llk#1701 items 2 and 5).

@@ -4,6 +4,7 @@
 
 """Shared helpers for the WAN 2.2 pipeline tests."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +15,28 @@ from PIL import Image
 import ttnn
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import center_crop_to_aspect
 
+
 # A photo from the repo, so CI needs no download. 2048x1365, so the pipeline center-crops it to each
 # output's aspect ratio.
+def vbench_scorer(*, export_dir):
+    """The VBench gate's scorer, from VBENCH_SCORER: "tt" (the default) or "cpu" (VBench itself).
+
+    "tt" scores on the device: in the test's teardown (the ``vbench_after_device`` fixture), or, with
+    ``export_dir``, in a later ``vbench_bundle evaluate`` step, whose manifest then names the device
+    scorer. Scoring in the teardown opens the local chips, so a multihost run must export.
+    """
+    scorer = os.environ.get("VBENCH_SCORER", "tt")
+    if scorer not in ("cpu", "tt"):
+        raise ValueError(f"VBENCH_SCORER must be cpu or tt, got {scorer!r}")
+    multihost = ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1
+    if scorer == "tt" and not export_dir and multihost:
+        raise ValueError(
+            "VBENCH_SCORER=tt scores in this process on local chips, so it is single-host only; for a "
+            "multihost run set VBENCH_EXPORT_DIR and score the bundle with `vbench_bundle evaluate`"
+        )
+    return scorer
+
+
 DEMO_IMAGE_PATH = Path(__file__).resolve().parents[4] / "sample_data" / "demo.jpeg"
 DEMO_PROMPT = (
     "At sunset on a sandy beach, a yellow Labrador in a harness raises its paw to the hand of a smiling young woman "
@@ -33,6 +54,14 @@ TIMING_LIMITS = {
         "denoising": (270.0, 530.0),
         "vae": (2.0, 4.0),
         "total": (270.0, 530.0),
+    },
+    # I2V defaults to DBCache step skipping on single-host meshes (WanPipelineConfig.default), so it
+    # denoises in about half the T2V time and needs its own window: measured 190s denoising, 198s total.
+    ("i2v", (2, 2), 480, "bh"): {
+        "encoder": (0.01, 0.16),
+        "denoising": (135.0, 270.0),
+        "vae": (2.0, 4.0),
+        "total": (140.0, 280.0),
     },
     ("t2v", (4, 8), 480, "bh"): {
         "encoder": (0.04, 0.19),

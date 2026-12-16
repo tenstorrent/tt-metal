@@ -65,6 +65,11 @@ namespace tt::tt_metal::experimental {
 //         fabric::get_token_if_present<"<forward accessor_name>">(),
 //         fabric::get_token_if_present<"<backward accessor_name>">())
 //
+// FLAT-ADDRESS MODE: When fabric uses flat addressing, some constraints are
+// relaxed. Targets may name the same peer more than once (a kernel may open more than
+// one connection to the same peer). The link index in "links" is ignored; the flat-address
+// routing table determines how packets reach each peer, so no EDM link is allocated.
+//
 // ============================================================================
 
 // A name identifying a FabricConnectionsSpec within a ProgramSpec.

@@ -64,6 +64,7 @@ uint32_t noc_nonposted_atomics_acked[NUM_NOCS] __attribute__((used));
 uint32_t noc_posted_writes_num_issued[NUM_NOCS] __attribute__((used));
 #if defined(NOC_API_V1)
 uint32_t noc_cmd_buf_lock[NOC_NUM_CMD_BUFS] __attribute__((used));
+thread_local uint32_t noc_cmd_buf_trid[NOC_NUM_CMD_BUFS] __attribute__((used));
 #endif
 
 // temporary for things to build
@@ -564,6 +565,13 @@ extern "C" uint32_t _start1() {
                 // Land the resets before DONE is reported.
                 asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
+#if defined(NOC_API_V1)
+                // Plain reads/writes reuse whatever trid is left on the cmd buf. v1 has no per-launch cmd buf restore
+                // (overlay_cmd_buff_restore_launch_state is a stub), and its cmd bufs are shared by all DMs, so reset
+                // here once everyone is done. Doing it at one kernel's exit hangs the DMs still running.
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
+#endif
             }
 
             // Signal host/dispatcher completion after the DM0-FW zone above has finalized, so DM0's markers

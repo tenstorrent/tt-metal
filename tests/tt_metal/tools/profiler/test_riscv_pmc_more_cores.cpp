@@ -64,8 +64,8 @@ int main(int argc, char** argv) {
             }
             distributed::MeshWorkload workload;
             workload.add_program(device_range, std::move(program));
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
-            distributed::Finish(mesh_device->mesh_command_queue());
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
+            distributed::Finish(mesh_device->mesh_command_queue(0));
         }
 
         ReadMeshDeviceProfilerResults(*mesh_device);

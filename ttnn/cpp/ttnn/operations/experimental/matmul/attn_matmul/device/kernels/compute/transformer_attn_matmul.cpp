@@ -68,7 +68,8 @@ void kernel_main() {
                         dfb::intermed1,
                         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
                         compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-                        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::UnpackReconfigure>(1);
+                        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::UnpackReconfigure>(
+                        dfb_intermed0, dfb_intermed1, 1);
 
                     reconfig_data_format_srca(dfb::intermed0, dfb::in1);
                     matmul_init(dfb::in0, dfb::in1, transpose_hw);
@@ -77,7 +78,7 @@ void kernel_main() {
 
                 // intermed2 comes from reader; untilized row-major tile
                 // tilize intermed2 and write to out with reconfiguration
-                compute_kernel_lib::tilize<onetile, dfb::intermed2, dfb::out>(1);
+                compute_kernel_lib::tilize<onetile, dfb::intermed2, dfb::out>(dfb_intermed2, dfb_out, 1);
 
                 pack_reconfig_data_format(dfb::out, dfb::intermed0);
                 reconfig_data_format(dfb::intermed2, dfb::in1, dfb::intermed2, dfb::in0);

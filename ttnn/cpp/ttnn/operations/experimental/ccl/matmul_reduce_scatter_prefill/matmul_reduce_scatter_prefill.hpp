@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
@@ -41,6 +42,22 @@ Tensor matmul_reduce_scatter_prefill(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt,
+    const std::optional<uint32_t>& l1_headroom = std::nullopt,
+    bool use_column_major_ccl = false);
+
+// The same op with each device's output split by columns into two tensors: columns [0, split_width) in memory_config
+// and the rest in split_memory_config (defaults to memory_config).
+std::vector<Tensor> matmul_reduce_scatter_prefill_split(
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    uint32_t split_width,
+    int32_t cluster_axis,
+    int32_t scatter_dim = -2,
+    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear,
+    const std::optional<int32_t>& num_links = std::nullopt,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<MemoryConfig>& split_memory_config = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
     bool use_column_major_ccl = false);
 

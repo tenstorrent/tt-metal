@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <iterator>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -237,8 +237,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
 }
 
 // The KV staging layout's alignments (kv_stage::Alignment), also passed to the reader and writer.
-::sparse_sdpa::kv_stage::Alignment stage_alignment() {
-    return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
+::sparse_sdpa::kv_stage::Alignment stage_alignment(const tt::tt_metal::distributed::MeshDevice& device) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    return {props.node_local_mem_alignment(), props.dram_alignment()};
 }
 
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
@@ -334,8 +335,9 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
     const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
     const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+    const auto stage_align = stage_alignment(*t.q.device());
     const auto blocks_for = [&](uint32_t stage_pages) {
-        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_alignment(), shift);
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_align, shift);
     };
     // Staging pages beside a K FIFO whose plan has this L1 footprint (0: no staging).
     const auto stage_pages_for = [&](uint64_t used) {
@@ -423,13 +425,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         }
     }
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
+    const auto stage_align = stage_alignment(*device);
     const std::vector<uint32_t> stage_ct = {
         stage_pages,
         num_cores,
         cb_stage,
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
-        stage_alignment().l1,
-        stage_alignment().dram,
+        stage_align.l1,
+        stage_align.dram,
         plan.block_shift};
 
     // ---- compile-time args ----
@@ -475,10 +478,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // stay compile-time — their dims define the program. The accessor's runtime metadata is the same on
     // every core, so it rides on the kernel's common (not per-core) runtime args.
     std::vector<uint32_t> reader_crt;
-    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.kv.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(t.q.mesh_tensor()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.kv.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.indices.buffer()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.indices.mesh_tensor()).append_to(reader_ct, reader_crt);
 
     // The writer is the lighter dataflow kernel, so it builds the three persistent compute-input tiles.
     std::vector<uint32_t> writer_ct = {H, S, vDHt, cb_out_rm, cb_scale, cb_col_identity, cb_neginf, out_elem_bytes};
@@ -504,12 +507,12 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
     std::vector<uint32_t> writer_crt;
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.kv.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct, writer_crt);
+    tt::tt_metal::TensorAccessorArgs(t.kv.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(writer_ct, writer_crt);
     tt::tt_metal::TensorAccessorArgs(d.use_attention_sink ? t.attention_sink->buffer() : nullptr)
         .append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(writer_ct, writer_crt);  // half of each Q block
+    tt::tt_metal::TensorAccessorArgs(t.q.mesh_tensor()).append_to(writer_ct, writer_crt);  // half of each Q block
 
     // packer_l1_acc has no ComputeConfigDescriptor field (this op does no L1 packer accumulation).
     [[maybe_unused]] auto [math_fidelity, math_approx, fp32_acc, packer_l1_acc, dst_full_sync] =
@@ -629,7 +632,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
     const uint32_t kv_rows = t.kv.logical_shape()[2];
     reader_desc.emplace_common_runtime_args(
-        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows});
+        {t.q.mesh_tensor(), t.kv.mesh_tensor(), t.indices.mesh_tensor(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
          t.kv.buffer(),

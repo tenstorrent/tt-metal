@@ -1021,7 +1021,7 @@ MatmulProgramConfig get_program_config(
         TT_FATAL(
             chosen.has_value(),
             "MatmulUnifiedProgramConfig: no placement of this matmul fits L1 or the unified matmul does not support it "
-            "(transposed operands, untilized output, tiles other than 32x32)");
+            "(transposed operands, untilized output, tiles other than 32x32, a B batch broadcast against A's)");
         return chosen.value();
     }
     if (attributes.program_config.has_value()) {

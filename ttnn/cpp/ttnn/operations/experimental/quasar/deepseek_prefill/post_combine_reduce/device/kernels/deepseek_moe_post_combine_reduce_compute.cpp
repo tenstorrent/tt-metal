@@ -30,6 +30,7 @@ void kernel_main() {
     DataflowBuffer dfb_indices(dfb::indices);
 #endif
     DataflowBuffer dfb_rowmajor(dfb::rowmajor);
+    DataflowBuffer dfb_output(dfb::output);
 
 #ifdef USE_DISPATCH_TABLE_SKIP
     // Wait for writer to finish pre-loading dispatch table (loaded once for all chunks)
@@ -129,7 +130,7 @@ void kernel_main() {
 
         dfb_rowmajor.push_back(total_token_tiles);
 
-        compute_kernel_lib::tilize<total_token_tiles, dfb::rowmajor, dfb::output>(1);
+        compute_kernel_lib::tilize<total_token_tiles, dfb::rowmajor, dfb::output>(dfb_rowmajor, dfb_output, 1);
     }
 
 #if defined(ARCH_QUASAR) && defined(USE_DISPATCH_TABLE_SKIP)

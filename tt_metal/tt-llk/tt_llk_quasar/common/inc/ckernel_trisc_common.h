@@ -411,6 +411,21 @@ inline constexpr bool _is_srcs_32bit_mode_(const DataFormat unpack_S_dst_format)
 }
 
 /**
+ * @brief SFPLOAD/SFPSTORE format-select code (p_sfpu::sfpmem) for a Dest tile of @p FMT.
+ *
+ * Int32 is named explicitly (sfpmem::INT32); every other format uses sfpmem::DEFAULT, which lets SFPLOAD/SFPSTORE
+ * resolve the float format at runtime from ALU_ACC_CTRL_SFPU_Fp32_enabled and the SrcB format register that the
+ * unpacker programs from formats.math. Naming Int32 explicitly matters because implied formats are unreliable under
+ * unpack-to-dest (TEN-4674). DEFAULT is only meaningful for the float and MX formats; kernels that accept
+ * other formats must static_assert their own supported set.
+ */
+template <DataFormat FMT>
+inline constexpr std::uint32_t sfpu_dest_sfpmem_mode()
+{
+    return (FMT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
+}
+
+/**
  * @brief finds and returns the larger value between two inputs
  * @note if both values are equal returns input1
  *
