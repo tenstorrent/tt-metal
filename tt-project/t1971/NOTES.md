@@ -698,3 +698,16 @@ passes AND no seed of 45-50 shows it; else a miss with playable side-by-side pai
 At 12:02 PST no fl6 row of seeds 45-50 had been read by me (pic1971's table-fl6n.md exists on disk, not opened).
 fl5p4 (j16 = job 154): the same lamp row as a row only.
 yyz2-c21u08: one ssh read at 11:59 PST gave rc=0 (device scoring open again; CPU rescores that run finish).
+
+## State 12:06 PST 12-16 (run 8042): lamp rows read (after the line above was committed in 9e3a292824c5)
+- Reader: `fasth3-cpu python_env/bin/python tt-project/t1971/lamp1971.py data/t1971/lamps/pairs-<cell>.tsv`; results
+  `data/t1971/lamps/lamp-fl6.jsonl`, `lamp-fl5p4.jsonl` (raw clips, on minus off, grey levels, frames 40-70, box x 1152-1248, y 288-384).
+- fl6 lamp row by seed 42..50: -0.89, -70.08, +24.99, +3.21, +0.54, -0.35, +0.23, -0.05, +11.31
+  (largest frame difference: -2.68 f46, -91.93 f70, +27.86 f48, +5.03 f68, -2.08 f43, -2.04 f40, +0.62 f42, -0.22 f59, +12.67 f67).
+  Seed 50 shows it (8 line) -> fl6 is a miss by the 11:55 PST line. Seed 44 reproduces task 1993's about 24.
+  Seed 43: the lamp box is 70 grey levels darker with on (off mean 183.96, on 113.88).
+- fl5p4 lamp row by seed 42..50 (row only): -2.60, +3.77, +35.66, +0.90, +0.40, -0.18, +45.18, -0.04, -0.16
+  (largest: -3.61 f49, +6.17 f64, +47.37 f40, +2.78 f64, +2.15 f42, -0.71 f42, +47.27 f42, -0.29 f51, -0.67 f54). Seeds 44 and 48 show it.
+- ssh read of yyz2-c21u08 at 11:59 PST: rc=0 (the one read of this wake). Device scoring open again.
+- Still to post: 'ROWS lcm cell fl6, nine seeds' + 'VERDICT fl6: miss' with pairs; fl5p4 lamp row; nine-seed rows of
+  st10p4, st5p4, tx10p4, fl5p4; CPU rescore lines (tx5 first); receipts o1030, o1045.
