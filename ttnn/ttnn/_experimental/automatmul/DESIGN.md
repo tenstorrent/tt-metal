@@ -8322,6 +8322,34 @@ unchanged (median 5.7 ms, max 79 ms).
     vs 6854). So the candidate is not supported as the general mechanism, and no closed form is derived from it; the
     700-1000 cycles stay open. The fixed-buddy variant (buddy chosen at injection, the K_RESP-2 form of §2.18 N14) is
     worse still (8325 / 7462).
+  - **2D_OWL1 (c0a55d9f71f, debug hook, default off: picks and prices bit-identical, 332 + 498).** The mechanism above in
+    closed form: `cost2d::out_l1_link_cycles`, every output page from its writer (program_2d's core and NoC) to its
+    shard core (output column o = c, in place (c mod Wb) x 8 + c / Wb; shard (m / mh, o / nw) on the shard grid,
+    row-major or COL_MAJOR), routed in dimension order; the max over links and ejection ports of the flits (noc::
+    wr_flits per page) paces the output phase from the first packed subblock (the DRAM output's out_door term in
+    simple_span; the writer table keeps the per-subblock issue; the bounds leave it out, so they stay bounds). The
+    shard geometry reaches the planner as `cost2d::Io::out_sg` (packed [mh, nw] tiles, the grid width, COL_MAJOR) from
+    the call's output memory config (native_matmul plan_entry -> l1s_choice -> Planner::out_sg); a grid not anchored at
+    (0, 0) gets none. No constant. Offline (the PRVB harness, pharn passes cmp4r.py's output shards; `pharn` now forces
+    the native 2D for force=2D records, so a sharded record is priced as the 2D it measured, not GATHER): QB2
+    ws_p512 in place 33.9 -> 38.4 us (measured 41.65 at 1.344 GHz), prepared 33.9 -> 34.1 (34.0 at 1.22). 547-config
+    set (551 records after the force fix): stamped -0.011 / 0.067 -> -0.009 / 0.062, solved +0.002 / 0.057 -> +0.004 /
+    0.055; 2D -0.005 / 0.062 -> -0.001 / 0.050 (solved 0.047 -> 0.043); in place (all modes) 0.079 -> 0.073. With
+    2D_RESP as well: stamped 0.062, 2D 0.050. Release picks with 2D_OWL1=1 (7 of 332; per-die 12 of 498): glx
+    bs_cm_m256 prep ibw 8 -> 16 (+1.95 % priced), glx bs_rm_m1024 inplace and prep 3/7/16 1x4 tr -> 4/6/8 1x3 pad
+    (+1.41 %), qb2 bs_cm_m1024 prep ibw 8 -> 16 (+1.46 %), qb2 bs_cm_m256 prep 2D -> GATHER, qb2 ws_p512 inplace and prep
+    1x3 pad -> 1x2 (+13.4 % / +0.6 %). Planning time unchanged (median 5.7-5.9 ms, max 80-83 ms under 12 parallel
+    runs). Device check: Galaxy 286143 (its staged tree.tar at /data/tcheda/prvb2x/w_1ab15d57b4d/ was swapped for
+    c0a55d9f71f before the job started, NOTE file there; the hooks are default off, so the earlier groups run the same
+    code) and QB2 286188 (the OWL1 group only, scripts_prvb2o).
+  - **2D_QPATH's failed move, read further (open).** tra_m128_k4096 prep (1/3/16, 11 x 4, ra 1, 3 slots), at 1.35 GHz:
+    1x3 pad tb 2823 cycles a block, 1x1 2965 (8 blocks: 1x3 ahead by 1136 in compute), but the model has 1x3 waiting
+    on in1 (exp1 674 cycles; rd1 2832 = rd1_own: the issue of 48 requests 1710 + 1122) and a longer tail (span - C_last
+    924 vs 437), so it prices 1x1 25 cycles cheaper; the device has 1x3 pad 127 cycles faster. The implied prepared
+    read of this pair is 649 cycles a block (implied_0.json), far below rd1_own 2832: the in1 sender's own issue path
+    looks over-priced for small-pcn read-ahead blocks (the issue of block k + 1 overlaps block k's barrier under
+    AMM_IN1_EARLY), and QPATH's q1 0.875 adds to the same term. Next: zone the R_ISS / R_BAR of this config (the
+    prvb2_zones.py patch applies unchanged) and price the overlapped issue; QPATH is retried on top of it.
 
 ## 3. Rejected or removed: do not retry
 
@@ -10218,6 +10246,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   **Update (PRVB, §2.45):** derived behind 2D_QPATH=1 (Q = NIU_Q 20 + (DOOR_RD 8 + 16 hops) / senders per door, min
   over a sender's doors): 3 release picks, 2D rms 0.0620 -> 0.0616, but the pairs worsen (0.0558 -> 0.0590); most paths
   give Q > 48, so the 24 sensitivity was a refit. Held off until its moves are measured.
+  **Update (PRVB2, §2.45):** QB2 286144: tra_m128_k4096 prep 1x3 pad -> 1x1 measured +0.41 % (fails). A near-tie
+  flip carried by the in1 sender's own issue price (rd1_own 2832 vs an implied read of 649 a block), not by Q: that
+  term first, then QPATH again.
+- **PRVB2-1 (§2.45): L1-sharded output writes.** The untransposed in-place gap (QB2 ws_p512 41.65 vs 34.0 us) is the
+  output phase: writes 22.3k vs 9.6k cycles (zones, 286144), busiest write link 14784 vs 7392 flits. Priced behind
+  2D_OWL1 (stamped 2D rms 0.062 -> 0.050); lands when 286143 / 286188 measure its 7 pick moves new <= old and <= tt.
+  Left: both write phases sit 1.3-1.5 x above their busiest link (the merge loss class of the transposed read), and
+  compute's last block starts ~4.4k cycles later in place (C_WAIT0, an in0 delay).
+- **PRVB2-2, kernel item for krn: the in-place writer's shard scatter.** With AMM_OUT_PERM_WB the computed column c =
+  b Wb + j is output column b + 8 j, so a writer's pcn consecutive computed columns land on pcn different shards of a
+  width-sharded output (ws_p512: each 1x3 subblock on 3 of the 8 shard cores, a writer's 6 columns on 6), and the row-0
+  links carry nearly every writer's pages: 14784 flits on the busiest link vs 7392 for the same output written
+  unpermuted, 22.3k vs 9.6k cycles of write phase, 41.65 vs 34.0 us end to end on QB2 (Galaxy: 52.4k vs 40.9k cycles,
+  hidden in time by its clock). Choosing the writer-to-column map so that each writer's columns (or at least each
+  subblock) map to one shard core (e.g. assign computed columns to cores so that a core's pcn columns share j, i.e.
+  read the same within-bank offset from pcn banks instead of pcn offsets from one bank, or permute the shard
+  assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
+  (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
 
 ## 5. Contradictions between sources (latest state)
 
