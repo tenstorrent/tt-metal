@@ -409,8 +409,10 @@ uint64_t BankManager::allocate_buffer(
     std::vector<std::pair<DeviceAddr, DeviceAddr>> available_ranges = this->compute_available_addresses(
         allocator_id, size_per_bank, address_limit, additional_occupied_ranges, scoped_dependent_allocators);
 
-    // Addresses should already be aligned to alignment_bytes_
-    std::optional<DeviceAddr> chosen = allocator::first_fit(available_ranges, size_per_bank, bottom_up);
+    // To avoid overlapping the next buffer, the window must fit the size allocate_at_address reserves. That size can
+    // exceed the requested one, because allocate_at_address rounds it up to the allocator's minimum allocation size.
+    const DeviceAddr reserved_size_per_bank = alloc->allocation_size(size_per_bank);
+    std::optional<DeviceAddr> chosen = allocator::first_fit(available_ranges, reserved_size_per_bank, bottom_up);
 
     if (!chosen.has_value()) {
         auto mem_stats = alloc->get_statistics();
