@@ -19,6 +19,7 @@
 #include "fabric_builder_context.hpp"
 #include "fabric_context.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -193,9 +194,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
 bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
 
 const FabricContext& inter_domain_fabric(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
-    const auto& fabric = tt::tt_metal::MetalContext::instance(mesh_device.impl().get_context_id())
-                             .get_control_plane()
-                             .get_fabric_context();
+    const auto& fabric = mesh_device.impl().metal_env().get_control_plane().get_fabric_context();
     require_inter_domain(fabric);
     return fabric;
 }
@@ -232,11 +231,8 @@ size_t exit_entry_offset(size_t entry, size_t field) {
 
 std::vector<InterDomainPort> get_inter_domain_ports(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
     const auto context = mesh_device.impl().get_context_id();
-    auto ports = tt::tt_metal::MetalContext::instance(context)
-                     .get_control_plane()
-                     .get_fabric_context()
-                     .get_builder_context()
-                     .get_inter_domain_ports();
+    const auto& fabric = mesh_device.impl().metal_env().get_control_plane().get_fabric_context();
+    auto ports = fabric.get_builder_context().get_inter_domain_ports();
     for (auto& port : ports) {
         port.context = context.get();
     }
@@ -433,7 +429,8 @@ void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDom
         port.eth_chan,
         port.node.chip_id,
         *port.node.mesh_id);
-    const uint32_t action = 1u << fabric.get_control_plane().routing_direction_to_eth_direction(port.direction);
+    const uint32_t action =
+        Routing2DCodec::action_bit(fabric.get_control_plane().routing_direction_to_eth_direction(port.direction));
     const uint32_t exit = inter_domain_exit_word(*port.node.mesh_id, port.node.chip_id, action);
     const uint32_t domain = c.peer_domain_id;
 

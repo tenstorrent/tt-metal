@@ -1150,7 +1150,8 @@ protected:
                     .processor = DataMovementProcessor::RISCV_0,
                     .noc = NOC::RISCV_0_default,
                     .defines = {{"FABRIC_2D", "1"}}});
-            const uint32_t action = 1u << control_plane.routing_direction_to_eth_direction(it->direction);
+            const uint32_t action =
+                Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(it->direction));
             std::vector<uint32_t> args = {
                 base + kRelaySrcOffset,
                 base + kHeaderOffset,
@@ -1286,7 +1287,7 @@ protected:
                 const uint32_t exit_word = inter_domain_exit_word(
                     *exit.mesh_id,
                     exit.chip_id,
-                    1u << control_plane.routing_direction_to_eth_direction(port.direction));
+                    Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction)));
                 auto add = [&](std::tuple<uint64_t, uint32_t, uint32_t> channel,
                                uint64_t asic,
                                uint64_t to_asic,
@@ -1538,7 +1539,7 @@ private:
                 .mesh = *port.node.mesh_id,
                 .chip = port.node.chip_id,
                 .plane = port.plane,
-                .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+                .action = Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction))});
             ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
 
