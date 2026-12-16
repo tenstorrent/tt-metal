@@ -1130,15 +1130,21 @@ def test_assign_canonical_stream_padding_dtype_and_partial_failure(monkeypatch, 
     assert np.array_equal(v_placed.reshape(8, 4), full_v)
 
 
-def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(expect_error):
-    # F16 bit-test accepts finite extremes (including big-endian and strided views) and rejects NaN/+Inf/-Inf.
+def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(monkeypatch, expect_error):
+    # F16 bit-test accepts finite extremes (including big-endian, 1-D/2-D/4-D strided views) and rejects NaN/+Inf/-Inf.
     finite = np.array([-65504.0, -6.1035e-5, -0.0, 0.0, 1.5, 65504.0], dtype=np.float16)
     canonical_module._check_assign_dtype("w", finite, "BF16")
     canonical_module._check_assign_dtype("w", finite, "F32")
     canonical_module._check_assign_dtype("w", finite.astype(">f2"), "BF16")
-    strided = np.arange(64, dtype=np.float16).reshape(8, 8).T[:, ::2]
-    assert not strided.flags.c_contiguous
-    canonical_module._check_assign_dtype("w", strided, "BF16")
+    strided_2d = np.arange(64, dtype=np.float16).reshape(8, 8).T[:, ::2]
+    assert not strided_2d.flags.c_contiguous and not strided_2d.flags.f_contiguous
+    canonical_module._check_assign_dtype("w", strided_2d, "BF16")
+    strided_1d = np.arange(16, dtype=np.float16)[::2]
+    assert not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
+    canonical_module._check_assign_dtype("w", strided_1d, "BF16")
+    strided_4d = np.arange(64, dtype=np.float16).reshape(1, 1, 8, 8)[:, :, :, ::2]
+    assert not strided_4d.flags.c_contiguous and not strided_4d.flags.f_contiguous
+    canonical_module._check_assign_dtype("w", strided_4d, "BF16")
 
     # Crosses the 1M-element chunk boundary cleanly.
     big = np.zeros(canonical_module._F16_FINITE_BLOCK + 17, dtype=np.float16)
@@ -1147,15 +1153,47 @@ def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(expect_error)
     with expect_error(CheckpointError, "non-finite"):
         canonical_module._check_assign_dtype("w", big, "BF16")
 
+    # Exercise multi-chunk bounded stepping on truly non-contiguous 1-D, 2-D, and 4-D (1, 1, R, C) views.
+    monkeypatch.setattr(canonical_module, "_F16_FINITE_BLOCK", 4)
     for bad_val in (np.nan, np.inf, -np.inf):
         for dt in (np.float16, ">f2"):
             arr = np.array([1.0, bad_val, 2.0], dtype=dt)
             with expect_error(CheckpointError, "non-finite"):
                 canonical_module._check_assign_dtype("w", arr, "BF16")
-        bad_strided = np.zeros((4, 4), dtype=np.float16)
-        bad_strided[2, 3] = np.float16(bad_val)
+            b1 = np.zeros(12, dtype=dt)
+            b1[10] = np.float16(bad_val)
+            v1 = b1[::2]
+            assert not v1.flags.c_contiguous and not v1.flags.f_contiguous
+            with expect_error(CheckpointError, "non-finite"):
+                canonical_module._check_assign_dtype("w", v1, "BF16")
+        b2 = np.zeros((6, 6), dtype=np.float16)
+        b2[4, 4] = np.float16(bad_val)
+        v2 = b2[::2, ::2]
+        assert not v2.flags.c_contiguous and not v2.flags.f_contiguous
         with expect_error(CheckpointError, "non-finite"):
-            canonical_module._check_assign_dtype("w", bad_strided.T, "BF16")
+            canonical_module._check_assign_dtype("w", v2, "BF16")
+        b4 = np.zeros((1, 1, 6, 6), dtype=np.float16)
+        b4[0, 0, 4, 4] = np.float16(bad_val)
+        v4 = b4[:, :, :, ::2]
+        assert not v4.flags.c_contiguous and not v4.flags.f_contiguous
+        with expect_error(CheckpointError, "non-finite"):
+            canonical_module._check_assign_dtype("w", v4, "BF16")
+
+    # _update_array_crc matches contiguous CRC32 on non-contiguous 1-D/2-D/4-D (f32/bf16), empty, object, non-ASCII.
+    for raw_arr in (
+        np.arange(16, dtype=np.float32)[::2],
+        np.arange(16, dtype=np.float32).astype(ml_dtypes.bfloat16)[::2],
+        np.arange(36, dtype=np.float32).reshape(6, 6)[::2, ::2],
+        np.arange(36, dtype=np.float32).astype(ml_dtypes.bfloat16).reshape(1, 1, 6, 6)[:, :, :, ::2],
+        np.arange(36, dtype=np.float32).reshape(1, 1, 6, 6).swapaxes(2, 3),
+    ):
+        assert canonical_module._update_array_crc(0, "w", raw_arr) == canonical_module._update_array_crc(
+            0, "w", np.ascontiguousarray(raw_arr)
+        )
+    assert isinstance(canonical_module._update_array_crc(0, "empty", np.empty((0, 4), dtype=np.float32)), int)
+    assert isinstance(canonical_module._update_array_crc(0, "obj", np.empty((2, 2), dtype=object)), int)
+    non_ascii_dt = np.dtype([("α", np.float32)])
+    assert isinstance(canonical_module._update_array_crc(0, "u", np.zeros((2,), dtype=non_ascii_dt)), int)
 
     with expect_error(dcp.DtypeMismatchError, "my_op supports"):
         canonical_module._check_assign_dtype("w", finite, "F16", op_name="my_op")
@@ -1166,8 +1204,13 @@ def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(expect_error)
     assert got_stacked.shape == (2, 1, 3, 4) and np.array_equal(got_stacked[:, 0], stacked)
 
     short_4d = np.ones((1, 1, 6, 4), dtype=np.float32)
-    padded_4d = canonical_module._reshape_canonical_array("p", short_4d, (1, 1, 8, 4), allow_row_padding=True)
-    assert padded_4d.shape == (1, 1, 8, 4) and np.all(padded_4d[:, :, :6] == 1.0) and np.all(padded_4d[:, :, 6:] == 0.0)
+    padded_4d = canonical_module._reshape_canonical_array(
+        "p", short_4d, (1, 1, 8, 4), allow_row_padding=True, dtype=ml_dtypes.bfloat16
+    )
+    assert padded_4d.shape == (1, 1, 8, 4) and padded_4d.dtype == np.dtype(ml_dtypes.bfloat16)
+    assert np.all(padded_4d[:, :, :6].astype(np.float32) == 1.0) and np.all(
+        padded_4d[:, :, 6:].astype(np.float32) == 0.0
+    )
 
     # Higher-rank arrays must NOT bypass rank checks even with allow_row_padding=True.
     with expect_error(dcp.ShapeMismatchError, "canonical"):
@@ -1271,16 +1314,44 @@ def test_assign_canonical_stream_contract_guards_attribution_and_memory(monkeypa
     # Plan / wording / agreement / roles validation fail BEFORE resharding.
     with expect_error(TypeError, "iterable of parameter names"):
         dcp.CanonicalAssignPlan(target_names="w", stream=lambda: ())
+    with expect_error(TypeError, "iterable of parameter names"):
+        dcp.CanonicalAssignPlan(target_names=memoryview(b""), stream=lambda: ())
+    with expect_error(TypeError, "ordered iterable"):
+        dcp.CanonicalAssignPlan(target_names={"w"}, stream=lambda: ())
     with expect_error(ValueError, "duplicate name"):
         dcp.CanonicalAssignPlan(target_names=("w", "w"), stream=lambda: ())
     with expect_error(TypeError, "iterable of parameter names"):
         dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: (), allow_row_padding={"w": False})
+    with expect_error(TypeError, "iterable of parameter names"):
+        dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: (), allow_row_padding=memoryview(b""))
     with expect_error(TypeError, "RankAgreement or None"):
         dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: (), agreement=("bad", 1, 1))
     with expect_error(ValueError, "non-empty"):
         dcp.AssignWording(op="   ")
     with expect_error(ValueError, "non-empty"):
         dcp.RankAgreement(what="", state=1)
+
+    # op_name and wording are mutually exclusive, and invalid wording / empty op_name fail before resharding.
+    with expect_error(ValueError, "either op_name or wording"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+            op_name="custom",
+            wording=dcp.AssignWording(op="other"),
+        )
+    with expect_error(TypeError, "AssignWording or None"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+            wording="bad",
+        )
+    with expect_error(ValueError, "non-empty"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+            op_name="   ",
+        )
+    assert reshards[0] == 0
 
     # Non-JSON-serializable agreement state fails even on single-process runs before resharding.
     with expect_error(TypeError, "JSON serializable"):
@@ -1292,19 +1363,26 @@ def test_assign_canonical_stream_contract_guards_attribution_and_memory(monkeypa
         )
     assert reshards[0] == 0
 
-    # roles validation: None matches params+buffers; optimizer_state and Mapping are refused.
+    # roles validation: None matches params+buffers; optimizer_state, empty, str, memoryview, Mapping are refused.
     with expect_error(ValueError, "roles elements"):
         dcp.assign_canonical_stream(
             object(),
             lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
             roles=("optimizer_state",),
         )
-    with expect_error(TypeError, "iterable of model role names"):
+    with expect_error(ValueError, "non-empty or None"):
         dcp.assign_canonical_stream(
             object(),
             lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
-            roles={"param": 1},
+            roles=(),
         )
+    for bad_roles in ({"param": 1}, "param", memoryview(b"")):
+        with expect_error(TypeError, "iterable of model role names"):
+            dcp.assign_canonical_stream(
+                object(),
+                lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                roles=bad_roles,
+            )
     assert reshards[0] == 0
     got_all_roles = dcp.assign_canonical_stream(
         object(),
@@ -1312,6 +1390,21 @@ def test_assign_canonical_stream_contract_guards_attribution_and_memory(monkeypa
         roles=None,
     )
     assert got_all_roles == ("w", "buf")
+
+    # Yielding an undeclared tied alias or non-str key is refused uniformly on single-rank (matching multi-rank).
+    with expect_error(dcp.UnexpectedKeyError, "not declared in target_names"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w_alias", arr)]),
+        )
+    with expect_error(dcp.UnexpectedKeyError, "not declared in target_names"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [(123, arr)]),
+        )
+    # assign_canonical preserves UnexpectedKeyError for empty-string keys (not generic CheckpointError).
+    with expect_error(dcp.UnexpectedKeyError, r"no parameters named \[''\]"):
+        dcp.assign_canonical(object(), {"": arr})
 
     # prepare wrong return type, tied duplicates, unknown targets/allow_row_padding, and validate_model order.
     with expect_error(TypeError, "must return a CanonicalAssignPlan"):
@@ -1466,9 +1559,10 @@ def test_assign_canonical_stream_ranks_validation_and_multirank_coordination(mon
         ("0", TypeError, "sequence of rank ints"),
         (memoryview(b"\x00"), TypeError, "sequence of rank ints"),
         ([True], TypeError, "not bool"),
+        (["0"], TypeError, "elements must be int"),
         ([], ValueError, "non-empty"),
         ([1], ValueError, "out of range"),
-        ([0, 0], ValueError, "out of range|strictly ascending"),
+        ([0, 0], ValueError, "strictly ascending"),
     ):
         with expect_error(err_cls, msg):
             dcp.assign_canonical_stream(
@@ -1476,6 +1570,109 @@ def test_assign_canonical_stream_ranks_validation_and_multirank_coordination(mon
                 lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
                 ranks=bad_ranks,
             )
+
+    # Multi-rank ranks= checks: all ranks=[0, 1] succeeds, calling rank absent fails as CheckpointError,
+    # 3-rank partial subset [0, 1] fails as CheckpointError, assign_canonical(..., ranks=) works & wraps errors,
+    # and ranks=[0] refuses a shared mesh before FSDP resharding or a broken base transport.
+    def all_ranks_ok(group, _fake):
+        tls.group = group
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
+            ranks=[0, 1],
+        )
+
+    res, err = _run_ranks(2, all_ranks_ok)
+    assert err == {} and res == {0: ("stage0/w",), 1: ()}, (res, err)
+
+    def rank_absent_and_assign_canonical_ranks(group, _fake):
+        tls.group = group
+        if group.rank == 0:
+            dcp.assign_canonical(object(), {"stage0/w": arr0}, ranks=[0])
+            return "ok"
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
+            ranks=[0],
+        )
+
+    res, err = _run_ranks(2, rank_absent_and_assign_canonical_ranks)
+    assert res == {0: "ok"} and isinstance(err[1], CheckpointError) and "calling rank 1 is not in ranks" in str(err[1])
+
+    def partial_subset_3ranks(group, _fake):
+        tls.group = group
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
+            ranks=[0, 1],
+        )
+
+    _, err = _run_ranks(3, partial_subset_3ranks)
+    assert set(err) == {0, 1, 2} and all(isinstance(e, CheckpointError) for e in err.values()), err
+
+    # Shared mesh refusal + broken base transport refusal on ranks=[0].
+    reshards_sub = [0]
+    monkeypatch.setattr(
+        canonical_module, "reshard_fsdp_modules", lambda _m: (reshards_sub.__setitem__(0, reshards_sub[0] + 1), [])[1]
+    )
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
+    fake_shared_t = SimpleNamespace(broken=None, rank=0, size=2, world_rank=0)
+    tls.group = canonical_module.Group(fake_shared_t)
+    with expect_error(CheckpointError, "holds only part of this process's mesh"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
+            ranks=[0],
+        )
+    assert reshards_sub[0] == 0
+    fake_shared_t.broken = "prior peer failure"
+    with expect_error(dcp.CheckpointFatalError, "prior peer failure"):
+        dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", arr0)]),
+            ranks=[0],
+        )
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda _m: [])
+
+    # Multi-rank unknown_pad raises CheckpointError (consistent with documented multi-rank contract),
+    # and allow_row_padding order differs across ranks without triggering false disagreement.
+    def multirank_unknown_pad(group, _fake):
+        tls.group = group
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(
+                target_names=("stage0/w",), allow_row_padding=("typo_pad",), stream=lambda: [("stage0/w", arr0)]
+            ),
+        )
+
+    _, err = _run_ranks(2, multirank_unknown_pad)
+    assert set(err) == {0, 1} and all(isinstance(e, CheckpointError) for e in err.values()), err
+
+    def multirank_pad_order_invariant(group, _fake):
+        tls.group = group
+        pad_order = ("stage0/w", "stage1/w") if group.rank == 0 else ("stage1/w", "stage0/w")
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(
+                target_names=("stage0/w", "stage1/w"),
+                allow_row_padding=pad_order,
+                stream=lambda: [("stage0/w", arr0), ("stage1/w", arr0)],
+            ),
+        )
+
+    res, err = _run_ranks(2, multirank_pad_order_invariant)
+    assert err == {} and res == {0: ("stage0/w",), 1: ("stage1/w",)}, (res, err)
+
+    def multirank_non_str_stream_key(group, _fake):
+        tls.group = group
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [(123, arr0)]),
+        )
+
+    _, err = _run_ranks(2, multirank_non_str_stream_key)
+    assert set(err) == {0, 1} and all(isinstance(e, dcp.UnexpectedKeyError) for e in err.values()), err
 
     # 2-rank pipeline: 0-work rank (rank 1 holds only stage1/w) still enters placing phase & verifies content CRC.
     def pipeline_ok(group, _fake):

@@ -65,9 +65,12 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
     return validated
 
 
+_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
+
+
 def _validate_param_name_collection(names: Any, *, source: str) -> tuple[str, ...]:
     """Validate *names* as a non-mapping iterable of non-empty ``str`` parameter names."""
-    if isinstance(names, Mapping):
+    if isinstance(names, _NON_SEQ_ITERABLES):
         raise TypeError(f"{source} must be an iterable of parameter names, not {type(names).__name__}")
     return validate_str_iterable(names, source=source, item_desc="parameter names")
 
@@ -117,8 +120,8 @@ class HfSpec(FormatSpec):
     """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
 
     Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
-    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns writing the safetensors
-    directory.
+    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns reading and writing safetensors
+    directories.
     """
 
     patch_hf_config: ConfigPatcher | None = None
@@ -142,7 +145,7 @@ class HfSpec(FormatSpec):
         if self.canonical_name is not None and not callable(self.canonical_name):
             raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
         object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
-        if isinstance(self.ignored_key_suffixes, Mapping):
+        if isinstance(self.ignored_key_suffixes, _NON_SEQ_ITERABLES):
             raise TypeError(
                 f"HfSpec.ignored_key_suffixes must be an iterable of suffix strings, not "
                 f"{type(self.ignored_key_suffixes).__name__}"
@@ -155,7 +158,7 @@ class HfSpec(FormatSpec):
             ),
         )
         if self.tied_embeddings is not None:
-            if isinstance(self.tied_embeddings, (str, bytes, bytearray)) or not isinstance(
+            if isinstance(self.tied_embeddings, (str, bytes, bytearray, memoryview)) or not isinstance(
                 self.tied_embeddings, Sequence
             ):
                 raise TypeError(
