@@ -737,7 +737,7 @@ def test_a_group_makes_its_own_communicator_once(monkeypatch):
     assert (whole.rank, whole.size, whole.world_rank) == (1, 3, 5)
     pair = _coordinator.current_group([1, 2]).transport
     assert (pair.rank, pair.size, pair.world_rank) == (0, 2, 5)
-    pair_made = ([1, 2], _coordinator._SUBCONTEXT_TAG)
+    pair_made = ([1, 2], "ttml.dcp")
     assert made == ["duplicate", pair_made], "one communicator per group, made once"
     group = _coordinator.current_group([1])
     assert isinstance(group.transport, LoopbackTransport) and (group.rank, group.size, group.world_rank) == (0, 1, 5)
@@ -764,7 +764,7 @@ def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkey
             CheckpointFatalError, r"^an exchange between the ranks already failed in this process \(rank 0 \(ranks"
         ):
             _coordinator.current_group(ranks)
-    assert made == [([1, 2], _coordinator._SUBCONTEXT_TAG)], "no communicator was made after the failure"
+    assert made == [([1, 2], "ttml.dcp")], "no communicator was made after the failure"
 
 
 def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
@@ -1294,11 +1294,11 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
     """With ranks=, save and load check that the listed ranks hold their meshes whole before any device work: four
     listed ranks of a context of five, each holding one device of an eight-device mesh, are refused on every rank by
-    both, before any rank reshards its FSDP modules or writes anything."""
+    both, before any rank reshards its FSDP modules or writes anything. Both make their group from the ranks= passed."""
     this = threading.local()
-    resharded = []
+    resharded, asked = [], []
     for module in (_save, _load):
-        monkeypatch.setattr(module, "current_group", lambda ranks=None: this.group)
+        monkeypatch.setattr(module, "current_group", lambda ranks=None: asked.append(ranks) or this.group)
         monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model, m=module: resharded.append(m.__name__) or [])
         monkeypatch.setattr(module, "mesh_holding", lambda: (0, 8, 1))
     target = str(tmp_path / "step_0000001")
@@ -1320,3 +1320,4 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
         for message in refused:
             assert message.startswith("the listed ranks hold only part of their meshes (mesh 0: 4 of its 8 devices)")
     assert resharded == [] and not os.path.exists(target)
+    assert asked == [[1, 2, 3, 4]] * 8, "save and load pass ranks= on to current_group, on every rank"
