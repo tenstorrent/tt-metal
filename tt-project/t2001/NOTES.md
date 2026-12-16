@@ -122,3 +122,19 @@ out/fl/; a row or INDEX line off: fix arms.tsv or the file it names), then run f
 Left for the follow-up the hand-off names: word error of g and h (deliver2001.py without READ2001_LOCAL once
 yyz2-c31u02 answers, after 22:30 PST), and removing /mnt/raid/smarton/fasth3-c21u08/t2001/ and
 /mnt/raid/smarton/fasth3-t1735/t2001/ on the far boxes.
+
+## State of 15:06 PST 12-16 (run 8127): the set is complete, task done
+
+- Flash (arm h): blx04 gave chain4 its turn at 14:56 PST, broker job 213 (completed, 100 s on the device, clip written 15:00 PST).
+  The route to yyz2-c21u08 came back about 14:58 PST and its broker was free and not held, but nothing was sent there (the
+  update's rule: a turn on blx04 is kept, nothing is sent twice).
+- Words of Console (g) and Flash (h) read on yyz2-c31u02 at 15:02 PST by `deliver2001.py` without READ2001_LOCAL:
+  g word error 0.071 (15 words heard, "something" twice), h 0.000 (14 words, mean word probability 0.882).
+- ROWS.txt and INDEX.txt in /home/smarton/relayer-momo/mallow/ rewritten 15:05 PST with all eight arms; rows note and the
+  receipts of o1078 and o1079 posted by finish2001.py.
+- Lane job fix kept for a later use of the lane: run2001c.sh links `models` into the job's cwd (jobs 309 and 311 failed on
+  `Kernel file models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist`: kernel sources are looked up from the cwd first).
+  Not run on the device.
+- Far-box folders removed 15:05 PST: /mnt/raid/smarton/fasth3-c21u08/t2001/ (yyz2-c21u08) and /mnt/raid/smarton/fasth3-t1735/t2001/
+  (yyz2-c31u02); their small logs are in /home/smarton/fasth3/data/t2001/c21/far/. Box-hours booked for jobs 213, 309 and 311.
+- Next step: none.

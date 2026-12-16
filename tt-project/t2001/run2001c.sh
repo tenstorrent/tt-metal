@@ -53,6 +53,7 @@ for st in "$@"; do
     || refuse "$st: leaf $(leaf $m) is not in $LEAFS and building it (62 GiB) from $F0 G free goes under the $LINE G line"
 done
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || refuse "cwd holds a tree"
+ln -sfn $W/models $Q/cwd/models || refuse "no models link in cwd"  # kernel sources (models/tt_dit/layers/kernels/*.cpp) are looked up from the cwd: job 309 failed without it
 source $PYBIN/activate
 source $Q/job/unset.inc
 export HOME=$T/home TT_METAL_CACHE=$T/cache/jit  # the lane's kernel cache, as the lane's other jobs
