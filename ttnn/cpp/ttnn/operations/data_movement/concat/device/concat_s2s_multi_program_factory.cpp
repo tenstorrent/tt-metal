@@ -129,10 +129,11 @@ ttnn::device_operation::ProgramArtifacts ConcatS2SMultiProgramFactory::create_pr
             });
         page_size = find_greatest_common_page_size(all_stick_sizes, alignment);
         // find_greatest_common_page_size aligns each row up first, so an unaligned row can get a page longer than
-        // the row itself, which the reader would read past.
+        // the row itself. A height concat copies whole rows, and the page's tail lies in the row's alignment padding;
+        // a width concat would insert that padding as columns.
         for (const uint32_t stick_size : all_stick_sizes) {
             TT_FATAL(
-                stick_size % page_size == 0,
+                height_concat || stick_size % page_size == 0,
                 "Sharded RM concat: a shard row of {} bytes is not a multiple of the {}-byte page; shard rows must be "
                 "{}-byte aligned.",
                 stick_size,
