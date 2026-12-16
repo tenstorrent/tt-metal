@@ -69,6 +69,13 @@ ARMS = {
     "pb": (7, _lcm(4, 3), 90),
     "sa": (5, _lcm(3, 2), 90),
     "sb": (5, _lcm(3, 2), 90),
+    # the landing head's default path, unpatched: d = as served by default, o = MINIMAX_H3_REFINE_SOUND=off (the head before)
+    "fd": (4, RECIPE, 90),
+    "fo": (4, {**RECIPE, K + "REFINE_SOUND": "off"}, 90),
+    "wd": (11, _lcm(8, 3), 90),
+    "wo": (11, {**_lcm(8, 3), K + "REFINE_SOUND": "off"}, 90),
+    "pd": (7, _lcm(4, 3), 90),
+    "po": (7, {**_lcm(4, 3), K + "REFINE_SOUND": "off"}, 90),
 }
 ARM_KEYS = sorted({k for _, env, _ in ARMS.values() for k in env})
 # task 1940's device job a1 on yyz2-c21u08 (index.json of base-s42-f243-ja1-c1): what the authors' run was fed

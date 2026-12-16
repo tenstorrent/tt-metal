@@ -23,3 +23,9 @@ Next: when chain3 rc exists read out/v1t rows (rows.jsonl, done-*.json, audio-*.
 - Picture: video stream md5 identical a vs b for ALL five recipes (ffmpeg -map 0:v -c copy -f md5). a2 == a (sound peaks equal: arm a reproduces).
 - Seconds (plan_clip_s, host load 29-41 on blx04, aiclk 1350): momo a(cold first) 35.2, b 6.8, a2 6.6; hedge a 7.4, b 6.8; wa/wb 20.1/19.6; pa/pb 16.6/16.3; sa/sb 11.5/11.2. Device work in a and b is identical (the refine copy is computed in both), b is never consistently slower; the 0.2 s momo a2->b gap has the opposite sign on hedge (a 7.4 > b 6.8).
 - Read: read1990.sh detached as t1990-read1 (rc runs/8015/t1990-read1.rc); output /home/smarton/fasth3/data/t1981/reads/t1990-r1/ (read.jsonl, pairs/). Next: tab1981.py on read.jsonl, apply lines, then land ErosMax fast first (table entry (3,4,1,'euler') for EROS_MAX_V1_TURBO weights key, check key in _tile_overlap_weights), own commit on ttp/t1990-land.
+
+## 12-16 11:25 PST: job D (default path on the landing head)
+- Landing branch ttp/t1990-land, head 5b222417095b (3 recipe commits: ErosMax fast 3+1 euler, web 8+3 lcm, picker 4+3 lcm), 407 CPU tests pass. Build key 91b739f8f40b.
+- Kit: drive1990.py arms fd/fo/wd/wo/pd/po (d = default path, o = MINIMAX_H3_REFINE_SOUND=off), run1990d.sh, chain1990d.sh, env1990d.yaml (copies in data/t1990/job/).
+- Chain launched detached (t1990-chainD); blx04 refused twice (one other FastH3 job there), it retries every 30 s and adopts the job id from data/t1990/D.state. Result: data/t1990/out/v1t.
+- Next: read md5 of the video stream (d vs o vs job 137 b), the audio reader (d like b, o like a), seconds both ways; then ttp checks --target origin/ltx-rt, review, ttp push per recipe, landed notes, sulphur notes, 'ROWS second-pass sound, recipes' by 14:00 PST, result.json.
