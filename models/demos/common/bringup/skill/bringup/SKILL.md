@@ -472,6 +472,16 @@ calls, not on every call of every chunk. DeepSeek-V4.1 GL.3, 2026-12-16: a layer
 64 chunks on the device layer by layer, with a block-top-k verification and an 8192 x 512 readback on every call;
 the one-chunk form (golden state at 516,096 + the last chunk) checks the same long-history paths in seconds.
 
+**Invoke the `test-reviewer` agent** (agents/test-reviewer.md; owner 2026-12-16: "make a test reviewer agent, the
+bringup skill should instruct you to invoke it when needed"), read-only, from your session (Agent tool,
+`subagent_type: test-reviewer`):
+- before a test an agent added or changed runs in a gate (at the task's first gate check, or when you see the new
+  test file in the tree: pause the gate if needed);
+- when you write or change a gate's unit list in tasks.yaml (a new task, a standard gate, a standing unit);
+- when a gate or a test takes far longer than its question needs (the owner asks "why is this taking so long").
+Brief it with the task id, the test paths / diff, the change the gate is for and any measured times. Act on its
+SLIM / CUT lines: a note or a fix task for the agent, or the gate edited by you. Tell the owner the cuts in one line.
+
 Standing test-cost rules (owner, 2026-12-16):
 - A long-history golden check is one chunk at the position: the golden's state before the last chunk loaded into the
   device caches, the last chunk run, compared. The full on-device history build runs only when the question is the

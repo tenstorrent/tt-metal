@@ -671,3 +671,76 @@ RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_
 - 09:14 GL.2 PASS -> 53290e71343: 512k layer 0-2 golden, native 8044 s / official 8030 s concurrent (2.23 h), 4.3 + 2.7 GB; drift set, mirror synced. GL.3 (device vs golden) started. LONG_GOLDENS.md corrected (thresholds per path; costs measured vs estimated) after the owner's Mac review.
 - 09:3x owner decisions on the 4x2k plan: build after GL.3 only; 8 passes (each request its own margin); rest as proposed. Queued GL.4 (build; gate CPU-only smoke + collect). The 8 passes run on bgdepyc01 by the owner; the packed device test (GL.5) is queued once the goldens are back. Resume --until GL.4 after GL.3 lands.
 - 09:4x owner: queue the 4x2k build only once the 1x8k 512k check is verified: GL.4 removed from tasks.yaml, held at /scratch/dnijemcevic/handoff_20261216_ix6/GL.4_held_task.yaml (and in commit a3513ac038f); re-add after GL.3 PASS.
+
+## HAND-OFF 2026-12-16 ~10:00 UTC (context full; continue with /bringup "report on deepseek_v41_flash_d_p galaxy_8x4")
+Node bh-glx-110-c10u02, repo ~/repos/tt-metal, branch dnijemcevic/model_bringup. Owner pushes are OK when asked; the
+remote was 7b10bb24cb9 at hand-off, local ahead (ledger / skill / framework commits).
+- RUNNING: orchestrator tmux 'orch', `resume --until GL.4`.
+  - GL.5 (agent, since 09:55): slim the long-history tests. test_long_golden_l02.py becomes the one-chunk form (the
+    golden's state at 516096 loaded, the last 8192 chunk run, compared; the 64-chunk build kept as LG_BUILD=full, off).
+    test_long_paths_consistency.py becomes shipped vs ONE forced side per position. Gate: both tests on one load.
+  - GL.4 (queued after GL.5; the owner OKed it now that GL.3 passed): build the packed 4x2k 512k golden check, layers
+    0-2. Four rungs s524288_c2048_l02_r0..r3 with text_offset 0 / 131072 / 262144 / 393216; generate_golden
+    text_offset; results/GL.4_golden.sh for bgdepyc01 (2 x EPYC 7543, NUMA 0-31,64-95 / 32-63,96-127, 251 GB):
+    8 passes (native + official per request, each request its own margin), 4 at a time, 16 threads each,
+    numactl-pinned, smoke mode first, env path overrides. Packed device test test_long_golden_packed_l02.py in the
+    ONE-CHUNK form (each request's golden state in its slot, one 4x2k chunk, shipped thresholds asserted: engine +
+    packed block top-k). Gate: CPU smoke + collect. Then the OWNER runs the 8 passes on bgdepyc01 from his Mac,
+    copies the goldens back; the packed device check is queued after that.
+- DONE today (all committed):
+  - IX.7 1d4142369d6: the indexer score's blocked gate MAC as the only path (exact, -2 % a call at 1M, ~-0.3 ms a
+    chunk).
+  - GL.1 a1f2fef3105 / 30c7a3a1a39: the 512k layer 0-2 rung, golden tooling, script, device test.
+    serving.max_chunk stays 5120; the rungs carry test_chunk: true (owner).
+  - GL.2 53290e71343: the 512k golden, 2.23 h, 4.3 + 2.7 GB.
+  - GL.3 cb36c62193b: the 1x8k 512k device check PASS. Layers 0-2 rel 0.022 / 0.030 / 0.054 (limits 0.057 / 0.074 /
+    0.114); worst state rel 0.082; index overlap 0.918; block top-k 192/192, engine 63/63 forced. It took 685 s for
+    64 chunks: the owner called it insane, so GL.5 slims it.
+  - LONG_GOLDENS.md (f455cfd24e8, c165e3d27cd, 7b10bb24cb9): context for running goldens elsewhere; corrected after
+    the owner's Mac review (block top-k thresholds per path: single 262144 keys = 524288 tokens, packed 196608 keys;
+    costs measured vs estimated).
+  - Overnight (see the trace page):
+    - AB.2: the two-plan rule wins every differing cell, -1.2 ms mean.
+    - MI.1 / MB.1: MoE combine 29 % slowest-chip excess; static expert placement -2.4 ms (owner's word needed).
+    - IX.5: indexer score 80 % per-head overhead.
+    - IX.6: rejected at probe; the change kept as results/IX.6_rejected.patch.
+- OWNER RULES today (all in SKILL.md):
+  - Test cost is a standing overseer mission: "monitor and not let stupid tests creep in".
+  - Long-history checks are one chunk at the position.
+  - Verifications are sampled.
+  - The deep sweep only for packing changes.
+  - Determinism re-runs only on code changes.
+  - One forced side per position.
+  - Invoke the new `test-reviewer` agent (agents/test-reviewer.md, symlinked into ~/.claude/agents) before a new or
+    changed test runs, when writing a gate's unit list, and when a test runs long.
+- UNCOMMITTED at hand-off (commit at the next pause, or now with --no-verify, files only):
+  - F366 in core/gate.py: the determinism unit's under-test key excludes the gate's other test files
+    (is_determinism_unit, DETERMINISM_FILE, ukey). Selftests running at hand-off: `pytest selftest -k "gate or
+    determinism or stamps or delta or cut or resident"`. ADD a dedicated selftest: a gate whose other test file
+    changes keeps its determinism unit, and a model-code change re-runs it. Then the BREADCRUMBS F366 entry and
+    commit.
+  - agents/test-reviewer.md and the SKILL.md invoke rule.
+- TO DO next:
+  1. Commit F366 plus its selftest, the reviewer agent and the skill.
+  2. Run test-reviewer on GL.5's and GL.4's tests before their gates.
+  3. TESTS.md: the deep sweep only in packing-change gates; the new one-chunk long-history tests.
+  4. Push when the owner asks.
+  5. Owner decisions pending:
+     - static MoE expert placement (MB.1);
+     - 4-bit index keys (-0.2..-0.6 ms; the reference's width);
+     - fixed long draws in test_no_rebuild (1M single, 1M-longest packed, 4x256k, 2x256k);
+     - packed 4x2k golden runs on bgdepyc01 (owner from his Mac);
+     - 1M rung after 512k.
+- Framework open notes (dev/BREADCRUMBS.md):
+  - F364 (a repeat measurement must not be reused; use gate --rerun meanwhile);
+  - F362 (an unscoped resume must not start stale fix jobs; ALWAYS resume with --until);
+  - F360 (end an agent's leftover processes after its result);
+  - F355 (per-unit test keys, partly done by F366 for determinism).
+- My recurring mistakes today, to avoid:
+  - ledger gate commands: `python` not on the path (use python_env/bin/python); device: true on CPU-only gates;
+  - ab_mode none on a perf pick: the probe was ignored (fixed by F365);
+  - waits with `pgrep -f` matching themselves (memory pgrep-self-match; agents rule 25);
+  - resuming without --until.
+- Trace page (owner's machine-loss trace): https://claude.ai/artifact/PE84hCbsmsXA2jZWj6aK5U (slug
+  b3fe129a-bdab-4cf9-bfd5-32bfbb587783). Calculator: https://claude.ai/artifact/3yWQYDWMauxQzszq6H9JRh.
+- The new session must re-arm the watch and the 15-minute heartbeat (cron), and check the orchestrator.
