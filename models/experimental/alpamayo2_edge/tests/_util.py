@@ -10,13 +10,16 @@ import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.tt.model_config import (
     FULL_PRECISION,
     TRACE_REGION_SIZE,
     Precision,
     precision_from_env,
 )
+from models.experimental.alpamayo2_edge.tt.vision.frames import select_frames
 from models.experimental.alpamayo2_edge.validation.cases import PCC
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS
 
 # What the tests build the model at: ALPAMAYO_PRECISION, LOW_PRECISION by default.
 PRECISION = precision_from_env()
@@ -57,3 +60,25 @@ def pcc(golden: torch.Tensor, actual: torch.Tensor) -> float:
 
 
 traced_model = pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION_SIZE}], indirect=True)
+
+
+def stream_tick(inputs: ModelInputs, tick: int) -> tuple[ModelInputs, list[tuple[int, int]]]:
+    """The test sample as a stream's prompt at ``tick``, with a (camera index, capture) key per frame.
+
+    The sample lists each camera's frames together, in ``CAMERA_FRAME_COUNTS`` order, at one grid per camera; the
+    prompt keeps its text and grids. At each tick every camera's frames move one capture on. Each capture gets
+    its own random pixels, at the sample's scale and drawn from its key, so a key always names the same pixels
+    and no capture resembles the one whose slot it takes.
+    """
+    grids = inputs.image_grid_thw.split(list(CAMERA_FRAME_COUNTS.values()))
+    assert all((g == g[0]).all() for g in grids), "the sample lists each camera's frames together"
+    mean, std = inputs.patches.mean(), inputs.patches.std()
+    frames, keys, start = [], [], 0
+    for camera_index, count in enumerate(CAMERA_FRAME_COUNTS.values()):
+        shape = select_frames(inputs.patches, inputs.image_grid_thw, [start]).shape
+        for capture in range(tick, tick + count):
+            generator = torch.Generator().manual_seed(camera_index * 1_000_003 + capture)
+            frames.append(torch.randn(shape, generator=generator, dtype=inputs.patches.dtype) * std + mean)
+            keys.append((camera_index, capture))
+        start += count
+    return dataclasses.replace(inputs, patches=torch.cat(frames)), keys

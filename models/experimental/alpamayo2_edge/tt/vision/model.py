@@ -25,10 +25,11 @@ from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout, FrameLayoutCache
 from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbeddings
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
-from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, plan_groups, token_rows
+from models.experimental.alpamayo2_edge.tt.vision.frames import frame_tokens, pack_group, plan_groups, token_rows
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
+    MERGED_GROUP_ROWS,
     PATCHES_PER_TOKEN,
     check_group_configs,
     residual_grid,
@@ -150,3 +151,11 @@ class TtVisionTower(LightweightModule):
     def token_rows(self, grid_thw: torch.Tensor) -> torch.Tensor:
         """Row of every image token of frames ``grid_thw`` in ``forward``'s outputs stacked along rows."""
         return token_rows(grid_thw, PATCHES_PER_TOKEN)
+
+    def output_rows(self, grid_thw: torch.Tensor) -> int:
+        """Rows of ``forward``'s outputs for frames ``grid_thw`` stacked, each group's padding included."""
+        return len(plan_groups(grid_thw)) * MERGED_GROUP_ROWS
+
+    def frame_tokens(self, grid_thw: torch.Tensor) -> list[int]:
+        """Image tokens of each of frames ``grid_thw``."""
+        return frame_tokens(grid_thw, PATCHES_PER_TOKEN)
