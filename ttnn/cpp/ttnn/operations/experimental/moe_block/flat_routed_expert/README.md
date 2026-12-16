@@ -27,7 +27,10 @@ is re-applied on a cache hit by `override_runtime_arguments`. Plans are cached p
 
 Every gate/up core reads its own weight blocks from its weight slot's bank (`gate_up_weight_read.hpp`): the receiver loop
 (`gate_up_core_reader.cpp`) grants free landing slots by count, the reads fill granted slots in order and publish a landed-blocks
-count the receiver and the compute consume, two reads in flight. There is one weight slot per DRAM bank: slot r lives in
+count the receiver and compute consume. The read window depends on the block width and number of local experts.
+With streaming combine, GLM-5.3 at 8×4 and 5,120 tokens uses one full-block read. At 4×4 and 10,240 tokens it
+pipelines two half-block reads. These decisions use the compiled capacity, so a replay can vary its live token count.
+There is one weight slot per DRAM bank. Slot r lives in
 bank r and holds that bank's share of every local expert's gate/up weights, so the gate/up core count is a multiple of
 the bank count and every bank serves the same bytes.
 The reads are the core's NCRISC's, on NOC0 beside the x forwarder; each slot's cores are the gate/up cores fewest NOC0
@@ -36,6 +39,13 @@ hops from the bank's anchor, its optimal worker core (`get_optimal_dram_bank_to_
 nearest first, then swapped between slots while that lowers the worst slot's mean hops (min-max). Every core waits for
 the whole expert, so the slot whose readers are farthest on average is the one to improve - and nearest-first leaves the
 last bank the cores no other bank took. The swaps only change which core reads which slot, not the weights' layout.
+
+## Routing skew
+
+The schedule compares the largest expert with the mean of the others in units of row sub-blocks.
+When both projections can reuse weights, it can split a long run at lower skew and interleave short
+loads with two successive long runs. The second long run takes over the resident slot after the first retires.
+If the weight ring cannot sustain the proposed load order, the schedule falls back to the ordinary order.
 
 ## Gate/up weight ring and column passes
 
@@ -75,8 +85,8 @@ layout options.
 | down | <= 32 cores, 4 H chains by default, 8 for dense row passes | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
 
 `expert_schedule.hpp` pulls the token counts from DRAM once on feeder 0 (NOC 0), multicasts `SCHED_READY` to all other
-worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of a dominant
-expert) identically on every core; its kernels are built with the same schedule options (`flat_schedule_options`).
+worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of one or two
+dominant experts) identically on every core; its kernels are built with the same schedule options (`flat_schedule_options`).
 
 Compile-time configuration is all named: every kernel gets the program's options (`kernels/flat_options.hpp`, one name a
 meaning, shared by every kernel) plus its own named values (CBs, semaphores; each kernel's header lists them); no

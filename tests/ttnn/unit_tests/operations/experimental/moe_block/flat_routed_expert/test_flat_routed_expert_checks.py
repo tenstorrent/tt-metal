@@ -93,6 +93,11 @@ def _hot(md, pc, chunk, seed):
     return [chunk] + _uniform(md, pc, chunk, seed)[1:]
 
 
+def _two_hot(md, pc, chunk, seed):
+    """Two long runs, partial final blocks and enough short loads to interleave both runs."""
+    return [2049, 1025] + [1 + (i * 31) % 96 for i in range(pc["epc"] - 2)]
+
+
 def _zipf(md, pc, chunk, seed):
     """The uniform total, spread by a Zipf(1.2) over a random order of the experts (hot and cold experts)."""
     total, E = sum(_uniform(md, pc, chunk, seed)), pc["epc"]
@@ -106,7 +111,7 @@ EDGE_COUNTS = (1, 31, 32, 33, 63, 64, 255, 256, 257, 0)
 
 
 def _edges(md, pc, chunk, seed):
-    """Counts at the tile (32) and helper-relay (256) edges, plus empty experts."""
+    """Counts at the tile (32) and minimum capacity (256) edges, plus empty experts."""
     return [EDGE_COUNTS[e % len(EDGE_COUNTS)] for e in range(pc["epc"])]
 
 
@@ -120,7 +125,15 @@ def _single(md, pc, chunk, seed):
     return [0] * (pc["epc"] - 1) + [1]
 
 
-ROUTINGS = {"uniform": _uniform, "hot": _hot, "zipf": _zipf, "edges": _edges, "sparse": _sparse, "single": _single}
+COMMON_ROUTINGS = {
+    "uniform": _uniform,
+    "hot": _hot,
+    "zipf": _zipf,
+    "edges": _edges,
+    "sparse": _sparse,
+    "single": _single,
+}
+ROUTINGS = {**COMMON_ROUTINGS, "two_hot": _two_hot}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -153,6 +166,7 @@ CASES = [
     # (the 4x4 stage at a 10240-token chunk: 16 experts a chip, 320 tokens an expert with uniform routing)
     FlatCase("glm53", "4x4", 10240, "uniform"),
     FlatCase("glm53", "4x4", 10240, "zipf"),
+    FlatCase("glm53", "4x4", 10240, "two_hot"),
     # Kimi K3
     *(FlatCase("k3", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("k3", "8x4", 10240, "uniform"),
@@ -162,9 +176,9 @@ CASES = [
     FlatCase("dsv41_flash", "8x4", 10240, "uniform"),
     # Mistral Large 4 (I 6144: 6-wide units, a gate/up weight ring of 1.75 experts, column passes) and MiniMax-M4 (H 7168:
     # an x ring of 28 K-blocks, 5-wide units whose h tiles are shared between cores)
-    *(FlatCase("mistral_large", "8x4", 5120, r) for r in ROUTINGS),
+    *(FlatCase("mistral_large", "8x4", 5120, r) for r in COMMON_ROUTINGS),
     FlatCase("mistral_large", "8x4", 10240, "uniform"),
-    *(FlatCase("m4", "8x4", 5120, r) for r in ROUTINGS),
+    *(FlatCase("m4", "8x4", 5120, r) for r in COMMON_ROUTINGS),
     FlatCase("m4", "8x4", 10240, "uniform"),
     # the other activations, one case each
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
