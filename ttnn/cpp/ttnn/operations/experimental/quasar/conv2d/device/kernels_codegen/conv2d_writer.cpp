@@ -16,6 +16,9 @@
 //   CONV2D_OUT_DIRECT (g_n = 1): the ring is the cluster's own shard and the NEOs packed each unit in place; the writer
 //     returns the credits, one block (one unit) at a time, and moves no byte. Writer hart w of W returns those of
 //     NEOs w, w + W, ...
+//   CONV2D_OUT_RUN (with CONV2D_OUT_DIRECT; TAPS with spans): a block is a NEO's run of the cluster's tile-rows
+//     (conv2d_taps_spans.hpp), block t from NEO t, packed in place; the writer returns the credit of the block of
+//     every NEO that the cluster's tile-rows reach.
 //   CONV2D_OUT_SHADOW (g_n > 1): a block spans the unit's M_b tile-rows across the whole C_out, and each NEO packed its
 //     N_b columns at col_start. N group 0's cluster holds the shard: its NEOs packed in place, nothing to move. Another
 //     N group's NEOs packed at the same offsets of its own L1 (the output's lockstep allocation, unused there): each
@@ -48,6 +51,9 @@
 #include "api/tensor/tensor_accessor.h"
 #include "api/dataflow/endpoints.h"
 #include "experimental/kernel_args.h"
+#ifdef CONV2D_OUT_RUN
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
@@ -105,6 +111,19 @@ void kernel_main() {
         out.pop_front(run_tiles);
     }
 #endif
+#elif defined(CONV2D_OUT_RUN)
+    // A block is a NEO's run of the cluster's tile-rows (conv2d_spans::Run), packed in place: this hart returns the
+    // credit of the block of each of its NEOs that the cluster's tile-rows reach.
+    constexpr uint32_t run_tiles = get_arg(args::neo_run_tiles);
+    constexpr uint32_t neo_rows = run_tiles / N_b;
+    static_assert(n_tiles == N_b && run_tiles % N_b == 0, "a NEO's run is whole tile-rows of the output");
+    const uint32_t cluster_rows = conv2d_spans::cluster_tile_rows(round_start, num_rounds, C, M_b, m_tiles);
+    for (uint32_t neo = w_id; neo < C; neo += W) {
+        if (conv2d_spans::thread_run_rows(neo, neo_rows, cluster_rows) != 0) {
+            out.wait_front(run_tiles);
+            out.pop_front(run_tiles);
+        }
+    }
 #elif defined(CONV2D_OUT_DIRECT)
     // The ring's blocks are dealt to the writer harts as to the NEOs, in turn: this hart takes the blocks of its
     // `group` NEOs, in order.
