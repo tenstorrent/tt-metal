@@ -1240,3 +1240,25 @@ hold only if task 1940 no longer needs it (else update its note).
   6. Still missing after the author rows, named as missing in every hand-off: VBench rows from the scorer, the
      faster claim, playback and sound reviews (others'), and ltx-rt-mac's verdict.
 - Orders o1077 (message 6745) and o1078 (message 6753) are for other tasks (1971, 1998; 1990): nothing changed here.
+
+## State at 13:00 PST 12-16 (run 8070, hand-off waiting; this section wins over the 12:30 PST one where they differ)
+
+- Why this run woke: three spec updates. (1) 12:47 PST: a login to yyz2-c21u08 takes about 11 s over the relayed route;
+  use a 30 s connect timeout and one retry before the box counts as unreachable. (2) yyz2-c31u02, Quad's chip jobs
+  12:30-22:30 PST: no render of this task runs there. (3) root checkout: `tp-commit --check` lists none of ours.
+- Found: leg 1 of the copy ended 12:49 PST (R of ex2-s45 on the project host, `R/ex2-s45/VERIFIED`, 245 lines of
+  R.sha256 match, export sha256 70802b3e3d994542...). The rig read right after it (12:49 PST, rc 124) was a misread of
+  our own: rcopy1895.sh's `timeout 15 ssh ... true` ran through the shim, which did its own login first (it passed:
+  `state/rig-c21u08/ok` is from 12:49 PST), so two logins of about 11 s had to fit in 15 s. The 12:08 and 12:27 PST
+  reads had the same 15 s limit; whether the box was down then is not known from them.
+- Fixed (commit 79575300f068): `author/shim1895/ssh` reads the rig with `timeout 50 ssh -o ConnectTimeout=30 ... true`,
+  one retry after 5 s, only then `down` for 10 min; every call to the rig gets `-o ConnectTimeout=30` ahead of the
+  caller's own value (ssh keeps the first). `author/rcopy1895.sh`: rig_up under `timeout 160`, SSHO ConnectTimeout=30.
+  calib1895c.sh and final1895c.sh are byte-for-byte unchanged (their ssh goes through the shim).
+- Running now: `rcopy3` (run 8070, `--resumable`, log `state/runs/8070/rcopy3.log`): the rig answered at 12:57 PST,
+  leg 2 (rsync --partial, 266 MB, about 20 min at leg 1's pace) runs; then COPIED, then `calib1895c.sh watch` (box run
+  about 3 min), eps.json here. `finalwait3` (run 8036) unchanged: it sees eps.json within 5 min and runs the final
+  step (freeze over all six, six case records, rows/final/FINAL.txt). Stopped: rcopy2 (run 8036, `ttp detach --stop`).
+  Expected: eps.json about 13:25 PST, FINAL.txt about 13:45-14:15 PST.
+- Wait: `tt-project/t1895/probe1895b.sh 1797462000` (15:00 PST 12-16; the probe now names rcopy3 of run 8070).
+- Next wake: steps 1-6 of the 12:30 PST section, with `state/runs/8070/rcopy3.log` in place of rcopy2.log.
