@@ -1,0 +1,60 @@
+{
+ "target_s": 8.0,
+ "measured": "task #1971, blx04 broker job 067, 08:25-08:31 PST 12-16, ltx-rt 02551066d492, ErosMax 10 s 1344x768, same noise per seed 42-44, chip clock 1350 MHz, first clip of each block dropped",
+ "load": "not clean: host load 20-30 (1-minute load on the box)",
+ "recipes": [
+  {
+   "name": "fast / stream form: 3 small + 1 full Euler, first + last (6 clips, SD 0.09)",
+   "clip_s": 5.97,
+   "export_s": 0.27,
+   "stages": [
+    ["text encode", 0.04, "cached prompt; a new prompt pays the encode"],
+    ["picture encode", 0.29, ""],
+    ["denoise", 4.32, "set-up 0.12, 3 small forwards x 0.627, upscale 0.32, full forward with its set-up 1.98"],
+    ["audio", 0.06, ""],
+    ["decode", 1.21, "device 0.57, join 0.01, rest 0.63 not split"]
+   ],
+   "cuts": []
+  },
+  {
+   "name": "web default: 8 small + 3 full LCM two-pass, first + last (3 clips, SD 0.01)",
+   "clip_s": 14.42,
+   "export_s": 0.27,
+   "stages": [
+    ["text encode", 0.37, ""],
+    ["picture encode", 0.30, ""],
+    ["denoise", 12.45, "8 small steps 6.02, upscale 0.30, 3 full steps 6.13"],
+    ["audio", 0.06, ""],
+    ["decode", 1.22, "device 0.55"]
+   ],
+   "cuts": [
+    {
+     "name": "MINIMAX_H3_LCM_DEVICE_STEP=1 (3 clips, SD 0.04)",
+     "saved_s": 0.765,
+     "after_s": 13.65,
+     "basis": "measured, same job",
+     "note": "small steps 0.59, full steps 0.20 as the task read them (they sum to 0.79, not reconciled to 0.765); its quality verdict is open with task 1971"
+    }
+   ]
+  },
+  {
+   "name": "text: one pass of 4 Euler as served today",
+   "clip_s": 8.71,
+   "export_s": [0.27, 0.29],
+   "stages": [
+    ["text encode", 0.07, ""],
+    ["denoise", 7.30, "4 full forwards x 1.80 + 0.10 set-up"],
+    ["decode", 1.22, ""]
+   ],
+   "cuts": [
+    {
+     "name": "text on 3 small + 1 full Euler (the stream form)",
+     "saved_s": 3.07,
+     "after_s": 5.64,
+     "basis": "measured clip, candidate",
+     "note": "its pairs and scores are open with task 1971; does not land unless its look passes"
+    }
+   ]
+  }
+ ]
+}

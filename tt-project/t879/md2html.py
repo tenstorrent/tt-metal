@@ -17,7 +17,7 @@ def cells(line):
 
 lines = open(sys.argv[1]).read().split("\n")
 out = [
-    "<!doctype html><html><head><meta charset='utf-8'><title>Gap to NVIDIA's 3.7 s</title><style>"
+    "<!doctype html><html><head><meta charset='utf-8'><title>Gap to the 8.0 s target</title><style>"
     "body{font:14px/1.45 sans-serif;margin:24px;max-width:1500px}table{border-collapse:collapse;margin:10px 0}"
     "td,th{border:1px solid #999;padding:4px 7px;vertical-align:top;text-align:left}th{background:#eee}"
     "code{background:#f3f3f3}</style></head><body>"
