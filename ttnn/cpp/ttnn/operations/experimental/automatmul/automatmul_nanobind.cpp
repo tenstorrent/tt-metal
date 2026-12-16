@@ -668,17 +668,49 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_matmul_stats",
         []() {
             const auto s = amm::matmul_stats();
-            return std::map<std::string, uint64_t>{{"calls", s.calls}, {"planned", s.planned}, {"replanned", s.replanned}};
+            return std::map<std::string, uint64_t>{{"calls", s.calls},          {"planned", s.planned},
+                                                   {"replanned", s.replanned},  {"plan_ns", s.plan_ns},
+                                                   {"plan_max_ns", s.plan_max_ns}, {"evicted", s.evicted},
+                                                   {"plan_cache_max", uint64_t(amm::plan_cache_max())}};
         });
     mod.def("automatmul_clear_plans", &amm::clear_plans);
+    mod.def(
+        "automatmul_plan_cache_limit",
+        [](std::optional<size_t> n) {
+            if (n.has_value()) {
+                amm::set_plan_cache_max(*n);
+            }
+            return amm::plan_cache_max();
+        },
+        nb::arg("n") = nb::none(),
+        R"doc(USE (tests): the per-weight plan-cache bound (PLAN_CACHE_MAX = 256); n sets it. -> the bound in use.)doc");
 
     mod.def(
         "automatmul_argtab_reserve",
-        [](tt::tt_metal::distributed::MeshDevice* device) { prim::argtab::Store::of(device).reserve(); },
+        [](tt::tt_metal::distributed::MeshDevice* device, uint32_t kb) {
+            amm::check_supported(device);
+            prim::argtab::Store::of(device).reserve(kb);
+            return prim::argtab::Store::of(device).bytes_per_core();
+        },
+        nb::arg("device"), nb::arg("kb") = 16,
+        R"doc(Hold at least kb KB per core (capped at 64) in the device's arg-table store now: call while L1 is empty, e.g.
+        right after opening the device, so it sits at the top of L1; a chunk made later below the caller's L1 tensors is
+        refused (N13) and its kernels then keep per-core runtime args. -> bytes per core held.)doc");
+    mod.def(
+        "automatmul_argtab_release",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return prim::argtab::Store::release(device); },
         nb::arg("device"),
-        R"doc(Make the device's arg-table store's first chunk now (call while L1 is empty, e.g. right after opening the
-        device, so it sits at the top of L1; a chunk made later below the caller's L1 tensors is refused (N13) and every
-        kernel then keeps per-core runtime args).)doc");
+        R"doc(USE: free the device's arg-table store (refused during a trace capture and after a fused collective ran
+        on the device). Programs built before are never launched again (the release epoch is in their key); release
+        traces that hold automatmul calls first. -> bytes per core freed.)doc");
+    mod.def(
+        "automatmul_capturing",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return prim::argtab::capturing(device); },
+        nb::arg("device"), R"doc(USE: whether a trace is being captured on the device's current command queue.)doc");
+    mod.def(
+        "automatmul_check_supported",
+        [](tt::tt_metal::distributed::MeshDevice* device) { amm::check_supported(device); }, nb::arg("device"),
+        R"doc(USE: ValueError unless the device is a Blackhole die with 8 DRAM banks and an 11 x 10 / 12 x 10 grid.)doc");
     mod.def(
         "automatmul_argtab_stats",
         [](tt::tt_metal::distributed::MeshDevice* device) {
@@ -692,7 +724,12 @@ void bind_automatmul(nb::module_& mod) {
                 {"refused_n13", s.refused_n13()},
                 {"broken", s.broken() ? 1u : 0u},
                 {"bytes_per_core", s.bytes_per_core()},
-                {"used_bytes_per_core", s.used_bytes_per_core()}};
+                {"used_bytes_per_core", s.used_bytes_per_core()},
+                {"max_bytes_per_core", s.max_bytes_per_core()},
+                {"refused_full", s.refused_full()},
+                {"writes", s.writes()},
+                {"write_ns", s.write_ns()},
+                {"release_epoch", prim::argtab::release_epoch()}};
         },
         nb::arg("device"),
         R"doc(Arg-table conversion counters of this process and the device's store (chunks, N13 refusals, bytes).)doc");
@@ -819,9 +856,13 @@ void bind_automatmul(nb::module_& mod) {
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32; plan: None, "2D", "BANDS", "1D", "ROWS",
         "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
         write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
-        bias is added after the matmul (the activation after it); transpose_a: read in place (1D / 2D) for an
+        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
+        op after the call otherwise (ROWS, SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
-        plan and programs on that sub-device's worker rectangle (NAT-4).)doc",
+        plan and programs on that sub-device's worker rectangle (NAT-4). A call signature first seen inside a trace
+        capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
+        plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
+        per weight (least recently used dropped).)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,

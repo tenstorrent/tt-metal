@@ -50,14 +50,14 @@ inline constexpr int EPX[8] = {0, 0, 0, 0, 9, 9, 9, 9};
 inline constexpr int EPY[8] = {11, 2, 9, 5, 11, 3, 8, 6};
 // HOP: cycles per router hop (= noc::L_HOP; ttsim's NOC_HOP 9). NIU_Q: the reader NIU's request queue, ttsim's 16 + 4
 // (DESIGN §4 IBW-1 round 9). DELIVER: cycles a response takes beyond its hops and its FL flits until it has landed.
-// Source (PRV, DESIGN §2.40): fp_model/drm/ilsim/ilsim.cpp lands a response at t + DELIVER + COUNT = 11 + 3,
+// Source (PRV, DESIGN §2.42): fp_model/drm/ilsim/ilsim.cpp lands a response at t + DELIVER + COUNT = 11 + 3,
 // ttsim-perf's BH NOC_DELIVER (a head flit at the NIU to its first beat in L1) + NOC_COUNT (to the status counter),
 // noc_perf.h. ttsim itself counts a data response done at tail_in + NOC_DELIVER - 2 + NOC_COUNT = head + FL + 11, i.e.
 // 11 here.
 // Spec-level (ttsim is fitted to the BH RTL, not silicon). It enters the default price through cost1d's
 // DOOR_LAT = IL_RT - 29 HOP - DELIVER (162) in ILCF2's door-slot bound, a derivation that does not hold: IL_RT's
 // probe reader (DRM 263451, (1, 2) -> door (0, 2)) crossed 17 hops, not 29, and the RISC issue / barrier cycles and
-// the response's FL flits are not taken out. DOOR_LAT's own bound is DESIGN §2.40 (PRV-4).
+// the response's FL flits are not taken out. DOOR_LAT's own bound is DESIGN §2.42 (PRV-4).
 inline constexpr int HOP = 9, NIU_Q = 20, DELIVER = 14;
 
 struct Params {

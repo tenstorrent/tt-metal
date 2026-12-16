@@ -1322,7 +1322,7 @@ void Sim::closed() {
         const Core s0 = g.senders[0];
         // first chunk: sender 0 issues its chunks up to ACT_AHEAD, then multicasts chunk 0 once it has landed
         double t = us(C::C_RING_TOP), land0 = 0.0;
-        // PRV-5 (DESIGN §2.40): a fused bias. astream_out reads an output core's w bias tiles (one 2 KB page each,
+        // PRV-5 (DESIGN §2.42): a fused bias. astream_out reads an output core's w bias tiles (one 2 KB page each,
         // from DRAM through the bias's TensorAccessor) and waits on their barrier before its stream: the sender's first
         // issue waits for w page issues, the first response under the weight load and the rest landing (PAGE_NOC's
         // terms; DRAM input only: with L1 input page_terms gives the L1 banks' latency, so the bias read stays unpriced
@@ -2251,7 +2251,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
                 const int64_t nbytes = int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * m_r * kb * act_tb;
                 const bool solo = rect.cores.size() == 1 &&
                                   std::find(g.senders.begin(), g.senders.end(), rect.cores[0]) != g.senders.end();
-                // PRV-1 (DESIGN §2.40): the estimate's multicast (mc_send / mc_cost) less its factors kf x k_same,
+                // PRV-1 (DESIGN §2.42): the estimate's multicast (mc_send / mc_cost) less its factors kf x k_same,
                 // each >= 1, so this term never exceeds the estimate's. It was x MC_RECV_SLOW, which the estimate
                 // no longer applies (it cancels on rings and RES_LINKED drops it).
                 tot += solo ? 0.0 : C::mc_linked_cyc(nbytes, Hh, D);
@@ -2348,7 +2348,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
 double launch_floor(const Plan& pl, std::optional<uint32_t> ncb_) {
     const double n = double(pl.bbox.size());
     const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
-    // PRV-8 (DESIGN §2.40): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
+    // PRV-8 (DESIGN §2.42): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
     auto pw = [&](const std::array<double, 3>& y) {
         return n <= C::DISP_N[1] ? y[0] + (y[1] - y[0]) * (n - C::DISP_N[0]) / (C::DISP_N[1] - C::DISP_N[0])
                                  : y[1] + (y[2] - y[1]) * (n - C::DISP_N[1]) / (C::DISP_N[2] - C::DISP_N[1]);

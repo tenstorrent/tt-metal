@@ -107,7 +107,7 @@ constexpr bool IN0_OWNSLOT = true, IN1_CH_SHARE = true;
 // C_NOCW: compute cycles lost per K block while NoC writes land in the core's L1 (unpack / pack share the L1 port with
 // the landing in0 and in1 data). Measured: CP s4's direct probe (8 cores computing, unpaced 16 KB writes landing in
 // their L1): +90 cycles per K block with one stream, 95-113 with two (ibw 4 / 8 / 16 alike); 100 = two streams (in0
-// and in1 both land). PRV (DESIGN §2.40): was tagged FITTED (register class COMP); the probe isolates this quantity
+// and in1 both land). PRV (DESIGN §2.42): was tagged FITTED (register class COMP); the probe isolates this quantity
 constexpr double C_NOCW = 100.0;
 // RTT_W_*_CYC: the idle write round trip of a subblock (DRAM / L1), C_WPG: write issue per 2 KB page; together the
 // writer's closing ack after its last subblock (span_of). Measured: DM s1 (389 + 47.4 / page, 373 + 50.1; MECH); in
@@ -2308,10 +2308,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
         // DOOR_LAT: accept to response start = the unloaded round trip less the hops (a request and its response cross
         // one x ring (17) and one y ring (12): 29 hops of il_req::HOP) and DELIVER (437 - 261 - 14 = 162). DESIGN §4
-        // IBW-1 round 9 (DOOR_LAT). FITTED in effect (PRV-4, DESIGN §2.40): the derivation does not hold (IL_RT's probe
+        // IBW-1 round 9 (DOOR_LAT). FITTED in effect (PRV-4, DESIGN §2.42): the derivation does not hold (IL_RT's probe
         // crossed 17 hops; the RISC issue / barrier and FL are not taken out), and IBW 269155's one-door 576 B floor
         // (18.0 cycles per read with DOOR_RD 8 slots) bounds DOOR_LAT + FL(576 B) <= 144, i.e. DOOR_LAT <= 134. Kept
-        // until the door-latency microbenchmark (DESIGN §2.40) measures it: 134 moves 3 il picks, worsens il accuracy
+        // until the door-latency microbenchmark (DESIGN §2.42) measures it: 134 moves 3 il picks, worsens il accuracy
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest

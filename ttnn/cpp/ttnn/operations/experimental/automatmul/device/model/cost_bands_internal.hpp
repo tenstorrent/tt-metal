@@ -69,7 +69,7 @@ inline constexpr double REPLAY_US = 2.35;       // per execute_trace replay beyo
 // an empty program's, because the dispatcher writes the next launch while this one runs. Measured: the empty-program
 // periods (3 kernels, argument tables, no CB) 1.076 / 1.040 / 1.175 us on 1 / 32 / 110 cores, +0.069 / +0.099 / +0.134
 // us per CB (fp_model/bsm/hw/empty_pt.py, p11t03 d0), linear between the points and the last segment beyond 110 (an
-// assumption). DESIGN §2.18 BSM; PRV-8 (§2.40) replaced the affine least-squares law (1.06 + 0.00055 n, CB 0.069 +
+// assumption). DESIGN §2.18 BSM; PRV-8 (§2.42) replaced the affine least-squares law (1.06 + 0.00055 n, CB 0.069 +
 // 0.00059 n) by the points (no release or measured price moves: the floor binds on none).
 inline constexpr std::array<double, 3> DISP_N{1.0, 32.0, 110.0};    // cores of the measured points
 inline constexpr std::array<double, 3> DISP_E{1.076, 1.040, 1.175};  // empty program's traced period, us
@@ -104,7 +104,7 @@ inline constexpr double MC_WRONG_H = 27.0;
 // A multicast is 19-24 % slower while DRAM traffic on the other NoC lands in its receivers (MEAS_dm s4; 20-30 % s10.8).
 // FITTED: DESIGN §2.0 lists it as fitted residue (the receiver law is unpriced, §2.18 N6-N8). In the simulation it
 // cancels (ring: divided out then multiplied back; resident: RES_LINKED uses 1), so multicasts are priced bare, as
-// measured in situ (MEAS_dm s18.4, DESIGN §2.18 R1). lower_bound no longer applies it (PRV-1, DESIGN §2.40: a bound
+// measured in situ (MEAS_dm s18.4, DESIGN §2.18 R1). lower_bound no longer applies it (PRV-1, DESIGN §2.42: a bound
 // term above the estimate's); still applied in ROWS' wdist_cycles (L1 input).
 inline constexpr double MC_RECV_SLOW = 1.2;
 // Linked multicast: 16 KB = 256 flit cycles + MC_LINK_FIX + MC_LINK_DEST x D (D destinations: the acks) per packet;
@@ -142,7 +142,7 @@ inline constexpr double UC_FIX = 12.0;
 // (bytes / 64) + MC_FIX + MC_HOP H (the first packet reserves the path) + MC_LINK_FIX + MC_LINK_DEST D per further
 // packet + the valid word as one more linked flit (1 + MC_LINK_FIX + MC_LINK_DEST D). Derived from NOC-19 / NOC-21.
 // Sim::mc_send and Sim::mc_cost charge it x kf x k_same (mc_sets' conflict factor and MC_SAME_RECT_K, each >= 1);
-// lower_bound charges it bare, so the bound's multicast term never exceeds the estimate's (DESIGN §2.40 PRV-1).
+// lower_bound charges it bare, so the bound's multicast term never exceeds the estimate's (DESIGN §2.42 PRV-1).
 inline double mc_linked_cyc(int64_t nbytes, double H, double D) {
     const int64_t npk = std::max<int64_t>(1, (nbytes + PKT - 1) / PKT);
     return double(nbytes) / 64.0 + MC_FIX + MC_HOP * H + double(npk - 1) * (MC_LINK_FIX + MC_LINK_DEST * D) + 1 +
