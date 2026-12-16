@@ -50,3 +50,21 @@ Rows per arm: side against mid (whole band and voice band), LUFS, peak dBFS, cli
   yyz2-c31u02 if its route is back, else carried over from read t1990-rh only where the audio npy is byte-identical to
   job H's -mb- / -md- files). (3) Judge against the pass rule above, write the ROWS note here, check the box hours row
   (`bin/fasth3-box-hours`), `tp-commit --check`, result.json with cells default and off, conclusion, message, no_push.
+
+## ROWS (read 15:40 PST 12-16; broker job 217 on blx04, exit 0, ran 125.5 s from 15:30:39 PST)
+
+Tip c24324150f4f044c71ec81d5e1b0fd7fe500cc45, build 91b739f8f40b. Out: /home/smarton/fasth3/data/t2016/out/my.
+Proof lines (pass rule above, all three hold; the Mystic row IS hit on the tip: yes):
+1. default: decoded rows 10e2f0f0911c7f40 = the refine pass's own rows; != first pass rows 593cc9dd0956504b. refine_sound_listed called once
+   with (weights f0e1d2f0ad0c..., [8,8,3]) sampler lcm -> True.
+2. off (key=off): decoded 593cc9dd0956504b = first pass rows; != refine rows. refine_sound_listed not called.
+3. Video stream md5 identical: 4486966f5b20e4363532639a94b71586 both arms (frames sha16 9537c34934b33d07). Same noise in both arms.
+Rows (whole band side/mid | LUFS | peak dBFS | clipped | over 0.9):
+ default (refine sound): -18.27 dB | -18.65 | -3.69 | 0 | 0
+ off (first pass sound): -17.40 dB | -16.94 | -0.90 | 0 | 1 (196 samples over 0.7)
+Voice band side/mid (300-1000 / 1000-2000 / 2000-4000 Hz): default -25.18 / -15.37 / -12.50; off -23.18 / -16.13 / -12.26.
+Words: Whisper host yyz2-c31u02 route down; both audio npy are byte-identical to task 1990's job H (broker job 190): default = my-mb, off = my-md
+(sha256 48e05d8c... and 31aeb4c3...), whose words were read there (t1990-rh): word_err 0.957 both arms (the same Momo clip text; not a quality verdict).
+Seconds a clip (not a speed row): default 41.4 s (first clip, includes warm-up), off 15.4 s.
+Wavs: audio-momo-default-s42.wav, audio-momo-off-s42.wav; clips clip-momo-default-s42.mp4, clip-momo-off-s42.mp4 (all in the out folder).
+Box hours booked: blx04 126 s. Serving answer (note 694fc4d4362d4909): serves Mystic in one pass, so this row changes no served clip; f202's tree move from 19:00 PST takes c24324150f4f.
