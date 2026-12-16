@@ -44,20 +44,24 @@ runs:
           exit 1
         fi
 
-        # Read skus.<sku>.ttsim_lib. Scoped to the SKU's own block: the key is matched at
+        # Read skus.<sku>.<key>. Scoped to the SKU's own block: the SKU is matched at
         # its indent, then the scan stops at the next line indented no deeper.
-        asset=$(awk -v sku="${{ inputs.sku }}" '
-          !found {
-            if ($1 == sku ":") { match($0, /^[[:space:]]*/); found = 1; indent = RLENGTH }
-            next
-          }
-          {
-            if ($0 ~ /^[[:space:]]*(#|$)/) next
-            match($0, /^[[:space:]]*/)
-            if (RLENGTH <= indent) exit
-            if ($1 == "ttsim_lib:") { print $2; exit }
-          }
-        ' "$config")
+        sku_field() {
+          awk -v sku="${{ inputs.sku }}" -v key="$1:" '
+            !found {
+              if ($1 == sku ":") { match($0, /^[[:space:]]*/); found = 1; indent = RLENGTH }
+              next
+            }
+            {
+              if ($0 ~ /^[[:space:]]*(#|$)/) next
+              match($0, /^[[:space:]]*/)
+              if (RLENGTH <= indent) exit
+              if ($1 == key) { print $2; exit }
+            }
+          ' "$config"
+        }
+        asset=$(sku_field ttsim_lib)
+        board=$(sku_field ttsim_board)
 
         if [[ -z "$asset" ]]; then
           echo "::error::SKU '${{ inputs.sku }}' has no ttsim_lib in .github/sku_config.yaml; add one to run it under the simulator."
@@ -73,9 +77,22 @@ runs:
           *) echo "::error::Cannot derive an arch from ttsim_lib '$asset' for SKU '${{ inputs.sku }}'."; exit 1 ;;
         esac
 
-        echo "Resolved ${{ inputs.sku }} -> $asset (${soc:-built-in soc descriptor})"
+        # ttsim_board reshapes the simulated chip into a smaller board of the same arch.
+        case "$board" in
+          "") ;;
+          p100)
+            if [[ "$asset" != libttsim_bh.so ]]; then
+              echo "::error::ttsim_board p100 needs ttsim_lib libttsim_bh.so; SKU '${{ inputs.sku }}' has '$asset'."
+              exit 1
+            fi
+            ;;
+          *) echo "::error::Unknown ttsim_board '$board' for SKU '${{ inputs.sku }}'."; exit 1 ;;
+        esac
+
+        echo "Resolved ${{ inputs.sku }} -> $asset (${soc:-built-in soc descriptor}${board:+, board $board})"
         echo "asset_name=$asset" >> "$GITHUB_OUTPUT"
         echo "soc_desc=$soc" >> "$GITHUB_OUTPUT"
+        echo "board=$board" >> "$GITHUB_OUTPUT"
         # fetch-ttsim publishes one artifact per library under this name, so the SKU's lib
         # is all that is needed to find it — nothing to pass in from the workflow.
         echo "artifact_name=ttsim-lib-$asset" >> "$GITHUB_OUTPUT"
@@ -110,4 +127,10 @@ runs:
         mv "$asset" "${{ inputs.root }}/sim/libttsim.so"
         if [[ -n "${{ steps.ttsim-info.outputs.soc_desc }}" ]]; then
           cp "${{ inputs.root }}/tt_metal/soc_descriptors/${{ steps.ttsim-info.outputs.soc_desc }}" "${{ inputs.root }}/sim/soc_descriptor.yaml"
+        fi
+        if [[ "${{ steps.ttsim-info.outputs.board }}" == p100 ]]; then
+          # P100 has 7 DRAM banks: install the Blackhole descriptor without channel 7.
+          python3 "$GITHUB_ACTION_PATH/p100_soc_descriptor.py" \
+            "${{ inputs.root }}/tt_metal/soc_descriptors/blackhole_140_arch.yaml" \
+            "${{ inputs.root }}/sim/soc_descriptor.yaml"
         fi

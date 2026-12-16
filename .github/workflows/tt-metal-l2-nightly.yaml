@@ -155,7 +155,7 @@ jobs:
             l2_nightly_skus+=("wh_n150" "wh_n300" "wh_n150_civ2" "wh_n300_civ2" "sim_wh_n150" "wh_galaxy")
           fi
           if [[ "$run_blackhole" == "true" ]]; then
-            l2_nightly_skus+=("bh_p100" "bh_p150b_civ2" "bh_p150b_civ2_viommu" "sim_bh_p150" "bh_p300" "bh_quietbox_2" "bh_loudbox" "bh_galaxy")
+            l2_nightly_skus+=("bh_p100" "bh_p150b_civ2" "bh_p150b_civ2_viommu" "sim_bh_p150" "sim_bh_p100" "bh_p300" "bh_quietbox_2" "bh_loudbox" "bh_galaxy")
           fi
           l2_nightly_skus_str=$(IFS=,; echo "${l2_nightly_skus[*]}")
           echo "l2-nightly-skus=$l2_nightly_skus_str" >> $GITHUB_OUTPUT
@@ -224,9 +224,11 @@ jobs:
 
   ttsim-unit-tests:
     needs: [build-artifact, generate-arch-matrix]
+    # The impl keeps only entries whose category was asked for, and skips the sim legs
+    # when none match, so any category list may start it.
     if: |
       needs.generate-arch-matrix.outputs.l2-nightly-skus != '' && (
-        github.event_name == 'schedule' || contains(format(',{0},', inputs.additional_test_categories), ',compute_fused,')
+        github.event_name == 'schedule' || inputs.additional_test_categories != ''
       )
     secrets: inherit
     uses: ./.github/workflows/ttsim-unit-tests-impl.yaml

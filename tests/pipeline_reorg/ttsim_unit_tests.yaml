@@ -13,7 +13,7 @@
 #     category appears in the comma-separated list; on schedule the filter is
 #     bypassed and every entry runs.
 
-# Entries use sim_<arch> SKUs (sim_wh_n150, sim_bh_p150) and run under
+# Entries use sim_<arch> SKUs (sim_wh_n150, sim_bh_p150, sim_bh_p100) and run under
 # the ttsim simulator on ubuntu-latest; the impl invokes setup-ttsim.
 # See .github/actions/setup-ttsim/action.yml.
 
@@ -30,3 +30,166 @@
 #   owner_id: U076Z1JJUQZ # Edwin Lee
 #   team: ttsim
 #   category: compute_fused
+
+# P100 simulator coverage of the L2 nightly ops suites (#66078). The real P100 runs these
+# weekly; here each suite runs every night on sim_bh_p100 (a P150 simulator with DRAM
+# channel 7 hidden). The simulator has no timing model and is much slower than hardware,
+# so every entry leaves out what is too slow or that ttsim cannot run:
+#   - attn_matmul num_loops=20, K=N=8192 matmuls, group norm, reduce_large_shapes: >60 s per case
+#   - matmul decode, layernorm pre-allgather, rmsnorm allgather, rms_norm_2d: "multicast atomics"
+#     is not implemented in ttsim and kills the process
+#   - moreh sum trace: trace region setup fails on the simulator
+# Per-test --timeout is kept as a backstop.
+- name: ttnn nightly matmul tests (P100 sim)
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/matmul --ignore=tests/ttnn/nightly/unit_tests/operations/matmul/test_matmul_decode.py --ignore=tests/ttnn/nightly/unit_tests/operations/matmul/test_sparse_matmul_sub_device.py --ignore=tests/ttnn/nightly/unit_tests/operations/matmul/test_dram_sharded_then_1d_matmul.py --deselect "tests/ttnn/nightly/unit_tests/operations/matmul/test_attn_matmul.py::test_attn_matmul[" --deselect "tests/ttnn/nightly/unit_tests/operations/matmul/test_attn_matmul.py::test_attn_matmul_fp32[" --deselect "tests/ttnn/nightly/unit_tests/operations/matmul/test_matmul_1d_2d.py::test_multi_core_matmul_1d_wh[" -k "not mm_chain" -m "not disable_fast_runtime_mode and not requires_host_iommu" -v --timeout=300'
+  skus:
+    sim_bh_p100:
+      timeout: 90
+  owner_id: U084B1CES7M # Borys
+  team: ttnn
+  budget_type: unit
+  category: matmul
+
+- name: ttnn nightly fused tests (P100 sim)
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/fused --ignore=tests/ttnn/nightly/unit_tests/operations/fused/test_group_norm.py --ignore=tests/ttnn/nightly/unit_tests/operations/fused/test_group_norm_DRAM.py --ignore=tests/ttnn/nightly/unit_tests/operations/fused/test_two_pass_group_norm_dram.py --ignore=tests/ttnn/nightly/unit_tests/operations/fused/test_distributed_layernorm_pre_allgather.py --ignore=tests/ttnn/nightly/unit_tests/operations/fused/test_distributed_rmsnorm_allgather.py -k "not rms_norm_2d" -m "not disable_fast_runtime_mode" -v --timeout=300'
+  skus:
+    sim_bh_p100:
+      timeout: 90
+  owner_id: U084B1CES7M # Borys
+  team: ttnn
+  budget_type: unit
+  category: fused
+
+- name: ttnn nightly reduction tests (P100 sim)
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/reduction --ignore=tests/ttnn/nightly/unit_tests/operations/reduction/test_reduce_large_shapes.py -m "not disable_fast_runtime_mode" -v --timeout=300'
+  skus:
+    sim_bh_p100:
+      timeout: 75
+  owner_id: U084B1CES7M # Borys
+  team: ttnn
+  budget_type: unit
+  category: reduction
+
+- name: ttnn nightly moreh tests (P100 sim)
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/moreh --ignore=tests/ttnn/nightly/unit_tests/operations/moreh/test_moreh_sum_trace.py -m "not disable_fast_runtime_mode" -v --timeout=300'
+  skus:
+    sim_bh_p100:
+      timeout: 75
+  owner_id: U084B1CES7M # Borys
+  team: ttnn
+  budget_type: unit
+  category: moreh
+
+# The remaining nightly suites that run on the real P100. Commands are the real ones, run in
+# slow dispatch on the simulator, except the host-to-device smoke tests (PCIe host sockets hang
+# in ttsim; they stay on the real P100). Kernel-lib drops its Mcast* C++ test (multicast atomics);
+# data_movement post-commit skips test_tilize_with_val_padding.py, which fails to import
+# under the simulator (missing `import os`). Time allowances are estimates, tuned from the CI trial.
+- name: ttnn nightly conv tests (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 300
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+- name: ttnn nightly experimental tests (blackhole) (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 150
+  owner_id: U080FKG7KEU
+  team: ttnn
+  budget_type: unit
+  category: experimental
+- name: ttnn nightly pool tests (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 200
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: pool
+- name: ttnn kernel-lib tests (P100 sim)
+  cmd: pytest tests/ttnn/unit_tests/kernel_lib -v --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_skip_compute_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_mcast_transport_perf.py --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 45
+  owner_id: U08ADLJ4PLP
+  team: ttnn
+  budget_type: unit
+  category: kernel_lib
+- name: ttnn nightly transformers tests (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/transformers -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 120
+  owner_id: U03PUAKE719
+  team: ttnn
+  budget_type: unit
+  category: transformers
+- name: ttnn nightly misc (rand and ssm) tests (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/rand tests/ttnn/nightly/unit_tests/operations/ssm -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 30
+  owner_id: U09BX3N0N95
+  team: ttnn
+  budget_type: unit
+  category: misc
+- name: ttnn nightly data_movement tests (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/data_movement -v -m "not disable_fast_runtime_mode and not requires_host_iommu" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 120
+  owner_id: U09BX3N0N95
+  team: ttnn
+  budget_type: unit
+  category: data_movement
+- name: ttnn nightly data_movement tests (post-commit suite) (P100 sim)
+  cmd: pytest tests/ttnn/unit_tests/operations/data_movement --ignore=tests/ttnn/unit_tests/operations/data_movement/test_tilize_with_val_padding.py -v -m "not disable_fast_runtime_mode" --timeout=300
+  skus:
+    sim_bh_p100:
+      timeout: 150
+  owner_id: U09BX3N0N95
+  team: ttnn
+  budget_type: unit
+  category: data_movement
+- name: ttnn nightly point_to_point tests (post-commit suite) (P100 sim)
+  cmd: pytest tests/ttnn/unit_tests/operations/point_to_point -v -m "not disable_fast_runtime_mode" --timeout=300
+  skus:
+    sim_bh_p100:
+      timeout: 15
+  owner_id: U09BX3N0N95
+  team: ttnn
+  budget_type: unit
+  category: data_movement
+- name: ttnn nightly docs examples tests (P100 sim)
+  cmd: pytest tests/ttnn/docs_examples -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 40
+  owner_id: U09AWQGLN77
+  team: ttnn
+  budget_type: unit
+  category: docs_examples
+- name: ttnn tensor accessor (P100 sim)
+  cmd: ./build/test/ttnn/unit_tests_ttnn_accessor
+  skus:
+    sim_bh_p100:
+      timeout: 60
+  owner_id: U024A4EFV6U
+  team: ttnn
+  budget_type: unit
+  category: cpp_accessor
+- name: Nightly TTNN university lab examples (P100 sim)
+  cmd: ./build/test/ttnn/lab_examples/test_lab_eltwise_binary && ./build/test/ttnn/lab_examples/test_lab_multicast
+  skus:
+    sim_bh_p100:
+      timeout: 30
+  owner_id: U09AWQGLN77
+  team: ttnn
+  budget_type: unit
+  category: cpp_lab_examples
