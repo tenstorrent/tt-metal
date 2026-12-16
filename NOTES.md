@@ -9,3 +9,7 @@
   box-hours add, land via a -land branch with `ttp push --detach`, `ttp note "landed: ..."`, fasth3-gap-row (0.77 s),
   `ttp note --to sulphur` (needs 3681ba9b426b; check served tree c43101b15110 with merge-base --is-ancestor),
   `ttp obligation receipt o1045`.
+
+## 09:55 PST 12-16 update
+- Job 107 (chain c1) failed: driver asserted a nonexistent `pme._LCM_DEVICE_STEP_ENV` (the name lives in policy.py). Not a code fault. Driver fixed (policy.LCM_DEVICE_STEP_ENV), chain c2 resubmitted (ttp detach t1983-chain2, log run 7981/t1983-chain2.log).
+- Next: when c2 finishes, read out/j1/rows.jsonl; then as above.
