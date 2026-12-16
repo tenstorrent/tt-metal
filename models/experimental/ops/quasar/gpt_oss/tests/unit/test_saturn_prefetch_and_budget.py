@@ -12,6 +12,10 @@ import pytest
 
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+from models.experimental.ops.quasar.gpt_oss.tt.attention.kv_cache import (
+    get_kv_memory_config,
+    paged_kv_cache_geometry,
+)
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
 from models.experimental.ops.quasar.gpt_oss.tt.experts import prefill as experts_prefill
 from models.experimental.ops.quasar.gpt_oss.tt.experts.config import ProgramConfig as ExpertProgramConfig
@@ -741,3 +745,104 @@ def test_chunk_page_table_preserves_users_row_sharded_isolation(monkeypatch):
     assert torch.equal(tt_pt_u.tensor[2], full_pt[0])
     for inactive_row in (0, 1, 3):
         assert torch.all(tt_pt_u.tensor[inactive_row] == -1)
+
+
+def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_error):
+    """Verify Saturn 128K paged KV geometry & memory budgets (Target 1 B=1 & Target 2 TP=8 B=4).
+
+    GPT-OSS-120B has 36 layers: 18 odd full-attention layers (128K KV) and 18 even SWA-128 layers
+    (128-token KV). Verify both uniform (all 36 layers at 128K) and hybrid (18 full + 18 SWA) budgets.
+    """
+    # Target 1: 1-Module, TP=1, B=1, S=128K, 36 layers, 8 KV heads, head_dim=64, block_size=64.
+    t1_uniform_8bit = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        bytes_per_elem=1,
+    )
+    assert t1_uniform_8bit["local_kv_heads"] == 8
+    assert t1_uniform_8bit["blocks_per_user"] == 2048
+    assert t1_uniform_8bit["total_blocks"] == 2048
+    assert t1_uniform_8bit["total_bytes"] == int(4.5 * _GIB)
+
+    t1_hybrid_8bit = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        bytes_per_elem=1,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t1_hybrid_8bit["full_attn_bytes"] == int(2.25 * _GIB)
+    assert t1_hybrid_8bit["swa_bytes"] == int(2.25 * _MIB)
+    assert t1_hybrid_8bit["total_bytes"] == int(2.25 * _GIB) + int(2.25 * _MIB)
+
+    t1_hybrid_bf16 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        bytes_per_elem=2,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t1_hybrid_bf16["full_attn_bytes"] == int(4.5 * _GIB)
+    assert t1_hybrid_bf16["total_bytes"] == 2 * t1_hybrid_8bit["total_bytes"]
+
+    # Target 2: 8-Module, TP=8, B=4, S=128K, 36 layers (1 local KV head per module).
+    t2_hybrid_8bit = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=4,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=8,
+        bytes_per_elem=1,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t2_hybrid_8bit["local_kv_heads"] == 1
+    assert t2_hybrid_8bit["blocks_per_user"] == 2048
+    assert t2_hybrid_8bit["total_blocks"] == 8192
+    assert t2_hybrid_8bit["full_attn_bytes"] == int(1.125 * _GIB)
+    assert t2_hybrid_8bit["total_bytes"] == int(1.125 * _GIB) + int(1.125 * _MIB)
+
+    t2_hybrid_bf16 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=4,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=8,
+        bytes_per_elem=2,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t2_hybrid_bf16["full_attn_bytes"] == int(2.25 * _GIB)
+    assert t2_hybrid_bf16["total_bytes"] == 2 * t2_hybrid_8bit["total_bytes"]
+
+    with expect_error(ValueError, "multiple of 32"):
+        paged_kv_cache_geometry(
+            max_seq_len=1024, batch_size=1, num_kv_heads=8, head_dim=64, block_size=50, num_layers=1
+        )
+
+    # get_kv_memory_config clamps kv_num_cores to grid_cores so B=4 does not fail on 2x1 or 1x3 grids.
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    for grid_xy, expected_cores in [((2, 1), 2), ((1, 3), 3), ((4, 1), 4), ((8, 4), 4)]:
+        dev = _fake_device(*grid_xy, dram_x=8)
+        mem_cfg = get_kv_memory_config(dev, max_local_batch_size=4, num_local_kv_heads=8, head_dim=64)
+        assert mem_cfg.shard_spec.grid.num_cores() == expected_cores
+        assert tuple(mem_cfg.shard_spec.shape) == (32, 64)
