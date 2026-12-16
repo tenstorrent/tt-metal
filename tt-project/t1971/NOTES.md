@@ -369,3 +369,16 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
   quality rows (st10, tx10) with VERDICT lines; job 076 (j3) rows; 'ROWS web default forwards' by 11:45 PST with the
   sheet under /home/smarton/fasth3/private/web-default-forwards/ (8 + 3 left, arm right, 2x crops).
 - Obligations: o1045 progress every 2 h and receipt; o1030 milestone receipts.
+
+## State 09:21 PST 12-16 (run 7971, 3 compactions)
+- Commits on fasth3-opt: c6c7f4a7f847 (jobs j7, j8), aae4a6de1a76 (forwards pass/miss lines), 0fa7862bc283
+  (after-fw.sh, crop1971.py); judge1971.py (the written lines applied to a cell's rows, no clip opened) with this note.
+- Chain t1971-c3 (rc state/runs/7971/t1971-c3.rc): j7 = job 085 exit 0 at 09:19 PST; next j8 (due 11:30), j5, j4.
+- Detached readers: t1971-after-fw (waits for j8, then w62a / w42a rows, sheets, crops, device VB list-j8),
+  t1971-after-rest2 (j5, j4), t1971-after-rest of run 7951 (j3's read).
+- tx10 (job 072) read by the letter: background ratios 1.125 / 0.699 / 0.981 inside the band; loudness seed 44
+  differs 1.88 LU (over the 1 LU line); first pass PSNR 21.3 / 22.5 / 20.1 (different takes, no picture pins them).
+- Next: secs1971.py on out/j7/clips.jsonl -> 'ROWS lcm cells fl10 on-first' + 'VERDICT fl10: both orders, <s>';
+  judge1971.py st10 / tx10 / fl5 / st5 / tx5 -> 'ROWS lcm cells' notes; after after-fw ends:
+  judge1971.py w62a --forwards --vb-left '.../score/fl10-off-s%s.log' --vb-right '.../score/j8-w62a-s%s.log'
+  (same for w42a) -> 'ROWS web default forwards' by 11:45 PST; ttp obligation progress o1045; hand-off.
