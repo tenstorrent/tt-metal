@@ -1617,8 +1617,8 @@ def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last
 def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
     """Runs every dtype, layout and interleaved buffer type the ttnn.reshape_on_device docstring lists, keeping and
     changing the last dim as its rules allow, into every interleaved buffer type the docstring lists and with the
-    default memory_config. A reshape that keeps the last dim gives a view of the input when memory_config is None or
-    the input's, and a copy in memory_config otherwise."""
+    default memory_config. A reshape that keeps the last dim returns a view of the input when memory_config is None or
+    equal to the input's memory_config, and a copy using the provided memory_config otherwise."""
     check_readable(dtype, layout, input_buffer_type, output_buffer_type)
     cases = _RESHAPE_ON_DEVICE_CASES[layout]
     if dtype == ttnn.bfloat16 and layout == ttnn.ROW_MAJOR_LAYOUT:

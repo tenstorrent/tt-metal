@@ -46,7 +46,7 @@ void bind_reshape(nb::module_& mod) {
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input's memory configuration. When `X` differs from the last dimension of the input, it must be interleaved.
 
             Returns:
-                ttnn.Tensor: the output tensor, of shape ``[W, Z, Y, X]``, with the input's dtype and layout. When `X` equals the last dimension of the input and `memory_config` is `None` or the input's memory configuration, the output is a view that shares the input's device buffer; with another `memory_config`, it is a copy in that memory configuration.
+                ttnn.Tensor: the output tensor, of shape ``[W, Z, Y, X]``, with the input's dtype and layout. When `X` equals the last dimension of the input, the output is a view that shares the input's device buffer if `memory_config` is `None` or equal to the input's memory configuration, and a copy using the provided `memory_config` otherwise.
 
             Note:
                 Supported dtypes and layouts:
