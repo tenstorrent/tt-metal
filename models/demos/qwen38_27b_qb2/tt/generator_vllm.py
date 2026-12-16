@@ -12,7 +12,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.qwen38_27b_qb2.tt.generator import build_generator, fabric_router_config
+from models.demos.qwen38_27b_qb2.tt.generator import Qwen38Generator, build_generator, fabric_router_config
 from models.demos.qwen38_27b_qb2.tt.model import ModelCache
 
 
@@ -43,7 +43,7 @@ class Qwen38ForCausalLM:
         if os.getenv("QWEN_DECODE_BUCKETS", "0") == "1" and max_batch_size not in (1, 8, 16):
             raise ValueError("Bucketed decode requires max_num_seqs of 1, 8, or 16; capacity above 16 is unsupported")
         root = Path(__file__).parents[1]
-        generator = build_generator(
+        generator: Qwen38Generator = build_generator(
             root,
             mesh_device,
             precision_config=root / "config/precision.json",
@@ -52,7 +52,7 @@ class Qwen38ForCausalLM:
         return cls(generator, max_batch_size, max_seq_len)
 
     def __init__(self, generator, batch_size, context, *, vllm_config=None):
-        self.generator = generator
+        self.generator: Qwen38Generator = generator
         self.batch_size, self.context = batch_size, context
         self.host_compatibility = os.environ.get("QWEN_VLLM_HOST_COMPATIBILITY") in ("1", "all")
         self.cache = None
@@ -60,6 +60,7 @@ class Qwen38ForCausalLM:
         self._decode_bound = False
         self._last_device_sampling = None
         self.prefill_startup_warmup = os.getenv("QWEN_PREFILL_STARTUP_WARMUP", "0") == "1"
+        self.device_grammar_enabled = False
 
     # vLLM inspects this protocol before selecting the TT loader. Execution is
     # through the TT plugin's prefill/decode APIs, never the GPU forward API.
@@ -361,6 +362,12 @@ class Qwen38ForCausalLM:
                 )
             ),
         )
+
+    def enable_device_grammar(self) -> bool:
+        if not self.device_grammar_enabled:
+            self.generator.sampler.enable_device_grammar()
+            self.device_grammar_enabled = True
+        return self.device_grammar_enabled
 
     def warmup_model_decode(self, **kwargs):
         # Warmup/capture restores request state; first decode uses that same path.
