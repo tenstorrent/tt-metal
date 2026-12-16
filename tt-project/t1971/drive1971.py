@@ -151,18 +151,19 @@ JOBS = {
         _cell("st5", 5, "l83", "st", "0", sides=ABA),
         _cell("tx5", 5, "l83", "tx", "1", sides=ABA),
     ],
+    # j4, j5 (09:35 PST 12-16): off then on, not ABA (ABA did not fit 600 s, and a process that begins with the
+    # switch on is what counts as the other order: jobs j9-j12, seconds only)
     "j4": [
-        _cell("fl6", 6, "l83", "fl", "1", sides=ABA),
-        _cell("st6", 6, "l83", "st", "0", sides=ABA),
-        _cell("fl15", 15, "l83", "fl", "1", sides=ABA),
+        _cell("fl6", 6, "l83", "fl", "1"),
+        _cell("st6", 6, "l83", "st", "0"),
+        _cell("fl5p4", 5, "l43", "fl", "1"),
+        _cell("st5p4", 5, "l43", "st", "1"),
     ],
     # 4 forwards (the picker's 4): serving sends keyframes on for every kind (its text-only sizes list 8 only)
     "j5": [
-        _cell("fl10p4", 10, "l43", "fl", "1", sides=ABA),
-        _cell("st10p4", 10, "l43", "st", "1", sides=ABA),
-        _cell("tx10p4", 10, "l43", "tx", "1", sides=ABA),
-        _cell("fl5p4", 5, "l43", "fl", "1", sides=ABA),
-        _cell("st5p4", 5, "l43", "st", "1", sides=ABA),
+        _cell("fl10p4", 10, "l43", "fl", "1"),
+        _cell("st10p4", 10, "l43", "st", "1"),
+        _cell("tx10p4", 10, "l43", "tx", "1"),
     ],
     # j2 (job 072) ran st10 and tx10 switch off first: the same two cells switch on first, seconds only
     "j6": [
@@ -178,6 +179,28 @@ JOBS = {
     "j8": [
         _cell("w62a", 10, "l62", "fl", "1", pair=False),
         _cell("w42a", 10, "l42", "fl", "1", pair=False),
+    ],
+    # the other order (a process that begins with the switch on), seconds only: j3's cells and the 5 s picker-4 cells
+    "j9": [
+        _cell("fl5r", 5, "l83", "fl", "1", export=False, sides=("on", "off")),
+        _cell("st5r", 5, "l83", "st", "0", export=False, sides=("on", "off")),
+        _cell("tx5r", 5, "l83", "tx", "1", export=False, sides=("on", "off")),
+        _cell("fl5p4r", 5, "l43", "fl", "1", export=False, sides=("on", "off")),
+        _cell("st5p4r", 5, "l43", "st", "1", export=False, sides=("on", "off")),
+    ],
+    "j10": [
+        _cell("fl10p4r", 10, "l43", "fl", "1", export=False, sides=("on", "off")),
+        _cell("st10p4r", 10, "l43", "st", "1", export=False, sides=("on", "off")),
+        _cell("tx10p4r", 10, "l43", "tx", "1", export=False, sides=("on", "off")),
+    ],
+    # 15 s first + last (off then on, exported) and the 6 s cells' other order
+    "j11": [
+        _cell("fl15", 15, "l83", "fl", "1"),
+        _cell("fl6r", 6, "l83", "fl", "1", export=False, sides=("on", "off")),
+    ],
+    "j12": [
+        _cell("fl15r", 15, "l83", "fl", "1", export=False, sides=("on", "off")),
+        _cell("st6r", 6, "l83", "st", "0", export=False, sides=("on", "off")),
     ],
 }
 

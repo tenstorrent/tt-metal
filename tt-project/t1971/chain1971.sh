@@ -1,6 +1,6 @@
 #!/bin/bash
 # Task 1971 chain on the project host: bash chain1971.sh <name> <job>:<tries>[:<HHMM due>] ...
-# A step is one job of drive1971.py (j1..j8; run1971.sh, both sides of every pair in the job). It is sent again as
+# A step is one job of drive1971.py (j1..j12; run1971.sh, both sides of every pair in the job). It is sent again as
 # <job>-<next try>, into the same out/<job> folder (the cells that ended are skipped), while its job ends with 7
 # (stopped for a user's job or out of time), at most <tries> times.
 # Jobs go through the blx04 broker by blx04-submit.sh, one at a time, each ending by itself inside 600 s.

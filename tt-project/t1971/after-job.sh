@@ -39,5 +39,10 @@ if [ -s $LIST ]; then
   $ROOT/tt-project/harness/bin/fasth3-score --device --list $LIST; s=$?
   echo "after-job: score exit $s"; [ $s -eq 0 ] || rc=$s
 fi
+# the written lines applied mechanically and the seconds table, as files the next run reads
+for cell in $(ls $O | sed -n 's/^clip-\(.*\)-off-s[0-9]*\.mp4$/\1/p' | sort -u); do
+  [ -s $D/read/$cell/rows-$cell.jsonl ] && python3 $T/judge1971.py $cell > $D/read/$cell/judge-$cell.txt 2>&1
+done
+python3 $T/secs1971.py $O/clips.jsonl > $D/read/secs-$J.txt 2>&1
 echo "after-job $J done rc=$rc"
 exit $rc

@@ -55,5 +55,11 @@ for arm in "$@"; do
   chmod a+r $SHEETS/$arm/* 2>/dev/null
 done
 wait $SP
+# the written lines applied mechanically (8 + 3 of job 067 left, the arm right) and the seconds table, as files
+for arm in "$@"; do
+  [ -s $D/read/$arm/rows-$arm.jsonl ] && python3 $T/judge1971.py $arm --forwards --vb-left "$D/score/fl10-off-s%s.log" \
+    --vb-right "$D/score/j8-$arm*-s%s.log" > $D/read/$arm/judge-$arm.txt 2>&1
+done
+python3 $T/secs1971.py $D/out/j8/clips.jsonl > $D/read/secs-j8.txt 2>&1
 echo "after-fw done rc=$rc"
 exit $rc
