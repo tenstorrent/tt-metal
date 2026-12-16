@@ -23,32 +23,34 @@
 //   llama8b_s2048_arbitrary          not timed                         6638.3         2083.7
 //   tinyllama_s2048_causal_gate        1704.1                         1669.0          717.5
 //
-// The per-chip tensor-parallel scenarios at this head, p150b with a 110-core compute grid (warmup 3,
-// measured 20). "main pairs" is the program main ran; "default pairs" is the pick's chunking at main's
-// placement, never cut, which is what the chunk-only branch (PR #61884) ran; "picked" is this PR. So the
-// last two columns separate what #61884 already had from what this PR's placement and cut add:
+// The per-chip tensor-parallel scenarios at this head (after main's merge, f98720c4fcf), p150b with a
+// 110-core compute grid (warmup 3, measured 20). "main pairs" is the program main ran before the chunk
+// knobs; "default pairs" is the pick's chunking at main's placement, never cut, which is what main runs
+// since PR #61884; "picked" is this PR. "this PR" is default pairs over picked, the gain over main today:
 //
 //   scenario                     main pairs   default pairs   picked   picked units   this PR
-//   qwen3_8_tp4_s1024_causal          375.7           375.7    248.6        60S/60M     1.51x
-//   qwen3_8_tp4_s8192_causal        16786.1          5676.8   5872.2          0S/0M     0.97x
-//   llama70b_tp8_s2048_causal         832.1           740.2    402.2        48S/48M     1.84x
-//   llama70b_tp8_s8192_causal       11470.5          4509.9   3646.5          0S/0M     1.24x
-//   llama8b_tp8_s4096_causal         1590.9          1454.9    697.5        52S/52M     2.09x
-//   llama8b_tp4_s2048_causal          831.3           738.0    405.2        48S/48M     1.82x
-//   llama8b_tp8_s8192_causal         5706.8          3023.7   1993.6          0S/0M     1.52x
-//   tinyllama_tp8_s4096_causal        905.3           943.2    446.3        56S/56M     2.11x
-//   llama3_8b_tp4_h8kv2d128_s8k     11465.8          4505.6   3643.0          0S/0M     1.24x
-//   llama3_8b_tp4_h8kv2d128_s16k    44879.3         14638.3  13846.4          0S/0M     1.06x
-//   llama70b_tp8_h8kv1d128_s16k     44849.4         14657.9  13852.8          0S/0M     1.06x
+//   qwen3_8_tp4_s1024_causal          399.3           397.9    244.9        60S/60M     1.62x
+//   qwen3_8_tp4_s8192_causal        17663.3          6131.5   6142.8          0S/0M     1.00x
+//   qwen38_h6kv1d256_s16k           69782.7         26561.4  26527.4          0S/0M     1.00x
+//   llama70b_tp8_s2048_causal         883.2           722.8    402.8        48S/48M     1.79x
+//   llama70b_tp8_s8192_causal       12168.8          4486.4   3690.6          0S/0M     1.22x
+//   llama8b_tp8_s4096_causal         1683.9          1417.6    684.8        52S/52M     2.07x
+//   llama8b_tp4_s2048_causal          885.4           722.3    402.2        48S/48M     1.80x
+//   llama8b_tp8_s8192_causal         6166.1          2978.1   1968.8          0S/0M     1.51x
+//   tinyllama_tp8_s4096_causal        919.0           912.9    429.0        56S/56M     2.13x
+//   llama3_8b_tp4_h8kv2d128_s8k     12179.9          4506.2   3713.8          0S/0M     1.21x
+//   llama3_8b_tp4_h8kv2d128_s16k    47389.7         15555.3  14745.2          0S/0M     1.05x
+//   llama70b_tp8_h8kv1d128_s16k     47382.5         15549.2  14764.6          0S/0M     1.05x
 //
 // Every row's output matches main's program's. The shapes that cut are the short ones, where the items
-// are too few to fill 110 cores; the long ones gain from longest-first placement alone. One row is a
-// loss: qwen3_8_tp4_s8192 runs 3% slower placed longest first than in main's pairs at the same chunking
-// (5872.2 against 5676.8), its 384 items spreading over the cores where the pairs sit in runs. These are
-// single-chip attention timings, not distributed training.
+// are too few to fill 110 cores; the long ones at D = 128 gain from longest-first placement alone. At
+// D = 256 an uncut schedule keeps main's pairs (kPairsFromQkTiles in sdpa_fw_config.cpp): placed longest
+// first, qwen3_8_tp4_s8192 ran 7.6% slower. main's own build, same device and settings, default pick:
+// qwen3_8_tp4_s8192 6181.7, qwen38_h6kv1d256_s16k 26565.0, gemma7b_h16d256_s8k 17535.2 (this PR 17516.1).
+// These are single-chip attention timings, not distributed training.
 //
-// The tables above and the training run below were measured before this branch was rebased onto the
-// chunk-only branch's merge of main (a20a84e0ebc).
+// The training run below was measured before this branch was rebased onto the chunk-only branch's merge
+// of main (a20a84e0ebc).
 //
 // Long-context training on the same device, at 8ac72dbac77: NanoLlama3 char, B=1, S=8192, six blocks, Hq/Hkv=6/3,
 // D=64, AdamW, seed 5489. nano_gpt's reported median for steps 4..23: 135.8 ms with sdpa_fw pinned
