@@ -15,10 +15,8 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "debug_tools_fixture.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -161,85 +159,11 @@ void RunTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::Mes
     EXPECT_TRUE(FileContainsAllStrings(fixture->log_file_name, expected_strings));
 }
 
-void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-    auto* device = mesh_device->impl().get_devices()[0];
-    if (MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Metal 2.0 does not yet support ETH KernelSpecs";
-    }
-
-    bool has_active_eth_cores = !device->get_active_ethernet_cores(true).empty();
-    bool has_idle_eth_cores = fixture->IsSlowDispatch() && !device->get_inactive_ethernet_cores().empty();
-    if (!has_active_eth_cores && !has_idle_eth_cores) {
-        GTEST_SKIP() << "No supported ETH cores available";
-    }
-
-    const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_pause.cpp";
-    uint32_t clk_mhz = MetalContext::instance().get_cluster().get_device_aiclk(device->id());
-    std::vector<uint32_t> args = {clk_mhz * 500000};  // .5 seconds
-    Program program = CreateProgram(*mesh_device);
-
-    auto create_eth_kernels = [&](bool is_active) {
-        std::set<CoreRange> eth_core_ranges;
-        auto eth_cores = is_active ? device->get_active_ethernet_cores(true) : device->get_inactive_ethernet_cores();
-        for (const auto& core : eth_cores) {
-            log_info(
-                LogTest,
-                "Running on {} eth core {}({})",
-                is_active ? "active" : "inactive",
-                core.str(),
-                device->ethernet_core_from_logical_core(core).str());
-            eth_core_ranges.insert(CoreRange(core, core));
-        }
-        EthernetConfig eth_config{.noc = NOC::NOC_0};
-        if (!is_active) {
-            eth_config.eth_mode = Eth::IDLE;
-        }
-        KernelHandle erisc_kid = CreateKernel(program, kernel_path, eth_core_ranges, eth_config);
-        SetCommonRuntimeArgs(program, erisc_kid, args);
-    };
-
-    if (has_active_eth_cores) {
-        create_eth_kernels(true);
-    }
-    if (has_idle_eth_cores) {
-        create_eth_kernels(false);
-    }
-
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
-    fixture->RunProgram(mesh_device, workload);
-
-    std::vector<std::string> expected_strings;
-    auto add_expected_messages = [&](bool is_active) {
-        auto eth_cores = is_active ? device->get_active_ethernet_cores(true) : device->get_inactive_ethernet_cores();
-        for (const auto& core : eth_cores) {
-            CoreCoord virtual_core = device->ethernet_core_from_logical_core(core);
-            expected_strings.push_back(fmt::format("{}:{}", virtual_core.str(), is_active ? "erisc" : "ierisc"));
-        }
-    };
-    if (has_active_eth_cores) {
-        add_expected_messages(true);
-    }
-    if (has_idle_eth_cores) {
-        add_expected_messages(false);
-    }
-    EXPECT_TRUE(FileContainsAllStrings(fixture->log_file_name, expected_strings));
-}
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 TEST_F(MeshWatcherFixture, TensixTestWatcherPause) {
     for (auto& mesh_device : this->devices_) {
         this->RunTestOnDevice(CMAKE_UNIQUE_NAMESPACE::RunTest, mesh_device);
-    }
-}
-
-TEST_F(MeshWatcherFixture, EthernetTestWatcherPause) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    for (auto& mesh_device : this->devices_) {
-        this->RunTestOnDevice(CMAKE_UNIQUE_NAMESPACE::RunEthTest, mesh_device);
     }
 }

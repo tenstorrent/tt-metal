@@ -4,7 +4,7 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
 namespace tt::tt_metal::distributed {

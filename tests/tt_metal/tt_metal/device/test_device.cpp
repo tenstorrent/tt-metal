@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <iostream>
 #include <map>
@@ -23,8 +23,6 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "impl/dispatch/command_queue_common.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -128,7 +126,7 @@ void expect_properties_match_devices(const std::shared_ptr<distributed::MeshDevi
         EXPECT_EQ(mesh_device->dram_grid_size(), device->dram_grid_size());
         EXPECT_EQ(mesh_device->l1_size_per_core(), device->l1_size_per_core());
         EXPECT_EQ(mesh_device->dram_size_per_channel(), device->dram_size_per_channel());
-        EXPECT_EQ(mesh_device->ethernet_cores(), device->ethernet_cores());
+        EXPECT_EQ(mesh_device->impl().ethernet_cores(), device->ethernet_cores());
     }
 }
 }  // namespace unit_tests::basic::device
@@ -387,33 +385,51 @@ TEST_F(BlackholeSingleCardFixture, TensixL1DataCache) {
     uint32_t value_to_write = 39;
     bool invalidate_cache =
         true;  // To make sure this test passes on CI set this to true but can be modified for local debug
+    // A plain L1 word (cleared below) is the handshake flag between the two kernels.
+    uint32_t flag_addr = l1_unreserved_base + 64;
+    std::vector<uint32_t> zero(1, 0);
+    slow_dispatch::WriteToL1(this->device(), core, flag_addr, zero);
+
+    const KernelSpecName POLL_KERNEL{"poll_l1"};
+    const KernelSpecName WRITE_KERNEL{"write_to_break_poll"};
+    KernelSpec poll_spec{
+        .unique_id = POLL_KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/poll_l1.cpp",
+        .runtime_arg_schema = {.runtime_arg_names = {"poll_addr", "value", "flag_addr", "invalidate_cache"}},
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0}}};
+    KernelSpec write_spec{
+        .unique_id = WRITE_KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/write_to_break_poll.cpp",
+        .runtime_arg_schema = {.runtime_arg_names = {"poll_addr", "value", "flag_addr"}},
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::NOC_1}}};
+    ProgramSpec spec{
+        .name = "l1_data_cache",
+        .kernels = {poll_spec, write_spec},
+        .work_units = {{.name = "main", .kernels = {POLL_KERNEL, WRITE_KERNEL}, .target_nodes = core}},
+    };
+    tt_metal::Program program(this->device(), spec);
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = POLL_KERNEL,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core,
+                {{"poll_addr", l1_unreserved_base},
+                 {"value", value_to_write},
+                 {"flag_addr", flag_addr},
+                 {"invalidate_cache", static_cast<uint32_t>(invalidate_cache)}})},
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITE_KERNEL,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core, {{"poll_addr", l1_unreserved_base}, {"value", value_to_write}, {"flag_addr", flag_addr}})}};
+    program.set_program_run_args(run_args);
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(this->device());
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    uint32_t sem0_id = tt_metal::CreateSemaphore(program_, core, 0);
-
-    tt_metal::KernelHandle kernel0 = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/poll_l1.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
-
-    tt_metal::SetRuntimeArgs(
-        program_, kernel0, core, {l1_unreserved_base, value_to_write, sem0_id, (uint32_t)invalidate_cache});
-
-    tt_metal::KernelHandle kernel1 = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/write_to_break_poll.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::NOC_1});
-
-    tt_metal::SetRuntimeArgs(program_, kernel1, core, {l1_unreserved_base, value_to_write, sem0_id});
+    workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
 
     auto& cq = this->device().mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
@@ -545,7 +561,7 @@ TEST_F(MeshDeviceFixture, MeshL1ToPinnedMemoryAt16BAlignedAddress) {
 
     // Use first device from the mesh for this test
     MeshCoordinate target_coord(0, 0);
-    IDevice* device = mesh_device->impl().get_device(target_coord);
+    Device* device = mesh_device->impl().get_device(target_coord);
     EXPECT_TRUE(device->is_mmio_capable());
 
     CoreCoord logical_core(0, 0);
@@ -578,9 +594,6 @@ TEST_F(MeshDeviceFixture, MeshL1ToPinnedMemoryAt16BAlignedAddress) {
     // Write source data to L1
     tt_metal::detail::WriteToDeviceL1(device, logical_core, base_l1_src_address, src);
 
-    // Create program and kernel for mesh workload
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-
     auto noc_addr = pinned_memory->get_noc_addr(device->id());
     ASSERT_TRUE(noc_addr.has_value());
     ASSERT_EQ(noc_addr.value().device_id, device->id());
@@ -589,14 +602,26 @@ TEST_F(MeshDeviceFixture, MeshL1ToPinnedMemoryAt16BAlignedAddress) {
     uint32_t dst_hi = static_cast<uint32_t>(noc_addr.value().addr >> 32);
     uint32_t pcie_xy_enc = noc_addr.value().pcie_xy_enc;
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/pcie_write_16b_wwrite.cpp",
-        logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {base_l1_src_address, dst_lo, dst_hi, num_16b_writes, pcie_xy_enc}});
+    const KernelSpecName PCIE_WRITE_KERNEL{"pcie_write_16b_wwrite"};
+    KernelSpec pcie_write_spec{
+        .unique_id = PCIE_WRITE_KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/pcie_write_16b_wwrite.cpp",
+        .compile_time_args =
+            {{"base_l1_src_address", base_l1_src_address},
+             {"dst_pcie_lo", dst_lo},
+             {"dst_pcie_hi", dst_hi},
+             {"num_16b_writes", num_16b_writes},
+             {"pcie_xy_enc", pcie_xy_enc}},
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_0_default}}};
+    ProgramSpec spec{
+        .name = "pcie_write_16b_wwrite",
+        .kernels = {pcie_write_spec},
+        .work_units = {{.name = "main", .kernels = {PCIE_WRITE_KERNEL}, .target_nodes = logical_core}},
+    };
+    tt_metal::Program program(*mesh_device, spec);
+    program.set_program_run_args(ProgramRunArgs{});
 
     // Create mesh workload and add program
     MeshWorkload mesh_workload;
@@ -629,7 +654,7 @@ TEST_F(MeshDeviceFixture, WriteWithStateAnyLenUpdatesRetAddrMidOnCarry) {
 
     auto mesh_device = devices_.at(0);
     MeshCoordinate target_coord(0, 0);
-    IDevice* device = mesh_device->impl().get_device(target_coord);
+    Device* device = mesh_device->impl().get_device(target_coord);
     CoreCoord logical_core(0, 0);
 
     uint32_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1) +
@@ -641,21 +666,27 @@ TEST_F(MeshDeviceFixture, WriteWithStateAnyLenUpdatesRetAddrMidOnCarry) {
     constexpr uint64_t dst_base = 0x1FFFFC000ull;
     constexpr uint32_t total_bytes = 64 * 1024;
 
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/pcie_write_mid_carry.cpp",
-        logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {
-                static_cast<uint32_t>(dst_base & 0xFFFFFFFFull),
-                static_cast<uint32_t>(dst_base >> 32),
-                0,  // pcie_xy_enc, unused because nothing is sent
-                total_bytes,
-                result_addr,
-                src_addr}});
+    const KernelSpecName MID_CARRY_KERNEL{"pcie_write_mid_carry"};
+    KernelSpec mid_carry_spec{
+        .unique_id = MID_CARRY_KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/pcie_write_mid_carry.cpp",
+        .compile_time_args =
+            {{"dst_lo", static_cast<uint32_t>(dst_base & 0xFFFFFFFFull)},
+             {"dst_hi", static_cast<uint32_t>(dst_base >> 32)},
+             {"pcie_xy_enc", 0u},  // unused because nothing is sent
+             {"total_bytes", total_bytes},
+             {"result_l1_addr", result_addr},
+             {"src_l1_addr", src_addr}},
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_0_default}}};
+    ProgramSpec spec{
+        .name = "pcie_write_mid_carry",
+        .kernels = {mid_carry_spec},
+        .work_units = {{.name = "main", .kernels = {MID_CARRY_KERNEL}, .target_nodes = logical_core}},
+    };
+    tt_metal::Program program(*mesh_device, spec);
+    program.set_program_run_args(ProgramRunArgs{});
 
     MeshWorkload workload;
     MeshCoordinateRange device_range(target_coord, target_coord);

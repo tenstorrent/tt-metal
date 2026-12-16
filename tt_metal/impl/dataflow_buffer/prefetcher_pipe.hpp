@@ -18,11 +18,11 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 
 namespace tt::tt_metal {
 
 class DriscL1Allocation;
-class IDevice;
 
 namespace distributed {
 class MeshBuffer;

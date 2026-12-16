@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/math.hpp>
 

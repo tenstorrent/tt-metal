@@ -18,7 +18,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "mesh_dispatch_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"

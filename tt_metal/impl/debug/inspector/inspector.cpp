@@ -13,18 +13,17 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "distributed/mesh_workload_impl.hpp"
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/mesh_socket.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include "impl/per_core_allocation/mesh_buffer.hpp"
 #include "distributed/mesh_socket_utils.hpp"
 #include "tt-metalium/workload/program.hpp"
 #include <map>
 #include <memory>
 #include <optional>
 #include <tuple>
-#include <tt-metalium/experimental/inspector.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include "impl/kernels/kernel.hpp"
 
 namespace tt::tt_metal {
@@ -126,7 +125,7 @@ void Inspector::program_destroyed(const detail::ProgramImpl* program) noexcept {
 }
 
 void Inspector::program_compile_started(
-    const detail::ProgramImpl* program, const IDevice* /*device*/, uint64_t /*build_key*/) noexcept {
+    const detail::ProgramImpl* program, const Device* /*device*/, uint64_t /*build_key*/) noexcept {
     if (!is_enabled()) {
         return;
     }
@@ -146,7 +145,7 @@ void Inspector::program_compile_started(
 }
 
 void Inspector::program_compile_already_exists(
-    const detail::ProgramImpl* program, const IDevice* /*device*/, uint64_t /*build_key*/) noexcept {
+    const detail::ProgramImpl* program, const Device* /*device*/, uint64_t /*build_key*/) noexcept {
     if (!is_enabled()) {
         return;
     }
@@ -166,7 +165,7 @@ void Inspector::program_compile_already_exists(
 
 void Inspector::program_kernel_compile_finished(
     const detail::ProgramImpl* program,
-    const IDevice* device,
+    const Device* device,
     const std::shared_ptr<Kernel>& kernel,
     const tt::tt_metal::JitBuildOptions& build_options,
     const std::string& binary_root) noexcept {
@@ -206,7 +205,7 @@ void Inspector::program_kernel_compile_finished(
 }
 
 void Inspector::program_compile_finished(
-    const detail::ProgramImpl* program, const IDevice* /*device*/, uint64_t /*build_key*/) noexcept {
+    const detail::ProgramImpl* program, const Device* /*device*/, uint64_t /*build_key*/) noexcept {
     if (!is_enabled()) {
         return;
     }
@@ -383,7 +382,7 @@ void Inspector::mesh_socket_created(const distributed::MeshSocket* socket) noexc
         std::map<std::tuple<uint32_t, uint32_t, uint32_t>, inspector::MeshSocketLocalCoreData> by_core;
         for (const auto& conn : socket->get_config().socket_connection_config) {
             const auto& local_core = is_sender ? conn.sender_core : conn.receiver_core;
-            if (!mesh_device->is_local(local_core.device_coord)) {
+            if (!mesh_device->impl().is_local(local_core.device_coord)) {
                 continue;  // Another rank owns this core and reports it itself.
             }
             auto* local_device = internal::get_device(*mesh_device, local_core.device_coord);
@@ -527,73 +526,6 @@ void Inspector::global_semaphore_reset(const distributed::MeshBuffer* buffer, ui
         }
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG("Failed to log global semaphore reset: {}", e.what());
-    }
-}
-
-void Inspector::emit_debug_entry(
-    const distributed::MeshWorkloadImpl* mesh_workload,
-    uint64_t runtime_id,
-    std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
-    std::optional<distributed::MeshTraceId> trace_id) noexcept {
-    if (!is_enabled()) {
-        return;
-    }
-    auto* data = get_inspector_data();
-    if (!data) {
-        // Inspector failed to initialize, no need to print failure message again.
-        return;
-    }
-    try {
-        if (trace_id.has_value()) {
-            // Trace-capture path: route into the per-trace bucket so the entry survives until release_trace.
-            std::lock_guard<std::mutex> lock(data->trace_runtime_entries_mutex);
-            auto& bucket = data->trace_runtime_entries[*trace_id];
-            auto& slot = bucket.emplace_back();
-            slot.workload_id = mesh_workload->get_id();
-            slot.runtime_id = runtime_id;
-            slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
-            slot.trace_id = trace_id;
-            if (data->runtime_entries_logging_enabled) {
-                data->logger.log_runtime_entry(slot);
-            }
-        } else {
-            std::lock_guard<std::mutex> lock(data->runtime_entries_mutex);
-            auto pos = data->runtime_entries_write_pos;
-            auto& slot = data->runtime_entries[pos % inspector::Data::kRuntimeEntriesCapacity];
-            slot.workload_id = mesh_workload->get_id();
-            slot.runtime_id = runtime_id;
-            slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
-            slot.trace_id.reset();
-            if (pos == 2 * inspector::Data::kRuntimeEntriesCapacity) {
-                data->runtime_entries_write_pos = inspector::Data::kRuntimeEntriesCapacity + 1;
-            } else {
-                data->runtime_entries_write_pos++;
-            }
-            if (data->runtime_entries_logging_enabled) {
-                data->logger.log_runtime_entry(slot);
-            }
-        }
-    } catch (const std::exception& e) {
-        TT_INSPECTOR_LOG("Failed to emit debug entry: {}", e.what());
-    }
-}
-
-void Inspector::release_trace(distributed::MeshTraceId trace_id) noexcept {
-    if (!is_enabled()) {
-        return;
-    }
-    auto* data = get_inspector_data();
-    if (!data) {
-        return;
-    }
-    try {
-        std::lock_guard<std::mutex> lock(data->trace_runtime_entries_mutex);
-        data->trace_runtime_entries.erase(trace_id);
-    } catch (const std::exception& e) {
-        TT_INSPECTOR_LOG("Failed to release trace runtime entries: {}", e.what());
     }
 }
 
@@ -761,47 +693,5 @@ std::string Inspector::get_kernel_elf_path(int watcher_kernel_id, uint32_t proce
     }
     return elf_path;
 }
-
-namespace experimental::inspector {
-
-bool IsEnabled() { return Inspector::is_enabled(); }
-
-bool ShouldCaptureTensorSpecs() {
-    return tt::tt_metal::MetalContext::instance().rtoptions().get_inspector_capture_tensor_specs();
-}
-
-std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
-    tt::tt_metal::distributed::MeshCommandQueue& mesh_cq) {
-    // MeshCommandQueue::trace_id() is only supported in fast dispatch and would throw otherwise.
-    if (!mesh_cq.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
-        return std::nullopt;
-    }
-    return mesh_cq.trace_id();
-}
-
-std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint8_t cq_id) {
-    // The queue is only looked up with fast dispatch (trace_id() is not supported otherwise).
-    if (!tt::tt_metal::MetalContext::instance().rtoptions().get_fast_dispatch()) {
-        return std::nullopt;
-    }
-    return GetCurrentMeshTraceId(mesh_device->mesh_command_queue(cq_id));
-}
-
-void EmitMeshWorkloadDebugEntry(
-    tt::tt_metal::distributed::MeshWorkload& workload,
-    uint64_t runtime_id,
-    std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
-    std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id) {
-    tt::tt_metal::Inspector::emit_debug_entry(
-        &workload.impl(), runtime_id, operation_name, std::move(tensor_specs), trace_id);
-}
-
-void ReleaseTraceDebugEntries(tt::tt_metal::distributed::MeshTraceId trace_id) {
-    tt::tt_metal::Inspector::release_trace(trace_id);
-}
-
-}  // namespace experimental::inspector
 
 }  // namespace tt::tt_metal

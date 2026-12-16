@@ -12,7 +12,6 @@
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -1013,7 +1012,7 @@ uint32_t marker_test_iterations() {
 class ScopedDebugDumpTuning {
 public:
     ScopedDebugDumpTuning(
-        std::vector<tt::tt_metal::IDevice*> devices,
+        std::vector<tt::tt_metal::Device*> devices,
         std::chrono::milliseconds poll,
         std::chrono::milliseconds full_read,
         std::chrono::milliseconds margin) :
@@ -1049,7 +1048,7 @@ private:
         tt::tt_metal::LaunchIntervalBasedProfilerReadThread(tt::tt_metal::MetalContext::instance(), devices_);
     }
 
-    std::vector<tt::tt_metal::IDevice*> devices_;
+    std::vector<tt::tt_metal::Device*> devices_;
     std::chrono::milliseconds prev_poll_;
     std::chrono::milliseconds prev_full_read_;
     std::chrono::milliseconds prev_margin_;
@@ -1113,7 +1112,7 @@ TEST_F(NOCDebuggingFixture, IncrementalProcessingDuringLongKernel) {
 TEST_F(NOCDebuggingFixture, IncrementalProcessingFastCycle) {
     // Collected here (where the fixture's device list is in scope) because the retuned thread has to be relaunched
     // covering every device, not just the one this test runs on -- see ScopedDebugDumpTuning.
-    std::vector<tt::tt_metal::IDevice*> all_devices;
+    std::vector<tt::tt_metal::Device*> all_devices;
     for (const auto& md : this->devices_) {
         for (auto* d : md->impl().get_devices()) {
             all_devices.push_back(d);

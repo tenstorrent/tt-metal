@@ -27,13 +27,13 @@
 
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/topology.hpp"
 #include "dispatch/host_cq.hpp"
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_impl.hpp"
 
 using namespace tt::tt_metal;
@@ -502,35 +502,6 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
 
 void DeviceManager::reset_dispatch_topology() {
     initializers_.erase(DispatchKernelInitializer::key);
-    init_done_.insert(DispatchKernelInitializer::key);
-}
-
-void DeviceManager::initialize_dispatch_firmware(bool force_recreate_topology) {
-    // This function is used by DispatchContext for manual FD setup.
-    // It will re initialize the dispatch firmware on the active devices after it was manually disabled
-    auto active_devices = this->get_all_active_devices();
-    init_done_.erase(DispatchKernelInitializer::key);
-    if (force_recreate_topology) {
-        reset_dispatch_topology();
-        // Create the initializer from scratch if this is the first time FD is being dynamically initialized.
-        // Or recreate the initializer after reset (it was erased so that topology can be recreated for FD).
-        auto dispatch_kernel_initializer = std::make_unique<DispatchKernelInitializer>(
-            descriptor_,
-            ctx_.get_dispatch_core_manager(),
-            this,
-            [this]() -> tt::tt_fabric::ControlPlane& { return env_impl_.get_control_plane(); },
-            [this]() -> const tt::tt_metal::DispatchQueryManager& { return ctx_.get_dispatch_query_manager(); },
-            [this](ChipId id) {
-                auto& s = ctx_.dprint_server();
-                return s && s.get() && s->reads_dispatch_cores(id);
-            });
-        if (!active_devices.empty()) {
-            dispatch_kernel_initializer->populate_fd_kernels_only(active_devices);
-        }
-        initializers_[DispatchKernelInitializer::key] = std::move(dispatch_kernel_initializer);
-    }
-    initializers_[DispatchKernelInitializer::key]->init(active_devices, init_done_);
-    initializers_[DispatchKernelInitializer::key]->configure();
     init_done_.insert(DispatchKernelInitializer::key);
 }
 

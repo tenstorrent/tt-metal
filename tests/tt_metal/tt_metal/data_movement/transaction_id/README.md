@@ -65,11 +65,11 @@ Each test case has multiple runs, and each run has a unique runtime host id, ass
 ## Implementation Details
 The test uses five different kernel implementations:
 
-- **writer_reader.cpp**: Standard transaction ID implementation using `noc_async_write_set_trid()` and `noc_async_write_flushed_with_trid()` APIs
-- **writer_reader_one_packet.cpp**: Optimized implementation using one-packet APIs (`noc_async_write_one_packet_with_trid` and `noc_async_read_one_packet`) for improved performance
-- **writer_reader_one_packet_stateful.cpp**: Further optimized implementation using stateful one-packet APIs (`noc_async_write_one_packet_with_trid_with_state` and `noc_async_read_one_packet_with_state`) that reduce per-transaction overhead for smaller transactions
-- **reader_writer.cpp**: Standard transaction ID implementation using `noc_async_read_set_trid()` and `noc_async_read_barrier_with_trid()` APIs
-- **reader_writer_one_packet_stateful.cpp**: Further optimized implementation using stateful one-packet APIs (`noc_async_read_one_packet_with_state_with_trid` and `noc_async_write_one_packet_with_state`) that reduce per-transaction overhead for smaller transactions
+- **writer_reader_2_0.cpp**: Standard transaction ID implementation using `noc_async_write_set_trid()` and `noc_async_write_flushed_with_trid()` APIs
+- **writer_reader_one_packet_2_0.cpp**: Optimized implementation using one-packet APIs (`noc_async_write_one_packet_with_trid` and `noc_async_read_one_packet`) for improved performance
+- **writer_reader_one_packet_stateful_2_0.cpp**: Further optimized implementation using stateful one-packet APIs (`noc_async_write_one_packet_with_trid_with_state` and `noc_async_read_one_packet_with_state`) that reduce per-transaction overhead for smaller transactions
+- **reader_writer_2_0.cpp**: Standard transaction ID implementation using `noc_async_read_set_trid()` and `noc_async_read_barrier_with_trid()` APIs
+- **reader_writer_one_packet_stateful_2_0.cpp**: Further optimized implementation using stateful one-packet APIs (`noc_async_read_one_packet_with_state_with_trid` and `noc_async_write_one_packet_with_state`) that reduce per-transaction overhead for smaller transactions
 
 All kernels implement the same read-after-write or write-after-read pattern but with different NOC API optimizations suited for different transaction size ranges and performance requirements.
 

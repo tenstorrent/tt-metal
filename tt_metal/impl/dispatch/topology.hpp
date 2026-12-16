@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -32,7 +31,6 @@ class ProgramCompileGroup;
 
 namespace tt::tt_metal {
 
-class IDevice;
 class DeviceManager;
 class dispatch_core_manager;
 enum DispatchWorkerType : uint32_t;

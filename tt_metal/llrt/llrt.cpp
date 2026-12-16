@@ -28,7 +28,7 @@
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <impl/debug/watcher_server.hpp>
-#include <internal/l1_ecc_halt.hpp>
+#include "impl/debug/device_error_watch.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include "llrt/hal_types.hpp"
 #include "internal/tt-1xx/blackhole/eth_fw_api.h"

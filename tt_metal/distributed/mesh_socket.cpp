@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <tt_stl/reflection.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include "impl/per_core_allocation/mesh_buffer.hpp"
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"

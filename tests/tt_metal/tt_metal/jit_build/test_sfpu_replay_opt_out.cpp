@@ -9,7 +9,6 @@
 //  - Define absent: no TRISC compile recipe carries the flag (default builds are unchanged).
 //  - Define present: every TRISC recipe (unpack, math, pack) carries it, nothing else in their cflags
 //    changes, and the kernel's JIT cache key changes. The kernel still compiles.
-//  - ProgramDescriptor: the define in KernelDescriptor::defines reaches the kernel.
 //
 // Runs on a mock Blackhole and a mock Quasar; on Quasar only the define-absent case runs.
 
@@ -17,15 +16,10 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <string>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <internal/kernel_build_options.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "tt_metal/impl/kernels/kernel_build_options.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "impl/kernels/kernel.hpp"
@@ -63,33 +57,22 @@ template <typename MockArch>
 class SfpuReplayOptOutFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
     std::shared_ptr<Kernel> compile_blank(bool disable_sfpu_replay_optimization) {
-        distributed::MeshDevice* device = this->devices_.at(0).get();
-        Program program = CreateProgram(*device);
-        KernelHandle handle = CreateKernel(
-            program,
-            kBlankComputeKernel,
-            CoreCoord{0, 0},
-            ComputeConfig{
-                .defines = disable_sfpu_replay_optimization ? std::map<std::string, std::string>{{kNoReplayDefine, "1"}}
-                                                            : std::map<std::string, std::string>{}});
-        program.impl().compile(device);
-        return program.impl().get_kernel(handle);
-    }
-
-    std::shared_ptr<Kernel> compile_blank_metal2() {
-        return this->compile_single_kernel_spec(KernelSpec{
+        KernelSpec spec{
             .unique_id = KernelSpecName{"blank"},
             .source = std::filesystem::path(kBlankComputeKernel),
             .hw_config = ComputeHardwareConfig{},
-        });
+        };
+        if (disable_sfpu_replay_optimization) {
+            spec.compiler_options.defines = {{kNoReplayDefine, "1"}};
+        }
+        return this->compile_single_kernel_spec(std::move(spec));
     }
 };
 
 TYPED_TEST_SUITE(SfpuReplayOptOutFixture, JitBuildMockArchs, JitBuildMockArchName);
 
 TYPED_TEST(SfpuReplayOptOutFixture, DefineAbsentRecipesOmitTheFlag) {
-    auto kernel = this->is_quasar() ? this->compile_blank_metal2()
-                                    : this->compile_blank(/*disable_sfpu_replay_optimization=*/false);
+    auto kernel = this->compile_blank(/*disable_sfpu_replay_optimization=*/false);
     for (uint32_t processor_id : this->binary_processor_types(*kernel)) {
         EXPECT_EQ(this->recipe_cflags(kernel, processor_id).find(kNoReplayFlag), std::string::npos)
             << "trisc" << processor_id;
@@ -111,23 +94,6 @@ TYPED_TEST(SfpuReplayOptOutFixture, DefineFlagReachesEveryTriscRecipe) {
         EXPECT_EQ(without_flag(on), without_flag(this->recipe_cflags(kernel_off, processor_id)))
             << "trisc" << processor_id;
     }
-}
-
-TYPED_TEST(SfpuReplayOptOutFixture, ProgramDescriptorCarriesTheDefine) {
-    JIT_BUILD_SKIP_ON_QUASAR(
-        std::string(kQuasarNotImplemented) +
-        "; also, ProgramDescriptor lowers to the legacy CreateKernel, which Quasar rejects");
-    ProgramDescriptor descriptor;
-    descriptor.kernels.push_back(KernelDescriptor{
-        .kernel_source = kBlankComputeKernel,
-        .core_ranges = CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{0, 0})),
-        .defines = {{kNoReplayDefine, "1"}},
-        .config = ComputeConfigDescriptor{},
-    });
-    Program program(*this->devices_.at(0), descriptor);
-    program.impl().compile(this->devices_.at(0).get());
-    auto kernel = program.impl().get_kernel(0);
-    EXPECT_NE(this->recipe_cflags(kernel, /*math*/ 1).find(kNoReplayFlag), std::string::npos);
 }
 
 }  // namespace tt::tt_metal

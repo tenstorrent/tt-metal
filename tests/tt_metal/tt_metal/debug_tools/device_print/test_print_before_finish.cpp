@@ -11,11 +11,9 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "impl/context/metal_context.hpp"

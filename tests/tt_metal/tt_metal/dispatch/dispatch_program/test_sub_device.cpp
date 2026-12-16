@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <algorithm>
@@ -25,21 +25,18 @@
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "command_queue_fixture.hpp"
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "dispatch_test_utils.hpp"
 #include <gmock/gmock.h>
 #include "gtest/gtest.h"
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include "llrt.hpp"
 #include "multi_command_queue_fixture.hpp"
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "sub_device_test_utils.hpp"
@@ -51,8 +48,7 @@
 #include "unit_tests_dispatch_utils.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
-// Access to internal API: ProgramImpl::validate_circular_buffer_region, legacy dataflow buffers
-#include "tt_metal/impl/dataflow_buffer/dataflow_buffer.hpp"
+// Access to internal API: ProgramImpl::get_id
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
@@ -96,76 +92,6 @@ static tt_metal::Program create_counter_program(
         .work_units = {WorkUnitSpec{.name = "counter", .kernels = {counter_kernel.unique_id}, .target_nodes = cores}},
     };
     return Program(mesh_device, spec);
-}
-
-TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceCBAllocation) {
-    auto mesh_device = devices_[0];
-    if (mesh_device->arch() == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "legacy circular buffers are not usable on Quasar: legacy kernels are rejected and Metal 2.0 "
-                        "programs take DFBs";
-    }
-    CoreRangeSet sharded_cores_1 = CoreRange({0, 0}, {2, 2});
-    SubDevice sub_device_1(std::array{sharded_cores_1});
-    auto sub_device_manager_1 = mesh_device->create_sub_device_manager({sub_device_1}, k_local_l1_size);
-    DeviceAddr l1_unreserved_base = mesh_device->allocator()->get_base_allocator_addr(HalMemType::L1);
-    DeviceAddr l1_max_size = mesh_device->l1_size_per_core();
-    DeviceAddr l1_total_size = l1_max_size - l1_unreserved_base;
-    mesh_device->load_sub_device_manager(sub_device_manager_1);
-    // Program-local CBs are DRAM-aligned from persistent high-water. Leave three
-    // local-L1 slots so a 1x CB fits and a 4x CB overlaps the top-down global buffer.
-    uint32_t global_buffer_size = l1_total_size - (k_local_l1_size * 3);
-    ShardSpecBuffer global_shard_spec_buffer =
-        ShardSpecBuffer(sharded_cores_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {sharded_cores_1.num_cores(), 1});
-
-    distributed::ReplicatedBufferConfig replicated_config_1 = {
-        sharded_cores_1.num_cores() * global_buffer_size,
-    };
-    distributed::DeviceLocalBufferConfig local_config_1 = {
-        .page_size = global_buffer_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(global_shard_spec_buffer, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-    };
-    auto global_buffer = distributed::MeshBuffer::create(replicated_config_1, local_config_1, mesh_device.get());
-    Program program = CreateProgram(*mesh_device);
-
-    uint32_t src0_cb_index = tt::CBIndex::c_0;
-    tt::tt_metal::CircularBufferConfig cb_src0_config =
-        tt::tt_metal::CircularBufferConfig(k_local_l1_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, hal::get_l1_alignment());
-    auto cb_src0 = tt::tt_metal::CreateCircularBuffer(program, sharded_cores_1, cb_src0_config);
-
-    program.impl().prepare_ephemeral_allocation(mesh_device.get());
-    program.impl().allocate_circular_buffers(mesh_device.get());
-    program.impl().validate_circular_buffer_region(mesh_device.get());
-    UpdateCircularBufferTotalSize(program, cb_src0, k_local_l1_size * 4);
-    program.impl().prepare_ephemeral_allocation(mesh_device.get());
-    program.impl().allocate_circular_buffers(mesh_device.get());
-    EXPECT_THROW(program.impl().validate_circular_buffer_region(mesh_device.get()), std::exception);
-    global_buffer.reset();
-    program.impl().validate_circular_buffer_region(mesh_device.get());
-    program.impl().compile_and_allocate(mesh_device.get(), false);
-    program.impl().compile_and_allocate(mesh_device.get(), false);  // cached layout, still no L1 collision
-    ShardSpecBuffer local_shard_spec_buffer =
-        ShardSpecBuffer(sharded_cores_1, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {sharded_cores_1.num_cores(), 1});
-    distributed::DeviceLocalBufferConfig local_config_2 = {
-        .page_size = global_buffer_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(local_shard_spec_buffer, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-    };
-
-    auto local_buffer = distributed::MeshBuffer::create(replicated_config_1, local_config_2, mesh_device.get());
-    EXPECT_THROW(program.impl().validate_circular_buffer_region(mesh_device.get()), std::exception);
-    EXPECT_THROW(program.impl().compile_and_allocate(mesh_device.get(), false), std::exception);
-    UpdateCircularBufferTotalSize(program, cb_src0, k_local_l1_size / 4);
-    program.impl().prepare_ephemeral_allocation(mesh_device.get());
-    program.impl().allocate_circular_buffers(mesh_device.get());
-    program.impl().validate_circular_buffer_region(mesh_device.get());
-    EXPECT_NO_THROW(program.impl().compile_and_allocate(mesh_device.get(), false));
-    EXPECT_NO_THROW(program.impl().compile_and_allocate(mesh_device.get(), false));
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->remove_sub_device_manager(sub_device_manager_1);
 }
 
 void test_sub_device_synchronization(distributed::MeshDevice* device) {
@@ -777,7 +703,7 @@ TEST_F(UnitMeshMultiCQSingleDeviceFixture, TensixTestCQOwnershipTakenByEmptyWork
     distributed::MeshWorkload blank_workload;
     blank_workload.add_program(device_range_, create_blank_program(*mesh_device, CoreRange({0, 0}, {0, 0})));
     distributed::MeshWorkload empty_workload;
-    empty_workload.add_program(device_range_, tt_metal::CreateProgram(*mesh_device));
+    empty_workload.add_program(device_range_, tt_metal::Program());
 
     distributed::EnqueueMeshWorkload(cq0, blank_workload, false);
     distributed::Finish(cq0);
@@ -799,7 +725,7 @@ TEST_F(UnitMeshMultiCQSingleDeviceFixture, TensixTestCQOwnershipHandoffBehindRun
     auto& cq1 = mesh_device->mesh_command_queue(1);
 
     const CoreCoord blocked_core{0, 0};
-    auto semaphore = CreateGlobalSemaphore(*mesh_device, CoreRangeSet(CoreRange(blocked_core, blocked_core)), 0);
+    auto semaphore = GlobalSemaphore(*mesh_device, CoreRangeSet(CoreRange(blocked_core, blocked_core)), 0);
     tt_metal::Program program = create_single_kernel_program(
         *mesh_device,
         "syncer",
@@ -849,7 +775,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchToDefaultNoStrayRes
     mesh_device->clear_loaded_sub_device_manager();
 
     const CoreCoord blocked_core{0, 0};
-    auto semaphore = CreateGlobalSemaphore(*mesh_device, CoreRangeSet(CoreRange(blocked_core, blocked_core)), 0);
+    auto semaphore = GlobalSemaphore(*mesh_device, CoreRangeSet(CoreRange(blocked_core, blocked_core)), 0);
     tt_metal::Program program = create_single_kernel_program(
         *mesh_device,
         "syncer",
@@ -1062,145 +988,12 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchFromEveryLaunchSlot
     mesh_device->remove_sub_device_manager(manager_b);
 }
 
-enum class ProgramObject { semaphore, circular_buffer, dataflow_buffer };
-
-static std::string_view object_name(ProgramObject object) {
-    switch (object) {
-        case ProgramObject::semaphore: return "semaphore";
-        case ProgramObject::circular_buffer: return "circular buffer";
-        case ProgramObject::dataflow_buffer: return "dataflow buffer";
-    }
-    return "";
-}
-
-// A blank kernel on core (0, 0), and `object` on `object_cores`.
-static Program program_with(
-    distributed::MeshDevice& mesh_device, ProgramObject object, const CoreRangeSet& object_cores) {
-    const CoreRange kernel_core({0, 0}, {0, 0});
-    const std::string blank = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp";
-    Program program = CreateProgram(mesh_device);
-    const KernelHandle kernel = CreateKernel(
-        program,
-        blank,
-        kernel_core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    switch (object) {
-        case ProgramObject::semaphore: CreateSemaphore(program, object_cores, 0); break;
-        case ProgramObject::circular_buffer:
-            CreateCircularBuffer(
-                program,
-                object_cores,
-                CircularBufferConfig(2048, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
-                    .set_page_size(tt::CBIndex::c_0, 2048));
-            break;
-        case ProgramObject::dataflow_buffer: {
-            const KernelHandle consumer = CreateKernel(
-                program,
-                blank,
-                kernel_core,
-                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-            const uint32_t dfb = experimental::dfb::CreateDataflowBuffer(
-                program, object_cores, experimental::dfb::DataflowBufferConfig{.entry_size = 1024, .num_entries = 2});
-            experimental::dfb::BindDataflowBufferToProducerConsumerKernels(program, dfb, kernel, consumer);
-            break;
-        }
-    }
-    return program;
-}
-
 // Sub-device 0 holds (0, 0)-(2, 2) and sub-device 1 holds (3, 3)-(4, 4); (5, 5) lies in neither.
 static SubDeviceManagerId create_split_manager(distributed::MeshDevice& mesh_device) {
     return mesh_device.create_sub_device_manager(
         {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))}),
          SubDevice(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))})},
         k_local_l1_size);
-}
-
-// An object reaching another sub-device puts the program on both, so it is refused under the manager, every time;
-// without it the program runs. Idle cores of the kernels' sub-device and worker cores in no sub-device are fine, and
-// a program without kernels is on its objects' sub-device.
-TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOtherSubDevices) {
-    using ::testing::AllOf;
-    using ::testing::HasSubstr;
-    using ::testing::ThrowsMessage;
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
-    }
-    auto mesh_device = devices_[0];
-    auto& cq = mesh_device->mesh_command_queue(0);
-    const auto split = create_split_manager(*mesh_device);
-    const std::vector<ProgramObject> objects = {
-        ProgramObject::semaphore, ProgramObject::circular_buffer, ProgramObject::dataflow_buffer};
-    const CoreRangeSet into_sub_device_1(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})});
-    for (const ProgramObject object : objects) {
-        SCOPED_TRACE(object_name(object));
-        Program program = program_with(*mesh_device, object, into_sub_device_1);
-        // The refusal says what the program has on each sub-device.
-        const auto refused = ThrowsMessage<std::runtime_error>(AllOf(
-            HasSubstr("Programs must be executed on a single sub-device"),
-            HasSubstr(fmt::format("sub-device 1 (program {}: {}", program.impl().get_id(), object_name(object))),
-            HasSubstr("on {[3-3 - 3-3]})")));
-        distributed::MeshWorkload workload;
-        workload.add_program(device_range_, std::move(program));
-        distributed::EnqueueMeshWorkload(cq, workload, false);
-        distributed::Finish(cq);
-        mesh_device->load_sub_device_manager(split);
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            EXPECT_THAT([&] { distributed::EnqueueMeshWorkload(cq, workload, false); }, refused);
-        }
-        mesh_device->clear_loaded_sub_device_manager();
-        distributed::EnqueueMeshWorkload(cq, workload, false);
-        distributed::Finish(cq);
-    }
-
-    mesh_device->load_sub_device_manager(split);
-    for (const ProgramObject object : objects) {
-        distributed::MeshWorkload workload;
-        workload.add_program(
-            device_range_,
-            program_with(
-                *mesh_device, object, CoreRangeSet(std::vector{CoreRange({0, 0}, {2, 2}), CoreRange({5, 5}, {5, 5})})));
-        distributed::EnqueueMeshWorkload(cq, workload, false);
-    }
-    Program without_kernels = CreateProgram(*mesh_device);
-    CreateSemaphore(without_kernels, CoreRange({3, 3}, {3, 3}), 0);
-    EXPECT_EQ(without_kernels.impl().determine_sub_device_ids(mesh_device.get()), std::vector{SubDeviceId{1}});
-    distributed::MeshWorkload workload_without_kernels;
-    workload_without_kernels.add_program(device_range_, std::move(without_kernels));
-    distributed::EnqueueMeshWorkload(cq, workload_without_kernels, false);
-    distributed::Finish(cq);
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->remove_sub_device_manager(split);
-}
-
-// The first compile drops sub-devices derived earlier, under every manager, so objects added after a lookup still
-// count.
-TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceIdsAreDerivedFromTheCompiledProgram) {
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Quasar rejects legacy kernels, and only a legacy program takes objects after it is created";
-    }
-    auto mesh_device = devices_[0];
-    const auto split = create_split_manager(*mesh_device);
-    const auto whole = mesh_device->create_sub_device_manager(
-        {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {4, 4}))})}, k_local_l1_size);
-    Program program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        CoreRange({0, 0}, {0, 0}),
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    mesh_device->load_sub_device_manager(split);
-    EXPECT_EQ(program.impl().determine_sub_device_ids(mesh_device.get()), std::vector{SubDeviceId{0}});
-    CreateSemaphore(program, CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})}), 0);
-    mesh_device->load_sub_device_manager(whole);
-    program.impl().compile(mesh_device.get());  // its first compile, under another manager
-    mesh_device->load_sub_device_manager(split);
-    EXPECT_THAT(
-        program.impl().determine_sub_device_ids(mesh_device.get()),
-        ::testing::UnorderedElementsAre(SubDeviceId{0}, SubDeviceId{1}));
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->remove_sub_device_manager(split);
-    mesh_device->remove_sub_device_manager(whole);
 }
 
 // A Metal 2.0 workload can be built under a manager it does not fit. It is refused when enqueued under that manager.
@@ -1244,16 +1037,16 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSub
 // The refusal of kernels on cores in no sub-device names the program and those cores.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceKernelsInNoSubDeviceAreRefused) {
     if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Quasar rejects the legacy kernel this test builds its program from";
+        GTEST_SKIP() << "The kernel below is configured for Wormhole and Blackhole";
     }
     auto mesh_device = devices_[0];
     const auto split = create_split_manager(*mesh_device);
-    Program program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
+    Program program = make_single_kernel_program(
+        *mesh_device,
+        "blank",
         "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
         CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({5, 5}, {5, 5})}),
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        {HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, 0});
     const ProgramId id = program.impl().get_id();
     distributed::MeshWorkload workload;
     workload.add_program(device_range_, std::move(program));

@@ -1,10 +1,9 @@
 name: "(TM-Fabric) Fabric Tests"
 
-# Parent workflow for the fabric hardware + perf pipelines. Delegates to two
-# testlist-driven impls:
+# Parent workflow for the fabric hardware pipeline. Delegates to the
+# testlist-driven impl:
 #   - tm-fabric-tests-impl.yaml       -> tests/pipeline_reorg/fabric_tests.yaml
 #                                        + fabric-cpu-only-tests-impl.yaml (CPU-only)
-#   - tm-fabric-tests-perf-impl.yaml  -> tests/pipeline_reorg/fabric_perf_tests.yaml
 #
 # Scheduled run (nightly cron) covers CPU-only tests only.
 #
@@ -14,11 +13,10 @@ name: "(TM-Fabric) Fabric Tests"
 #     true, so the form is fully checked out of the box. Uncheck the SKUs you don't want; if every HW
 #     SKU box is unchecked, the HW matrix is skipped entirely (no separate
 #     on/off toggle needed).
-#   * hw-test-names / perf-test-names: comma-separated entry-name filters for
-#     power-user narrowing. Every valid entry name is listed inline in each
-#     input's description so it can be copied straight from the Run workflow UI.
-#     If the entry list changes in fabric_tests.yaml / fabric_perf_tests.yaml,
-#     update the matching description here too.
+#   * hw-test-names: comma-separated entry-name filter for power-user
+#     narrowing. Every valid entry name is listed inline in the input's
+#     description so it can be copied straight from the Run workflow UI.
+#     If the entry list changes in fabric_tests.yaml, update the description here too.
 
 on:
   schedule:
@@ -68,35 +66,12 @@ on:
       hw-test-names:
         description: >
           Filter by test name. Composes on top of the per-SKU checkboxes above.
-          WH N300 scaleout unit tests , t3k fabric tests , t3k UDM tests ,
+          WH N300 scaleout unit tests , t3k fabric tests ,
           6U fabric quick , 6U multi-process ,
           BH fabric 1D unit tests , BH fabric 2D fixture unit tests ,
-          BH fabric mux v2 unit tests , BH fabric UDM mode unit tests ,
-          BH fabric channel trimming tests ,
-          BH ttnn UDM unit tests , BH fabric system health tests ,
-          BH fabric stability nightly tests , BH ccl nightly tests ,
-          BH fabric infra unit tests , BH fabric graph builder tests, BH fabric inter-domain sanity
-        required: false
-        default: ""
-        type: string
-      run-fabric-perf-tests:
-        description: "Run T3K fabric perf ubench (fabric_perf_tests.yaml)"
-        required: false
-        default: true
-        type: boolean
-      perf-enabled-skus:
-        description: "Comma-separated SKUs for the perf matrix (or ALL_SKUS_IN_TESTS)"
-        required: false
-        default: "ALL_SKUS_IN_TESTS"
-        type: string
-      # Keep the "Available names" list below in sync with tests/pipeline_reorg/fabric_perf_tests.yaml.
-      perf-test-names:
-        description: >
-          Filter by test name.
-          T3K ubench - Fabric BW && Latency ,
-          T3K ubench - Fabric Mux BW ,
-          Fabric ubench - Mux V2 Throughput ,
-          Fabric Collectives ubench - Point to Point
+          BH fabric mux v2 unit tests ,
+          BH fabric channel trimming tests , BH fabric system health tests ,
+          BH fabric graph builder tests , BH fabric inter-domain sanity
         required: false
         default: ""
         type: string
@@ -195,16 +170,3 @@ jobs:
             ) || 'ALL_SKUS_IN_TESTS' }}
       test-names: ${{ inputs.hw-test-names || '' }}
 
-  fabric-perf-tests:
-    if: ${{
-      (github.event_name == 'workflow_dispatch' && inputs.run-fabric-perf-tests != false)
-      || github.event_name == 'push' }}
-    needs: build-artifact
-    secrets: inherit
-    uses: ./.github/workflows/tm-fabric-tests-perf-impl.yaml
-    with:
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enabled-skus: ${{ inputs.perf-enabled-skus || 'ALL_SKUS_IN_TESTS' }}
-      test-names: ${{ inputs.perf-test-names || '' }}

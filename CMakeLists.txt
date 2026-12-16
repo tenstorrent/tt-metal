@@ -138,14 +138,10 @@ set(CMAKE_INSTALL_MESSAGE NEVER)
 ############################################################################################################################
 message(STATUS "ENABLE_LIBCXX: ${ENABLE_LIBCXX}")
 message(STATUS "Build shared libs: ${BUILD_SHARED_LIBS}")
-message(STATUS "Build Python bindings: ${WITH_PYTHON_BINDINGS}")
 message(STATUS "Build Programming Examples: ${BUILD_PROGRAMMING_EXAMPLES}")
 message(STATUS "Build TT METAL Tests: ${TT_METAL_BUILD_TESTS}")
-message(STATUS "Build TTNN Tests: ${TTNN_BUILD_TESTS}")
 message(STATUS "Build with Unity builds: ${TT_UNITY_BUILDS}")
 message(STATUS "Build with LTO: ${TT_LTO_ENABLED}")
-message(STATUS "Build with Shared TTNN Sublibraries: ${ENABLE_TTNN_SHARED_SUBLIBS}")
-message(STATUS "Build with LightMetal Trace Enabled: ${TT_ENABLE_LIGHT_METAL_TRACE}")
 message(STATUS "Build with Multihost Distributed Compute: ${ENABLE_DISTRIBUTED}")
 
 ############################################################################################################################
@@ -202,7 +198,6 @@ set(TT_X86_MARCH "x86-64-v3" CACHE STRING "x86_64 architecture passed to -march"
 # TT_METAL_DEPRECATION_WARNINGS=ON reports deprecated calls as warnings that never become errors,
 # so the full project still builds with CMAKE_COMPILE_WARNING_AS_ERROR on.
 if(TT_METAL_DEPRECATION_WARNINGS)
-    # The same pair tt-train uses for its own target.
     set(_deprecated_declarations_flags
         -Wdeprecated-declarations
         -Wno-error=deprecated-declarations
@@ -239,13 +234,6 @@ add_compile_options(
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-overloaded-virtual>"
 )
 
-# Planned to be temporary, remove later.
-if(TT_ENABLE_LIGHT_METAL_TRACE)
-    add_compile_definitions(TT_ENABLE_LIGHT_METAL_TRACE=1)
-else()
-    add_compile_definitions(TT_ENABLE_LIGHT_METAL_TRACE=0)
-endif()
-
 # Control compile time logging for TT_METAL - needs to be set before PCH compilation
 if(NOT DEFINED TT_METAL_ENABLE_LOGGING)
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -271,18 +259,6 @@ string(REPLACE ${PROJECT_NAME} ${PROJECT_NAME_LOWER} CMAKE_INSTALL_DOCDIR ${CMAK
 if(ENABLE_CODE_TIMERS)
     add_compile_definitions(TT_ENABLE_CODE_TIMERS)
 endif()
-
-# Descriptor cache-hit fast-path parity check: on every fast-path hit, rebuild the descriptor and
-# assert the patched runtime args + CB addresses match a full rebuild. A debug/CI regression net for
-# incomplete in-place re-application (SDXL silu / MorehAdamW). OFF by default (per-hit rebuild cost).
-# The check is compiled only in ttnn (mesh_device_operation_adapter.hpp), so the
-# TT_DESCRIPTOR_PATCHING_PARITY_CHECK definition is scoped to the ttnn target in ttnn/CMakeLists.txt
-# rather than applied globally.
-option(
-    ENABLE_DESCRIPTOR_PATCHING_PARITY_CHECK
-    "Assert descriptor cache-hit fast-path parity against a full rebuild (debug/CI)."
-    OFF
-)
 
 add_library(metal_common_pch STATIC)
 add_library(TT::CommonPCH ALIAS metal_common_pch)
@@ -335,8 +311,7 @@ add_subdirectory(tt_stl)
 
 add_subdirectory(tools)
 add_subdirectory(tt_metal)
-add_subdirectory(ttnn)
-if(TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS)
+if(TT_METAL_BUILD_TESTS)
     add_subdirectory(${PROJECT_SOURCE_DIR}/tests)
 endif()
 
@@ -376,7 +351,7 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
 endif()
 
 ############################################################################################################################
-# Install targets for build artifacts and nanobinds
+# Install targets for build artifacts
 # For top level install: cmake --build build --target install  or  make/ninja install -C build
 ############################################################################################################################
 # Install for build artifacts that will upload build/lib
@@ -408,10 +383,6 @@ add_custom_target(
         ${CMAKE_COMMAND} -E remove_directory ${PROJECT_SOURCE_DIR}/built
     COMMENT "Cleaning `built` directory"
 )
-
-if(BUILD_TT_TRAIN)
-    add_subdirectory(tt-train)
-endif()
 
 # If we've been asked to build static libs, packaging is left up to them to sort out.
 if(TT_INSTALL)

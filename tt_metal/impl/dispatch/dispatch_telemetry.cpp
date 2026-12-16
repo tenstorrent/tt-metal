@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <tt-metalium/experimental/dispatch_telemetry.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>

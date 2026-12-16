@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <internal/service/service_core_manager.hpp>
-#include <internal/l1_ecc_halt.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
+#include "impl/internal/service/service_core_manager.hpp"
+#include "impl/debug/device_error_watch.hpp"
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
-#include <tt-metalium/experimental/sockets/named_shm.hpp>
+#include "tt_metal/distributed/named_shm.hpp"
 #include "tt_metal/distributed/hd_socket_connector_state.hpp"
-#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
+#include "tt_metal/distributed/hd_socket_descriptor.hpp"
 #include "tt_metal/distributed/pcie_core_writer.hpp"
 #include "tt_metal/distributed/noc_pinned_buffer.hpp"
-#include <tt-metalium/experimental/sockets/shm_resource_tracker.hpp>
+#include "tt_metal/distributed/shm_resource_tracker.hpp"
 #include <tt-umd/driver_atomics.hpp>
 #include "tt_metal/impl/buffers/d2h_socket_internal.hpp"
 #include "impl/context/metal_context.hpp"
@@ -25,7 +25,7 @@
 #endif
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "impl/dispatch/host_cq.hpp"
 #include "impl/threading/thread_pool.hpp"
@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <cstring>
+#include "impl/dispatch/host_device_transfer.hpp"
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -164,7 +165,7 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shar
 #endif
     using_hugepage_ = true;
 
-    auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
+    auto* device = mesh_device->impl().get_device(sender_core_.device_coord);
     auto device_id = device->id();
     AuxRegionAllocator& aux_region_allocator = cq_backing(*device).aux_region_allocator();
     TT_FATAL(
@@ -224,8 +225,8 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
 
     std::optional<DeviceAddr> preallocated_addr;
     auto& svc = mesh_device->impl().metal_context().get_service_core_manager();
-    auto* sender_device = mesh_device->is_local(sender_core_.device_coord)
-                              ? internal::get_device(*mesh_device, sender_core_.device_coord)
+    auto* sender_device = mesh_device->impl().is_local(sender_core_.device_coord)
+                              ? mesh_device->impl().get_device(sender_core_.device_coord)
                               : nullptr;
     if (sender_device && svc.claimed_cores(sender_device->id()).contains(sender_core_.core_coord)) {
         svc_config_l1_addr_ = svc.allocate_l1(sender_device, sender_core_.core_coord, config_buffer_size);
@@ -286,7 +287,7 @@ void D2HSocket::write_socket_metadata(
             tt_cxy_pair(device_id, sender_virtual_core(*mesh_device, device_id)),
             config_buffer_address_ + env.get_hal().get_l1_noc_offset(sender_core_type_));
     } else {
-        IDevice* device = internal::get_device(*mesh_device, sender_core_.device_coord);
+        auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
         tt::tt_metal::detail::WriteToDeviceL1(
             device, sender_core_.core_coord, config_buffer_address_, config_data, CoreType::WORKER);
     }
@@ -402,7 +403,7 @@ void D2HSocket::init_common(const std::shared_ptr<MeshDevice>& mesh_device) {
     } else {
         data_info = init_host_buffer_hugepage(mesh_device);
 
-        auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
+        auto* device = mesh_device->impl().get_device(sender_core_.device_coord);
         auto [bs_host_ptr, bs_dev_addr] = cq_backing(*device).aux_region_allocator().allocate(sizeof(uint32_t));
         hugepage_bytes_sent_host_ptr_ = static_cast<volatile uint32_t*>(bs_host_ptr);
         *const_cast<uint32_t*>(hugepage_bytes_sent_host_ptr_) = 0;
@@ -580,7 +581,7 @@ D2HSocket::~D2HSocket() noexcept {
         try {
             config_buffer_.reset();
             auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
-            auto* sender_device = internal::get_device(*mesh_device_, sender_core_.device_coord);
+            auto* sender_device = mesh_device_->impl().get_device(sender_core_.device_coord);
             svc.deallocate_l1(sender_device, sender_core_.core_coord, svc_config_l1_addr_.value());
         } catch (const std::exception& e) {
             log_warning(LogMetal, "D2HSocket destructor: service-core L1 release failed: {}", e.what());
@@ -755,7 +756,7 @@ void D2HSocket::notify_sender() {
 }
 
 void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
-    if (mesh_device_ && !mesh_device_->is_local(sender_core_.device_coord)) {
+    if (mesh_device_ && !mesh_device_->impl().is_local(sender_core_.device_coord)) {
         return;
     }
     // A connector process drains the FIFO: it advances read_ptr and bytes_acked in

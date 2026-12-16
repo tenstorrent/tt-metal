@@ -16,6 +16,8 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>  // TensorSpec / TensorLayout / PageConfig / ...
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
+
 // Named rather than anonymous: these tests are part of a unity build, where two anonymous namespaces
 // merge into one and same-named helpers collide.
 namespace tt::tt_metal::experimental::tensor_spec_relaxation_tests {
@@ -34,7 +36,7 @@ TensorSpec make_spec(Shape shape, Layout layout = Layout::TILE, DataType dtype =
 // boundary its padded H/W as its alignment.
 TensorSpec make_aligned_spec(Shape shape, const Alignment& alignment, Layout layout = Layout::TILE) {
     MemoryConfig memory_config{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
-    TensorLayout tensor_layout(DataType::BFLOAT16, PageConfig(layout), memory_config, alignment);
+    TensorLayout tensor_layout = tensor_layout_with_custom_alignment(DataType::BFLOAT16, PageConfig(layout), memory_config, alignment);
     return TensorSpec(std::move(shape), std::move(tensor_layout));
 }
 
@@ -483,7 +485,7 @@ TensorSpecRelaxations relaxation_from_bits(unsigned bits) {
 TensorSpec make_nd_sharded_spec(Shape shape, Shape nd_shard_shape, const Alignment& alignment = Alignment{}) {
     const CoreRangeSet grid({CoreRange({0, 0}, {7, 7})});
     MemoryConfig memory_config{BufferType::L1, NdShardSpec{std::move(nd_shard_shape), grid}};
-    TensorLayout tensor_layout(DataType::BFLOAT16, PageConfig(Layout::TILE), memory_config, alignment);
+    TensorLayout tensor_layout = tensor_layout_with_custom_alignment(DataType::BFLOAT16, PageConfig(Layout::TILE), memory_config, alignment);
     return TensorSpec(std::move(shape), std::move(tensor_layout));
 }
 

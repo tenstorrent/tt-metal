@@ -4,9 +4,9 @@
 
 #pragma once
 
-// Implementation object behind the public H2DSocket handle (see
-// tt-metalium/experimental/sockets/h2d_socket.hpp). Private to libtt_metal: it names
-// MeshBuffer, PinnedMemory, UMD windows and the SHM connector state that the public
+// Implementation object behind the H2DSocket handle (see
+// tt_metal/distributed/h2d_socket.hpp). It names
+// MeshBuffer, PinnedMemory, UMD windows and the SHM connector state that the handle
 // header deliberately does not include.
 
 #include <cstdint>
@@ -18,8 +18,8 @@
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/h2d_socket.hpp"
+#include "tt_metal/distributed/mesh_socket.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 

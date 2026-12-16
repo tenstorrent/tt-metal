@@ -11,7 +11,6 @@
 #include <unordered_set>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -122,7 +121,7 @@ std::vector<std::pair<CoreCoord, CoreRangeSet>> build_dram_sender_mapping(
         "Cannot build a DRAM sender mapping for a mesh with no local devices (shape {}); a submesh whose slots are "
         "all owned by another host/rank has no device to resolve the senders' endpoint roles against.",
         mesh_device->shape());
-    const IDevice* reference_device = devices.front();
+    const Device* reference_device = devices.front();
     std::vector<std::pair<CoreCoord, CoreRangeSet>> mapping;
     const bool dual_senders_per_bank = split == DramSenderSplit::TwoPerBank;
     mapping.reserve((dual_senders_per_bank ? 2 : 1) * bank_to_receivers.size());
@@ -261,7 +260,7 @@ HalProgrammableCoreType state_core_programmable_type(DramSenderPlacement placeme
 }
 
 DramSenderStateCore dram_sender_state_core(
-    const distributed::MeshDevice& mesh_device, const IDevice* device, const CoreCoord& sender_logical) {
+    const distributed::MeshDevice& mesh_device, const Device* device, const CoreCoord& sender_logical) {
     if (placement_of(mesh_device) == DramSenderPlacement::DispatchEngine) {
         return {dram_sender_dispatch_engine(mesh_device.impl().get_context_id(), device->id()), CoreType::DISPATCH};
     }
@@ -276,14 +275,14 @@ uint64_t dram_sender_l1_noc_addr(const distributed::MeshDevice& mesh_device, Dev
 }
 
 CoreCoord dram_sender_virtual_core(
-    const distributed::MeshDevice& mesh_device, const IDevice* device, const CoreCoord& sender_logical) {
+    const distributed::MeshDevice& mesh_device, const Device* device, const CoreCoord& sender_logical) {
     const DramSenderStateCore state = dram_sender_state_core(mesh_device, device, sender_logical);
     return device->virtual_core_from_logical_core(state.logical, state.core_type);
 }
 
 void write_dram_sender_l1(
     const distributed::MeshDevice& mesh_device,
-    IDevice* device,
+    Device* device,
     const CoreCoord& sender_logical,
     DeviceAddr local_addr,
     std::span<const std::byte> bytes) {

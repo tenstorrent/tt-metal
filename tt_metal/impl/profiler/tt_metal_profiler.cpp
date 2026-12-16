@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <core_descriptor.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include "impl/profiler/profiler.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -41,7 +40,7 @@
 #include "context/context_types.hpp"
 #include "context/metal_context.hpp"
 #include "context/metal_env_accessor.hpp"
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include "llrt.hpp"
 #include "llrt/hal.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -80,7 +79,7 @@ namespace detail {
 void setControlBuffer(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     std::vector<uint32_t>& control_buffer,
     bool force_slow_dispatch = false) {
 #if defined(TRACY_ENABLE)
@@ -124,7 +123,7 @@ void setControlBuffer(
 }
 
 void syncDeviceHost(
-    MetalContext& ctx, distributed::MeshDevice* mesh_device, IDevice* device, CoreCoord logical_core, bool doHeader) {
+    MetalContext& ctx, distributed::MeshDevice* mesh_device, Device* device, CoreCoord logical_core, bool doHeader) {
     ZoneScopedC(tracy::Color::Tomato3);
     auto& env = MetalEnvAccessor(ctx.get_env()).impl();
     if (!env.get_rtoptions().get_profiler_sync_enabled()) {
@@ -344,7 +343,7 @@ void setShift(MetalContext& ctx, int device_id, int64_t shift, double scale, con
 }
 
 void peekDeviceData(
-    MetalContext& ctx, distributed::MeshDevice* mesh_device, IDevice* device, std::vector<CoreCoord>& worker_cores) {
+    MetalContext& ctx, distributed::MeshDevice* mesh_device, Device* device, std::vector<CoreCoord>& worker_cores) {
     ZoneScoped;
     auto device_id = device->id();
     std::string zoneName = fmt::format("peek {}", device_id);
@@ -385,11 +384,11 @@ void syncDeviceDevice(MetalContext& ctx, ChipId device_id_sender, ChipId device_
     }
 
     const auto& device_manager = ctx.device_manager();
-    auto get_active_device = [&device_manager](ChipId id) -> IDevice* {
+    auto get_active_device = [&device_manager](ChipId id) -> Device* {
         return device_manager->is_device_active(id) ? device_manager->get_active_device(id) : nullptr;
     };
-    IDevice* device_sender = get_active_device(device_id_sender);
-    IDevice* device_receiver = get_active_device(device_id_receiver);
+    Device* device_sender = get_active_device(device_id_sender);
+    Device* device_receiver = get_active_device(device_id_receiver);
 
     if (device_sender != nullptr and device_receiver != nullptr) {
         constexpr std::uint16_t sample_count = 240;
@@ -729,14 +728,14 @@ void ProfilerSync(MetalContext& ctx, ProfilerSyncState state) {
 #endif
 }
 
-void ClearProfilerControlBuffer(IDevice* device) {
+void ClearProfilerControlBuffer(Device* device) {
 #if defined(TRACY_ENABLE)
     std::vector<uint32_t> control_buffer(kernel_profiler::PROFILER_L1_CONTROL_VECTOR_SIZE, 0);
     detail::setControlBuffer(MetalContext::instance(extract_context_id(device)), nullptr, device, control_buffer);
 #endif
 }
 
-void InitDeviceProfiler(MetalContext& ctx, IDevice* device) {
+void InitDeviceProfiler(MetalContext& ctx, Device* device) {
 #if defined(TRACY_ENABLE)
     ZoneScoped;
     auto& env = MetalEnvAccessor(ctx.get_env()).impl();
@@ -827,7 +826,7 @@ void InitDeviceProfiler(MetalContext& ctx, IDevice* device) {
 #endif
 }
 
-bool areAllCoresDispatchCores(MetalContext& ctx, IDevice* device, const std::vector<CoreCoord>& virtual_cores) {
+bool areAllCoresDispatchCores(MetalContext& ctx, Device* device, const std::vector<CoreCoord>& virtual_cores) {
     const ChipId device_id = device->id();
     const uint8_t device_num_hw_cqs = device->num_hw_cqs();
     const auto& dispatch_core_config = ctx.get_dispatch_core_config();
@@ -861,7 +860,7 @@ bool onlyProfileDispatchCores(const llrt::RunTimeOptions& rtoptions, const Profi
 static void ReadDeviceProfilerResultsImpl(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     ProfilerReadState state,
     const std::optional<ProfilerOptionalMetadata>& metadata) {
@@ -933,7 +932,7 @@ static void ReadDeviceProfilerResultsImpl(
 void ReadDeviceProfilerResults(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     ProfilerReadState state,
     const std::optional<ProfilerOptionalMetadata>& metadata) {
@@ -950,7 +949,7 @@ void ReadDeviceProfilerResults(
 void ReadDeviceProfilerResultsInternal(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     ProfilerReadState state,
     const std::optional<ProfilerOptionalMetadata>& metadata,
@@ -998,13 +997,9 @@ bool dumpDeviceProfilerDataMidRun(const llrt::RunTimeOptions& rtoptions, const P
     return rtoptions.get_profiler_mid_run_dump() && state == ProfilerReadState::NORMAL;
 }
 
-bool getProgramsPerfDataMidRun(const llrt::RunTimeOptions& rtoptions) {
-    return rtoptions.get_profiler_mid_run_dump() && rtoptions.get_profiler_cpp_post_process();
-}
-
 void ProcessDeviceProfilerResults(
     MetalContext& ctx,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     ProfilerReadState state,
     const std::optional<ProfilerOptionalMetadata>& metadata) {
@@ -1042,7 +1037,7 @@ void ProcessDeviceProfilerResults(
 }
 
 std::vector<CoreCoord> getVirtualCoresForProfiling(
-    MetalContext& ctx, const IDevice* device, const ProfilerReadState state) {
+    MetalContext& ctx, const Device* device, const ProfilerReadState state) {
     std::vector<CoreCoord> virtual_cores;
 
     const ChipId device_id = device->id();
@@ -1100,7 +1095,7 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
 }
 
 void ReadDeviceProfilerResults(
-    IDevice* device, ProfilerReadState state, const std::optional<ProfilerOptionalMetadata>& metadata) {
+    Device* device, ProfilerReadState state, const std::optional<ProfilerOptionalMetadata>& metadata) {
 #if defined(TRACY_ENABLE)
     ZoneScoped;
 
@@ -1222,7 +1217,7 @@ void ReadMeshDeviceProfilerResults(
 
     const std::unique_ptr<ProfilerStateManager>& profiler_state_manager = ctx.profiler_state_manager();
 
-    if (useFastDispatch(ctx, &mesh_device, &mesh_device)) {
+    if (useFastDispatch(ctx, &mesh_device, nullptr)) {
         for (auto device_id : mesh_device.get_device_ids()) {
             auto profiler_it = profiler_state_manager->device_profiler_map.find(device_id);
             TT_ASSERT(profiler_it != profiler_state_manager->device_profiler_map.end());
@@ -1279,168 +1274,10 @@ void ReadMeshDeviceProfilerResults(
 #endif
 }
 
-namespace experimental {
-
-namespace {
-
-constexpr std::string_view DEVICE_KERNEL_DURATION_KEY = "DEVICE KERNEL DURATION [ns]";
-
-experimental::KernelDurationSummary summarize_kernel_duration_for_program_set(
-    const std::set<experimental::ProgramAnalysisData>& perf_data,
-    uint64_t histogram_min_ns,
-    uint64_t histogram_max_ns,
-    uint32_t histogram_buckets) {
-    experimental::KernelDurationSummary summary;
-
-    std::vector<uint64_t> kernel_durations_ns;
-    kernel_durations_ns.reserve(perf_data.size());
-
-    for (const auto& program : perf_data) {
-        auto it = program.program_analyses_results.find(std::string(DEVICE_KERNEL_DURATION_KEY));
-        if (it == program.program_analyses_results.end()) {
-            continue;
-        }
-        const uint64_t duration_ns = it->second.duration;
-        if (duration_ns == 0) {
-            continue;
-        }
-        kernel_durations_ns.push_back(duration_ns);
-    }
-
-    if (!kernel_durations_ns.empty()) {
-        summary.count = kernel_durations_ns.size();
-        const auto [min_it, max_it] = std::minmax_element(kernel_durations_ns.begin(), kernel_durations_ns.end());
-        summary.min_ns = *min_it;
-        summary.max_ns = *max_it;
-
-        long double sum = 0.0L;
-        for (uint64_t v : kernel_durations_ns) {
-            sum += static_cast<long double>(v);
-        }
-        summary.avg_ns = static_cast<double>(sum / static_cast<long double>(summary.count));
-    }
-
-    // Histogram range:
-    // - By default (histogram_min_ns == 0 and histogram_max_ns == 0), span the observed [min..max].
-    // - If data is empty, use a conservative fallback.
-    constexpr uint64_t FALLBACK_MIN_NS = 100;
-    constexpr uint64_t FALLBACK_MAX_NS = 10'000'000;  // 10ms
-    uint64_t hist_min = histogram_min_ns;
-    uint64_t hist_max = histogram_max_ns;
-
-    if (hist_min == 0 && hist_max == 0) {
-        if (summary.count > 0) {
-            hist_min = summary.min_ns;
-            hist_max = summary.max_ns;
-        } else {
-            hist_min = FALLBACK_MIN_NS;
-            hist_max = FALLBACK_MAX_NS;
-        }
-    } else {
-        if (hist_min == 0) {
-            hist_min = summary.count > 0 ? summary.min_ns : FALLBACK_MIN_NS;
-        }
-        if (hist_max == 0) {
-            hist_max = summary.count > 0 ? summary.max_ns : FALLBACK_MAX_NS;
-        }
-    }
-    hist_max = std::max(hist_max, hist_min);
-
-    summary.histogram =
-        tt::tt_metal::detail::make_quantized_histogram_ns(kernel_durations_ns, hist_min, hist_max, histogram_buckets);
-
-    return summary;
-}
-
-}  // namespace
-
-std::map<ChipId, std::set<ProgramAnalysisData>> GetLatestProgramsPerfData() {
-    std::map<ChipId, std::set<ProgramAnalysisData>> latest_programs_perf_data;
-#if defined(TRACY_ENABLE)
-    ZoneScoped;
-
-    ProfilerRegistry::instance().with_sole_attached([&](const ProfilerStateManager* profiler_state_manager) {
-        if (profiler_state_manager == nullptr) {
-            log_warning(
-                tt::LogMetal,
-                "No device is being profiled. Either enable profiling or open the device before calling this API.");
-            return;
-        }
-        if (!detail::getProgramsPerfDataMidRun(profiler_state_manager->env_.get_rtoptions())) {
-            return;
-        }
-
-        for (const auto& [device_id, device_programs_perf_analyses] :
-             profiler_state_manager->device_programs_perf_analyses_map) {
-            if (device_programs_perf_analyses.empty()) {
-                latest_programs_perf_data[device_id] = {};
-            } else {
-                latest_programs_perf_data[device_id] = device_programs_perf_analyses.back();
-            }
-        }
-    });
-
-#endif
-    return latest_programs_perf_data;
-}
-
-std::map<ChipId, std::set<ProgramAnalysisData>> GetAllProgramsPerfData() {
-    std::map<ChipId, std::set<ProgramAnalysisData>> all_programs_perf_data;
-#if defined(TRACY_ENABLE)
-    ZoneScoped;
-
-    ProfilerRegistry::instance().with_sole_attached([&](const ProfilerStateManager* profiler_state_manager) {
-        if (profiler_state_manager == nullptr) {
-            log_warning(
-                tt::LogMetal,
-                "No device is being profiled. Either enable profiling or open the device before calling this API.");
-            return;
-        }
-        if (!detail::getProgramsPerfDataMidRun(profiler_state_manager->env_.get_rtoptions())) {
-            return;
-        }
-
-        for (const auto& [device_id, device_programs_perf_analyses] :
-             profiler_state_manager->device_programs_perf_analyses_map) {
-            std::set<ProgramAnalysisData>& device_all_programs_perf_data = all_programs_perf_data[device_id];
-            for (const auto& programs_perf_analysis : device_programs_perf_analyses) {
-                device_all_programs_perf_data.insert(programs_perf_analysis.begin(), programs_perf_analysis.end());
-            }
-        }
-    });
-
-#endif
-    return all_programs_perf_data;
-}
-
-std::map<ChipId, KernelDurationSummary> GetLatestKernelDurationSummary(
-    uint64_t histogram_min_ns, uint64_t histogram_max_ns, uint32_t histogram_buckets) {
-    std::map<ChipId, KernelDurationSummary> summaries;
-    const auto perf_data = GetLatestProgramsPerfData();
-    for (const auto& [chip_id, program_set] : perf_data) {
-        summaries[chip_id] = summarize_kernel_duration_for_program_set(
-            program_set, histogram_min_ns, histogram_max_ns, histogram_buckets);
-    }
-    return summaries;
-}
-
-std::map<ChipId, KernelDurationSummary> GetAllKernelDurationSummary(
-    uint64_t histogram_min_ns, uint64_t histogram_max_ns, uint32_t histogram_buckets) {
-    std::map<ChipId, KernelDurationSummary> summaries;
-    const auto perf_data = GetAllProgramsPerfData();
-    for (const auto& [chip_id, program_set] : perf_data) {
-        summaries[chip_id] = summarize_kernel_duration_for_program_set(
-            program_set, histogram_min_ns, histogram_max_ns, histogram_buckets);
-    }
-    return summaries;
-}
-
-}  // namespace experimental
-
-void LaunchIntervalBasedProfilerReadThread(MetalContext& ctx, const std::vector<IDevice*>& active_devices) {
+void LaunchIntervalBasedProfilerReadThread(MetalContext& ctx, const std::vector<Device*>& active_devices) {
 #if defined(TRACY_ENABLE)
     std::unordered_map<ChipId, std::vector<CoreCoord>> virtual_cores_map;
-    for (IDevice* device : active_devices) {
+    for (Device* device : active_devices) {
         virtual_cores_map[device->id()] = detail::getVirtualCoresForProfiling(ctx, device, ProfilerReadState::NORMAL);
     }
 

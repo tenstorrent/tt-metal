@@ -19,13 +19,10 @@
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>

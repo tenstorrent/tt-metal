@@ -4,8 +4,8 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -29,6 +29,7 @@
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include "distributed/mesh_trace.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 using MeshTraceId = tt::tt_metal::distributed::MeshTraceId;
 using MeshTraceBuffer = tt::tt_metal::distributed::MeshTraceBuffer;
@@ -45,10 +46,11 @@ static_assert(
 
 std::atomic<uint64_t> SubDeviceManager::next_sub_device_manager_id_ = 0;
 
-SubDeviceManager::SubDeviceManager(ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, IDevice* device) :
+SubDeviceManager::SubDeviceManager(
+    ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, distributed::MeshDevice* device) :
     id_(next_sub_device_manager_id_++), sub_devices_(sub_devices.begin(), sub_devices.end()), device_(device) {
     TT_ASSERT(device != nullptr, "Device must not be null");
-    context_id_ = extract_context_id(device);
+    context_id_ = device->impl().get_context_id();
     this->local_l1_size_ =
         tt::align(local_l1_size, MetalContext::instance(context_id_).hal().get_alignment(HalMemType::L1));
     this->validate_sub_devices();
@@ -59,14 +61,16 @@ SubDeviceManager::SubDeviceManager(ttsl::Span<const SubDevice> sub_devices, Devi
 }
 
 SubDeviceManager::SubDeviceManager(
-    IDevice* device, std::unique_ptr<AllocatorImpl>&& global_allocator, ttsl::Span<const SubDevice> sub_devices) :
+    distributed::MeshDevice* device,
+    std::unique_ptr<AllocatorImpl>&& global_allocator,
+    ttsl::Span<const SubDevice> sub_devices) :
     id_(next_sub_device_manager_id_++),
     sub_devices_(sub_devices.begin(), sub_devices.end()),
     device_(device),
     local_l1_size_(0) {
     TT_ASSERT(device != nullptr, "Device must not be null");
 
-    context_id_ = extract_context_id(device);
+    context_id_ = device->impl().get_context_id();
     this->populate_sub_device_ids();
     // No need to validate sub-devices since this constructs a sub-device of the entire grid
     this->populate_num_cores();
@@ -280,8 +284,8 @@ void SubDeviceManager::populate_sub_allocators() {
     if (local_l1_size_ == 0) {
         return;
     }
-    const auto& global_allocator_config = device_->allocator_impl()->get_config();
-    auto& persistent_l1 = device_->allocator_impl()->persistent_l1();
+    const auto& global_allocator_config = device_->impl().allocator_impl()->get_config();
+    auto& persistent_l1 = device_->impl().allocator_impl()->persistent_l1();
     // Construct allocator config from soc_desc
     // Take max alignment to satisfy NoC rd/wr constraints
     // Tensix/Eth -> PCIe/DRAM src and dst addrs must be L1_ALIGNMENT aligned

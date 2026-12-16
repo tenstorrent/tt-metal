@@ -5,7 +5,6 @@
 #pragma once
 
 #include "fabric_fixture.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>

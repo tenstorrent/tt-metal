@@ -356,12 +356,6 @@ jobs:
       - name: Pull image
         timeout-minutes: 10
         run: docker pull ${{ needs.get-image-tags.outputs.bh-glx-image-tag }}
-      - name: Run deployment tests
-        timeout-minutes: 20
-        run: |
-          docker run --network none -v /dev/hugepages-1G:/dev/hugepages-1G \
-            --device /dev/tenstorrent \
-            ${{ needs.get-image-tags.outputs.bh-glx-image-tag }} blackhole_glx_deployment_tests
       - name: Run image
         timeout-minutes: 75
         env:
@@ -439,12 +433,6 @@ jobs:
         run: |
           docker run -v /dev/hugepages-1G:/dev/hugepages-1G --device /dev/tenstorrent \
             ${{ needs.get-image-tags.outputs.bh-profiler-image-tag }}
-      - name: Run stress test (P150 only)
-        if: ${{ matrix.bh-card == 'P150' }}
-        timeout-minutes: 30
-        run: |
-          docker run -v /dev/hugepages-1G:/dev/hugepages-1G --device /dev/tenstorrent \
-            ${{ needs.get-image-tags.outputs.bh-image-tag }} blackhole --test-suite test_suite_bh_ttnn_stress_tests
   calculate-to-publish:
     if: ${{ !cancelled() }}
     needs:

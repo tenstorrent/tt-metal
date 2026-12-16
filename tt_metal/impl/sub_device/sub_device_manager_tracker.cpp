@@ -5,7 +5,6 @@
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt_stl/span.hpp>
@@ -36,7 +35,9 @@
 namespace tt::tt_metal {
 
 SubDeviceManagerTracker::SubDeviceManagerTracker(
-    IDevice* device, std::unique_ptr<AllocatorImpl>&& global_allocator, ttsl::Span<const SubDevice> sub_devices) :
+    distributed::MeshDevice* device,
+    std::unique_ptr<AllocatorImpl>&& global_allocator,
+    ttsl::Span<const SubDevice> sub_devices) :
     device_(device) {
     TT_FATAL(device_ != nullptr, "SubDeviceManagerTracker requires a valid device");
     auto sub_device_manager = std::make_unique<SubDeviceManager>(device, std::move(global_allocator), sub_devices);
@@ -71,7 +72,7 @@ SubDeviceManagerId SubDeviceManagerTracker::create_sub_device_manager(
 void SubDeviceManagerTracker::reset_sub_device_state(const std::unique_ptr<SubDeviceManager>& sub_device_manager) {
     auto num_sub_devices = sub_device_manager->num_sub_devices();
     const bool fds_signalling_enabled =
-        MetalContext::instance(extract_context_id(device_)).get_dispatch_query_manager().fds_signalling_enabled();
+        device_->impl().metal_context().get_dispatch_query_manager().fds_signalling_enabled();
     std::vector<uint32_t> workers_per_sub_device;
     workers_per_sub_device.reserve(num_sub_devices);
     for (uint8_t i = 0; i < num_sub_devices; ++i) {
@@ -87,31 +88,24 @@ void SubDeviceManagerTracker::reset_sub_device_state(const std::unique_ptr<SubDe
         }
         workers_per_sub_device.push_back(sub_device.impl()->cores(HalProgrammableCoreType::TENSIX).num_cores());
     }
-    // Dynamic resolution of device types is unclean and poor design. This will be cleaned up
-    // when MeshCommandQueue + HWCommandQueue are unified under the same API
-    if (dynamic_cast<distributed::MeshDevice*>(device_)) {
-        distributed::MeshDevice* mesh_device = dynamic_cast<distributed::MeshDevice*>(device_);
-        // The worker launch message ring buffer and the GO mailboxes are shared by every hardware CQ, so
-        // exactly one CQ resets them. That has to be the last CQ: reset_worker_state drains each of the
-        // preceding CQs, so by the time the last one runs, no other CQ can still have workers in flight
-        // whose GO mailboxes would be remapped out from under them.
-        const uint8_t num_hw_cqs = mesh_device->num_hw_cqs();
-        for (uint8_t cq_id = 0; cq_id < num_hw_cqs; ++cq_id) {
-            mesh_device->impl().mesh_command_queue_base(cq_id).reset_worker_state(
-                /*reset_launch_msg_state=*/cq_id + 1 == num_hw_cqs,
-                num_sub_devices,
-                sub_device_manager->get_core_go_message_mapping(),
-                ttsl::Span<const uint32_t>(workers_per_sub_device.data(), workers_per_sub_device.size()));
-        }
-    } else {
-        TT_FATAL(false, "Sub device managers are unsupported with non-mesh devices");
+    // The worker launch message ring buffer and the GO mailboxes are shared by every hardware CQ, so
+    // exactly one CQ resets them. That has to be the last CQ: reset_worker_state drains each of the
+    // preceding CQs, so by the time the last one runs, no other CQ can still have workers in flight
+    // whose GO mailboxes would be remapped out from under them.
+    const uint8_t num_hw_cqs = device_->num_hw_cqs();
+    for (uint8_t cq_id = 0; cq_id < num_hw_cqs; ++cq_id) {
+        device_->impl().mesh_command_queue_base(cq_id).reset_worker_state(
+            /*reset_launch_msg_state=*/cq_id + 1 == num_hw_cqs,
+            num_sub_devices,
+            sub_device_manager->get_core_go_message_mapping(),
+            ttsl::Span<const uint32_t>(workers_per_sub_device.data(), workers_per_sub_device.size()));
     }
     sub_device_manager->reset_sub_device_stall_group();
 }
 
 void SubDeviceManagerTracker::load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
     TT_FATAL(
-        tt::tt_metal::MetalContext::instance(extract_context_id(device_)).rtoptions().get_fast_dispatch(),
+        device_->impl().metal_context().rtoptions().get_fast_dispatch(),
         "Using sub device managers is unsupported with slow dispatch");
     if (active_sub_device_manager_->id() == sub_device_manager_id) {
         return;

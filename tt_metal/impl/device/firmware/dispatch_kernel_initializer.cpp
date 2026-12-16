@@ -17,6 +17,7 @@
 #include "dispatch/topology.hpp"
 
 #include "llrt/hal/generated/dev_msgs.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::llrt::internal_ {
 void wait_until_cores_done(
@@ -144,7 +145,7 @@ void DispatchKernelInitializer::compile_dispatch_kernels() {
             for (uint32_t ts = tunnel.size() - 1; ts > 0; ts--) {
                 uint32_t mmio_controlled_device_id = tunnel[ts];
                 auto it = std::find_if(
-                    devices_.begin(), devices_.end(), [&](IDevice* d) { return d->id() == mmio_controlled_device_id; });
+                    devices_.begin(), devices_.end(), [&](Device* d) { return d->id() == mmio_controlled_device_id; });
                 if (it != devices_.end()) {
                     dispatch_topology_->populate_cq_static_args(*it);
                 }
@@ -164,7 +165,7 @@ void DispatchKernelInitializer::compile_dispatch_kernels() {
             for (uint32_t ts = tunnel.size() - 1; ts > 0; ts--) {
                 uint32_t mmio_controlled_device_id = tunnel[ts];
                 auto it = std::find_if(
-                    devices_.begin(), devices_.end(), [&](IDevice* d) { return d->id() == mmio_controlled_device_id; });
+                    devices_.begin(), devices_.end(), [&](Device* d) { return d->id() == mmio_controlled_device_id; });
                 if (it != devices_.end()) {
                     dispatch_topology_->create_cq_program(*it);
                 }
@@ -197,7 +198,7 @@ void DispatchKernelInitializer::init_device_command_queues() {
             for (const auto& tunnel : tunnels_from_mmio) {
                 for (uint32_t ts = tunnel.size() - 1; ts > 0; ts--) {
                     uint32_t mmio_controlled_device_id = tunnel[ts];
-                    auto it = std::find_if(devices_.begin(), devices_.end(), [&](IDevice* d) {
+                    auto it = std::find_if(devices_.begin(), devices_.end(), [&](Device* d) {
                         return d->id() == mmio_controlled_device_id;
                     });
                     if (it != devices_.end()) {
@@ -214,9 +215,7 @@ void DispatchKernelInitializer::init_device_command_queues() {
 }
 
 void DispatchKernelInitializer::terminate_command_queues() {
-    for (auto* dev : devices_) {
-        auto* device = dynamic_cast<Device*>(dev);
-        TT_ASSERT(device != nullptr, "Expected concrete Device but got different IDevice subclass");
+    for (auto* device : devices_) {
         for (int cq_id = 0; cq_id < device->num_hw_cqs(); cq_id++) {
             auto& cq = device->command_queue(cq_id);
             cq.terminate();

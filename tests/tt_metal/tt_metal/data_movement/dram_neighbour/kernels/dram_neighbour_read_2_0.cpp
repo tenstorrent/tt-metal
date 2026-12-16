@@ -8,7 +8,7 @@
 #include "experimental/kernel_args.h"
 #include "barrier_sync.hpp"
 
-// Metal 2.0 version of dram_neighbour_read.cpp (named args). The barrier counter is a host-zeroed L1 word on the
+// Reads this core's adjacent DRAM bank (named args). The barrier counter is a host-zeroed L1 word on the
 // coordinator core rather than a program semaphore.
 void kernel_main() {
     uint32_t src_addr = get_arg(args::src_addr);

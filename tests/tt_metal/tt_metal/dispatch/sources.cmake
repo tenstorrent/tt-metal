@@ -7,7 +7,6 @@ set(UNIT_TESTS_DISPATCH_SMOKE_SOURCES
     dispatch_event/test_events.cpp
     dispatch_program/test_dispatch_stress.cpp
     dispatch_program/test_sub_device.cpp
-    dispatch_program/test_kernel_config_buffer.cpp
     # Host-only (no-silicon) suites; their test cases carry the CPU_ prefix and run
     # on the github_hosted_cpu leg of the smoke pipeline instead of device runners.
     dispatch_buffer/test_BufferCorePageMapping_Iterator.cpp
@@ -26,10 +25,8 @@ set(UNIT_TESTS_DISPATCH_BASIC_SOURCES
     dispatch_buffer/test_sub_device.cpp
     dispatch_program/test_dispatch.cpp
     dispatch_program/test_dataflow_cb.cpp
-    dispatch_program/test_global_circular_buffers.cpp
     dispatch_program/test_op_to_op_hazards.cpp
     dispatch_program/test_realtime_profiler_sanity.cpp
-    dispatch_program/test_tensor_prefetcher_dispatch_engine.cpp
     dispatch_trace/test_sub_device.cpp
 )
 

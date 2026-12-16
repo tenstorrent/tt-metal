@@ -25,7 +25,6 @@ private:
     // TODO: consider making host data const when it's only read from.
     void* host_data_ = nullptr;
     std::optional<BufferRegion> region_;
-    uint64_t host_page_stride_ = 0;
     std::shared_ptr<experimental::PinnedMemory> pinned_memory_ = nullptr;
     friend class experimental::ShardDataTransferHelper;
 

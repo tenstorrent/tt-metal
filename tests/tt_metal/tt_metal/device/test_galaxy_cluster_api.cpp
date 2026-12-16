@@ -17,7 +17,7 @@
 #include "impl/context/metal_context.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_metal {

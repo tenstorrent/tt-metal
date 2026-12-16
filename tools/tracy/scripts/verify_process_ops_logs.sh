@@ -17,13 +17,14 @@ else
 fi
 
 # Base tracy command parts
-TRACY_BASE="$PYTHON_CMD -m tracy -v -r -p"
-PYTEST_CMD="-m pytest models/demos/vision/classification/resnet50/ttnn_resnet/tests/test_resnet50_performant.py::test_run_resnet50_trace_2cqs_inference[wormhole_b0-16-DataType.BFLOAT8_B-DataType.BFLOAT8_B-MathFidelity.LoFi-device_params0]"
+TRACY_BASE="$PYTHON_CMD -m tracy -v -r"
+# Workload to profile; override with WORKLOAD_CMD. (The default used to be a ttnn ResNet-50 pytest, removed with ttnn.)
+WORKLOAD_CMD="${WORKLOAD_CMD:-build/programming_examples/profiler/test_timestamped_events}"
 BASE_DIR="test_runtime_analysis_outputs"
 
 echo "=== Comparing Current Commit Runtime Analysis vs Previous Commit Python Processing ==="
 echo "Base tracy command: $TRACY_BASE"
-echo "Pytest command: $PYTEST_CMD"
+echo "Workload command: $WORKLOAD_CMD"
 echo "Output directory: $BASE_DIR"
 echo ""
 
@@ -101,7 +102,7 @@ for scenario in "${TEST_SCENARIOS[@]}"; do
 
     # Step 1: Run test on current commit (generates CSV with runtime analysis)
     echo "Step 1: Running test on current commit..."
-    $TRACY_BASE $tracy_options $PYTEST_CMD > "$BASE_DIR/${test_name}_current.log" 2>&1 || true
+    $TRACY_BASE $tracy_options $WORKLOAD_CMD > "$BASE_DIR/${test_name}_current.log" 2>&1 || true
 
     LATEST_CSV=$(get_latest_csv)
     if [ -z "$LATEST_CSV" ] || [ ! -f "$LATEST_CSV" ]; then

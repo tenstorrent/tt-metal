@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <sys/types.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
@@ -33,7 +32,6 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>

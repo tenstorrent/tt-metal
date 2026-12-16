@@ -16,11 +16,11 @@
 #include <type_traits>
 
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>

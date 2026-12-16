@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/range_lockstep_allocation/buffer.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include <tt_stl/assert.hpp>
@@ -67,13 +67,6 @@ DeviceAddr get_shard_base_address(const Buffer& buffer, const CoreRangeSet& core
     }
     TT_FATAL(address.has_value(), "get_shard_base_address: no cores given for a per-core-allocated buffer");
     return *address;
-}
-
-void copy_per_core_addresses(Buffer& dst, const Buffer& src) {
-    TT_FATAL(
-        dst.impl().per_core_allocation_ && src.impl().per_core_allocation_,
-        "copy_per_core_addresses requires both buffers to use per-core allocation");
-    dst.impl().per_core_addresses_ = src.impl().per_core_addresses_;
 }
 
 BufferShardingArgs& set_per_core_allocation(BufferShardingArgs& args, bool enable) {

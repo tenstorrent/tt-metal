@@ -10,7 +10,6 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/impl/dispatch/dispatch_query_manager.hpp"
@@ -43,8 +42,6 @@ bool run_dm_2d_matmul(distributed::MeshDevice& mesh_device, const MatmulTestConf
             compute_grid.y);
         return false;
     }
-
-    Program program = CreateProgram(mesh_device);
 
     uint32_t grid_cols = test_config.end_logical_core.x - test_config.start_logical_core.x + 1;
     uint32_t grid_rows = test_config.end_logical_core.y - test_config.start_logical_core.y + 1;
@@ -101,16 +98,13 @@ bool run_dm_2d_matmul(distributed::MeshDevice& mesh_device, const MatmulTestConf
 
     uint32_t l1_base_address = unit_tests::dm::get_l1_address_and_size(mesh_device, matmul_cores_list[0]).base_address;
 
-    // L1 layout: in0 source -> in0 mcast out -> in1 source -> in1 mcast out -> RISCV_0/1 barrier scratch.
+    // L1 layout: in0 source -> in0 mcast out -> in1 source -> in1 mcast out.
     uint32_t in0_mcast_output_addr = l1_base_address + in0_max_source_data_bytes + matmul::L1_DEBUG_PADDING_BYTES;
     uint32_t in0_output_total_bytes = K * in0_k_subblock_size_bytes;
 
     uint32_t in1_source_addr = in0_mcast_output_addr + in0_output_total_bytes + matmul::L1_DEBUG_PADDING_BYTES;
     uint32_t in1_mcast_output_addr = in1_source_addr + in1_max_source_data_bytes + matmul::L1_DEBUG_PADDING_BYTES;
     uint32_t in1_output_total_bytes = K * in1_k_subblock_size_bytes;
-
-    uint32_t risc0_local_barrier_addr = (in1_mcast_output_addr + in1_output_total_bytes + 15) & ~15U;
-    uint32_t risc1_local_barrier_addr = risc0_local_barrier_addr + 16;
 
     uint32_t in0_pages = (R * test_config.subblock_r_dim) * (K * test_config.subblock_k_dim);
     uint32_t in0_pages_bytes = in0_pages * test_config.page_size_bytes;
@@ -178,194 +172,83 @@ bool run_dm_2d_matmul(distributed::MeshDevice& mesh_device, const MatmulTestConf
     CoreCoord barrier_coordinator_phys = mesh_device.worker_core_from_logical_core(matmul_cores_list[0]);
     uint32_t num_cores = matmul_cores_list.size();
 
-    if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/matmul/kernels/";
-        KernelSpec in0_spec{
-            .unique_id = KernelSpecName{"in0"},
-            .source = kernels_dir + "in0_kernel_v2_2_0.cpp",
-            .compile_time_args =
-                {{"test_id", test_config.test_id},
-                 {"physical_start_x", (uint32_t)matmul_physical_start_coord.x},
-                 {"physical_start_y", (uint32_t)matmul_physical_start_coord.y},
-                 {"physical_end_x", (uint32_t)matmul_physical_end_coord.x},
-                 {"physical_end_y", (uint32_t)matmul_physical_end_coord.y},
-                 {"num_cores_c_dim", C}},
-            .runtime_arg_schema = {
-                .runtime_arg_names = {"my_col_idx"},
-                .common_runtime_arg_names =
-                    {"l1_base_address",
-                     "k_subblock_size_bytes",
-                     "in0_mcast_output_addr",
-                     "num_subblocks_k_dim",
-                     "barrier_coord_x",
-                     "barrier_coord_y",
-                     "num_cores"},
-                .common_runtime_array_args = {{.name = "col_phys_x", .size = C}}}};
-        KernelSpec in1_spec{
-            .unique_id = KernelSpecName{"in1"},
-            .source = kernels_dir + "in1_kernel_2d_2_0.cpp",
-            .compile_time_args =
-                {{"test_id", test_config.test_id},
-                 {"physical_start_x", (uint32_t)matmul_physical_start_coord.x},
-                 {"physical_start_y", (uint32_t)matmul_physical_start_coord.y},
-                 {"physical_end_x", (uint32_t)matmul_physical_end_coord.x},
-                 {"physical_end_y", (uint32_t)matmul_physical_end_coord.y},
-                 {"num_cores_r_dim", R}},
-            .runtime_arg_schema = {
-                .runtime_arg_names = {"my_row_idx"},
-                .common_runtime_arg_names =
-                    {"l1_base_address",
-                     "k_subblock_size_bytes",
-                     "in1_mcast_output_addr",
-                     "num_subblocks_k_dim",
-                     "barrier_coord_x",
-                     "barrier_coord_y",
-                     "num_cores"},
-                .common_runtime_array_args = {{.name = "row_phys_y", .size = R}}}};
-        ProgramRunArgs::KernelRunArgs in0_run_args{
-            .kernel = in0_spec.unique_id,
-            .common_runtime_arg_values =
-                {{"l1_base_address", l1_base_address},
-                 {"k_subblock_size_bytes", in0_k_subblock_size_bytes},
-                 {"in0_mcast_output_addr", in0_mcast_output_addr},
-                 {"num_subblocks_k_dim", K},
-                 {"barrier_coord_x", (uint32_t)barrier_coordinator_phys.x},
-                 {"barrier_coord_y", (uint32_t)barrier_coordinator_phys.y},
-                 {"num_cores", num_cores}},
-            .common_runtime_array_arg_values = {{"col_phys_x", col_phys_x}}};
-        ProgramRunArgs::KernelRunArgs in1_run_args{
-            .kernel = in1_spec.unique_id,
-            .common_runtime_arg_values =
-                {{"l1_base_address", in1_source_addr},
-                 {"k_subblock_size_bytes", in1_k_subblock_size_bytes},
-                 {"in1_mcast_output_addr", in1_mcast_output_addr},
-                 {"num_subblocks_k_dim", K},
-                 {"barrier_coord_x", (uint32_t)barrier_coordinator_phys.x},
-                 {"barrier_coord_y", (uint32_t)barrier_coordinator_phys.y},
-                 {"num_cores", num_cores}},
-            .common_runtime_array_arg_values = {{"row_phys_y", row_phys_y}}};
-        for (const auto& core : matmul_cores_list) {
-            AddRuntimeArgsForNode(
-                in0_run_args.runtime_arg_values,
-                core,
-                {{"my_col_idx", (uint32_t)(core.x - test_config.start_logical_core.x)}});
-            AddRuntimeArgsForNode(
-                in1_run_args.runtime_arg_values,
-                core,
-                {{"my_row_idx", (uint32_t)(core.y - test_config.start_logical_core.y)}});
-        }
-        program = matmul::create_matmul_program_2_0(
-            mesh_device, matmul_cores, {in0_spec, in1_spec}, {.kernel_run_args = {in0_run_args, in1_run_args}});
-    } else {
-        // in0 row-wise mcast and in1 column-wise mcast; both use rotating senders.
-        uint32_t in0_sender_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t in0_sender_valid_sem_id = CreateSemaphore(program, matmul_cores, 1);
-        uint32_t in0_receiver_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t in1_sender_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t in1_sender_valid_sem_id = CreateSemaphore(program, matmul_cores, 1);
-        uint32_t in1_receiver_sem_id = CreateSemaphore(program, matmul_cores, 0);
-
-        uint32_t risc0_barrier_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t risc0_barrier_done_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t risc1_barrier_sem_id = CreateSemaphore(program, matmul_cores, 0);
-        uint32_t risc1_barrier_done_sem_id = CreateSemaphore(program, matmul_cores, 0);
-
-        vector<uint32_t> risc0_compile_args = {
-            test_config.test_id,                      // 0  Test ID
-            (uint32_t)matmul_physical_start_coord.x,  // 1  Physical start x
-            (uint32_t)matmul_physical_start_coord.y,  // 2  Physical start y
-            (uint32_t)matmul_physical_end_coord.x,    // 3  Physical end x
-            (uint32_t)matmul_physical_end_coord.y,    // 4  Physical end y
-            C,                                        // 5  Number of cores per row (C dim)
-            in0_sender_sem_id,                        // 6  in0 sender semaphore ID
-            in0_sender_valid_sem_id,                  // 7  in0 sender-valid semaphore ID (init 1)
-            in0_receiver_sem_id,                      // 8  in0 receiver semaphore ID
-        };
-
-        vector<uint32_t> risc1_compile_args = {
-            test_config.test_id,                      // 0  Test ID
-            (uint32_t)matmul_physical_start_coord.x,  // 1  Physical start x
-            (uint32_t)matmul_physical_start_coord.y,  // 2  Physical start y
-            (uint32_t)matmul_physical_end_coord.x,    // 3  Physical end x
-            (uint32_t)matmul_physical_end_coord.y,    // 4  Physical end y
-            R,                                        // 5  Number of cores per column (R dim)
-            in1_sender_sem_id,                        // 6  in1 sender semaphore ID
-            in1_sender_valid_sem_id,                  // 7  in1 sender-valid semaphore ID (init 1)
-            in1_receiver_sem_id,                      // 8  in1 receiver semaphore ID
-        };
-
-        auto risc0_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/matmul/kernels/in0_kernel_2d.cpp",
-            matmul_cores,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = risc0_compile_args});
-
-        auto risc1_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/matmul/kernels/in1_kernel_2d.cpp",
-            matmul_cores,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
-                .compile_args = risc1_compile_args});
-
-        for (const auto& core : matmul_cores_list) {
-            uint32_t col_idx = core.x - test_config.start_logical_core.x;
-            uint32_t row_idx = core.y - test_config.start_logical_core.y;
-
-            uint32_t num_in0_k_this_core = 0;
-            for (uint32_t k = col_idx; k < K; k += C) {
-                num_in0_k_this_core++;
-            }
-
-            uint32_t num_in1_k_this_core = 0;
-            for (uint32_t k = row_idx; k < K; k += R) {
-                num_in1_k_this_core++;
-            }
-
-            vector<uint32_t> risc0_core_runtime_args = {
-                l1_base_address,                       // 0  L1 source address for in0 data
-                num_in0_k_this_core,                   // 1  Number of in0 K subblocks this core sends
-                in0_k_subblock_size_bytes,             // 2  Bytes per in0 K subblock
-                in0_mcast_output_addr,                 // 3  in0 multicast output base address
-                col_idx,                               // 4  This core's column index
-                K,                                     // 5  Total K iterations
-                risc0_barrier_sem_id,                  // 6  Barrier arrival semaphore ID
-                (uint32_t)barrier_coordinator_phys.x,  // 7  Barrier coordinator physical X
-                (uint32_t)barrier_coordinator_phys.y,  // 8  Barrier coordinator physical Y
-                num_cores,                             // 9  Total number of cores in barrier
-                risc0_local_barrier_addr,              // 10 Local L1 scratch addr for barrier
-                risc0_barrier_done_sem_id,             // 11 Barrier done semaphore ID
-            };
-            for (uint32_t c = 0; c < C; c++) {
-                risc0_core_runtime_args.push_back(col_phys_x[c]);
-            }
-
-            vector<uint32_t> risc1_core_runtime_args = {
-                in1_source_addr,                       // 0  L1 source address for in1 data
-                num_in1_k_this_core,                   // 1  Number of in1 K subblocks this core sends
-                in1_k_subblock_size_bytes,             // 2  Bytes per in1 K subblock
-                in1_mcast_output_addr,                 // 3  in1 multicast output base address
-                row_idx,                               // 4  This core's row index
-                K,                                     // 5  Total K iterations
-                risc1_barrier_sem_id,                  // 6  Barrier arrival semaphore ID
-                (uint32_t)barrier_coordinator_phys.x,  // 7  Barrier coordinator physical X
-                (uint32_t)barrier_coordinator_phys.y,  // 8  Barrier coordinator physical Y
-                num_cores,                             // 9  Total number of cores in barrier
-                risc1_local_barrier_addr,              // 10 Local L1 scratch addr for barrier
-                risc1_barrier_done_sem_id,             // 11 Barrier done semaphore ID
-            };
-            for (uint32_t r = 0; r < R; r++) {
-                risc1_core_runtime_args.push_back(row_phys_y[r]);
-            }
-
-            tt::tt_metal::SetRuntimeArgs(program, risc0_kernel, core, risc0_core_runtime_args);
-            tt::tt_metal::SetRuntimeArgs(program, risc1_kernel, core, risc1_core_runtime_args);
-        }
+    const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/matmul/kernels/";
+    KernelSpec in0_spec{
+        .unique_id = KernelSpecName{"in0"},
+        .source = kernels_dir + "in0_kernel_v2_2_0.cpp",
+        .compile_time_args =
+            {{"test_id", test_config.test_id},
+             {"physical_start_x", (uint32_t)matmul_physical_start_coord.x},
+             {"physical_start_y", (uint32_t)matmul_physical_start_coord.y},
+             {"physical_end_x", (uint32_t)matmul_physical_end_coord.x},
+             {"physical_end_y", (uint32_t)matmul_physical_end_coord.y},
+             {"num_cores_c_dim", C}},
+        .runtime_arg_schema = {
+            .runtime_arg_names = {"my_col_idx"},
+            .common_runtime_arg_names =
+                {"l1_base_address",
+                 "k_subblock_size_bytes",
+                 "in0_mcast_output_addr",
+                 "num_subblocks_k_dim",
+                 "barrier_coord_x",
+                 "barrier_coord_y",
+                 "num_cores"},
+            .common_runtime_array_args = {{.name = "col_phys_x", .size = C}}}};
+    KernelSpec in1_spec{
+        .unique_id = KernelSpecName{"in1"},
+        .source = kernels_dir + "in1_kernel_2d_2_0.cpp",
+        .compile_time_args =
+            {{"test_id", test_config.test_id},
+             {"physical_start_x", (uint32_t)matmul_physical_start_coord.x},
+             {"physical_start_y", (uint32_t)matmul_physical_start_coord.y},
+             {"physical_end_x", (uint32_t)matmul_physical_end_coord.x},
+             {"physical_end_y", (uint32_t)matmul_physical_end_coord.y},
+             {"num_cores_r_dim", R}},
+        .runtime_arg_schema = {
+            .runtime_arg_names = {"my_row_idx"},
+            .common_runtime_arg_names =
+                {"l1_base_address",
+                 "k_subblock_size_bytes",
+                 "in1_mcast_output_addr",
+                 "num_subblocks_k_dim",
+                 "barrier_coord_x",
+                 "barrier_coord_y",
+                 "num_cores"},
+            .common_runtime_array_args = {{.name = "row_phys_y", .size = R}}}};
+    ProgramRunArgs::KernelRunArgs in0_run_args{
+        .kernel = in0_spec.unique_id,
+        .common_runtime_arg_values =
+            {{"l1_base_address", l1_base_address},
+             {"k_subblock_size_bytes", in0_k_subblock_size_bytes},
+             {"in0_mcast_output_addr", in0_mcast_output_addr},
+             {"num_subblocks_k_dim", K},
+             {"barrier_coord_x", (uint32_t)barrier_coordinator_phys.x},
+             {"barrier_coord_y", (uint32_t)barrier_coordinator_phys.y},
+             {"num_cores", num_cores}},
+        .common_runtime_array_arg_values = {{"col_phys_x", col_phys_x}}};
+    ProgramRunArgs::KernelRunArgs in1_run_args{
+        .kernel = in1_spec.unique_id,
+        .common_runtime_arg_values =
+            {{"l1_base_address", in1_source_addr},
+             {"k_subblock_size_bytes", in1_k_subblock_size_bytes},
+             {"in1_mcast_output_addr", in1_mcast_output_addr},
+             {"num_subblocks_k_dim", K},
+             {"barrier_coord_x", (uint32_t)barrier_coordinator_phys.x},
+             {"barrier_coord_y", (uint32_t)barrier_coordinator_phys.y},
+             {"num_cores", num_cores}},
+        .common_runtime_array_arg_values = {{"row_phys_y", row_phys_y}}};
+    for (const auto& core : matmul_cores_list) {
+        AddRuntimeArgsForNode(
+            in0_run_args.runtime_arg_values,
+            core,
+            {{"my_col_idx", (uint32_t)(core.x - test_config.start_logical_core.x)}});
+        AddRuntimeArgsForNode(
+            in1_run_args.runtime_arg_values,
+            core,
+            {{"my_row_idx", (uint32_t)(core.y - test_config.start_logical_core.y)}});
     }
+    Program program = matmul::create_matmul_program_2_0(
+        mesh_device, matmul_cores, {in0_spec, in1_spec}, {.kernel_run_args = {in0_run_args, in1_run_args}});
 
     log_info(tt::LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, runtime_host_id);
     program.set_runtime_id(runtime_host_id++);

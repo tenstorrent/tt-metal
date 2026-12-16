@@ -10,7 +10,6 @@
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/execution/distributed.hpp>

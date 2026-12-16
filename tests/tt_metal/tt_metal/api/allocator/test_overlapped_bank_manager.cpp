@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"

@@ -6,8 +6,8 @@
 #include <chrono>
 #include <memory>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
 
 constexpr uint32_t WORKER_KEEP_RUNNING = 0;
 constexpr uint32_t WORKER_TEARDOWN = 1;
@@ -24,7 +24,7 @@ struct WorkerMemoryLayout {
 // Allocate L1 memory for worker kernel buffers
 WorkerMemoryLayout allocate_worker_memory();
 
-// Create program with traffic generator kernel
+// Create program with traffic generator kernel, which sends to dest_fabric_node, a neighbour of `device`'s chip.
 // FR-2: Launch worker kernel
 std::shared_ptr<tt_metal::Program> create_traffic_generator_program(
     const std::shared_ptr<tt_metal::distributed::MeshDevice>& device,

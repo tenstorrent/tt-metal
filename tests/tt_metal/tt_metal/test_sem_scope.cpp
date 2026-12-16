@@ -14,11 +14,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
@@ -83,7 +81,6 @@ protected:
         slow_dispatch::WriteToL1(*mesh_device_, core, report_addr, sentinel);
 
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -144,7 +141,7 @@ protected:
             .semaphores = {counter_sem},
             .work_units = work_units,
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
 
         ProgramRunArgs params;
         params.kernel_run_args = {
@@ -192,7 +189,6 @@ protected:
         }
 
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -227,7 +223,7 @@ protected:
             .semaphores = {counter_sem, done_sem},
             .work_units = {main_wu},
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
 
         // Its own virtual coords, for MODE_SELF_NOC_UP's self-targeted remote up.
         const CoreCoord core_virtual = mesh_device_->worker_core_from_logical_core(core);
@@ -280,7 +276,6 @@ protected:
         slow_dispatch::WriteToL1(*mesh_device_, core, report_addr, zero);
 
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -309,7 +304,7 @@ protected:
             .semaphores = {cached_sem, external_sem, done_sem},
             .work_units = {main_wu},
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
 
         ProgramRunArgs params;
         params.kernel_run_args = {

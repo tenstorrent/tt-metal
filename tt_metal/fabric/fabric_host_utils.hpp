@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // FabricType
+#include "tt_metal/fabric/mesh_graph.hpp"  // FabricType
 #include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <tt-umd/types/core_coordinates.hpp>          // CoreType
@@ -100,7 +100,7 @@ std::vector<uint32_t> get_forwarding_link_indices(
     const ControlPlane& control_plane, const FabricNodeId& src_fabric_node_id, const FabricNodeId& dst_fabric_node_id);
 
 // Context-explicit form of the public append_fabric_connection_rt_args: reads the control plane and cluster from
-// `fabric_context` instead of the default MetalContext's. Instantiated for Program and ProgramDescriptor.
+// `fabric_context` instead of the default MetalContext's. Instantiated for Program.
 template <typename ProgramOrDescriptor>
 void append_fabric_connection_rt_args(
     const FabricContext& fabric_context,

@@ -35,23 +35,7 @@ BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 # by construction (single-tile CB, sharded input CB, or single-shot reserve
 # where read_ptr == write_ptr at the call site). They're tracked separately so
 # the lint can still catch NEW violations. Remove an entry as each is fixed.
-KNOWN_VIOLATIONS: frozenset[str] = frozenset(
-    {
-        "ttnn/cpp/ttnn/operations/experimental/ccl/llama_reduce_scatter_create_heads/device/kernels/dataflow/writer_llama_reduce_scatter.cpp",
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_boltz/device/kernels/dataflow/reader_tm_tile_layout_nlp_concat_heads_boltz_sharded.cpp",
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads/device/kernels/dataflow/reader_tm_tile_layout_nlp_concat_heads_sharded.cpp",
-        "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/reader_unary_pad_height_width_sharded.cpp",
-        "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp",
-        "tt-train/sources/ttml/metal/ops/select_target_logit/device/kernels/dataflow/select_target_logit_reader.cpp",
-        "tt-train/sources/ttml/metal/ops/subtract_at_target/device/kernels/dataflow/subtract_at_target_reader.cpp",
-        "tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataflow/reader_cross_entropy_fw_interleaved_start_id.cpp",
-        # Reviewed-safe, NOT a to-fix violation: this writer reserves N packet-header slots at once,
-        # takes the pinned base via get_read_ptr a single time (nothing pops this scratch CB, so the
-        # read ptr never moves), then manually offsets each header by sizeof(PACKET_HEADER_TYPE) — the
-        # headers are distinct and there is no per-iteration get_read_ptr aliasing. Do not "fix" it.
-        "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/writer_all_to_all_combine.cpp",
-    }
-)
+KNOWN_VIOLATIONS: frozenset[str] = frozenset()
 
 
 def strip_comments(text: str) -> str:
@@ -108,7 +92,7 @@ def is_kernel_source(p: Path) -> bool:
 
 
 def iter_default_paths() -> list[Path]:
-    roots = [Path("tt_metal"), Path("ttnn"), Path("tt-train")]
+    roots = [Path("tt_metal")]
     out: list[Path] = []
     for root in roots:
         if not root.exists():

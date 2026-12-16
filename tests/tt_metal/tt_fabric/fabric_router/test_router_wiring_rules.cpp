@@ -7,7 +7,7 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 #include <hostdevcommon/fabric_common.h>
 
 namespace tt::tt_fabric {

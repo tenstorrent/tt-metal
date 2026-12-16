@@ -20,7 +20,7 @@
 #include <tuple>
 
 #include <tt-metalium/discovery/cluster.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"

@@ -23,7 +23,7 @@ on:
         description: "Comma-separated SKUs to run (must match tests yaml and sku_config.yaml)."
       product:
         required: true
-        type: string # tt-metalium or tt-nn
+        type: string # tt-metalium
       enable-watcher:
         description: "Enable watcher"
         default: false
@@ -34,7 +34,7 @@ jobs:
     outputs:
       matrix: ${{ steps.build-matrix.outputs.matrix }}
     env:
-      TESTS_YAML_PATH: ${{ inputs.product == 'tt-metalium' && './tests/pipeline_reorg/runtime_validation_basic_tests.yaml' || './tests/pipeline_reorg/ttnn_validation_basic_tests.yaml' }}
+      TESTS_YAML_PATH: ./tests/pipeline_reorg/runtime_validation_basic_tests.yaml
     steps:
       - name: Checkout the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep

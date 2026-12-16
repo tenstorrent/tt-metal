@@ -6,9 +6,7 @@
 #include <chrono>
 #include <fmt/base.h>
 #include <cstdint>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -24,7 +22,6 @@
 #include <array>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -607,7 +604,7 @@ template <typename T>
 void set_benchmark_counters(
     T& state,
     const TestInfo& info,
-    tt_metal::IDevice* device,
+    tt_metal::Device* device,
     uint32_t total_iterations,
     const std::unordered_map<std::string, uint32_t>& extra_counters = {}) {
     if constexpr (std::is_same_v<T, benchmark::State>) {
@@ -657,7 +654,7 @@ std::array<tt_metal::Program, 2> create_standard_programs(
     DispatchCoreType /*dispatch_core_type*/,
     PrefetcherPipes* prefetcher_pipes) {
     std::array<tt_metal::Program, 2> programs = {
-        tt_metal::CreateProgram(*mesh_device), tt_metal::CreateProgram(*mesh_device)};
+        tt_metal::Program(), tt_metal::Program()};
     if (!initialize_program(info, mesh_device, programs[0], info.slow_kernel_cycles, prefetcher_pipes) ||
         !initialize_program(info, mesh_device, programs[1], info.fast_kernel_cycles, prefetcher_pipes)) {
         throw std::runtime_error("Standard program creation failed");
@@ -685,7 +682,7 @@ std::pair<std::vector<tt_metal::Program>, std::unordered_map<std::string, uint32
     std::vector<tt_metal::Program> programs;
     programs.reserve(num_programs);
     for (uint32_t i = 0; i < num_programs; ++i) {
-        programs.push_back(tt_metal::CreateProgram(*mesh_device));
+        programs.emplace_back();
     }
     uint32_t kernel_runtime = 2000;  // cycles - short enough to focus on dispatch time
 
@@ -842,7 +839,7 @@ static int pgm_dispatch(T& state, TestInfo info) {
         }
 
         // Set benchmark counters before timing (all values are known at this point)
-        set_benchmark_counters(state, info, mesh_device->impl().get_device(0, 0), executor.total_program_iterations);
+        set_benchmark_counters(state, info, mesh_device->impl().get_device(MeshCoordinate(0, 0)), executor.total_program_iterations);
 
         // Run warmup
         executor.warmup_programs();

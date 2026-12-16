@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include "tt_metal/impl/device/mock_device.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "common/mesh_dispatch_fixture.hpp"
@@ -21,6 +21,7 @@
 #include "impl/metal2_host_api/program_spec/program_spec_internal.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -90,7 +91,7 @@ protected:
             .kernels = {std::move(kernel)},
             .work_units = {WorkUnitSpec{.name = "main", .kernels = {name}, .target_nodes = CoreCoord{0, 0}}},
         });
-        program.impl().compile(devices_.at(0).get());
+        program.impl().compile(&devices_.at(0)->impl());
         return program.impl().get_kernel(0);
     }
 

@@ -5,8 +5,19 @@
 import random
 
 import seaborn as sns
+from loguru import logger
 
-import ttnn
+# Python zones and messages go to Tracy through ttnn's bindings. ttnn was removed from tt-metal, so without an
+# installed ttnn they are not recorded: the markers below do nothing (the profiled script still runs, and device and
+# C++ host data are still captured).
+try:
+    import ttnn
+
+    PYTHON_ZONES_AVAILABLE = True
+except ImportError:
+    ttnn = None
+    PYTHON_ZONES_AVAILABLE = False
+    logger.warning("ttnn is not available: Python function/line zones and signposts are not sent to Tracy")
 
 
 def hex_to_int(color):
@@ -31,11 +42,14 @@ callStack = []
 
 
 def tracy_send_message(message):
-    ttnn.tracy_message(message)
+    if PYTHON_ZONES_AVAILABLE:
+        ttnn.tracy_message(message)
 
 
 def tracy_marker_line(frame, event, args):
     global callStack
+    if not PYTHON_ZONES_AVAILABLE:
+        return None
     if event == "call":
         callStack.append("call")
         ttnn.start_tracy_zone(f"{frame.f_code.co_filename}", f"PY_FUNC_{frame.f_code.co_name}", frame.f_lineno)
@@ -62,6 +76,8 @@ def tracy_marker_line(frame, event, args):
 
 
 def tracy_marker_func(frame, event, args):
+    if not PYTHON_ZONES_AVAILABLE:
+        return
     if event in ["call", "c_call"]:
         ttnn.start_tracy_zone(f"{frame.f_code.co_filename}", f"PY_FUNC_{frame.f_code.co_name}", frame.f_lineno)
     elif event in ["return", "c_return", "c_exception"]:
@@ -76,5 +92,7 @@ def tracy_marker_func(frame, event, args):
 
 
 def finish_all_zones():
+    if not PYTHON_ZONES_AVAILABLE:
+        return
     while not ttnn.stop_tracy_zone(color=plotColorFour):
         pass

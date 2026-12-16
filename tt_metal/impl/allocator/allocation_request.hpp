@@ -45,7 +45,7 @@ std::vector<NodeCoord> per_node_allocation_nodes(const std::optional<ShardSpecBu
 
 /// The nodes a range lockstep buffer occupies, whose address only has to be free on them: the
 /// nodes with data of `distribution_spec`, otherwise the grid of `shard_spec`. See
-/// experimental/range_lockstep_allocation/buffer.hpp. Throws when neither names any nodes.
+/// impl/range_lockstep_allocation/buffer.hpp. Throws when neither names any nodes.
 std::vector<NodeCoord> range_lockstep_allocation_nodes(
     const std::optional<BufferDistributionSpec>& distribution_spec, const std::optional<ShardSpecBuffer>& shard_spec);
 

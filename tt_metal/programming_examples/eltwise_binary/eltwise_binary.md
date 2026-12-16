@@ -1,146 +1,107 @@
-# Eltwise binary
+# Eltwise Binary Operation on the Matrix Engine (FPU)
 
+We will add two vectors of 64 bfloat16 tiles with the matrix engine (FPU) of a Tensix node: `c = a + b`, with `b`
+filled with `-1`. The program has a reader, a compute and a writer kernel connected by three dataflow buffers.
 
-We now build a program that will perform eltwise binary operations on a some equal-sized tensors.
-
-We'll go through any new code section by section. This builds on top of previous examples. Note that we have this exact, full example program in [eltwise_binary.cpp](../../../tt_metal/programming_examples/eltwise_binary/eltwise_binary.cpp), so you can follow along.
+The full example program is at [eltwise_binary.cpp](eltwise_binary.cpp).
 
 To build and execute, you may use the following commands:
 ```bash
     ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_eltwise_binary
 ```
-## New buffers
 
-In terms of DRAM buffers, We just need a new buffer for a 2nd source, because we have two source tensors (vectors).
+## Tensors
 
-## Mesh Setup
-
-- **Mesh device**: Create a 1x1 mesh on device 0. The same API scales to larger meshes.
-- **Command queue**: All uploads, downloads, and program executions are enqueued here.
-- **Workload and range**: A workload wraps one or more programs and a device coordinate range to run them on.
+Three DRAM tensors in TILE layout (one tile per page). The inputs are uploaded from row-major host vectors; the
+conversion to tiles happens on the way.
 
 ```cpp
-constexpr int device_id = 0;
-auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+const TensorSpec tensor_spec(
+    Shape{TILE_HEIGHT, TILE_WIDTH * n_tiles},
+    TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE),
+                 MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+MeshTensor a = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
+// ... b, c
+cq.enqueue_write_tensor(HostTensor::from_vector(a_data, tensor_spec), a);
+cq.enqueue_write_tensor(HostTensor::from_vector(b_data, tensor_spec), b);
+```
+
+## Dataflow buffers
+
+Think of dataflow buffers as pipes moving tiles between kernels: `in0` and `in1` from the reader to the compute
+kernel, `out` from the compute kernel to the writer. Each has 2 entries of one tile: while the consumer works on one
+tile, the producer can prepare the next. More entries allow more overlap but use more L1 (SRAM), a precious resource.
+
+## Kernels and compile-time arguments
+
+The number of tiles is the same for every run, so it is a compile-time argument, baked into the kernel binaries:
+
+```cpp
+const KernelSpec::CompileTimeArgs n_tiles_arg = {{"n_tiles", n_tiles}};
+KernelSpec reader{
+    .unique_id = KernelSpecName{"reader"},
+    .source = ".../kernels/dataflow/read_tiles.cpp",
+    .dfb_bindings = {ProducerOf(DFBSpecName{"in0"}, "in0"), ProducerOf(DFBSpecName{"in1"}, "in1")},
+    .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"a"}, .accessor_name = "a"},
+                        {.tensor_parameter_name = TensorParamName{"b"}, .accessor_name = "b"}},
+    .compile_time_args = n_tiles_arg,
+    .hw_config = CreateReaderDataMovementConfig(),
+};
+```
+
+The compute kernel uses math fidelity `HiFi4`, the most accurate mode of the matrix engine (the others, `HiFi3`,
+`HiFi2` and `LoFi`, trade accuracy for speed):
+
+```cpp
+.hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4},
+```
+
+## Kernel code
+
+Reader: for each tile, reserve an entry in both input DFBs, issue both NoC reads (they overlap), wait, push.
+
+```cpp
+in0.reserve_back(1);
+in1.reserve_back(1);
+noc.async_read(a, in0, tile_size_bytes, {.page_id = i}, {});
+noc.async_read(b, in1, tile_size_bytes, {.page_id = i}, {});
+noc.async_read_barrier();
+in0.push_back(1);
+in1.push_back(1);
+```
+
+Compute: add the two front tiles into destination register 0 and pack the result.
+
+```cpp
+compute_kernel_hw_startup(dfb::in0, dfb::in1, dfb::out);
+add_init(dfb::in0, dfb::in1);
+for (uint32_t i = 0; i < n_tiles; i++) {
+    in0.wait_front(1);
+    in1.wait_front(1);
+    tile_regs_acquire();
+    add_tiles(dfb::in0, dfb::in1, 0, 0, dst_reg);
+    tile_regs_commit();
+    tile_regs_wait();
+    out.reserve_back(1);
+    pack_tile(dst_reg, dfb::out);
+    out.push_back(1);
+    in0.pop_front(1);
+    in1.pop_front(1);
+    tile_regs_release();
+}
+```
+
+Writer: wait for a result tile, write it to tile `i` of `c`, pop it.
+
+## Run and check
+
+```cpp
 distributed::MeshWorkload workload;
-auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
-constexpr CoreCoord core = {0, 0};
+workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+distributed::Finish(cq);  // equivalently: EnqueueMeshWorkload(cq, workload, /*blocking=*/true)
+std::vector<bfloat16> result_vec = cq.enqueue_read_tensor(c).to_vector<bfloat16>();
 ```
 
-### DRAM buffers (replicated)
-
-We allocate three DRAM-backed buffers: two inputs and one output. The `ReplicatedBufferConfig` means each device in the mesh gets its own identical allocation. On a unit mesh, this is just one device allocation. Set `page_size` to a single-tile size so NoC transfers operate tile-by-tile.
-
-```cpp
-constexpr uint32_t n_tiles = 64;
-constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
-constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
-
-distributed::DeviceLocalBufferConfig dram_config{
-    .page_size = tile_size_bytes,
-    .buffer_type = BufferType::DRAM};
-distributed::ReplicatedBufferConfig buffer_config{ .size = n_tiles * tile_size_bytes };
-
-auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto dst_dram_buffer  = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-```
-
-Upload host data into the input buffers:
-
-```cpp
-std::vector<bfloat16> a_data(elements_per_tile * n_tiles);
-std::vector<bfloat16> b_data(elements_per_tile * n_tiles, bfloat16(-1.0f));
-// ... fill a_data with random values ...
-distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_data, false);
-distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_data, false);
-```
-
-### Circular buffers (L1 FIFOs)
-
-Create three L1-backed circular buffers to move tiles between kernels. Use two entries per CB for double-buffering to overlap producer and consumer work.
-
-```cpp
-constexpr uint32_t tiles_per_cb = 2;
-tt::CBIndex src0_cb_index = tt::CBIndex::c_0;
-CreateCircularBuffer(program, core, CircularBufferConfig(
-    tiles_per_cb * tile_size_bytes,
-    {{src0_cb_index, tt::DataFormat::Float16_b}})
-    .set_page_size(src0_cb_index, tile_size_bytes));
-
-tt::CBIndex src1_cb_index = tt::CBIndex::c_1;
-CreateCircularBuffer(program, core, CircularBufferConfig(
-    tiles_per_cb * tile_size_bytes,
-    {{src1_cb_index, tt::DataFormat::Float16_b}})
-    .set_page_size(src1_cb_index, tile_size_bytes));
-
-tt::CBIndex dst_cb_index = tt::CBIndex::c_16;
-CreateCircularBuffer(program, core, CircularBufferConfig(
-    tiles_per_cb * tile_size_bytes,
-    {{dst_cb_index, tt::DataFormat::Float16_b}})
-    .set_page_size(dst_cb_index, tile_size_bytes));
-```
-
-### Compute kernel declaration and compile-time defines
-
-We instantiate three kernels:
-- Reader (RISCV_0): reads DRAM tiles into `cb_src0` and `cb_src1`
-- Compute: pops two tiles, adds them, pushes result to `cb_dst`
-- Writer (RISCV_1): writes tiles from `cb_dst` back to DRAM
-
-```cpp
-std::vector<uint32_t> reader_args;
-TensorAccessorArgs(*src0_dram_buffer).append_to(reader_args);
-TensorAccessorArgs(*src1_dram_buffer).append_to(reader_args);
-auto reader = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_binary/kernels/dataflow/read_tiles.cpp",
-    core,
-    DataMovementConfig{ .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = reader_args });
-
-std::vector<uint32_t> writer_args;
-TensorAccessorArgs(*dst_dram_buffer).append_to(writer_args);
-auto writer = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_binary/kernels/dataflow/write_tile.cpp",
-    core,
-    DataMovementConfig{ .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = writer_args });
-
-auto compute = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_binary/kernels/compute/tiles_add.cpp",
-    core,
-    ComputeConfig{ .math_fidelity = tt::tt_metal::MathFidelity::HiFi4 });
-
-SetRuntimeArgs(program, reader,  core, { src0_dram_buffer->address(), src1_dram_buffer->address(), n_tiles });
-SetRuntimeArgs(program, writer,  core, { dst_dram_buffer->address(), n_tiles });
-SetRuntimeArgs(program, compute, core, { n_tiles });
-```
-
-In this program, we have a second source tensor. We will be adding this to the first source tensor.
-
-### Launch and read back
-
-Enqueue the program as a mesh workload. Use non-blocking enqueue and explicitly wait with `Finish(cq)` before reading results.
-
-```cpp
-workload.add_program(device_range, std::move(program));
-distributed::EnqueueMeshWorkload(cq, workload, false);
-distributed::Finish(cq);
-```
-
-Read back from the shard at mesh coordinate `{0, 0}` (on a unit mesh) and validate.
-
-```cpp
-std::vector<bfloat16> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
-```
-
-In this program, we have a second source tensor. We will be adding this to the first source tensor.
-
-## Conclusion
-
-Those are the additional steps for getting eltwise binary operations upmand running on the compute engine. We essentially repeat the same process to chain together two operations, with one DRAM read in the middle to get the intermediate result and hold it in a DRAM buffer. For an example involving matrix multiplication on a single core, please refer to the `Matmul single core` example.
+Each result is compared with `a[i] - 1` within a bfloat16 tolerance.

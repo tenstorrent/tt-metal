@@ -11,7 +11,6 @@
 #include <iterator>
 #include <random>
 #include <sys/types.h>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
@@ -24,10 +23,8 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"
@@ -37,7 +34,6 @@
 #include "test_golden_impls.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/df/float32.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "impl/data_format/bfloat16_utils.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>

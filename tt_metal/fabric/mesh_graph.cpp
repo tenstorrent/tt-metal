@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "fabric_host_utils.hpp"
 
 #include <enchantum/enchantum.hpp>
@@ -20,7 +20,7 @@
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt_stl/indestructible.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
 #include "protobuf/mesh_graph_descriptor.pb.h"
 #include <numeric>
 #include <cmath>

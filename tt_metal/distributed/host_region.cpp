@@ -16,11 +16,11 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include <tt_stl/span.hpp>
 
 namespace tt::tt_metal::experimental {
@@ -345,7 +345,7 @@ void HostRegion::provision(
         throw std::runtime_error("PinnedMemory::Create returned null (is vIOMMU enabled?)");
     }
     // That same coordinate's device, so the NOC address belongs to the chip just pinned.
-    const IDevice* const dev = internal::get_device(*mesh_device, coord);
+    const auto* const dev = internal::get_device(*mesh_device, coord);
     if (dev == nullptr) {
         throw std::runtime_error(fmt::format("provision: chip {} names no device in this mesh", chip));
     }

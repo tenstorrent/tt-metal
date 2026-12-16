@@ -96,7 +96,7 @@ private:
     void clear_expected_num_workers_completed();
     // The CQs share the worker launch message state, so no CQ may reset it while any of them records a trace.
     bool any_cq_capturing_trace() const;
-    MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& get_read_descriptor_queue(IDevice* device);
+    MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& get_read_descriptor_queue(Device* device);
 
     void submit_core_data_memcpy_request(
         const ReadCoreDataDescriptor& read_descriptor,
@@ -253,10 +253,10 @@ protected:
         void* dst,
         std::shared_ptr<experimental::PinnedMemory> pinned_memory,
         const std::optional<BufferRegion>& region,
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
     void submit_memcpy_request(
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         bool blocking,
         std::vector<MemoryPin> memory_pins = {}) override;
     void finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;

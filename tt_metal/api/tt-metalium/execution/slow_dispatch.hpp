@@ -15,7 +15,6 @@
 
 namespace tt::tt_metal {
 class Buffer;
-class IDevice;
 class Program;
 
 namespace detail {
@@ -23,7 +22,7 @@ namespace detail {
 /**
  * Release ownership of the MetalContext singleton instance.
  *
- * The MetalContext is created when a hal function is called or a MeshDevice or IDevice are created. Only one process
+ * The MetalContext is created when a hal function is called or a MeshDevice is created. Only one process
  * can have a MetalContext at any one time. This function destroys the MetalContext instance, releasing all associated
  * resources and allowing another process to create a new MetalContext.
  * All devices must be closed before calling this function.
@@ -70,91 +69,6 @@ void ReadShard(Buffer& buffer, std::vector<DType>& host_buffer, const uint32_t& 
 // The profiler keeps a lightweight declaration to avoid the full API include.
 // NOLINTNEXTLINE(readability-redundant-declaration)
 uint32_t EncodePerDeviceProgramID(uint32_t base_program_id, uint32_t device_id, bool is_host_fallback_op = false);
-
-// clang-format off
-/**
- * Copy data from a host buffer into an L1 buffer. (Note: Current Can not be a CircularBuffer.)
- *
- * Return value: bool
- *
- * | Argument      | Description                                     | Data type                | Valid range                                         | required |
- * |---------------|-------------------------------------------------|--------------------------|-----------------------------------------------------|----------|
- * | device        | The device whose L1 to write data into          | IDevice*                 |                                                     | Yes      |
- * | logical_core  | Logical coordinate of core whose L1 to write to | CoreCoord                | On Grayskull, any valid logical worker coordinate   | Yes      |
- * | address       | Starting address in L1 to write into            | uint32_t                 | Any non-reserved address in L1 that fits for buffer | Yes      |
- * | host_buffer   | Buffer on host whose data to copy from          | std::span<const uint8_t> | Buffer must fit into L1                             | Yes      |
- */
-// clang-format on
-bool WriteToDeviceL1(
-    IDevice* device,
-    const CoreCoord& logical_core,
-    uint32_t address,
-    std::span<const uint8_t> host_buffer,
-    CoreType core_type = CoreType::WORKER);
-/**
- * Copy data from a host buffer into an L1 buffer. (Note: Current Can not be a CircularBuffer.)
- *
- * Return value: bool
- *
- * | Argument      | Description                                     | Data type             | Valid range | required |
- * |---------------|-------------------------------------------------|-----------------------|-----------------------------------------------------|----------|
- * | device        | The device whose DRAM to write data into        | IDevice*              | | Yes      | |
- * logical_core  | Logical coordinate of core whose L1 to write to | CoreCoord             | On Grayskull, any valid
- * logical worker coordinate   | Yes      | | address       | Starting address in L1 to write into            | uint32_t
- * | Any non-reserved address in L1 that fits for buffer | Yes      | | host_buffer   | Buffer on host whose data to
- * copy from          | std::vector<uint32_t> | Buffer must fit into L1                             | Yes      |
- */
-bool WriteToDeviceL1(
-    IDevice* device,
-    const CoreCoord& logical_core,
-    uint32_t address,
-    std::vector<uint32_t>& host_buffer,
-    CoreType core_type = CoreType::WORKER);
-
-// clang-format off
-/**
- * Copy data from an L1 buffer into a host buffer. Must be a buffer, and not a CB.
- *
- * Return value: bool
- *
- * | Argument             | Description                                 | Data type             | Valid range                                       | required |
- * |----------------------|---------------------------------------------|-----------------------|---------------------------------------------------|----------|
- * | device               | The device whose L1 to read data from       | IDevice*              |                                                   | Yes      |
- * | logical_core         | Logical coordinate of core whose L1 to read | CoreCoord             | On Grayskull, any valid logical worker coordinate | Yes      |
- * | address              | Starting address in L1 to read from         | uint32_t              |                                                   | Yes      |
- * | host_buffer          | Buffer on host to copy data into            | std::span<uint8_t>    | Buffer must fit L1 buffer                         | Yes      |
- */
-// clang-format on
-bool ReadFromDeviceL1(
-    IDevice* device,
-    const CoreCoord& logical_core,
-    uint32_t address,
-    std::span<uint8_t> host_buffer,
-    CoreType core_type = CoreType::WORKER);
-
-/**
- * Copy data from an L1 buffer into a host buffer. Must be a buffer, and not a CB.
- *
- * Return value: bool
- *
- * | Argument             | Description                                 | Data type             | Valid range | required
- * |
- * |----------------------|---------------------------------------------|-----------------------|---------------------------------------------------|----------|
- * | device               | The device whose DRAM to read data from     | IDevice*              | | Yes      | |
- * logical_core         | Logical coordinate of core whose L1 to read | CoreCoord            | On Grayskull, any valid
- * logical worker coordinate | Yes      | | address              | Starting address in L1 to read from         |
- * uint32_t              |                                                   | Yes      | | size                 | Size
- * of L1 buffer in bytes                  | uint32_t              |                                                   |
- * Yes      | | host_buffer          | Buffer on host to copy data into            | std::vector<uint32_t> | Buffer must
- * fit L1 buffer                         | Yes      |
- */
-bool ReadFromDeviceL1(
-    IDevice* device,
-    const CoreCoord& logical_core,
-    uint32_t address,
-    uint32_t size,
-    std::vector<uint32_t>& host_buffer,
-    CoreType core_type = CoreType::WORKER);
 
 /**
  * Return the name of the architecture present.

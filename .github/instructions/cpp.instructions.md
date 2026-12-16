@@ -1,6 +1,6 @@
 ---
 description: 'C++20 coding standards for host-side C++ in tt-metal (not device kernels)'
-applyTo: 'tt_stl/**/*.{cpp,hpp,h,cc},tt_metal/*.{cpp,hpp,h},tt_metal/api/**/*.{cpp,hpp,h},tt_metal/common/**/*.{cpp,hpp,h},tt_metal/detail/**/*.{cpp,hpp,h},tt_metal/distributed/**/*.{cpp,hpp,h},tt_metal/fabric/**/*.{cpp,hpp,h},tt_metal/hostdevcommon/**/*.{hpp,h},tt_metal/impl/**/*.{cpp,hpp,h},tt_metal/jit_build/**/*.{cpp,hpp,h},tt_metal/llrt/**/*.{cpp,hpp,h},tt_metal/logging/**/*.{hpp,h},tt_metal/tools/**/*.{cpp,hpp,h},ttnn/cpp/**/*.{cpp,hpp,h},ttnn/core/**/*.{cpp,hpp,h},ttnn/api/**/*.{hpp,h},tt-train/sources/**/*.{cpp,hpp,h},tools/**/*.{cpp,hpp,h}'
+applyTo: 'tt_stl/**/*.{cpp,hpp,h,cc},tt_metal/*.{cpp,hpp,h},tt_metal/api/**/*.{cpp,hpp,h},tt_metal/common/**/*.{cpp,hpp,h},tt_metal/detail/**/*.{cpp,hpp,h},tt_metal/distributed/**/*.{cpp,hpp,h},tt_metal/fabric/**/*.{cpp,hpp,h},tt_metal/hostdevcommon/**/*.{hpp,h},tt_metal/impl/**/*.{cpp,hpp,h},tt_metal/jit_build/**/*.{cpp,hpp,h},tt_metal/llrt/**/*.{cpp,hpp,h},tt_metal/logging/**/*.{hpp,h},tt_metal/tools/**/*.{cpp,hpp,h},tools/**/*.{cpp,hpp,h}'
 excludeAgent: "cloud-agent"
 ---
 

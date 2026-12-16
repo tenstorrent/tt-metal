@@ -16,12 +16,10 @@
 # Leads that are still undetermined use REPLACE_ME.
 
 teams:
-  models:   @mtairum           # U03PUAKE719, Miguel Tairum
   ttnn:     @cmaryanTT.        # U08411R54Q2, Chris Maryan
   runtime:  @msudumbrekar-TT   # U099A7FMKL2, Manish Sudumbrekar
   scaleout: @cfjchu            # U07D5N7QL4U, Joseph Chu
   llk:      @ndivnicTT         # U09UC143684, Nemanja Divnic
-  train:    @kevinwuTT         # U07K00A281X, Kevin Wu
   syseng:   @rtawfik01         # U019C3M7J57, Reem Tawfik
   shield:   @mbezuljTT         # U08E1JCMAJF, Marko Bezulj
   umd:      @aleksamarkovicTT  # U09769N29BN, Aleksa Marković

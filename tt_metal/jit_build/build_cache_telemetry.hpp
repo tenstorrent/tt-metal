@@ -19,8 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/jit_telemetry.hpp>
-
 namespace tt::tt_metal {
 
 class BuildCacheTelemetry;
@@ -59,16 +57,12 @@ private:
     void set_recording_enabled(bool enabled);
     // Replace a cumulative window's snapshot instead of appending overlapping samples.
     void set_single_sample(double value);
-    void open_capture(uint64_t id);
-    TelemetryTokenData close_capture(uint64_t id);
 
     std::string name_;
     std::string unit_{"ms"};
     std::atomic<bool> recording_enabled_{true};
     mutable std::mutex data_mutex_;
     TelemetryTokenData data_;
-    // Open captures and what was recorded into each; guarded by data_mutex_.
-    std::vector<std::pair<uint64_t, TelemetryTokenData>> captures_;
 };
 
 struct BuildCacheTelemetryImpl;  // forward declaration
@@ -150,18 +144,6 @@ public:
 
     void dump_metrics() const;
 
-    // A capture aggregates what every token records, from any thread, between begin_capture() and
-    // end_capture(). Captures may nest or overlap and do not affect the process-wide values. Values
-    // recorded concurrently with begin_capture() or end_capture() may or may not be included.
-    // "jit_build_window" and "jit_build_peak_in_flight" are process-wide single samples and are not
-    // captured. A busy clock records a stretch when it ends, so a capture gets the whole stretch if
-    // it ends while the capture is open, including time before begin_capture().
-    uint64_t begin_capture();
-    // Returns the tokens that recorded into the capture. Throws if `capture_id` is not open.
-    std::vector<experimental::jit_telemetry::TokenStats> end_capture(uint64_t capture_id);
-    // Process-wide values of every token.
-    std::vector<experimental::jit_telemetry::TokenStats> snapshot_all() const;
-
 private:
     BuildCacheTelemetry();
     ~BuildCacheTelemetry();
@@ -176,9 +158,6 @@ private:
     // warns once instead of once per build. Guarded by owned_tokens_mutex_.
     std::unordered_set<std::string> unit_conflict_warned_;
     mutable std::mutex owned_tokens_mutex_;
-    // Guarded by owned_tokens_mutex_.
-    std::vector<uint64_t> open_captures_;
-    uint64_t next_capture_id_{1};
     // Registered in the constructor so the const dump_metrics() can record them without
     // registering a metric during teardown.
     TelemetryToken* build_window_token_{nullptr};
@@ -210,8 +189,6 @@ private:
 // Busy clock names (see BuildCacheTelemetry::note_busy_start).
 // Local JIT builds: JitBuildState::build calls, the same scopes the build window spans.
 inline constexpr std::string_view kJitBuildBusy = "jit_build_busy";
-// Host time building Programs from ProgramDescriptors: kernels, circular buffers and runtime args.
-inline constexpr std::string_view kProgramBuildBusy = "program_build_busy";
 // Host time inside ProgramImpl::compile: the builds plus hashing, cache checks and binary loading.
 inline constexpr std::string_view kProgramCompileBusy = "program_compile_busy";
 

@@ -5,12 +5,25 @@
 #pragma once
 
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+
+namespace tt::tt_metal {
+
+/*
+MemoryBlockTable is a list of memory blocks in the following format:
+[{"blockID": "0", "address": "0", "size": "0", "prevID": "0", "nextID": "0", "allocated": true}]
+address: bytes
+size: bytes
+*/
+using MemoryBlockTable = std::vector<std::unordered_map<std::string, std::string>>;
+
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::allocator {
 

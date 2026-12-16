@@ -5,14 +5,15 @@
 #include <cstdint>
 
 #include "api/debug/dprint.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     set_l1_data_cache<true>();
 
-    uint32_t release_addr = get_arg_val<uint32_t>(0);
-    uint32_t release_value = get_arg_val<uint32_t>(1);
-    uint32_t started_addr = get_arg_val<uint32_t>(2);
-    uint32_t started_value = get_arg_val<uint32_t>(3);
+    constexpr uint32_t release_addr = get_arg(args::release_addr);
+    constexpr uint32_t release_value = get_arg(args::release_value);
+    constexpr uint32_t started_addr = get_arg(args::started_addr);
+    constexpr uint32_t started_value = get_arg(args::started_value);
 
     volatile tt_l1_ptr uint32_t* release_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(release_addr);
     volatile tt_l1_ptr uint32_t* started_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(started_addr);

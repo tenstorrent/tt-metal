@@ -10,7 +10,6 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -60,15 +59,10 @@ bool run_dm(distributed::MeshDevice& mesh_device, const DramShardedConfig& test_
         .buffer_type = BufferType::DRAM,
         .sharding_args = BufferShardingArgs(shard_spec)};
 
-    Shape2D global_shape = {32, 32 * num_pages};
-    distributed::ShardedBufferConfig sharded_buffer_config{
-        .global_size = total_size_bytes,
-        .global_buffer_shape = global_shape,
-        .shard_shape = global_shape,  // since test run on only one chip
-        .shard_orientation = ShardOrientation::ROW_MAJOR,
-    };
+    // Test runs on a single chip, so the whole buffer lives on that one device.
+    distributed::ReplicatedBufferConfig buffer_config{.size = total_size_bytes};
 
-    auto mesh_buffer = distributed::MeshBuffer::create(sharded_buffer_config, per_device_buffer_config, &mesh_device);
+    auto mesh_buffer = distributed::MeshBuffer::create(buffer_config, per_device_buffer_config, &mesh_device);
     uint32_t input_buffer_address = mesh_buffer->address();
 
     // Input

@@ -27,9 +27,9 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
 
@@ -38,7 +38,7 @@
 #include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "impl/context/metal_context.hpp"
-#include <internal/l1_ecc_halt.hpp>
+#include "tt_metal/impl/debug/device_error_watch.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "mesh_dispatch_fixture.hpp"
@@ -76,19 +76,49 @@ protected:
             tt_cxy_pair(devices_[0]->get_device_ids()[0], devices_[0]->worker_core_from_logical_core(test_core));
     }
 
-    distributed::MeshWorkload single_core_workload(
+    // One data-movement kernel on `nodes`, every node getting the same positional runtime args (read with
+    // get_arg_val, which a kernel with no named args shares with the runtime varargs).
+    distributed::MeshWorkload dm_workload(
         const char* kernel_path,
+        const NodeRange& nodes,
         const std::vector<uint32_t>& runtime_args,
         DataMovementProcessor processor = DataMovementProcessor::RISCV_0) {
-        Program program = CreateProgram(*devices_[0]);
+        const KernelSpecName name{"dm"};
         const NOC noc = processor == DataMovementProcessor::RISCV_0 ? NOC::RISCV_0_default : NOC::RISCV_1_default;
-        KernelHandle kernel =
-            CreateKernel(program, kernel_path, test_core, DataMovementConfig{.processor = processor, .noc = noc});
-        SetRuntimeArgs(program, kernel, test_core, runtime_args);
+        ProgramSpec spec{
+            .name = "l1_ecc_halt",
+            .kernels = {KernelSpec{
+                .unique_id = name,
+                .source = kernel_path,
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc},
+                    },
+                .advanced_options =
+                    experimental::KernelAdvancedOptions{.num_runtime_varargs = static_cast<uint32_t>(runtime_args.size())},
+            }},
+            .work_units = {WorkUnitSpec{.name = "main", .kernels = {name}, .target_nodes = nodes}},
+        };
+        Program program(*devices_[0], spec);
+        ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = name};
+        for (const auto& node : nodes) {
+            kernel_run_args.advanced_options.runtime_varargs[node] = runtime_args;
+        }
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+        program.set_program_run_args(run_args);
         distributed::MeshWorkload workload;
         auto zero = distributed::MeshCoordinate(0, 0);
         workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
         return workload;
+    }
+
+    distributed::MeshWorkload single_core_workload(
+        const char* kernel_path,
+        const std::vector<uint32_t>& runtime_args,
+        DataMovementProcessor processor = DataMovementProcessor::RISCV_0) {
+        return dm_workload(kernel_path, NodeRange{test_core}, runtime_args, processor);
     }
 
     uint64_t halt_record_addr() {
@@ -201,16 +231,7 @@ TEST_F(L1EccHaltTest, UnpopulatedRowErrorsAreIgnoredOnEveryCore) {
     const uint32_t dst = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
     const CoreCoord grid = devices_[0]->compute_with_storage_grid_size();
     const CoreRange all({0, 0}, {grid.x - 1, grid.y - 1});
-    Program program = CreateProgram();
-    KernelHandle kernel = CreateKernel(
-        program,
-        overread_kernel,
-        all,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    SetRuntimeArgs(program, kernel, all, {l1_end, dst, bytes});
-    distributed::MeshWorkload workload;
-    auto zero = distributed::MeshCoordinate(0, 0);
-    workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
+    auto workload = dm_workload(overread_kernel, all, {l1_end, dst, bytes});
     std::string error;
     try {
         this->RunProgram(devices_[0], workload);
@@ -295,16 +316,10 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
     std::vector<uint32_t> zeros(8, 0);
     cluster.write_core(zeros.data(), zeros.size() * sizeof(uint32_t), test_target_, stop_addr);
 
-    Program program = CreateProgram();
-    KernelHandle kernel = CreateKernel(
-        program,
+    auto workload = single_core_workload(
         sbe_then_dbe_kernel,
-        test_core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    SetRuntimeArgs(program, kernel, test_core, {l1_end, handler_wait, status_addr, wanted, stop_addr, result_addr});
-    distributed::MeshWorkload workload;
-    auto zero = distributed::MeshCoordinate(0, 0);
-    workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
+        {l1_end, handler_wait, status_addr, wanted, stop_addr, result_addr},
+        DataMovementProcessor::RISCV_1);
     auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
 

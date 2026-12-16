@@ -35,16 +35,12 @@ target_sources(
         TYPE HEADERS
         BASE_DIRS api ${CMAKE_CURRENT_BINARY_DIR}/api
         FILES ${TT_METAL_PUBLIC_API}
-        FILE_SET deprecated_api
-        TYPE HEADERS
-        BASE_DIRS api
-        FILES ${TT_METAL_DEPRECATED_API}
     PRIVATE
         ${TT_METAL_SOURCES}
         ${API_GENERATED_HEADERS}
 )
 
-# The forwarding headers warn when included (an error under -Werror): verify only the api set, one header at a time.
+# Verify the public api header set, one header at a time.
 set_target_properties(
     tt_metal
     PROPERTIES
@@ -136,7 +132,6 @@ target_link_libraries(
         detail
         distributed
         fabric
-        tt_metal_noc_estimator
         FlatBuffers::FlatBuffers
         TT::Metalium::Logging
         TT::ScaleoutTools
@@ -196,8 +191,6 @@ add_subdirectory(impl)
 add_subdirectory(detail)
 add_subdirectory(distributed)
 add_subdirectory(fabric)
-add_subdirectory(impl/experimental/udm)
-add_subdirectory(impl/experimental/noc_estimator)
 if(TT_METAL_BUILD_TESTS)
     add_subdirectory(test)
 endif()
@@ -211,10 +204,6 @@ if(TT_INSTALL)
             COMPONENT metalium-runtime
         FILE_SET
         api
-            DESTINATION COMPONENT
-            metalium-dev
-        FILE_SET
-        deprecated_api
             DESTINATION COMPONENT
             metalium-dev
     )

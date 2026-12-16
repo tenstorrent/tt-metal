@@ -11,7 +11,7 @@
 #include <string_view>
 
 #include <google/protobuf/text_format.h>
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <generate_mgd/generate_mgd.hpp>
 

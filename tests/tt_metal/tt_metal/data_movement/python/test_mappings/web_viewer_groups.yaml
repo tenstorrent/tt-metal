@@ -178,32 +178,6 @@ groups:
           Combined bandwidth is the "total throughput of the entire system", calculated as the total number of bytes transferred
           divided by the total number of cycles.
 
-  multi_interleaved:
-    name: Multi Interleaved
-    tags: [read, write, unicast, DRAM, multi_core]
-    faq:
-      - q: What does the Multi Interleaved test measure?
-        a: >
-          This test measures DRAM bandwidth when multiple tensix cores simultaneously read and/or write
-          to interleaved DRAM banks. It is a multi-core version of the single-core Interleaved test.
-      - q: What's the difference between bandwidth and combined bandwidth?
-        a: >
-          For tests running multiple kernels on master cores, we have the option of reporting bandwidth or combined bandwidth.
-          Bandwidth is the median measured throughput of all kernels.
-          Combined bandwidth is the "total throughput of the entire system", calculated as the total number of bytes transferred
-          divided by the total number of cycles.
-      - q: What is the difference between the Multi Interleaved test variants?
-        a: >
-          Tensix cores run either a reader or writer kernel (or both if not specified) in this set of tests.
-          Thus, the read test has all cores reading from DRAM, the write test has all cores writing to DRAM,
-          and the combined sizes test has cores doing both. Grid sweep tests vary the number of participating
-          Tensix cores, rather than using the entire grid.
-      - q: What is the meaning of riscv_0 and riscv_1 in the Multi Interleaved test?
-        a: >
-          In this test we use NoC0 (riscv_0) to route read requests from DRAM, and NoC1 (riscv_1) to route write requests to DRAM.
-          This convention is better for performance because it avoids congestion based on the NoC architecture.
-          For the tests which combine reading and writing, we can consider riscv_0 to be the read performance and riscv_1 to be the write performance.
-
   atomics:
     name: Atomic Semaphore
     tags: [write, unicast, L1, single_core, atomics]
@@ -312,24 +286,6 @@ groups:
         a: >
           In this test, we use NoC0 (riscv_0) to route write requests to DRAM, and NoC1 (riscv_1) to route read requests from DRAM.
 
-  interleaved:
-    name: Interleaved
-    tags: [read, write, unicast, DRAM, L1, single_core]
-    faq:
-      - q: What does the Interleaved test measure?
-        a: >
-          This test measures bandwidth and latency of a single Tensix core reading from and writing to an interleaved buffer,
-          either in DRAM or L1 memory.
-      - q: What is the difference between the Interleaved test variants?
-        a: >
-          Tensix cores run either a reader or writer kernel (or both if not specified) in this set of tests.
-          Thus, the read test has a Tensix core reading from the buffer, the write test has a Tensix core writing to the buffer,
-          and the combined Page Numbers test has cores doing both. The Interleaved tests are further divided into tests which use
-          a DRAM interleaved buffer and tests which use an L1 interleaved buffer.
-      - q: What is the meaning of riscv_0 and riscv_1 in the Interleaved test?
-        a: >
-          In this test we use NoC1 (riscv_1) to route read requests, and NoC0 (riscv_0) to route write requests.
-
   loopback:
     name: Loopback
     tags: [read, write, unicast, L1, single_core]
@@ -338,34 +294,6 @@ groups:
       - q: What does the Loopback test measure?
         a: >
           This test measures the bandwidth and latency of a single Tensix core reading from and writing to its own L1 memory through the NoC.
-
-  noc_estimator_tests:
-    name: Noc Estimator
-    tags: [read, write, unicast, multicast, L1, DRAM, single_core, multi_core]
-    faq:
-      - q: What are the Noc Estimator tests?
-        a: >
-          These tests represent a set of common data movement patterns which are used as benchmarks from which we can
-          generalize and interpolate to predict NoC performance. They comprehensively sweep over a multitude of parameters.
-          See the noc_estimator and noc_estimator_tests readmes for more details.
-
-  pcie_read_bw:
-    name: PCIe Read
-    tags: [read, unicast, DRAM, single_core]
-    image: web_images/pcie_read.svg
-    faq:
-      - q: What does the PCIe Read test measure?
-        a: >
-          It measures the bandwidth of reading from PCIe memory into a Tensix core's L1 memory.
-
-  pcie_write_bw:
-    name: PCIe Write
-    tags: [write, unicast, DRAM, single_core]
-    image: web_images/pcie_write.svg
-    faq:
-      - q: What does the PCIe Write test measure?
-        a: >
-          It measures the bandwidth of writing from a Tensix core's L1 memory to PCIe memory.
 
   transaction_id:
     name: Transaction ID

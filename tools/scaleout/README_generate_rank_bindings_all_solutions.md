@@ -10,7 +10,7 @@ topology solver sweep infrastructure*.
 
 Related docs:
 [`README_generate_rank_bindings.md`](README_generate_rank_bindings.md) ·
-[`../../ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md).
+[`../tt_run/README.md`](../tt_run/README.md).
 
 ---
 

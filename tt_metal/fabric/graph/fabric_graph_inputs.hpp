@@ -10,7 +10,7 @@
 #include <tuple>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 
 #include "fabric_graph_types.hpp"
 #include "tt_metal/fabric/inter_domain_mesh.hpp"

@@ -6,29 +6,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
-#include <map>
 #include <memory>
-#include <string>
-#include <utility>
-#include <variant>
 #include <vector>
 
-#include <tt_stl/assert.hpp>
-#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "gtest/gtest.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/program.hpp>
-#include <tt_stl/span.hpp>
-#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/stimulus.hpp"
 
 using namespace tt::test_utils;
@@ -48,97 +35,6 @@ bool SimpleL1Loopback(
     }
     return pass;
 }
-// input_l1_buffer -->  Reader reads from this location --> CB --> Writer --> output_l1_buffer
-bool SimpleTiledL1WriteCBRead(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    CoreCoord core,
-    size_t input_local_address,
-    size_t output_local_address,
-    size_t byte_size) {
-    TT_FATAL(
-        (byte_size % (32 * 32 * 2)) == 0,
-        "byte_size={} must be multiple of tile size (32x32x2(w*h*datum_byte_size))",
-        byte_size);
-    int page_size = (32 * 32 * 2);
-    int num_tiles = byte_size / page_size;
-
-    std::vector<uint32_t> inputs = generate_uniform_random_vector<uint32_t>(5, 5, byte_size / sizeof(uint32_t));
-    std::vector<uint32_t> outputs;
-
-    auto& cq = mesh_device->mesh_command_queue(0);
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    const uint32_t cb_index = 0;
-    const CoreCoord phys_core = mesh_device->worker_core_from_logical_core(core);
-
-    tt_metal::CircularBufferConfig l1_cb_config =
-        tt_metal::CircularBufferConfig(byte_size, {{cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(cb_index, page_size);
-    tt_metal::CreateCircularBuffer(program_, core, l1_cb_config);
-    std::map<std::string, std::string> defines = {{"INTERFACE_WITH_L1", "1"}};
-    uint32_t bank_id = mesh_device->allocator()->get_bank_ids_from_logical_core(tt_metal::BufferType::L1, core)[0];
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_reader_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::NOC_0,
-            .compile_args = {cb_index},
-            .defines = defines});
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::NOC_1,
-            .compile_args = {cb_index},
-            .defines = defines});
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {
-            (uint32_t)input_local_address,
-            bank_id,
-            (uint32_t)num_tiles,
-        });
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {
-            (uint32_t)output_local_address,
-            bank_id,
-            (uint32_t)num_tiles,
-        });
-
-    slow_dispatch::WriteToL1(*mesh_device, core, input_local_address, inputs);
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-    slow_dispatch::ReadFromL1(*mesh_device, core, input_local_address, byte_size, outputs);
-    log_debug(tt::LogTest, "input readback inputs[0]={} == readback[0]={}", inputs[0], outputs[0]);
-    slow_dispatch::ReadFromL1(*mesh_device, core, output_local_address, byte_size, outputs);
-    log_debug(tt::LogTest, "inputs[0]={} == outputs[0]={}", inputs[0], outputs[0]);
-    bool pass = (inputs == outputs);
-    if (not pass) {
-        log_info(
-            tt::LogTest,
-            "Mismatch at Core={}, phys_core={}, Packet Size(in Bytes)={}",
-            core.str(),
-            phys_core.str(),
-            byte_size);
-    }
-    return pass;
-}
-
 }  // namespace tt::test::buffer::detail
 
 using namespace tt::test::buffer::detail;
@@ -170,42 +66,6 @@ TEST_F(MeshDeviceFixture, TestSimpleL1BufferHi) {
         ASSERT_TRUE(SimpleL1Loopback(device, hi_address, 32));
         ASSERT_TRUE(SimpleL1Loopback(device, hi_address, 1024));
         ASSERT_TRUE(SimpleL1Loopback(device, hi_address, 16 * 1024));
-    }
-}
-
-TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWriteTileLo) {
-    for (auto& device : this->devices_) {
-        size_t lo_address = 768 * 1024;
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, lo_address + 8 * 1024, lo_address + 16 * 1024, 2 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, lo_address + 8 * 1024, lo_address + 16 * 1024, 4 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, lo_address + 8 * 1024, lo_address + 16 * 1024, 6 * 1024));
-    }
-}
-
-TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWriteTileHi) {
-    for (auto& device : this->devices_) {
-        size_t hi_address = device->l1_size_per_core() - (24 * 1024);
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, hi_address + 8 * 1024, hi_address + 16 * 1024, 2 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, hi_address + 8 * 1024, hi_address + 16 * 1024, 4 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {0, 0}, hi_address + 8 * 1024, hi_address + 16 * 1024, 6 * 1024));
-    }
-}
-
-TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWritex2y2TileLo) {
-    for (auto& device : this->devices_) {
-        size_t lo_address = 768 * 1024;
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, lo_address + 8 * 1024, lo_address + 16 * 1024, 2 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, lo_address + 8 * 1024, lo_address + 16 * 1024, 4 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, lo_address + 8 * 1024, lo_address + 16 * 1024, 6 * 1024));
-    }
-}
-
-TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWritex2y2TileHi) {
-    for (auto& device : this->devices_) {
-        size_t hi_address = device->l1_size_per_core() - (24 * 1024);
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, hi_address + 8 * 1024, hi_address + 16 * 1024, 2 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, hi_address + 8 * 1024, hi_address + 16 * 1024, 4 * 1024));
-        ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, hi_address + 8 * 1024, hi_address + 16 * 1024, 6 * 1024));
     }
 }
 

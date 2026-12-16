@@ -59,7 +59,7 @@ def main():
         "--no-op-info-cache",
         dest="opInfoCache",
         action="store_false",
-        help="Show full op info for cached ops as well",
+        help="Show full op info for cached ops as well (no effect: op info was recorded by ttnn, which was removed)",
         default=True,
     )
     parser.add_option(
@@ -249,12 +249,9 @@ def main():
             logger.error("Cannot use --dump-device-data-mid-run and --profile-dispatch-cores together")
             sys.exit(1)
 
-    opInfoCacheStr = "TT_METAL_PROFILER_NO_CACHE_OP_INFO"
-    if options.opInfoCache:
-        if opInfoCacheStr in os.environ.keys():
-            del os.environ[opInfoCacheStr]
-    else:
-        os.environ[opInfoCacheStr] = "1"
+    if not options.opInfoCache:
+        # Op info (and its caching) came from ttnn's op profiler, which was removed with ttnn.
+        logger.warning("--no-op-info-cache has no effect: op info is no longer recorded (ttnn was removed)")
 
     if options.profile_dispatch_cores:
         os.environ["TT_METAL_DEVICE_PROFILER_DISPATCH"] = "1"
@@ -331,7 +328,6 @@ def main():
         if options.noCapture:
             code = None
             if options.report:
-                os.environ["TTNN_OP_PROFILER"] = "1"
                 os.environ["TT_METAL_PROFILER_TRACE_TRACKING"] = "1"
             if options.module:
                 import runpy

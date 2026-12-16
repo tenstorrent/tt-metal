@@ -14,9 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -26,6 +24,8 @@
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -150,9 +150,9 @@ std::vector<uint32_t> ExpectedScratchpadContents(uint32_t scratchpad_bytes) {
     return expected;
 }
 
-IDevice* DeviceAt(
+Device* DeviceAt(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const distributed::MeshCoordinate& coordinate) {
-    return mesh_device->get_view().get_devices(distributed::MeshCoordinateRange(coordinate)).at(0);
+    return mesh_device->impl().get_device(coordinate);
 }
 
 void ClearScratchpadReport(
@@ -166,7 +166,7 @@ void CheckScratchpad(
     const distributed::MeshCoordinate& coordinate,
     uint32_t scratchpad_bytes) {
     const NodeCoord node{0, 0};
-    IDevice* device = DeviceAt(mesh_device, coordinate);
+    Device* device = DeviceAt(mesh_device, coordinate);
 
     std::vector<uint32_t> reported;
     tt::tt_metal::detail::ReadFromDeviceL1(device, node, kReportAddr, sizeof(uint32_t), reported);

@@ -4,12 +4,13 @@
 
 #include <cstdint>
 #include "api/debug/dprint.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     set_l1_data_cache<true>();
-    uint32_t poll_addr = get_arg_val<uint32_t>(0);
-    uint32_t value_to_write = get_arg_val<uint32_t>(1);
-    auto sem_addr = reinterpret_cast<volatile uint32_t*>(get_semaphore(get_arg_val<uint32_t>(2)));
+    uint32_t poll_addr = get_arg(args::poll_addr);
+    uint32_t value_to_write = get_arg(args::value);
+    auto sem_addr = reinterpret_cast<volatile uint32_t*>(get_arg(args::flag_addr));
 
     volatile tt_l1_ptr uint32_t* poll_addr_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(poll_addr);
 

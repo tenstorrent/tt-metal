@@ -227,8 +227,8 @@ One switch — it also arms the device-side markers. Leave `TT_METAL_DEVICE_PROF
 
 ### 1.4 Register a callback
 
-From `<tt-metalium/experimental/streaming_profiler.hpp>` (namespace
-`tt::tt_metal::experimental::streaming_profiler`):
+From the internal header `tt_metal/impl/streaming_profiler/api.hpp` (namespace
+`tt::tt_metal::experimental::streaming_profiler`; not part of the public tt-metalium API):
 
 ```cpp
 Callback zones = RegisterCallback([](const Batch<Zone>& batch) { /* ... */ }, "my-tool");
@@ -302,13 +302,14 @@ void MyConsumer::operator()(const Batch<Zone>& batch) {
 The built-in CSV consumer:
 
 ```
-TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFILER_OPS_CSV=/tmp/ops.csv python your_model.py
+TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFILER_OPS_CSV=/tmp/ops.csv ./your_metal_program
 ```
 
 One row per op (kernel start/end unions, per-core and per-RISC splits), joinable against a
 classic `ops_perf_results` CSV on GLOBAL CALL COUNT.
-`tests/ttnn/tracy/test_streaming_profiler_ops_csv.py` runs exactly this;
-`tests/ttnn/tracy/test_streaming_profiler.py` is the end-to-end pytest for the profiler itself.
+The end-to-end pytests that ran this (`tests/ttnn/tracy/test_streaming_profiler_ops_csv.py`,
+`tests/ttnn/tracy/test_streaming_profiler.py`) were removed with ttnn; the host-only units
+`test_streaming_profiler_decode` and `test_streaming_profiler_fetch` (tests/tt_metal/tools/profiler) remain.
 
 The synthetic zone workload used throughout §6 is
 `tt_metal/programming_examples/profiler/test_streaming_profiler_zones` (built by `./build_metal.sh` with
@@ -515,8 +516,8 @@ chip's readings and for each chip on its own, and each chip's AICLK over the cap
 second and the time spent in each 50 MHz bin). In Tracy it plots the worst error in each millisecond as
 `sync error (ns)` and `sync error chipN (ns)`. It is a debug mode, because the extra rounds cost fabric bandwidth.
 
-`tests/ttnn/tracy/test_streaming_profiler_sync.py` checks the accuracy under each of its workloads and how much the
-profiler slows the fabric. In that file, each bound is written next to the measured runs it was derived from.
+`tests/ttnn/tracy/test_streaming_profiler_sync.py` checked the accuracy under each of its workloads and how much the
+profiler slows the fabric, each bound written next to the measured runs it was derived from. It was removed with ttnn.
 
 ## 3. Design history (superseded designs)
 

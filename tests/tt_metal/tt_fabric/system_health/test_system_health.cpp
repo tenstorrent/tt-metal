@@ -13,7 +13,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/reflection.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tests/tt_metal/test_utils/test_common.hpp"
 #include <tt_stl/caseless_comparison.hpp>

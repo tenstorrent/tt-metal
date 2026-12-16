@@ -8,7 +8,6 @@
 
 #include "llrt/rtoptions.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
-#include <tt-metalium/experimental/core_subset_write/buffer_write.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt_stl/span.hpp>
 
@@ -37,7 +36,7 @@ void write_shard(
     Buffer& shard_view, const void* src, const BufferRegion& region, const CoreRangeSet* logical_core_filter) {
     auto payload = ttsl::Span<const uint8_t>(static_cast<const uint8_t*>(src), static_cast<size_t>(region.size));
     if (logical_core_filter != nullptr) {
-        experimental::core_subset_write::WriteToBuffer(shard_view, payload, *logical_core_filter);
+        slow_dispatch::WriteToBuffer(shard_view, payload, *logical_core_filter);
     } else {
         slow_dispatch::WriteToBuffer(shard_view, payload);
     }

@@ -12,7 +12,7 @@
 #include <tuple>
 #include <utility>
 
-#include <internal/l1_ecc_halt.hpp>
+#include "impl/debug/device_error_watch.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -504,7 +504,7 @@ public:
             num_hw_cqs);
         const uint32_t cq_size_B = dram_backed_command_queues_size / num_hw_cqs;
         TT_ASSERT((cq_size_B % env_.get_hal().get_alignment(tt::tt_metal::HalMemType::DRAM)) == 0);
-        const IDevice* device = ctx_.device_manager()->get_active_device(device_id_);
+        const Device* device = ctx_.device_manager()->get_active_device(device_id_);
         TT_FATAL(
             device->is_mmio_capable() || env_.get_cluster().get_target_device_type() == tt::TargetDevice::Simulator,
             "Device {} is not an MMIO device",

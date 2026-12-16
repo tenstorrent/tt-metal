@@ -25,8 +25,8 @@ Test IDs 606 (H2D) and 607 (D2H) measure PCIe bandwidth from the host API level 
 The sweep varies buffer size from 4 KB to 16 MB (powers of 4). Page size is fixed at 4 KB.
 
 **Source:**
-- [test_pcie_write_bw.cpp — PCIeHostWriteBandwidthSweep](../../tests/tt_metal/tt_metal/data_movement/pcie_write_bw/test_pcie_write_bw.cpp)
-- [test_pcie_read_bw.cpp — PCIeHostReadBandwidthSweep](../../tests/tt_metal/tt_metal/data_movement/pcie_read_bw/test_pcie_read_bw.cpp)
+- [test_pcie_write_bw.cpp — PCIeHostWriteBandwidthSweep](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_write_bw/test_pcie_write_bw.cpp)
+- [test_pcie_read_bw.cpp — PCIeHostReadBandwidthSweep](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_read_bw/test_pcie_read_bw.cpp)
 
 ### Host Write (H2D) — p150 / Blackhole
 
@@ -43,10 +43,10 @@ The sweep varies buffer size from 4 KB to 16 MB (powers of 4). Page size is fixe
 Test IDs 604 (write) and 605 (read) measure raw PCIe bandwidth from a single Tensix core using kernel NOC APIs (`noc_async_read` / `noc_async_write`). These bypass the dispatch path entirely.
 
 **Source:**
-- [test_pcie_write_bw.cpp — PCIeWriteBandwidthSweep](../../tests/tt_metal/tt_metal/data_movement/pcie_write_bw/test_pcie_write_bw.cpp)
-- [kernels/pcie_write_bw.cpp](../../tests/tt_metal/tt_metal/data_movement/pcie_write_bw/kernels/pcie_write_bw.cpp)
-- [test_pcie_read_bw.cpp — PCIeReadBandwidthSweep](../../tests/tt_metal/tt_metal/data_movement/pcie_read_bw/test_pcie_read_bw.cpp)
-- [kernels/pcie_read_bw.cpp](../../tests/tt_metal/tt_metal/data_movement/pcie_read_bw/kernels/pcie_read_bw.cpp)
+- [test_pcie_write_bw.cpp — PCIeWriteBandwidthSweep](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_write_bw/test_pcie_write_bw.cpp)
+- [kernels/pcie_write_bw.cpp](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_write_bw/kernels/pcie_write_bw.cpp)
+- [test_pcie_read_bw.cpp — PCIeReadBandwidthSweep](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_read_bw/test_pcie_read_bw.cpp)
+- [kernels/pcie_read_bw.cpp](https://github.com/tenstorrent/tt-metal/blob/main/tests/tt_metal/tt_metal/data_movement/pcie_read_bw/kernels/pcie_read_bw.cpp)
 
 ### Test Setup
 

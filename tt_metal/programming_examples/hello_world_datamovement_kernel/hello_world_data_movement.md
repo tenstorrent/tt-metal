@@ -1,63 +1,80 @@
 # Basic Data Movement Kernel
 
-This example will build a simple program in TT-Metal that will demonstrate how to set up a data movement kernel and place it on a given device, core, and RISC-V processor.
+We will build a simple program in TT-Metalium that runs a void data movement kernel on both data movement cores
+of a node (Tensix core). There is no data to move; the focus is on how data movement kernels are set up.
 
-We'll go through this code section by section. Note that we have this exact, full example program in
-[hello_world_datamovement_kernel.cpp](../../../tt_metal/programming_examples/hello_world_datamovement_kernel/hello_world_datamovement_kernel.cpp),
-so you can follow along.
+The full example program is at [hello_world_datamovement_kernel.cpp](hello_world_datamovement_kernel.cpp).
 
 To build and execute, you may use the following commands:
-Then run the following:
 ```bash
     ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_hello_world_datamovement_kernel
 ```
 
+Before running, set `TT_METAL_DPRINT_CORES=0,0` to see the kernel prints.
+
 ## Mesh setup
 
-Create a 1x1 mesh device, get the mesh command queue, construct a workload and device range, and create a program.
-
 ```cpp
-constexpr CoreCoord core = {0, 0};
 auto mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+constexpr NodeCoord node = {0, 0};
+```
+
+## Two kernels from one source
+
+Each node has two data movement cores (RISCV_0 and RISCV_1), each with its own NoC. In applications one usually
+reads and the other writes. Here, two `KernelSpec`s share one source file; their hardware configs put them on
+different data movement cores and NoCs. `CreateWriterDataMovementConfig()` and `CreateReaderDataMovementConfig()`
+are the usual choices for the two roles.
+
+```cpp
+const char* kernel_source = "tt_metal/programming_examples/hello_world_datamovement_kernel/kernels/dataflow/void_dataflow_kernel.cpp";
+KernelSpec data_movement_kernel_0{
+    .unique_id = KernelSpecName{"data_movement_0"},
+    .source = kernel_source,
+    .hw_config = CreateWriterDataMovementConfig(),  // RISCV_0
+};
+KernelSpec data_movement_kernel_1{
+    .unique_id = KernelSpecName{"data_movement_1"},
+    .source = kernel_source,
+    .hw_config = CreateReaderDataMovementConfig(),  // RISCV_1
+};
+ProgramSpec spec{
+    .name = "hello_world_data_movement",
+    .kernels = {data_movement_kernel_0, data_movement_kernel_1},
+    .work_units = {WorkUnitSpec{
+        .name = "hello_world",
+        .kernels = {KernelSpecName{"data_movement_0"}, KernelSpecName{"data_movement_1"}},
+        .target_nodes = node,
+    }},
+};
+Program program(*mesh_device, spec);
+```
+
+## Launch and wait
+
+```cpp
 distributed::MeshWorkload workload;
-distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
-```
-
-## Data movement kernels
-
-There are two Data Movement cores per Tensix. For this example, we launch two identical kernels, one on each DM core (RISCV_0 on NOC 0 and RISCV_1 on NOC 1).
-
-```cpp
-KernelHandle void_dataflow_kernel_noc0_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/hello_world_datamovement_kernel/kernels/dataflow/void_dataflow_kernel.cpp",
-    core,
-    DataMovementConfig{ .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default });
-
-KernelHandle void_dataflow_kernel_noc1_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/hello_world_datamovement_kernel/kernels/dataflow/void_dataflow_kernel.cpp",
-    core,
-    DataMovementConfig{ .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default });
-```
-
-Set runtime arguments (none needed here), enqueue the program in a mesh workload (non-blocking), and wait for completion.
-
-```cpp
-SetRuntimeArgs(program, void_dataflow_kernel_noc0_id, core, {});
-SetRuntimeArgs(program, void_dataflow_kernel_noc1_id, core, {});
-std::cout << "Hello, Core {0, 0} on Device 0, Please start execution. I will standby for your communication." << std::endl;
-
-workload.add_program(device_range, std::move(program));
-distributed::EnqueueMeshWorkload(cq, workload, false);
+workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
 distributed::Finish(cq);
+mesh_device->close();
 ```
 
-Finally, close the device after the expected prints from both DM cores.
+## The kernel
+
+```cpp
+void kernel_main() {
+    DPRINT("My logical coordinates are {},{}\n", get_absolute_logical_x(), get_absolute_logical_y());
+    DPRINT_DATA0("Hello, host, I am running a void data movement kernel on Data Movement core 0.\n");
+    DPRINT_DATA1("Hello, host, I am running a void data movement kernel on Data Movement core 1.\n");
+}
+```
+
+`DPRINT` prints on any core; `DPRINT_DATA0` / `DPRINT_DATA1` only on data movement core 0 / 1.
 
 ## Expected output
 
-The program prints NC and BR messages from DM cores 1 and 0 on core `{0,0}`, followed by the host closing message as shown in the C++ example.
+With `TT_METAL_DPRINT_CORES=0,0`, each data movement core of node `{0,0}` prints its coordinates and its greeting
+(`BR` is data movement core 0, `NC` is data movement core 1).

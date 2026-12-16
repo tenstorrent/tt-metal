@@ -31,7 +31,9 @@ namespace tt::tt_metal {
 class Allocator;
 class BufferImpl;
 class BufferShardingArgsImpl;
-class IDevice;
+namespace distributed {
+class MeshDevice;
+}  // namespace distributed
 
 struct ShardSpec {
     /* The individual cores the shard grid is mapped to */
@@ -142,7 +144,9 @@ public:
     Buffer& operator=(Buffer&& other) = delete;
     ~Buffer();
 
-    IDevice* device() const;
+    // The MeshDevice this buffer was allocated on, or nullptr for a buffer that lives on a single device of a mesh
+    // (such as one device's shard of a MeshBuffer).
+    distributed::MeshDevice* device() const;
     Allocator* allocator() const;
     DeviceAddr size() const;
     bool is_allocated() const;

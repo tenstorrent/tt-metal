@@ -10,7 +10,6 @@
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/workload/utils/table.hpp>
 #include <tt_stl/strong_type.hpp>

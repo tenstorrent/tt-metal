@@ -15,11 +15,19 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 
 namespace tt::tt_metal {
 
 class AllocatorImpl;
-class IDevice;
+class Device;
+namespace distributed {
+class MeshDeviceImpl;
+}  // namespace distributed
+
+// Where a buffer is allocated: on one chip, or on a whole mesh for an allocation the mesh's allocator places at the same
+// address on every device (a MeshBuffer's backing buffer).
+using DeviceOrMesh = std::variant<Device*, distributed::MeshDeviceImpl*>;
 
 class BufferImpl {
 public:
@@ -30,7 +38,7 @@ public:
     };
 
     BufferImpl(
-        IDevice* device,
+        DeviceOrMesh device,
         DeviceAddr size,
         DeviceAddr page_size,
         BufferType buffer_type,
@@ -41,7 +49,7 @@ public:
         std::optional<size_t> unique_id = std::nullopt);
 
     static std::shared_ptr<Buffer> create(
-        IDevice* device,
+        DeviceOrMesh device,
         DeviceAddr size,
         DeviceAddr page_size,
         BufferType buffer_type,
@@ -49,7 +57,7 @@ public:
         std::optional<bool> bottom_up = std::nullopt,
         std::optional<SubDeviceId> sub_device_id = std::nullopt);
     static std::shared_ptr<Buffer> create(
-        IDevice* device,
+        DeviceOrMesh device,
         DeviceAddr address,
         DeviceAddr size,
         DeviceAddr page_size,
@@ -60,7 +68,7 @@ public:
     // Creates a device's buffer of a per-core MeshBuffer. All of them take the MeshBuffer's `unique_id`, so the
     // allocator and graph tracking see one allocation identified like the MeshBuffer.
     static std::shared_ptr<Buffer> create_for_mesh_buffer(
-        IDevice* device,
+        DeviceOrMesh device,
         DeviceAddr size,
         DeviceAddr page_size,
         BufferType buffer_type,
@@ -87,11 +95,22 @@ public:
     void deallocate_impl(Buffer& self);
     DeviceAddr translate_page_address(const Buffer& self, DeviceAddr offset, uint32_t bank_id) const;
 
+    // The chip the buffer lives on, or nullptr for a buffer allocated on a whole mesh.
+    Device* device() const {
+        auto* const* chip = std::get_if<Device*>(&device_);
+        return chip != nullptr ? *chip : nullptr;
+    }
+    // The mesh a mesh-wide buffer is allocated on, or nullptr for a buffer on one chip.
+    distributed::MeshDeviceImpl* mesh_device() const {
+        auto* const* mesh = std::get_if<distributed::MeshDeviceImpl*>(&device_);
+        return mesh != nullptr ? *mesh : nullptr;
+    }
+
     void set_per_core_addresses(std::unordered_map<CoreCoord, DeviceAddr> addrs) {
         per_core_addresses_ = std::move(addrs);
     }
 
-    IDevice* const device_;
+    const DeviceOrMesh device_;
     const DeviceAddr size_;
     const BufferType buffer_type_;
     const TensorMemoryLayout buffer_layout_;
@@ -128,7 +147,7 @@ public:
 
 private:
     static std::shared_ptr<Buffer> create_owning(
-        IDevice* device,
+        DeviceOrMesh device,
         DeviceAddr size,
         DeviceAddr page_size,
         BufferType buffer_type,

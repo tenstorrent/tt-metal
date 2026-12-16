@@ -11,10 +11,8 @@
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/mxfp4.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>

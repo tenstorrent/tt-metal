@@ -17,10 +17,9 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/allocation_context.hpp>
+#include "impl/allocator/allocation_context.hpp"
 #include "tt-metalium/memory/buffer/buffer.hpp"
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
-#include "tt-metalium/mesh/legacy/device.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "tt-metalium/utils/math.hpp"
 #include "tt-metalium/memory/buffer/mesh_buffer.hpp"
@@ -54,7 +53,7 @@ void MeshTrace::populate_mesh_buffer(
 
     const auto current_trace_buffers_size = mesh_cq.device()->get_trace_buffers_size();
     mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size + padded_size);
-    auto trace_region_size = mesh_cq.device()->allocator_impl()->get_config().trace_region_size;
+    auto trace_region_size = mesh_cq.device()->impl().allocator_impl()->get_config().trace_region_size;
 
     // When trace_region_size is 0, use dynamic allocation mode (allocate in DRAM, top-down)
     BufferType buffer_type = BufferType::TRACE;

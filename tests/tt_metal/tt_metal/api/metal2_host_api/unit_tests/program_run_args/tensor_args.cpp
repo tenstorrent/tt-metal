@@ -18,6 +18,7 @@
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 #include "impl/kernels/kernel.hpp"
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
@@ -525,7 +526,7 @@ tt::tt_metal::TensorSpec MakeOverpaddedTileSpec(
     tt::tt_metal::Shape shape, const tt::tt_metal::Alignment& alignment = tt::tt_metal::Alignment{64, 64}) {
     auto memory_config =
         tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
-    auto layout = tt::tt_metal::TensorLayout(
+    auto layout = tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
         tt::tt_metal::DataType::BFLOAT16,
         tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
         memory_config,

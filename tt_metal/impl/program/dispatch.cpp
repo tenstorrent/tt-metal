@@ -34,13 +34,11 @@
 
 #include <tt_stl/assert.hpp>
 #include "tt-metalium/memory/buffer/buffer.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer.hpp"
 #include "impl/buffers/circular_buffer.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
+#include "impl/buffers/circular_buffer_constants.h"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/device/device_impl.hpp"
 #include "dispatch/device_command.hpp"
 #include "impl/context/metal_context.hpp"
@@ -54,7 +52,7 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "program_device_map.hpp"
 #include "tt-metalium/workload/program.hpp"
-#include "tt-metalium/workload/legacy/runtime_args_data.hpp"
+#include "impl/kernels/runtime_args_data.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
@@ -131,7 +129,7 @@ enum DispatchWriteOffsets {
 };
 
 CoreCoord get_sub_device_worker_origin(
-    const tt::tt_metal::IDevice* device,
+    const tt::tt_metal::distributed::MeshDeviceImpl* device,
     tt::tt_metal::SubDeviceId sub_device_id,
     tt::tt_metal::HalProgrammableCoreType core_type) {
     const auto grid = device->worker_cores(core_type, sub_device_id);
@@ -613,14 +611,14 @@ std::vector<PrefetcherPipeCoreGroup> partition_cores_by_prefetcher_pipe_payload(
 }
 
 uint32_t finalize_kernel_bins(
-    IDevice* device,
+    const Device& build_chip,
     uint32_t programmable_core_type_index,
     const std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& kernels,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     uint32_t base_offset,
     uint32_t& kernel_text_offset,
     uint32_t& kernel_text_size) {
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+    MetalContext& metal_ctx = MetalContext::instance(build_chip.get_context_id());
     // On emule, a core type with no kernel groups has no text and, as on silicon, an empty config block: its
     // base_offset can still count semaphores laid out for it (Quasar's DRAM cores have no config buffer to hold them).
     const auto target = metal_ctx.get_cluster().get_target_device_type();
@@ -639,10 +637,8 @@ uint32_t finalize_kernel_bins(
     uint32_t max_offset = 0;
     HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(programmable_core_type_index);
     uint32_t num_processors = hal.get_num_risc_processors(programmable_core_type);
-    const uint64_t build_key = MetalContext::instance(extract_context_id(device))
-                                   .build_env_manager()
-                                   .get_device_build_env(device->build_id())
-                                   .build_key();
+    const uint64_t build_key =
+        metal_ctx.build_env_manager().get_device_build_env(build_chip.id()).build_key();
     for (auto& kg : kernel_groups) {
         auto kernel_config = kg->launch_msg.view().kernel_config();
         uint32_t offset = base_offset;
@@ -700,7 +696,9 @@ uint32_t finalize_kernel_bins(
     return max_offset;
 }
 
-uint32_t get_packed_write_max_unicast_sub_cmds(IDevice* device) {
+// `device` is a Device or a distributed::MeshDeviceImpl.
+template <class DeviceT>
+uint32_t get_packed_write_max_unicast_sub_cmds(const DeviceT* device) {
     const uint32_t num_workers =
         device->compute_with_storage_grid_size().x * device->compute_with_storage_grid_size().y;
     return std::max<uint32_t>(num_workers, device->num_hw_cqs());
@@ -1096,7 +1094,7 @@ using BatchedTransfers = std::unordered_map<
 BatchedTransfers assemble_runtime_args_commands(
     ProgramCommandSequence& program_command_sequence,
     ProgramImpl& program,
-    IDevice* device,
+    const distributed::MeshDeviceImpl* device,
     const CommandConstants& constants) {
     BatchedTransfers transfers = {};
     using RtaDataPair =
@@ -1164,7 +1162,7 @@ BatchedTransfers assemble_runtime_args_commands(
             }
             const uint32_t crta_offset = kg->crta_offsets[idx];
             for (auto& transfer_info :
-                 extract_dst_noc_multicast_info(device, kg->core_ranges.ranges(), CoreType::WORKER)) {
+                 extract_dst_noc_multicast_info(*device, kg->core_ranges.ranges(), CoreType::WORKER)) {
                 const auto& core_range = std::get<CoreRange>(transfer_info.cores);
                 auto noc_xy_addr = device->get_noc_multicast_encoding(constants.noc_index, core_range);
                 size_t size = kernel->common_runtime_args().size() * sizeof(*kernel->common_runtime_args().data());
@@ -1320,7 +1318,7 @@ public:
     void size_commands(
         const MetalContext& metal_ctx,
         ProgramImpl& program,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         const CommandConstants& constants,
         BatchedTransfers& batched_transfers) {
         // Prevent reallocation of semaphore_data to ensure pointers remain valid.
@@ -1334,7 +1332,7 @@ public:
             if (semaphore.core_type() == CoreType::WORKER) {
                 uint32_t index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
                 std::vector<multicast_transfer_info> dst_noc_multicast_info =
-                    extract_dst_noc_multicast_info(device, semaphore.core_range_set().ranges(), CoreType::WORKER);
+                    extract_dst_noc_multicast_info(*device, semaphore.core_range_set().ranges(), CoreType::WORKER);
                 for (const auto& dst_noc_info : dst_noc_multicast_info) {
                     const auto& core_range = std::get<CoreRange>(dst_noc_info.cores);
                     auto noc_xy_addr = device->get_noc_multicast_encoding(constants.noc_index, core_range);
@@ -1372,7 +1370,7 @@ public:
     // batched_transfers is used, because batched_transfers contains pointers to the circular buffer data in this class.
     void construct_commands(
         const MetalContext& metal_ctx,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         const CommandConstants& constants,
         ProgramImpl& program,
         BatchedTransfers& batched_transfers) {
@@ -1482,7 +1480,7 @@ class DataflowBufferCommandGenerator {
 public:
     void construct_commands(
         const MetalContext& metal_ctx,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         const CommandConstants& constants,
         ProgramImpl& program,
         BatchedTransfers& batched_transfers) {
@@ -1559,7 +1557,7 @@ class CrossNodeDFBCommandGenerator {
 public:
     void construct_commands(
         const MetalContext& metal_ctx,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         const CommandConstants& constants,
         ProgramImpl& program,
         BatchedTransfers& batched_transfers,
@@ -1668,7 +1666,7 @@ class PrefetcherPipeCommandGenerator {
 public:
     void construct_commands(
         const MetalContext& metal_ctx,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         const CommandConstants& constants,
         ProgramImpl& program,
         BatchedTransfers& batched_transfers) {
@@ -1729,14 +1727,14 @@ public:
     // Generate kernel_bins_cmds (for multicast) and kernel_bins_unicast_cmds (for unicast) for the binaries in the
     // program.
     void size_commands(
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         ProgramImpl& program,
         const ProgramTransferInfo& program_transfer_info,
         const std::shared_ptr<Buffer>& kernels_buffer,
         const CommandConstants& constants,
         DeviceCommandCalculator& calculator,
         bool using_prefetcher_cache) {
-        MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+        MetalContext& metal_ctx = MetalContext::instance(device->get_context_id());
         const auto& hal = metal_ctx.hal();
         const uint32_t max_length_per_sub_cmd = metal_ctx.dispatch_mem_map().scratch_db_size() / 2;
         const uint32_t max_paged_length_per_sub_cmd =
@@ -2246,7 +2244,7 @@ public:
     // This includes the launch message for the TENSIX and ETH cores.
     void construct_commands(
         const MetalContext& metal_ctx,
-        IDevice* device,
+        const distributed::MeshDeviceImpl* device,
         ProgramImpl& program,
         DeviceCommandCalculator& calculator,
         const CommandConstants& constants,
@@ -2487,9 +2485,9 @@ void assemble_device_commands(
     CommandConstants constants{};
     constants.noc_index = k_dispatch_downstream_noc;
     constants.max_prefetch_command_size = metal_ctx.dispatch_mem_map().max_prefetch_command_size();
-    constants.packed_write_max_unicast_sub_cmds = get_packed_write_max_unicast_sub_cmds(mesh_device);
+    constants.packed_write_max_unicast_sub_cmds = get_packed_write_max_unicast_sub_cmds(&mesh_device->impl());
     BatchedTransfers batched_transfers =
-        assemble_runtime_args_commands(program_command_sequence, program, mesh_device, constants);
+        assemble_runtime_args_commands(program_command_sequence, program, &mesh_device->impl(), constants);
 
     // Assemble config buffer
     DeviceCommandCalculator program_config_buffer_calculator(metal_ctx);
@@ -2497,21 +2495,21 @@ void assemble_device_commands(
     // These configs go to the objects' cores, which count towards the program's sub-devices
     // (for_each_dispatched_object in program.cpp). Any new write beyond kernel cores belongs in that list too.
     SemphoreCommandGenerator semaphore_command_generator;
-    semaphore_command_generator.size_commands(metal_ctx, program, mesh_device, constants, batched_transfers);
+    semaphore_command_generator.size_commands(metal_ctx, program, &mesh_device->impl(), constants, batched_transfers);
 
     CircularBufferCommandGenerator circular_buffer_command_generator;
-    circular_buffer_command_generator.construct_commands(metal_ctx, mesh_device, constants, program, batched_transfers);
+    circular_buffer_command_generator.construct_commands(metal_ctx, &mesh_device->impl(), constants, program, batched_transfers);
 
     DataflowBufferCommandGenerator dfb_command_generator;
-    dfb_command_generator.construct_commands(metal_ctx, mesh_device, constants, program, batched_transfers);
+    dfb_command_generator.construct_commands(metal_ctx, &mesh_device->impl(), constants, program, batched_transfers);
 
     BatchedTransfers absolute_cross_node_config_transfers;
     CrossNodeDFBCommandGenerator cross_node_dfb_command_generator;
     cross_node_dfb_command_generator.construct_commands(
-        metal_ctx, mesh_device, constants, program, batched_transfers, absolute_cross_node_config_transfers);
+        metal_ctx, &mesh_device->impl(), constants, program, batched_transfers, absolute_cross_node_config_transfers);
 
     PrefetcherPipeCommandGenerator prefetcher_pipe_command_generator;
-    prefetcher_pipe_command_generator.construct_commands(metal_ctx, mesh_device, constants, program, batched_transfers);
+    prefetcher_pipe_command_generator.construct_commands(metal_ctx, &mesh_device->impl(), constants, program, batched_transfers);
 
     BatchedTransferGenerator batched_transfer_generator;
     batched_transfer_generator.construct_commands(metal_ctx, batched_transfers, program_config_buffer_calculator);
@@ -2576,7 +2574,7 @@ void assemble_device_commands(
     ProgramBinaryCommandGenerator program_binary_command_generator;
     DeviceCommandCalculator program_binary_calculator(metal_ctx);
     program_binary_command_generator.size_commands(
-        mesh_device,
+        &mesh_device->impl(),
         program,
         program_transfer_info,
         program.get_kernels_buffer(*mesh_device),
@@ -2611,7 +2609,7 @@ void assemble_device_commands(
     LaunchMessageGenerator launch_message_generator(metal_ctx);
     DeviceCommandCalculator launch_message_calculator(metal_ctx);
     launch_message_generator.construct_commands(
-        metal_ctx, mesh_device, program, launch_message_calculator, constants, sub_device_id);
+        metal_ctx, &mesh_device->impl(), program, launch_message_calculator, constants, sub_device_id);
     program_command_sequence.launch_msg_command_sequence =
         HostMemDeviceCommand(metal_ctx, launch_message_calculator.write_offset_bytes());
     launch_message_generator.assemble_commands(
@@ -3403,7 +3401,7 @@ void write_program_command_sequence(
 TraceNode create_trace_node(
     ProgramImpl& program, distributed::MeshDevice* mesh_device, uint32_t num_workers, bool use_prefetcher_cache) {
     program.validate_scratchpad_bindings();
-    std::vector<SubDeviceId> sub_device_ids{program.determine_sub_device_ids(mesh_device)};
+    std::vector<SubDeviceId> sub_device_ids{program.determine_sub_device_ids(&mesh_device->impl())};
     program.generate_trace_dispatch_commands(mesh_device, use_prefetcher_cache);
     uint64_t command_hash = *mesh_device->get_active_sub_device_manager_id();
 
@@ -3509,14 +3507,14 @@ KernelHandle get_device_local_kernel_handle(KernelHandle kernel_handle) {
 
 // ProgramImpl version - does not support CQs
 uint32_t program_base_addr_on_core(
-    ProgramImpl& program, IDevice* device, HalProgrammableCoreType programmable_core_type) {
+    ProgramImpl& program, const distributed::MeshDeviceImpl* device, HalProgrammableCoreType programmable_core_type) {
     const auto& sub_device_ids = program.determine_sub_device_ids(device);
     // TODO: This restriction can be lifted once this function is changed to return a vector of addresses
     // Addresses are not the same across sub-devices
     TT_FATAL(
         sub_device_ids.size() == 1, "get_sem_base_addr currently only supports programs spanning a single sub-device");
     // ProgramImpl always uses the HAL address and does not support CQs
-    return MetalContext::instance(extract_context_id(device))
+    return MetalContext::instance(device->get_context_id())
         .hal()
         .get_dev_addr(programmable_core_type, HalL1MemAddrType::KERNEL_CONFIG);
 }

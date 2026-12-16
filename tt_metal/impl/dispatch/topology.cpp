@@ -5,9 +5,9 @@
 #include "topology.hpp"
 
 #include "device/device_manager.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <cstdint>
 #include <map>
@@ -21,13 +21,13 @@
 #include <tt_stl/assert.hpp>
 #include "command_queue_common.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "kernel_config/fd_kernel.hpp"
 #include "kernel_config/tensor_prefetcher.hpp"
 #include "program/program_impl.hpp"
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "host_cq.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -35,6 +35,7 @@
 #include "impl/context/metal_context.hpp"
 #include <llrt/tt_cluster.hpp>
 #include "dispatch_core_manager.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal {
 
@@ -731,7 +732,7 @@ void DispatchTopology::populate_cq_static_args(Device* device) {
     auto cq_program_ptr = std::make_unique<Program>(std::make_shared<detail::ProgramImpl>(device->get_context_id()));
     cq_program_ptr->impl().set_runs_on_dispatch_cores();
     for (auto* node_and_kernel : node_id_to_kernel_) {
-        // GetDeviceId() uses Id from topology as IDevice* is not present yet
+        // GetDeviceId() uses Id from topology as Device* is not present yet
         if (node_and_kernel->GetDeviceId() == device->id()) {
             node_and_kernel->AddDevice(device);
             // TODO: Be careful downstream. Using get() on a smart pointer defeats the purpose of using them
@@ -824,7 +825,7 @@ void DispatchTopology::configure_dispatch_cores(Device* device) {
             for (uint8_t cq_id = 0; cq_id < device->num_hw_cqs(); cq_id++) {
                 tt_cxy_pair completion_q_writer_location =
                     this->dispatch_core_manager_.completion_queue_writer_core(serviced_device_id, channel, cq_id);
-                IDevice* mmio_device = device_manager_->get_active_device(completion_q_writer_location.chip);
+                Device* mmio_device = device_manager_->get_active_device(completion_q_writer_location.chip);
                 const uint32_t completion_q_wr_ptr =
                     mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::COMPLETION_Q_WR, cq_id);
                 const uint32_t completion_q_rd_ptr =

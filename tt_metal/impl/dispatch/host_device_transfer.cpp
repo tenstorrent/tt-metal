@@ -11,10 +11,10 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
 
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
@@ -22,6 +22,7 @@
 #include "llrt/tt_cluster.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-metalium/utils/math.hpp>
+#include "impl/buffers/buffer_impl.hpp"
 
 namespace tt::tt_metal::slow_dispatch {
 
@@ -43,7 +44,7 @@ void WriteToDeviceSharded(
     uint32_t page_size = buffer.page_size();
     TT_ASSERT(page_size == 0 ? buffer.size() == 0 : buffer.size() % page_size == 0);
 
-    auto* device = buffer.device();
+    auto* device = buffer.impl().device();
     const auto& allocator = device->allocator();
 
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
@@ -150,7 +151,7 @@ void WriteToDeviceInterleavedContiguous(
     size_t page_size = buffer.page_size();
     size_t num_pages = buffer.num_pages();
 
-    auto* device = buffer.device();
+    auto* device = buffer.impl().device();
     size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
     size_t bank_index = 0;
     size_t data_index = 0;
@@ -227,7 +228,7 @@ void ReadFromDeviceInterleavedContiguous(const Buffer& buffer, uint8_t* host_buf
     size_t page_size = buffer.page_size();
     size_t num_pages = buffer.num_pages();
 
-    auto* device = buffer.device();
+    auto* device = buffer.impl().device();
     size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
 
     size_t host_idx = 0;
@@ -263,7 +264,7 @@ void ReadFromDeviceInterleavedContiguous(const Buffer& buffer, uint8_t* host_buf
 }
 
 void read_pages_to_host_helper(
-    IDevice* device,
+    Device* device,
     Buffer& dev_buffer,
     uint8_t* host_buffer,
     const uint32_t& page_size,
@@ -302,7 +303,7 @@ void read_pages_to_host_helper(
 }
 
 void ReadFromDeviceSharded(Buffer& buffer, uint8_t* host_buffer) {
-    auto* device = buffer.device();
+    auto* device = buffer.impl().device();
 
     uint32_t page_size = buffer.page_size();
     const auto& buffer_page_mapping = *buffer.get_buffer_page_mapping();
@@ -371,7 +372,7 @@ void ReadFromBuffer(Buffer& buffer, uint8_t* host_buffer) {
     if constexpr (emule::kEmuleAsanBuild) {
         emule::check_buffer_allocated(buffer, "ReadFromBuffer");
     }
-    IDevice* device = buffer.device();
+    Device* device = buffer.impl().device();
     switch (buffer.buffer_type()) {
         case BufferType::DRAM:
         case BufferType::TRACE:
@@ -396,7 +397,7 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
     if constexpr (emule::kEmuleAsanBuild) {
         emule::check_buffer_allocated(buffer, "ReadShard");
     }
-    IDevice* device = buffer.device();
+    Device* device = buffer.impl().device();
     TT_ASSERT(is_sharded(buffer.buffer_layout()));
 
     const auto& buffer_page_mapping = *buffer.get_buffer_page_mapping();
@@ -423,7 +424,7 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
 }
 
 bool WriteToDeviceDRAMChannel(
-    IDevice& device,
+    Device& device,
     int dram_channel,
     uint32_t address,
     std::span<const uint8_t> host_buffer,
@@ -444,7 +445,7 @@ bool WriteToDeviceDRAMChannel(
     return true;
 }
 
-bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer) {
+bool WriteToDeviceDRAMChannel(Device& device, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer) {
     return WriteToDeviceDRAMChannel(
         device,
         dram_channel,
@@ -452,7 +453,7 @@ bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t addres
         std::span(reinterpret_cast<const uint8_t*>(host_buffer.data()), host_buffer.size() * sizeof(uint32_t)));
 }
 
-bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer) {
+bool ReadFromDeviceDRAMChannel(Device& device, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer) {
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
     metal_ctx.get_cluster().dram_barrier(device.id());
     metal_ctx.get_cluster().read_dram_vec(host_buffer.data(), host_buffer.size(), device.id(), dram_channel, address);
@@ -460,7 +461,7 @@ bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t addre
 }
 
 bool ReadFromDeviceDRAMChannel(
-    IDevice& device, int dram_channel, uint32_t address, uint32_t size, std::vector<uint32_t>& host_buffer) {
+    Device& device, int dram_channel, uint32_t address, uint32_t size, std::vector<uint32_t>& host_buffer) {
     host_buffer.resize((size + sizeof(uint32_t) - 1) / sizeof(uint32_t));
     return ReadFromDeviceDRAMChannel(
         device, dram_channel, address, std::span(reinterpret_cast<uint8_t*>(host_buffer.data()), size));

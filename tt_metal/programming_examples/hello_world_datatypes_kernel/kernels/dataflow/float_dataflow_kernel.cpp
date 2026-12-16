@@ -4,24 +4,22 @@
 
 #include "api/debug/dprint.h"  // required in all kernels using DPRINT
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
 
 void kernel_main() {
     // Fetch the data from on-device memory and debug print.
     // Make sure to export TT_METAL_DPRINT_CORES=0,0 before runtime.
 
-    // Copy float from device DRAM into the core's SRAM
-    uint32_t dram_addr = get_arg_val<uint32_t>(0);
-    uint64_t noc_addr = get_noc_addr_from_bank_id<true>(0, dram_addr);
-    constexpr uint32_t cb_id = tt::CBIndex::c_0;  // index=0
-    uint32_t size = get_tile_size(cb_id);
-    uint32_t l1_addr = get_write_ptr(cb_id);
-    cb_reserve_back(cb_id, 0);
-    noc_async_read(noc_addr, l1_addr, size);
-    noc_async_read_barrier();
+    // tensor::input and scratch::staging are generated from the host-side bindings of this kernel.
+    Noc noc;
+    TensorAccessor input(tensor::input);
+    Scratchpad<float> staging(scratch::staging);
 
-    // Read floating point value from SRAM and print it
-    float* data = (float*)l1_addr;
-    DPRINT("Master, I have retrieved the value stored on Device 0 DRAM. Here we go.  It is: {}\n", *data);
+    // Copy page 0 of the tensor (all of its floats) from device DRAM into the scratchpad in this core's SRAM.
+    noc.async_read(input, staging, staging.size_in_bytes(), {.page_id = 0}, {});
+    noc.async_read_barrier();
 
-    cb_push_back(cb_id, 0);
+    // Read a floating point value from SRAM and print it.
+    DPRINT("Master, I have retrieved the value stored on Device 0 DRAM. Here we go.  It is: {}\n", staging[0]);
 }

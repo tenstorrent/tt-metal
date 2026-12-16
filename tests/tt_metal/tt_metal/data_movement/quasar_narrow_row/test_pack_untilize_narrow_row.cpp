@@ -202,8 +202,7 @@ bool run_narrow_row(
 
     // The NOC engine reads this core's own L1 (loopback), so it needs PHYSICAL noc coords --
     // logical {0,0} is physical (0,1) on the 1x3 emu.
-    const CoreCoord physical_core =
-        slow_dispatch::physical_device_from_unit_mesh(*mesh_device).worker_core_from_logical_core(CORE);
+    const CoreCoord physical_core = mesh_device->worker_core_from_logical_core(CORE);
     const std::uint32_t packed_coords = ((std::uint32_t)physical_core.x << 16) | (std::uint32_t)physical_core.y;
 
     // ---- stimulus -----------------------------------------------------------------------

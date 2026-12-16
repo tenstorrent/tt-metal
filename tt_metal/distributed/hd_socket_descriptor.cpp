@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
-#include <tt-metalium/experimental/sockets/named_shm.hpp>
+#include "tt_metal/distributed/hd_socket_descriptor.hpp"
+#include "tt_metal/distributed/named_shm.hpp"
 #include "hd_socket_descriptor_generated.h"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-umd/pcie/pci_device.hpp>

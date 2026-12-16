@@ -44,7 +44,7 @@ Program BuildProgramFromSpec(
 
 Program::Program(distributed::MeshDevice& mesh_device, const ProgramSpec& spec) :
     Program(BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec)) {
-    impl().compile_and_allocate(&mesh_device, false);
+    impl().compile_and_allocate(&mesh_device.impl(), false);
 }
 
 distributed::MeshWorkload::MeshWorkload(

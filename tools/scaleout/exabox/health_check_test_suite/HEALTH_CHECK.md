@@ -2,12 +2,33 @@
 
 Pre-cluster hardware sanity check for Blackhole Galaxy 6U systems. Captures a
 `tt-smi` snapshot, decodes per-chip telemetry, runs a reset stability loop,
-invokes the `unit_tests_deployment` gtest binary, and on the longer tiers folds
+invokes the device tests (see [Removed tests](#removed-tests-removed)), and on the longer tiers folds
 in the first-step triage tools, the QSFP tests and the sys-triage bundle. The
 `flash` tier reads every on-host ETH link twice with tt-triage instead, with no
 resets and no tests, then collects the sys-triage bundle. Every tier ends with
 the ERISC debug dump of the ETH firmware on every ETH core. Emits a single JSON
 report with per-check PASS/WARN/FAIL/SKIP status grouped by IP.
+
+## Removed tests (`<removed>`)
+
+Some steps run tests that have been removed from tt-metal: the `unit_tests_deployment` gtest binary (no longer
+built; it served `gddr_fast`, `gddr_full`, `eth_link_up`, `eth_bandwidth`) and `tests/dram` (`gddr_act_c3`,
+`gddr_act_all`, `gddr_retention`). The tiers still list them and the tool keeps working:
+
+- Each such step is recorded as a **SKIP**, not a FAIL, with `details` `<removed> (<why>)`, and every field a run
+  would have filled in (`filter`/`target`, `command`, `rc`, `duration_s`, `env_overrides`, `log_file`, `testcases`)
+  present with the value `<removed>`. The console line reads `SKIP  <removed> (...)`. Nothing crashes and the other
+  steps (snapshot, resets, triage, ETH status, QSFP, sys-triage, ERISC dump, and any test that is still present)
+  run as before. A SKIP has severity 0, so it does not change the verdict or the exit code.
+- The check is per step and decided at run time: a gtest step reports `<removed>` when no `unit_tests_deployment`
+  binary is found under `--tt-metal-path`, a pytest step when its target file is missing, a DIDT runner step when
+  `tests/didt/didt_runner.py` is missing. A build that still has them runs them as before.
+- `retest` does not rerun a removed step: it records `<check>_after_reset` as SKIP `<removed> (not rerun)`, spends no
+  reset on it, and retests the rest.
+- A tests phase whose steps all skipped stays **SKIP** instead of rolling up to PASS.
+- The `deployment_binary_present` check (a FAIL when the binary was missing) is gone with the binary.
+
+The descriptions of these tests below are kept for reference.
 
 ## Quick start
 
@@ -207,7 +228,7 @@ Output, per hit:
 - `logs/<check>.json`: full per-target results (the runner sets `DIAG_RESULT_JSON` for every pytest).
 
 `weekly` and `full` also run `gddr_retention`
-([`tests/dram/test_dram_retention.py`](../../../../tests/dram/test_dram_retention.py)), on 5 boots: the
+([`tests/dram/test_dram_retention.py`](https://github.com/tenstorrent/tt-metal/blob/main/tests/dram/test_dram_retention.py)), on 5 boots: the
 first run, then 4 retest rounds, each after `tt-smi -glx_reset` and a validated
 snapshot. The first round shares the ACT retest's reset and snapshot; the other
 three take ~1.4 min each on a galaxy (the reset 33 s, the snapshot ~6 s and the
@@ -991,15 +1012,9 @@ Exit code: `1` on FAIL, `0` on PASS/WARN.
 
 ## Build prereqs
 
-The `exabox-tools` image already carries the deployment-test binary (under
-`build/`), so `run_diag_docker.sh` needs no build. On a host checkout, note it is
-not in `build_metal.sh`'s default target list. Build with either:
-
-```bash
-./build_metal.sh --build-tests
-# or, after configure (build_Release/ or build/, whichever your configure used):
-ninja -C build_Release unit_tests_deployment
-```
+The `unit_tests_deployment` target has been removed from tt-metal, so there is nothing to build for the gtest steps:
+they report `<removed>` (see [Removed tests](#removed-tests-removed)). An older `exabox-tools` image or build that
+still carries the binary (under `build/` or `build_Release/`) runs them as before.
 
 The `flash` tier needs no build, only triage's Python requirements, which
 `./create_venv.sh` installs into `python_env/` (or, into another environment,

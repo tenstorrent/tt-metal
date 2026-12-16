@@ -18,9 +18,6 @@ namespace tt::tt_metal {
 inline constexpr uint32_t kMinTraceBufPageSize = 1024;
 inline constexpr uint32_t kMaxTraceBufPageSize = 8192;
 
-// Forward decl to avoid including header
-class Buffer;
-
 struct TraceWorkerDescriptor {
     uint32_t num_completion_worker_cores = 0;
     uint32_t num_traced_programs_needing_go_signal_multicast = 0;
@@ -40,14 +37,6 @@ struct TraceDescriptor {
     // This is an optimization since we sometimes need to only pass the keys in a container
     std::vector<SubDeviceId> sub_device_ids;
     std::vector<uint32_t> data;
-};
-
-struct TraceBuffer {
-    std::shared_ptr<TraceDescriptor> desc;
-    std::shared_ptr<Buffer> buffer;
-
-    TraceBuffer(std::shared_ptr<TraceDescriptor> desc, std::shared_ptr<Buffer> buffer);
-    ~TraceBuffer();
 };
 
 }  // namespace tt::tt_metal

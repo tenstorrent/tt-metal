@@ -12,7 +12,8 @@ Options:
 
 Description:
     Dumps configuration data from Inspector: environment variables, runtime options,
-    and TTNN configuration. Groups output by scope.
+    and TTNN configuration. Groups output by scope. TTNN configuration is no longer recorded
+    by the runtime; its scope is listed with a single "<removed>" row.
 
 Owner:
     onenezicTT
@@ -22,12 +23,16 @@ from dataclasses import dataclass
 from typing import Any
 from configuration_provider import run as get_configuration
 from triage import ScriptConfig, ScriptPriority, triage_field, run_script
+from utils import REMOVED_FIELD
 
 
 script_config = ScriptConfig(
     depends=["configuration_provider"],
     priority=ScriptPriority.HIGH,
 )
+
+
+REMOVED_TTNN_CONFIG_SCOPE = "ttnnConfig"
 
 
 @dataclass
@@ -60,6 +65,10 @@ def run(args, context):
                     value=item.value,
                 )
             )
+
+    # The ttnnConfig scope was removed from Inspector; keep the section so the output layout stays stable.
+    if not scope_filter or scope_filter == REMOVED_TTNN_CONFIG_SCOPE:
+        all_entries.append(ConfigEntry(scope=REMOVED_TTNN_CONFIG_SCOPE, name=REMOVED_FIELD, value=REMOVED_FIELD))
 
     return all_entries
 

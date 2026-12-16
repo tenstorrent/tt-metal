@@ -1,6 +1,6 @@
 ---
 description: 'PR review rules for code that runs on Quasar data-movement (DM) cores'
-applyTo: 'tt_metal/hw/**,tt_metal/fabric/hw/**,tt_metal/impl/*/kernels/**,ttnn/**/kernels*/**,ttnn/**/dataflow/**,ttnn/cpp/ttnn/kernel_lib/**,ttnn/cpp/ttnn/operations/kernel_helper_functions/**,tests/**/kernels/**,tests/tt_metal/tt_metal/**'
+applyTo: 'tt_metal/hw/**,tt_metal/fabric/hw/**,tt_metal/impl/*/kernels/**,tests/**/kernels/**,tests/tt_metal/tt_metal/**'
 excludeAgent: "cloud-agent"
 ---
 

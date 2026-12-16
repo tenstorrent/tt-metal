@@ -9,11 +9,12 @@
 #include <optional>
 #include <vector>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "tt-metalium/execution/slow_dispatch.hpp"
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
 
 namespace tt::tt_metal {
+class Device;
 class DispatchCoreConfig;
 class MetalEnvImpl;
 }  // namespace tt::tt_metal
@@ -39,7 +40,7 @@ struct FabricDeviceBuild {
 std::optional<FabricDeviceBuild> build_fabric_routers(
     tt::tt_metal::MetalEnvImpl& env_impl,
     const tt::tt_metal::DispatchCoreConfig& dispatch_core_config,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     const FabricBuildSession& session);
 
 // Between the phases, once per launch on every rank (a collective across hosts): gives each router the channel layout
@@ -54,9 +55,9 @@ void check_fabric_launch_headers(const std::vector<RouterChannelLayouts::LaunchH
 
 // Phase 2: create the router kernels and compile the device's fabric program.
 std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
-    tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device, FabricDeviceBuild build);
+    tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::Device* device, FabricDeviceBuild build);
 
 // Perform additional configuration (writing to specific L1 addresses, etc.) for fabric kernels on this device.
-void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device);
+void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::Device* device);
 
 }  // namespace tt::tt_fabric

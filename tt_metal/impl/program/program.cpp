@@ -5,9 +5,7 @@
 #include "impl/emulation/emule_hooks.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/buffers/circular_buffer_config.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
 #include <fmt/ranges.h>
@@ -48,7 +46,7 @@
 #include "impl/buffers/circular_buffer.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
+#include "impl/buffers/circular_buffer_constants.h"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "impl/context/metal_context.hpp"
 #include "context/metal_env_accessor.hpp"
@@ -65,17 +63,13 @@
 #include "jit_build/build_cache_telemetry.hpp"
 #include <tt_stl/enum.hpp>
 #include "jit_build/jit_build_options.hpp"
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
-#include "lightmetal/host_api_capture_helpers.hpp"
-#include "lightmetal/lightmetal_capture.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "program_command_sequence.hpp"
 #include "program_device_map.hpp"
 #include "program_impl.hpp"
 #include "slow_dispatch.hpp"
-#include "kernel_config_buffer_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
-#include <tt-metalium/experimental/kernel_cores.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/overloaded.hpp>
@@ -93,25 +87,20 @@
 #include "kernel_compile_utils.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
-#include "tt-metalium/workload/legacy/host_api.hpp"
+#include "impl/program/legacy_host_api.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"  // WriteRuntimeArgsToDevice
 #include "kernels/kernel.hpp"
-#include <tt-metalium/experimental/blaze/named_kernel_args.hpp>
-#include <tt-metalium/experimental/op_profiler_support.hpp>
 #include <tt_stl/reflection.hpp>
 #include <impl/dispatch/dispatch_query_manager.hpp>
 #include <llrt/tt_cluster.hpp>
 #include "impl/allocator/allocator.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 #include "distributed/mesh_device_impl.hpp"
 
 namespace tt {
 enum CBIndex : std::uint8_t;
-namespace tt_metal::experimental {
-class GlobalCircularBuffer;
-}  // namespace tt_metal::experimental
 }  // namespace tt
 
 namespace {
@@ -120,13 +109,13 @@ using namespace tt::tt_metal;
 
 // `runs_on_dispatch_cores`: see ProgramImpl::set_runs_on_dispatch_cores.
 size_t get_ringbuffer_size(
-    IDevice* device, HalProgrammableCoreType programmable_core_type, bool runs_on_dispatch_cores = false) {
-    const auto& hal = MetalContext::instance(extract_context_id(device)).hal();
+    const Device& build_chip, HalProgrammableCoreType programmable_core_type, bool runs_on_dispatch_cores = false) {
+    const auto& hal = MetalContext::instance(build_chip.get_context_id()).hal();
     if (programmable_core_type == HalProgrammableCoreType::TENSIX) {
         const DeviceAddr window_end =
             runs_on_dispatch_cores
                 ? hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED)
-                : device->allocator_impl()->get_config().l1_unreserved_base;
+                : build_chip.allocator_impl()->get_config().l1_unreserved_base;
         return window_end - hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
     }
     return hal.get_dev_size(programmable_core_type, HalL1MemAddrType::KERNEL_CONFIG);
@@ -281,10 +270,10 @@ namespace {
 
 // Similar to Kernel::generate_binaries(), but does not run the compiler.  Used by remote compilation.
 void generate_kernel_source_files(
-    IDevice* device, const JitBuildOptions& build_options, const std::shared_ptr<Kernel>& kernel) {
-    const auto& env = MetalContext::instance(extract_context_id(device))
+    const Device& build_chip, const JitBuildOptions& build_options, const std::shared_ptr<Kernel>& kernel) {
+    const auto& env = MetalContext::instance(build_chip.get_context_id())
                           .build_env_manager()
-                          .get_device_build_env(device->build_id())
+                          .get_device_build_env(build_chip.id())
                           .build_env;
     jit_build_genfiles_descriptors(env, build_options);
     if (kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE) {
@@ -298,7 +287,7 @@ void generate_kernel_source_files(
 // the client can skip the remote round-trip (preprocess + RPC + ELF transfer) entirely and let
 // read_binaries() load the cached ELF. The reuse sidecar lists the kernel's generated sources as
 // dependencies, so call this only after generate_kernel_source_files().
-bool remote_kernel_cached(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
+bool remote_kernel_cached(const Device& build_chip, const std::shared_ptr<Kernel>& kernel) {
     uint32_t core_type = MetalContext::instance(kernel->get_context_id())
                              .hal()
                              .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
@@ -307,10 +296,10 @@ bool remote_kernel_cached(IDevice* device, const std::shared_ptr<Kernel>& kernel
     if (num_binaries <= 0) {
         return false;
     }
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
+    BuildEnvManager& build_env_manager = MetalContext::instance(build_chip.get_context_id()).build_env_manager();
     for (int i = 0; i < num_binaries; ++i) {
         const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
+            build_chip.id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         if (!bs.warmed_elf_reusable(kernel->get_full_kernel_name())) {
             return false;
         }
@@ -321,28 +310,28 @@ bool remote_kernel_cached(IDevice* device, const std::shared_ptr<Kernel>& kernel
 // Write the preprocess-and-ship reuse cache for every binary of this kernel, from the .d files the -E
 // step left on disk plus the link inputs. Called only after the remote compile succeeds and the ELFs
 // are on disk, so a failed compile leaves no validatable cache to reuse a stale ELF.
-void finalize_preprocess_reuse_cache(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
+void finalize_preprocess_reuse_cache(const Device& build_chip, const std::shared_ptr<Kernel>& kernel) {
     uint32_t core_type = MetalContext::instance(kernel->get_context_id())
                              .hal()
                              .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
     uint32_t proc_class = enchantum::to_underlying(kernel->get_kernel_processor_class());
     int num_binaries = kernel->expected_num_binaries();
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
+    BuildEnvManager& build_env_manager = MetalContext::instance(build_chip.get_context_id()).build_env_manager();
     for (int i = 0; i < num_binaries; ++i) {
         const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
+            build_chip.id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         bs.write_reuse_cache(kernel->get_full_kernel_name());
     }
 }
 
 // Build a KernelCompileDescriptor to be submitted to RemoteCompileCoordinator.
 KernelCompileDescriptor build_kernel_descriptor(
-    IDevice* device,
+    const Device& build_chip,
     const std::shared_ptr<Kernel>& kernel,
     const JitBuildOptions& build_options,
     std::size_t kernel_hash) {
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
-    const auto& build_env = build_env_manager.get_device_build_env(device->build_id());
+    BuildEnvManager& build_env_manager = MetalContext::instance(build_chip.get_context_id()).build_env_manager();
+    const auto& build_env = build_env_manager.get_device_build_env(build_chip.id());
 
     uint32_t core_type = MetalContext::instance(kernel->get_context_id())
                              .hal()
@@ -366,7 +355,7 @@ KernelCompileDescriptor build_kernel_descriptor(
     int num_binaries = kernel->expected_num_binaries();
     for (int i = 0; i < num_binaries; ++i) {
         const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
+            build_chip.id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
     }
@@ -452,32 +441,15 @@ KernelCompileDescriptor build_kernel_descriptor(
 // With no_wait, returns nullopt instead of waiting while another thread builds kernel_hash.
 std::optional<std::string> ensure_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel,
-    IDevice* device,
+    const Device& build_chip,
     JitBuildOptions& build_options,
     const DeviceBuildEnv& build_env,
     size_t kernel_hash,
     bool no_wait = false) {
-    if (const auto& precompiled_config = kernel->precompiled_config(); precompiled_config.has_value()) {
-        if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
-            log_debug(
-                tt::LogBuildKernels,
-                "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
-                kernel->name(),
-                kernel_hash,
-                precompiled_config->precompiled_dir);
-            return precompiled_config->precompiled_dir;
-        }
-
-        if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
-            throw experimental::PrecompiledKernelNotFoundError(
-                kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
-        }
-    }
-
     auto build = [&] {
         try {
             jit_build_genfiles_descriptors(build_env.build_env, build_options);
-            kernel->generate_binaries(device, build_options);
+            kernel->generate_binaries(&build_chip, build_options);
         } catch (std::runtime_error& ex) {
             TT_THROW("Failed to generate binaries for {} {}", kernel->name(), ex.what());
         }
@@ -492,15 +464,6 @@ std::optional<std::string> ensure_kernel_binaries(
     return build_env.build_env.get_out_kernel_root_path();
 }
 }  // namespace
-
-namespace experimental {
-
-void ClearKernelCache() {
-    jit_build_cache_clear();
-    RemoteCompileCoordinator::clear_dedup_cache();
-}
-
-}  // namespace experimental
 
 std::atomic<uint64_t> detail::ProgramImpl::program_counter = 0;
 
@@ -539,128 +502,9 @@ detail::ProgramImpl::~ProgramImpl() noexcept {
 }
 
 Program::Program() : internal_(std::make_shared<detail::ProgramImpl>()) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureProgramConstructor, *this);
 }
 
 Program::Program(std::shared_ptr<detail::ProgramImpl> impl) : internal_(std::move(impl)) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureProgramConstructor, *this);
-}
-
-Program::Program(const ProgramDescriptor& descriptor) : internal_(std::make_shared<detail::ProgramImpl>()) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureProgramConstructor, *this);
-    populate_from_descriptor(descriptor);
-}
-
-Program::Program(distributed::MeshDevice& mesh_device, const ProgramDescriptor& descriptor) :
-    internal_(std::make_shared<detail::ProgramImpl>(mesh_device.impl().get_context_id())) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureProgramConstructor, *this);
-    populate_from_descriptor(descriptor);
-}
-
-void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
-    ScopedBusyClock build_busy(kProgramBuildBusy);
-
-    if (descriptor.reload_table.has_value()) {
-        internal_->set_reload_table(descriptor.reload_table->address, descriptor.reload_table->cores);
-    }
-
-    for (const auto& cb_descriptor : descriptor.cbs) {
-        internal_->add_circular_buffer_(std::make_shared<CircularBufferImpl>(cb_descriptor));
-    }
-
-    for (const auto& semaphore_descriptor : descriptor.semaphores) {
-        internal_->add_semaphore(
-            semaphore_descriptor.core_ranges,
-            semaphore_descriptor.id,
-            semaphore_descriptor.initial_value,
-            semaphore_descriptor.core_type);
-    }
-
-    for (const auto& kernel_descriptor : descriptor.kernels) {
-        bool is_file = kernel_descriptor.source_type == KernelDescriptor::SourceType::FILE_PATH;
-        std::vector<uint32_t> compile_args(
-            kernel_descriptor.compile_time_args.begin(), kernel_descriptor.compile_time_args.end());
-        std::map<std::string, std::string> defines(kernel_descriptor.defines.begin(), kernel_descriptor.defines.end());
-        std::unordered_map<std::string, uint32_t> named_compile_args(
-            kernel_descriptor.named_compile_time_args.begin(), kernel_descriptor.named_compile_time_args.end());
-
-        std::vector<std::filesystem::path> compiler_include_paths(
-            kernel_descriptor.compiler_include_paths.begin(), kernel_descriptor.compiler_include_paths.end());
-
-        auto config = std::visit(
-            ttsl::overloaded{
-                [&](const ReaderConfigDescriptor&) -> std::variant<DataMovementConfig, ComputeConfig> {
-                    return ReaderDataMovementConfig{
-                        std::move(compile_args),
-                        std::move(defines),
-                        std::move(named_compile_args),
-                        kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
-                        std::move(compiler_include_paths)};
-                },
-                [&](const WriterConfigDescriptor&) -> std::variant<DataMovementConfig, ComputeConfig> {
-                    return WriterDataMovementConfig{
-                        std::move(compile_args),
-                        std::move(defines),
-                        std::move(named_compile_args),
-                        kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
-                        std::move(compiler_include_paths)};
-                },
-                [&](const DataMovementConfigDescriptor& dm_descriptor)
-                    -> std::variant<DataMovementConfig, ComputeConfig> {
-                    return DataMovementConfig{
-                        .processor = dm_descriptor.processor,
-                        .noc = dm_descriptor.noc,
-                        .noc_mode = dm_descriptor.noc_mode,
-                        .compile_args = std::move(compile_args),
-                        .defines = std::move(defines),
-                        .named_compile_args = std::move(named_compile_args),
-                        .opt_level = kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
-                        .compiler_include_paths = std::move(compiler_include_paths),
-                    };
-                },
-                [&](const ComputeConfigDescriptor& compute_descriptor)
-                    -> std::variant<DataMovementConfig, ComputeConfig> {
-                    return ComputeConfig{
-                        .math_fidelity = compute_descriptor.math_fidelity,
-                        .fp32_dest_acc_en = compute_descriptor.fp32_dest_acc_en,
-                        .dst_full_sync_en = compute_descriptor.dst_full_sync_en,
-                        .unpack_to_dest_mode = compute_descriptor.unpack_to_dest_mode,
-                        .bfp8_pack_precise = compute_descriptor.bfp8_pack_precise,
-                        .math_approx_mode = compute_descriptor.math_approx_mode,
-                        .enable_trisc2_rvv = compute_descriptor.enable_trisc2_rvv,
-                        .compile_args = std::move(compile_args),
-                        .defines = std::move(defines),
-                        .named_compile_args = std::move(named_compile_args),
-                        .opt_level = kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O3),
-                        .compiler_include_paths = std::move(compiler_include_paths),
-                    };
-                },
-            },
-            kernel_descriptor.config);
-
-        auto kernel_handle =
-            is_file
-                ? CreateKernel(*this, kernel_descriptor.kernel_source, kernel_descriptor.core_ranges, config)
-                : CreateKernelFromString(*this, kernel_descriptor.kernel_source, kernel_descriptor.core_ranges, config);
-
-        ////////////////////////////////////////////////////////////
-        // Blaze-only experimental named args
-        // Removal is tracked by issue #50953
-        if (!kernel_descriptor.blaze_named_args.empty() || !kernel_descriptor.named_compile_time_args.empty()) {
-            experimental::blaze::process_named_args(*this, kernel_descriptor, kernel_handle);
-        } else {
-            ////////////////////////////////////////////////////////////
-            // Regular (non-Blaze) code path
-            for (const auto& [core_coord, core_runtime_args] : kernel_descriptor.runtime_args) {
-                SetRuntimeArgs(*this, kernel_handle, core_coord, core_runtime_args);
-            }
-            SetCommonRuntimeArgs(*this, kernel_handle, kernel_descriptor.common_runtime_args);
-        }
-    }
 }
 
 namespace {
@@ -884,12 +728,7 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
         // Reserve unique RTAs first so set_common_runtime_args can validate against
         // max_runtime_args_per_core_ once CRTAs are installed.
         for (const CoreCoord& core : kernel->logical_cores()) {
-            size_t vararg_words = 0;
-            if (auto it = schema->num_runtime_varargs_per_node.find(core);
-                it != schema->num_runtime_varargs_per_node.end()) {
-                vararg_words = it->second;
-            }
-            const size_t rta_words = rta_vararg_offset + vararg_words;
+            const size_t rta_words = rta_vararg_offset + schema->num_runtime_varargs;
             if (rta_words == 0) {
                 continue;
             }
@@ -1116,34 +955,6 @@ const std::vector<ProgramImpl::DFBStorageBinding>& ProgramImpl::get_dfb_storage_
 }
 // ============================================================================
 
-std::vector<detail::KernelMeta> experimental::collect_kernel_meta(
-    const Program& program, distributed::MeshDevice& mesh_device) {
-    return program.impl().collect_kernel_meta(&mesh_device);
-}
-
-CoreRangeSet experimental::GetKernelCores(const Program& program) { return program.impl().tensix_kernel_cores(); }
-
-CoreRangeSet ProgramImpl::tensix_kernel_cores() const {
-    const uint32_t index =
-        MetalContext::instance(context_id_).hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
-    CoreRangeSet cores;
-    for (const auto& [handle, kernel] : kernels_.at(index)) {
-        cores = cores.merge(kernel->core_range_set());
-    }
-    return cores;
-}
-
-std::vector<detail::KernelMeta> ProgramImpl::collect_kernel_meta(IDevice* device) const {
-    std::vector<detail::KernelMeta> result;
-    result.reserve(this->num_kernels());
-    for (const auto& m : this->kernels_) {
-        for (const auto& [id, kernel] : m) {
-            result.push_back(kernel->meta(device));
-        }
-    }
-    return result;
-}
-
 KernelGroup::KernelGroup(
     const detail::ProgramImpl& program,
     uint32_t programmable_core_type_index,
@@ -1306,7 +1117,7 @@ KernelGroup::KernelGroup(
     TT_FATAL(noc_modes.size() <= 1, "KernelGroup must have the same noc mode for all kernels");
 
     kernel_config.exit_erisc_kernel() = false;
-    kernel_config.reload_table_addr() = program.get_reload_table_addr(this->core_ranges);
+    kernel_config.reload_table_addr() = 0;  // No host API sets a Blaze reload table.
     kernel_config.local_cb_mask() = local_cb_mask;
     kernel_config.min_remote_cb_start_index() = min_remote_cb_start_index;
     this->go_msg.view().signal() = dev_msgs::RUN_MSG_GO;
@@ -1622,36 +1433,8 @@ CBHandle detail::ProgramImpl::add_circular_buffer(
     return add_circular_buffer_(circular_buffer);
 }
 
-CBHandle detail::ProgramImpl::add_circular_buffer(
-    const CoreRangeSet& core_range_set,
-    const CircularBufferConfig& config,
-    const experimental::GlobalCircularBuffer& global_circular_buffer) {
-    TT_FATAL(this->compiled_.empty(), "Cannot add circular buffer to an already compiled program {}", this->id);
-    TT_FATAL(
-        this->dataflow_buffers_.empty(), "Cannot add circular buffer to a program that already has dataflow buffers");
-    TT_FATAL(
-        this->per_core_cross_node_dfbs_.empty(),
-        "Cannot add a GlobalCircularBuffer to a program that already has CrossNodeDFB participants. "
-        "GlobalCircularBuffer and CrossNodeDFB are mutually exclusive within a program.");
-    TT_FATAL(
-        this->per_core_prefetcher_pipes_.empty(),
-        "Cannot add a GlobalCircularBuffer to a program that already has PrefetcherPipe attachments. "
-        "GlobalCircularBuffer and PrefetcherPipe are mutually exclusive within a program.");
-    // Merge ranges to reduce the number of multicasts needed to initialize CBs.
-    std::shared_ptr<CircularBufferImpl> circular_buffer =
-        std::make_shared<CircularBufferImpl>(core_range_set.merge_ranges(), config, global_circular_buffer);
-    return add_circular_buffer_(circular_buffer);
-}
-
 uint8_t detail::ProgramImpl::add_cross_node_dfb(experimental::CrossNodeDFB gdfb) {
     TT_FATAL(this->compiled_.empty(), "Cannot add CrossNodeDFB to an already compiled program {}", this->id);
-    // Check mutual exclusion: GlobalCircularBuffer and CrossNodeDFB cannot coexist in the same program.
-    for (const auto& [core, remote_bits] : per_core_remote_cb_indices_) {
-        TT_FATAL(
-            !remote_bits.any(),
-            "Cannot add a CrossNodeDFB to a program that already has GlobalCircularBuffers. "
-            "GlobalCircularBuffer and CrossNodeDFB are mutually exclusive within a program.");
-    }
 
     TT_FATAL(
         next_cross_node_dfb_slot_ < std::numeric_limits<uint8_t>::max(),
@@ -1698,13 +1481,6 @@ uint8_t detail::ProgramImpl::reserve_prefetcher_pipe_slot(
     uint32_t entry_size,
     uint32_t num_credit_lanes) {
     TT_FATAL(this->compiled_.empty(), "Cannot add a PrefetcherPipe slot to an already compiled program {}", this->id);
-
-    for (const auto& [core, remote_bits] : per_core_remote_cb_indices_) {
-        TT_FATAL(
-            !remote_bits.any(),
-            "Cannot attach PrefetcherPipe to a program that already has GlobalCircularBuffers. "
-            "GlobalCircularBuffer and PrefetcherPipe are mutually exclusive within a program.");
-    }
 
     TT_FATAL(
         prefetcher_pipe_slots_.size() < std::numeric_limits<uint8_t>::max(),
@@ -2495,7 +2271,20 @@ std::vector<detail::ProgramImpl::ScratchpadAllocationGroup> detail::ProgramImpl:
     return groups;
 }
 
-void detail::ProgramImpl::prepare_ephemeral_allocation(const IDevice* device) {
+namespace {
+using distributed::MeshDeviceImpl;
+
+template <class Owner>
+constexpr bool is_mesh = std::same_as<Owner, MeshDeviceImpl>;
+
+// The chips that get an L1 layout: every chip of a mesh, or the lone chip itself. Laying out a program registers it with
+// them, hence the mutable chips.
+std::vector<Device*> chips_of(const MeshDeviceImpl& mesh) { return mesh.get_devices(); }
+std::vector<Device*> chips_of(const Device& chip) { return {const_cast<Device*>(&chip)}; }
+}  // namespace
+
+template <detail::ProgramL1Owner Owner>
+void detail::ProgramImpl::prepare_ephemeral_allocation(const Owner* owner) {
     // Register the ranges used by scratchpad allocation groups before preparing bases/seals
     // and allocating DFBs.
     for (const auto& group : scratchpad_allocation_groups()) {
@@ -2506,18 +2295,19 @@ void detail::ProgramImpl::prepare_ephemeral_allocation(const IDevice* device) {
         register_ephemeral_allocation(this->dfb_allocation_metadata_, group.cores);
     }
 
-    auto& persistent_l1 = device->allocator_impl()->persistent_l1();
+    auto& persistent_l1 = owner->allocator_impl()->persistent_l1();
     tt::tt_metal::detail::prepare_ephemeral_allocation(this->cb_allocation_metadata_, persistent_l1);
     tt::tt_metal::detail::prepare_ephemeral_allocation(this->dfb_allocation_metadata_, persistent_l1);
 }
 
 // Scratchpad is a Metal 2.0-only construct.
-void detail::ProgramImpl::allocate_scratchpads(const IDevice* device) {
+template <detail::ProgramL1Owner Owner>
+void detail::ProgramImpl::allocate_scratchpads(const Owner* owner) {
     if (this->scratchpads_allocated_) {
         return;
     }
 
-    const uint32_t alignment = device->allocator()->get_alignment(BufferType::DRAM);
+    const uint32_t alignment = owner->allocator()->get_alignment(BufferType::DRAM);
 
     for (const auto& group : scratchpad_allocation_groups()) {
         const auto size_bytes = group.bindings.front().second->size_bytes;
@@ -2552,29 +2342,29 @@ void detail::ProgramImpl::validate_scratchpad_bindings() const {
     }
 }
 
-void detail::ProgramImpl::allocate_circular_buffers(const IDevice* device) {
+template <detail::ProgramL1Owner Owner>
+void detail::ProgramImpl::allocate_circular_buffers(const Owner* owner) {
     TTZoneScopedD(PROGRAM);
 
-    // If device is a MeshDevice, we need to track all its sub-devices
-    std::vector<const IDevice*> devices_to_track;
-    const tt::tt_metal::distributed::MeshDevice* mesh_device =
-        dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device);
-    if (mesh_device != nullptr) {
-        // Mesh device: track all sub-devices
-        const auto sub_devices = mesh_device->impl().get_devices();
-        devices_to_track.reserve(sub_devices.size());
-        for (IDevice* sub_device : sub_devices) {
-            devices_to_track.push_back(sub_device);
+    // Every chip behind the owner is tracked. Graph tracking reports program-scope L1 once per MeshDevice; programs
+    // laid out on a lone chip (system programs) are not reported.
+    const std::vector<Device*> devices_to_track = chips_of(*owner);
+    const tt::tt_metal::distributed::MeshDevice* tracked_mesh = nullptr;
+    bool tracked_mesh_is_new = false;
+    if constexpr (is_mesh<Owner>) {
+        tracked_mesh = &owner->mesh_device();
+        tracked_mesh_is_new = std::none_of(cb_meshes_.begin(), cb_meshes_.end(), [&](const auto& weak_mesh) {
+            return weak_mesh.lock().get() == tracked_mesh;
+        });
+        if (tracked_mesh_is_new) {
+            cb_meshes_.push_back(tracked_mesh->weak_from_this());
         }
-    } else {
-        // Single device
-        devices_to_track.push_back(device);
     }
 
     // Track which devices are NEW (not already tracked)
-    std::vector<const IDevice*> new_devices;
+    std::vector<Device*> new_devices;
     new_devices.reserve(devices_to_track.size());
-    for (const IDevice* dev : devices_to_track) {
+    for (Device* dev : devices_to_track) {
         auto [iter, inserted] = this->cb_devices_.insert(dev);
         if (inserted) {
             new_devices.push_back(dev);
@@ -2584,26 +2374,24 @@ void detail::ProgramImpl::allocate_circular_buffers(const IDevice* device) {
     // If CB layout already calculated, skip allocation but report for new devices
     if (not this->local_circular_buffer_allocation_needed_) {
         // Report CB allocations for any NEW devices (using cached addresses)
-        if (!new_devices.empty() && !this->circular_buffers_.empty()) {
-            for (const IDevice* dev : new_devices) {
-                for (const auto& circular_buffer : this->circular_buffers_) {
-                    if (!circular_buffer->globally_allocated()) {
-                        tt::tt_metal::GraphTracker::instance().track_allocate_cb(
-                            circular_buffer->core_ranges(),
-                            circular_buffer->address(),
-                            circular_buffer->size(),
-                            circular_buffer->globally_allocated(),
-                            dev);
-                    }
+        if (tracked_mesh_is_new) {
+            for (const auto& circular_buffer : this->circular_buffers_) {
+                if (!circular_buffer->globally_allocated()) {
+                    tt::tt_metal::GraphTracker::instance().track_allocate_cb(
+                        circular_buffer->core_ranges(),
+                        circular_buffer->address(),
+                        circular_buffer->size(),
+                        circular_buffer->globally_allocated(),
+                        *tracked_mesh);
                 }
-
-                // Also register program with the NEW device
-                auto* device_obj = dynamic_cast<Device*>(const_cast<IDevice*>(dev));
-                if (device_obj) {
-                    device_obj->register_program(this);
-                    if (device_obj->get_shm_stats_provider()) {
-                        device_obj->get_shm_stats_provider()->update_from_allocator(device_obj, getpid());
-                    }
+            }
+        }
+        if (!new_devices.empty() && !this->circular_buffers_.empty()) {
+            for (Device* device_obj : new_devices) {
+                // Register program with the NEW device
+                device_obj->register_program(this);
+                if (device_obj->get_shm_stats_provider()) {
+                    device_obj->get_shm_stats_provider()->update_from_allocator(device_obj, getpid());
                 }
             }
         }
@@ -2614,42 +2402,38 @@ void detail::ProgramImpl::allocate_circular_buffers(const IDevice* device) {
         if (circular_buffer->globally_allocated()) {
             // Track globally allocated CBs too (they use L1 memory from the allocator).
             // An unbound CB has no address yet, so it is tracked at address 0.
-            for (const IDevice* dev : devices_to_track) {
+            if (tracked_mesh != nullptr) {
                 tt::tt_metal::GraphTracker::instance().track_allocate_cb(
                     circular_buffer->core_ranges(),
                     cb_buffer_is_unbound(circular_buffer->config()) ? 0 : circular_buffer->address(),
                     circular_buffer->size(),
                     circular_buffer->globally_allocated(),
-                    dev);
+                    *tracked_mesh);
             }
         } else {
             const uint64_t computed_addr = allocate_dfb(
                 this->cb_allocation_metadata_,
                 circular_buffer->core_ranges(),
                 circular_buffer->size(),
-                device->allocator()->get_alignment(BufferType::DRAM));
-            // Report CB allocation for ALL devices being tracked
-            for (const IDevice* dev : devices_to_track) {
+                owner->allocator()->get_alignment(BufferType::DRAM));
+            if (tracked_mesh != nullptr) {
                 tt::tt_metal::GraphTracker::instance().track_allocate_cb(
                     circular_buffer->core_ranges(),
                     computed_addr,
                     circular_buffer->size(),
                     circular_buffer->globally_allocated(),
-                    dev);
+                    *tracked_mesh);
             }
             circular_buffer->set_locally_allocated_address(computed_addr);
         }
     }
 
     // Register program ONLY with NEW devices (prevents duplicate registration)
-    for (const IDevice* dev : new_devices) {
-        auto* device_obj = dynamic_cast<Device*>(const_cast<IDevice*>(dev));
-        if (device_obj) {
-            device_obj->register_program(this);
-            // Update locally-allocated CB stats via query (accurate even for cached programs)
-            if (device_obj->get_shm_stats_provider()) {
-                device_obj->get_shm_stats_provider()->update_from_allocator(device_obj, getpid());
-            }
+    for (Device* device_obj : new_devices) {
+        device_obj->register_program(this);
+        // Update locally-allocated CB stats via query (accurate even for cached programs)
+        if (device_obj->get_shm_stats_provider()) {
+            device_obj->get_shm_stats_provider()->update_from_allocator(device_obj, getpid());
         }
     }
     this->local_circular_buffer_allocation_needed_ = false;
@@ -2707,20 +2491,22 @@ std::map<CoreCoord, std::vector<std::pair<uint64_t, uint64_t>>> detail::ProgramI
 void detail::ProgramImpl::deallocate_circular_buffers() {
     // Deallocate all circular buffers for this program on ALL devices
     // This notifies the GraphTracker to report deallocations
-    if (!this->cb_devices_.empty() && !this->circular_buffers_.empty()) {
-        for (const IDevice* idevice : this->cb_devices_) {
-            tt::tt_metal::GraphTracker::instance().track_deallocate_cb(idevice);
+    if (!this->circular_buffers_.empty()) {
+        for (const auto& weak_mesh : this->cb_meshes_) {
+            if (const auto mesh = weak_mesh.lock()) {
+                tt::tt_metal::GraphTracker::instance().track_deallocate_cb(*mesh);
+            }
         }
+    }
+    this->cb_meshes_.clear();
+    if (!this->cb_devices_.empty() && !this->circular_buffers_.empty()) {
 
         // Unregister program from ALL devices (matches registration)
-        for (const IDevice* idevice : this->cb_devices_) {
-            auto* device = dynamic_cast<Device*>(const_cast<IDevice*>(idevice));
-            if (device) {
-                device->unregister_program(this);
-                // Update locally-allocated CB stats via query (accurate after deallocation)
-                if (device->get_shm_stats_provider()) {
-                    device->get_shm_stats_provider()->update_from_allocator(device, getpid());
-                }
+        for (Device* device : this->cb_devices_) {
+            device->unregister_program(this);
+            // Update locally-allocated CB stats via query (accurate after deallocation)
+            if (device->get_shm_stats_provider()) {
+                device->get_shm_stats_provider()->update_from_allocator(device, getpid());
             }
         }
 
@@ -2728,45 +2514,31 @@ void detail::ProgramImpl::deallocate_circular_buffers() {
     }
 }
 
-void detail::ProgramImpl::validate_circular_buffer_region(const IDevice* device) {
+template <detail::ProgramL1Owner Owner>
+void detail::ProgramImpl::validate_circular_buffer_region(const Owner* owner) {
     TTZoneScopedD(PROGRAM);
 
     // TODO: Circular buffer allocation and validation could be better optimized by determining usage per sub-device
     std::optional<DeviceAddr> lowest_address =
-        device->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(device));
-    uint32_t max_l1_size = device->l1_size_per_core();
-    const auto& allocator = device->allocator_impl();
+        owner->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(owner));
+    uint32_t max_l1_size = owner->l1_size_per_core();
+    const auto& allocator = owner->allocator_impl();
     const bool hybrid_mode = allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
 
     // In HYBRID mode, per-core allocations live on each per-device allocator (not the mesh
     // allocator). Collect the physical allocators we must consult so we can see per-core state.
     std::vector<AllocatorImpl*> physical_allocators;
     if (hybrid_mode) {
-        if (const auto* mesh = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device)) {
-            const auto mesh_devices = mesh->impl().get_devices();
-            physical_allocators.reserve(mesh_devices.size());
-            for (IDevice* dev : mesh_devices) {
-                physical_allocators.push_back(dev->allocator_impl().get());
-            }
-        } else {
-            physical_allocators.push_back(allocator.get());
+        for (const Device* dev : chips_of(*owner)) {
+            physical_allocators.push_back(dev->allocator_impl().get());
         }
     }
 
-    // Flatten MeshDevice into constituent physical devices so ServiceCoreManager (keyed by ChipId) can be queried per
-    // core
+    // The chips behind the owner, so ServiceCoreManager (keyed by ChipId) can be queried per core
     const auto& svc = tt::tt_metal::MetalContext::instance(context_id_).get_service_core_manager().impl();
-    std::vector<const IDevice*> devices_for_svc_check;
+    std::vector<Device*> devices_for_svc_check;
     if (svc.has_any_claims()) {
-        if (const auto* mesh = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device)) {
-            const auto mesh_devices = mesh->impl().get_devices();
-            devices_for_svc_check.reserve(mesh_devices.size());
-            for (IDevice* dev : mesh_devices) {
-                devices_for_svc_check.push_back(dev);
-            }
-        } else {
-            devices_for_svc_check.push_back(device);
-        }
+        devices_for_svc_check = chips_of(*owner);
     }
 
     for (const auto& cb_allocator : this->cb_allocation_metadata_.regions) {
@@ -2787,13 +2559,13 @@ void detail::ProgramImpl::validate_circular_buffer_region(const IDevice* device)
         // from L1_END. CBs grow up from DEFAULT_UNRESERVED. Min frontier across the CB range catches
         // the most constrained core - collision if any frontier sits below the CB region end
         const bool on_service_core =
-            std::any_of(devices_for_svc_check.begin(), devices_for_svc_check.end(), [&](const IDevice* dev) {
+            std::any_of(devices_for_svc_check.begin(), devices_for_svc_check.end(), [&](const Device* dev) {
                 return svc.is_service_core(dev->id(), cb_allocator.core_range.start_coord);
             });
 
         if (on_service_core) {
             std::optional<DeviceAddr> svc_lowest;
-            for (const IDevice* dev : devices_for_svc_check) {
+            for (const Device* dev : devices_for_svc_check) {
                 for (const auto& core : cb_allocator.core_range) {
                     auto a = svc.lowest_allocated_address(dev->id(), core);
                     if (a.has_value()) {
@@ -2843,29 +2615,30 @@ void detail::ProgramImpl::validate_circular_buffer_region(const IDevice* device)
 }
 
 namespace {
-// Union of the cores claimed through ServiceCoreManager on the physical devices behind `device`
-// (each chip of a MeshDevice, or the device itself).
+// Union of the cores claimed through ServiceCoreManager on the chips of `mesh`.
 std::unordered_set<CoreCoord> claimed_cores_behind(
-    const tt::tt_metal::internal::ServiceCoreManagerImpl& svc, const IDevice* device) {
-    if (const auto* mesh = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device)) {
-        std::unordered_set<CoreCoord> claimed;
-        for (auto device_id : mesh->get_device_ids()) {
-            auto chip_claimed = svc.claimed_cores(device_id);
-            claimed.insert(chip_claimed.begin(), chip_claimed.end());
-        }
-        return claimed;
+    const tt::tt_metal::internal::ServiceCoreManagerImpl& svc, const MeshDeviceImpl& mesh) {
+    std::unordered_set<CoreCoord> claimed;
+    for (auto device_id : mesh.get_device_ids()) {
+        auto chip_claimed = svc.claimed_cores(device_id);
+        claimed.insert(chip_claimed.begin(), chip_claimed.end());
     }
-    return svc.claimed_cores(device->id());
+    return claimed;
+}
+// The cores claimed on a lone chip.
+std::unordered_set<CoreCoord> claimed_cores_behind(
+    const tt::tt_metal::internal::ServiceCoreManagerImpl& svc, const Device& chip) {
+    return svc.claimed_cores(chip.id());
 }
 }  // namespace
 
-bool detail::ProgramImpl::cb_regions_touch_service_cores(const IDevice* device) const {
+bool detail::ProgramImpl::cb_regions_touch_service_cores(const MeshDeviceImpl* mesh) const {
     const auto& svc = tt::tt_metal::MetalContext::instance(context_id_).get_service_core_manager().impl();
     if (!svc.has_any_claims()) {
         return false;
     }
     // Test the CB ranges against the claimed cores (usually a few dispatch-column cores), not core by core.
-    const auto claimed = claimed_cores_behind(svc, device);
+    const auto claimed = claimed_cores_behind(svc, *mesh);
     auto range_touches = [&](const CoreRange& range) {
         return std::any_of(claimed.begin(), claimed.end(), [&](const CoreCoord& core) { return range.contains(core); });
     };
@@ -2884,35 +2657,36 @@ bool detail::ProgramImpl::cb_regions_touch_service_cores(const IDevice* device) 
     return false;
 }
 
-void detail::ProgramImpl::cache_simple_l1_validation(const IDevice* device) {
+void detail::ProgramImpl::cache_simple_l1_validation(const MeshDeviceImpl* mesh) {
     const auto& svc = MetalContext::instance(context_id_).get_service_core_manager().impl();
     // Claims change only sequentially (see ServiceCoreManagerImpl), so the generation read here matches
     // the claims the full validation just checked against.
     this->simple_l1_validation_claims_gen_ = svc.claims_generation();
-    this->simple_l1_validation_touches_service_ = this->cb_regions_touch_service_cores(device);
+    this->simple_l1_validation_touches_service_ = this->cb_regions_touch_service_cores(mesh);
     this->simple_l1_validation_cached_ =
-        device->allocator_impl()->get_config().allocator_mode == AllocatorMode::LOCKSTEP;
-    this->simple_l1_validation_manager_id_ = device->get_active_sub_device_manager_id();
+        mesh->allocator_impl()->get_config().allocator_mode == AllocatorMode::LOCKSTEP;
+    this->simple_l1_validation_manager_id_ = mesh->get_active_sub_device_manager_id();
 }
 
-bool detail::ProgramImpl::simple_l1_validation_usable(const IDevice* device) const {
+bool detail::ProgramImpl::simple_l1_validation_usable(const MeshDeviceImpl* mesh) const {
     const auto& svc = MetalContext::instance(context_id_).get_service_core_manager().impl();
     // Service claims matter only to CB regions on a claimed core; with claims unchanged since the
     // last full validation and no such region, the lockstep frontier check is still complete.
     return this->simple_l1_validation_cached_ && !this->simple_l1_validation_touches_service_ &&
            this->simple_l1_validation_claims_gen_ == svc.claims_generation() &&
-           device->get_active_sub_device_manager_id() == this->simple_l1_validation_manager_id_ &&
-           device->allocator_impl()->get_config().allocator_mode == AllocatorMode::LOCKSTEP;
+           mesh->get_active_sub_device_manager_id() == this->simple_l1_validation_manager_id_ &&
+           mesh->allocator_impl()->get_config().allocator_mode == AllocatorMode::LOCKSTEP;
 }
 
-void detail::ProgramImpl::validate_circular_buffer_core_ranges(const IDevice* device) {
-    auto grid_size = device->compute_with_storage_grid_size();
+template <detail::ProgramL1Owner Owner>
+void detail::ProgramImpl::validate_circular_buffer_core_ranges(const Owner* owner) {
+    auto grid_size = owner->compute_with_storage_grid_size();
     // Flatten MeshDevice into constituent physical devices so ServiceCoreManager (keyed by ChipId) can be queried per
     // core. Mirrors validate_circular_buffer_region.
     const auto& svc = tt::tt_metal::MetalContext::instance(context_id_).get_service_core_manager().impl();
     std::unordered_set<CoreCoord> claimed;
     if (svc.has_any_claims()) {
-        claimed = claimed_cores_behind(svc, device);
+        claimed = claimed_cores_behind(svc, *owner);
     }
     auto entirely_on_service_cores = [&](const CoreRange& cr) {
         if (claimed.empty()) {
@@ -2943,7 +2717,7 @@ void detail::ProgramImpl::validate_circular_buffer_core_ranges(const IDevice* de
 }
 
 void detail::ProgramImpl::init_semaphores(
-    const IDevice& device, const CoreCoord& logical_core, uint32_t programmable_core_type_index) const {
+    const Device& device, const CoreCoord& logical_core, uint32_t programmable_core_type_index) const {
     MetalContext& metal_ctx = MetalContext::instance(context_id_);
     const auto& hal = metal_ctx.hal();
     HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(programmable_core_type_index);
@@ -3110,14 +2884,14 @@ void detail::ProgramImpl::set_cb_data_fmt_and_tile(
     }
 }
 
-void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
+void detail::ProgramImpl::populate_dispatch_data(const Device& build_chip) {
     // Devices without dispatch firmware take no dispatch commands
-    if (!tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().runs_dispatch_firmware()) {
+    if (!tt::tt_metal::MetalContext::instance(build_chip.get_context_id()).get_cluster().runs_dispatch_firmware()) {
         return;
     }
 
     auto extract_dst_noc_unicast_info =
-        [&device](
+        [&build_chip](
             const auto& ranges, const CoreType core_type) -> std::vector<std::pair<transfer_info_cores, uint32_t>> {
         // This API extracts all the pairs of noc multicast encodings given a set of core ranges
         std::vector<std::pair<transfer_info_cores, uint32_t>> dst_noc_unicast_info;
@@ -3129,7 +2903,7 @@ void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
         for (const CoreRange& core_range : ranges) {
             for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
                 for (auto y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
-                    CoreCoord virtual_coord = device->virtual_core_from_logical_core(CoreCoord({x, y}), core_type);
+                    CoreCoord virtual_coord = build_chip.virtual_core_from_logical_core(CoreCoord({x, y}), core_type);
                     dst_noc_unicast_info.push_back(std::make_pair(virtual_coord, /*num_mcast_dests=*/0));
                 }
             }
@@ -3147,9 +2921,9 @@ void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
     std::vector<uint32_t> binaries_data;
     // Map is used to look up transfer info by kernel id when we populate data ordered by core groups
     std::unordered_map<KernelHandle, kernel_bins_transfer_info> kernel_transfer_info;
-    const uint64_t build_key = MetalContext::instance(extract_context_id(device))
+    const uint64_t build_key = MetalContext::instance(build_chip.get_context_id())
                                    .build_env_manager()
-                                   .get_device_build_env(device->build_id())
+                                   .get_device_build_env(build_chip.id())
                                    .build_key();
     // This is generic for workers and eth cores
     for (const auto& kernels : this->kernels_) {
@@ -3214,7 +2988,7 @@ void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
             if (hal.get_supports_receiving_multicasts(index)) {
                 // Below assumes core has a kernel config buffer
                 std::vector<multicast_transfer_info> dst_noc_multicast_info =
-                    extract_dst_noc_multicast_info(device, kernel_group->core_ranges.ranges(), core_type);
+                    extract_dst_noc_multicast_info(build_chip, kernel_group->core_ranges.ranges(), core_type);
                 std::vector<KernelHandle> kernel_ids;
                 kernel_ids.reserve(kernel_group->kernel_ids.size());
                 for (auto kernel_id : kernel_group->kernel_ids) {
@@ -3333,17 +3107,22 @@ void for_each_dispatched_object(const detail::ProgramImpl& program, Visit&& visi
 
 }  // namespace
 
-const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(const IDevice* device) {
+const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(const Device* /*chip*/) {
+    static const std::vector<SubDeviceId> only_sub_device{SubDeviceId{0}};
+    return only_sub_device;
+}
+
+const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(const MeshDeviceImpl* mesh) {
     const auto& metal_ctx = MetalContext::instance(context_id_);
     const auto& hal = metal_ctx.hal();
     // We need to calculate the sub_device_id when we haven't compiled the program yet, or this is the first time we
     // are getting the sub_device_ids after compilation
-    auto sub_device_manager_id = device->get_active_sub_device_manager_id();
-    auto& sub_device_ids_map = this->sub_device_ids_[device->id()];
+    auto sub_device_manager_id = mesh->get_active_sub_device_manager_id();
+    auto& sub_device_ids_map = this->sub_device_ids_[mesh->id()];
     auto sub_device_ids = sub_device_ids_map.find(sub_device_manager_id);
     if (this->compiled_.empty() || sub_device_ids == sub_device_ids_map.end()) {
         if (!metal_ctx.rtoptions().get_fast_dispatch() ||
-            sub_device_manager_id == device->get_default_sub_device_manager_id()) {
+            sub_device_manager_id == mesh->get_default_sub_device_manager_id()) {
             // No sub device manager, nothing to validate
             auto [sub_device_ids, _] =
                 sub_device_ids_map.insert_or_assign(sub_device_manager_id, std::vector<SubDeviceId>{SubDeviceId{0}});
@@ -3359,9 +3138,9 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
             uint32_t num_intersections = 0;
             uint32_t num_cores = 0;
             for (const auto& kg : program_kgs) {
-                for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                for (size_t i = 0; i < mesh->num_sub_devices(); ++i) {
                     const auto& sub_device_cores =
-                        device->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)});
+                        mesh->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)});
                     auto intersection = sub_device_cores.intersection(kg->core_ranges);
                     if (!intersection.empty()) {
                         used_sub_device_ids.insert(SubDeviceId{static_cast<unsigned char>(i)});
@@ -3381,9 +3160,9 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
                     for (const auto& kg : program_kgs) {
                         kernel_cores = kernel_cores.merge(kg->core_ranges);
                     }
-                    for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                    for (size_t i = 0; i < mesh->num_sub_devices(); ++i) {
                         kernel_cores = kernel_cores.subtract(
-                            device->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)}));
+                            mesh->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)}));
                     }
                     return kernel_cores.str();
                 }());
@@ -3394,9 +3173,9 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
         // another sub-device's cores they would overwrite the configs of whatever runs there. Unlike kernels, objects
         // may sit on worker cores in no sub-device, where nothing runs.
         for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& /*name*/) {
-            for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+            for (size_t i = 0; i < mesh->num_sub_devices(); ++i) {
                 const SubDeviceId sub_device_id{static_cast<unsigned char>(i)};
-                if (cores.intersects(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id))) {
+                if (cores.intersects(mesh->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id))) {
                     used_sub_device_ids.insert(sub_device_id);
                 }
             }
@@ -3409,7 +3188,7 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
     return sub_device_ids->second;
 }
 
-std::string detail::ProgramImpl::describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id) {
+std::string detail::ProgramImpl::describe_on_sub_device(const MeshDeviceImpl* mesh, SubDeviceId sub_device_id) {
     const auto& hal = MetalContext::instance(context_id_).hal();
     std::vector<std::string> placed;
     for (const auto core_type : {HalProgrammableCoreType::TENSIX, HalProgrammableCoreType::ACTIVE_ETH}) {
@@ -3421,14 +3200,14 @@ std::string detail::ProgramImpl::describe_on_sub_device(const IDevice* device, S
         for (const auto& kg : this->get_kernel_groups(core_type_index)) {
             kernel_cores = kernel_cores.merge(kg->core_ranges);
         }
-        kernel_cores = kernel_cores.intersection(device->worker_cores(core_type, sub_device_id));
+        kernel_cores = kernel_cores.intersection(mesh->worker_cores(core_type, sub_device_id));
         if (!kernel_cores.empty()) {
             placed.push_back(fmt::format("{} kernels on {}", enchantum::to_string(core_type), kernel_cores.str()));
         }
     }
     for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& name) {
         const CoreRangeSet cores_there =
-            cores.intersection(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id));
+            cores.intersection(mesh->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id));
         if (!cores_there.empty()) {
             placed.push_back(fmt::format("{} on {}", name(), cores_there.str()));
         }
@@ -3458,7 +3237,7 @@ void ProgramImpl::generate_dispatch_commands(distributed::MeshDevice* mesh_devic
     auto& cached_program_command_sequences = this->get_cached_program_command_sequences();
     if (!cached_program_command_sequences.contains(command_hash)) {
         // Programs currently only support spanning a single sub-device
-        auto sub_device_id = this->determine_sub_device_ids(mesh_device).at(0);
+        auto sub_device_id = this->determine_sub_device_ids(&mesh_device->impl()).at(0);
         ProgramCommandSequence program_command_sequence{mesh_device->impl().metal_context()};
         program_dispatch::insert_empty_program_dispatch_preamble_cmd(program_command_sequence);
         program_dispatch::insert_stall_cmds(program_command_sequence, sub_device_id);
@@ -3500,7 +3279,7 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     auto& trace_cached_program_command_sequences = get_trace_cached_program_command_sequences();
     if (!trace_cached_program_command_sequences.contains(command_hash)) {
         // Programs currently only support spanning a single sub-device
-        auto sub_device_id = this->determine_sub_device_ids(mesh_device).at(0);
+        auto sub_device_id = this->determine_sub_device_ids(&mesh_device->impl()).at(0);
         ProgramCommandSequence program_command_sequence{mesh_device->impl().metal_context()};
         program_dispatch::insert_empty_program_dispatch_preamble_cmd(program_command_sequence);
         program_dispatch::insert_stall_cmds(program_command_sequence, sub_device_id);
@@ -3520,12 +3299,19 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     }
 }
 
-void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
+namespace {
+// The chip whose build environment a program is compiled for: a mesh's reference chip, or the lone chip itself.
+Device& build_chip_of(const MeshDeviceImpl& mesh) { return *mesh.reference_device(); }
+Device& build_chip_of(Device& chip) { return chip; }
+}  // namespace
+
+template <detail::ProgramL1Owner Target>
+void detail::ProgramImpl::compile(Target* target, bool force_slow_dispatch) {
     // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
     TTZoneScopedDN(PROGRAM, "CompileProgram");
 
-    const ContextId device_context_id = extract_context_id(device);
-    // The no-argument CreateProgram() / Program() always store DEFAULT_CONTEXT_ID because no MetalEnv/device is
+    const ContextId device_context_id = target->get_context_id();
+    // A default-constructed Program() always stores DEFAULT_CONTEXT_ID because no MetalEnv/device is
     // available at construction. MetalContext::instance(DEFAULT_CONTEXT_ID) already bridges that
     // case: when slot 0 is empty it aliases to a live non-default context (mock-only /
     // coexistence) instead of opening silicon. Allow DEFAULT programs on any device so that
@@ -3544,10 +3330,11 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     auto& device_context = MetalContext::instance(device_context_id);
     const auto& cluster = device_context.get_cluster();
 
-    const auto& build_env = device_context.build_env_manager().get_device_build_env(device->build_id());
+    Device& build_chip = build_chip_of(*target);
+    const auto& build_env = device_context.build_env_manager().get_device_build_env(build_chip.id());
 
     if (compiled_.contains(build_env.build_key())) {
-        Inspector::program_compile_already_exists(this, device, build_env.build_key());
+        Inspector::program_compile_already_exists(this, &build_chip, build_env.build_key());
         return;
     }
     ScopedBusyClock compile_busy(kProgramCompileBusy);
@@ -3557,12 +3344,12 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->sub_device_ids_.clear();
     }
 
-    Inspector::program_compile_started(this, device, build_env.build_key());
+    Inspector::program_compile_started(this, &build_chip, build_env.build_key());
 
     auto validate_kernel_placements = [&]() {
         for (const auto& kernels : kernels_) {
             for (const auto& [id, kernel] : kernels) {
-                validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+                validate_kernel_placement(force_slow_dispatch, kernel, build_chip.id());
             }
         }
     };
@@ -3581,14 +3368,14 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
             }
         }
         Program program(shared_from_this());
-        emule::compile_program(device, program, build_env);
+        emule::compile_program(&build_chip, program, build_env);
         compiled_.insert(build_env.build_key());
-        Inspector::program_compile_finished(this, device, build_env.build_key());
+        Inspector::program_compile_finished(this, &build_chip, build_env.build_key());
         return;
     }
 
     TT_FATAL(
-        device->is_initialized(),
+        target->is_initialized(),
         "Device needs to be initialized before program {} compilation! Generating headers for banking information is "
         "dependent on information that is set during device initialization.",
         this->get_id());
@@ -3619,9 +3406,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     auto load_kernel_binaries = [&](const std::shared_ptr<Kernel>& kernel,
                                     const JitBuildOptions& build_options,
                                     const std::string& binary_root) {
-        kernel->read_binaries(device, binary_root);
-        kernel->register_kernel_elf_paths_with_watcher(*device, binary_root);
-        Inspector::program_kernel_compile_finished(this, device, kernel, build_options, binary_root);
+        kernel->read_binaries(&build_chip, binary_root);
+        kernel->register_kernel_elf_paths_with_watcher(build_chip, binary_root);
+        Inspector::program_kernel_compile_finished(this, &build_chip, kernel, build_options, binary_root);
     };
 
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
@@ -3638,7 +3425,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
             "TT_METAL_JIT_SERVER_ENABLE is set but no compile-server endpoints are configured. "
             "Set TT_METAL_JIT_SERVER_ENDPOINTS or TT_METAL_JIT_SERVER_ENDPOINT.");
         RemoteCompileCoordinator coordinator(
-            std::move(endpoints), extract_context_id(device), device->build_id(), build_env.build_key());
+            std::move(endpoints), device_context_id, build_chip.id(), build_env.build_key());
 
         static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
         std::vector<std::pair<std::shared_ptr<Kernel>, JitBuildOptions>> submitted_kernels;
@@ -3660,12 +3447,12 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
                     // Generate first, as the local path does before build(): the reuse check
                     // validates the generated sources too, and a cache that was warmed elsewhere
                     // ships only the ELFs and their sidecars.
-                    generate_kernel_source_files(device, build_options, kernel);
+                    generate_kernel_source_files(build_chip, build_options, kernel);
                     // Skip the remote round-trip when the ELF is already validly cached locally.
-                    if (remote_kernel_cached(device, kernel)) {
+                    if (remote_kernel_cached(build_chip, kernel)) {
                         return std::nullopt;
                     }
-                    return build_kernel_descriptor(device, kernel, build_options, kernel_hash);
+                    return build_kernel_descriptor(build_chip, kernel, build_options, kernel_hash);
                 });
                 // Feed the JIT cache stats, as build() does on the local path: a kernel sent to a
                 // server is a miss of the local cache, a reused one is a hit.
@@ -3696,7 +3483,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         // Now that the compile succeeded, write the reuse cache. A failure above would have thrown,
         // so no sidecar is ever written for a missing or stale ELF.
         for (const auto& kernel : preprocessed_kernels) {
-            finalize_preprocess_reuse_cache(device, kernel);
+            finalize_preprocess_reuse_cache(build_chip, kernel);
         }
 
         const std::string binary_root = build_env.build_env.get_out_kernel_root_path();
@@ -3715,7 +3502,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
                         // A duplicate that waited here would hold a compile worker, so it joins the
                         // build after the sync below.
                         const auto binary_root = ensure_kernel_binaries(
-                            kernel, device, build_options, build_env, kernel_hash, /*no_wait=*/true);
+                            kernel, build_chip, build_options, build_env, kernel_hash, /*no_wait=*/true);
                         if (!binary_root) {
                             std::lock_guard<std::mutex> lock(deferred_mutex);
                             deferred.emplace_back(kernel, std::move(build_options), kernel_hash);
@@ -3730,59 +3517,63 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         // Join in-progress builds only now, once this Program's tasks have released their compile workers.
         for (auto& [kernel, build_options, kernel_hash] : deferred) {
             load_kernel_binaries(
-                kernel, build_options, *ensure_kernel_binaries(kernel, device, build_options, build_env, kernel_hash));
+                kernel,
+                build_options,
+                *ensure_kernel_binaries(kernel, build_chip, build_options, build_env, kernel_hash));
         }
     }
     if (detail::MemoryReporter::enabled()) {
-        detail::MemoryReporter::inst().flush_program_memory_usage(get_id(), device);
+        // A mesh reports its own allocator, which holds the mesh's buffers.
+        detail::MemoryReporter::inst().flush_program_memory_usage(
+            get_id(), device_context_id, *target->allocator_impl());
     }
 
     compiled_.insert(build_env.build_key());
 
-    Inspector::program_compile_finished(this, device, build_env.build_key());
+    Inspector::program_compile_finished(this, &build_chip, build_env.build_key());
 }
 
-void detail::ProgramImpl::compile_and_allocate(IDevice* device, bool force_slow_dispatch) {
+void detail::ProgramImpl::compile_and_allocate(MeshDeviceImpl* mesh, bool force_slow_dispatch) {
     // The compile and allocation steps below are individually guarded and would early-return:
     // nothing has changed since this program was compiled and laid out for this device. Skip them
     // outright, since this is called on every enqueue and the guards alone cost microseconds per
     // program. Validation still reads live device state. In the lockstep case,
     // one L1 frontier covers all static CB and DFB regions.
-    if (not this->compile_and_allocate_needed_ and this->compile_and_allocate_device_ == device) {
-        if (this->simple_l1_validation_usable(device)) {
+    if (not this->compile_and_allocate_needed_ and this->compile_and_allocate_device_ == mesh) {
+        if (this->simple_l1_validation_usable(mesh)) {
             if (this->simple_l1_validation_region_end_ == 0) {
                 return;
             }
             const auto lowest_address =
-                device->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(device));
+                mesh->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(mesh));
             if (!lowest_address.has_value() || *lowest_address >= this->simple_l1_validation_region_end_) {
                 return;
             }
             // Preserve the detailed collision error from the full validator.
         }
-        this->validate_circular_buffer_core_ranges(device);
-        this->validate_circular_buffer_region(device);
-        this->validate_dataflow_buffer_region(device);
-        this->cache_simple_l1_validation(device);
+        this->validate_circular_buffer_core_ranges(mesh);
+        this->validate_circular_buffer_region(mesh);
+        this->validate_dataflow_buffer_region(mesh);
+        this->cache_simple_l1_validation(mesh);
         return;
     }
-    this->compile(device, force_slow_dispatch);
-    this->prepare_ephemeral_allocation(device);
-    this->allocate_circular_buffers(device);
-    this->validate_circular_buffer_core_ranges(device);
-    this->validate_circular_buffer_region(device);
+    this->compile(mesh, force_slow_dispatch);
+    this->prepare_ephemeral_allocation(mesh);
+    this->allocate_circular_buffers(mesh);
+    this->validate_circular_buffer_core_ranges(mesh);
+    this->validate_circular_buffer_region(mesh);
     this->finalize_dataflow_buffer_configs();
-    this->allocate_dataflow_buffers(device);
+    this->allocate_dataflow_buffers(mesh);
 
     // Pre-size Metal 2.0 RTA/CRTA host buffers from the registered schema before scratchpad allocation and
     // finalize_offsets. This is a no-op for programs without a Metal 2.0 registry.
     this->reserve_runtime_arg_buffers();
 
     // Metal 2.0 scratchpads stack on the DFB allocations and their locations are passed as implicit CRTAs.
-    this->allocate_scratchpads(device);
-    this->validate_dataflow_buffer_region(device);
+    this->allocate_scratchpads(mesh);
+    this->validate_dataflow_buffer_region(mesh);
 
-    this->cache_simple_l1_validation(device);
+    this->cache_simple_l1_validation(mesh);
     this->simple_l1_validation_region_end_ = 0;
     for (const auto& cb_allocator : this->cb_allocation_metadata_.regions) {
         if (!cb_allocator.l1_regions.empty()) {
@@ -3798,25 +3589,27 @@ void detail::ProgramImpl::compile_and_allocate(IDevice* device, bool force_slow_
     }
 
     this->compile_and_allocate_needed_ = false;
-    this->compile_and_allocate_device_ = device;
+    this->compile_and_allocate_device_ = mesh;
 }
 
 void detail::ProgramImpl::set_runtime_id(ProgramId id) { this->runtime_id = id; }
 
 void Program::set_runtime_id(ProgramId id) { internal_->set_runtime_id(id); }
 
-uint32_t detail::ProgramImpl::get_sem_base_addr(IDevice* device, CoreCoord /*logical_core*/, CoreType core_type) {
+uint32_t detail::ProgramImpl::get_sem_base_addr(
+    const MeshDeviceImpl* mesh, CoreCoord /*logical_core*/, CoreType core_type) {
     HalProgrammableCoreType programmable_core_type = tt::tt_metal::hal_programmable_core_type_from_core_type(core_type);
-    uint32_t base_addr = program_dispatch::program_base_addr_on_core(*this, device, programmable_core_type);
+    uint32_t base_addr = program_dispatch::program_base_addr_on_core(*this, mesh, programmable_core_type);
     return base_addr +
            this->get_program_config(
                    MetalContext::instance(context_id_).hal().get_programmable_core_type_index(programmable_core_type))
                .sem_offset;
 }
 
-uint32_t detail::ProgramImpl::get_cb_base_addr(IDevice* device, CoreCoord /*logical_core*/, CoreType core_type) {
+uint32_t detail::ProgramImpl::get_cb_base_addr(
+    const MeshDeviceImpl* mesh, CoreCoord /*logical_core*/, CoreType core_type) {
     HalProgrammableCoreType programmable_core_type = tt::tt_metal::hal_programmable_core_type_from_core_type(core_type);
-    uint32_t base_addr = program_dispatch::program_base_addr_on_core(*this, device, programmable_core_type);
+    uint32_t base_addr = program_dispatch::program_base_addr_on_core(*this, mesh, programmable_core_type);
     return base_addr +
            this->get_program_config(
                    MetalContext::instance(context_id_).hal().get_programmable_core_type_index(programmable_core_type))
@@ -3831,17 +3624,19 @@ HWCommandQueue* detail::ProgramImpl::get_last_used_command_queue() const {
     return this->last_used_command_queue_for_testing;
 }
 
-uint32_t detail::ProgramImpl::get_sem_size(IDevice* device, CoreCoord logical_core, CoreType core_type) const {
-    CoreCoord virtual_core = device->virtual_core_from_logical_core(logical_core, core_type);
-    HalProgrammableCoreType programmable_core_type = device->get_programmable_core_type(virtual_core);
+uint32_t detail::ProgramImpl::get_sem_size(
+    const MeshDeviceImpl* mesh, CoreCoord logical_core, CoreType core_type) const {
+    CoreCoord virtual_core = mesh->virtual_core_from_logical_core(logical_core, core_type);
+    HalProgrammableCoreType programmable_core_type = mesh->get_programmable_core_type(virtual_core);
     uint32_t index = MetalContext::instance(context_id_).hal().get_programmable_core_type_index(programmable_core_type);
 
     return this->program_configs_[index].sem_size;
 }
 
-uint32_t detail::ProgramImpl::get_cb_size(IDevice* device, CoreCoord logical_core, CoreType core_type) const {
-    CoreCoord virtual_core = device->virtual_core_from_logical_core(logical_core, core_type);
-    HalProgrammableCoreType programmable_core_type = device->get_programmable_core_type(virtual_core);
+uint32_t detail::ProgramImpl::get_cb_size(
+    const MeshDeviceImpl* mesh, CoreCoord logical_core, CoreType core_type) const {
+    CoreCoord virtual_core = mesh->virtual_core_from_logical_core(logical_core, core_type);
+    HalProgrammableCoreType programmable_core_type = mesh->get_programmable_core_type(virtual_core);
     uint32_t index = MetalContext::instance(context_id_).hal().get_programmable_core_type_index(programmable_core_type);
 
     return this->program_configs_[index].cb_size;
@@ -3890,18 +3685,7 @@ void detail::ProgramImpl::check_circular_buffers_bound() {
     circular_buffers_bound_ = true;
 }
 
-std::vector<std::shared_ptr<CircularBuffer>> Program::circular_buffers() const {
-    std::ranges::transform_view res_view(impl().circular_buffers(), [](const auto& impl_ptr) {
-        return std::make_shared<CircularBuffer>(impl_ptr.get());
-    });
-    return {res_view.begin(), res_view.end()};
-}
-
 const std::vector<Semaphore>& detail::ProgramImpl::semaphores() const { return semaphores_; }
-
-void detail::ProgramImpl::add_buffer(std::shared_ptr<Buffer> buf) { owned_buffer_pool.push_back(std::move(buf)); }
-
-void detail::ProgramImpl::release_buffers() { owned_buffer_pool = {}; }
 
 std::vector<std::reference_wrapper<const Semaphore>> detail::ProgramImpl::semaphores_on_core(
     const CoreCoord& core, CoreType core_type) const {
@@ -3913,11 +3697,6 @@ std::vector<std::reference_wrapper<const Semaphore>> detail::ProgramImpl::semaph
         }
     }
     return semaphores;
-}
-
-uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramConfig& program_config) {
-    return std::max(program_config.kernel_text_offset, kernel_text_end(kernel_group)) -
-           program_config.kernel_text_offset;
 }
 
 bool detail::ProgramImpl::is_finalized() const { return this->finalized_; }
@@ -3966,7 +3745,7 @@ void detail::ProgramImpl::set_program_offsets_and_sizes(uint32_t index, const Pr
     program_config_sizes_[index] = state.offset;
 }
 
-void detail::ProgramImpl::set_program_attrs_across_core_types(IDevice* device) {
+void detail::ProgramImpl::set_program_attrs_across_core_types(const Device& build_chip) {
     program_config_sizes_[programmable_core_count_] = runs_on_noc_multicast_only_cores();
     // The dispatch-to-eth go-signal unicast path was removed; this slot (formerly
     // runs_on_noc_unicast_only_cores()) is retained to keep the worker config-buffer layout stable.
@@ -3974,11 +3753,11 @@ void detail::ProgramImpl::set_program_attrs_across_core_types(IDevice* device) {
     set_launch_msg_sem_offsets();
     // TODO: This check is wrong - it populates dispatch data for dispatch kernels
     if (MetalContext::instance(context_id_).rtoptions().get_fast_dispatch()) {
-        populate_dispatch_data(device);  // TODO: maybe rename
+        populate_dispatch_data(build_chip);  // TODO: maybe rename
     }
 }
 
-void detail::ProgramImpl::finalize_offsets(IDevice* device) {
+void detail::ProgramImpl::finalize_offsets(const Device& build_chip) {
     if (is_finalized()) {
         return;
     }
@@ -4001,7 +3780,7 @@ void detail::ProgramImpl::finalize_offsets(IDevice* device) {
     ttsl::Span<ProgramImpl*> programs(programs_array);
 
     (void)ProgramImpl::finalize_program_offsets(
-        extract_context_id(device), device, kernels_getter, kernel_groups_getter, semaphores_getter, programs);
+        build_chip, kernels_getter, kernel_groups_getter, semaphores_getter, programs);
 
     set_finalized();
 }
@@ -4009,15 +3788,14 @@ void detail::ProgramImpl::finalize_offsets(IDevice* device) {
 // Compute relative offsets (wrt the start of the kernel config block) and sizes of all program data
 // structures in L1, per programmable core type. Will be used when assembling dispatch commands.
 std::vector<detail::ProgramOffsetsState> detail::ProgramImpl::compute_program_offsets_and_size(
-    ContextId context_id,
-    IDevice* device,
+    const Device& build_chip,
     const KernelsGetter& kernels_getter,
     const KernelGroupsGetter& kernel_groups_getter,
     const SemaphoresGetter& semaphores_getter,
     ttsl::Span<ProgramImpl*> programs) {
     std::vector<ProgramOffsetsState> states;
 
-    const MetalContext& metal_ctx = MetalContext::instance(context_id);
+    const MetalContext& metal_ctx = MetalContext::instance(build_chip.get_context_id());
     const auto& hal = metal_ctx.hal();
 
     // Collect dataflow buffers from all programs
@@ -4092,7 +3870,7 @@ std::vector<detail::ProgramOffsetsState> detail::ProgramImpl::compute_program_of
         TT_ASSERT(state.offset == tt::align(state.offset, hal.get_alignment(HalMemType::L1)));
 
         state.offset = program_dispatch::finalize_kernel_bins(
-            device,
+            build_chip,
             index,
             kernels_getter(index),
             kernel_groups_getter(index),
@@ -4106,24 +3884,23 @@ std::vector<detail::ProgramOffsetsState> detail::ProgramImpl::compute_program_of
 }
 
 uint32_t detail::ProgramImpl::finalize_program_offsets(
-    ContextId context_id,
-    IDevice* device,
+    const Device& build_chip,
     const KernelsGetter& kernels_getter,
     const KernelGroupsGetter& kernel_groups_getter,
     const SemaphoresGetter& semaphores_getter,
     ttsl::Span<ProgramImpl*> programs) {
-    const MetalContext& metal_ctx = MetalContext::instance(context_id);
+    const MetalContext& metal_ctx = MetalContext::instance(build_chip.get_context_id());
     const auto& hal = metal_ctx.hal();
 
     const std::vector<ProgramOffsetsState> states = compute_program_offsets_and_size(
-        context_id, device, kernels_getter, kernel_groups_getter, semaphores_getter, programs);
+        build_chip, kernels_getter, kernel_groups_getter, semaphores_getter, programs);
 
     for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
         HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(index);
         const ProgramOffsetsState& state = states[index];
 
         size_t max_size = get_ringbuffer_size(
-            device, programmable_core_type, !programs.empty() && programs.front()->runs_on_dispatch_cores_);
+            build_chip, programmable_core_type, !programs.empty() && programs.front()->runs_on_dispatch_cores_);
         const auto breakdown = [&] {
             return program_config_breakdown(
                 metal_ctx, programmable_core_type, state, kernel_groups_getter(index), kernels_getter(index));
@@ -4166,7 +3943,7 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
 
     // The sem offsets cross programmable_core_types so must be set after the loop above
     for (auto& program : programs) {
-        program->set_program_attrs_across_core_types(device);
+        program->set_program_attrs_across_core_types(build_chip);
     }
 
     // Determine the DRAM kernel binary size per program and the max across all programs.
@@ -4183,8 +3960,7 @@ uint32_t detail::ProgramImpl::finalize_program_offsets(
     return max_program_sizeB;
 }
 
-void detail::ProgramImpl::check_kernel_config_fits(
-    IDevice* device, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+void detail::ProgramImpl::check_kernel_config_fits(const Device& build_chip) {
     if (!is_finalized()) {
         return;
     }
@@ -4194,15 +3970,14 @@ void detail::ProgramImpl::check_kernel_config_fits(
     };
     detail::KernelGroupsGetter kernel_groups_getter =
         [this](uint32_t index) -> std::vector<std::shared_ptr<KernelGroup>>& { return this->get_kernel_groups(index); };
-    check_kernel_config_fits(
-        extract_context_id(device), device, kernels_getter, kernel_groups_getter, *this, kernel_config_buffer);
+    check_kernel_config_fits(build_chip, kernels_getter, kernel_groups_getter, *this);
 }
 
-bool detail::ProgramImpl::fits_kernel_config_window(ContextId context_id, IDevice* device, const ProgramImpl& program) {
-    const auto& hal = MetalContext::instance(context_id).hal();
+bool detail::ProgramImpl::fits_kernel_config_window(const Device& build_chip, const ProgramImpl& program) {
+    const auto& hal = MetalContext::instance(build_chip.get_context_id()).hal();
     for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
         if (program.program_config_sizes_[index] >
-            get_ringbuffer_size(device, hal.get_programmable_core_type(index), program.runs_on_dispatch_cores_)) {
+            get_ringbuffer_size(build_chip, hal.get_programmable_core_type(index), program.runs_on_dispatch_cores_)) {
             return false;
         }
     }
@@ -4210,23 +3985,18 @@ bool detail::ProgramImpl::fits_kernel_config_window(ContextId context_id, IDevic
 }
 
 void detail::ProgramImpl::check_kernel_config_fits(
-    ContextId context_id,
-    IDevice* device,
+    const Device& build_chip,
     const KernelsGetter& kernels_getter,
     const KernelGroupsGetter& kernel_groups_getter,
-    const ProgramImpl& program,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    const MetalContext& metal_ctx = MetalContext::instance(context_id);
+    const ProgramImpl& program) {
+    const MetalContext& metal_ctx = MetalContext::instance(build_chip.get_context_id());
     const auto& hal = metal_ctx.hal();
     for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
         const HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(index);
         const ProgramConfig& config = program.get_program_config(index);
-        // With a kernel config buffer, the Tensix kernel binaries run from it, and the rest of the block, everything
-        // before the text section, stays in the window.
-        const bool binaries_in_buffer =
-            kernel_config_buffer != nullptr && programmable_core_type == HalProgrammableCoreType::TENSIX;
-        const uint32_t size = binaries_in_buffer ? config.kernel_text_offset : program.program_config_sizes_[index];
-        const size_t max_size = get_ringbuffer_size(device, programmable_core_type, program.runs_on_dispatch_cores_);
+        const uint32_t size = program.program_config_sizes_[index];
+        const size_t max_size =
+            get_ringbuffer_size(build_chip, programmable_core_type, program.runs_on_dispatch_cores_);
         if (size > max_size) {
             // The layout finalize stored on the program, for the breakdown.
             ProgramOffsetsState state;
@@ -4244,41 +4014,13 @@ void detail::ProgramImpl::check_kernel_config_fits(
             state.kernel_text_offset = config.kernel_text_offset;
             state.kernel_text_size = config.kernel_text_size;
             TT_THROW(
-                "Program size ({}{}) too large for kernel config buffer ({}) on {}, {} B over:{}",
+                "Program size ({}) too large for kernel config buffer ({}) on {}, {} B over:{}",
                 size,
-                binaries_in_buffer ? ", without the kernel binaries the allocated kernel config buffer holds" : "",
                 max_size,
                 enchantum::to_string(programmable_core_type),
                 size - max_size,
                 format_rows(program_config_breakdown(
                     metal_ctx, programmable_core_type, state, kernel_groups_getter(index), kernels_getter(index))));
-        }
-        if (!binaries_in_buffer) {
-            continue;
-        }
-        // Each core holds only its kernel group's binaries, in a shard sized for them.
-        const ChipId device_id = device->id();
-        for (const auto& kernel_group : kernel_groups_getter(index)) {
-            const uint32_t footprint = kernel_text_footprint(*kernel_group, config);
-            for (const CoreCoord& core : corerange_to_cores(kernel_group->core_ranges)) {
-                const experimental::KernelConfigBufferImpl::Shards* shards =
-                    kernel_config_buffer->find(device_id, core);
-                TT_FATAL(
-                    shards != nullptr,
-                    "Allocated kernel config buffer has no shard on device {} core {}, where the program runs a "
-                    "kernel",
-                    device_id,
-                    core);
-                TT_FATAL(
-                    footprint <= shards->size,
-                    "Kernel binaries ({}) too large for allocated kernel config buffer ({}) on device {} core {}, {} B "
-                    "over",
-                    footprint,
-                    shards->size,
-                    device_id,
-                    core,
-                    footprint - shards->size);
-            }
         }
     }
 }
@@ -4291,7 +4033,7 @@ ProgramImpl::get_trace_cached_program_command_sequences() noexcept {
 detail::ProgramCompileGroup::~ProgramCompileGroup() { program_device_map_.clear(); }
 
 void detail::ProgramCompileGroup::add_program(
-    tt::tt_metal::IDevice* device, std::unique_ptr<tt::tt_metal::Program> program) {
+    tt::tt_metal::Device* device, std::unique_ptr<tt::tt_metal::Program> program) {
     std::lock_guard lock(mutex_);
     TT_FATAL(!program_device_map_.contains(device), "Program already exists in the compile group.");
     program_device_map_[device] = std::move(program);
@@ -4312,7 +4054,7 @@ void detail::ProgramCompileGroup::finalize_offsets() {
     std::lock_guard lock(mutex_);
     for (auto& [device, program] : program_device_map_) {
         if (!program->impl().is_finalized()) {
-            program->impl().finalize_offsets(device);
+            program->impl().finalize_offsets(*device);
         }
     }
 }
@@ -4324,7 +4066,7 @@ void detail::ProgramCompileGroup::write_runtime_args(bool force_slow_dispatch) {
     }
 }
 
-std::unique_ptr<Program> detail::ProgramCompileGroup::remove_program(tt::tt_metal::IDevice* device) {
+std::unique_ptr<Program> detail::ProgramCompileGroup::remove_program(tt::tt_metal::Device* device) {
     std::lock_guard lock(mutex_);
     TT_FATAL(program_device_map_.contains(device), "Program not found in the compile group.");
     std::unique_ptr<Program> program = std::move(program_device_map_[device]);
@@ -4337,7 +4079,7 @@ void detail::ProgramCompileGroup::clear() {
     program_device_map_.clear();
 }
 
-bool detail::ProgramCompileGroup::contains(tt::tt_metal::IDevice* device) {
+bool detail::ProgramCompileGroup::contains(tt::tt_metal::Device* device) {
     std::lock_guard lock(mutex_);
     return program_device_map_.contains(device);
 }
@@ -4355,5 +4097,17 @@ distributed::MeshWorkload LaunchProgram(distributed::MeshDevice& mesh_device, Pr
     distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/true);
     return workload;
 }
+
+// The program pipeline's two targets (see detail::ProgramL1Owner).
+#define TT_INSTANTIATE_PROGRAM_TARGET(Target)                                                                 \
+    template void detail::ProgramImpl::compile<Target>(Target*, bool);                                          \
+    template void detail::ProgramImpl::prepare_ephemeral_allocation<Target>(const Target*);                     \
+    template void detail::ProgramImpl::allocate_circular_buffers<Target>(const Target*);                        \
+    template void detail::ProgramImpl::allocate_scratchpads<Target>(const Target*);                             \
+    template void detail::ProgramImpl::validate_circular_buffer_region<Target>(const Target*);                  \
+    template void detail::ProgramImpl::validate_circular_buffer_core_ranges<Target>(const Target*);
+TT_INSTANTIATE_PROGRAM_TARGET(Device)
+TT_INSTANTIATE_PROGRAM_TARGET(distributed::MeshDeviceImpl)
+#undef TT_INSTANTIATE_PROGRAM_TARGET
 
 }  // namespace tt::tt_metal

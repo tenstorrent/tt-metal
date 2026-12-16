@@ -1,124 +1,77 @@
-# Eltwise SFPU
+# Eltwise Unary Operation on the Vector Engine (SFPU)
 
-We now build a program that will perform an eltwise SFPU unary operation on a single tensor.
+We will compute `exp(x)` over 64 tiles of bfloat16 data with the vector engine (SFPU) of a Tensix node. The program
+has the usual reader / compute / writer structure, connected by two dataflow buffers.
 
-We'll go through any new code section by section. This builds on top of previous examples. Note that we have this exact, full example program in [eltwise_sfpu.cpp](../../../tt_metal/programming_examples/eltwise_sfpu/eltwise_sfpu.cpp), so you can follow along.
+The full example program is at [eltwise_sfpu.cpp](eltwise_sfpu.cpp).
 
 To build and execute, you may use the following commands:
 ```bash
-./build_metal.sh --build-programming-examples
-./build/programming_examples/metal_example_eltwise_sfpu
+    ./build_metal.sh --build-programming-examples
+    ./build/programming_examples/metal_example_eltwise_sfpu
 ```
 
-## Mesh setup
+## Tensors and dataflow buffers
 
-- Create a 1x1 mesh on device 0 and obtain the mesh command queue.
-- Create a workload and a coordinate range spanning the mesh.
+The input and output are DRAM tensors of 64 tiles in TILE layout. Two double-buffered DFBs (two one-tile entries)
+connect the kernels: `in` from the reader to the compute kernel, `out` from the compute kernel to the writer.
+While the consumer works on one entry, the producer can fill the other.
 
 ```cpp
-constexpr int device_id = 0;
-auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-distributed::MeshWorkload workload;
-distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
-constexpr CoreCoord core = {0, 0};
+DataflowBufferSpec{
+    .unique_id = DFBSpecName{"in"},
+    .entry_size = tile_size_bytes,
+    .num_entries = 2,
+    .data_format_metadata = tt::DataFormat::Float16_b,
+}
 ```
 
-## DRAM buffers (replicated)
+## Kernels
 
-Allocate one input and one output DRAM-backed buffer. The replicated config allocates identical buffers on each device. On a unit mesh this is a single device allocation. Set the page size to a single-tile size so transfers happen tile-by-tile.
+The tile count is a compile-time argument of all three kernels (`compile_time_args = {{"n_tiles", n_tiles}}`), read
+in the kernels with `constexpr uint32_t n_tiles = get_arg(args::n_tiles);`.
+
+The compute kernel asks for the precise (non-approximated) SFPU functions:
 
 ```cpp
-constexpr uint32_t n_tiles = 64;
-constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
-constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
-
-distributed::DeviceLocalBufferConfig dram_config{
-    .page_size = tile_size_bytes,
-    .buffer_type = tt_metal::BufferType::DRAM};
-distributed::ReplicatedBufferConfig buffer_config{ .size = tile_size_bytes * n_tiles };
-
-auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto dst_dram_buffer  = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
+KernelSpec compute{
+    .unique_id = KernelSpecName{"compute"},
+    .source = ".../kernels/compute/eltwise_sfpu.cpp",
+    .dfb_bindings = {ConsumerOf(DFBSpecName{"in"}, "in"), ProducerOf(DFBSpecName{"out"}, "out")},
+    .compile_time_args = n_tiles_arg,
+    .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4,
+                                       .sfpu_precision_mode = Precision::Precise},
+};
 ```
 
-Upload host data into the input buffer (non-blocking to overlap with host setup):
+## Compute kernel
+
+The SFPU works on tiles in the destination registers: `copy_tile` moves a tile from the input DFB into a register,
+`exp_tile` computes in place, and `pack_tile` moves the result into the output DFB.
 
 ```cpp
-std::vector<bfloat16> src0_vec(n_tiles * elements_per_tile);
-// ... fill src0_vec with random values ...
-distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/false);
+compute_kernel_hw_startup(dfb::in, dfb::out);
+copy_init(dfb::in);
+exp_tile_init();
+for (uint32_t i = 0; i < n_tiles; i++) {
+    tile_regs_acquire();
+    in.wait_front(1);
+    copy_tile(dfb::in, 0, 0);
+    exp_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    out.reserve_back(1);
+    pack_tile(0, dfb::out);
+    in.pop_front(1);
+    tile_regs_release();
+    out.push_back(1);
+}
 ```
 
-## Circular buffers (L1 FIFOs)
+The reader and writer loop over the tiles: the reader reserves a DFB entry, reads tile `i` of the input tensor into
+it and pushes it; the writer waits for a result tile, writes it to tile `i` of the output tensor and pops it.
 
-Create two L1 circular buffers: one for input tiles to the compute kernel and one for output tiles from compute to writer. Use two entries for double-buffering.
+## Run and check
 
-```cpp
-constexpr uint32_t src0_cb_index = tt::CBIndex::c_0;
-constexpr uint32_t num_input_tiles = 2;
-CircularBufferConfig cb_src0_config =
-    CircularBufferConfig(num_input_tiles * tile_size_bytes, {{src0_cb_index, tt::DataFormat::Float16_b}})
-        .set_page_size(src0_cb_index, tile_size_bytes);
-tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
-
-constexpr uint32_t output_cb_index = tt::CBIndex::c_16;
-CircularBufferConfig cb_output_config =
-    CircularBufferConfig(num_input_tiles * tile_size_bytes, {{output_cb_index, tt::DataFormat::Float16_b}})
-        .set_page_size(output_cb_index, tile_size_bytes);
-tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-```
-
-## Kernels and runtime arguments
-
-Instantiate data-movement and compute kernels, then set runtime arguments. The reader pulls tiles from DRAM into `cb_src0`; compute applies SFPU exp and pushes to `cb_output`; writer flushes tiles back to DRAM.
-
-```cpp
-std::vector<uint32_t> reader_compile_time_args;
-TensorAccessorArgs(*src0_dram_buffer).append_to(reader_compile_time_args);
-auto unary_reader_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_sfpu/kernels/dataflow/read_tile.cpp",
-    core,
-    DataMovementConfig{
-        .processor = DataMovementProcessor::RISCV_1,
-        .noc = NOC::RISCV_1_default,
-        .compile_args = reader_compile_time_args});
-
-std::vector<uint32_t> writer_compile_time_args;
-TensorAccessorArgs(*dst_dram_buffer).append_to(writer_compile_time_args);
-auto unary_writer_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_sfpu/kernels/dataflow/write_tile.cpp",
-    core,
-    DataMovementConfig{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compile_args = writer_compile_time_args});
-
-auto eltwise_sfpu_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/eltwise_sfpu/kernels/compute/eltwise_sfpu.cpp",
-    core,
-    ComputeConfig{ .math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .math_approx_mode = false });
-
-SetRuntimeArgs(program, eltwise_sfpu_kernel_id, core, { n_tiles });
-SetRuntimeArgs(program, unary_reader_kernel_id, core, { src0_dram_buffer->address(), n_tiles });
-SetRuntimeArgs(program, unary_writer_kernel_id, core, { dst_dram_buffer->address(), n_tiles });
-```
-
-## Launch and read back
-
-Enqueue the program in a mesh workload (non-blocking), then wait for completion and read back results from shard `{0, 0}`.
-
-```cpp
-workload.add_program(device_range, std::move(program));
-distributed::EnqueueMeshWorkload(cq, workload, false);
-distributed::Finish(cq);
-
-std::vector<bfloat16> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
-```
-
-Finally, close the mesh device after validation.
+Upload random input in `[0, 1)`, run the workload, read the output back and compare with `std::exp` computed on the
+host, with a tolerance suited to bfloat16.

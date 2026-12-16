@@ -202,7 +202,10 @@ class Analyze(unittest.TestCase):
         self.assertEqual(result.missing, {"#include <tt_stl/span.hpp>": ["ttsl::Span"], COVERED: ["ttsl::Span"]})
 
     def test_repo_spelling(self):
-        self.assertEqual(repo_spelling('#include "core_coord.hpp"\n', ROOT), "#include <tt-metalium/core_coord.hpp>\n")
+        self.assertEqual(
+            repo_spelling('#include "vocabulary/core_coord.hpp"\n', ROOT),
+            "#include <tt-metalium/vocabulary/core_coord.hpp>\n",
+        )
         self.assertEqual(repo_spelling('#include "tt_stl/span.hpp"', ROOT), "#include <tt_stl/span.hpp>")
         self.assertEqual(repo_spelling('#include "no/such/header.hpp"', ROOT), '#include "no/such/header.hpp"')
         self.assertEqual(repo_spelling("#include <cstddef>", ROOT), "#include <cstddef>")
@@ -241,7 +244,9 @@ class ApplyEdits(unittest.TestCase):
 class Select(unittest.TestCase):
     def setUp(self):
         self.build = tempfile.TemporaryDirectory()
-        stub_dir = os.path.join(self.build.name, "tt_metal", "tt_metal_verify_interface_header_sets", "tt-metalium")
+        stub_dir = os.path.join(
+            self.build.name, "tt_metal", "tt_metal_verify_interface_header_sets", "tt-metalium", "vocabulary"
+        )
         os.makedirs(stub_dir)
         self.stub = os.path.join(stub_dir, "core_coord.hpp.cxx")
         open(self.stub, "w").close()
@@ -260,8 +265,8 @@ class Select(unittest.TestCase):
         self.build.cleanup()
 
     def test_stub_entry_becomes_a_header_entry(self):
-        header = os.path.join(ROOT, "tt_metal/api/tt-metalium/core_coord.hpp")
-        for request in (["--all"], ["tt_metal/api/tt-metalium/core_coord.hpp"], [header]):
+        header = os.path.join(ROOT, "tt_metal/api/tt-metalium/vocabulary/core_coord.hpp")
+        for request in (["--all"], ["tt_metal/api/tt-metalium/vocabulary/core_coord.hpp"], [header]):
             (entry,), no_stub, _ = select(self.build.name, ROOT, request)
             self.assertEqual(no_stub, [])
             self.assertEqual(entry["file"], header)
@@ -277,8 +282,8 @@ class Select(unittest.TestCase):
     def test_all_lists_headers_outside_the_public_header_set(self):
         entries, no_stub, outside_set = select(self.build.name, ROOT, ["--all"])
         self.assertEqual((len(entries), no_stub), (1, []))
-        self.assertIn("tt_metal/api/tt-metalium/mesh_coord.hpp", outside_set)
-        self.assertNotIn("tt_metal/api/tt-metalium/core_coord.hpp", outside_set)
+        self.assertIn("tt_metal/api/tt-metalium/vocabulary/mesh_coord.hpp", outside_set)
+        self.assertNotIn("tt_metal/api/tt-metalium/vocabulary/core_coord.hpp", outside_set)
 
 
 class GateMode(unittest.TestCase):
@@ -294,7 +299,9 @@ class GateMode(unittest.TestCase):
         # Not under /tmp: CI containers mount it as tmpfs, which Docker makes noexec,
         # so the fake clang-tidy could not run there.
         with tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-include-cleaner-") as build:
-            stub_dir = os.path.join(build, "tt_metal", "tt_metal_verify_interface_header_sets", "tt-metalium")
+            stub_dir = os.path.join(
+                build, "tt_metal", "tt_metal_verify_interface_header_sets", "tt-metalium", "vocabulary"
+            )
             os.makedirs(stub_dir)
             stub = os.path.join(stub_dir, "core_coord.hpp.cxx")
             open(stub, "w").close()
@@ -323,7 +330,7 @@ class GateMode(unittest.TestCase):
                     "--clang-tidy",
                     fake,
                     *flags,
-                    "tt_metal/api/tt-metalium/core_coord.hpp",
+                    "tt_metal/api/tt-metalium/vocabulary/core_coord.hpp",
                 ],
                 capture_output=True,
                 text=True,
@@ -347,13 +354,13 @@ class GateMode(unittest.TestCase):
         self.assertIn("| with findings | 1 |", run.stdout)
         self.assertIn("| missing includes | 1 headers, 1 includes to add |", run.stdout)
         self.assertIn("| unused includes | 1 headers, 2 includes to remove |", run.stdout)
-        self.assertIn("| `tt-metalium/core_coord.hpp` | `#include <cstddef>` |", run.stdout)
+        self.assertIn("| `tt-metalium/vocabulary/core_coord.hpp` | `#include <cstddef>` |", run.stdout)
         self.assertIn(
             ".github/scripts/utils/run_api_header_include_cleaner.py .build/iwyu --all --fail-on-findings", run.stdout
         )
         self.assertIn(
             ".github/scripts/utils/run_api_header_include_cleaner.py .build/iwyu --fix "
-            "tt_metal/api/tt-metalium/core_coord.hpp",
+            "tt_metal/api/tt-metalium/vocabulary/core_coord.hpp",
             run.stdout,
         )
         self.assertIn("::error::misc-include-cleaner: 1 tt_metal public header(s) have include findings", run.stderr)
@@ -363,7 +370,7 @@ class GateMode(unittest.TestCase):
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn("| failed (compile error, crash, no verification TU) | 1 |", run.stdout)
         self.assertIn(
-            "| `tt-metalium/core_coord.hpp` | compile error | "
+            "| `tt-metalium/vocabulary/core_coord.hpp` | compile error | "
             "`clang-diagnostic-error: use of undeclared identifier 'undeclared_thing'` |",
             run.stdout,
         )
@@ -372,7 +379,7 @@ class GateMode(unittest.TestCase):
         run = self.run_script("", 139, "--fail-on-findings")
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn(
-            "| `tt-metalium/core_coord.hpp` | clang-tidy failed | "
+            "| `tt-metalium/vocabulary/core_coord.hpp` | clang-tidy failed | "
             "`clang-tidy exited with 139 without reporting an error` |",
             run.stdout,
         )

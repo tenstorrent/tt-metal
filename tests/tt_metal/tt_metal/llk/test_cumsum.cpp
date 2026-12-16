@@ -13,7 +13,6 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>

@@ -4,32 +4,26 @@
 
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <cstddef>
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
-#include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt_stl/span.hpp>
-#include "tests/tt_metal/distributed/utils.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 
 namespace tt::tt_metal::distributed::test {
 namespace {
 
-using MeshEventsTest2x4 = MultiCQMeshDevice2x4Fixture;
 using MeshEventsTestSuite = GenericMultiCQMeshDeviceFixture;
 
 TEST_F(MeshEventsTestSuite, ReplicatedAsyncIO) {
@@ -65,142 +59,6 @@ TEST_F(MeshEventsTestSuite, ReplicatedAsyncIO) {
 
         for (auto& vec : readback_vecs) {
             EXPECT_EQ(vec, src_vec);
-        }
-    }
-}
-
-TEST_F(MeshEventsTest2x4, ShardedAsyncIO) {
-    uint32_t num_iterations = 20;
-    uint32_t single_tile_size = ::tt::tile_size(DataFormat::UInt32);
-
-    DeviceLocalBufferConfig per_device_buffer_config{
-        .page_size = single_tile_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
-
-    Shape2D global_buffer_shape = {2048, 2048};
-    Shape2D shard_shape = {512, 1024};
-
-    uint32_t global_buffer_size = global_buffer_shape.height() * global_buffer_shape.width() * sizeof(uint32_t);
-
-    ShardedBufferConfig sharded_config{
-        .global_size = global_buffer_size,
-        .global_buffer_shape = global_buffer_shape,
-        .shard_shape = shard_shape,
-        .shard_orientation = ShardOrientation::ROW_MAJOR,
-    };
-
-    auto mesh_buffer = MeshBuffer::create(sharded_config, per_device_buffer_config, mesh_device_.get());
-    for (std::size_t i = 0; i < num_iterations; i++) {
-        std::vector<uint32_t> src_vec =
-            std::vector<uint32_t>(global_buffer_shape.height() * global_buffer_shape.width(), 0);
-        std::iota(src_vec.begin(), src_vec.end(), i);
-        // Writes on CQ 0
-        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), mesh_buffer, src_vec);
-        if (i % 2) {
-            // Test Host <-> Device synchronization
-            auto write_event = mesh_device_->mesh_command_queue(0).enqueue_record_event_to_host();
-            EventSynchronize(write_event);
-        } else {
-            // Test Device <-> Device synchronization
-            auto write_event = mesh_device_->mesh_command_queue(0).enqueue_record_event();
-            mesh_device_->mesh_command_queue(1).enqueue_wait_for_event(write_event);
-        }
-        // Reads on CQ 1
-        std::vector<uint32_t> dst_vec = {};
-        EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(1), dst_vec, mesh_buffer);
-
-        EXPECT_EQ(dst_vec, src_vec);
-    }
-}
-
-TEST_F(MeshEventsTestSuite, AsyncWorkloadAndIO) {
-    if (mesh_device_->num_devices() == 1) {
-        GTEST_SKIP() << "Skipping test for a unit-size mesh device";
-    }
-    uint32_t num_iters = 5;
-    std::vector<std::shared_ptr<MeshBuffer>> src0_bufs = {};
-    std::vector<std::shared_ptr<MeshBuffer>> src1_bufs = {};
-    std::vector<std::shared_ptr<MeshBuffer>> output_bufs = {};
-
-    CoreCoord worker_grid_size = mesh_device_->compute_with_storage_grid_size();
-
-    auto programs = tt::tt_metal::distributed::test::utils::create_eltwise_bin_programs(
-        mesh_device_, src0_bufs, src1_bufs, output_bufs);
-    uint32_t num_rows = mesh_device_->num_rows();
-    uint32_t num_rows_in_workload = num_rows / 2;
-    TT_FATAL(num_rows_in_workload > 0, "The MeshWorkload must be enqueued on at least one row.");
-    auto mesh_workload = MeshWorkload();
-    MeshCoordinateRange devices_0(
-        MeshCoordinate{0, 0},
-        MeshCoordinate{
-            num_rows_in_workload - 1,
-            mesh_device_->num_cols() - 1,
-        });
-    MeshCoordinateRange devices_1(
-        MeshCoordinate{num_rows_in_workload, 0},
-        MeshCoordinate{
-            num_rows - 1,
-            mesh_device_->num_cols() - 1,
-        });
-
-    mesh_workload.add_program(devices_0, std::move(*programs[0]));
-    mesh_workload.add_program(devices_1, std::move(*programs[1]));
-
-    for (int iter = 0; iter < num_iters; iter++) {
-        std::vector<uint32_t> src0_vec = create_constant_vector_of_bfloat16(src0_bufs[0]->size(), iter + 2);
-        std::vector<uint32_t> src1_vec = create_constant_vector_of_bfloat16(src1_bufs[0]->size(), iter + 3);
-
-        // Issue writes on MeshCQ 1
-        for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
-            for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
-                EnqueueWriteMeshBuffer(
-                    mesh_device_->mesh_command_queue(1), src0_bufs[(col_idx * worker_grid_size.y) + row_idx], src0_vec);
-                EnqueueWriteMeshBuffer(
-                    mesh_device_->mesh_command_queue(1), src1_bufs[(col_idx * worker_grid_size.y) + row_idx], src1_vec);
-            }
-        }
-        if (iter % 2) {
-            // Test Host <-> Device Synchronization
-            auto write_event = mesh_device_->mesh_command_queue(1).enqueue_record_event_to_host();
-            EventSynchronize(write_event);
-        } else {
-            // Test Device <-> Device Synchronization
-            auto write_event = mesh_device_->mesh_command_queue(1).enqueue_record_event();
-            mesh_device_->mesh_command_queue(0).enqueue_wait_for_event(write_event);
-        }
-        // Issue workloads on MeshCQ 0
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
-        if (iter % 2) {
-            // Test Device <-> Device Synchronization
-            auto op_event = mesh_device_->mesh_command_queue(0).enqueue_record_event();
-            mesh_device_->mesh_command_queue(1).enqueue_wait_for_event(op_event);
-        } else {
-            // Test Host <-> Device Synchronization
-            auto op_event = mesh_device_->mesh_command_queue(0).enqueue_record_event_to_host();
-            EventSynchronize(op_event);
-        }
-
-        // Issue reads on MeshCQ 1
-        for (const auto& device_coord : MeshCoordinateRange(mesh_device_->shape())) {
-            std::vector<bfloat16> dst_vec = {};
-            for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
-                for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
-                    std::vector<bfloat16> dst_vec = {};
-                    ReadShard(
-                        mesh_device_->mesh_command_queue(1),
-                        dst_vec,
-                        output_bufs[(col_idx * worker_grid_size.y) + row_idx],
-                        device_coord);
-                    if (device_coord[0] <= (num_rows_in_workload - 1)) {
-                        for (auto val : dst_vec) {
-                            EXPECT_EQ(static_cast<float>(val), (2 * iter + 5));
-                        }
-                    } else {
-                        for (auto val : dst_vec) {
-                            EXPECT_EQ(static_cast<float>(val), (iter + 2) * (iter + 3));
-                        }
-                    }
-                }
-            }
         }
     }
 }

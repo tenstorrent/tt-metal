@@ -5,7 +5,6 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     device_print/test_compilation_failures.cpp
     device_print/test_multi_kernel_print.cpp
     device_print/test_dram_print_output.cpp
-    device_print/test_eth_cores.cpp
     device_print/test_format_updates.cpp
     device_print/test_invalid_print_core.cpp
     device_print/test_mesh_coords.cpp
@@ -17,16 +16,9 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     device_print/test_print_output.cpp
     device_print/test_print_prepend_device_core_risc.cpp
     device_print/test_print_tensix_dest.cpp
-    device_print/test_print_tile.cpp
-    device_print/test_print_tiles_multiple.cpp
-    device_print/test_checkpoint.cpp
-    device_print/test_cb_hash.cpp
-    l1_ecc_halt/test_arc_pmm_core_types.cpp
     l1_ecc_halt/test_l1_ecc_halt.cpp
     watcher/test_assert.cpp
-    watcher/test_link_training.cpp
     watcher/test_mcast_wrap_around.cpp
-    watcher/test_mcast_wrap_around_device.cpp
     watcher/test_noc_sanitize_delays.cpp
     watcher/test_sanitize.cpp
     watcher/test_sanitize_multicast_dataflow_buffer_semaphore.cpp

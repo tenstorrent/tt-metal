@@ -13,6 +13,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::test_helpers {
 
@@ -165,7 +166,7 @@ TEST_F(ProgramSpecTestQuasar, CPU_ScratchpadOverrideReallocationPreservesAddress
     Program program(fixture_device, spec);
     const auto address = test_helpers::ScratchpadBindingForTest(program, "a").allocated_address;
     program.impl().invalidate_dataflow_buffer_allocation();
-    program.impl().compile_and_allocate(&fixture_device, false);
+    program.impl().compile_and_allocate(&fixture_device.impl(), false);
     EXPECT_EQ(test_helpers::ScratchpadBindingForTest(program, "a").allocated_address, address);
     EXPECT_EQ(test_helpers::ScratchpadBindingForTest(program, "c").allocated_address, address);
 }
@@ -178,7 +179,7 @@ TEST_F(ProgramSpecTestQuasar, CPU_ScratchpadOverrideAddressIsRepatchedAfterDFBRe
     const auto before = test_helpers::ScratchpadBindingForTest(program, "dm_kernel").allocated_address;
     ProgramRunArgs args{.dfb_run_overrides = {{.dfb = DFBSpecName{"dfb_0"}, .num_entries = 128}}};
     program.set_program_run_args(args);
-    program.impl().compile_and_allocate(&fixture_device, false);
+    program.impl().compile_and_allocate(&fixture_device.impl(), false);
     const auto& first = test_helpers::ScratchpadBindingForTest(program, "dm_kernel");
     const auto second = program.impl().get_kernel_by_spec_name("second");
     EXPECT_GT(first.allocated_address, before);
@@ -189,7 +190,7 @@ TEST_F(ProgramSpecTestQuasar, CPU_ScratchpadOverrideAddressIsRepatchedAfterDFBRe
 TEST_F(ProgramSpecTestQuasar, CPU_ScratchpadOverrideValidatesL1OnSelectedNodes) {
     // A scratchpad that fits on an excluded node is rejected when persistent L1 fills its selected node.
     distributed::MeshDevice& fixture_device = *mesh_device_;
-    auto& arena = fixture_device.allocator_impl()->persistent_l1();
+    auto& arena = fixture_device.impl().allocator_impl()->persistent_l1();
     const CoreRangeSet reserved(CoreRange({2, 0}));
     const auto persistent = arena.allocate(reserved, 65536, 32);
     auto spec = test_helpers::MakeTwoScratchpadBindersForTest(tt::ARCH::QUASAR);

@@ -32,32 +32,27 @@ show_help() {
     echo "  --install-prefix                 Where to install build artifacts."
     echo "  --build-dir                      Build directory."
     echo "  --build-tests                    Build All Testcases."
-    echo "  --build-ttnn-tests               Build ttnn Testcases."
     echo "  --build-metal-tests              Build metal Testcases."
     echo "  --build-umd-tests                Build umd Testcases."
     echo "  --build-programming-examples     Build programming examples."
-    echo "  --build-tt-train                 Build tt-train."
     echo "  --build-packages                 Build installation packages (.deb)"
     echo "  --build-all                      Build all optional components."
     echo "  --release                        Set the build type as Release."
     echo "  --development                    Set the build type as RelWithDebInfo."
     echo "  --debug                          Set the build type as Debug."
     echo "  --clean                          Remove build workspaces."
-    echo "  --build-static-libs              Build tt_metal (not ttnn) as a static lib (BUILD_SHARED_LIBS=OFF)"
+    echo "  --build-static-libs              Build tt_metal as a static lib (BUILD_SHARED_LIBS=OFF)"
     echo "  --disable-pch                    Disable precompiled headers"
     echo "  --disable-unity-builds           Disable Unity builds"
-    echo "  --disable-light-metal-trace      Disable Light Metal tracing to binary."
     echo "  --cxx-compiler-path              Set path to C++ compiler."
     echo "  --c-compiler-path                Set path to C++ compiler."
     echo "  --cpm-source-cache               Set path to CPM Source Cache."
     echo "  --cpm-use-local-packages         Attempt to use locally installed dependencies."
-    echo "  --ttnn-shared-sub-libs           Use shared libraries for ttnn."
     echo "  --use-system-sfpi                Use the SFPI toolchain already installed on the system/image instead of downloading it."
     echo "  --toolchain-path                 Set path to CMake toolchain file."
     echo "  --host-march                     Set x86 host -march value. Default is x86-64-v3."
     echo "  --configure-only                 Only configure the project, do not build."
     echo "  --without-distributed            Disable distributed compute support (OpenMPI dependency). Enabled by default."
-    echo "  --without-python-bindings        Disable Python bindings (ttnncpp will be available as standalone library, otherwise ttnn will include the cpp backend and the python bindings), Enabled by default"
     echo "  --enable-lto                     Enable Link Time Optimization (LTO) for Release/RelWithDebInfo builds."
     echo "  --disable-warnings-as-errors     Disable treating warnings as errors (CMAKE_COMPILE_WARNING_AS_ERROR=OFF)."
     echo "  --enable-deprecation-warnings    Report uses of deprecated declarations as warnings, never errors (TT_METAL_DEPRECATION_WARNINGS=ON)."
@@ -82,21 +77,17 @@ tracy_wasm_viewer=""
 perf_debug_categories=""
 build_dir=""
 build_tests="OFF"
-build_ttnn_tests="OFF"
 build_metal_tests="OFF"
 build_umd_tests="OFF"
 build_programming_examples="OFF"
-build_tt_train="OFF"
 build_static_libs="OFF"
 pch="ON"
 unity_builds="ON"
-light_metal_trace="ON"
 build_packages="OFF"
 build_all="OFF"
 cxx_compiler_path=""
 cpm_source_cache=""
 c_compiler_path=""
-ttnn_shared_sub_libs="OFF"
 use_system_sfpi="OFF"
 # Pick a default toolchain file for the host architecture.
 case "$ARCH" in
@@ -110,7 +101,6 @@ host_march="x86-64-v3"
 
 configure_only="OFF"
 enable_distributed="ON"
-with_python_bindings="ON"
 enable_lto="OFF"
 warnings_as_errors="ON"
 deprecation_warnings="OFF"
@@ -131,16 +121,13 @@ build-perf-debug:
 install-prefix:
 build-dir:
 build-tests
-build-ttnn-tests
 build-metal-tests
 build-umd-tests
 build-programming-examples
-build-tt-train
 build-packages
 build-static-libs
 disable-pch
 disable-unity-builds
-disable-light-metal-trace
 release
 development
 debug
@@ -149,13 +136,11 @@ cxx-compiler-path:
 cpm-source-cache:
 cpm-use-local-packages
 c-compiler-path:
-ttnn-shared-sub-libs
 use-system-sfpi
 toolchain-path:
 host-march:
 configure-only
 without-distributed
-without-python-bindings
 enable-lto
 disable-warnings-as-errors
 enable-deprecation-warnings
@@ -205,30 +190,22 @@ while true; do
             install_prefix="$2";shift;;
         --build-tests)
             build_tests="ON";;
-        --build-ttnn-tests)
-            build_ttnn_tests="ON";;
         --build-metal-tests)
             build_metal_tests="ON";;
         --build-umd-tests)
             build_umd_tests="ON";;
         --build-programming-examples)
             build_programming_examples="ON";;
-        --build-tt-train)
-            build_tt_train="ON";;
         --build-packages)
             build_packages="ON";;
         --build-static-libs)
             build_static_libs="ON";;
         --build-all)
             build_all="ON";;
-        --ttnn-shared-sub-libs)
-            ttnn_shared_sub_libs="ON";;
         --use-system-sfpi)
             use_system_sfpi="ON";;
         --configure-only)
             configure_only="ON";;
-        --without-python-bindings)
-            with_python_bindings="OFF";;
         --enable-lto)
             enable_lto="ON";;
         --disable-warnings-as-errors)
@@ -239,8 +216,6 @@ while true; do
 	    pch="OFF";;
         --disable-unity-builds)
 	    unity_builds="OFF";;
-        --disable-light-metal-trace)
-            light_metal_trace="OFF";;
         --cxx-compiler-path)
             cxx_compiler_path="$2";shift;;
         --cpm-source-cache)
@@ -335,10 +310,7 @@ echo "INFO: Install Prefix: $cmake_install_prefix"
 echo "INFO: Build tests: $build_tests"
 echo "INFO: Enable PCH: $pch"
 echo "INFO: Enable Unity builds: $unity_builds"
-echo "INFO: TTNN Shared sub libs : $ttnn_shared_sub_libs"
-echo "INFO: Enable Light Metal Trace: $light_metal_trace"
 echo "INFO: Enable Distributed: $enable_distributed"
-echo "INFO: With python bindings: $with_python_bindings"
 echo "INFO: Enable Tracy: $tracy_enabled"
 if [ "$tracy_enabled" != "ON" ]; then
     perf_debug_categories_effective="off (Tracy disabled)"
@@ -405,25 +377,16 @@ else
     cmake_args+=("-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF")
 fi
 
-if [ "$ttnn_shared_sub_libs" = "ON" ]; then
-    cmake_args+=("-DENABLE_TTNN_SHARED_SUBLIBS=ON")
-fi
-
 if [ "$use_system_sfpi" = "ON" ]; then
     cmake_args+=("-DTT_USE_SYSTEM_SFPI=ON")
 fi
 
 if [ "$build_tests" = "ON" ]; then
     cmake_args+=("-DTT_METAL_BUILD_TESTS=ON")
-    cmake_args+=("-DTTNN_BUILD_TESTS=ON")
 fi
 
 if [ "$build_metal_tests" = "ON" ]; then
     cmake_args+=("-DTT_METAL_BUILD_TESTS=ON")
-fi
-
-if [ "$build_ttnn_tests" = "ON" ]; then
-    cmake_args+=("-DTTNN_BUILD_TESTS=ON")
 fi
 
 if [ "$build_umd_tests" = "ON" ]; then
@@ -432,10 +395,6 @@ fi
 
 if [ "$build_programming_examples" = "ON" ]; then
     cmake_args+=("-DBUILD_PROGRAMMING_EXAMPLES=ON")
-fi
-
-if [ "$build_tt_train" = "ON" ]; then
-    cmake_args+=("-DBUILD_TT_TRAIN=ON")
 fi
 
 if [ "$build_static_libs" = "ON" ]; then
@@ -453,32 +412,9 @@ else
     cmake_args+=("-DTT_UNITY_BUILDS=OFF")
 fi
 
-if [ "$light_metal_trace" = "ON" ]; then
-    cmake_args+=("-DTT_ENABLE_LIGHT_METAL_TRACE=ON")
-else
-    cmake_args+=("-DTT_ENABLE_LIGHT_METAL_TRACE=OFF")
-fi
-
 if [ "$build_all" = "ON" ]; then
     cmake_args+=("-DTT_METAL_BUILD_TESTS=ON")
-    cmake_args+=("-DTTNN_BUILD_TESTS=ON")
     cmake_args+=("-DBUILD_PROGRAMMING_EXAMPLES=ON")
-    cmake_args+=("-DBUILD_TT_TRAIN=ON")
-fi
-
-if [ "$light_metal_trace" = "ON" ]; then
-    cmake_args+=("-DTT_ENABLE_LIGHT_METAL_TRACE=ON")
-else
-    cmake_args+=("-DTT_ENABLE_LIGHT_METAL_TRACE=OFF")
-fi
-
-if [ "$with_python_bindings" = "ON" ]; then
-    cmake_args+=("-DWITH_PYTHON_BINDINGS=ON")
-    cmake_args+=("-DPython3_EXECUTABLE=$(command -v python3)")
-    cmake_args+=("-DPython3_INCLUDE_DIR=$(python3 -c "from sysconfig import get_paths as gp; print(gp()['include'])")")
-    cmake_args+=("-DPython3_LIBRARY=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') + '/libpython' + sysconfig.get_config_var('LDVERSION') + '.so')")")
-else
-    cmake_args+=("-DWITH_PYTHON_BINDINGS=OFF")
 fi
 
 if [ "$enable_distributed" = "ON" ]; then

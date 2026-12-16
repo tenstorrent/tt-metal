@@ -17,11 +17,11 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_impl.hpp"
 #include "impl/profiler/host_capture.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
 
 namespace tt::tt_metal::eth_counters {
 
@@ -171,7 +171,7 @@ void take_l1_addresses_from_firmware(MetalContext& ctx, Plan& plan) {
     set_l1_span(plan);
 }
 
-bool prepare(MetalContext& ctx, IDevice& device, DeviceState& st) {
+bool prepare(MetalContext& ctx, Device& device, DeviceState& st) {
     if (st.disabled) {
         return false;
     }
@@ -543,7 +543,7 @@ bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return rtoptions.get_p
 // Never destroyed: a context closes at exit, after the statics of this file are gone.
 host_capture::StateMap<DeviceState>& g_states = *new host_capture::StateMap<DeviceState>();
 
-void begin_run(MetalContext& ctx, IDevice& device) {
+void begin_run(MetalContext& ctx, Device& device) {
     DeviceState& st = g_states.of(host_capture::context_id(ctx), device.id());
     try {
         if (prepare(ctx, device, st)) {
@@ -554,7 +554,7 @@ void begin_run(MetalContext& ctx, IDevice& device) {
     }
 }
 
-void after_firmware_start(MetalContext& ctx, IDevice& device, std::string_view when) {
+void after_firmware_start(MetalContext& ctx, Device& device, std::string_view when) {
     DeviceState& st = g_states.of(host_capture::context_id(ctx), device.id());
     try {
         if (prepare(ctx, device, st)) {
@@ -565,7 +565,7 @@ void after_firmware_start(MetalContext& ctx, IDevice& device, std::string_view w
     }
 }
 
-void end_run(MetalContext& ctx, IDevice& device) {
+void end_run(MetalContext& ctx, Device& device) {
     const ChipId chip = device.id();
     DeviceState* state = g_states.find(host_capture::context_id(ctx), chip);
     if (state == nullptr) {

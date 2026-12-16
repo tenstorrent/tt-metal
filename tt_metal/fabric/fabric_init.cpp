@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 #include "tt-metalium/execution/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -21,6 +21,8 @@
 #include <cstring>
 #include <algorithm>
 #include <string>
+#include "impl/device/device_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 // hack for test_basic_fabric_apis.cpp
 // https://github.com/tenstorrent/tt-metal/issues/20000
@@ -43,7 +45,7 @@ std::unique_ptr<FabricBuildSession> begin_fabric_build_session(tt::tt_metal::Met
 std::optional<FabricDeviceBuild> build_fabric_routers(
     tt::tt_metal::MetalEnvImpl& env_impl,
     const tt::tt_metal::DispatchCoreConfig& dispatch_core_config,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     const FabricBuildSession& session) {
     if (env_impl.get_control_plane().fabric_uses_flat_addressing()) {
         // Horizon uses NOC crossbar for inter-chip communication; no ERISC fabric firmware needed.
@@ -106,14 +108,14 @@ void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl
 }
 
 std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
-    tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device, FabricDeviceBuild build) {
+    tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::Device* device, FabricDeviceBuild build) {
     build.builder->create_kernels();
     build.program->impl().compile(
         device, env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
     return std::move(build.program);
 }
 
-void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device) {
+void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::Device* device) {
     auto soc_desc = env_impl.get_cluster().get_soc_desc(device->id());
     if (soc_desc.arch == tt::ARCH::QUASAR &&
         soc_desc.get_arch_descriptor().get_ip_variant() == tt::IpVariant::HORIZON) {

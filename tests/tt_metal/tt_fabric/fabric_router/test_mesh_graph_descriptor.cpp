@@ -15,8 +15,8 @@
 #include <unordered_set>
 #include <fstream>
 
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 #include "tt-metalium/discovery/cluster.hpp"
 #include "impl/context/metal_context.hpp"

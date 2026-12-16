@@ -6,7 +6,7 @@
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt_metal/fabric/erisc_datamover_builder.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 
 namespace tt::tt_fabric {
 

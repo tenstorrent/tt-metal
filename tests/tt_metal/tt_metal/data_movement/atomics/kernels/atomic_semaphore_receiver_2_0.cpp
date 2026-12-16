@@ -20,9 +20,15 @@ void kernel_main() {
     // Set up local semaphore for receiving atomic notifications
     // Note that semaphore is initialized by the host, to guarantee that it is ready when
     // sender starts without impacting the performance.
-    // Poll through the uncached alias: the NoC atomics update L1, not this core's data cache.
+    // On Quasar, poll through the uncached alias: the NoC atomics update L1, not this core's data cache.
+    // Gen1 has no such alias; noc_semaphore_wait invalidates the L1 cache itself.
+#ifdef ARCH_QUASAR
+    constexpr uint32_t l1_uncached_offset = MEM_L1_UNCACHED_BASE;
+#else
+    constexpr uint32_t l1_uncached_offset = 0;
+#endif
     volatile uint32_t* local_semaphore =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_local_addr + semaphore_addr_offset + MEM_L1_UNCACHED_BASE);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_local_addr + semaphore_addr_offset + l1_uncached_offset);
 
     DeviceTimestampedData("Receiver Initial semaphore value", *local_semaphore);
     uint32_t expected_semaphore_value = num_of_transactions * expected_atomic_inc_value;

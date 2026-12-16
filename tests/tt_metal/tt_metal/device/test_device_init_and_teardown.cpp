@@ -5,9 +5,9 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <cstdlib>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "tt_metal/fabric/fabric.hpp"
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <optional>
@@ -16,7 +16,6 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"

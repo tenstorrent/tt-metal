@@ -92,7 +92,6 @@
     ./build/test/tt_metal/unit_tests_debug_tools --gtest_filter='MeshWatcherFixture.TestWatcherStackUsage16' &&
     ./build/test/tt_metal/unit_tests_dispatch --gtest_filter='MeshDispatchFixture.TensixIdleEthTestSemaphores' &&
     ./build/test/tt_metal/unit_tests_dispatch --gtest_filter='MeshDispatchFixture.EthTestBlank' &&
-    ./build/test/tt_metal/unit_tests_eth &&
     ./build/test/tt_metal/unit_tests_legacy
   skus:
     sim_wh_n150:

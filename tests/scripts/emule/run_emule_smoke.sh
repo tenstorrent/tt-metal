@@ -139,11 +139,9 @@ else
         -DCMAKE_BUILD_TYPE=Release \
         -DTT_METAL_USE_EMULE=ON \
         -DTT_EMULE_PATH="$TT_EMULE_PATH" \
-        -DWITH_PYTHON_BINDINGS=ON \
         -DENABLE_TRACY=OFF \
         -DENABLE_DISTRIBUTED=OFF \
         -DTT_METAL_BUILD_TESTS=ON \
-        -DTTNN_BUILD_TESTS=ON \
         -DTT_INSTALL=OFF \
         -DTT_USE_SYSTEM_SFPI=OFF
     log "Building smoke-test binaries"
@@ -153,8 +151,7 @@ else
     # newer upstream test list needs that this list has not yet picked up.
     cmake --build "$BUILD_DIR" -j"$(nproc)" --target \
         unit_tests_api unit_tests_integration unit_tests_legacy \
-        unit_tests_data_movement unit_tests_hybrid_allocator \
-        unit_tests_ttnn ttnn
+        unit_tests_data_movement unit_tests_hybrid_allocator
 fi
 
 # ---------------------------------------------------------------------------

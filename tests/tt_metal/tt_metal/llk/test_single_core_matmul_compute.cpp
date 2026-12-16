@@ -8,7 +8,6 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <unistd.h>
 #include <array>
@@ -27,15 +26,14 @@
 #include <tt-metalium/data_formats/mxfp4.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "single_core_compute_runners.hpp"
+#include "single_node_dfb_program.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -74,148 +72,6 @@ struct BlockedMatmulConfig {
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b;
     bool fp32_dest_acc_en = false;
 };
-
-void create_CBs_for_fused_matmul(
-    distributed::MeshWorkload& workload,
-    const std::shared_ptr<distributed::MeshDevice>& /*mesh_device*/,
-    CoreCoord core,
-    bool activations_rm,
-    bool output_rm,
-    std::uint32_t M,
-    std::uint32_t N,
-    std::uint32_t in0_block_w,
-    std::uint32_t /*out_subblock_h*/) {
-    std::uint32_t num_bytes_for_df = 2;
-    std::uint32_t in0_cb = 0;
-    std::uint32_t in1_cb = 1;
-    std::uint32_t tilize_mode_tilized_in0_cb = 24;
-    std::uint32_t matmul_partials_cb = 25;
-    std::uint32_t untilize_mode_final_matmul_partials_cb = 26;
-    std::uint32_t untilize_mode_reblock_cb = 27;
-    std::uint32_t out0_cb = 16;
-
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto& program = workload.get_programs().at(device_range);
-
-    std::uint32_t single_tile_size = num_bytes_for_df * 1024;
-
-    std::uint32_t num_output_tiles = M * N;
-
-    // Invariants
-    std::uint32_t cb0_tiles = M * in0_block_w * 2;
-    tt_metal::CircularBufferConfig l1_input0_cb_config =
-        tt_metal::CircularBufferConfig(cb0_tiles * single_tile_size, {{in0_cb, tt::DataFormat::Float16_b}})
-            .set_page_size(in0_cb, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, l1_input0_cb_config);
-
-    std::uint32_t cb1_tiles = N * in0_block_w * 2;
-    tt_metal::CircularBufferConfig cb_in1_config =
-        tt_metal::CircularBufferConfig(cb1_tiles * single_tile_size, {{in1_cb, tt::DataFormat::Float16_b}})
-            .set_page_size(in1_cb, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_in1_config);
-
-    if (not activations_rm and not output_rm) {  // no tilize, no untilize
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        // Partials share same L1 address space as output
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    } else if (not activations_rm and output_rm) {  // no tilize, just untilize
-
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        // Need a new CB to push output block to since other
-        // intermediate read pointer changes in enable reload
-        // block
-        tt_metal::CircularBufferConfig cb_final_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{untilize_mode_reblock_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_reblock_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_final_matmul_partials_config);
-
-        // Supposed to be a small CB only responsible for reorganizing
-        // the output blocks to fill the whole "per core output block width"
-        std::uint32_t reblock_cb_tiles = N;  // Only space for one row
-        tt_metal::CircularBufferConfig cb_reblock_config =
-            tt_metal::CircularBufferConfig(
-                reblock_cb_tiles * single_tile_size, {{untilize_mode_reblock_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_reblock_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_reblock_config);
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    } else if (activations_rm and not output_rm) {  // just tilize, no untilize
-
-        tt_metal::CircularBufferConfig cb_src0_tilized_config =
-            tt_metal::CircularBufferConfig(
-                cb0_tiles * single_tile_size, {{tilize_mode_tilized_in0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(tilize_mode_tilized_in0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src0_tilized_config);
-
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    } else {  // tilize activations and untilize output
-
-        // Used for placing tilized activations
-        tt_metal::CircularBufferConfig cb_src0_tilized_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{tilize_mode_tilized_in0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(tilize_mode_tilized_in0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src0_tilized_config);
-
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        // Shares same address space as matmul partials
-        tt_metal::CircularBufferConfig cb_final_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size,
-                {{untilize_mode_final_matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_final_matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_final_matmul_partials_config);
-
-        // Supposed to be a small CB only responsible for reorganizing
-        // the output blocks to fill the whole "per core output block width"
-        std::uint32_t reblock_cb_tiles = N;  // Only space for one row
-        tt_metal::CircularBufferConfig cb_reblock_config =
-            tt_metal::CircularBufferConfig(
-                reblock_cb_tiles * single_tile_size, {{untilize_mode_reblock_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_reblock_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_reblock_config);
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-    }
-}
 
 // U(-1, +1) packed inputs (per in_fmt) and float views after quantization.
 // Trivial / constant stimulus is avoided so structural K-stride bugs are not
@@ -371,78 +227,6 @@ bool single_tile_matmul(
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
     bool fp32_dest_acc_en = false) {
     bool pass = true;
-    CoreCoord core(0, 0);
-    const std::uint32_t in0_cb_index = 0;
-    const std::uint32_t in1_cb_index = 1;
-    const std::uint32_t out_cb_index = 16;
-    const std::uint32_t in0_tile_size = tt::tile_size(in0_fmt);
-    const std::uint32_t in1_tile_size = tt::tile_size(in1_fmt);
-    const std::uint32_t out_tile_size = tt::tile_size(out_fmt);
-
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    auto input0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in0_tile_size},
-        {.page_size = in0_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto input1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in1_tile_size},
-        {.page_size = in1_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto output_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = out_tile_size},
-        {.page_size = out_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in0_tile_size, {{in0_cb_index, in0_fmt}})
-            .set_page_size(in0_cb_index, in0_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in1_tile_size, {{in1_cb_index, in1_fmt}})
-            .set_page_size(in1_cb_index, in1_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(out_tile_size, {{out_cb_index, out_fmt}})
-            .set_page_size(out_cb_index, out_tile_size));
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = {in0_cb_index, in1_cb_index}});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = {out_cb_index}});
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/single_tile_compute.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {in0_cb_index, in1_cb_index, out_cb_index}});
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Stimulus & Golden Generation
@@ -452,34 +236,20 @@ bool single_tile_matmul(
         make_matmul_golden(stimulus.in0_floats, stimulus.in1_floats, /*M=*/1, /*K=*/1, /*N=*/1);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
+    //                      Run (in0 -> SrcB, in1 -> SrcA, out)
     ////////////////////////////////////////////////////////////////////////////
-    distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, stimulus.packed_input0, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, stimulus.packed_input1, /*blocking=*/true);
+    const std::vector<std::uint32_t> dest_buffer_data = llk::single_node_dfb::run(
+        *mesh_device,
+        {
+            .name = "single_tile_matmul",
+            .inputs =
+                {{.data = stimulus.packed_input0, .format = in0_fmt, .num_tiles = 1, .accessor = "in0", .num_entries = 1},
+                 {.data = stimulus.packed_input1, .format = in1_fmt, .num_tiles = 1, .accessor = "in1", .num_entries = 1}},
+            .output = {.format = out_fmt, .num_tiles = 1, .accessor = "out", .num_entries = 1},
+            .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/single_tile_compute.cpp",
+            .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = fp32_dest_acc_en},
+        });
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {(std::uint32_t)input0_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)input1_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)1});
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {(std::uint32_t)output_dram_buffer->address(), (std::uint32_t)0, (std::uint32_t)1});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Comparison Checking
-    ////////////////////////////////////////////////////////////////////////////
-    std::vector<std::uint32_t> dest_buffer_data;
-    distributed::EnqueueReadMeshBuffer(cq, dest_buffer_data, output_dram_buffer, /*blocking=*/true);
     std::vector<float> dest_floats;
     if (out_fmt == tt::DataFormat::Fp8_e4m3) {
         dest_floats = fp8_to_floats(dest_buffer_data);
@@ -518,81 +288,6 @@ bool single_block_matmul(
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
     bool fp32_dest_acc_en = false) {
     bool pass = true;
-    CoreCoord core(0, 0);
-    const std::uint32_t in0_cb_index = 0;
-    const std::uint32_t in1_cb_index = 1;
-    const std::uint32_t out_cb_index = 16;
-    const size_t in_tile_size = tt::tile_size(in_fmt);
-    const size_t out_tile_size = tt::tile_size(out_fmt);
-    const size_t in0_byte_size = M * K * in_tile_size;
-    const size_t in1_byte_size = K * N * in_tile_size;
-    const size_t out_byte_size = M * N * out_tile_size;
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-    auto input0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in0_byte_size},
-        {.page_size = in0_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto input1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in1_byte_size},
-        {.page_size = in1_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto output_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = out_byte_size},
-        {.page_size = out_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in0_byte_size, {{in0_cb_index, in_fmt}})
-            .set_page_size(in0_cb_index, in_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in1_byte_size, {{in1_cb_index, in_fmt}})
-            .set_page_size(in1_cb_index, in_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(out_byte_size, {{out_cb_index, out_fmt}})
-            .set_page_size(out_cb_index, out_tile_size));
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/reader_binary_blocked.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = {in0_cb_index, in1_cb_index}});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = {out_cb_index}});
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/multi_tile_compute.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .compile_args = {in0_cb_index, in1_cb_index, out_cb_index, M * K, K * N, M * N, M, N, K}});
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Stimulus & Golden Generation
@@ -601,38 +296,29 @@ bool single_block_matmul(
     const std::vector<float> golden_floats = make_matmul_golden(stimulus.in0_floats, stimulus.in1_floats, M, K, N);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
+    //                      Run (whole block resident in every DFB)
     ////////////////////////////////////////////////////////////////////////////
-    distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, stimulus.packed_input0, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, stimulus.packed_input1, /*blocking=*/true);
+    const std::vector<std::uint32_t> dest_buffer_data = llk::single_node_dfb::run(
+        *mesh_device,
+        {
+            .name = "single_block_matmul",
+            .inputs =
+                {{.data = stimulus.packed_input0,
+                  .format = in_fmt,
+                  .num_tiles = M * K,
+                  .accessor = "in0",
+                  .num_entries = M * K},
+                 {.data = stimulus.packed_input1,
+                  .format = in_fmt,
+                  .num_tiles = K * N,
+                  .accessor = "in1",
+                  .num_entries = K * N}},
+            .output = {.format = out_fmt, .num_tiles = M * N, .accessor = "out", .num_entries = M * N},
+            .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/multi_tile_compute.cpp",
+            .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = fp32_dest_acc_en},
+            .compile_time_varargs = {M * K, K * N, M * N, M, N, K},
+        });
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {(std::uint32_t)input0_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)input1_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)1,              // num_blocks
-         (std::uint32_t)M * K,          // in0_block_tile_cnt
-         (std::uint32_t)K * N,          // in1_block_tile_cnt
-         (std::uint32_t)in0_byte_size,  // in0_block_size_bytes
-         (std::uint32_t)in1_byte_size});
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {(std::uint32_t)output_dram_buffer->address(), (std::uint32_t)0, (std::uint32_t)M * N});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Comparison Checking
-    ////////////////////////////////////////////////////////////////////////////
-    std::vector<std::uint32_t> dest_buffer_data;
-    distributed::EnqueueReadMeshBuffer(cq, dest_buffer_data, output_dram_buffer, /*blocking=*/true);
     std::vector<float> dest_floats;
     // Tolerances under random U(-1, +1) stimulus. FP8 output: ~1/8
     // quantization plus deeper accumulation rounding for K>1. BF16 output
@@ -1480,7 +1166,7 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixTestSingleCoreSingleBlockSingleTileA
 // ============================================================================
 // Id-free (2.0) matmul, validated against the make_matmul_golden host golden (float reference), not a legacy
 // kernel. Covers single-tile (C = A*B, 32x32x32) and a 2x2x2 block matmul. All Float16_b. Runs on Blackhole
-// (BH-only API). in0 (A) -> c_0 -> SrcB, in1 (B) -> c_1 -> SrcA (the run_matmul_* convention).
+// (BH-only API). in0 (A) -> dfb::in0 -> SrcB, in1 (B) -> dfb::in1 -> SrcA (the run_matmul_* convention).
 // ============================================================================
 TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulSingleTileIdFreeGolden) {
     auto src0 = create_random_vector_of_bfloat16(
@@ -1503,7 +1189,7 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulSingleTileIdFreeGolden) {
 // kt_dim == 1 here so the block is exercised on the output-grid axes (rt x ct) against a real host golden;
 // multi-tile K accumulation is driven by the compute kernel's own K loop (out of this op-level golden's scope).
 TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulBlockIdFreeGolden) {
-    // rt == ct required by run_matmul_block (reader_binary feeds c_0/c_1 the same count). 2x2 block, kt = 1.
+    // 2x2 block, kt = 1.
     constexpr std::uint32_t ct_dim = 2, rt_dim = 2, kt_dim = 1;
     auto src0 = create_random_vector_of_bfloat16(
         tt::tile_size(tt::DataFormat::Float16_b) * (rt_dim * kt_dim),

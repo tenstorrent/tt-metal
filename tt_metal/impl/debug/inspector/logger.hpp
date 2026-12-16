@@ -30,7 +30,6 @@ private:
     std::ofstream programs_ostream;
     std::ofstream kernels_ostream;
     std::ofstream mesh_devices_ostream;
-    std::ofstream mesh_workloads_ostream;
     std::ofstream mesh_buffers_ostream;
     std::ofstream mesh_sockets_ostream;
     bool initialized{false};
@@ -66,7 +65,6 @@ public:
     void log_mesh_device_created(const MeshDeviceData& mesh_device_data) noexcept;
     void log_mesh_device_destroyed(const MeshDeviceData& mesh_device_data) noexcept;
     void log_mesh_device_initialized(const MeshDeviceData& mesh_device_data) noexcept;
-    void log_runtime_entry(const MeshWorkloadRuntimeEntry& entry) noexcept;
 };
 
 }  // namespace tt::tt_metal::inspector

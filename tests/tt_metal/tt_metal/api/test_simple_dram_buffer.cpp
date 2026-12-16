@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "gtest/gtest.h"
@@ -18,6 +18,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 using namespace tt::test_utils;
 using namespace tt::tt_metal;
@@ -27,7 +28,7 @@ bool SimpleDramLoopback(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, size_t local_address, size_t byte_size) {
     std::vector<uint8_t> inputs = generate_uniform_random_vector<uint8_t>(0, UINT8_MAX, byte_size);
     std::vector<uint8_t> outputs(byte_size);
-    uint32_t dram_channel = mesh_device->allocator_impl()->get_dram_channel_from_bank_id(0);
+    uint32_t dram_channel = mesh_device->impl().allocator_impl()->get_dram_channel_from_bank_id(0);
     slow_dispatch::WriteToDRAMChannel(*mesh_device, dram_channel, local_address, inputs);
     slow_dispatch::ReadFromDRAMChannel(*mesh_device, dram_channel, local_address, outputs);
     bool pass = (inputs == outputs);

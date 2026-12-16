@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/observability/capture_hooks.hpp>
-#include <internal/graph_function_abort.hpp>
 
 #include <algorithm>
 #include <any>
@@ -73,41 +72,45 @@ void GraphTracker::track_allocate_cb(
     uint64_t addr,
     uint64_t size,
     bool is_globally_allocated,
-    const IDevice* device) {
+    const distributed::MeshDevice& mesh_device) {
     if (processors.empty()) {
         return;
     }
     for (auto& it : processors) {
-        it->track_allocate_cb(core_range_set, addr, size, is_globally_allocated, device);
+        it->track_allocate_cb(core_range_set, addr, size, is_globally_allocated, mesh_device);
     }
 }
 
 void GraphTracker::track_allocate_dataflow_buffer(
-    const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, bool borrows_memory, const IDevice* device) {
+    const CoreRangeSet& core_range_set,
+    uint64_t addr,
+    uint64_t size,
+    bool borrows_memory,
+    const distributed::MeshDevice& mesh_device) {
     if (processors.empty()) {
         return;
     }
     for (auto& it : processors) {
-        it->track_allocate_dataflow_buffer(core_range_set, addr, size, borrows_memory, device);
+        it->track_allocate_dataflow_buffer(core_range_set, addr, size, borrows_memory, mesh_device);
     }
 }
 
 void GraphTracker::track_allocate_scratchpad(
-    const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, const IDevice* device) {
+    const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, const distributed::MeshDevice& mesh_device) {
     if (processors.empty()) {
         return;
     }
     for (auto& it : processors) {
-        it->track_allocate_scratchpad(core_range_set, addr, size, device);
+        it->track_allocate_scratchpad(core_range_set, addr, size, mesh_device);
     }
 }
 
-void GraphTracker::track_deallocate_cb(const IDevice* device) {
+void GraphTracker::track_deallocate_cb(const distributed::MeshDevice& mesh_device) {
     if (processors.empty()) {
         return;
     }
     for (auto& it : processors) {
-        it->track_deallocate_cb(device);
+        it->track_deallocate_cb(mesh_device);
     }
 }
 
@@ -115,14 +118,14 @@ namespace {
 
 // A Metal 2.0 program holds its per-core L1 in dataflow buffers and kernel scratchpads, which -
 // unlike circular buffers - have no allocation-time tracking hook.
-void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const IDevice* device) {
+void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const distributed::MeshDevice& mesh_device) {
     for (const auto& dfb : program.dataflow_buffers()) {
         // Alias secondaries share the primary's L1 region instead of adding one.
         if (dfb->alias_primary_id.has_value()) {
             continue;
         }
         tracker.track_allocate_dataflow_buffer(
-            dfb->core_ranges, /*addr=*/0, dfb->total_size(), dfb->borrows_memory(), device);
+            dfb->core_ranges, /*addr=*/0, dfb->total_size(), dfb->borrows_memory(), mesh_device);
     }
     // Scratchpads stack on the same program-scope L1 region as the dataflow buffers, one region per
     // binding: kernels may only share a scratchpad spec across disjoint cores.
@@ -132,7 +135,8 @@ void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const
     for (uint32_t core_type = 0; core_type < hal.get_programmable_core_type_count(); core_type++) {
         for (const auto& [_, kernel] : program.get_kernels(core_type)) {
             for (const auto& scratchpad : kernel->scratchpad_binding_handles()) {
-                tracker.track_allocate_scratchpad(kernel->core_range_set(), /*addr=*/0, scratchpad.size_bytes, device);
+                tracker.track_allocate_scratchpad(
+                    kernel->core_range_set(), /*addr=*/0, scratchpad.size_bytes, mesh_device);
             }
         }
     }
@@ -140,19 +144,19 @@ void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const
 
 }  // namespace
 
-void GraphTracker::track_program(Program* program, const IDevice* device) {
+void GraphTracker::track_program(Program* program, const distributed::MeshDevice* mesh_device) {
     TT_ASSERT(program);
-    TT_ASSERT(device);
+    TT_ASSERT(mesh_device);
     if (processors.empty()) {
         return;
     }
     for (auto& it : processors) {
-        it->track_program(program, device);
+        it->track_program(program, mesh_device);
     }
     // A hooked program never runs, so no allocation will report its L1 later. Addresses are not
     // assigned yet either, matching how a capture reports this program's circular buffers.
     if (hook_program(program)) {
-        track_program_l1(*this, program->impl(), device);
+        track_program_l1(*this, program->impl(), *mesh_device);
     }
 }
 
@@ -241,17 +245,3 @@ void GraphTracker::clear_hook() {
 }
 
 }  // namespace tt::tt_metal
-
-namespace tt::tt_metal::internal {
-
-void unwind_open_functions(std::string_view reason) {
-    const auto& processors = GraphTracker::instance().get_processors();
-    if (processors.empty()) {
-        return;
-    }
-    std::any payload{GraphFunctionAbort{std::string(reason), true}};
-    std::for_each(
-        processors.begin(), processors.end(), [&](auto& processor) { processor->track_function_end(payload); });
-}
-
-}  // namespace tt::tt_metal::internal

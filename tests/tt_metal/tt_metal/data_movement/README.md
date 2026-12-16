@@ -38,30 +38,21 @@ Both API versions run the same test cases but use different underlying implement
 | One to One                  | 4, 50, 150-151, 158, 160             | Write transactions between two Tensix cores.                                            |
 | One From One                | 5, 51, 152-153, 159, 161             | Read transactions between two Tensix cores.                                             |
 | One to all                  | 6-8, 52, 154-155, 170-172       | Writes transaction from one core to all cores.                                          |
-| One to all Multicast        | 9-14, 24-26, 53-54, 56, 100-102, 173-180 | Writes transaction from one core to all cores using multicast.                   |
+| One to all Multicast        | 9-14, 53-54, 100-102, 173-180 | Writes transaction from one core to all cores using multicast.                   |
 | One From All                | 15, 30, 156-157, 162-165                 | Read transactions between one gatherer Tensix core and multiple sender Tensix cores.    |
 | Loopback                    | 16, 44-45, 55                          | Does a loopback operation where one cores writes to itself.                             |
-| Reshard Hardcoded           | 17-20                           | Uses existing reshard tests to analyse their bandwidth and latency. **(Slow Dispatch)** |
-| Conv Hardcoded              | 21-23                           | Uses existing conv tests to analyse their bandwidth and latency. **(Slow Dispatch)**    |
-| Interleaved Page Read/Write | 61-69, 71-75                    | Reads and writes pages between interleaved buffers and a Tensix core.                   |
 | One Packet Read/Write       | 80-83, 90-93                           | Reads or writes packets between two Tensix cores.                                       |
 | DRAM Sharded Read           | 84-87, 94-97                           | Reads from sharded DRAM into one core.                                                  |
-| Multi Interleaved           | 110-130                         | Reads and writes pages between interleaved DRAM buffers and multiple Tensix cores.      |
 | Core Bidrectional           | 140-148                         | Tensix core reads from and writes to another Tensix core simultaneously.                |
-| Deinterleave                | 200-201                         | Tests deinterleaving. **(Slow Dispatch)**                                               |
 | All to all                  | 300-316                         | Write transactions from multiple cores to multiple cores.                               |
 | All from all                | 320-336                         | Read transactions from multiple cores to multiple cores.                                |
 | Atomic Semaphore Increment  | 340-341                         | Atomic semaphore increment + atomic barrier performance tests.                          |
 | Multicast Atomic Semaphore  | 342-353                         | Multicast atomic semaphore increment using `noc_semaphore_inc_multicast`.               |
-| I2S Hardcoded               | 400-405                         | Tests interleaved to sharded data movement operations for different memory layouts.     |
 | Inline Direct Write         | 500-501                         | Inline DW transactions between two Tensix cores.                                        |
 | DRAM Neighbour Tests        | 502-505, 508-509                | Each core reads from its closest DRAM.                                                  |
 | Transaction ID              | 600-602, 610-611, 620-622, 630-631                | Tests the usage and effects of transaction IDs in NOC transactions.                     |
-| PCIe Read Bandwidth         | 603, 605                        | Measures PCIe read bandwidth from host memory to L1 on a single Tensix core.            |
-| PCIe Write Bandwidth        | 604                             | Measures PCIe write bandwidth from L1 to host memory on a single Tensix core.           |
 | Matmul                      | 1000-1231                       | 1D v1, 1D v2, and 2D matmul DM tests across grid shapes, subblock dims, K depths, non-origin starts, and DRAM banks. Per-variant offsets: 1D v1 +0 (1000-1031), 1D v2 +100 (1100-1131), 2D +200 (1200-1231). 1D: in0 row multicast + in1 column multicast (row 0 reads its DRAM slice once, then multicasts down the column). 2D: in0 row multicast + in1 column multicast (all L1, no DRAM). Perf-characterization sweeps: 1029 (4x4 K=1 sub_r {1..256}), 1030 (4x4 K=8 (sub_r, sub_c) 2D), 1031 (8x7 K=8 (sub_r, sub_c) 2D). |
 | NOC API Latency             | 700-706                         | Measures latency (cycles) of NOC API calls using dataflow 2.0 API.         |
-| NOC Estimator               | 800-817                         | Comprehensive bandwidth sweeps for NOC estimation across all patterns and mechanisms.    |
 | Quasar Addrgen              | 900-909                         | Quasar-only: example kernels exercising the hardware address generator (1D/2D/face/interleaved). |
 | Quasar IDMA                 | 910-911                         | Quasar-only: example kernels exercising the IDMA engine (basic linear copy and 1D strided). |
 | Quasar Narrow-Row Untilize  | 918                             | Quasar-only: narrow-row pack-untilize the HW packer cannot express — stock whole-tile untilize followed by an iDMA gather that compacts each row. Verified against the NOC-read-per-row workaround it replaces. |
@@ -108,7 +99,7 @@ Follow these steps to add new tests to this test suite.
 3. In this directory, create the c++ test file with a filename that starts with "test_".
     - **Example:** `./dram_unary/test_unary_dram.cpp`
 4. Write your test in this file and place the kernels you use within this test in "kernels" directory.
-    - **Example:** `./dram_unary/kernels/reader_unary.cpp`
+    - **Example:** `./dram_unary/kernels/reader_unary_2_0.cpp`
 5. Assign your test a unique test id to make sure your test results are grouped together and are plotted separately from other tests.
     - Refer to the "Tests in the Test Suite" section for already taken test ids.
     - Preferably use the next integer available.
@@ -157,7 +148,7 @@ By default, per-core bandwidth is computed as `(Number of transactions × Transa
 ```cpp
 DeviceTimestampedData("Per-core bytes", actual_bytes_pushed_by_this_core);
 ```
-When present, `gather_bw_per_core` uses this stamp as the numerator for that core, exposing sender-vs-receiver asymmetry on the heatmap. All five matmul multicast kernels (`in0_kernel.cpp`, `in0_kernel_v2.cpp`, `in0_kernel_2d.cpp`, `in1_kernel.cpp`, `in1_kernel_2d.cpp`) do this so the heatmaps correctly show which cores are doing the multicast work.
+When present, `gather_bw_per_core` uses this stamp as the numerator for that core, exposing sender-vs-receiver asymmetry on the heatmap. All four matmul multicast kernels (`in0_kernel_2_0.cpp`, `in0_kernel_v2_2_0.cpp`, `in1_kernel_2_0.cpp`, `in1_kernel_2d_2_0.cpp`) do this so the heatmaps correctly show which cores are doing the multicast work.
 
 ## Data Movement Web Viewer
 

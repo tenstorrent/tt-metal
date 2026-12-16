@@ -20,7 +20,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace tt::tt_metal::dram_counters {
 

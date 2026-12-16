@@ -13,7 +13,6 @@
 
 #include <fmt/base.h>
 #include <cstdlib>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
@@ -29,8 +28,7 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/span.hpp>

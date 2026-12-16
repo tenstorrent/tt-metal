@@ -6,17 +6,14 @@
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "erisc_datamover_builder.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <internal/fabric.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
+#include "tt_metal/fabric/fabric.hpp"
+#include "tt_metal/fabric/mesh_graph.hpp"
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
 #include <tt_stl/assert.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
@@ -216,29 +213,10 @@ void append_fabric_connection_rt_args(
     uint32_t worker_buffer_index_semaphore_id;
     uint32_t worker_flow_control_semaphore_id;
 
-    if constexpr (std::is_same_v<ProgramOrDescriptor, tt::tt_metal::ProgramDescriptor>) {
-        auto teardown_sem_id_opt = worker_program_or_desc.find_available_semaphore_id(worker_core, core_type);
-        TT_FATAL(teardown_sem_id_opt.has_value(), "No available semaphore ID for teardown semaphore");
-        worker_teardown_semaphore_id = teardown_sem_id_opt.value();
-        worker_program_or_desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-            .id = worker_teardown_semaphore_id,
-            .core_type = core_type,
-            .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-            .initial_value = 0});
+    worker_teardown_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
+    worker_buffer_index_semaphore_id =
+        tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
 
-        auto buffer_index_sem_id_opt = worker_program_or_desc.find_available_semaphore_id(worker_core, core_type);
-        TT_FATAL(buffer_index_sem_id_opt.has_value(), "No available semaphore ID for buffer index semaphore");
-        worker_buffer_index_semaphore_id = buffer_index_sem_id_opt.value();
-        worker_program_or_desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-            .id = worker_buffer_index_semaphore_id,
-            .core_type = core_type,
-            .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-            .initial_value = 0});
-    } else {
-        worker_teardown_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
-        worker_buffer_index_semaphore_id =
-            tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
-    }
 
     if (core_type == CoreType::WORKER) {
         append_worker_to_fabric_edm_sender_rt_args(
@@ -276,20 +254,9 @@ void append_fabric_connection_rt_args(
             .buffer_index_semaphore_id = edm_config.sender_channels_buffer_index_semaphore_address[sender_channel],
             .edm_direction = router_direction};
 
-        if constexpr (std::is_same_v<ProgramOrDescriptor, tt::tt_metal::ProgramDescriptor>) {
-            auto flow_control_sem_id_opt = worker_program_or_desc.find_available_semaphore_id(worker_core, core_type);
-            TT_FATAL(flow_control_sem_id_opt.has_value(), "No available semaphore ID for flow control semaphore");
-            worker_flow_control_semaphore_id = flow_control_sem_id_opt.value();
-
-            worker_program_or_desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-                .id = worker_flow_control_semaphore_id,
-                .core_type = core_type,
-                .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-                .initial_value = 0});
-        } else {
-            worker_flow_control_semaphore_id =
-                tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
-        }
+        worker_flow_control_semaphore_id =
+            tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
+    
 
         append_worker_to_fabric_edm_sender_rt_args(
             edm_connection,
@@ -399,27 +366,15 @@ uint32_t append_routing_plane_connection_manager_rt_args(
 }
 
 // Inject fabric kernel defines (API_TYPE_*, FABRIC_2D) onto the kernel identified by kernel_id.
-// Template: ProgramDescriptor appends to .defines vector; Program calls add_defines().
 template <typename ProgramOrDescriptor>
 void inject_fabric_kernel_defines(
     const FabricContext& fabric_context,
     ProgramOrDescriptor& worker_program_or_desc,
     tt::tt_metal::KernelHandle& kernel_id,
     FabricApiType api_type) {
-    auto add_kernel_defines = [&, kernel_ref = [&]() {
-        if constexpr (std::is_same_v<std::decay_t<ProgramOrDescriptor>, tt::tt_metal::ProgramDescriptor>) {
-            return &worker_program_or_desc.kernels[kernel_id];
-        } else {
-            return worker_program_or_desc.impl().get_kernel(kernel_id);
-        }
-    }()](std::initializer_list<std::pair<std::string, std::string>> defines) {
-        if constexpr (std::is_same_v<std::decay_t<ProgramOrDescriptor>, tt::tt_metal::ProgramDescriptor>) {
-            for (const auto& define : defines) {
-                kernel_ref->defines.push_back(define);
-            }
-        } else {
-            kernel_ref->add_defines(std::map<std::string, std::string>(defines.begin(), defines.end()));
-        }
+    auto kernel_ref = worker_program_or_desc.impl().get_kernel(kernel_id);
+    auto add_kernel_defines = [&](std::initializer_list<std::pair<std::string, std::string>> defines) {
+        kernel_ref->add_defines(std::map<std::string, std::string>(defines.begin(), defines.end()));
     };
 
     switch (api_type) {
@@ -606,11 +561,6 @@ FabricConfig GetFabricConfig(const tt::tt_metal::distributed::MeshDevice& mesh_d
     return mesh_device.impl().metal_env().get_fabric_config();
 }
 
-FabricConfig GetFabricConfig() {
-    // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
-    return tt::tt_metal::MetalContext::instance().get_fabric_config();
-}
-
 void SetFabricConfig(
     FabricConfig fabric_config,
     FabricReliabilityMode reliability_mode,
@@ -648,13 +598,6 @@ std::optional<eth_chan_directions> get_eth_forwarding_direction(
     FabricNodeId dst_fabric_node_id) {
     return eth_forwarding_direction(
         mesh_device.impl().metal_env().get_control_plane(), src_fabric_node_id, dst_fabric_node_id);
-}
-
-std::optional<eth_chan_directions> get_eth_forwarding_direction(
-    FabricNodeId src_fabric_node_id, FabricNodeId dst_fabric_node_id) {
-    // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
-    return eth_forwarding_direction(
-        tt::tt_metal::MetalContext::instance().get_control_plane(), src_fabric_node_id, dst_fabric_node_id);
 }
 
 bool is_1d_fabric_config(tt::tt_fabric::FabricConfig fabric_config) {
@@ -728,15 +671,6 @@ template void append_fabric_connection_rt_args<tt::tt_metal::Program>(
     std::vector<uint32_t>&,
     CoreType);
 
-template void append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-    const FabricContext&,
-    const FabricNodeId&,
-    const FabricNodeId&,
-    const uint32_t,
-    tt::tt_metal::ProgramDescriptor&,
-    const tt::tt_metal::CoreCoord&,
-    std::vector<uint32_t>&,
-    CoreType);
 
 template void append_fabric_connection_rt_args<tt::tt_metal::Program>(
     const tt::tt_metal::distributed::MeshDevice&,
@@ -748,27 +682,7 @@ template void append_fabric_connection_rt_args<tt::tt_metal::Program>(
     std::vector<uint32_t>&,
     CoreType);
 
-template void append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-    const tt::tt_metal::distributed::MeshDevice&,
-    const FabricNodeId&,
-    const FabricNodeId&,
-    const uint32_t,
-    tt::tt_metal::ProgramDescriptor&,
-    const tt::tt_metal::CoreCoord&,
-    std::vector<uint32_t>&,
-    CoreType);
 
-template uint32_t append_routing_plane_connection_manager_rt_args<tt::tt_metal::ProgramDescriptor>(
-    const tt::tt_metal::distributed::MeshDevice&,
-    const FabricNodeId&,
-    const std::vector<eth_chan_directions>&,
-    const std::vector<uint32_t>&,
-    tt::tt_metal::ProgramDescriptor&,
-    tt::tt_metal::KernelHandle&,
-    const tt::tt_metal::CoreCoord&,
-    std::vector<uint32_t>&,
-    FabricApiType,
-    CoreType);
 
 template uint32_t append_routing_plane_connection_manager_rt_args<tt::tt_metal::Program>(
     const tt::tt_metal::distributed::MeshDevice&,
@@ -782,17 +696,6 @@ template uint32_t append_routing_plane_connection_manager_rt_args<tt::tt_metal::
     FabricApiType,
     CoreType);
 
-template void append_routing_plane_connection_manager_rt_args<tt::tt_metal::ProgramDescriptor>(
-    const tt::tt_metal::distributed::MeshDevice&,
-    const FabricNodeId&,
-    const std::vector<FabricNodeId>&,
-    const std::vector<uint32_t>&,
-    tt::tt_metal::ProgramDescriptor&,
-    tt::tt_metal::KernelHandle&,
-    const tt::tt_metal::CoreCoord&,
-    std::vector<uint32_t>&,
-    FabricApiType,
-    CoreType);
 
 template void append_routing_plane_connection_manager_rt_args<tt::tt_metal::Program>(
     const tt::tt_metal::distributed::MeshDevice&,
@@ -844,11 +747,6 @@ std::vector<std::pair<std::string, std::string>> fabric_kernel_defines(
 std::vector<std::pair<std::string, std::string>> get_fabric_kernel_defines(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, tt::tt_fabric::FabricApiType api_type) {
     return fabric_kernel_defines(mesh_device.impl().metal_env().get_control_plane(), api_type);
-}
-
-std::vector<std::pair<std::string, std::string>> get_fabric_kernel_defines(tt::tt_fabric::FabricApiType api_type) {
-    // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
-    return fabric_kernel_defines(tt::tt_metal::MetalContext::instance().get_control_plane(), api_type);
 }
 
 namespace {
@@ -1044,24 +942,6 @@ std::vector<uint32_t> compute_fabric_connection_rt_args(
         sem_args_are_l1_addresses);
 }
 
-std::vector<uint32_t> compute_fabric_connection_rt_args(
-    const tt::tt_fabric::FabricNodeId& src_fabric_node_id,
-    const std::vector<tt::tt_fabric::FabricNodeId>& dst_nodes,
-    const std::vector<uint32_t>& connection_link_indices,
-    const std::vector<uint32_t>& teardown_sem_args,
-    const std::vector<uint32_t>& buffer_index_sem_args,
-    bool sem_args_are_l1_addresses) {
-    // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
-    return compute_fabric_connection_rt_args_impl(
-        tt::tt_metal::MetalContext::instance().get_control_plane(),
-        src_fabric_node_id,
-        dst_nodes,
-        connection_link_indices,
-        teardown_sem_args,
-        buffer_index_sem_args,
-        sem_args_are_l1_addresses);
-}
-
 // No-defines variant: allocates semaphores + computes RT args, but does NOT inject kernel defines.
 // Use with get_fabric_kernel_defines() when defines must be set before kernel compilation.
 template <typename ProgramOrDescriptor>
@@ -1089,17 +969,6 @@ void append_routing_plane_connection_rt_args_no_defines(
         core_type);
 }
 
-template void append_routing_plane_connection_rt_args_no_defines<tt::tt_metal::ProgramDescriptor>(
-    const tt::tt_metal::distributed::MeshDevice&,
-    const tt::tt_fabric::FabricNodeId&,
-    const std::vector<tt::tt_fabric::FabricNodeId>&,
-    const std::vector<uint32_t>&,
-    tt::tt_metal::ProgramDescriptor&,
-    tt::tt_metal::KernelHandle&,
-    const CoreCoord&,
-    std::vector<uint32_t>&,
-    tt::tt_fabric::FabricApiType,
-    CoreType);
 
 template void append_routing_plane_connection_rt_args_no_defines<tt::tt_metal::Program>(
     const tt::tt_metal::distributed::MeshDevice&,

@@ -1,4 +1,4 @@
-name: "[post-commit] Python wheels build and test"
+name: "[post-commit] Python wheels build and publish"
 
 on:
   workflow_dispatch:
@@ -19,14 +19,9 @@ jobs:
     with:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-wheel: true
-  test-wheels:
-    needs: build-artifact
-    uses: ./.github/workflows/_test-wheels-impl.yaml
-    with:
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
   publish-wheels:
     name: "Publish wheels to internal PyPI"
-    needs: [build-artifact, test-wheels]
+    needs: [build-artifact]
     runs-on: ubuntu-latest
     permissions:
       id-token: write # Required for AWS OIDC

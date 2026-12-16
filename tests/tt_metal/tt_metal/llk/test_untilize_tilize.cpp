@@ -7,7 +7,6 @@
 #include <enchantum/enchantum.hpp>
 #include <cstdint>
 #include <sys/types.h>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include <algorithm>
@@ -29,9 +28,7 @@
 #include <tt-metalium/data_formats/float8.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
@@ -458,103 +455,44 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
 // On Quasar, llk_unpack_tilizeA_B is only compatible with the math reduce kernel, not eltwise
 // binary add, so the caller (`TensixComputeUnpackTilizeA_B`) skips on Quasar.
 void run_single_core_unpack_tilizeA_B_program(distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
-    auto& cq = mesh_device.mesh_command_queue(0);
-    Program program = tt::tt_metal::CreateProgram(mesh_device);
-
-    CoreCoord core = {0, 0};
-
-    std::uint32_t num_tiles = test_config.num_tiles_r * test_config.num_tiles_c;
-    std::uint32_t input_dram_buffer_size = test_config.input_single_tile_size * num_tiles;
-    std::uint32_t output_dram_buffer_size = test_config.output_single_tile_size * num_tiles;
-
-    distributed::ReplicatedBufferConfig input_buffer_config{.size = input_dram_buffer_size};
-    distributed::DeviceLocalBufferConfig input_dram_config{
-        .page_size = input_dram_buffer_size, .buffer_type = BufferType::DRAM};
-    auto src0_dram_buffer = distributed::MeshBuffer::create(input_buffer_config, input_dram_config, &mesh_device);
-    std::uint32_t dram_buffer_src0_addr = src0_dram_buffer->address();
-    auto src1_dram_buffer = distributed::MeshBuffer::create(input_buffer_config, input_dram_config, &mesh_device);
-    std::uint32_t dram_buffer_src1_addr = src1_dram_buffer->address();
-    auto dst_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = output_dram_buffer_size},
-        {.page_size = output_dram_buffer_size, .buffer_type = BufferType::DRAM},
-        &mesh_device);
-    std::uint32_t dram_buffer_dst_addr = dst_dram_buffer->address();
-
-    std::uint32_t src0_cb_index = tt::CBIndex::c_0;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(
-            num_tiles * test_config.input_single_tile_size, {{src0_cb_index, test_config.input_fmt}})
-            .set_page_size(src0_cb_index, test_config.input_single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
-
-    std::uint32_t src1_cb_index = tt::CBIndex::c_1;
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(
-            num_tiles * test_config.input_single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, test_config.input_single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
-
-    std::uint32_t output_cb_index = tt::CBIndex::c_16;
-    tt_metal::CircularBufferConfig cb_output_config =
-        tt_metal::CircularBufferConfig(
-            num_tiles * test_config.output_single_tile_size, {{output_cb_index, test_config.output_fmt}})
-            .set_page_size(output_cb_index, test_config.output_single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    vector<std::uint32_t> compute_kernel_args = {
-        std::uint32_t(test_config.num_tiles_r),
-        std::uint32_t(test_config.num_tiles_c),
-    };
-
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unpack_tilizeA_B.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
-            .dst_full_sync_en = test_config.dst_full_sync_en,
-            .compile_args = compute_kernel_args,
-        });
+    namespace sn = unit_tests::llk::single_node_dfb;
+    const std::uint32_t num_tiles = test_config.num_tiles_r * test_config.num_tiles_c;
+    const std::uint32_t input_dram_buffer_size = test_config.input_single_tile_size * num_tiles;
 
     std::vector<std::uint32_t> src0_vec = test_config.src0_data.empty()
                                               ? create_arange_vector_of_bfloat16(input_dram_buffer_size, false)
                                               : test_config.src0_data;
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/true);
-
     std::vector<std::uint32_t> src1_vec = create_constant_vector_of_bfloat16(input_dram_buffer_size, 1.0f);
-    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, /*blocking=*/true);
 
-    tt_metal::SetRuntimeArgs(
-        program,
-        reader_kernel,
-        core,
+    std::vector<std::uint32_t> result_vec = sn::run(
+        mesh_device,
         {
-            dram_buffer_src0_addr,
-            (std::uint32_t)0,
-            dram_buffer_src1_addr,
-            (std::uint32_t)0,
-            (std::uint32_t)num_tiles,
+            .name = "unpack_tilizeA_B",
+            .inputs =
+                {
+                    sn::Input{
+                        .data = src0_vec,
+                        .format = test_config.input_fmt,
+                        .num_tiles = num_tiles,
+                        .accessor = "in0",
+                        .num_entries = num_tiles},
+                    sn::Input{
+                        .data = src1_vec,
+                        .format = tt::DataFormat::Float16_b,
+                        .num_tiles = num_tiles,
+                        .accessor = "in1",
+                        .num_entries = num_tiles},
+                },
+            .output =
+                {.format = test_config.output_fmt, .num_tiles = num_tiles, .accessor = "out", .num_entries = num_tiles},
+            .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/unpack_tilizeA_B.cpp",
+            .hw_config =
+                ComputeHardwareConfig{
+                    .enable_32_bit_dest = test_config.fp32_dest_acc_en,
+                    .double_buffer_dest = !test_config.dst_full_sync_en,
+                },
+            .compile_time_varargs = {test_config.num_tiles_r, test_config.num_tiles_c},
         });
-    tt_metal::SetRuntimeArgs(program, writer_kernel, core, {dram_buffer_dst_addr, (std::uint32_t)0, num_tiles});
-
-    LaunchProgram(mesh_device, std::move(program));
-
-    std::vector<std::uint32_t> result_vec;
-    distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking=*/true);
 
     validate_result(test_config, src0_vec, src1_vec, result_vec);
 }
@@ -939,50 +877,15 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_BNarrowTile) {
     }
     constexpr std::uint32_t tile_w = 16;
     constexpr std::uint32_t face_dim = 16;
-    constexpr std::uint32_t dram_bank_id = 0;
     constexpr float b_value = 1.0f;
 
     for (const std::uint32_t tile_h : {32u, 16u}) {
         const Tile tile({tile_h, tile_w});
         const std::uint32_t tile_bytes = tile.get_tile_size(tt::DataFormat::Float16_b);
         for (const auto& [num_tiles_r, num_tiles_c] : {std::pair<std::uint32_t, std::uint32_t>{1, 1}, {2, 4}}) {
-            auto& mesh_device = *this->devices_.at(0);
-            auto& cq = mesh_device.mesh_command_queue(0);
-            Program program = CreateProgram(*this->devices_[0]);
-            const CoreCoord core = {0, 0};
+            namespace sn = unit_tests::llk::single_node_dfb;
             const std::uint32_t num_tiles = num_tiles_r * num_tiles_c;
             const std::uint32_t buffer_bytes = num_tiles * tile_bytes;
-
-            auto make_buffer = [&]() {
-                return distributed::MeshBuffer::create(
-                    distributed::ReplicatedBufferConfig{.size = buffer_bytes},
-                    {.page_size = buffer_bytes, .buffer_type = BufferType::DRAM},
-                    &mesh_device);
-            };
-            auto src0 = make_buffer();
-            auto src1 = make_buffer();
-            auto dst = make_buffer();
-            for (const auto cb : {tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16}) {
-                CircularBufferConfig config =
-                    CircularBufferConfig(buffer_bytes, {{cb, tt::DataFormat::Float16_b}}).set_page_size(cb, tile_bytes);
-                config.set_tile_dims(cb, tile);
-                CreateCircularBuffer(program, core, config);
-            }
-            auto reader = CreateKernel(
-                program,
-                "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-                core,
-                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-            auto writer = CreateKernel(
-                program,
-                "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-                core,
-                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-            CreateKernel(
-                program,
-                "tests/tt_metal/tt_metal/test_kernels/compute/unpack_tilizeA_B.cpp",
-                core,
-                ComputeConfig{.compile_args = {num_tiles_r, num_tiles_c}});
 
             // A: row-major [num_tiles_r * tile_h, num_tiles_c * 16], cycling through the integers in [-50, 50]:
             // 37 and 101 are coprime, so (i * 37) % 101 visits every residue once per 101 datums.
@@ -992,16 +895,31 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_BNarrowTile) {
             for (std::uint32_t i = 0; i < a.size(); i++) {
                 a[i] = bfloat16(static_cast<float>(static_cast<int>((i * 37) % 101) - 50));
             }
-            distributed::EnqueueWriteMeshBuffer(cq, src0, pack_vector<std::uint32_t, bfloat16>(a), /*blocking=*/true);
-            distributed::EnqueueWriteMeshBuffer(
-                cq, src1, create_constant_vector_of_bfloat16(buffer_bytes, b_value), /*blocking=*/true);
-            SetRuntimeArgs(
-                program, reader, core, {src0->address(), dram_bank_id, src1->address(), dram_bank_id, num_tiles});
-            SetRuntimeArgs(program, writer, core, {dst->address(), dram_bank_id, num_tiles});
-            LaunchProgram(mesh_device, std::move(program));
-
-            std::vector<std::uint32_t> result_packed;
-            distributed::EnqueueReadMeshBuffer(cq, result_packed, dst, /*blocking=*/true);
+            const auto make_input = [&](std::vector<std::uint32_t> data, const char* accessor) {
+                return sn::Input{
+                    .data = std::move(data),
+                    .format = tt::DataFormat::Float16_b,
+                    .num_tiles = num_tiles,
+                    .accessor = accessor,
+                    .num_entries = num_tiles,
+                    .tile = tile};
+            };
+            const std::vector<std::uint32_t> result_packed = sn::run(
+                *this->devices_.at(0),
+                {
+                    .name = "unpack_tilizeA_B_narrow",
+                    .inputs =
+                        {make_input(pack_vector<std::uint32_t, bfloat16>(a), "in0"),
+                         make_input(create_constant_vector_of_bfloat16(buffer_bytes, b_value), "in1")},
+                    .output =
+                        {.format = tt::DataFormat::Float16_b,
+                         .num_tiles = num_tiles,
+                         .accessor = "out",
+                         .num_entries = num_tiles,
+                         .tile = tile},
+                    .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/unpack_tilizeA_B.cpp",
+                    .compile_time_varargs = {num_tiles_r, num_tiles_c},
+                });
             const auto result = unpack_vector<bfloat16, std::uint32_t>(result_packed);
 
             // Golden in output tile order: per tile, face 0 (rows 0-15) then, for 32-high tiles, face 1

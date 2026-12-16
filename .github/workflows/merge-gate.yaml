@@ -97,7 +97,6 @@ jobs:
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
       cmake-changed: ${{ steps.find-changes.outputs.cmake-changed }}
       tt-metalium-changed: ${{ steps.find-changes.outputs.tt-metalium-changed }}
-      tt-nn-changed: ${{ steps.find-changes.outputs.tt-nn-changed }}
       tt-metalium-or-tt-nn-tests-changed: ${{ steps.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed }}
       build-workflows-changed: ${{ steps.find-changes.outputs.build-workflows-changed }}
       llk-wormhole-changed: ${{ steps.find-changes.outputs.llk-wormhole-changed }}
@@ -109,8 +108,6 @@ jobs:
       llk-unit-tests-changed: ${{ steps.find-changes.outputs.llk-unit-tests-changed }}
       llk-ci-changed: ${{ steps.find-changes.outputs.llk-ci-changed }}
       ttsim-ci-changed: ${{ steps.find-changes.outputs.ttsim-ci-changed }}
-      tt-train-changed: ${{ steps.find-changes.outputs.tt-train-changed }}
-      models-changed: ${{ steps.find-changes.outputs.models-changed }}
     steps:
       # Use the in-tree action (same as pr-gate.yaml) so the llk-* outputs above are
       # available; the previously-pinned @v0.63.0 predates the llk-unit-tests-changed flag.
@@ -371,151 +368,6 @@ jobs:
       enabled-skus: ALL_SKUS_IN_TESTS
 
   # ===========================================================================
-  # Team: ttnn
-  # test list: ttnn_validation_merge_gate_tests.yaml,
-  #            ttnn_validation_basic_tests.yaml,
-  #            ttnn_merge_gate_tests.yaml
-  # ===========================================================================
-
-  build-ttnn-smoke-image:
-    needs: [find-changes, docker-images, build-tsan]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
-      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
-      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
-      build-args: PRODUCT=tt-nn
-
-  ttnn-smoke-tests:
-    needs: [find-changes, resolve-docker-pull-refs-tsan, build-tsan, check-harbor, docker-images, build-ttnn-smoke-image]
-    if: ${{ !cancelled() && needs.build-tsan.result == 'success' && (github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        ) }}
-    uses: ./.github/workflows/smoke.yaml
-    with:
-      # Empty on forks or a failed build, where smoke falls back to the artifact.
-      prebuilt-image: ${{ needs.build-ttnn-smoke-image.outputs.image }}
-      docker-image: ${{ needs.resolve-docker-pull-refs-tsan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
-      enabled-skus: ALL_SKUS_IN_TESTS
-      product: tt-nn
-      enable-kernel-ccache: true
-
-  build-ttnn-basic-image:
-    needs: [build-asan, docker-images, find-changes]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
-      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
-      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
-      build-args: PRODUCT=tt-nn
-
-  ttnn-basic-tests:
-    needs: [build-asan, resolve-docker-pull-refs-asan, find-changes, check-harbor, docker-images, build-ttnn-basic-image]
-    # Not !failure(): a failed image build must still let basic use the artifact.
-    if: ${{ !cancelled() && needs.build-asan.result == 'success' && (github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true')
-        }}
-    uses: ./.github/workflows/basic.yaml
-    with:
-      # Empty on forks or a failed build; basic then uses the artifact.
-      prebuilt-image: ${{ needs.build-ttnn-basic-image.outputs.image }}
-      docker-image: ${{ needs.resolve-docker-pull-refs-asan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
-      enabled-skus: ALL_SKUS_IN_TESTS
-      product: tt-nn
-
-  ttnn-merge-gate-tests:
-    needs: [build, find-changes, check-harbor]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/ttnn-smoke-tests-impl.yaml
-    secrets: inherit
-    with:
-      docker-image: ${{ needs.build.outputs.dev-docker-image }}
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
-
-  # ===========================================================================
-  # Team: models
-  # test list: models_merge_gate_tests.yaml (currently empty)
-  # ===========================================================================
-
-  models-smoke-tests:
-    needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
-    if: ${{ github.ref_name == 'main' ||
-             needs.find-changes.outputs.cmake-changed == 'true' ||
-             needs.find-changes.outputs.models-changed == 'true' ||
-             needs.find-changes.outputs.tt-nn-changed == 'true' ||
-             needs.find-changes.outputs.tt-metalium-changed == 'true'
-        }}
-    secrets: inherit
-    uses: ./.github/workflows/models-smoke-tests-impl.yaml
-    with:
-      enabled-skus: ALL_SKUS_IN_TESTS
-      docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
-
-  # ===========================================================================
-  # Team: train
-  # test list: train_merge_gate_tests.yaml
-  # ===========================================================================
-
-  train-merge-gate-tests:
-    needs: [build, find-changes, check-harbor]
-    if: ${{ github.event_name == 'workflow_dispatch' ||
-            github.ref_name == 'main' ||
-            needs.find-changes.outputs.tt-train-changed == 'true' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true'
-        }}
-    secrets: inherit
-    uses: ./.github/workflows/tt-train-tests.yaml
-    with:
-      test-category: merge_gate
-      enabled-skus: ALL_SKUS_IN_TESTS
-      docker-image: ${{ needs.build.outputs.dev-docker-image }}
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
-
-  # ===========================================================================
   # Team: scaleout (fabric)
   # test list: fabric_merge_gate_tests.yaml,
   #            fabric_cpu_only_smoke_merge_gate_tests.yaml
@@ -526,7 +378,6 @@ jobs:
     if: ${{ github.ref_name == 'main' ||
             needs.find-changes.outputs.cmake-changed == 'true' ||
             needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
             needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
         }}
     secrets: inherit
@@ -861,11 +712,6 @@ jobs:
   # ===========================================================================
 
   # ===========================================================================
-  # Team: blaze
-  # No merge-gate jobs yet.
-  # ===========================================================================
-
-  # ===========================================================================
   # Status
   # ===========================================================================
 
@@ -888,14 +734,14 @@ jobs:
     # changed) is OK. The changes job is there too: when it fails, the gate skips.
     # llk-perf-merge-gate-measure is not: the gate already fails on a measuring leg that did not
     # complete, and a failed warehouse upload or report-only stage 2 must not block.
-    needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate-measure, llk-perf-merge-gate]
+    needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate-measure, llk-perf-merge-gate]
     runs-on: ubuntu-slim
     steps:
       - name: Check if all jobs passed
         uses: tenstorrent/tt-metal/.github/actions/workflow-status@main
         with:
           required-jobs: "static-checks, find-changes"
-          optional-jobs: "build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate"
+          optional-jobs: "build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate"
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"
       - if: (failure() && contains(join(needs.*.result, ','), 'failure') && github.event_name == 'merge_group')

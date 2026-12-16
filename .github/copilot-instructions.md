@@ -11,9 +11,6 @@
 | `tt_metal/hw/` | Firmware, SOC descriptors, hardware includes |
 | `tt_metal/hw/ckernels/` | Compute kernels (math, unpack, pack) |
 | `tt_metal/tt-llk/` | Low-level kernel library (SFPU ops, per-architecture) |
-| `ttnn/` | High-level op layer, Python/C++ integration (nanobind) |
-| `tt-train/` | Training library built on ttnn |
-| `models/` | Model implementations and demos |
 | `tools/` | Profiler, debugger, scaleout tooling |
 | `.github/` | CI/CD workflows and infra |
 
@@ -51,7 +48,7 @@ Respond in **English**. Be terse. Use code blocks for every actionable diff.
 
 ### 🔴 CRITICAL (Block merge)
 - **Correctness**: logic errors, data corruption risks, race conditions
-- **ABI Breakage**: struct layout change, symbol deleted from a public header in `tt_metal/api/` or `ttnn/api/ttnn/`
+- **ABI Breakage**: struct layout change, symbol deleted from a public header in `tt_metal/api/`
 - **Kernel Safety**: missing bounds check on L1 tile addressing; broken synchronization barrier order
 - **Security**: hardcoded credentials, secrets, or tokens anywhere in the diff
 

@@ -8,7 +8,7 @@
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 
 #include <array>
 #include <cstdint>

@@ -13,12 +13,13 @@
 #include "hostdev/profiler_common.h"
 #include "context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/device/device_impl.hpp"
 #include "profiler_state.hpp"
 #include <tt_stl/indestructible.hpp>
 #include "context/metal_env_accessor.hpp"
 #include "tt-metalium/utils/math.hpp"
 #include "tt_cluster.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace tt::tt_metal {
 
@@ -29,7 +30,7 @@ namespace {
 
 // Convert a wall-time margin into device ticks for the NOC-debug watermark.
 uint64_t noc_debug_margin_to_ticks(
-    const Cluster& cluster, const std::vector<IDevice*>& devices, std::chrono::milliseconds margin) {
+    const Cluster& cluster, const std::vector<Device*>& devices, std::chrono::milliseconds margin) {
     uint32_t aiclk_mhz = 0;
     for (auto* device : devices) {
         aiclk_mhz = std::max(aiclk_mhz, static_cast<uint32_t>(cluster.get_device_aiclk(device->id())));
@@ -230,7 +231,7 @@ void ProfilerStateManager::signal_debug_dump_read() {
 }
 
 void ProfilerStateManager::start_debug_dump_thread(
-    std::vector<IDevice*> active_devices, std::unordered_map<ChipId, std::vector<CoreCoord>> virtual_cores_map) {
+    std::vector<Device*> active_devices, std::unordered_map<ChipId, std::vector<CoreCoord>> virtual_cores_map) {
     TT_ASSERT(!this->debug_dump_thread.joinable());
     // Reset stop flag in case it was set by a previous cleanup_device_profilers() call
     this->stop_debug_dump_thread = false;

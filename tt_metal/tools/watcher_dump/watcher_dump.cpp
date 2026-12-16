@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <filesystem>
 #include <iostream>
@@ -9,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
@@ -30,7 +28,7 @@ string output_dir_name = "generated/watcher/";
 string logfile_name = "cq_dump.txt";
 
 // Attach to a device with minimal setup; the chip may be hung so MeshDevice::create_unit_mesh is not appropriate.
-static IDevice* create_device_minimal(
+static Device* create_device_minimal(
     ChipId device_id, uint8_t num_hw_cqs, const DispatchCoreConfig& dispatch_core_config) {
     auto& ctx = MetalContext::instance();  // runtime state
     auto& env = ctx.get_env();             // default low level state
@@ -64,15 +62,15 @@ void dump_data(
     std::filesystem::create_directories(cq_dir);
 
     // Only look at user-specified devices
-    vector<std::unique_ptr<IDevice>> devices;
+    vector<std::unique_ptr<Device>> devices;
     for (ChipId id : device_ids) {
         string cq_fname = cq_dir.string() + fmt::format("device_{}_completion_q.txt", id);
         std::ofstream cq_file = std::ofstream(cq_fname);
         string iq_fname = cq_dir.string() + fmt::format("device_{}_issue_q.txt", id);
         std::ofstream iq_file = std::ofstream(iq_fname);
-        IDevice* device = create_device_minimal(
+        Device* device = create_device_minimal(
             id, num_hw_cqs, DispatchCoreConfig{eth_dispatch ? DispatchCoreType::ETH : DispatchCoreType::WORKER});
-        devices.push_back(std::unique_ptr<IDevice>(device));
+        devices.push_back(std::unique_ptr<Device>(device));
         if (dump_cqs) {
             cout << "Dumping Command Queues into: " << cq_dir.string() << endl;
             ::internal::dump_cqs(cq_file, iq_file, *device, dump_cqs_raw_data);

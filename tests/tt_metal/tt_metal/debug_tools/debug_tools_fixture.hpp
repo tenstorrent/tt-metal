@@ -280,11 +280,8 @@ public:
 
     static void TearDownTestSuite() { ReleaseSharedDevices(); }
 
-    void RequestFreshDevicesAfterThisTest() { request_fresh_devices_ = true; }
-
 protected:
     int memfd_ = -1;
-    bool request_fresh_devices_{};
     tt::llrt::TargetSelection dprint_previous_targets_{};
     bool test_mode_previous_{};
     uint32_t dispatch_full_us_previous_{};
@@ -344,10 +341,9 @@ protected:
     void TearDown() override {
         auto& shared = get_shared_devices();
         const auto& dprint_server = MetalContext::instance().dprint_server();
-        if (HasFailure() || request_fresh_devices_ || (dprint_server && dprint_server->hang_detected())) {
+        if (HasFailure() || (dprint_server && dprint_server->hang_detected())) {
             shared.needs_recovery = true;
         }
-        request_fresh_devices_ = false;
         this->devices_.clear();
         this->id_to_device_.clear();
 
@@ -470,7 +466,7 @@ public:
         Program program(*mesh_device, spec);
         SetSingleDmPrintArgs(program, runtime_args);
 
-        program.impl().compile(mesh_device.get());
+        program.impl().compile(&mesh_device->impl());
 
         const auto& hal = tt::tt_metal::MetalContext::instance().hal();
         uint32_t tensix_core_type = hal.get_programmable_core_type_index(tt::tt_metal::HalProgrammableCoreType::TENSIX);
@@ -553,75 +549,6 @@ private:
         ProgramRunArgs run_args;
         run_args.kernel_run_args.push_back(std::move(kernel_run_args));
         program.set_program_run_args(run_args);
-    }
-};
-
-class DevicePrintSeparateFilesFixture : public DevicePrintFixture {
-public:
-    static constexpr std::array<std::string_view, 5> suffixes = {"BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"};
-
-    // The file that one-file-per-RISC mode writes for `risc` (BRISC, NCRISC, TRISC0, ...) of worker core (0,0).
-    static std::string output_file_name(ChipId device_id, std::string_view risc) {
-        return fmt::format(
-            "{}generated/dprint/device-{}_worker-core-0-0_{}.txt",
-            tt::tt_metal::MetalContext::instance().rtoptions().get_logs_dir(),
-            device_id,
-            risc);
-    }
-
-    // Deletes the files check_output reads. A RISC's file is rewritten only when the RISC prints, so without this a
-    // RISC that prints nothing would be checked against a file left over from an earlier run. The print server keeps
-    // each RISC's file open once the RISC has printed, so it closes them first; otherwise a later run in the same test
-    // would write into the deleted files.
-    static void remove_output_files(ChipId device_id) {
-        if (const auto& dprint_server = MetalContext::instance().dprint_server()) {
-            dprint_server->reset_for_new_run();
-        }
-        for (const auto& suffix : suffixes) {
-            std::filesystem::remove(output_file_name(device_id, suffix));
-        }
-    }
-
-    static void check_output(ChipId device_id, std::span<const std::string> expected) {
-        const auto& enabled_processors = tt::tt_metal::MetalContext::instance().rtoptions().get_feature_processors(
-            tt::llrt::RunTimeDebugFeatureDprint);
-        ASSERT_EQ(expected.size(), suffixes.size());
-        for (size_t i = 0; i < suffixes.size(); i++) {
-            if (!enabled_processors.contains(HalProgrammableCoreType::TENSIX, i)) {
-                continue;
-            }
-            EXPECT_TRUE(FilesMatchesString(output_file_name(device_id, suffixes[i]), expected[i]));
-        }
-    }
-
-    // A function to run a program, according to which dispatch mode is set.
-    void RunProgram(const std::shared_ptr<distributed::MeshDevice>& mesh_device, distributed::MeshWorkload& workload) {
-        // Only difference is that we need to wait for the print server to catch
-        // up after running a test.
-        DebugToolsMeshFixture::RunProgram(mesh_device, workload);
-        MetalContext::instance().dprint_server()->await();
-    }
-
-protected:
-    bool original_one_file_per_risc_{};
-    void ExtraSetUp() override {
-        // For this test, enable one file per risc
-        original_one_file_per_risc_ = tt::tt_metal::MetalContext::instance().rtoptions().get_feature_one_file_per_risc(
-            tt::llrt::RunTimeDebugFeatureDprint);
-        tt::tt_metal::MetalContext::instance().rtoptions().set_feature_one_file_per_risc(
-            tt::llrt::RunTimeDebugFeatureDprint, true);
-    }
-    void ExtraTearDown() override {
-        tt::tt_metal::MetalContext::instance().rtoptions().set_feature_one_file_per_risc(
-            tt::llrt::RunTimeDebugFeatureDprint, original_one_file_per_risc_);
-    }
-
-    void RunTestOnDevice(
-        const std::function<void(DevicePrintSeparateFilesFixture*, std::shared_ptr<distributed::MeshDevice>)>&
-            run_function,
-        const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-        DebugToolsMeshFixture::RunTestOnDevice(run_function, mesh_device);
-        MetalContext::instance().dprint_server()->clear_log_file();
     }
 };
 

@@ -41,9 +41,6 @@ bool run_atomic_semaphore_test(distributed::MeshDevice& mesh_device, const Atomi
 
     /* ================ SETUP ================ */
 
-    // Program
-    Program program = CreateProgram(mesh_device);
-
     // Buffer Parameters
     const size_t total_data_size = test_config.semaphore_addr_offset + sizeof(uint32_t);
 
@@ -74,88 +71,54 @@ bool run_atomic_semaphore_test(distributed::MeshDevice& mesh_device, const Atomi
     CoreCoord physical_receiver_core = mesh_device.worker_core_from_logical_core(test_config.receiver_core_coord);
     uint32_t packed_receiver_core_coordinates = physical_receiver_core.x << 16 | (physical_receiver_core.y & 0xFFFF);
 
-    // Compile-time arguments for sender kernel
-    vector<uint32_t> sender_compile_args = {
-        (uint32_t)l1_base_address,
-        (uint32_t)test_config.num_of_transactions,
-        (uint32_t)test_config.atomic_inc_value,
-        (uint32_t)test_config.test_id,
-        (uint32_t)packed_receiver_core_coordinates,
-        (uint32_t)test_config.semaphore_addr_offset};
-
-    // Compile-time arguments for receiver kernel
-    vector<uint32_t> receiver_compile_args = {
-        (uint32_t)l1_base_address,
-        (uint32_t)test_config.num_of_transactions,
-        (uint32_t)test_config.atomic_inc_value,
-        (uint32_t)test_config.test_id,
-        (uint32_t)test_config.semaphore_addr_offset};
-
     // Kernels
     std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/atomics/kernels/";
 
-    if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        // Quasar has no legacy kernels: the same kernels as a Metal 2.0 program, with named compile-time args.
-        KernelSpec receiver_spec{
-            .unique_id = KernelSpecName{"receiver"},
-            .source = kernels_dir + "atomic_semaphore_receiver_2_0.cpp",
-            .num_threads = 1,
-            .compile_time_args =
-                {{"l1_local_addr", l1_base_address},
-                 {"num_of_transactions", test_config.num_of_transactions},
-                 {"expected_atomic_inc_value", test_config.atomic_inc_value},
-                 {"test_id", test_config.test_id},
-                 {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
-            .hw_config = DataMovementHardwareConfig{},
-        };
-        KernelSpec sender_spec{
-            .unique_id = KernelSpecName{"sender"},
-            .source = kernels_dir + "atomic_semaphore_sender_2_0.cpp",
-            .num_threads = 1,
-            .compile_time_args =
-                {{"l1_local_addr", l1_base_address},
-                 {"num_of_transactions", test_config.num_of_transactions},
-                 {"atomic_inc_value", test_config.atomic_inc_value},
-                 {"test_id", test_config.test_id},
-                 {"packed_subordinate_core_coordinates", packed_receiver_core_coordinates},
-                 {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
-            .hw_config = DataMovementHardwareConfig{},
-        };
-        ProgramSpec spec{
-            .name = "atomic_semaphore_test",
-            .kernels = {receiver_spec, sender_spec},
-            .work_units =
-                {WorkUnitSpec{
-                     .name = "receiver_wu",
-                     .kernels = {receiver_spec.unique_id},
-                     .target_nodes = test_config.receiver_core_coord,
-                 },
-                 WorkUnitSpec{
-                     .name = "sender_wu",
-                     .kernels = {sender_spec.unique_id},
-                     .target_nodes = test_config.sender_core_coord,
-                 }},
-        };
-        program = Program(mesh_device, spec);
-    } else {
-        CreateKernel(
-            program,
-            kernels_dir + "atomic_semaphore_receiver.cpp",
-            test_config.receiver_core_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = test_config.noc_id,
-                .compile_args = receiver_compile_args});
-
-        CreateKernel(
-            program,
-            kernels_dir + "atomic_semaphore_sender.cpp",
-            test_config.sender_core_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = test_config.noc_id,
-                .compile_args = sender_compile_args});
-    }
+    // Both kernels run on RISCV_0 of their core (ignored on Quasar).
+    const DataMovementHardwareConfig hw_config{
+        .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+            .processor = DataMovementProcessor::RISCV_0, .noc = test_config.noc_id}};
+    KernelSpec receiver_spec{
+        .unique_id = KernelSpecName{"receiver"},
+        .source = kernels_dir + "atomic_semaphore_receiver_2_0.cpp",
+        .num_threads = 1,
+        .compile_time_args =
+            {{"l1_local_addr", l1_base_address},
+             {"num_of_transactions", test_config.num_of_transactions},
+             {"expected_atomic_inc_value", test_config.atomic_inc_value},
+             {"test_id", test_config.test_id},
+             {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
+        .hw_config = hw_config,
+    };
+    KernelSpec sender_spec{
+        .unique_id = KernelSpecName{"sender"},
+        .source = kernels_dir + "atomic_semaphore_sender_2_0.cpp",
+        .num_threads = 1,
+        .compile_time_args =
+            {{"l1_local_addr", l1_base_address},
+             {"num_of_transactions", test_config.num_of_transactions},
+             {"atomic_inc_value", test_config.atomic_inc_value},
+             {"test_id", test_config.test_id},
+             {"packed_subordinate_core_coordinates", packed_receiver_core_coordinates},
+             {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
+        .hw_config = hw_config,
+    };
+    ProgramSpec spec{
+        .name = "atomic_semaphore_test",
+        .kernels = {receiver_spec, sender_spec},
+        .work_units =
+            {WorkUnitSpec{
+                 .name = "receiver_wu",
+                 .kernels = {receiver_spec.unique_id},
+                 .target_nodes = test_config.receiver_core_coord,
+             },
+             WorkUnitSpec{
+                 .name = "sender_wu",
+                 .kernels = {sender_spec.unique_id},
+                 .target_nodes = test_config.sender_core_coord,
+             }},
+    };
+    Program program(mesh_device, spec);
 
     // Assign unique runtime ID
     log_info(

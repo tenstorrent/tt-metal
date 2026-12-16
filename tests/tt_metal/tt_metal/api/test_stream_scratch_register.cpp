@@ -2,60 +2,33 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <filesystem>
+
 #include "device_fixture.hpp"
 #include "gtest/gtest.h"
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
-#include "impl/kernels/kernel.hpp"
-#include "impl/program/program_impl.hpp"
-#include "distributed/mesh_device_impl.hpp"
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
-// Test stream scratch register APIs on Tensix cores (both RISC0 and RISC1)
+// Stream scratch register device APIs on a Tensix core. The kernel checks every value it writes and
+// hangs (ASSERTs under watcher) on a mismatch.
 TEST_F(UnitMeshFixture, StreamScratchRegisterTensixCores) {
-    Program program = CreateProgram(this->device());
-
-    // Use core (0,0) for testing
-    CoreCoord test_core = {0, 0};
-
-    // Create kernel for RISC0 (DataMovementProcessor::RISCV_0)
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/test_stream_scratch_register.cpp",
-        test_core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-    // Execute the program
-    LaunchProgram(this->device(), std::move(program));
-}
-
-// Test stream scratch register APIs on Erisc cores
-TEST_F(UnitMeshFixture, StreamScratchRegisterEriscCores) {
-    // Check if device has active ethernet cores
-    auto ethernet_cores = this->device().impl().get_devices()[0]->get_active_ethernet_cores(true);
-    if (ethernet_cores.empty()) {
-        GTEST_SKIP() << "No active ethernet cores available on this device";
-    }
-
-    Program program = CreateProgram(this->device());
-
-    // Get first available ethernet core
-    auto eth_core = *ethernet_cores.begin();
-
-    // Create CoreRangeSet for this single ethernet core
-    std::set<CoreRange> eth_core_ranges;
-    eth_core_ranges.insert(CoreRange(eth_core, eth_core));
-
-    // Create kernel for ethernet core with EthernetConfig
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/test_stream_scratch_register.cpp",
-        eth_core_ranges,
-        EthernetConfig{.noc = NOC::NOC_0});
-
-    // Execute the program
-    LaunchProgram(this->device(), std::move(program));
+    const ProgramSpec spec{
+        .name = "stream_scratch_register",
+        .kernels = {KernelSpec{
+            .unique_id = KernelSpecName{"stream_scratch_register"},
+            .source = std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/dataflow/test_stream_scratch_register.cpp"),
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+        }},
+        .work_units = {WorkUnitSpec{
+            .name = "main", .kernels = {KernelSpecName{"stream_scratch_register"}}, .target_nodes = CoreCoord{0, 0}}},
+    };
+    distributed::MeshWorkload workload(this->device(), spec);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 }
 
 }  // namespace tt::tt_metal

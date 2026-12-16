@@ -1,28 +1,24 @@
-
 // SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt_stl/overloaded.hpp>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/per_core_allocation/allocator_mode.hpp"
 #include <tt-metalium/discovery/metal_env.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "mesh_device_impl.hpp"
 #include "mesh_device_view_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
-#include "impl/lightmetal/host_api_capture_helpers.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include <algorithm>
@@ -138,58 +134,15 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> allgather_remote_ranges(
     return remote;
 }
 
-void validate_mesh_buffer_config(const MeshBufferConfig& config, const MeshDevice& mesh_device) {
-    if (std::holds_alternative<ReplicatedBufferConfig>(config)) {
-        // Nothing to validate.
-        return;
-    }
-
-    const auto& sharded_config = std::get<ShardedBufferConfig>(config);
-    const auto [global_buffer_height, global_buffer_width] = sharded_config.global_buffer_shape;
-    const auto [shard_height, shard_width] = sharded_config.physical_shard_shape();
-
-    TT_FATAL(
-        (global_buffer_height % shard_height == 0) and (global_buffer_width % shard_width == 0),
-        "Global buffer shape must be aligned with the shard shape: requested buffer shape: ({}, {}), shard "
-        "shape: ({}, {})",
-        global_buffer_height,
-        global_buffer_width,
-        shard_height,
-        shard_width);
-
-    const auto num_shard_rows = global_buffer_height / shard_height;
-    const auto num_shard_cols = global_buffer_width / shard_width;
-    auto num_shards = num_shard_rows * num_shard_cols;
-
-    // The following check needs to account for shard orientation. The scaling factor for
-    // replication depends on which orientation we shard/replicate to when writing to device.
-    const auto& [height_replicated, width_replicated] = sharded_config.replicated_dims();
-    if (height_replicated and width_replicated) {
-        // Pure replication
-        num_shards *= mesh_device.num_cols() * mesh_device.num_rows();
-    } else if (height_replicated or width_replicated) {
-        // Replication along row or column dim.
-        num_shards *=
-            ((sharded_config.shard_orientation == ShardOrientation::ROW_MAJOR) * (mesh_device.num_rows()) +
-             (sharded_config.shard_orientation == ShardOrientation::COL_MAJOR) * (mesh_device.num_cols()));
-    }
-    TT_FATAL(
-        num_shards <= mesh_device.num_devices(),
-        "The sharded tensor does not fit on the Mesh. Num shards in buffer {}, Num Devices {}",
-        num_shards,
-        mesh_device.num_devices());
-}
-
 // Device buffers are built lazily, except where creating one does more than wrap the address: Emule registers each
-// device's live ranges, and light-metal capture records buffers in allocation order. Per-core allocations never get
-// here: create() builds all their device buffers, each at its own addresses.
+// device's live ranges. Per-core allocations never get here: create() builds all their device buffers, each at its own
+// addresses.
 bool build_all_device_buffers_at_allocation(MeshDevice& mesh_device) {
-    return mesh_device.impl().metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule ||
-           LightMetalCaptureContext::get().is_tracing();
+    return mesh_device.impl().metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
 }
 
 // Builds the non-owning Buffer for one device of `mesh_buffer`, at the mesh buffer's lockstep address.
-std::shared_ptr<Buffer> create_device_buffer_at_lockstep_address(const MeshBuffer& mesh_buffer, IDevice* device) {
+std::shared_ptr<Buffer> create_device_buffer_at_lockstep_address(const MeshBuffer& mesh_buffer, Device* device) {
     const auto& config = mesh_buffer.device_local_config();
     return BufferImpl::create(
         device,
@@ -219,28 +172,6 @@ std::weak_ptr<const void> MeshBuffer::devices_lifetime_of(MeshDevice& mesh_devic
     return mesh_device.impl().devices_lifetime();
 }
 
-uint32_t ShardedBufferConfig::compute_datum_size_bytes() const {
-    return global_size / (global_buffer_shape.height() * global_buffer_shape.width());
-}
-
-std::pair<bool, bool> ShardedBufferConfig::replicated_dims() const {
-    return {shard_shape.height() == 0, shard_shape.width() == 0};
-}
-
-Shape2D ShardedBufferConfig::physical_shard_shape() const {
-    const auto [shard_height, shard_width] = shard_shape;
-    const auto [global_height, global_width] = global_buffer_shape;
-    return Shape2D(shard_height == 0 ? global_height : shard_height, shard_width == 0 ? global_width : shard_width);
-}
-
-std::shared_ptr<MeshBuffer> MeshBuffer::create(
-    const ReplicatedBufferConfig& replicated_config,
-    const DeviceLocalBufferConfig& device_local_config,
-    MeshDevice* mesh_device,
-    std::optional<DeviceAddr> address) {
-    return create(MeshBufferConfig(replicated_config), device_local_config, mesh_device, address);
-}
-
 std::shared_ptr<MeshBuffer> MeshBuffer::create_view(
     const MeshBuffer& source,
     const DeviceLocalBufferConfig& device_local_config,
@@ -250,20 +181,11 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create_view(
 }
 
 std::shared_ptr<MeshBuffer> MeshBuffer::create(
-    const MeshBufferConfig& mesh_buffer_config,
+    const ReplicatedBufferConfig& mesh_buffer_config,
     const DeviceLocalBufferConfig& device_local_config,
     MeshDevice* mesh_device,
     std::optional<DeviceAddr> address) {
-    validate_mesh_buffer_config(mesh_buffer_config, *mesh_device);
-
-    const DeviceAddr device_local_size = std::visit(
-        ttsl::overloaded{
-            [](const ReplicatedBufferConfig& c) { return c.size; },
-            [](const ShardedBufferConfig& config) {
-                const auto [shard_height, shard_width] = config.physical_shard_shape();
-                return config.compute_datum_size_bytes() * shard_height * shard_width;
-            }},
-        mesh_buffer_config);
+    const DeviceAddr device_local_size = mesh_buffer_config.size;
 
     if (mesh_device->get_device_ids().empty()) {
         auto mesh_buffer = std::shared_ptr<MeshBuffer>(
@@ -302,7 +224,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
     } else if (!address.has_value()) {
         // In HYBRID mode, set device-level allocators on the mesh allocator so it
         // can query their per-bank ranges and avoid regions occupied on any device.
-        auto* mesh_allocator = mesh_device->allocator_impl().get();
+        auto* mesh_allocator = mesh_device->impl().allocator_impl().get();
         bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
         // Open for the whole span the allocator's hybrid state is live: set, gather, place.
         std::optional<HybridAllocationScope> hybrid_scope;
@@ -332,7 +254,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         // Rely on the MeshDevice allocator to provide the address for the entire mesh buffer.
         // The address provided to the backing buffer is used as the address for the MeshBuffer object.
         std::shared_ptr<Buffer> backing_buffer = BufferImpl::create(
-            mesh_device,
+            &mesh_device->impl(),
             device_local_size,
             device_local_config.page_size,
             device_local_config.buffer_type,
@@ -551,7 +473,7 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
     const uint64_t close_count = MeshDeviceImpl::close_count();
     if (built_device_buffers_ && cached_close_count_.load(std::memory_order_acquire) == close_count) {
         Buffer* built = built_device_buffers_[index].load(std::memory_order_acquire);
-        if (built != nullptr && built->device()->is_initialized()) {
+        if (built != nullptr && built->impl().device()->is_initialized()) {
             return built;
         }
     }
@@ -579,13 +501,11 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
         !mesh_device->impl().is_closed(),
         "MeshBuffer::get_device_buffer({}): the MeshBuffer's MeshDevice is closed",
         device_coord);
-    IDevice* device = mesh_device->impl().get_device(device_coord);
+    Device* device = mesh_device->impl().get_device(device_coord);
     TT_FATAL(
         device->is_initialized(), "MeshBuffer::get_device_buffer({}): device {} is closed", device_coord, device->id());
 
     if (device_buffer == nullptr) {
-        // Keep lazily built buffers out of a light-metal capture that started after this allocation.
-        LIGHT_METAL_TRACE_FUNCTION_ENTRY();
         device_buffer = create_device_buffer_at_lockstep_address(*this, device);
     }
     if (built_device_buffers_) {
@@ -604,7 +524,7 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
 // These compute from the config and the device's properties rather than read a local buffer, so a MeshBuffer on a
 // MeshDevice with no local devices can answer too.
 uint32_t MeshBuffer::alignment() const {
-    return tt::tt_metal::experimental::get_device_properties(*device()).alignment(device_local_config_.buffer_type);
+    return MetalDeviceProperties(device()->impl().metal_env()).alignment(device_local_config_.buffer_type);
 }
 // num_pages() and aligned_page_size() read the configured DeviceAddr page size: page_size() returns uint32_t and would
 // truncate it.
@@ -632,60 +552,6 @@ Buffer* MeshBuffer::get_reference_buffer() const {
     TT_THROW("MeshBuffer: Tried to get reference buffer, but no local buffer found");
 }
 
-Buffer* MeshBuffer::get_backing_buffer() const {
-    if (const auto* owned_state = std::get_if<OwnedBufferState>(&state_)) {
-        return owned_state->backing_buffer.get();
-    }
-    return nullptr;
-}
-
-DeviceAddr MeshBuffer::size() const {
-    return std::visit(
-        ttsl::overloaded{
-            [&](const ReplicatedBufferConfig& config) { return config.size; },
-            [&](const ShardedBufferConfig& config) { return config.global_size; }},
-        config_);
-}
-
-MeshBufferLayout MeshBuffer::global_layout() const {
-    return std::holds_alternative<ReplicatedBufferConfig>(config_) ? MeshBufferLayout::REPLICATED
-                                                                   : MeshBufferLayout::SHARDED;
-}
-
-const ReplicatedBufferConfig& MeshBuffer::replicated_config() const {
-    const auto* replicated_config = std::get_if<ReplicatedBufferConfig>(&config_);
-    TT_FATAL(replicated_config != nullptr, "Can only query the replicated config for a replicated MeshBuffer");
-    return *replicated_config;
-}
-
-const ShardedBufferConfig& MeshBuffer::global_shard_spec() const {
-    TT_FATAL(
-        (global_layout() == MeshBufferLayout::SHARDED),
-        "Can only query the global shard spec for a sharded MeshBuffer");
-    return std::get<ShardedBufferConfig>(config_);
-}
-
-uint32_t MeshBuffer::datum_size_bytes() const {
-    // Limitation for now.
-    TT_FATAL(
-        this->global_layout() == MeshBufferLayout::SHARDED,
-        "Can only query datum size for buffers sharded across the Mesh");
-    return this->global_shard_spec().compute_datum_size_bytes();
-}
-
-Shape2D MeshBuffer::physical_shard_shape() const {
-    TT_FATAL(
-        this->global_layout() == MeshBufferLayout::SHARDED,
-        "Can only query physical shard shape for buffers sharded across the Mesh");
-    auto sharded_config = std::get<ShardedBufferConfig>(config_);
-    return sharded_config.physical_shard_shape();
-}
-
-std::pair<bool, bool> MeshBuffer::replicated_dims() const {
-    TT_FATAL(
-        this->global_layout() == MeshBufferLayout::SHARDED,
-        "Can only query replicated dims for buffers sharded across the Mesh");
-    return this->global_shard_spec().replicated_dims();
-}
+DeviceAddr MeshBuffer::size() const { return config_.size; }
 
 }  // namespace tt::tt_metal::distributed

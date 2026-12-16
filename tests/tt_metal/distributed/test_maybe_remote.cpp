@@ -200,12 +200,6 @@ TEST(MaybeRemoteTest, TypeAliases) {
 
     auto remote_device_id = MaybeRemoteDeviceId::remote();
     EXPECT_TRUE(remote_device_id.is_remote());
-
-    // Test MaybeRemoteDevice
-    // Note: We can't actually create a real Device object in unit tests,
-    // but we can test the type exists and basic operations work
-    auto remote_device = MaybeRemoteDevice::remote();
-    EXPECT_TRUE(remote_device.is_remote());
 }
 
 TEST(MaybeRemoteTest, MoveSemantics) {

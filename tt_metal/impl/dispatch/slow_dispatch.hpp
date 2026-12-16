@@ -14,19 +14,18 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <internal/mesh_device.hpp>
 
 #include "impl/dispatch/host_device_transfer.hpp"
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 
 namespace tt::tt_metal::slow_dispatch {
 
 // MeshDevice-aware L1 / DRAM channel / MeshBuffer access for unit meshes.
 //
-// WriteToDeviceL1/ReadFromDeviceL1 and DRAM channel APIs index the cluster by IDevice::id(),
-// which for MeshDevice is a logical mesh id — not a chip id. These helpers require a unit mesh
-// (num_devices == 1) and forward to its physical sub-device.
+// WriteToDeviceL1/ReadFromDeviceL1 and DRAM channel APIs take a single chip. These helpers require a unit mesh
+// (num_devices == 1) and forward to its chip.
 
-inline IDevice& physical_device_from_unit_mesh(distributed::MeshDevice& unit_mesh) {
+inline Device& physical_device_from_unit_mesh(distributed::MeshDevice& unit_mesh) {
     TT_FATAL(
         unit_mesh.num_devices() == 1, "Expected a unit MeshDevice (num_devices == 1), got {}", unit_mesh.num_devices());
     return *internal::get_device(unit_mesh, distributed::MeshCoordinate::zero_coordinate(unit_mesh.shape().dims()));

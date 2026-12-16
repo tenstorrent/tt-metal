@@ -7,7 +7,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device/device_impl.hpp"
 #include "impl/context/context_descriptor.hpp"
 
@@ -65,8 +65,7 @@ void ProfilerInitializer::init(
         detail::ProfilerSync(descriptor_->metal_context(), ProfilerSyncState::INIT);
 
         if (profiler_state_manager_ && rtoptions_.get_experimental_noc_debug_dump_enabled()) {
-            tt::tt_metal::LaunchIntervalBasedProfilerReadThread(
-                descriptor_->metal_context(), std::vector<IDevice*>(devices_.begin(), devices_.end()));
+            tt::tt_metal::LaunchIntervalBasedProfilerReadThread(descriptor_->metal_context(), devices_);
         }
     }
 #endif
@@ -87,7 +86,7 @@ void ProfilerInitializer::teardown(std::unordered_set<InitializerKey>& init_done
         // Read profiler results from dispatch cores
         for (auto* dev : devices_) {
             TT_ASSERT(dev != nullptr, "Device is nullptr");
-            detail::ReadDeviceProfilerResults(static_cast<IDevice*>(dev), ProfilerReadState::ONLY_DISPATCH_CORES);
+            detail::ReadDeviceProfilerResults(dev, ProfilerReadState::ONLY_DISPATCH_CORES);
         }
 
         detail::ProfilerSync(descriptor_->metal_context(), ProfilerSyncState::CLOSE_DEVICE);

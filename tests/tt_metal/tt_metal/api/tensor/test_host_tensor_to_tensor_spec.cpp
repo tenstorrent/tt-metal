@@ -12,22 +12,21 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
-#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
 #include <tt-metalium/data_formats/float8.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 #include "common_tensor_test_utils.hpp"
 #include "tt_metal/test_utils/mx_utils.hpp"
@@ -204,7 +203,7 @@ TEST(HostTensorToTensorSpec, PerCoreOnlyMismatchFullRewrite) {
         shape,
         tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config, Alignment({32, 32})));
-    auto source = host_tensor_from_vector_with_pad_value<float>(data, src_spec, /*pad_value=*/99.f);
+    auto source = HostTensor::from_vector<float>(data, src_spec);
     EXPECT_FALSE(experimental::per_core_allocation::is_per_core_allocation(source.tensor_spec().memory_config()));
 
     auto dest_memory = memory_config;
@@ -218,15 +217,12 @@ TEST(HostTensorToTensorSpec, PerCoreOnlyMismatchFullRewrite) {
     EXPECT_FALSE(source.tensor_spec() == dest_spec);
     EXPECT_FALSE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(source.tensor_spec(), dest_spec));
 
-    auto result = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, /*pad_value=*/77.f);
+    auto result = to_tensor_spec<float>(source, dest_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_TRUE(experimental::per_core_allocation::is_per_core_allocation(result.tensor_spec().memory_config()));
     EXPECT_THAT(result.to_vector<float>(), Pointwise(Eq(), data));
     CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(result);
 
-    auto result_physical = host_buffer::get_as<float>(result);
-    // RM layout, shape 20x20, physical 32x32. Index (31, 31) is 31 * 32 + 31.
-    EXPECT_EQ(result_physical[31 * 32 + 31], 77.f);
 }
 
 TEST(HostTensorToTensorSpec, LogicalRoundTripRmTileRm) {
@@ -238,7 +234,7 @@ TEST(HostTensorToTensorSpec, LogicalRoundTripRmTileRm) {
     auto tile_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::FLOAT32, tile, memory_config);
 
     auto source = HostTensor::from_vector<float>(data, rm_spec);
-    auto tiled = host_tensor_to_tensor_spec_with_pad_value<float>(source, tile_spec, /*pad_value=*/0.f);
+    auto tiled = to_tensor_spec<float>(source, tile_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(tiled.tensor_spec(), tile_spec));
     EXPECT_EQ(tiled.layout(), Layout::TILE);
     EXPECT_EQ(tiled.tensor_spec().tile(), tile);
@@ -372,7 +368,7 @@ TEST(HostTensorToTensorSpec, Float32TileToBfp8ValueCheck) {
             DataType::BFLOAT8_B, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = CMAKE_UNIQUE_NAMESPACE::make_host_tensor(floats, src_spec);
 
-    auto result = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, /*pad_value=*/0.f);
+    auto result = to_tensor_spec<float>(source, dest_spec);
 
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_EQ(result.dtype(), DataType::BFLOAT8_B);
@@ -399,7 +395,7 @@ TEST(HostTensorToTensorSpec, Float32TileToBfp4ValueCheck) {
             DataType::BFLOAT4_B, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = CMAKE_UNIQUE_NAMESPACE::make_host_tensor(floats, src_spec);
 
-    auto result = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, /*pad_value=*/0.f);
+    auto result = to_tensor_spec<float>(source, dest_spec);
 
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_EQ(result.dtype(), DataType::BFLOAT4_B);
@@ -479,7 +475,7 @@ TEST(HostTensorToTensorSpec, RowMajorToBfp8ChangesLayoutAndPreservesTile) {
             DataType::BFLOAT8_B, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = HostTensor::from_vector<float>(data, src_spec);
 
-    auto result = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, /*pad_value=*/0.f);
+    auto result = to_tensor_spec<float>(source, dest_spec);
 
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_EQ(result.layout(), Layout::TILE);
@@ -499,15 +495,15 @@ TEST(HostTensorToTensorSpec, RowMajorToBfp8ChangesLayoutAndPreservesTile) {
     }
 }
 
-TEST(HostTensorToTensorSpec, BfpStagingRequiresFloatPad) {
+TEST(HostTensorToTensorSpec, BfpStagingRequiresFloatT) {
     const Shape shape{32, 32};
     auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
     auto src_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::FLOAT32, Tile({16, 16}));
     auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::BFLOAT8_B, Tile({16, 16}));
 
     auto source = HostTensor::from_vector<float>(data, src_spec);
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<bfloat16>(source, dest_spec, bfloat16(0.f)));
-    EXPECT_NO_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 0.f));
+    EXPECT_ANY_THROW(to_tensor_spec<bfloat16>(source, dest_spec));
+    EXPECT_NO_THROW(to_tensor_spec<float>(source, dest_spec));
 }
 
 TEST(HostTensorToTensorSpec, Fp8SrcOrDestFatal) {
@@ -551,23 +547,22 @@ TEST(HostTensorToTensorSpec, ShapeMismatchFatal) {
     EXPECT_ANY_THROW(to_tensor_spec<float>(src, dest));
 }
 
-TEST(HostTensorToTensorSpec, TypedPadUint8AndWrongTFatal) {
+TEST(HostTensorToTensorSpec, TypedUint8AndWrongTFatal) {
     const Shape shape{20, 20};
     auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<uint8_t>(shape.volume());
     auto src_spec = CMAKE_UNIQUE_NAMESPACE::make_rm_spec(shape, DataType::UINT8);
     auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::UINT8, Tile({16, 16}));
 
     auto source = HostTensor::from_vector<uint8_t>(data, src_spec);
-    auto result = host_tensor_to_tensor_spec_with_pad_value<uint8_t>(source, dest_spec, /*pad_value=*/uint8_t{7});
+    auto result = to_tensor_spec<uint8_t>(source, dest_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_THAT(result.to_vector<uint8_t>(), Pointwise(Eq(), data));
-    EXPECT_EQ(host_buffer::get_as<uint8_t>(result).back(), 7);
 
     // Wrong T vs working encode dtype (source UINT8).
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 0.f));
+    EXPECT_ANY_THROW(to_tensor_spec<float>(source, dest_spec));
 }
 
-TEST(HostTensorToTensorSpec, TypedPadInt8AndWrongTFatal) {
+TEST(HostTensorToTensorSpec, TypedInt8AndWrongTFatal) {
     const Shape shape{20, 20};
     auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<int8_t>(shape.volume());
 
@@ -577,64 +572,12 @@ TEST(HostTensorToTensorSpec, TypedPadInt8AndWrongTFatal) {
     auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::INT8, Tile({16, 16}));
 
     auto source = HostTensor::from_vector<int8_t>(data, src_spec);
-    auto result = host_tensor_to_tensor_spec_with_pad_value<int8_t>(source, dest_spec, /*pad_value=*/int8_t{-2});
+    auto result = to_tensor_spec<int8_t>(source, dest_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_THAT(result.to_vector<int8_t>(), Pointwise(Eq(), data));
-    EXPECT_EQ(host_buffer::get_as<int8_t>(result).back(), static_cast<int8_t>(-2));
 
     // Wrong T vs working encode dtype (source INT8).
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 0.f));
-}
-
-TEST(HostTensorToTensorSpec, FloatPadToInt8DestRejectsOor) {
-    const Shape shape{20, 20};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    for (float& i : data) {
-        i = static_cast<float>(static_cast<int8_t>(static_cast<int>(i)));
-    }
-    auto src_spec = CMAKE_UNIQUE_NAMESPACE::make_rm_spec(shape, DataType::FLOAT32);
-    auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::INT8, Tile({16, 16}));
-    auto source = HostTensor::from_vector<float>(data, src_spec);
-
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, -129.f));
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 128.f));
-
-    auto ok = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, -2.f);
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(ok.tensor_spec(), dest_spec));
-    EXPECT_EQ(ok.dtype(), DataType::INT8);
-    EXPECT_EQ(ok.layout(), Layout::TILE);
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(ok);
-    EXPECT_EQ(host_buffer::get_as<int8_t>(ok).back(), static_cast<int8_t>(-2));
-}
-
-TEST(HostTensorToTensorSpec, FloatPadToIntegralDestRejectsNanInfOor) {
-    const Shape shape{20, 20};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    auto src_spec = CMAKE_UNIQUE_NAMESPACE::make_rm_spec(shape, DataType::FLOAT32);
-    auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::UINT8, Tile({16, 16}));
-    auto source = HostTensor::from_vector<float>(data, src_spec);
-
-    EXPECT_ANY_THROW(
-        host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, std::numeric_limits<float>::quiet_NaN()));
-    EXPECT_ANY_THROW(
-        host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, std::numeric_limits<float>::infinity()));
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, -1.f));
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 256.f));
-
-    auto ok = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 7.f);
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(ok.tensor_spec(), dest_spec));
-    EXPECT_EQ(ok.dtype(), DataType::UINT8);
-    EXPECT_EQ(ok.layout(), Layout::TILE);
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(ok);
-
-    auto logical = ok.to_vector<uint8_t>();
-    ASSERT_EQ(logical.size(), data.size());
-    for (size_t i = 0; i < data.size(); ++i) {
-        EXPECT_EQ(logical[i], static_cast<uint8_t>(data[i]));
-    }
-
-    // Physical shape is 32x32 TILE; trailing pad element should be 7.
-    EXPECT_EQ(host_buffer::get_as<uint8_t>(ok).back(), 7);
+    EXPECT_ANY_THROW(to_tensor_spec<float>(source, dest_spec));
 }
 
 TEST(HostTensorToTensorSpec, EqualPaddedDifferentPackingRoundTrip) {
@@ -654,39 +597,16 @@ TEST(HostTensorToTensorSpec, EqualPaddedDifferentPackingRoundTrip) {
     EXPECT_TRUE(rm_spec.logical_2d_shape() != rm_spec.physical_shape());
     EXPECT_TRUE(tile_spec.logical_2d_shape() != tile_spec.physical_shape());
 
-    auto source = host_tensor_from_vector_with_pad_value<float>(data, rm_spec, /*pad_value=*/3.f);
-    auto tiled = host_tensor_to_tensor_spec_with_pad_value<float>(source, tile_spec, /*pad_value=*/5.f);
+    auto source = HostTensor::from_vector<float>(data, rm_spec);
+    auto tiled = to_tensor_spec<float>(source, tile_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(tiled.tensor_spec(), tile_spec));
     EXPECT_THAT(tiled.to_vector<float>(), Pointwise(Eq(), data));
-    EXPECT_EQ(host_buffer::get_as<float>(tiled).back(), 5.f);
     CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(tiled);
 
-    auto back = host_tensor_to_tensor_spec_with_pad_value<float>(tiled, rm_spec, /*pad_value=*/9.f);
+    auto back = to_tensor_spec<float>(tiled, rm_spec);
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(back.tensor_spec(), rm_spec));
     EXPECT_THAT(back.to_vector<float>(), Pointwise(Eq(), data));
-    // RM layout, shape 20x20, physical 32x32. Index (31, 31) is 31 * 32 + 31.
-    EXPECT_EQ(host_buffer::get_as<float>(back)[31 * 32 + 31], 9.f);
     CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(back);
-}
-
-TEST(HostTensorToTensorSpec, TypedIntegralPadBoundaries) {
-    const Shape shape{20, 20};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<uint32_t>(shape.volume());
-    auto src_spec = CMAKE_UNIQUE_NAMESPACE::make_rm_spec(shape, DataType::UINT32);
-    auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, DataType::UINT32, Tile({16, 16}));
-    auto source = HostTensor::from_vector<uint32_t>(data, src_spec);
-
-    auto min_pad = std::numeric_limits<uint32_t>::lowest();
-    auto result_min = host_tensor_to_tensor_spec_with_pad_value<uint32_t>(source, dest_spec, min_pad);
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result_min.tensor_spec(), dest_spec));
-    EXPECT_EQ(host_buffer::get_as<uint32_t>(result_min).back(), min_pad);
-    EXPECT_THAT(result_min.to_vector<uint32_t>(), Pointwise(Eq(), data));
-
-    auto max_pad = std::numeric_limits<uint32_t>::max();
-    auto result_max = host_tensor_to_tensor_spec_with_pad_value<uint32_t>(source, dest_spec, max_pad);
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result_max.tensor_spec(), dest_spec));
-    EXPECT_EQ(host_buffer::get_as<uint32_t>(result_max).back(), max_pad);
-    EXPECT_THAT(result_max.to_vector<uint32_t>(), Pointwise(Eq(), data));
 }
 
 TEST(HostTensorToTensorSpec, Rank0Unsupported) {
@@ -720,7 +640,7 @@ TEST(HostTensorToTensorSpec, ExactMatchBfpWrongTFatal) {
     auto source = HostTensor::from_vector<float>(data, spec);
 
     // Exact match but wrong T (not float) should still fatal.
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<bfloat16>(source, spec, bfloat16(0.f)));
+    EXPECT_ANY_THROW(to_tensor_spec<bfloat16>(source, spec));
 }
 
 TEST(HostTensorToTensorSpec, OversizedBufferThrows) {
@@ -776,7 +696,10 @@ TEST_P(HostTensorToTensorSpecMx, MxTileToFloat32RowMajorValueCheck) {
     const auto tile = Tile({16, 16});
     const auto& [packed, unpacked_golden] = CMAKE_UNIQUE_NAMESPACE::generate_mx_dataset(dtype, shape, tile);
 
-    auto src_spec = TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto src_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto dest_spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
     auto source = CMAKE_UNIQUE_NAMESPACE::make_host_tensor(packed, src_spec);
 
@@ -801,12 +724,17 @@ TEST_P(HostTensorToTensorSpecMx, RowMajorToMxChangesLayoutAndPreservesTile) {
     auto alignment = Alignment({32, 32});
     auto tile = Tile({16, 16});
 
-    auto src_spec =
-        TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config, alignment));
-    auto dest_spec = TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto src_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config, alignment));
+    auto dest_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = HostTensor::from_vector<float>(data, src_spec);
 
-    auto result = host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, /*pad_value=*/0.f);
+    auto result = to_tensor_spec<float>(source, dest_spec);
 
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), dest_spec));
     EXPECT_EQ(result.layout(), Layout::TILE);
@@ -831,8 +759,8 @@ TEST_P(HostTensorToTensorSpecMx, MxStagingRequiresFloatPad) {
     auto dest_spec = CMAKE_UNIQUE_NAMESPACE::make_tile_spec(shape, GetParam(), Tile({16, 16}));
 
     auto source = HostTensor::from_vector<float>(data, src_spec);
-    EXPECT_ANY_THROW(host_tensor_to_tensor_spec_with_pad_value<bfloat16>(source, dest_spec, bfloat16(0.f)));
-    EXPECT_NO_THROW(host_tensor_to_tensor_spec_with_pad_value<float>(source, dest_spec, 0.f));
+    EXPECT_ANY_THROW(to_tensor_spec<bfloat16>(source, dest_spec));
+    EXPECT_NO_THROW(to_tensor_spec<float>(source, dest_spec));
 }
 
 INSTANTIATE_TEST_SUITE_P(

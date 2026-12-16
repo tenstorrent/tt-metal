@@ -7,7 +7,7 @@
 #include <fmt/base.h>
 #include <cstdint>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <algorithm>
 #include <cstring>
 #include <exception>

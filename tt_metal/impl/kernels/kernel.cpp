@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <internal/kernel_build_options.hpp>
+#include "impl/kernels/kernel_types.hpp"
+#include "impl/kernels/kernel_build_options.hpp"
 #include <enchantum/enchantum.hpp>
 #include <algorithm>
 #include <cstring>
@@ -123,12 +123,12 @@ void validate_rvv_opt_in(const JitBuildSettings& kernel, bool any_processor_supp
         kernel.get_full_kernel_name());
 }
 
-BuildEnvManager& build_env_manager_for(const IDevice& device) {
-    return MetalContext::instance(extract_context_id(&device)).build_env_manager();
+BuildEnvManager& build_env_manager_for(const Device& device) {
+    return MetalContext::instance(device.get_context_id()).build_env_manager();
 }
 
-const DeviceBuildEnv& device_build_env_for(const IDevice& device) {
-    return build_env_manager_for(device).get_device_build_env(device.build_id());
+const DeviceBuildEnv& device_build_env_for(const Device& device) {
+    return build_env_manager_for(device).get_device_build_env(device.id());
 }
 }  // namespace
 
@@ -222,7 +222,7 @@ void Kernel::register_kernel_with_watcher() {
     }
 }
 
-void Kernel::register_kernel_elf_paths_with_watcher(IDevice& device, const std::string& binary_root) const {
+void Kernel::register_kernel_elf_paths_with_watcher(const Device& device, const std::string& binary_root) const {
     // Skip if watcher server not available (e.g. mock or emulated targets)
     auto& watcher = MetalContext::instance(this->get_context_id()).watcher_server();
     if (!watcher) {
@@ -450,17 +450,6 @@ void Kernel::process_tensor_binding_sequences(
     }
 }
 
-////////////////////////////////////////////////////////////
-// Blaze-only experimental named args
-// Removal is tracked by issue #50953
-void Kernel::process_named_runtime_args(const std::function<void(const NamedRuntimeArgNamespaces&)> callback) const {
-    callback(this->named_runtime_arg_namespaces());
-}
-
-void Kernel::process_named_ct_arg_namespaces(const std::function<void(const NamedCTArgNamespaces&)> callback) const {
-    callback(this->named_ct_arg_namespaces());
-}
-////////////////////////////////////////////////////////////
 
 void Kernel::process_include_paths(const std::function<void(const std::string& path)>& callback) const {
     // For FILE_PATH kernels, add the kernel source directory to the include path.
@@ -482,7 +471,7 @@ void Kernel::set_compiler_include_paths(const std::vector<std::filesystem::path>
     }
 }
 
-bool Kernel::binaries_exist_on_disk(const IDevice* device, const std::string& binary_root) const {
+bool Kernel::binaries_exist_on_disk(const Device* device, const std::string& binary_root) const {
     TT_ASSERT(this->expected_num_binaries() > 0, "Kernel {} expected at least one binary", this->name());
     const uint32_t core_type = MetalContext::instance(this->get_context_id())
                                    .hal()
@@ -491,7 +480,7 @@ bool Kernel::binaries_exist_on_disk(const IDevice* device, const std::string& bi
     BuildEnvManager& build_env_manager = build_env_manager_for(*device);
     for (int i = 0; i < this->expected_num_binaries(); ++i) {
         auto elf_path = build_env_manager.get_kernel_binary_path(
-            device->build_id(),
+            device->id(),
             core_type,
             processor_class,
             this->get_kernel_processor_type(i),
@@ -505,7 +494,7 @@ bool Kernel::binaries_exist_on_disk(const IDevice* device, const std::string& bi
     return true;
 }
 
-std::vector<std::string> Kernel::file_paths(const IDevice& device, const std::string& binary_root) const {
+std::vector<std::string> Kernel::file_paths(const Device& device, const std::string& binary_root) const {
     std::vector<std::string> file_paths;
     file_paths.reserve(this->expected_num_binaries());
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
@@ -514,7 +503,7 @@ std::vector<std::string> Kernel::file_paths(const IDevice& device, const std::st
     BuildEnvManager& build_env_manager = build_env_manager_for(device);
     for (int i = 0; i < this->expected_num_binaries(); i++) {
         file_paths.push_back(build_env_manager.get_kernel_binary_path(
-            device.build_id(),
+            device.id(),
             core_type,
             processor_class,
             this->get_kernel_processor_type(i),
@@ -524,19 +513,15 @@ std::vector<std::string> Kernel::file_paths(const IDevice& device, const std::st
     return file_paths;
 }
 
-void Kernel::set_precompiled_config(experimental::PrecompiledKernelConfig config) {
-    precompiled_config_ = std::move(config);
-}
-
-ll_api::BufRwInfo Kernel::query_buf_rw(const IDevice& device) const {
+ll_api::BufRwInfo Kernel::query_buf_rw(const Device& device) const {
     ll_api::BufRwInfo info;
-    auto& context = MetalContext::instance(extract_context_id(&device));
+    auto& context = MetalContext::instance(device.get_context_id());
     const auto& hal = context.hal();
     BuildEnvManager& build_env_manager = context.build_env_manager();
     const uint32_t core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t processor_class = enchantum::to_underlying(this->get_kernel_processor_class());
     const std::string binary_root =
-        build_env_manager.get_device_build_env(device.build_id()).build_env.get_out_kernel_root_path();
+        build_env_manager.get_device_build_env(device.id()).build_env.get_out_kernel_root_path();
     // Resolve each binary's (path, load_type) exactly as read_binaries did when the loader loaded it, so
     // llrt::get_binary_metadata is a cache read against the same entry -- no ELF handling here. Records come
     // mostly from data-movement binaries; a compute kernel's TRISC binaries carry them only where it holds a
@@ -546,7 +531,7 @@ ll_api::BufRwInfo Kernel::query_buf_rw(const IDevice& device) const {
         const uint32_t processor_type = this->get_kernel_processor_type(i);
         const auto load_type = hal.get_jit_build_config(core_type, processor_class, processor_type).memory_load;
         const std::string path = build_env_manager.get_kernel_binary_path(
-            device.build_id(), core_type, processor_class, processor_type, binary_root, this->kernel_full_name_);
+            device.id(), core_type, processor_class, processor_type, binary_root, this->kernel_full_name_);
         const ll_api::BinaryMetadata& md = llrt::get_binary_metadata(path, load_type);
         info.reads.insert(md.buf_rw.reads.begin(), md.buf_rw.reads.end());
         info.writes.insert(md.buf_rw.writes.begin(), md.buf_rw.writes.end());
@@ -555,7 +540,7 @@ ll_api::BufRwInfo Kernel::query_buf_rw(const IDevice& device) const {
     return info;
 }
 
-ResolvedBufRw Kernel::resolve_buf_rw(const IDevice& device, const detail::ProgramImpl& program) {
+ResolvedBufRw Kernel::resolve_buf_rw(const Device& device, const detail::ProgramImpl& program) {
     const ll_api::BufRwInfo raw = this->query_buf_rw(device);
     ResolvedBufRw out;
     out.opaque = raw.opaque;
@@ -614,7 +599,7 @@ ResolvedBufRw Kernel::resolve_buf_rw(const IDevice& device, const detail::Progra
 }
 
 std::vector<std::string> Kernel::elf_paths_by_processor_index(
-    const IDevice& device, const std::string& binary_root) const {
+    const Device& device, const std::string& binary_root) const {
     const auto paths = this->file_paths(device, binary_root);
     std::vector<std::string> elf_paths;
     for (int binary_index = 0; binary_index < this->expected_num_binaries(); ++binary_index) {
@@ -901,36 +886,6 @@ uint64_t Kernel::compute_hash() const {
         hasher.update(static_cast<uint64_t>(values.size()));
         hasher.update(values.begin(), values.end());
     }
-    ////////////////////////////////////////////////////////////
-    // Blaze-only experimental named args
-    // Removal is tracked by issue #50953
-    // Hash the Blaze named-arg SCHEMA baked into named_args_generated.h. Without this, two
-    // kernels sharing source but differing only in their named args would collide in the cache.
-    //  - RT namespaces: ns/field/index/length/dispatch (the emitted Arg/ArrayArg descriptors).
-    //    RT VALUES are runtime data (written per enqueue) and are NOT part of the build.
-    //  - CT namespaces: ns/field/value (emitted as `constexpr uint32_t field = value`).
-    // std::map iterates in sorted key order; sizes are hashed first to avoid ["a","b"] vs ["ab"].
-    hasher.update(static_cast<uint64_t>(this->named_runtime_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_runtime_arg_namespaces_) {
-        hasher.update(ns);
-        hasher.update(static_cast<uint64_t>(entries.size()));
-        for (const auto& entry : entries) {
-            hasher.update(entry.field);
-            hasher.update(static_cast<uint64_t>(entry.index));
-            hasher.update(static_cast<uint64_t>(entry.length));
-            hasher.update(static_cast<uint64_t>(entry.dispatch));
-        }
-    }
-    hasher.update(static_cast<uint64_t>(this->named_ct_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_ct_arg_namespaces_) {
-        hasher.update(ns);
-        hasher.update(static_cast<uint64_t>(entries.size()));
-        for (const auto& [field, value] : entries) {
-            hasher.update(field);
-            hasher.update(static_cast<uint64_t>(value));
-        }
-    }
-    ////////////////////////////////////////////////////////////
     hasher.update(this->kernel_src_.source_);
     hasher.update(this->compile_time_args_.begin(), this->compile_time_args_.end());
     // Prefix length baked into kernel_args_generated.h (array size / accessor bounds).
@@ -994,8 +949,6 @@ RuntimeArgsData& Kernel::runtime_args_data(const CoreCoord& logical_core) {
 }
 
 std::vector<std::vector<std::vector<uint32_t>>>& Kernel::runtime_args() { return this->core_to_runtime_args_; }
-
-std::vector<std::vector<RuntimeArgsData>>& Kernel::runtime_args_data() { return this->core_to_runtime_args_data_; }
 
 std::vector<uint32_t>& Kernel::common_runtime_args() { return this->common_runtime_args_; }
 
@@ -1234,45 +1187,7 @@ void Kernel::set_common_runtime_args_count(uint32_t count) {
 
 bool Kernel::is_idle_eth() const { return this->programmable_core_type_ == HalProgrammableCoreType::IDLE_ETH; }
 
-detail::KernelMeta Kernel::meta(IDevice* device) const {
-    static constexpr std::string_view inline_source_string = "Inline source";
-    detail::KernelMeta result{
-        .name = this->kernel_full_name_,
-        .source = this->kernel_src_.source_type_ == KernelSource::SourceType::SOURCE_CODE
-                      ? inline_source_string
-                      : std::string_view{this->kernel_src_.source_},
-        .processor_class = get_kernel_processor_class(),
-        .programmable_core_type = get_kernel_programmable_core_type(),
-    };
-
-    const auto& kernel_config = config();
-    if (const auto* compute_config = std::get_if<ComputeConfig>(&kernel_config)) {
-        result.math_fidelity = compute_config->math_fidelity;
-    } else if (
-        const auto* quasar_compute_config = std::get_if<experimental::quasar::QuasarComputeConfig>(&kernel_config)) {
-        result.math_fidelity = quasar_compute_config->math_fidelity;
-    }
-
-    if (device != nullptr) {
-        result.binary_meta.reserve(this->expected_num_binaries());
-        for (int i = 0; i < this->expected_num_binaries(); i++) {
-            result.binary_meta.push_back({
-                .processor_type = this->get_kernel_processor_type(i),
-                .packed_size = this->get_binary_packed_size(device, i),
-            });
-        }
-    }
-
-    return result;
-}
-
-uint32_t Kernel::get_binary_packed_size(IDevice* device, int index) const {
-    // In testing situations we can query the size w/o a binary
-    auto iter = binaries_.find(device_build_env_for(*device).build_key());
-    return iter != this->binaries_.end() ? iter->second[index]->get_packed_size() : 0;
-}
-
-uint32_t Kernel::get_binary_text_size(IDevice* device, int index) const {
+uint32_t Kernel::get_binary_text_size(const Device* device, int index) const {
     // In testing situations we can query the size w/o a binary
     auto iter = binaries_.find(device_build_env_for(*device).build_key());
     return iter != this->binaries_.end() ? iter->second[index]->get_text_size() : 0;
@@ -1287,7 +1202,7 @@ void ComputeKernel::set_build_options(JitBuildOptions& build_options) const {
     build_options.bfp8_pack_precise = this->config_.bfp8_pack_precise;
 }
 
-void DataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
+void DataMovementKernel::generate_binaries(const Device* device, JitBuildOptions& /*build_options*/) const {
     jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                     .hal()
@@ -1296,11 +1211,11 @@ void DataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions& /*b
     int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->config_.processor);
     jit_build(
         build_env_manager_for(*device).get_kernel_build_state(
-            device->build_id(), tensix_core_type, dm_class_idx, riscv_id),
+            device->id(), tensix_core_type, dm_class_idx, riscv_id),
         this);
 }
 
-void EthernetKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
+void EthernetKernel::generate_binaries(const Device* device, JitBuildOptions& /*build_options*/) const {
     jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     uint32_t erisc_core_type = MetalContext::instance(this->get_context_id())
                                    .hal()
@@ -1309,29 +1224,29 @@ void EthernetKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build
     int erisc_id = enchantum::to_underlying(this->config_.processor);
     jit_build(
         build_env_manager_for(*device).get_kernel_build_state(
-            device->build_id(), erisc_core_type, dm_class_idx, erisc_id),
+            device->id(), erisc_core_type, dm_class_idx, erisc_id),
         this);
 }
 
-void DramKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
+void DramKernel::generate_binaries(const Device* device, JitBuildOptions& /*build_options*/) const {
     jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     uint32_t dram_core_type = MetalContext::instance(this->get_context_id())
                                   .hal()
                                   .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
     jit_build(
-        build_env_manager_for(*device).get_kernel_build_state(device->build_id(), dram_core_type, dm_class_idx, 0),
+        build_env_manager_for(*device).get_kernel_build_state(device->id(), dram_core_type, dm_class_idx, 0),
         this);
 }
 
-void ComputeKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
+void ComputeKernel::generate_binaries(const Device* device, JitBuildOptions& /*build_options*/) const {
     jit_build_genfiles_triscs_src(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
     const auto core_type = this->get_kernel_programmable_core_type();
     uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);
     uint32_t compute_class_idx = enchantum::to_underlying(HalProcessorClassType::COMPUTE);
     auto build_states =
-        build_env_manager_for(*device).get_kernel_build_states(device->build_id(), tensix_core_type, compute_class_idx);
+        build_env_manager_for(*device).get_kernel_build_states(device->id(), tensix_core_type, compute_class_idx);
     validate_rvv_opt_in(
         *this, std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(build_states.size())), [&](uint32_t id) {
             return hal.get_supports_rvv(core_type, HalProcessorClassType::COMPUTE, id);
@@ -1350,7 +1265,7 @@ void Kernel::set_binaries(uint64_t build_key, std::vector<const ll_api::memory*>
     }
 }
 
-void DataMovementKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void DataMovementKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     std::vector<const ll_api::memory*> binaries;
 
@@ -1366,7 +1281,7 @@ void DataMovementKernel::read_binaries(IDevice* device, const std::string& binar
                          .get_jit_build_config(tensix_core_type, dm_class_idx, riscv_id)
                          .memory_load;
     const auto binary_path = build_env_manager_for(*device).get_kernel_binary_path(
-        device->build_id(), tensix_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
+        device->id(), tensix_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
     const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
     binaries.push_back(&binary_mem);
     [[maybe_unused]] uint32_t binary_size = binary_mem.get_packed_size();
@@ -1374,7 +1289,7 @@ void DataMovementKernel::read_binaries(IDevice* device, const std::string& binar
     this->set_binaries(device_build_env_for(*device).build_key(), std::move(binaries));
 }
 
-void DramKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void DramKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     std::vector<const ll_api::memory*> binaries;
     uint32_t dram_core_type = MetalContext::instance(this->get_context_id())
@@ -1386,14 +1301,14 @@ void DramKernel::read_binaries(IDevice* device, const std::string& binary_root) 
                          .get_jit_build_config(dram_core_type, k_DmClassIndex, 0)
                          .memory_load;
     const auto binary_path = build_env_manager_for(*device).get_kernel_binary_path(
-        device->build_id(), dram_core_type, k_DmClassIndex, 0, binary_root, this->kernel_full_name_);
+        device->id(), dram_core_type, k_DmClassIndex, 0, binary_root, this->kernel_full_name_);
     const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
     binaries.push_back(&binary_mem);
     log_debug(LogLoader, "DRISC=0, name={}, size={} (bytes)", this->name(), binary_mem.get_packed_size());
     this->set_binaries(device_build_env_for(*device).build_key(), std::move(binaries));
 }
 
-void EthernetKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void EthernetKernel::read_binaries(const Device* device, const std::string& binary_root) {
     // untested
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     std::vector<const ll_api::memory*> binaries;
@@ -1408,7 +1323,7 @@ void EthernetKernel::read_binaries(IDevice* device, const std::string& binary_ro
                          .get_jit_build_config(erisc_core_type, k_EthDmClassIndex, erisc_id)
                          .memory_load;
     const auto binary_path = build_env_manager_for(*device).get_kernel_binary_path(
-        device->build_id(), erisc_core_type, k_EthDmClassIndex, erisc_id, binary_root, this->kernel_full_name_);
+        device->id(), erisc_core_type, k_EthDmClassIndex, erisc_id, binary_root, this->kernel_full_name_);
     const ll_api::memory& binary_mem =
         llrt::get_risc_binary(binary_path, load_type, [this](ll_api::memory& binary_mem) {
             if (tt::tt_metal::MetalContext::instance(this->get_context_id()).rtoptions().get_erisc_iram_enabled() &&
@@ -1433,7 +1348,7 @@ void EthernetKernel::read_binaries(IDevice* device, const std::string& binary_ro
     this->set_binaries(device_build_env_for(*device).build_key(), std::move(binaries));
 }
 
-void ComputeKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void ComputeKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     constexpr int num_trisc_binaries = 3;
     std::vector<const ll_api::memory*> binaries;
@@ -1449,7 +1364,7 @@ void ComputeKernel::read_binaries(IDevice* device, const std::string& binary_roo
                              .get_jit_build_config(tensix_core_type, compute_class_idx, trisc_id)
                              .memory_load;
         const auto binary_path = build_env_manager.get_kernel_binary_path(
-            device->build_id(), tensix_core_type, compute_class_idx, trisc_id, binary_root, this->kernel_full_name_);
+            device->id(), tensix_core_type, compute_class_idx, trisc_id, binary_root, this->kernel_full_name_);
         const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
         binaries.push_back(&binary_mem);
     }
@@ -1457,11 +1372,11 @@ void ComputeKernel::read_binaries(IDevice* device, const std::string& binary_roo
 }
 
 bool DataMovementKernel::configure(
-    IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
+    const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
     if (not is_on_logical_core(logical_core)) {
         TT_THROW("Cannot configure kernel because it is not on core {}", logical_core.str());
     }
-    auto& env = MetalEnvAccessor(MetalContext::instance(extract_context_id(device)).get_env()).impl();
+    auto& env = MetalEnvAccessor(MetalContext::instance(device->get_context_id()).get_env()).impl();
     auto device_id = device->id();
     auto worker_core = device->worker_core_from_logical_core(logical_core);
     const ll_api::memory& binary_mem = *this->binaries(device_build_env_for(*device).build_key())[0];
@@ -1472,7 +1387,7 @@ bool DataMovementKernel::configure(
 }
 
 bool EthernetKernel::configure(
-    IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
+    const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
     auto& context = MetalContext::instance(this->get_context_id());
     auto& env = MetalEnvAccessor(context.get_env()).impl();
     const auto& hal = context.hal();
@@ -1498,7 +1413,7 @@ bool EthernetKernel::configure(
 }
 
 bool DramKernel::configure(
-    IDevice* device,
+    const Device* device,
     const CoreCoord& logical_core,
     [[maybe_unused]] uint32_t base_address,
     [[maybe_unused]] const uint32_t offsets[]) const {
@@ -1521,7 +1436,7 @@ uint32_t experimental::quasar::DispatchEngineKernel::get_kernel_processor_type(i
     return enchantum::to_underlying(this->dm_processors_[0]);
 }
 
-void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
+void experimental::quasar::DispatchEngineKernel::generate_binaries(const Device* device, JitBuildOptions&) const {
     jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     const uint32_t dispatch_core_type =
         MetalContext::instance(this->get_context_id())
@@ -1531,11 +1446,11 @@ void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* devi
     const int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[0]);
     jit_build(
         build_env_manager_for(*device).get_kernel_build_state(
-            device->build_id(), dispatch_core_type, dm_class_idx, riscv_id),
+            device->id(), dispatch_core_type, dm_class_idx, riscv_id),
         this);
 }
 
-void experimental::quasar::DispatchEngineKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void experimental::quasar::DispatchEngineKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     const uint32_t dispatch_core_type =
         MetalContext::instance(this->get_context_id())
@@ -1548,7 +1463,7 @@ void experimental::quasar::DispatchEngineKernel::read_binaries(IDevice* device, 
                          .get_jit_build_config(dispatch_core_type, dm_class_idx, riscv_id)
                          .memory_load;
     const auto binary_path = build_env_manager_for(*device).get_kernel_binary_path(
-        device->build_id(), dispatch_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
+        device->id(), dispatch_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
     const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
     std::vector<const ll_api::memory*> binaries = {&binary_mem};
     this->set_binaries(device_build_env_for(*device).build_key(), std::move(binaries));
@@ -1562,7 +1477,7 @@ void experimental::quasar::DispatchEngineKernel::process_defines(
 }
 
 bool experimental::quasar::DispatchEngineKernel::configure(
-    IDevice* device,
+    const Device* device,
     const CoreCoord& logical_core,
     [[maybe_unused]] uint32_t base_address,
     [[maybe_unused]] const uint32_t offsets[]) const {
@@ -1597,12 +1512,12 @@ std::string experimental::quasar::DispatchEngineKernel::config_hash() const {
 uint8_t experimental::quasar::DispatchEngineKernel::expected_num_binaries() const { return 1; }
 
 bool ComputeKernel::configure(
-    IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
+    const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
     bool pass = true;
     if (not is_on_logical_core(logical_core)) {
         TT_THROW("Cannot configure kernel because it is not on core {}", logical_core.str());
     }
-    auto& context = MetalContext::instance(extract_context_id(device));
+    auto& context = MetalContext::instance(device->get_context_id());
     auto& env = MetalEnvAccessor(context.get_env()).impl();
     auto device_id = device->id();
     auto worker_core = device->worker_core_from_logical_core(logical_core);
@@ -1670,7 +1585,7 @@ std::vector<uint32_t> QuasarDataMovementKernel::get_processor_indices_for_binary
     return indices;
 }
 
-void QuasarDataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
+void QuasarDataMovementKernel::generate_binaries(const Device* device, JitBuildOptions&) const {
     jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     const uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                           .hal()
@@ -1684,18 +1599,18 @@ void QuasarDataMovementKernel::generate_binaries(IDevice* device, JitBuildOption
         for (const auto& proc : this->dm_processors_) {
             int id = static_cast<std::underlying_type_t<DataMovementProcessor>>(proc);
             targets.push_back(
-                &build_env_manager.get_kernel_build_state(device->build_id(), tensix_core_type, dm_class_idx, id));
+                &build_env_manager.get_kernel_build_state(device->id(), tensix_core_type, dm_class_idx, id));
         }
         jit_build_for_processors(targets, this);
     } else {
         const int canonical_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[0]);
         const JitBuildState& build_state =
-            build_env_manager.get_kernel_build_state(device->build_id(), tensix_core_type, dm_class_idx, canonical_id);
+            build_env_manager.get_kernel_build_state(device->id(), tensix_core_type, dm_class_idx, canonical_id);
         jit_build(build_state, this);
     }
 }
 
-void QuasarDataMovementKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void QuasarDataMovementKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     std::vector<const ll_api::memory*> binaries;
     binaries.reserve(this->dm_processors_.size());
@@ -1712,7 +1627,7 @@ void QuasarDataMovementKernel::read_binaries(IDevice* device, const std::string&
                                  .get_jit_build_config(tensix_core_type, dm_class_idx, riscv_id)
                                  .memory_load;
             const auto binary_path = build_env_manager.get_kernel_binary_path(
-                device->build_id(), tensix_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
+                device->id(), tensix_core_type, dm_class_idx, riscv_id, binary_root, this->kernel_full_name_);
             const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
             binaries.push_back(&binary_mem);
         }
@@ -1723,11 +1638,11 @@ void QuasarDataMovementKernel::read_binaries(IDevice* device, const std::string&
                              .get_jit_build_config(tensix_core_type, dm_class_idx, canonical_id)
                              .memory_load;
         const auto binary_path = build_env_manager.get_kernel_binary_path(
-            device->build_id(), tensix_core_type, dm_class_idx, canonical_id, binary_root, this->kernel_full_name_);
+            device->id(), tensix_core_type, dm_class_idx, canonical_id, binary_root, this->kernel_full_name_);
         const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
         binaries.push_back(&binary_mem);
     }
-    this->set_binaries(build_env_manager.get_device_build_env(device->build_id()).build_key(), std::move(binaries));
+    this->set_binaries(build_env_manager.get_device_build_env(device->id()).build_key(), std::move(binaries));
 }
 
 void QuasarDataMovementKernel::process_defines(
@@ -1741,10 +1656,10 @@ void QuasarDataMovementKernel::process_defines(
 }
 
 bool QuasarDataMovementKernel::configure(
-    IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
+    const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
     TT_FATAL(
         is_on_logical_core(logical_core), "Cannot configure kernel because it is not on core {}", logical_core.str());
-    auto& env = MetalEnvAccessor(MetalContext::instance(extract_context_id(device)).get_env()).impl();
+    auto& env = MetalEnvAccessor(MetalContext::instance(device->get_context_id()).get_env()).impl();
     const ChipId device_id = device->id();
     const CoreCoord worker_core = device->worker_core_from_logical_core(logical_core);
     const std::vector<const ll_api::memory*>& binaries = this->binaries(device_build_env_for(*device).build_key());
@@ -1805,7 +1720,7 @@ std::vector<uint32_t> QuasarComputeKernel::get_processor_indices_for_binary(int 
     return indices;
 }
 
-void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
+void QuasarComputeKernel::generate_binaries(const Device* device, JitBuildOptions&) const {
     jit_build_genfiles_triscs_src(device_build_env_for(*device).build_env, *this, this->kernel_src_);
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
     const auto core_type = this->get_kernel_programmable_core_type();
@@ -1819,7 +1734,7 @@ void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) c
     for (const auto& group : this->trisc_binary_groups_) {
         const int processor_id = static_cast<int>(enchantum::to_underlying(group[0]));
         build_states.push_back(&build_env_manager.get_kernel_build_state(
-            device->build_id(), tensix_core_type, compute_class_idx, processor_id));
+            device->id(), tensix_core_type, compute_class_idx, processor_id));
     }
     validate_rvv_opt_in(*this, std::ranges::any_of(this->trisc_binary_groups_, [&](const auto& group) {
         return hal.get_supports_rvv(core_type, HalProcessorClassType::COMPUTE, enchantum::to_underlying(group[0]));
@@ -1829,7 +1744,7 @@ void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) c
     }
 }
 
-void QuasarComputeKernel::read_binaries(IDevice* device, const std::string& binary_root) {
+void QuasarComputeKernel::read_binaries(const Device* device, const std::string& binary_root) {
     TT_ASSERT(this->binaries_exist_on_disk(device, binary_root));
     std::vector<const ll_api::memory*> binaries;
     binaries.reserve(this->trisc_binary_groups_.size());
@@ -1846,7 +1761,7 @@ void QuasarComputeKernel::read_binaries(IDevice* device, const std::string& bina
                              .get_jit_build_config(tensix_core_type, compute_class_idx, processor_id)
                              .memory_load;
         const auto binary_path = build_env_manager.get_kernel_binary_path(
-            device->build_id(),
+            device->id(),
             tensix_core_type,
             compute_class_idx,
             processor_id,
@@ -1855,7 +1770,7 @@ void QuasarComputeKernel::read_binaries(IDevice* device, const std::string& bina
         const ll_api::memory& binary_mem = llrt::get_risc_binary(binary_path, load_type);
         binaries.push_back(&binary_mem);
     }
-    this->set_binaries(build_env_manager.get_device_build_env(device->build_id()).build_key(), std::move(binaries));
+    this->set_binaries(build_env_manager.get_device_build_env(device->id()).build_key(), std::move(binaries));
 }
 
 void QuasarComputeKernel::process_defines(
@@ -1868,10 +1783,10 @@ void QuasarComputeKernel::process_defines(
 }
 
 bool QuasarComputeKernel::configure(
-    IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
+    const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const {
     TT_FATAL(
         is_on_logical_core(logical_core), "Cannot configure kernel because it is not on core {}", logical_core.str());
-    auto& context = MetalContext::instance(extract_context_id(device));
+    auto& context = MetalContext::instance(device->get_context_id());
     auto& env = MetalEnvAccessor(context.get_env()).impl();
     const ChipId device_id = device->id();
     const CoreCoord worker_core = device->worker_core_from_logical_core(logical_core);

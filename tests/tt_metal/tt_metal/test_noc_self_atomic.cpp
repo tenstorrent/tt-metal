@@ -13,11 +13,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
@@ -67,7 +65,6 @@ protected:
     // `sem_addr`.
     void run_single_node(const std::string& kernel_src, uint32_t sem_addr) {
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -125,7 +122,7 @@ protected:
             .kernels = kernel_specs,
             .work_units = {main_wu},
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
         program.set_program_run_args(params);
 
         workload.add_program(device_range, std::move(program));
@@ -148,7 +145,6 @@ protected:
     // Launch the single-thread cache-line-width check on a core.
     void run_cacheline_probe(uint32_t base_addr, uint32_t report_addr, uint32_t residency_addr) {
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -166,7 +162,7 @@ protected:
             .kernels = {kernel_spec},
             .work_units = {main_wu},
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
         ProgramRunArgs params;
         params.kernel_run_args = {
             ProgramRunArgs::KernelRunArgs{
@@ -191,7 +187,6 @@ protected:
         slow_dispatch::WriteToL1(*mesh_device_, core, l1_unreserved_base, init);
 
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -210,7 +205,7 @@ protected:
             .kernels = {kernel_spec},
             .work_units = {main_wu},
         };
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
         ProgramRunArgs params;
         params.kernel_run_args = {
             ProgramRunArgs::KernelRunArgs{
@@ -274,7 +269,6 @@ TEST_F(NocSelfAtomicFixture, TestSelfVsRemoteNodeNocAtomic) {
     const CoreCoord node_0_virtual = mesh_device_->worker_core_from_logical_core(node_0);
 
     distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device_);
     distributed::MeshCoordinate zero_coord{0, 0};
     distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -321,7 +315,7 @@ TEST_F(NocSelfAtomicFixture, TestSelfVsRemoteNodeNocAtomic) {
         .kernels = {self_spec, remote_spec},
         .work_units = {wu_0, wu_1},
     };
-    program = Program(*mesh_device_, spec);
+    Program program(*mesh_device_, spec);
 
     ProgramRunArgs params;
     params.kernel_run_args = {

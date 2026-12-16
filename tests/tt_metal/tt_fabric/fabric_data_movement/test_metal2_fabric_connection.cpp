@@ -23,10 +23,9 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -513,7 +512,7 @@ MeshWorkload MakeReceiverWorkloadForTest(MeshDevice& device, const GlobalSemapho
 // Not a public API: fills the receiver's report with kReportNotWritten, enqueues the receiver, then the sender, and
 // waits for both.
 void RunReceiverThenSenderForTest(const NeighbourPairForTest& pair, MeshWorkload& receiver, MeshWorkload& sender) {
-    tt::tt_metal::IDevice* receiver_chip = pair.dst_device->get_devices().at(0);
+    tt::tt_metal::Device* receiver_chip = pair.dst_device->impl().get_devices().at(0);
     tt::tt_metal::MetalContext::instance().get_cluster().write_core(
         receiver_chip->id(),
         receiver_chip->worker_core_from_logical_core(kCore),
@@ -527,7 +526,7 @@ void RunReceiverThenSenderForTest(const NeighbourPairForTest& pair, MeshWorkload
 
 // Not a public API: the receiver's report: {increments it took, semaphore value left after it took them}.
 std::vector<uint32_t> ReadReceiverReportForTest(MeshDevice& device) {
-    tt::tt_metal::IDevice* chip = device.get_devices().at(0);
+    tt::tt_metal::Device* chip = device.impl().get_devices().at(0);
     return tt::tt_metal::MetalContext::instance().get_cluster().read_core(
         chip->id(),
         chip->worker_core_from_logical_core(kCore),
@@ -538,7 +537,7 @@ std::vector<uint32_t> ReadReceiverReportForTest(MeshDevice& device) {
 // Not a public API: fills the sender's report on `device` with kReportNotWritten, enqueues `sender` on `device`, and
 // waits for it.
 void ClearSenderReportThenRunSenderForTest(MeshDevice& device, MeshWorkload& sender) {
-    tt::tt_metal::IDevice* chip = device.get_devices().at(0);
+    tt::tt_metal::Device* chip = device.impl().get_devices().at(0);
     tt::tt_metal::MetalContext::instance().get_cluster().write_core(
         chip->id(),
         chip->worker_core_from_logical_core(kCore),
@@ -550,7 +549,7 @@ void ClearSenderReportThenRunSenderForTest(MeshDevice& device, MeshWorkload& sen
 
 // Not a public API: the two words that the sender writes to its report on `device`.
 std::vector<uint32_t> ReadSenderReportForTest(MeshDevice& device) {
-    tt::tt_metal::IDevice* chip = device.get_devices().at(0);
+    tt::tt_metal::Device* chip = device.impl().get_devices().at(0);
     return tt::tt_metal::MetalContext::instance().get_cluster().read_core(
         chip->id(),
         chip->worker_core_from_logical_core(kCore),
@@ -564,7 +563,7 @@ TEST_F(Fabric1DFixture, Metal2SenderBuiltFromBindingReachesNeighbour) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -582,7 +581,7 @@ TEST_F(Fabric1DFixture, Metal2ConnectionManagerForwardSlotReachesNeighbour) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No chip with neighbours in two opposite directions found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction, OppositeDirectionForTest(pair->direction)},
@@ -600,7 +599,7 @@ TEST_F(Fabric1DFixture, Metal2ConnectionManagerFromOnlyForwardBindingSendsForwar
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -619,7 +618,7 @@ TEST_F(Fabric1DFixture, Metal2ConnectionManagerFromOnlyBackwardBindingSendsBackw
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -638,7 +637,7 @@ TEST_F(Fabric1DFixture, Metal2RoutingPlaneSlotReachesNeighbour) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -656,7 +655,7 @@ TEST_F(Fabric1DFixture, Metal2SenderWithPerNodeArgReachesNeighbour) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -678,7 +677,7 @@ TEST_F(Fabric1DFixture, Metal2ConnectionManagerFromNeitherOptionalBindingHasNoCo
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -697,7 +696,7 @@ TEST_F(Fabric1DFixture, Metal2ConnectionManagerOpenedInTwoStepsReachesNeighbour)
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -717,7 +716,7 @@ TEST_F(Fabric1DFixture, Metal2RoutingPlaneOpenedInTwoStepsReachesNeighbour) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -737,7 +736,7 @@ TEST_F(Fabric1DFixture, Metal2RoutingPlaneSlotTagIsDirectionOfTarget) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric1DTargets{pair->direction},
@@ -756,7 +755,7 @@ TEST_F(Fabric2DFixture, Metal2SenderBuiltFromBindingReachesPeer) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric2DTargets{pair->dst_node},
@@ -774,7 +773,7 @@ TEST_F(Fabric2DFixture, Metal2RoutingPlaneSlotReachesPeer) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric2DTargets{pair->dst_node},
@@ -792,7 +791,7 @@ TEST_F(Fabric2DFixture, Metal2RoutingPlaneSlotDestinationIsPeer) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(*pair->dst_device, CoreRangeSet(CoreRange(kCore)), 0);
     FabricConnectionsSpec connection{
         .unique_id = FabricConnectionsSpecName{"to_receiver"},
         .targets = Fabric2DTargets{pair->dst_node},
@@ -896,7 +895,7 @@ std::unordered_map<MeshCoordinateRange, ProgramSpec> MakeExchangeSpecsByRangeFor
 // Not a public API: writes kReportNotWritten to the exchanger's report on each device of `mesh_device`.
 void ClearExchangeReportsForTest(MeshDevice& mesh_device) {
     for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
-        tt::tt_metal::IDevice* chip = mesh_device.impl().get_device(coord);
+        tt::tt_metal::Device* chip = mesh_device.impl().get_device(coord);
         tt::tt_metal::MetalContext::instance().get_cluster().write_core(
             chip->id(),
             chip->worker_core_from_logical_core(kCore),
@@ -909,7 +908,7 @@ void ClearExchangeReportsForTest(MeshDevice& mesh_device) {
 std::vector<std::vector<uint32_t>> ReadExchangeReportsForTest(MeshDevice& mesh_device) {
     std::vector<std::vector<uint32_t>> reports;
     for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
-        tt::tt_metal::IDevice* chip = mesh_device.impl().get_device(coord);
+        tt::tt_metal::Device* chip = mesh_device.impl().get_device(coord);
         reports.push_back(tt::tt_metal::MetalContext::instance().get_cluster().read_core(
             chip->id(),
             chip->worker_core_from_logical_core(kCore),
@@ -934,7 +933,7 @@ TEST_F(Metal2Fabric1DMeshFixture, Metal2ProgramPerDeviceRangeConnectsEachDeviceT
     // A MeshWorkload with one ProgramSpec for each range of devices that have the same neighbour directions connects
     // each device to its own neighbours: each device up()s the GlobalSemaphore of each neighbour, and takes one batch
     // of increments from each of them.
-    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(fixture_mesh_device(), CoreRangeSet(CoreRange(kCore)), 0);
+    GlobalSemaphore sem(fixture_mesh_device(), CoreRangeSet(CoreRange(kCore)), 0);
     MeshWorkload exchange(fixture_mesh_device(), MakeExchangeSpecsByRangeForTest(fixture_mesh_device()));
     for (auto& [range, program] : exchange.get_programs()) {
         program.set_program_run_args(MakeExchangeRunArgsForTest(fixture_mesh_device(), sem));

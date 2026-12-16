@@ -37,7 +37,6 @@ SKIP_FILES = {
 BANNED_HEADERS = {
     "tt_stl/reflection.hpp": "reflection.hpp pulls in <reflect> and <nlohmann/json.hpp>; use forward declarations or move usage to .cpp files",
     "tt_stl/concepts.hpp": "concepts.hpp pulls in <reflect>; use sizeof(T)==0 for always_false_v, or move usage to .cpp files",
-    "tt-metalium/workload/legacy/host_api.hpp": "host_api.hpp declares the free-function API (CreateKernel, CreateBuffer, ...) and pulls in program, buffer, device and kernel headers; include only the specific headers you actually need",
 }
 
 # Exhaustive set of UMD headers allowed in the public API.
@@ -58,7 +57,6 @@ ALLOWED_PREFIXES = {
     "tt_stl",
     "tt-umd",
     "fmt",
-    "enchantum",
     "nlohmann",
 }
 
@@ -537,7 +535,9 @@ def validate(
                     )
     for source, target in sorted(exceptions - used_exceptions):
         errors.append(f"{EXCEPTIONS}: stale exception {source} -> {target}; remove it with the repaired include")
-    unused_prefixes = ALLOWED_PREFIXES - prefix_counts.keys()
+    # The internal/ tier (tt_metal/api/internal/) is currently empty; keep it allowed without
+    # requiring an include of it.
+    unused_prefixes = ALLOWED_PREFIXES - prefix_counts.keys() - {"internal"}
     if check_unused_prefixes and unused_prefixes:
         errors.append(f"Unused allowed prefixes (not seen in any #include): {', '.join(sorted(unused_prefixes))}")
     return errors, header_count

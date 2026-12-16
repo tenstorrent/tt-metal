@@ -127,6 +127,37 @@ OPS_CSV_HEADER = [
 
 _PERF_COUNTER_CSV_HEADERS_SET = set(PERF_COUNTER_CSV_HEADERS)
 
+# Shown in place of data the runtime no longer produces; the column is kept so report layouts stay stable.
+REMOVED_FIELD = "<removed>"
+
+# Columns filled only from host op data: the op JSON and TT_DNN zones of ttnn's op profiler (and its kernel meta).
+# ttnn was removed, so a metal-only capture has none of it and the report shows these as REMOVED_FIELD.
+# (The per-processor "... MAX KERNEL SIZE [B]" columns came from the same kernel meta; they are not added.)
+HOST_OP_COLUMNS_REMOVED = [
+    "OP CODE",
+    "OP TYPE",
+    "ATTRIBUTES",
+    "MATH FIDELITY",
+    "PARALLELIZATION STRATEGY",
+    "HOST START TS",
+    "HOST END TS",
+    "HOST DURATION [ns]",
+    "INPUTS",
+    "OUTPUTS",
+    "COMPUTE KERNEL SOURCE",
+    "COMPUTE KERNEL HASH",
+    "DATA MOVEMENT KERNEL SOURCE",
+    "DATA MOVEMENT KERNEL HASH",
+    "PROGRAM HASH",
+    "PROGRAM CACHE HIT",
+    "PM IDEAL [ns]",
+    "PM COMPUTE [ns]",
+    "PM BANDWIDTH [ns]",
+    "PM REQ I BW",
+    "PM REQ O BW",
+    "PM FPU UTIL (%)",
+]
+
 # Kernel-size columns ("<PROCESSOR CLASS> <index> MAX KERNEL SIZE [B]") are grouped by processor class
 # in this fixed order and by ascending processor index within a class
 _KERNEL_SIZE_SUFFIX = " MAX KERNEL SIZE [B]"
@@ -1059,8 +1090,12 @@ def get_device_data_generate_report(
     export_csv: bool = True,
     cleanup_device_log: bool = False,
     device_analysis_types: Tuple[str, ...] | List[str] = (),
+    host_op_columns_removed: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Generate CSV rows using only device-side logs (no host metadata)."""
+    """Generate CSV rows using only device-side logs (no host metadata).
+
+    host_op_columns_removed adds the HOST_OP_COLUMNS_REMOVED columns, as REMOVED_FIELD: used when the report stands in
+    for the full one because the capture has no host op data."""
 
     deviceTimesLog = os.path.join(logFolder, PROFILER_DEVICE_SIDE_LOG)
     devicePreOpTime = {}
@@ -1167,6 +1202,8 @@ def get_device_data_generate_report(
                 deviceOps[device].append(deviceOp)
 
                 rowDict = {csv_header_format("global_call_count"): deviceOp["global_call_count"]}
+                if host_op_columns_removed:
+                    rowDict.update({column: REMOVED_FIELD for column in HOST_OP_COLUMNS_REMOVED})
                 sub_device_lookup_key = (
                     int(device),
                     int(deviceOp["global_call_count"]),
@@ -1875,8 +1912,16 @@ def process_ops(
         )
         generate_reports(ops, deviceOps, traceOps, signposts, logFolder, reportFolder, date, name_append)
     else:
+        if not device_only:
+            # Host op data came from ttnn's op profiler; ttnn was removed, so metal-only captures have none.
+            logger.info(f"No host op data in the capture: generating the report from device data, host op columns are {REMOVED_FIELD}")
         deviceOps = get_device_data_generate_report(
-            logFolder, reportFolder, date, name_append, device_analysis_types=device_analysis_types
+            logFolder,
+            reportFolder,
+            date,
+            name_append,
+            device_analysis_types=device_analysis_types,
+            host_op_columns_removed=not device_only,
         )
 
 

@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/execution/distributed.hpp>

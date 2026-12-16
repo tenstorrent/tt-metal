@@ -17,7 +17,6 @@ target_link_libraries(
     unit_tests_context_smoke
     PRIVATE
         test_metal_common_libs
-        TTNN::CPP
 )
 
 # Non-smoke tests
@@ -40,5 +39,4 @@ target_link_libraries(
     PRIVATE
         TT::Metalium::Test::Context::Smoke
         test_metal_common_libs
-        TTNN::CPP
 )

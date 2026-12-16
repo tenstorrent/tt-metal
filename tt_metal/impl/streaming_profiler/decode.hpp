@@ -14,7 +14,7 @@
 #include <type_traits>
 #include <vector>
 
-#include <tt-metalium/experimental/streaming_profiler.hpp>
+#include "impl/streaming_profiler/api.hpp"
 
 #include "impl/streaming_profiler/spsc_marker_decode.hpp"
 #include "impl/streaming_profiler/capture_context.hpp"

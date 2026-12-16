@@ -16,10 +16,8 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -27,7 +25,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
@@ -481,7 +479,7 @@ TEST_F(UnitMeshFixture, AliasDFBAddressEquality1Sx1S) {
 
     Program program(this->device(), spec);
 
-    program.impl().compile(&this->device());
+    program.impl().compile(&this->device().impl());
     program.impl().finalize_dataflow_buffer_configs();
     program.impl().prepare_ephemeral_allocation(this->device().impl().get_devices()[0]);
     program.impl().allocate_dataflow_buffers(this->device().impl().get_devices()[0]);
@@ -710,7 +708,7 @@ TEST_F(UnitMeshFixture, AliasDFBAllocSecondarySkipped) {
     const auto cfg_b = make_1sx1s_config(256, 16);
     const auto cfg_c = make_1sx1s_config(512, 4);
 
-    Program program = CreateProgram(this->device());
+    Program program(std::make_shared<detail::ProgramImpl>(this->device().impl().get_context_id()));
     const uint32_t id_a = experimental::dfb::CreateDataflowBuffer(program, core, cfg_a);
     const uint32_t id_b = experimental::dfb::CreateDataflowBuffer(program, core, cfg_b);
     const uint32_t id_c = experimental::dfb::CreateDataflowBuffer(program, core, cfg_c);
@@ -741,7 +739,7 @@ TEST_F(UnitMeshFixture, AliasDFBAlloc3Way) {
     const auto cfg_b = make_1sx1s_config(256,  16);
     const auto cfg_c = make_1sx1s_config(1024, 4);
 
-    Program program = CreateProgram(this->device());
+    Program program(std::make_shared<detail::ProgramImpl>(this->device().impl().get_context_id()));
     const uint32_t id_a = experimental::dfb::CreateDataflowBuffer(program, core, cfg_a);
     const uint32_t id_b = experimental::dfb::CreateDataflowBuffer(program, core, cfg_b);
     const uint32_t id_c = experimental::dfb::CreateDataflowBuffer(program, core, cfg_c);
@@ -774,7 +772,7 @@ TEST_F(UnitMeshFixture, AliasDFBAgreedGroupResize) {
     const auto cfg_b = make_1sx1s_config(256, 16);  // total 4096 (secondary)
     const auto cfg_c = make_1sx1s_config(512, 4);   // total 2048 (trailing, non-aliased)
 
-    Program program = CreateProgram(this->device());
+    Program program(std::make_shared<detail::ProgramImpl>(this->device().impl().get_context_id()));
     const uint32_t id_a = experimental::dfb::CreateDataflowBuffer(program, core, cfg_a);
     const uint32_t id_b = experimental::dfb::CreateDataflowBuffer(program, core, cfg_b);
     const uint32_t id_c = experimental::dfb::CreateDataflowBuffer(program, core, cfg_c);
@@ -820,7 +818,7 @@ TEST_F(UnitMeshFixture, AliasDFBBorrowedMemoryAddressEquality) {
 
     Program program(this->device(), spec);
 
-    program.impl().compile(&this->device());
+    program.impl().compile(&this->device().impl());
     program.impl().finalize_dataflow_buffer_configs();
     program.impl().prepare_ephemeral_allocation(this->device().impl().get_devices()[0]);
     program.impl().allocate_dataflow_buffers(this->device().impl().get_devices()[0]);

@@ -10,7 +10,6 @@
 
 namespace tt::tt_metal {
 class Program;
-struct ProgramDescriptor;
 }  // namespace tt::tt_metal
 
 namespace tt::tt_fabric::detail {
@@ -24,8 +23,6 @@ struct FabricMuxProgramLocalL1 {
 // lowest circular buffer index free on every mux core, and a semaphore with initial value 0 and the same id on every
 // mux core, in which the mux publishes the buffer's address. Dispatch writes a core's circular buffer configs up to
 // its highest index at every launch, so the lowest free index keeps that write small.
-FabricMuxProgramLocalL1 reserve_fabric_mux_program_local_l1(
-    tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::CoreRangeSet& mux_cores, uint32_t map_size_bytes);
 FabricMuxProgramLocalL1 reserve_fabric_mux_program_local_l1(
     tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores, uint32_t map_size_bytes);
 

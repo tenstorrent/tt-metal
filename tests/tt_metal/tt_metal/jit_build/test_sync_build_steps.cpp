@@ -9,8 +9,8 @@
 // ProgramImpl::compile() launches each kernel's build work as an async task
 // (launch_build_step() -> detail::async()), collects the futures, and waits on
 // them with sync_build_steps(). Each task's lambda captures compile()'s locals
-// BY REFERENCE -- notably `IDevice* device`, dereferenced later as
-// device->build_id(). A naive wait would be:
+// BY REFERENCE -- notably `Device& build_chip`, used later as
+// build_chip.id(). A naive wait would be:
 //
 //     for (auto& event : events) { event.get(); }
 //

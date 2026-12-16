@@ -10,7 +10,6 @@ excludeAgent: "cloud-agent"
 
 ### 🔴 CRITICAL — must fix before merge
 
-- **Public API breakage**: changing `ttnn.*` function signatures, removing parameters, or altering return types without deprecation (see [`ttnn-python-deprecation.instructions.md`](ttnn-python-deprecation.instructions.md))
 - **Incorrect tensor shape/dtype assumptions**: operations that will silently produce wrong results on device
 - **Missing device resource cleanup**: tensors or meshes allocated but never freed in test teardown
 - **Hardcoded paths or environment assumptions**: absolute paths, missing `os.environ` guards for CI-only variables
@@ -20,7 +19,6 @@ excludeAgent: "cloud-agent"
 - **Missing `@pytest.mark` annotations**: tests requiring specific hardware (`requires_mesh_topology`, `requires_grid_size`) or long runtime (`timeout`) without appropriate marks
 - **Bare `assert` without message**: `assert x == y` gives no diagnostic context on failure — prefer `assert x == y, f"expected {y}, got {x}"`
 - **Broad exception handling**: `except Exception` or bare `except:` that swallows device errors
-- **Torch-to-ttnn conversion without validation**: missing shape/dtype checks before `ttnn.from_torch()`
 - **Test parametrize explosion**: `@pytest.mark.parametrize` with >100 combinations without `@pytest.mark.nightly` gating
 
 ### 🟢 SUGGESTION — nice to have
@@ -38,9 +36,8 @@ excludeAgent: "cloud-agent"
 
 ## Import Hygiene
 
-- `import ttnn` is the public entry point — test and model code must not import from `ttnn._ttnn` or other internal modules
-- Avoid `from ttnn import *`; use explicit imports so readers can trace symbol origins
-- Group imports: stdlib → third-party (`torch`, `numpy`, `pytest`) → first-party (`ttnn`, `models.*`, `tests.*`)
+- Avoid `from x import *`; use explicit imports so readers can trace symbol origins
+- Group imports: stdlib → third-party (`torch`, `numpy`, `pytest`) → first-party (`tools.*`, `tests.*`)
 
 ## Pytest Conventions
 
@@ -50,16 +47,8 @@ excludeAgent: "cloud-agent"
 - Nightly-only or slow tests must carry `@pytest.mark.nightly` or `@pytest.mark.timeout(N)`
 - Tests must not depend on execution order — each test should be independently runnable
 
-## Tensor & Device Patterns
-
-- Always validate tensor shape and dtype before sending to device: `ttnn.from_torch(tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)`
-- Specify `device` and `memory_config` explicitly rather than relying on defaults that may change
-- Close or deallocate device tensors in test cleanup to avoid resource leaks on CI runners
-- Use `ttnn.to_torch()` for comparisons — never index device tensors directly from Python
-
 ## Review Checklist
 
-- [ ] No internal (`_ttnn`) imports in test/model code
 - [ ] Hardware-dependent tests are properly marked
 - [ ] Parametrized tests have reasonable cardinality or nightly gating
 - [ ] Tensor conversions specify dtype and layout explicitly

@@ -29,8 +29,6 @@ on:
         type: choice
         options:
           - all
-          - disaggregated_prefill
-          - kimi_k3
       test-selection:
         description: 'Select e2e tests to run: all tests, or one test id'
         required: false
@@ -38,8 +36,7 @@ on:
         type: choice
         options:
           - all
-          - bh-lb-disaggregated-prefill-perf
-          - bh-qb2-disaggregated-prefill-d2d-socket-sync
+          - bh-fabric-fast-unit
       build-type:
         required: false
         type: choice

@@ -20,19 +20,15 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
-#include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/allocator.hpp>
+#include "tt_metal/impl/allocator/allocation_context.hpp"
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <internal/mesh_device.hpp>
 
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
@@ -196,8 +192,8 @@ CmdListCommonRuntimeArgInfo l1_write_value_arg(const Program& program) {
 
 auto* device(const std::shared_ptr<MeshDevice>& mesh_device) { return mesh_device->impl().get_devices().at(0); }
 
-IDevice* device(const std::shared_ptr<MeshDevice>& mesh_device, const MeshCoordinate& device_coord) {
-    return internal::get_device(*mesh_device, device_coord);
+Device* device(const std::shared_ptr<MeshDevice>& mesh_device, const MeshCoordinate& device_coord) {
+    return mesh_device->impl().get_device(device_coord);
 }
 
 void write_l1(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t address, uint32_t value) {
@@ -1084,9 +1080,9 @@ TEST_F(CommandListMultiDeviceTest, Metal2TraceKeepsPerDeviceValuesAfterSetProgra
     set_per_device_values(workload, all_devices);
     auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, workload, /*blocking=*/true);  // compiles and loads
-    const auto trace_id = mesh_device_->begin_mesh_trace(cq.id());
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
     EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    mesh_device_->end_mesh_trace(cq.id(), trace_id);
+    mesh_device_->end_mesh_trace(cq, trace_id);
 
     m2::ProgramRunArgs args = l1_write_address(kAddressA);
     args.kernel_run_args[0].common_runtime_arg_values = {{"value", kValueB}};
@@ -1102,7 +1098,7 @@ TEST_F(CommandListMultiDeviceTest, Metal2TraceKeepsPerDeviceValuesAfterSetProgra
     for (const auto& coord : all_devices) {
         write_l1(mesh_device_, coord, kAddressA, 0);
     }
-    mesh_device_->replay_mesh_trace(cq.id(), trace_id, /*blocking=*/true);
+    mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true);
     uint32_t index = 0;
     for (const auto& coord : all_devices) {
         EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA), expected_value(index++)) << "Device coordinate: " << coord;
@@ -1412,32 +1408,6 @@ TEST_F(CommandListMultiDeviceTest, UpdatesParametersAcrossHeterogeneousDeviceRan
     }
 }
 
-TEST_F(CommandListMultiDeviceTest, SynchronizedAllocatorMergesOverlappingDramAllocations) {
-    // After unit-mesh aggregation, the parent mesh's allocator takes the merged state of its submeshes' allocators,
-    // and checked replay on the parent queries that merged view. Each submesh allocates independently from the same
-    // base address, so their buffers can partially overlap. A replay on the parent writes a range on every device, so
-    // overlapping buffers must merge into one entry that covers them all.
-    auto sub0 = mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(0, 0));
-    auto sub1 = mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(0, 1));
-
-    // Submesh 0: X at [0-4). Submesh 1: a pad at [0-2), then Y at [2-6). Offsets are in pages per bank from the shared
-    // base address, which is where each fresh submesh allocator places its first buffer.
-    const auto x = allocate_dram(*sub0, 4);
-    const auto pad = allocate_dram(*sub1, 2);
-    const auto y = allocate_dram(*sub1, 4);
-    const DeviceAddr base = x->address();
-    ASSERT_EQ(pad->address(), base);
-    ASSERT_EQ(y->address(), base + (2 * kPageSize));
-
-    ::tt::tt_metal::experimental::synchronize_allocator_state(
-        mesh_device_->allocator().get(), {sub0->allocator().get(), sub1->allocator().get()});
-
-    // X, the pad, and Y merge into the single allocation [0-6). Allocations are disjoint, so no other one overlaps it.
-    EXPECT_THAT(
-        mesh_device_->allocator_impl()->get_dram_allocations(),
-        Contains(std::pair<DeviceAddr, DeviceAddr>{base, base + (6 * kPageSize)}));
-}
-
 TEST_F(CommandListTest, AllowsTemporaryTensorLifetimeDuringBuild) {
     constexpr uint32_t num_pages = 2;
     constexpr uint32_t total_bytes = num_pages * kPageSize;
@@ -1447,8 +1417,7 @@ TEST_F(CommandListTest, AllowsTemporaryTensorLifetimeDuringBuild) {
     MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
     const std::vector<uint32_t> zeros(total_bytes / sizeof(uint32_t), 0);
     auto& write_cq = mesh_device_->mesh_command_queue(0);
-    ::tt::tt_metal::enqueue_write_tensor(write_cq, reinterpret_cast<const std::byte*>(zeros.data()), output);
-    Finish(write_cq);
+    write_tensor(output, zeros);
 
     std::vector<uint32_t> expected(total_bytes / sizeof(uint32_t));
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -1463,9 +1432,7 @@ TEST_F(CommandListTest, AllowsTemporaryTensorLifetimeDuringBuild) {
     CommandListBuilder builder(*mesh_device_);
     {
         MeshTensor temporary = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
-        ::tt::tt_metal::enqueue_write_tensor(
-            mesh_device_->mesh_command_queue(0), reinterpret_cast<const std::byte*>(expected.data()), temporary);
-        Finish(mesh_device_->mesh_command_queue(0));
+        write_tensor(temporary, expected);
 
         program.set_program_run_args(loopback_run_args(temporary, output));
         builder.add(write_cq, workload);
@@ -1479,9 +1446,7 @@ TEST_F(CommandListTest, AllowsTemporaryTensorLifetimeDuringBuild) {
     auto command_list = builder.build(cq);
     EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
 
-    std::vector<uint32_t> result(total_bytes / sizeof(uint32_t));
-    ::tt::tt_metal::enqueue_read_tensor(cq, output, reinterpret_cast<std::byte*>(result.data()));
-    EXPECT_EQ(result, expected);
+    EXPECT_EQ(read_tensor(output), expected);
 }
 
 TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
@@ -1753,7 +1718,7 @@ TEST_F(CommandListTest, CommandListMoveInvalidatesTheSource) {
     EXPECT_EQ(read_l1(mesh_device_, kAddressA), kValueA);
 }
 
-TEST_F(CommandListTest, RejectsEmptyAndLegacyWorkloadsWithoutChangingTheRecording) {
+TEST_F(CommandListTest, RejectsEmptyWorkloadsWithoutChangingTheRecording) {
     // An empty builder and an empty workload are rejected before anything is recorded.
     auto& cq = mesh_device_->mesh_command_queue(0);
     CommandListBuilder builder(*mesh_device_);
@@ -1767,14 +1732,7 @@ TEST_F(CommandListTest, RejectsEmptyAndLegacyWorkloadsWithoutChangingTheRecordin
         [&] { builder.add(cq, empty_workload); },
         ThrowsMessage<std::runtime_error>(HasSubstr("Cannot prepare an empty MeshWorkload")));
 
-    // Command lists accept only ProgramSpec-created Metal 2.0 programs.
-    MeshWorkload legacy_workload;
-    legacy_workload.add_program(MeshCoordinateRange(mesh_device_->shape()), CreateProgram(*this->mesh_device_));
-    EXPECT_THAT(
-        [&] { builder.add(cq, legacy_workload); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("Command lists only support Metal 2.0 programs")));
-
-    // Both failed additions are transactional: the builder is still empty.
+    // The failed addition is transactional: the builder is still empty.
     EXPECT_THAT(
         [&] { (void)builder.build(cq); },
         ThrowsMessage<std::runtime_error>(HasSubstr("Cannot build an empty CommandList")));

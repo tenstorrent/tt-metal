@@ -7,8 +7,7 @@ repos:
     - id: trailing-whitespace
       exclude: \.patch$
     - id: end-of-file-fixer
-      # Preserve the hashed, token-aligned book excerpt, including its missing final newline.
-      exclude: (\.patch$|^models/demos/llama_3p1_8b_d_p/tests/model/fixtures/book/pride_and_prejudice\.txt$)
+      exclude: \.patch$
     - id: check-yaml
       args: ["--unsafe"]
     - id: check-merge-conflict
@@ -19,18 +18,6 @@ repos:
     - id: black
       language_version: python3
       exclude: ^tt_metal/tt-llk/  # LLK uses black 25.9.0 — see LLK hooks section below
-- repo: https://github.com/PyCQA/autoflake
-  rev: v2.3.1
-  hooks:
-    - id: autoflake
-      args: [--remove-all-unused-imports, --in-place, --recursive, --exclude=__init__.py]
-      files: ^models/  # Run only on files in the models directory
-- repo: https://github.com/pycqa/isort
-  rev: 5.13.2
-  hooks:
-    - id: isort
-      files: ^models/
-      exclude: ^models/(demos/llama3_70b_galaxy|experimental)/
 - repo: https://github.com/BlankSpruce/gersemi
   rev: 0.16.2
   hooks:
@@ -57,21 +44,6 @@ repos:
       # Override on the same line:  with pytest.raises(...):  # allow-pytest.raises: <why>
 - repo: local
   hooks:
-    # models/tt_transformers moved to models/ttt_compat. Its import path is aliased
-    # (models/tt_transformers/__init__.py), but nothing else is: a file path into the old
-    # folder fails at run time, or in pytest with exit code 4.
-    - id: ttt-compat-file-paths
-      name: "models/tt_transformers moved: use models/ttt_compat/ in file paths"
-      language: pygrep
-      files: \.py$
-      entry: '["'']models/tt_transformers/|/\s*["'']tt_transformers["'']|["'']tt_transformers["''],\s*["'']'
-    - id: ttt-compat-ci-paths
-      name: "models/tt_transformers moved: use models/ttt_compat/ in commands"
-      language: pygrep
-      files: (\.sh$|^tests/pipeline_reorg/.*\.ya?ml$)
-      entry: '(^|[\s"''=])models/tt_transformers/'
-- repo: local
-  hooks:
     - id: check-large-files
       name: check for large files (>500 KB)
       entry: python3 scripts/check_file_size.py
@@ -96,37 +68,6 @@ repos:
       pass_filenames: false
 - repo: local
   hooks:
-    - id: check-torch-imports-in-ttnn
-      name: Verify that there is no global torch import in ttnn
-      entry: python3 scripts/validate_no_global_torch_imports.py
-      language: system
-      pass_filenames: true
-      # Editing the script (or its exception list) or the shared loader rescans the whole tree.
-      files: ^(ttnn/ttnn/.*\.py|scripts/validate_no_global_torch_imports\.py|scripts/python_imports\.py)$
-- repo: local
-  hooks:
-    - id: check-import-layering
-      name: Forbid ttnn and models from importing across the layering boundary
-      entry: python3 scripts/check_import_layering.py
-      language: system
-      pass_filenames: true
-      types: []
-      types_or: [file, symlink]
-      # Any changed file or symlink is forwarded so a target of any suffix can be matched.
-      # The scanner then checks .py and .ipynb paths, including links to those targets.
-      # No arguments, this script, or the shared loader, rescans both trees.
-      files: ^
-- repo: local
-  hooks:
-    - id: check-ttnn-test-imports
-      name: Forbid model-package imports in ttnn unit tests and shared-helper imports under tests/ttnn
-      entry: python3 scripts/check_ttnn_test_imports.py
-      language: system
-      pass_filenames: true
-      # A changed tests/ttnn file is parsed once. One rule script rescans that rule's tree; this script or the loader rescans both.
-      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_test_imports\.py|scripts/check_unit_tests_do_not_import_models\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py|scripts/python_imports\.py)$
-- repo: local
-  hooks:
     - id: check-kernel-cb-ptrs
       name: Forbid get_read_ptr on cb_reserve_back'd CBs (issue #39432)
       entry: python3 scripts/check_kernel_cb_ptrs.py
@@ -136,57 +77,19 @@ repos:
       files: /kernels?/.*\.(cpp|cc|h|hpp)$
 - repo: local
   hooks:
-    - id: block-ttnn-pybind-changes
-      name: Prevent edits to frozen pybind11 sources under ttnn
-      entry: python3 scripts/block_ttnn_pybind_changes.py
-      language: system
-      pass_filenames: true
-      files: ^ttnn/
-- repo: local
-  hooks:
-    - id: convert-notebooks-to-py
-      name: Convert .ipynb to .py for ttnn basic examples
-      entry: python3 scripts/convert_notebooks_to_python.py
-      language: system
-      # The script only converts staged notebooks under ttnn/tutorials.
-      files: ^ttnn/tutorials/.*\.ipynb$
-- repo: local
-  hooks:
-    - id: detect-legacy-device-op
-      name: Detect legacy device operation classes in newly added files
-      entry: python3 scripts/detect_legacy_device_op.py --check-new-only
-      language: system
-      types: [file]
-      files: ^ttnn/.*\.hpp$
-      pass_filenames: true
-      require_serial: true
-    - id: detect-smuggled-rta
-      name: Detect smuggled buffer-address runtime args in descriptor factories
-      entry: python3 scripts/detect_smuggled_rta.py
-      language: system
-      types: [file]
-      files: ^(ttnn|tt-train)/.*/device/.*\.(cpp|hpp)$
-      pass_filenames: true
-    - id: detect-override-rebuild
-      name: Detect ProgramDescriptor rebuilds inside override_runtime_arguments
-      entry: python3 scripts/detect_override_rebuild.py
-      language: system
-      types: [file]
-      files: ^(ttnn|tt-train)/.*/device/.*\.(cpp|hpp)$
-      pass_filenames: true
     - id: check-bool-from-arithmetic
       name: Forbid a bool initialized from a multiplicative expression
       entry: python3 scripts/check_bool_from_arithmetic.py
       language: system
       types: [file]
-      files: ^(tt_metal|ttnn|tt_stl|tt-train|tests)/.*\.(c|cc|cpp|cxx|h|hpp|inl)$
+      files: ^(tt_metal|tt_stl|tests)/.*\.(c|cc|cpp|cxx|h|hpp|inl)$
       pass_filenames: true
     - id: check-redefined-helpers
       name: Use the shared host and device helpers instead of a local copy
       entry: python3 scripts/check_redefined_helpers.py
       language: system
       types: [file]
-      files: ^(?:ttnn|tt_stl|tt-train|tests|models|tools|tt_metal/(?!third_party/|tt-llk/)).*\.(?:c|cc|cpp|cxx|h|hpp|inl)$
+      files: ^(?:tt_stl|tests|tools|tt_metal/(?!third_party/|tt-llk/)).*\.(?:c|cc|cpp|cxx|h|hpp|inl)$
       pass_filenames: true
     # The suites share one pytest invocation. scripts/run_checker_tests.py runs only the ones
     # whose checker, helper, or tests are among the paths this hook is given.
@@ -196,8 +99,6 @@ repos:
       language: python
       additional_dependencies: ["pytest==8.3.5"]
       pass_filenames: true
-      types: []
-      types_or: [file, symlink]
       files: |
         (?x)^(
           scripts/(test_)?run_checker_tests\.py|
@@ -206,29 +107,13 @@ repos:
           \.torrentci/jobs/Lint/static-checks\.yaml|
           \.torrentci/jobs/Gates/shadow-merge-gate\.yaml|
           scripts/precommit_common\.py|
-          scripts/(test_)?validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
-          scripts/(test_)?python_imports\.py|
-          scripts/(test_)?check_ttnn_test_imports\.py|
-          scripts/(test_)?check_unit_tests_do_not_import_models\.py|
-          scripts/(test_)?check_import_layering\.py|
           scripts/(test_)?check_redefined_helpers\.py|
-          scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
           tt_metal/tt-llk/infra/check_mutex_balance\.py|
           tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait\.py|
-          \.pre-commit-config\.yaml|
-          ttnn/.*\.(py|ipynb)|
-          models/.*\.(py|ipynb)
+          \.pre-commit-config\.yaml
         )$
-- repo: local
-  hooks:
-    - id: validate-golden-csv-columns
-      name: Validate golden bandwidth CSV column headers
-      entry: bash .github/scripts/utils/validate_golden_csv_columns.sh
-      language: system
-      pass_filenames: false
-      files: ^tests/tt_metal/tt_fabric/test_infra/golden/.*bandwidth.*\.csv$
 - repo: local
   hooks:
     - id: lint-pipeline-cmds
@@ -237,15 +122,6 @@ repos:
       language: system
       pass_filenames: false
       files: ^(tests/pipeline_reorg/.*\.yaml|\.github/pipeline_cmd_lint_baseline\.yaml|\.github/scripts/utils/lint_pipeline_cmds\.py)$
-- repo: local
-  hooks:
-    # The sweep workflows refuse to start when the generated trace allocation entries are stale.
-    - id: sync-trace-sweeps
-      name: Trace allocation sweeps match the e2e registry
-      entry: python3 .github/scripts/utils/model_trace_tests.py sync-sweeps
-      language: system
-      pass_filenames: false
-      files: ^(tests/pipeline_reorg/models_(e2e_tests|trace_config|sweep_tests)\.yaml|\.github/scripts/utils/model_trace_tests\.py)$
 - repo: local
   hooks:
     - id: triage-type-check
@@ -303,13 +179,12 @@ repos:
       # Every run parses the whole tree for wait helpers; one run, not one per file batch.
       require_serial: true
       # All three architectures: each one's STALLWAIT names SRCA_VLD / SRCB_VLD, whatever the
-      # argument layout. The op-local LLK copies under ttnn kernel_includes/ too. A change to
+      # argument layout. A change to
       # this checker or to the lexer it imports rescans every header: the script treats those
       # paths as a whole-tree run. Its tests run under the checker-tests hook.
       files: |
         (?x)^(
           tt_metal/tt-llk/tt_llk_.*\.(h|hpp)|
-          ttnn/.*/kernel_includes/.*\.(h|hpp)|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
           tt_metal/tt-llk/infra/check_mutex_balance\.py
         )$
@@ -361,8 +236,7 @@ repos:
           tt_metal/tt-llk/tt_llk_quasar/.*|
           tt_metal/hw/ckernels/quasar/.*|
           tt_metal/hw/inc/.*|
-          tt_metal/tt-llk/tests/sources/quasar/.*|
-          ttnn/.*
+          tt_metal/tt-llk/tests/sources/quasar/.*
         )\.(h|hpp|c|cc|cpp)$
       # The register-map and instruction-definition headers define these names.
       exclude: (^|/)(cfg_defines\.h|ckernel_ops\.h)$

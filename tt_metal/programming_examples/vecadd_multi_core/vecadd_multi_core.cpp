@@ -2,70 +2,73 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// this programming example is based on the vecadd single core example in the
-// contributed folder it illustarted using multiple cores to perform vector
-// addition the program will use 4 cores to perform the vector addition
-#include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/execution/distributed.hpp>
+// This programming example adds two vectors using all the Tensix nodes (cores) of a device. Each node runs the same
+// three kernels on its own slice of the vectors (SPMD): the host splits the work and gives each node its slice through
+// per-node runtime arguments.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <map>
 #include <memory>
 #include <random>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-using namespace tt;
+#include <fmt/base.h>
+#include <fmt/format.h>
+
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
 using namespace tt::tt_metal;
 
-using CoreSpec = std::variant<CoreCoord, CoreRange, CoreRangeSet>;
+#ifndef OVERRIDE_KERNEL_PREFIX
+#define OVERRIDE_KERNEL_PREFIX ""
+#endif
 
-std::shared_ptr<distributed::MeshBuffer> MakeMeshBuffer(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, uint32_t size, uint32_t page_size, bool sram) {
-    distributed::DeviceLocalBufferConfig local_config{
-        .page_size = page_size, .buffer_type = (sram ? BufferType::L1 : BufferType::DRAM)};
-    distributed::ReplicatedBufferConfig buffer_config{.size = size};
-    return distributed::MeshBuffer::create(buffer_config, local_config, mesh_device.get());
+namespace {
+
+constexpr uint32_t tile_elements = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
+// A tile on Tenstorrent is 32x32 elements; with BFP16 we need 2 bytes per element, making the tile size
+// 32x32x2 = 2048 bytes.
+constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * tile_elements;
+
+// Spec of a DRAM tensor of n_tiles BFP16 tiles. The tensor is a column of tiles (n_tiles * 32 rows, 32 columns), so in
+// row-major order the elements of tile i are the contiguous range [i * 1024, (i + 1) * 1024). Each tile is one page.
+TensorSpec MakeTileTensorSpec(uint32_t n_tiles) {
+    return TensorSpec(
+        Shape{n_tiles * tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
 }
 
-// Allocate a buffer on DRAM or SRAM. Assuming the buffer holds BFP16 data.
-// A tile on Tenstorrent is 32x32 elements, given us using BFP16, we need 2
-// bytes per element. Making the tile size 32x32x2 = 2048 bytes.
-// @param device: The device to allocate the buffer on.
-// @param n_tiles: The number of tiles to allocate.
-// @param sram: If true, allocate the buffer on SRAM, otherwise allocate it on
-// DRAM.
-std::shared_ptr<distributed::MeshBuffer> MakeMeshBufferBFP16(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, uint32_t n_tiles, bool sram) {
-    constexpr uint32_t tile_size = sizeof(bfloat16) * tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
-    // For simplicity, all DRAM buffers have page size = tile size.
-    const uint32_t page_tiles = sram ? n_tiles : 1;
-    return MakeMeshBuffer(mesh_device, tile_size * n_tiles, page_tiles * tile_size, sram);
-}
-
-CBHandle MakeCircularBuffer(
-    Program& program, const CoreSpec& core, tt::CBIndex cb, uint32_t size, uint32_t page_size, tt::DataFormat format) {
-    CircularBufferConfig cb_src0_config = CircularBufferConfig(size, {{cb, format}}).set_page_size(cb, page_size);
-    return CreateCircularBuffer(program, core, cb_src0_config);
-}
-
-// Circular buffers are Tenstorrent's way of communicating between the data
-// movement and the compute kernels. kernels queue tiles into the circular
-// buffer and takes them when they are ready. The circular buffer is backed by
-// SRAM. There can be multiple circular buffers on a single Tensix core.
-// @param program: The program to create the circular buffer on.
-// @param core: The core to create the circular buffer on.
-// @param cb: Which circular buffer to create (c_in0, c_in1, c_out0, c_out1,
-// etc..). This is just an ID
-// @param n_tiles: The number of tiles the circular buffer can hold.
-CBHandle MakeCircularBufferBFP16(Program& program, const CoreSpec& core, tt::CBIndex cb, uint32_t n_tiles) {
-    constexpr uint32_t tile_size = sizeof(bfloat16) * tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
-    return MakeCircularBuffer(program, core, cb, n_tiles * tile_size, tile_size, tt::DataFormat::Float16_b);
+// Dataflow buffers are Tenstorrent's way of communicating between the data movement and the compute kernels. Kernels
+// queue tiles into the dataflow buffer and take them out when they are ready. A dataflow buffer is backed by SRAM; one
+// instance of it is allocated on every node that runs its kernels.
+DataflowBufferSpec MakeDataflowBufferBFP16(const char* name, uint32_t n_tiles) {
+    return DataflowBufferSpec{
+        .unique_id = DFBSpecName{name},
+        .entry_size = tile_size_bytes,
+        .num_entries = n_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
 }
 
 std::string next_arg(int& i, int argc, char** argv) {
@@ -84,6 +87,8 @@ void help(std::string_view program_name) {
     fmt::print("  --seed, -s <seed>         Specify the seed for the random number generator. Default is random.\n");
     exit(0);
 }
+
+}  // namespace
 
 int main(int argc, char** argv) {
     int seed = 0x1234567;
@@ -104,168 +109,173 @@ int main(int argc, char** argv) {
             help(argv[0]);
         }
     }
-    // n_tiles is number of tiles of data for this programming example to add two vectors
+    // n_tiles is the number of tiles of data to add.
     const uint32_t n_tiles = 640;
 
     std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    Program program = CreateProgram(*mesh_device);
-
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
-    const uint32_t tile_size = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
-    std::map<CoreCoord, uint32_t> core_tile_idx;
-
-    // Create 3 buffers on DRAM. These will hold the input and output data. A
-    // and B are the input buffers, C is the output buffer.
-    auto a = MakeMeshBufferBFP16(mesh_device, n_tiles, false);
-    auto b = MakeMeshBufferBFP16(mesh_device, n_tiles, false);
-    auto c = MakeMeshBufferBFP16(mesh_device, n_tiles, false);
+    // Create 3 tensors in DRAM. These hold the input and output data: a and b are the inputs, c is the output.
+    const TensorSpec tensor_spec = MakeTileTensorSpec(n_tiles);
+    MeshTensor a = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
+    MeshTensor b = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
+    MeshTensor c = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
 
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(0, 10.0f);
-    std::vector<bfloat16> a_data(tile_size * n_tiles);
-    std::vector<bfloat16> b_data(tile_size * n_tiles);
-    for (uint32_t i = 0; i < tile_size * n_tiles; i++) {
+    std::vector<bfloat16> a_data(tile_elements * n_tiles);
+    std::vector<bfloat16> b_data(tile_elements * n_tiles);
+    for (uint32_t i = 0; i < tile_elements * n_tiles; i++) {
         a_data[i] = bfloat16(dist(rng));
         b_data[i] = bfloat16(dist(rng));
     }
 
-    auto core_grid = mesh_device->compute_with_storage_grid_size();
-    uint32_t num_cores_x = core_grid.x;
-    uint32_t num_cores_y = core_grid.y;
-    // CoreRnge uses inclusive start and exclusive end coordinates so range is [0, 0] to [num_cores_x - 1, num_cores_y -
-    // 1]. instead of the more intuitive [0, num_cores_x) and [0, num_cores_y).
-    auto all_device_cores = CoreRange({0, 0}, {num_cores_x - 1, num_cores_y - 1});
-
-    const uint32_t cir_buf_num_title = 4;
-    MakeCircularBufferBFP16(program, all_device_cores, tt::CBIndex::c_0, cir_buf_num_title);
-    MakeCircularBufferBFP16(program, all_device_cores, tt::CBIndex::c_1, cir_buf_num_title);
-    MakeCircularBufferBFP16(program, all_device_cores, tt::CBIndex::c_2, cir_buf_num_title);
-
-    // Calculate the work distribution across the cores. The work is split into 2 groups of cores. Primary and
-    // secondary. The primary group will process more tiles pre core than the secondary group, in case the number of
-    // work is not evenly divisible by the number of available cores. This function guarantees that the work is exactly
-    // split across the cores. No more, no less.
-    constexpr bool row_major =
-        true;  // Distribute the work in row-major order (across the grid of cores). For this application, it doesn't
-               // matter much But it may for kernels with more complex data access patterns.
+    // Calculate the work distribution across the nodes of the compute grid. The work is split into 2 groups of nodes:
+    // primary and secondary. The primary group processes one more tile per node than the secondary group, in case the
+    // number of tiles is not evenly divisible by the number of available nodes. This function guarantees that the work
+    // is exactly split across the nodes. No more, no less.
+    const CoreCoord core_grid = mesh_device->compute_with_storage_grid_size();
+    constexpr bool row_major = true;  // Distribute the work in row-major order (across the grid of nodes). For this
+                                      // application, it doesn't matter much, but it may for kernels with more complex
+                                      // data access patterns.
     auto
-        [num_cores,                   // number of cores utilized
-         all_cores,                   // set of all cores used
-         core_group_1,                // Primary core group
-         core_group_2,                // Secondary core group
-         num_tiles_per_core_group_1,  // Number of tiles each core in the primary group processes
-         num_tiles_per_core_group_2   // Number of tiles each core in the secondary group processes
-    ] = tt::tt_metal::split_work_to_cores(core_grid, n_tiles, row_major);
+        [num_cores,                   // number of nodes utilized
+         all_cores,                   // set of all nodes used
+         core_group_1,                // Primary node group
+         core_group_2,                // Secondary node group
+         num_tiles_per_core_group_1,  // Number of tiles each node in the primary group processes
+         num_tiles_per_core_group_2   // Number of tiles each node in the secondary group processes
+    ] = split_work_to_cores(core_grid, n_tiles, row_major);
 
-    // A Tensix core is made up with 5 processors. 2 data movement processors,
-    // and 3 compute processors. The 2 data movement processors act independent
-    // to other cores. And the 3 compute processors act together (hence 1 kernel
-    // for compute). There is no need to explicitly parallelize the compute
-    // kernels. Unlike traditional CPU/GPU style SPMD programming, the 3 compute
-    // processors moves data from SRAM into the FPU(tensor engine)/SFPU(SIMD
-    // engine), operates on the data, and move it back to SRAM. The data
-    // movement processors moves data from the NoC, or in our case, the DRAM,
-    // into the SRAM.
+    // A Tensix node is made up of 5 processors: 2 data movement processors and 3 compute processors. The 2 data
+    // movement processors act independently of each other. The 3 compute processors act together (hence 1 kernel for
+    // compute): they move data from SRAM into the FPU (tensor engine) / SFPU (SIMD engine), operate on the data, and
+    // move it back to SRAM. The data movement processors move data from the NoC, or in our case the DRAM, into SRAM.
     //
-    // Though the multi-Tensix parallelization strategy is SPMD for this example
+    // The vector add example consists of 3 kernels. `interleaved_tile_read_multi_core` reads tiles from the input
+    // tensors a and b into 2 dataflow buffers. `add_multi_core` takes tiles from those dataflow buffers, adds them
+    // together, and pushes the result into a third dataflow buffer. `tile_write_multi_core` takes tiles from the third
+    // dataflow buffer and writes them to the output tensor c.
     //
-    // The vector add example consists of 3 kernels. `interleaved_tile_read`
-    // reads tiles from the input buffers A and B into 2 circular buffers. `add`
-    // reads tiles from the circular buffers, adds them together, and dumps the
-    // result into a third circular buffer. `tile_write` reads tiles from the
-    // third circular buffer and writes them to the output buffer C.
-    std::vector<uint32_t> reader_compile_time_args = {(std::uint32_t)tt::CBIndex::c_0, (std::uint32_t)tt::CBIndex::c_1};
-    std::unordered_map<std::string, uint32_t> reader_named_compile_time_args = {
-        {"c_0", (std::uint32_t)tt::CBIndex::c_0}, {"c_1", (std::uint32_t)tt::CBIndex::c_1}};
-    TensorAccessorArgs(*a).append_to(reader_compile_time_args);
-    TensorAccessorArgs(*b).append_to(reader_compile_time_args);
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)tt::CBIndex::c_2};
-    TensorAccessorArgs(*c).append_to(writer_compile_time_args);
-    std::vector<uint32_t> compute_compile_time_args = {
-        (std::uint32_t)tt::CBIndex::c_0, (std::uint32_t)tt::CBIndex::c_1, (std::uint32_t)tt::CBIndex::c_2};
-    std::unordered_map<std::string, uint32_t> compute_named_compile_time_args = {
-        {"c_0", (std::uint32_t)tt::CBIndex::c_0},
-        {"c_1", (std::uint32_t)tt::CBIndex::c_1},
-        {"c_2", (std::uint32_t)tt::CBIndex::c_2}};
+    // Each kernel's slice of work is given by its runtime arguments n_tiles and start_tile_id, set per node below.
+    KernelSpec reader{
+        .unique_id = KernelSpecName{"reader"},
+        .source = OVERRIDE_KERNEL_PREFIX "vecadd_multi_core/kernels/interleaved_tile_read_multi_core.cpp",
+        .dfb_bindings = {ProducerOf(DFBSpecName{"in0"}, "in0"), ProducerOf(DFBSpecName{"in1"}, "in1")},
+        .tensor_bindings =
+            {
+                {.tensor_parameter_name = TensorParamName{"a"}, .accessor_name = "a"},
+                {.tensor_parameter_name = TensorParamName{"b"}, .accessor_name = "b"},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"n_tiles", "start_tile_id"}},
+        .hw_config = CreateReaderDataMovementConfig(),
+    };
+    KernelSpec writer{
+        .unique_id = KernelSpecName{"writer"},
+        .source = OVERRIDE_KERNEL_PREFIX "vecadd_multi_core/kernels/tile_write_multi_core.cpp",
+        .dfb_bindings = {ConsumerOf(DFBSpecName{"out"}, "out")},
+        .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"c"}, .accessor_name = "c"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"n_tiles", "start_tile_id"}},
+        .hw_config = CreateWriterDataMovementConfig(),
+    };
+    KernelSpec compute{
+        .unique_id = KernelSpecName{"compute"},
+        .source = OVERRIDE_KERNEL_PREFIX "vecadd_multi_core/kernels/add_multi_core.cpp",
+        .dfb_bindings =
+            {
+                ConsumerOf(DFBSpecName{"in0"}, "in0"),
+                ConsumerOf(DFBSpecName{"in1"}, "in1"),
+                ProducerOf(DFBSpecName{"out"}, "out"),
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"n_tiles"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
 
-    auto reader = CreateKernel(
-        program,
-        "tt_metal/programming_examples/vecadd_multi_core/kernels/"
-        "interleaved_tile_read_multi_core.cpp",
-        all_cores,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = reader_compile_time_args,
-            .named_compile_args = reader_named_compile_time_args});
-    auto writer = CreateKernel(
-        program,
-        "tt_metal/programming_examples/vecadd_multi_core/kernels/"
-        "tile_write_multi_core.cpp",
-        all_cores,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = writer_compile_time_args});
-    auto compute = CreateKernel(
-        program,
-        "tt_metal/programming_examples/vecadd_multi_core/"
-        "kernels/add_multi_core.cpp",
-        all_cores,
-        ComputeConfig{
-            .math_approx_mode = false,
-            .compile_args = compute_compile_time_args,
-            .defines = {},
-            .named_compile_args = compute_named_compile_time_args});
+    // All kernels run on every node that has work. The dataflow buffers are allocated on the same nodes.
+    const uint32_t dfb_num_tiles = 4;
+    ProgramSpec spec{
+        .name = "vecadd_multi_core",
+        .kernels = {reader, writer, compute},
+        .dataflow_buffers =
+            {
+                MakeDataflowBufferBFP16("in0", dfb_num_tiles),
+                MakeDataflowBufferBFP16("in1", dfb_num_tiles),
+                MakeDataflowBufferBFP16("out", dfb_num_tiles),
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = TensorParamName{"a"}, .spec = tensor_spec},
+                TensorParameter{.unique_id = TensorParamName{"b"}, .spec = tensor_spec},
+                TensorParameter{.unique_id = TensorParamName{"c"}, .spec = tensor_spec},
+            },
+        .work_units = {WorkUnitSpec{
+            .name = "all_cores",
+            .kernels = {KernelSpecName{"reader"}, KernelSpecName{"writer"}, KernelSpecName{"compute"}},
+            .target_nodes = all_cores,
+        }},
+    };
+    Program program(*mesh_device, spec);
 
+    // Set the runtime arguments for each node in the work groups. Give them a different starting point and amount of
+    // work to achieve SPMD.
+    KernelRunArgs reader_args{.kernel = KernelSpecName{"reader"}};
+    KernelRunArgs writer_args{.kernel = KernelSpecName{"writer"}};
+    KernelRunArgs compute_args{.kernel = KernelSpecName{"compute"}};
+    std::map<CoreCoord, uint32_t> core_tile_idx;
     auto work_groups = {
         std::make_pair(core_group_1, num_tiles_per_core_group_1),
         std::make_pair(core_group_2, num_tiles_per_core_group_2)};
-    // Set the runtime arguments for each core in the work groups. Give them a different starting and ending point to
-    // achieve SPMD
     uint32_t start_tile_id = 0;
     for (const auto& [group, work_per_core] : work_groups) {
         for (const auto& range : group.ranges()) {
             for (const auto& core : range) {
-                SetRuntimeArgs(program, reader, core, {a->address(), b->address(), work_per_core, start_tile_id});
-                SetRuntimeArgs(program, writer, core, {c->address(), work_per_core, start_tile_id});
-                SetRuntimeArgs(program, compute, core, {work_per_core, start_tile_id});
+                AddRuntimeArgsForNode(
+                    reader_args.runtime_arg_values,
+                    core,
+                    {{"n_tiles", work_per_core}, {"start_tile_id", start_tile_id}});
+                AddRuntimeArgsForNode(
+                    writer_args.runtime_arg_values,
+                    core,
+                    {{"n_tiles", work_per_core}, {"start_tile_id", start_tile_id}});
+                AddRuntimeArgsForNode(compute_args.runtime_arg_values, core, {{"n_tiles", work_per_core}});
                 core_tile_idx[core] = start_tile_id;  // Save the mapping so we can print the results later.
 
                 start_tile_id += work_per_core;
             }
         }
     }
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {reader_args, writer_args, compute_args};
+    run_args.tensor_args = {
+        {TensorParamName{"a"}, TensorArgument{a}},
+        {TensorParamName{"b"}, TensorArgument{b}},
+        {TensorParamName{"c"}, TensorArgument{c}},
+    };
+    program.set_program_run_args(run_args);
 
-    EnqueueWriteMeshBuffer(cq, a, a_data, false);
-    EnqueueWriteMeshBuffer(cq, b, b_data, false);
-    // Enqueue the program
-    workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, false);
+    // Upload the inputs and enqueue the program.
+    cq.enqueue_write_tensor(HostTensor::from_vector(a_data, tensor_spec), a);
+    cq.enqueue_write_tensor(HostTensor::from_vector(b_data, tensor_spec), b);
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
 
+    // Read the output tensor. The read waits for the program, as the command queue executes in order.
+    std::vector<bfloat16> c_data = cq.enqueue_read_tensor(c).to_vector<bfloat16>();
     std::cout << "Kernel execution finished" << std::endl;
 
-    // Read the output buffer.
-    std::vector<bfloat16> c_data;
-    distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
-
-    // Print partial results so we can see the output is correct (plus or minus
-    // some error due to BFP16 precision)
+    // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision).
+    // Print some results from the nodes in the first column to illustrate the computation.
     std::cout << "Partial results: (note we are running under BFP16. It's going "
                  "to be less accurate)\n";
-    // Print some results from some of the cores to illustrate the computation
-    for (uint32_t core_y = 0; core_y < num_cores_y; core_y++) {
+    for (uint32_t core_y = 0; core_y < core_grid.y; core_y++) {
         CoreCoord core(0, core_y);
         if (!core_tile_idx.contains(core)) {
-            continue;  // This core did not participate in the computation.
+            continue;  // This node did not participate in the computation.
         }
-        fmt::print("Core {}:\n", core);
+        fmt::print("Core {}:\n", core.str());
 
-        auto start_idx = core_tile_idx.at(core) * tile_size;
+        auto start_idx = core_tile_idx.at(core) * tile_elements;
         for (uint32_t i = 0; i < 10; i++) {
             fmt::print(
                 "Index {}: {} + {} = {}\n",
@@ -300,5 +310,5 @@ int main(int argc, char** argv) {
 
     // Finally, we close the device.
     mesh_device->close();
-    return 0;
+    return pass ? 0 : 1;
 }

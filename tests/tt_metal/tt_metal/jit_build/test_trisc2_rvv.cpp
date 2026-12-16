@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Compile-only coverage for ComputeConfig::enable_trisc2_rvv — the Blackhole opt-in
+// Compile-only coverage for ComputeHardwareConfig::config_12x.enable_pack_rvv — the Blackhole opt-in
 // that compiles a kernel's TRISC2 (pack) translation unit with the RISC-V Vector (Zve32f)
 // extension.
 //
@@ -31,9 +31,6 @@
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "impl/context/metal_context.hpp"
@@ -56,8 +53,7 @@ constexpr const char* kBhVectorTensixMcpu = "-mcpu=tt-bh-vector-tensix";
 constexpr uint32_t kVaddScratchBase = 512 * 1024;
 constexpr uint32_t kVaddNumElements = 64;
 constexpr const char* kQuasarBlackholeOnly =
-    "enable_trisc2_rvv is Blackhole-only (Quasar's RVV opt-in is enable_unpack_rvv on TRISC0), and the legacy "
-    "ComputeConfig path this test uses is rejected on Quasar";
+    "enable_pack_rvv is Blackhole-only (Quasar's RVV opt-in is enable_unpack_rvv on TRISC0)";
 
 bool sfpi_supports_bh_vector_tensix() {
     return jit_build_test::sfpi_gxx_accepts(
@@ -125,27 +121,16 @@ template <typename MockArch>
 class Trisc2RvvFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
     std::shared_ptr<Kernel> compile_rvv_kernel(bool enable_trisc2_rvv) {
-        distributed::MeshDevice* device = this->devices_.at(0).get();
-        Program program = CreateProgram(*device);
-        KernelHandle handle = CreateKernel(
-            program,
-            kRvvKernelPath,
-            CoreCoord{0, 0},
-            ComputeConfig{
-                .enable_trisc2_rvv = enable_trisc2_rvv,
-                .compile_args = {kVaddScratchBase, kVaddNumElements},
-            });
-        program.impl().compile(device);
-        return program.impl().get_kernel(handle);
-    }
-
-    std::shared_ptr<Kernel> compile_rvv_kernel_metal2_knob_off() {
+        ComputeHardwareConfig hw_config{};
+        if (enable_trisc2_rvv) {
+            hw_config.config_12x = ComputeHardwareConfig::Compute12XConfig{.enable_pack_rvv = true};
+        }
         KernelSpec kernel_spec{
             .unique_id = KernelSpecName{"trisc2_rvv_vadd"},
             .source = std::filesystem::path(kRvvKernelPath),
-            .hw_config = ComputeHardwareConfig{},
+            .hw_config = hw_config,
         };
-        // Passed for parity with compile_rvv_kernel(false); knob-off never compiles the RVV reads.
+        // Knob-off never compiles the RVV reads, so these only matter when the knob is on.
         kernel_spec.advanced_options.compile_time_varargs = {kVaddScratchBase, kVaddNumElements};
         return this->compile_single_kernel_spec(std::move(kernel_spec));
     }
@@ -177,8 +162,7 @@ protected:
 TYPED_TEST_SUITE(Trisc2RvvFixture, JitBuildMockArchs, JitBuildMockArchName);
 
 TYPED_TEST(Trisc2RvvFixture, KnobOffRecipesCarryNoVectorFlags) {
-    auto kernel = this->is_quasar() ? this->compile_rvv_kernel_metal2_knob_off()
-                                    : this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    auto kernel = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
     for (uint32_t processor_id : this->binary_processor_types(*kernel)) {
         const std::string cflags = this->recipe_cflags(kernel, processor_id);
         EXPECT_EQ(cflags.find("vector-tensix"), std::string::npos) << "trisc" << processor_id;

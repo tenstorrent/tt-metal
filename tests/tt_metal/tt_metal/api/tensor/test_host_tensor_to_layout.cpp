@@ -25,7 +25,7 @@
 #include <vector>
 
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>

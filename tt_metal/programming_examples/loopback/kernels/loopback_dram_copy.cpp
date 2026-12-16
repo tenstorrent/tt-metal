@@ -4,38 +4,34 @@
 
 #include <cstdint>
 
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+
 void kernel_main() {
-    // Read parameters from the kernel arguments
-    std::uint32_t l1_buffer_addr = get_arg_val<uint32_t>(0);
+    // Number of tiles to copy: a named runtime argument, set by the host in ProgramRunArgs.
+    const uint32_t num_tiles = get_arg(args::num_tiles);
 
-    // Address and the DRAM bank ID of the source buffer
-    std::uint32_t dram_buffer_src_addr = get_arg_val<uint32_t>(1);
+    // Accessors for the source and destination tensors in DRAM. The tensors' addresses and page layout come from the
+    // kernel's tensor bindings.
+    TensorAccessor input(tensor::input);
+    TensorAccessor output(tensor::output);
 
-    // Address and the DRAM bank ID of the destination buffer
-    std::uint32_t dram_buffer_dst_addr = get_arg_val<uint32_t>(2);
+    // The L1 staging area. The host sized it to one tile, which is also the tensors' page size (TILE layout).
+    Scratchpad<uint8_t> staging(scratch::staging);
+    const uint32_t tile_size_bytes = staging.size_in_bytes();
 
-    // Size of the buffer in bytes
-    std::uint32_t num_tiles = get_arg_val<uint32_t>(3);
-
-    // Each tile is 32x32 elements of bfloat16, which is 2 bytes per element.
-    // So the tile size in bytes is 32 * 32 * 2 = 2048 bytes.
-    // Note that this is the same as the tile size used in the host code
-    // when creating the buffers.
-    constexpr auto in0_args = TensorAccessorArgs<0>();
-    const auto in0 = TensorAccessor(in0_args, dram_buffer_src_addr);
-
-    constexpr auto out0_args = TensorAccessorArgs<in0_args.next_compile_time_args_offset()>();
-    const auto out0 = TensorAccessor(out0_args, dram_buffer_dst_addr);
-
+    Noc noc;
     for (uint32_t i = 0; i < num_tiles; i++) {
-        // Issue a read to the NoC and write to the L1 buffer. This operation is asynchronous.
+        // Issue a read to the NoC and write to the L1 scratchpad. This operation is asynchronous,
         // thus a barrier is needed to ensure that the read is complete before the write.
-        noc_async_read_page(i, in0, l1_buffer_addr);
-        noc_async_read_barrier();
-        // Write back the tile to the destination DRAM buffer.
+        noc.async_read(input, staging, tile_size_bytes, {.page_id = i}, {});
+        noc.async_read_barrier();
+        // Write back the tile to the destination DRAM tensor.
         // Again, this is an asynchronous operation, so we need a barrier to ensure the write
-        // is complete before the next iteration.
-        noc_async_write_page(i, out0, l1_buffer_addr);
-        noc_async_write_barrier();
+        // is complete before the next iteration overwrites the scratchpad.
+        noc.async_write(staging, output, tile_size_bytes, {}, {.page_id = i});
+        noc.async_write_barrier();
     }
 }

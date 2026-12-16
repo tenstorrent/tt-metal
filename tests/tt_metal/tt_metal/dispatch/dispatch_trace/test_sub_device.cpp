@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <array>
 #include <cstdint>
@@ -12,9 +12,8 @@
 #include <vector>
 
 #include "command_queue_fixture.hpp"
-#include "dispatch_test_utils.hpp"
 #include "gtest/gtest.h"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include <tt_stl/span.hpp>
 #include "sub_device_test_utils.hpp"

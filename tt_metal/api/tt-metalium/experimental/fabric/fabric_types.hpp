@@ -43,6 +43,16 @@ enum class FabricUDMMode : uint32_t {
     ENABLED = 1,
 };
 
+enum class RoutingDirection {
+    N = 0,
+    E = 1,
+    S = 2,
+    W = 3,
+    Z = 4,
+    C = 5,     // Centre, means that destination is same as source
+    NONE = 6,  // No direction, means that destination is not reachable
+};
+
 // Fabric manager mode configuration
 enum class FabricManagerMode : uint32_t {
     INIT_FABRIC = 1 << 0,

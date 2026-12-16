@@ -43,11 +43,6 @@ on:
         default: true
         type: boolean
         description: "Run the TTSim suite"
-      run-ttnn-sanity-tests:
-        required: false
-        type: boolean
-        default: true
-        description: "Run TTNN sanity tests"
       run-t3000-sanity-tests:
         required: false
         type: boolean
@@ -68,16 +63,6 @@ on:
         type: boolean
         default: true
         description: "Run TTSim sanity tests"
-      run-blackhole-multi-card-sanity-tests:
-        required: false
-        default: true
-        type: boolean
-        description: "Run Blackhole multi-card sanity tests"
-      run-models-sanity-tests:
-        required: false
-        default: true
-        type: boolean
-        description: "Run model sanity tests (WH Galaxy)"
       run-llk-sanity-tests:
         required: false
         default: false
@@ -157,11 +142,6 @@ on:
         default: true
         type: boolean
         description: "Use Ubuntu instead of manylinux for the wheel build."
-      run-ttnn-sanity-tests:
-        required: false
-        default: true
-        type: boolean
-        description: "Run TTNN sanity tests"
       run-t3000-sanity-tests:
         required: false
         default: true
@@ -182,16 +162,6 @@ on:
         default: true
         type: boolean
         description: "Run TTSim sanity tests"
-      run-blackhole-multi-card-sanity-tests:
-        required: false
-        default: true
-        type: boolean
-        description: "Run Blackhole multi-card sanity tests"
-      run-models-sanity-tests:
-        required: false
-        default: true
-        type: boolean
-        description: "Run model sanity tests (WH Galaxy)"
       run-llk-sanity-tests:
         required: false
         default: false
@@ -360,33 +330,11 @@ jobs:
       test-docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
       llk-ci-docker-image: ${{ needs.build-artifact.outputs.llk-ci-docker-image }}
 
-  bake-env-ci-test-wheel:
-    needs: [build-artifact, resolve-ref]
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      # Canonical, never a resolve-docker-pull-refs output: that one is
-      # Harbor-prefixed and the producer runs GitHub-hosted with no Harbor access.
-      base-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-env
-      image-name: prebuilt-tests-env-image
-      checkout-source: true
-      build-args: PROFILE=wheel
-      # Must match what build-artifact was given, or src/ and the wheel disagree.
-      source-ref: ${{ needs.resolve-ref.outputs.sha }}
-
   bake-env-dev-full:
     needs: [build-artifact, resolve-ref, generate-sku-matrix]
-    # Only the silicon suites (t3000, fabric, umd, blackhole-multi-card, models) use this
-    # image. A simulator-only run (every push to main) would build and push a per-commit
-    # image to GHCR that nothing pulls, so skip it there. ttnn's sim legs use
-    # bake-env-ci-test-wheel, which still runs.
+    # Only the silicon suites (t3000, fabric, umd) use this image. A simulator-only run
+    # (every push to main) would build and push a per-commit image to GHCR that nothing
+    # pulls, so skip it there.
     if: ${{ !cancelled() && needs.build-artifact.result == 'success' && (needs.generate-sku-matrix.outputs.run-wormhole == 'true' || needs.generate-sku-matrix.outputs.run-blackhole == 'true') }}
     uses: ./.github/workflows/build-prebuilt-tests-image.yaml
     permissions:
@@ -452,8 +400,8 @@ jobs:
           # wh-skus / bh-skus are per-arch lists: pass these to an impl when this pipeline
           # must restrict a multi-architecture tests YAML to one architecture (umd-sanity-tests).
           # sanity-skus is the union of every enabled arch's list below: pass this to an impl
-          # whose tests yaml spans multiple architectures in one file (ttnn-sanity-tests,
-          # blackhole-multi-card-fast-sanity-tests). prepare_test_matrix.py
+          # whose tests yaml spans multiple architectures in one file (t3000-sanity-tests,
+          # llk-sanity-tests). prepare_test_matrix.py
           # intersects whichever list it's given against each test's own `skus:` map, so handing
           # a wider list than a given tests yaml needs is safe -- SKUs the yaml doesn't reference
           # simply produce no matrix rows for that impl.
@@ -503,29 +451,6 @@ jobs:
           echo "run-blackhole=$run_blackhole" >> "$GITHUB_OUTPUT"
           echo "run-sim=$run_sim" >> "$GITHUB_OUTPUT"
 
-  # TTNN sanity tests
-  ttnn-sanity-tests:
-    # The bake feeds prebuilt-image but is deliberately absent from `if`: a failed
-    # bake yields an empty ref and the legs fall back to the artifact path, rather
-    # than skipping and counting as success in workflow-status.
-    needs: [build-artifact, generate-sku-matrix, bake-env-ci-test-wheel, resolve-ref]
-    secrets: inherit
-    if: ${{ always() && !cancelled() && needs.build-artifact.result == 'success' && needs.generate-sku-matrix.outputs.sanity-skus != '' && toJSON(inputs.run-ttnn-sanity-tests) != 'false' }}
-    uses: ./.github/workflows/ttnn-sanity-tests-impl.yaml
-    with:
-      summary-scope: ${{ inputs.platform }}
-      # HW and sim SKUs share one call; sim_* SKUs run on ubuntu-latest (no Harbor access), so this
-      # uses the canonical GHCR image from build-artifact (not the Harbor-resolved ref).
-      enabled-skus: ${{ needs.generate-sku-matrix.outputs.sanity-skus }}
-      docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enable-watcher: ${{ inputs.enable-watcher || false }}
-      timeout-minutes-override: ${{ inputs.enable-watcher && 240 || 0 }}
-      enable-lightweight-kernel-asserts: ${{ inputs.enable-lightweight-kernel-asserts || false }}
-      enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
-      ref: ${{ needs.resolve-ref.outputs.sha }}
-      prebuilt-image: ${{ needs.bake-env-ci-test-wheel.outputs.image }}
-
   t3000-sanity-tests:
     if: ${{ always() && !cancelled() && needs.build-artifact.result == 'success' && needs.generate-sku-matrix.outputs.run-wormhole == 'true' && toJSON(inputs.run-t3000-sanity-tests) != 'false' }}
     # bake-env-dev-full is in needs but deliberately absent from the if: above.
@@ -536,7 +461,7 @@ jobs:
     uses: ./.github/workflows/t3000-sanity-tests-impl.yaml
     with:
       summary-scope: ${{ inputs.platform }}
-      # sanity-skus, same as ttnn-sanity-tests/blackhole-multi-card-fast-sanity-tests.
+      # sanity-skus, the union of every enabled arch's SKUs.
       # t3000_sanity_tests.yaml today only defines wh_llmbox_civ2; every other SKU in the
       # list (wh_n300_civ2, wh_llmbox, wh_llmbox_civ2_viommu, wh_llmbox_perf, and any bh_*/sim_*
       # entries) simply produces no matrix row here until/unless a test entry references it.
@@ -616,42 +541,6 @@ jobs:
       enabled-skus: ${{ needs.generate-sku-matrix.outputs.sim-skus }}
       ref: ${{ needs.resolve-ref.outputs.sha }}
 
-  # Blackhole multi-card post-commit tests (QB2/P300 box).
-  blackhole-multi-card-fast-sanity-tests:
-    if: ${{ always() && !cancelled() && needs.build-artifact.result == 'success' && needs.generate-sku-matrix.outputs.run-blackhole == 'true' && toJSON(inputs.run-blackhole-multi-card-sanity-tests) != 'false' }}
-    # bake-env-dev-full is in needs but deliberately absent from the if: above.
-    # A failed bake leaves the ref empty and the leg falls back to the artifact
-    # path, which a gate on the bake would turn into a skipped suite instead.
-    needs: [build-artifact, generate-sku-matrix, bake-env-dev-full, resolve-ref]
-    secrets: inherit
-    uses: ./.github/workflows/blackhole-multi-card-sanity-tests-impl.yaml
-    with:
-      summary-scope: ${{ inputs.platform }}
-      enabled-skus: ${{ needs.generate-sku-matrix.outputs.sanity-skus }}
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      prebuilt-image: ${{ needs.bake-env-dev-full.outputs.image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
-      ref: ${{ needs.resolve-ref.outputs.sha }}
-
-  # Model sanity tests (WH Galaxy).
-  models-sanity-tests:
-    if: ${{ always() && !cancelled() && needs.build-artifact.result == 'success' && needs.generate-sku-matrix.outputs.run-wormhole == 'true' && toJSON(inputs.run-models-sanity-tests) != 'false' }}
-    # bake-env-dev-full is in needs but deliberately absent from the if: above.
-    # A failed bake leaves the ref empty and the leg falls back to the artifact
-    # path, which a gate on the bake would turn into a skipped suite instead.
-    needs: [build-artifact, generate-sku-matrix, bake-env-dev-full, resolve-ref]
-    secrets: inherit
-    uses: ./.github/workflows/models-sanity-tests-impl.yaml
-    with:
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      prebuilt-image: ${{ needs.bake-env-dev-full.outputs.image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      ref: ${{ needs.resolve-ref.outputs.sha }}
-      summary-scope: ${{ inputs.platform }}
-
   # LLK sanity (tt-llk python_tests smoke, WH + BH). Opt-in: run-llk-sanity-tests defaults
   # to false, so this leg is off unless a caller asks for it. The `== 'true'` gate (rather
   # than `!= 'false'`, which every default-true toggle above uses) excludes push/schedule,
@@ -665,7 +554,7 @@ jobs:
     uses: ./.github/workflows/llk-smoke-impl.yaml
     with:
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.llk-ci-docker-image }}
-      # sanity-skus, same as ttnn-sanity-tests. llk_pr_gate_tests.yaml's hardware rows
+      # sanity-skus, as t3000-sanity-tests. llk_pr_gate_tests.yaml's hardware rows
       # are wh_n150_civ2 and bh_p150b_civ2_viommu; sim_quasar_xl is the PR-gate ttsim
       # shards and is absent from sanity-skus, so every other SKU in the list produces no
       # matrix row, and a sim-only run yields none at all (the arch gate above also stops
@@ -708,13 +597,10 @@ jobs:
       - build-artifact
       - resolve-docker-pull-refs
       - generate-sku-matrix
-      - ttnn-sanity-tests
       - t3000-sanity-tests
       - umd-sanity-tests
       - ttsim-sanity-tests
       - runtime-sim-sanity-tests
-      - blackhole-multi-card-fast-sanity-tests
-      - models-sanity-tests
       # The two LLK legs are deliberately absent, as fabric-sanity-tests already is: an
       # impl belongs here only once it uploads per-leg ai_summary/job artifacts, and
       # llk-smoke-impl uploads none (it publishes JUnit instead). Reconciliation flags an

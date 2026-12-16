@@ -4,7 +4,7 @@
 
 #include <gtest/gtest.h>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "tt_metal/fabric/topology_mapper.hpp"
 #include <algorithm>
 #include <array>
@@ -1354,7 +1354,7 @@ TEST(MultiHost, SC20RelaxedChannelRules) {
     }
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
-        "models/demos/deepseek_v3_b1/scaleout_configs/blitz_decode_mesh_graph_descriptor_supercluster_20.textproto";
+        "tests/tt_metal/tt_fabric/custom_mesh_descriptors/blitz_decode_mesh_graph_descriptor_supercluster_20.textproto";
     auto control_plane = make_control_plane(
         mesh_graph_desc_path.string(),
         tt::tt_fabric::FabricConfig::FABRIC_2D,

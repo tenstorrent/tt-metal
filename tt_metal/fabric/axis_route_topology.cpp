@@ -14,7 +14,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
 
 #include "protobuf/mesh_graph_descriptor.pb.h"
 

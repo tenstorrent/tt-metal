@@ -15,10 +15,8 @@
 namespace tt::tt_metal {
 
 // Fwd declares
-struct ProgramDescriptor;
 struct ProgramSpec;
 struct ProgramRunArgs;
-class CircularBuffer;
 class Program;
 
 namespace distributed {
@@ -42,16 +40,8 @@ public:
     // Kernel config layout and capacity are validated when the Program is
     // finalized as part of a MeshWorkload.
     //
-    // Runtime arguments for Programs created from a ProgramSpec must be configured through
-    // set_program_run_args or update_program_run_args, not the legacy host APIs.
+    // Runtime arguments are configured through set_program_run_args or update_program_run_args.
     explicit Program(distributed::MeshDevice& mesh_device, const ProgramSpec& spec);
-
-    // Alternative "ProgramDescriptor" API, created for TTNN generic op
-    explicit Program(const ProgramDescriptor& descriptor);
-
-    // Same, but binds the Program to the MetalEnv that owns `mesh_device` (see CreateProgram(MeshDevice&)).
-    // Transitional: goes away together with the ProgramDescriptor path.
-    Program(distributed::MeshDevice& mesh_device, const ProgramDescriptor& descriptor);
 
     // Internal: construct from an already-built ProgramImpl.
     explicit Program(std::shared_ptr<detail::ProgramImpl> impl);
@@ -135,21 +125,11 @@ public:
     void set_runtime_id(ProgramId id);
     ProgramId get_runtime_id() const;
 
-    //////////////////////////////
-    // Buffer related functions:
-    //////////////////////////////
-
-    // Used in ops.
-    std::vector<std::shared_ptr<CircularBuffer>> circular_buffers() const;
-
     // debug/test/internal usage.
     detail::ProgramImpl& impl() { return *internal_; }
     const detail::ProgramImpl& impl() const { return *internal_; }
 
 private:
-    // Shared by both descriptor constructors; `internal_` must already be set.
-    void populate_from_descriptor(const ProgramDescriptor& descriptor);
-
     // The internal ProgramImpl may outlive the Program object if it's in-use by a command queue.
     std::shared_ptr<detail::ProgramImpl> internal_;
 };

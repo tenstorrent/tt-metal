@@ -6,7 +6,7 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "mesh_dispatch_fixture.hpp"

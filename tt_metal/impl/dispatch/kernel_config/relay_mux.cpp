@@ -14,8 +14,9 @@
 #include "tt-metalium/execution/slow_dispatch.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <algorithm>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "tt_metal/fabric/fabric.hpp"
+#include "impl/program/legacy_host_api.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -202,7 +203,7 @@ uint32_t RelayMux::get_dispatch_link_index(
     bool is_galaxy_cluster,
     tt::tt_fabric::FabricNodeId src_fabric_node_id,
     tt::tt_fabric::FabricNodeId dst_fabric_node_id,
-    IDevice* device) {
+    Device* device) {
     if (is_galaxy_cluster && device->is_mmio_capable()) {
         const auto forwarding_direction =
             control_plane.get_forwarding_direction(src_fabric_node_id, dst_fabric_node_id);

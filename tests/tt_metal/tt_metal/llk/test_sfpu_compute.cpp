@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include <algorithm>
@@ -33,10 +32,8 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"
@@ -3816,16 +3813,6 @@ KernelSpec make_writer_unary_quasar_spec(const KernelSpecName& kernel_id, const 
     };
 }
 
-// Creates a writer_unary kernel on the legacy (non-Quasar) path.
-tt_metal::KernelHandle create_legacy_writer_kernel(tt_metal::Program& program, const SfpuConfig& cfg) {
-    return tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        cfg.cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-}
-
 // Compiles `spec`, sets `params`, uploads each input buffer, launches on the device, and
 // returns the raw output tile data. Shared by the binary and ternary Quasar SFPU runners.
 std::vector<uint32_t> sfpu_quasar_run(
@@ -4129,211 +4116,140 @@ bool run_sfpu_ternary_three_input_buffer(distributed::MeshDevice& mesh_device, c
     std::map<std::string, std::string> sfpu_defines = sfpu_util::sfpu_ternary_op_to_op_name.at(test_config.sfpu_op);
     sfpu_defines["SFPU_TERNARY_OP"] = "1";
 
-    std::vector<uint32_t> dest_buffer_data;
-    if (mesh_device.arch() == ARCH::QUASAR) {
-        const DFBSpecName IN0_DFB{"in0_dfb"};
-        const DFBSpecName IN1_DFB{"in1_dfb"};
-        const DFBSpecName IN2_DFB{"in2_dfb"};
-        const DFBSpecName OUT_DFB{"out_dfb"};
-        const KernelSpecName READER{"reader"};
-        const KernelSpecName WRITER{"writer"};
-        const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName IN0_DFB{"in0_dfb"};
+    const DFBSpecName IN1_DFB{"in1_dfb"};
+    const DFBSpecName IN2_DFB{"in2_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-        const auto node = extract_single_core_node(test_config, "Metal 2.0 ternary SFPU path");
+    const auto node = extract_single_core_node(test_config, "Metal 2.0 ternary SFPU path");
 
-        KernelSpec reader_spec{
-            .unique_id = READER,
-            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_2_0.cpp",
-            .num_threads = 1,
-            .compiler_options = {.defines = {{"LOAD_BUF2_DATA", "1"}}},
-            .dfb_bindings =
-                {{
-                     .dfb_spec_name = IN0_DFB,
-                     .accessor_name = "in0",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 },
-                 {
-                     .dfb_spec_name = IN1_DFB,
-                     .accessor_name = "in1",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 },
-                 {
-                     .dfb_spec_name = IN2_DFB,
-                     .accessor_name = "in2",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 }},
-            .runtime_arg_schema =
-                {.runtime_arg_names =
-                     {"src0_addr",
-                      "src0_bank_id",
-                      "src1_addr",
-                      "src1_bank_id",
-                      "num_tiles",
-                      "src2_addr",
-                      "src2_bank_id"}},
-            .hw_config =
-                DataMovementHardwareConfig{
-                    .config_2xx =
-                        DataMovementHardwareConfig::DataMovement2XXConfig{
-                            .disable_dfb_implicit_sync_for_all = true,
-                        },
-                },
-        };
-
-        ComputeHardwareConfig compute_hw_config;
-        compute_hw_config = ComputeHardwareConfig{
-            .sfpu_precision_mode =
-                test_config.approx_mode ? tt::tt_metal::Precision::Approximate : tt::tt_metal::Precision::Precise,
-        };
-
-        KernelSpec compute_spec{
-            .unique_id = COMPUTE,
-            .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu_2_0.cpp",
-            .num_threads = 1,
-            .compiler_options = {.defines = to_kernel_defines(sfpu_defines)},
-            .dfb_bindings =
-                {{
-                     .dfb_spec_name = IN0_DFB,
-                     .accessor_name = "in0",
-                     .endpoint_type = DFBEndpointType::CONSUMER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 },
-                 {
-                     .dfb_spec_name = IN1_DFB,
-                     .accessor_name = "in1",
-                     .endpoint_type = DFBEndpointType::CONSUMER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 },
-                 {
-                     .dfb_spec_name = IN2_DFB,
-                     .accessor_name = "in2",
-                     .endpoint_type = DFBEndpointType::CONSUMER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 },
-                 {
-                     .dfb_spec_name = OUT_DFB,
-                     .accessor_name = "out",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                     .access_pattern = DFBAccessPattern::STRIDED,
-                 }},
-            .compile_time_args =
-                {{"per_core_block_cnt", 1u}, {"per_core_block_size", static_cast<uint32_t>(test_config.num_tiles)}},
-            .hw_config = compute_hw_config,
-        };
-
-        ProgramSpec spec{
-            .name = "sfpu_ternary_compute",
-            .kernels = {reader_spec, make_writer_unary_quasar_spec(WRITER, OUT_DFB), compute_spec},
-            .dataflow_buffers =
-                {make_dfb_spec(IN0_DFB, test_config, test_config.l1_input_data_format),
-                 make_dfb_spec(IN1_DFB, test_config, test_config.l1_input_data_format),
-                 make_dfb_spec(IN2_DFB, test_config, test_config.l1_input_data_format),
-                 make_dfb_spec(OUT_DFB, test_config, test_config.l1_output_data_format)},
-            .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node}},
-        };
-
-        ProgramRunArgs params;
-        params.kernel_run_args = {
-            ProgramRunArgs::KernelRunArgs{
-                .kernel = READER,
-                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                    node,
-                    {{"src0_addr", input0_dram_buffer->address()},
-                     {"src0_bank_id", 0u},
-                     {"src1_addr", input1_dram_buffer->address()},
-                     {"src1_bank_id", 0u},
-                     {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)},
-                     {"src2_addr", input2_dram_buffer->address()},
-                     {"src2_bank_id", 0u}}),
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = {{"LOAD_BUF2_DATA", "1"}}},
+        .dfb_bindings =
+            {{
+                 .dfb_spec_name = IN0_DFB,
+                 .accessor_name = "in0",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = IN1_DFB,
+                 .accessor_name = "in1",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = IN2_DFB,
+                 .accessor_name = "in2",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             }},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src0_addr",
+                  "src0_bank_id",
+                  "src1_addr",
+                  "src1_bank_id",
+                  "num_tiles",
+                  "src2_addr",
+                  "src2_bank_id"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_2xx =
+                    DataMovementHardwareConfig::DataMovement2XXConfig{
+                        .disable_dfb_implicit_sync_for_all = true,
+                    },
             },
-            ProgramRunArgs::KernelRunArgs{
-                .kernel = WRITER,
-                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                    node,
-                    {{"dst_addr", output_dram_buffer->address()},
-                     {"bank_id", 0u},
-                     {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)}}),
-            },
-            ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
-        };
-        dest_buffer_data = sfpu_quasar_run(
-            mesh_device,
-            spec,
-            params,
-            {{input0_dram_buffer, &packed_in0}, {input1_dram_buffer, &packed_in1}, {input2_dram_buffer, &packed_in2}},
-            output_dram_buffer);
-    } else {
-        auto& cq = mesh_device.mesh_command_queue(0);
-        tt_metal::Program program = tt_metal::CreateProgram(mesh_device);
+    };
 
-        // reader_binary.cpp with LOAD_BUF2_DATA:
-        //   {src0_addr, src0_bank, src1_addr, src1_bank, num_tiles, src2_addr, src2_bank}
-        vector<uint32_t> reader_rt_args = {
-            (uint32_t)input0_dram_buffer->address(),
-            0u,
-            (uint32_t)input1_dram_buffer->address(),
-            0u,
-            (uint32_t)test_config.num_tiles,
-            (uint32_t)input2_dram_buffer->address(),
-            0u,
-        };
-        vector<uint32_t> writer_rt_args = {
-            (uint32_t)output_dram_buffer->address(), 0u, (uint32_t)test_config.num_tiles};
-        // eltwise_sfpu.cpp ternary path reads {per_core_block_cnt, per_core_block_size} as compile-time args.
-        vector<uint32_t> compute_kernel_args = {1u, (uint32_t)test_config.num_tiles};
+    ComputeHardwareConfig compute_hw_config;
+    compute_hw_config = ComputeHardwareConfig{
+        .sfpu_precision_mode =
+            test_config.approx_mode ? tt::tt_metal::Precision::Approximate : tt::tt_metal::Precision::Precise,
+    };
 
-        for (const CoreRange& core_range : test_config.cores.ranges()) {
-            auto make_input_cb = [&](tt::CBIndex idx) {
-                return tt_metal::CircularBufferConfig(per_buffer_byte_size, {{idx, test_config.l1_input_data_format}})
-                    .set_page_size(idx, test_config.tile_byte_size);
-            };
-            tt_metal::CreateCircularBuffer(program, core_range, make_input_cb(tt::CBIndex::c_0));
-            tt_metal::CreateCircularBuffer(program, core_range, make_input_cb(tt::CBIndex::c_1));
-            tt_metal::CreateCircularBuffer(program, core_range, make_input_cb(tt::CBIndex::c_2));
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = to_kernel_defines(sfpu_defines)},
+        .dfb_bindings =
+            {{
+                 .dfb_spec_name = IN0_DFB,
+                 .accessor_name = "in0",
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = IN1_DFB,
+                 .accessor_name = "in1",
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = IN2_DFB,
+                 .accessor_name = "in2",
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = OUT_DFB,
+                 .accessor_name = "out",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             }},
+        .compile_time_args =
+            {{"per_core_block_cnt", 1u}, {"per_core_block_size", static_cast<uint32_t>(test_config.num_tiles)}},
+        .hw_config = compute_hw_config,
+    };
 
-            tt_metal::CircularBufferConfig l1_output_cb_config =
-                tt_metal::CircularBufferConfig(
-                    per_buffer_byte_size, {{tt::CBIndex::c_16, test_config.l1_output_data_format}})
-                    .set_page_size(tt::CBIndex::c_16, test_config.tile_byte_size);
-            tt_metal::CreateCircularBuffer(program, core_range, l1_output_cb_config);
+    ProgramSpec spec{
+        .name = "sfpu_ternary_compute",
+        .kernels = {reader_spec, make_writer_unary_quasar_spec(WRITER, OUT_DFB), compute_spec},
+        .dataflow_buffers =
+            {make_dfb_spec(IN0_DFB, test_config, test_config.l1_input_data_format),
+             make_dfb_spec(IN1_DFB, test_config, test_config.l1_input_data_format),
+             make_dfb_spec(IN2_DFB, test_config, test_config.l1_input_data_format),
+             make_dfb_spec(OUT_DFB, test_config, test_config.l1_output_data_format)},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node}},
+    };
 
-            auto reader_kernel = tt_metal::CreateKernel(
-                program,
-                "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-                test_config.cores,
-                tt_metal::DataMovementConfig{
-                    .processor = tt_metal::DataMovementProcessor::RISCV_1,
-                    .noc = tt_metal::NOC::RISCV_1_default,
-                    .defines = {{"LOAD_BUF2_DATA", "1"}}});
-
-            auto writer_kernel = create_legacy_writer_kernel(program, test_config);
-
-            tt_metal::CreateKernel(
-                program,
-                "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu.cpp",
-                test_config.cores,
-                tt_metal::ComputeConfig{
-                    .dst_full_sync_en = true,
-                    .math_approx_mode = test_config.approx_mode,
-                    .compile_args = compute_kernel_args,
-                    .defines = sfpu_defines});
-
-            for (const CoreCoord& core_coord : core_range) {
-                SetRuntimeArgs(program, reader_kernel, core_coord, reader_rt_args);
-                SetRuntimeArgs(program, writer_kernel, core_coord, writer_rt_args);
-            }
-        }
-
-        distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, packed_in0, /*blocking=*/true);
-        distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, packed_in1, /*blocking=*/true);
-        distributed::EnqueueWriteMeshBuffer(cq, input2_dram_buffer, packed_in2, /*blocking=*/true);
-        LaunchProgram(mesh_device, std::move(program));
-        distributed::EnqueueReadMeshBuffer(cq, dest_buffer_data, output_dram_buffer, /*blocking=*/true);
-    }
-
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"src0_addr", input0_dram_buffer->address()},
+                 {"src0_bank_id", 0u},
+                 {"src1_addr", input1_dram_buffer->address()},
+                 {"src1_bank_id", 0u},
+                 {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)},
+                 {"src2_addr", input2_dram_buffer->address()},
+                 {"src2_bank_id", 0u}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", output_dram_buffer->address()},
+                 {"bank_id", 0u},
+                 {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)}}),
+        },
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    const std::vector<uint32_t> dest_buffer_data = sfpu_quasar_run(
+        mesh_device,
+        spec,
+        params,
+        {{input0_dram_buffer, &packed_in0}, {input1_dram_buffer, &packed_in1}, {input2_dram_buffer, &packed_in2}},
+        output_dram_buffer);
     return sfpu_util::is_close_packed_sfpu_output(dest_buffer_data, packed_golden, test_config.sfpu_op);
 }
 

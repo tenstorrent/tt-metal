@@ -18,7 +18,7 @@
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 
 namespace tt {

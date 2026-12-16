@@ -9,10 +9,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -117,14 +114,12 @@ class RTAAssertTest : public RTATestFixture, public ::testing::WithParamInterfac
 // Verifies watcher handles the dispatcher's sentinel pattern (used when no RTAs set):
 // - Device interprets 0xBEEF#### as rta_count = 0 (validated on DM0/TRISC0)
 // - Kernels not accessing args run successfully with sentinel pattern
-// - Kernels accessing args when count = 0 trigger "out of bounds" assert
-// - Catches bug: kernel placed on cores but runtime args only bound for a subset
 TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
     if (IsSlowDispatch() || is_quasar) {
         GTEST_SKIP() << "This test can only be run with fast dispatch mode";
     }
 
-    // Part A: Zero-arg kernels should see rta_count = 0, crta_count = 0
+    // Zero-arg kernels should see rta_count = 0, crta_count = 0
     {
         CoreRange core_range(CoreCoord(0, 0), CoreCoord(2, 2));
         CoreRangeSet core_range_set(std::vector{core_range});
@@ -195,44 +190,13 @@ TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
             EXPECT_EQ(read_result[1], 0);  // crta_count
         }
     }
-
-    // Part B: Accessing unset RTAs on a subset of cores should trigger assert.
-    // Uses the legacy host API because Metal 2.0's Program::set_program_run_args validates that every
-    // targeted node has its varargs bound and rejects partial bindings up front — i.e. it
-    // structurally prevents the bug class this sub-test exercises. The legacy dispatcher instead
-    // writes a 0xBEEF#### sentinel on unbound cores, which the device interprets as
-    // rta_count = 0, so the kernel's RTA[0] access is OOB and trips the watcher assert.
-    {
-        const std::string oob_kernel_path =
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/test_rta_oob_legacy.cpp";
-
-        CoreRange cores_with_rtas(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange cores_without_rtas(CoreCoord(2, 2), CoreCoord(3, 3));
-        CoreRangeSet core_range_set(std::vector{cores_with_rtas, cores_without_rtas});
-
-        distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device);
-
-        auto kernel = CreateKernel(
-            program,
-            oob_kernel_path,
-            core_range_set,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-        SetRuntimeArgs(program, kernel, cores_with_rtas, default_rtas);
-        // cores_without_rtas has NO RTAs set — 0xBEEF#### pattern -> rta_count = 0 -> assert
-
-        workload.add_program(device_range, std::move(program));
-        RunProgramExpectingWatcherError(mesh_device, workload);
-        ExpectWatcherException("unique runtime arg index out of bounds");
-    }
 }
 
 // Correct RTA/CRTA Dispatch and Payload Validation
 // Validates happy path: RTAs/CRTAs are correctly dispatched and read back
 // Tests multiple core ranges with different RTA sizes, common RTAs shared across
 // cores, and re-dispatching on subsequent runs. Ensures arg counts and payload
-// values match what was set via SetRuntimeArgs/SetCommonRuntimeArgs
+// values match what was set via the runtime varargs / common runtime varargs
 TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
     // Quasar: single core; other archs: multi-core with two ranges
     CoreRange core_range1 =
@@ -256,7 +220,6 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
     }
 
     distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
     const KernelSpecName DM_KERNEL_NAME{"rta_dm"};
 
     // Pad to match default_rtas.size() (== num_runtime_varargs in the schema).
@@ -305,7 +268,7 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
         .kernels = {dm_spec},
         .work_units = {wu},
     };
-    program = Program(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     // Note: Quasar uses only core_range1; gen1 also covers core_range2 with a different RTA payload.
     auto set_metal2_runtime_args = [&](Program& prog) {
@@ -387,7 +350,6 @@ TEST_P(RTAAssertTest, OutOfBoundsArgAccessDetection) {
     auto mesh_device = devices_[0];
 
     distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
 
     const KernelSpecName OOB_KERNEL_NAME{"rta_oob"};
 
@@ -446,7 +408,7 @@ TEST_P(RTAAssertTest, OutOfBoundsArgAccessDetection) {
         .kernels = {kspec},
         .work_units = {wu},
     };
-    program = Program(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     ProgramRunArgs params_m2;
     ProgramRunArgs::KernelRunArgs krp{};
@@ -479,7 +441,6 @@ TEST_F(RTATestFixture, QuasarMultiDMOutOfBoundsArgDetection) {
     CoreRangeSet core_range_set(std::vector{core_range});
 
     distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
 
     const KernelSpecName MULTI_DM_KERNEL_NAME{"multi_dm_oob"};
     KernelSpec dm_spec{
@@ -505,7 +466,7 @@ TEST_F(RTATestFixture, QuasarMultiDMOutOfBoundsArgDetection) {
         .kernels = {dm_spec},
         .work_units = {wu},
     };
-    program = Program(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     ProgramRunArgs params;
     ProgramRunArgs::KernelRunArgs krp{};

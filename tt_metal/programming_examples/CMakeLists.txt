@@ -11,26 +11,18 @@ include(${PROJECT_SOURCE_DIR}/cmake/helper_functions.cmake)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/programming_examples")
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/profiler)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/distributed)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/contributed)
 
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_compute)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_riscv)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_binary)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_sfpu)
+# Metal 2.0 beginner path (see README.md for the suggested order)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/hello_world_compute_kernel)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/hello_world_datamovement_kernel)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/hello_world_datatypes_kernel)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_riscv)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_compute)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/loopback)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/matmul)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/pad_multi_core)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/shard_data_rm)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vecadd_sharding)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_sfpu)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_binary)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vecadd_multi_core)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/NoC_tile_transfer)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/sfpu_eltwise_chain)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_add)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_smoothstep)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/long_matmul)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/matmul)
 
 add_custom_target(
     programming_examples
@@ -40,22 +32,26 @@ add_custom_target(
 )
 
 install(
+    FILES
+        README.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/tt-metalium/examples"
+    COMPONENT metalium-examples
+)
+
+install(
     DIRECTORY
-        add_2_integers_in_compute
-        add_2_integers_in_riscv
-        eltwise_binary
-        eltwise_sfpu
         hello_world_compute_kernel
         hello_world_datamovement_kernel
         hello_world_datatypes_kernel
+        add_2_integers_in_riscv
+        add_2_integers_in_compute
         loopback
+        eltwise_sfpu
+        eltwise_binary
+        vecadd_multi_core
         matmul
-        shard_data_rm
-        NoC_tile_transfer
-        sfpu_eltwise_chain
-        custom_sfpi_add
-        custom_sfpi_smoothstep
-        long_matmul
+        distributed
+        profiler
         tests
     # DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples
     # FIXME(afuller): Something funky is happening when installing files into
@@ -68,23 +64,19 @@ install(
         EXCLUDE
 )
 
+# The examples' device kernel sources are installed separately, under tenstorrent/kernels.
 install(
     DIRECTORY
-        add_2_integers_in_compute
-        add_2_integers_in_riscv
-        eltwise_binary
-        eltwise_sfpu
         hello_world_compute_kernel
         hello_world_datamovement_kernel
         hello_world_datatypes_kernel
+        add_2_integers_in_riscv
+        add_2_integers_in_compute
         loopback
+        eltwise_sfpu
+        eltwise_binary
+        vecadd_multi_core
         matmul
-        shard_data_rm
-        NoC_tile_transfer
-        sfpu_eltwise_chain
-        custom_sfpi_add
-        custom_sfpi_smoothstep
-        long_matmul
     DESTINATION "${CMAKE_INSTALL_DATADIR}/tenstorrent/kernels"
     COMPONENT metalium-examples
     FILES_MATCHING

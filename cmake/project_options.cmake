@@ -2,7 +2,6 @@
 # Project Options
 #   The following options and their defaults impact what artifacts get built
 ###########################################################################################
-option(WITH_PYTHON_BINDINGS "Enables build of python bindings" ON)
 option(ENABLE_CODE_TIMERS "Enable code timers" OFF)
 option(ENABLE_TRACY "Enable Tracy Profiling" ON)
 set(TRACY_DEBUG_CATEGORY
@@ -15,12 +14,8 @@ option(ENABLE_BUILD_TIME_TRACE "Enable build time trace (Clang only -ftime-trace
 option(BUILD_SHARED_LIBS "Create shared libraries" ON)
 option(BUILD_PROGRAMMING_EXAMPLES "Enables build of tt_metal programming examples" OFF)
 option(TT_METAL_BUILD_TESTS "Enables build of tt_metal tests" OFF)
-option(TTNN_BUILD_TESTS "Enables build of ttnn tests" OFF)
 option(ENABLE_CCACHE "Build with compiler cache" FALSE)
 option(TT_UNITY_BUILDS "Build with Unity builds" ON)
-option(BUILD_TT_TRAIN "Enables build of tt-train" OFF)
-option(ENABLE_TTNN_SHARED_SUBLIBS "Use shared libraries for ttnn to speed up incremental builds" OFF)
-option(TT_ENABLE_LIGHT_METAL_TRACE "Enable Light Metal Trace" ON)
 option(TT_ENABLE_LTO "Build Releases with Link-Time-Optimization (LTO)" OFF)
 option(ENABLE_DISTRIBUTED "Enable multihost distributed compute support (OpenMPI)" ON)
 option(TT_UMD_BUILD_SIMULATION "Force UMD to include its simulation harnessing" ON)
@@ -63,10 +58,6 @@ if(TT_METAL_USE_EMULE)
 endif()
 
 ###########################################################################################
-
-if(WITH_PYTHON_BINDINGS)
-    message(STATUS "Building with Python Bindings: nanobind")
-endif()
 
 if(CMAKE_CXX_CLANG_TIDY AND TT_UNITY_BUILDS)
     # There should be a way to have clang-tidy handle Unity builds properly,

@@ -8,10 +8,6 @@
 
 #include "mesh_command_queue_base.hpp"
 
-namespace tt::tt_metal::experimental {
-class KernelConfigBufferImpl;
-}  // namespace tt::tt_metal::experimental
-
 namespace tt::tt_metal::distributed {
 
 struct PerDeviceRuntimeArgs;
@@ -37,11 +33,11 @@ protected:
         void* dst,
         std::shared_ptr<experimental::PinnedMemory> pinned_memory,
         const std::optional<BufferRegion>& region,
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
     void prepare_shard_reads() override;
     void submit_memcpy_request(
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         bool blocking,
         std::vector<MemoryPin> memory_pins = {}) override;
     void finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
@@ -64,8 +60,6 @@ public:
 
     WorkerConfigBufferMgr& get_config_buffer_mgr(uint32_t index) override;
     void enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) override;
-    void enqueue_mesh_workload(
-        MeshWorkload& mesh_workload, const experimental::KernelConfigBufferImpl& kernel_config_buffer, bool blocking);
 
     MeshEvent enqueue_record_event(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
@@ -89,25 +83,11 @@ public:
     void record_end() override;
     void enqueue_trace(const MeshTraceId& trace_id, bool blocking) override;
 
-    void enable_asynchronous_slow_dispatch();
-
-    // Configure-without-launch mode: enqueue_program writes binaries, CB configs, runtime args and
-    // the launch message to L1 but never sends the go signal, so an image can be captured without
-    // running it.
-    void set_configure_only(bool enable) { configure_only_ = enable; }
-    bool is_configure_only() const { return configure_only_; }
-    void disable_asynchronous_slow_dispatch();
-    bool is_asynchronous_slow_dispatch_enabled() const { return asynchronous_slow_dispatch_enabled_; }
-
 private:
     void wait_for_cores_idle();
-    void enqueue_mesh_workload_impl(
-        MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
     std::unordered_map<ChipId, std::vector<std::vector<CoreCoord>>> logical_cores_for_previous_workload_;
 
-    bool asynchronous_slow_dispatch_enabled_ = false;
-    bool configure_only_ = false;
     // Stamped into each recorded event, so a wait can tell whether this queue has moved past it
     std::atomic<uint32_t> num_workloads_enqueued_{0};
 
@@ -116,8 +96,7 @@ private:
         const MeshCoordinateRange& coord_range,
         Program& program,
         bool blocking,
-        const PerDeviceRuntimeArgs* per_device_runtime_args = nullptr,
-        const experimental::KernelConfigBufferImpl* kernel_config_buffer = nullptr);
+        const PerDeviceRuntimeArgs* per_device_runtime_args = nullptr);
     std::mutex logical_cores_mutex_;
 };
 

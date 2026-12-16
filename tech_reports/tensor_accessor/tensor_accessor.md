@@ -202,4 +202,4 @@ You can use TensorAccessor iterators to speed up and/or simplify iteration over 
 
 
 ## Examples:
-- Reshard [reader](../../tests/ttnn/unit_tests/gtests/accessor/kernels/reader_reshard.cpp), [writer](../../tests/ttnn/unit_tests/gtests/accessor/kernels/writer_reshard.cpp)
+- Reshard [reader](https://github.com/tenstorrent/tt-metal/blob/main/tests/ttnn/unit_tests/gtests/accessor/kernels/reader_reshard.cpp), [writer](https://github.com/tenstorrent/tt-metal/blob/main/tests/ttnn/unit_tests/gtests/accessor/kernels/writer_reshard.cpp)

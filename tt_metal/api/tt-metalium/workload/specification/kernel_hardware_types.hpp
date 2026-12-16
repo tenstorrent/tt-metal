@@ -7,7 +7,7 @@
 #include <cstdint>
 
 // Hardware choices a kernel is configured with: its data movement processor and NOC, and its build optimization
-// level. Shared by the Metal 2.0 kernel specs and the legacy kernel configs (workload/legacy/kernel_types.hpp).
+// level. Shared by the Metal 2.0 kernel specs and the runtime's internal kernel configs.
 
 namespace tt::tt_metal {
 

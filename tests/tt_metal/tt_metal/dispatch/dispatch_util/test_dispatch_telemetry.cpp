@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,11 +22,11 @@
 #include <unistd.h>
 #include <vector>
 
-#include <tt-metalium/experimental/dispatch_telemetry.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
@@ -40,6 +41,7 @@
 #include "distributed/mesh_trace.hpp"
 #include "llrt/core_descriptor.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 // Clang TSan sets __has_feature(thread_sanitizer) but not always __SANITIZE_THREAD__.
 #if defined(__has_feature)
@@ -80,15 +82,19 @@ std::vector<char*> envp_with_observer_pci_id(std::string& observer_env) {
     return envp;
 }
 
-template <typename TCoreType>
-Program create_blank_program(distributed::MeshDevice& mesh_device, const TCoreType& core) {
-    Program program = CreateProgram(mesh_device);
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    return program;
+Program create_blank_program(distributed::MeshDevice& mesh_device, const Nodes& nodes) {
+    const ProgramSpec spec{
+        .name = "blank",
+        .kernels = {KernelSpec{
+            .unique_id = KernelSpecName{"blank"},
+            .source = std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp"),
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+        }},
+        .work_units = {WorkUnitSpec{.name = "blank", .kernels = {KernelSpecName{"blank"}}, .target_nodes = nodes}},
+    };
+    return Program(mesh_device, spec);
 }
 
 template <typename Func>
@@ -332,16 +338,26 @@ protected:
         DispatchTelemetryReadApiTest::TearDown();
     }
 
-    template <typename TCoreType>
-    Program create_l1_wait_program(const TCoreType& core) {
-        Program program = CreateProgram(*devices_.at(0));
-        auto kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/wait_for_host_l1_write.cpp",
-            core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-        SetRuntimeArgs(program, kernel, core, {release_addr_, release_value_, started_addr_, started_value_});
-        return program;
+    Program create_l1_wait_program(const Nodes& nodes) {
+        KernelSpec kernel{
+            .unique_id = KernelSpecName{"wait_for_host_l1_write"},
+            .source = std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/dataflow/wait_for_host_l1_write.cpp"),
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+        };
+        kernel.compile_time_args = {
+            {"release_addr", release_addr_},
+            {"release_value", release_value_},
+            {"started_addr", started_addr_},
+            {"started_value", started_value_}};
+        const ProgramSpec spec{
+            .name = "wait_for_host_l1_write",
+            .kernels = {kernel},
+            .work_units = {WorkUnitSpec{
+                .name = "wait", .kernels = {KernelSpecName{"wait_for_host_l1_write"}}, .target_nodes = nodes}},
+        };
+        return Program(*devices_.at(0), spec);
     }
 
     template <typename TCoreType>
@@ -371,7 +387,7 @@ protected:
     }
 
     bool worker_reached_l1_wait(
-        IDevice* device,
+        Device* device,
         const CoreCoord& core,
         std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) const {
         auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -389,7 +405,7 @@ protected:
     }
 
     bool all_workers_reached_l1_wait(
-        IDevice* device,
+        Device* device,
         const CoreRangeSet& worker_cores,
         std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) const {
         auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -946,7 +962,7 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchUtilizationIsEmptyWhenWorkerDispatc
 }
 
 TEST_F(DispatchTelemetryHostL1WaitTest, WorkerWaitReportsUpstreamBlockedState) {
-    IDevice* device = this->device();
+    Device* device = this->device();
     auto& cq = devices_.at(0)->mesh_command_queue(0);
     const CoreCoord worker_core{0, 0};
     reset_worker_l1_state(worker_core);
@@ -1471,7 +1487,7 @@ TEST_F(DispatchTelemetryReadApiTest, InactiveWorkersIncrementCompleteSem) {
         GTEST_SKIP() << "Requires worker dispatch and dispatch_s to be enabled";
     }
 
-    IDevice* device = this->device();
+    Device* device = this->device();
     auto mesh_device = devices_.at(0);
     auto& cq = mesh_device->mesh_command_queue(0);
     const CoreRangeSet all_worker_cores = [&] {
@@ -1558,7 +1574,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchCoreEfficiencyAndUtilization) {
         GTEST_SKIP() << "Requires worker dispatch and dispatch_s to be enabled";
     }
 
-    IDevice* device = this->device();
+    Device* device = this->device();
     auto mesh_device = devices_.at(0);
     auto& cq = mesh_device->mesh_command_queue(0);
     const CoreRangeSet all_worker_cores = [&] {

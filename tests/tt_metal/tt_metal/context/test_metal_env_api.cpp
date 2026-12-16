@@ -26,7 +26,7 @@
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#include "impl/device/mock_device_util.hpp"
+#include "impl/device/mock_device.hpp"
 #include "impl/drisc_service/seat_lock.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"

@@ -8,19 +8,15 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "impl/context/metal_context.hpp"
@@ -239,138 +235,11 @@ void RunTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::Mes
     }
 }
 
-void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-    auto* device = mesh_device->impl().get_devices()[0];
-    const auto& hal = MetalContext::instance().hal();
-    if (hal.get_arch() == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Metal 2.0 does not yet support ETH KernelSpecs";
-    }
-    if (fixture->IsSlowDispatch() && device->get_inactive_ethernet_cores().empty()) {
-        GTEST_SKIP() << "Slow Dispatch ETH waypoint tests require IDLE_ETH cores";
-    }
-
-    bool has_active_eth_cores = !device->get_active_ethernet_cores(true).empty();
-    bool has_idle_eth_cores = fixture->IsSlowDispatch() && !device->get_inactive_ethernet_cores().empty();
-    if (!has_active_eth_cores && !has_idle_eth_cores) {
-        GTEST_SKIP() << "No supported ETH cores available";
-    }
-
-    const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_waypoints.cpp";
-    uint32_t active_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
-    uint32_t idle_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
-    std::vector<uint32_t> zero_data = {0};
-    for (const auto& core : device->get_active_ethernet_cores(true)) {
-        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, zero_data, CoreType::ETH);
-    }
-    for (const auto& core : device->get_inactive_ethernet_cores()) {
-        tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, zero_data, CoreType::ETH);
-    }
-
-    std::vector<uint32_t> active_eth_args = {active_eth_sync_addr};
-    std::vector<uint32_t> idle_eth_args = {idle_eth_sync_addr};
-    Program program = CreateProgram(*mesh_device);
-
-    if (has_active_eth_cores) {
-        std::set<CoreRange> ranges;
-        for (const auto& core : device->get_active_ethernet_cores(true)) {
-            ranges.insert(CoreRange(core, core));
-        }
-        auto kid = CreateKernel(program, kernel_path, ranges, EthernetConfig{.noc = NOC::NOC_0});
-        SetCommonRuntimeArgs(program, kid, active_eth_args);
-    }
-
-    if (has_idle_eth_cores) {
-        std::set<CoreRange> ranges;
-        for (const auto& core : device->get_inactive_ethernet_cores()) {
-            ranges.insert(CoreRange(core, core));
-        }
-        uint32_t num_idle_eth_processors = hal.get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH);
-        for (uint32_t proc_id = 0; proc_id < num_idle_eth_processors; proc_id++) {
-            auto processor = proc_id == 0 ? DataMovementProcessor::RISCV_0 : DataMovementProcessor::RISCV_1;
-            auto kid = CreateKernel(
-                program,
-                kernel_path,
-                ranges,
-                EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0, .processor = processor});
-            SetCommonRuntimeArgs(program, kid, idle_eth_args);
-        }
-    }
-
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
-
-    uint32_t num_idle_eth = hal.get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH);
-    std::string idle_eth_waypoints = build_waypoint_string(num_idle_eth);
-    std::vector<std::string> poll_strings;
-    if (has_active_eth_cores) {
-        for (const auto& core : device->get_active_ethernet_cores(true)) {
-            poll_strings.push_back(fmt::format("acteth core(x={:2},y={:2})*: {}", core.x, core.y, waypoint));
-        }
-    }
-    if (has_idle_eth_cores) {
-        for (const auto& core : device->get_inactive_ethernet_cores()) {
-            poll_strings.push_back(fmt::format("idleth core(x={:2},y={:2})*: {}", core.x, core.y, idle_eth_waypoints));
-        }
-    }
-
-    const bool found = WaitForWatcherLog(fixture, poll_strings);
-
-    std::vector<uint32_t> release_data = {1};
-    for (const auto& core : device->get_active_ethernet_cores(true)) {
-        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, release_data, CoreType::ETH);
-    }
-    if (has_idle_eth_cores) {
-        for (const auto& core : device->get_inactive_ethernet_cores()) {
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, release_data, CoreType::ETH);
-        }
-    }
-    distributed::Finish(mesh_device->mesh_command_queue(0));
-    ASSERT_TRUE(found) << "Timed out waiting for watcher to log ETH waypoints";
-
-    auto check_core = [&](const CoreCoord& logical_core,
-                          const CoreCoord& virtual_core,
-                          const std::string& type,
-                          const std::string& wp) {
-        std::string expected = fmt::format(
-            "Device {} {} core(x={:2},y={:2}) virtual(x={:2},y={:2}): {}*rmsg:*",
-            device->id(),
-            type,
-            logical_core.x,
-            logical_core.y,
-            virtual_core.x,
-            virtual_core.y,
-            wp);
-        EXPECT_TRUE(FileContainsAllStringsInOrder(fixture->log_file_name, {expected}))
-            << "Missing waypoint log for " << type << " core (" << logical_core.x << "," << logical_core.y << ")\n"
-            << "Expected: " << expected;
-    };
-    if (has_active_eth_cores) {
-        for (const auto& core : device->get_active_ethernet_cores(true)) {
-            check_core(core, device->ethernet_core_from_logical_core(core), "acteth", waypoint);
-        }
-    }
-    if (has_idle_eth_cores) {
-        for (const auto& core : device->get_inactive_ethernet_cores()) {
-            check_core(core, device->ethernet_core_from_logical_core(core), "idleth", idle_eth_waypoints);
-        }
-    }
-}
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 TEST_F(MeshWatcherFixture, TestWatcherWaypoints) {
     for (auto& mesh_device : this->devices_) {
         this->RunTestOnDevice(CMAKE_UNIQUE_NAMESPACE::RunTest, mesh_device);
-    }
-}
-
-TEST_F(MeshWatcherFixture, TestWatcherWaypointsEth) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    for (auto& mesh_device : this->devices_) {
-        this->RunTestOnDevice(CMAKE_UNIQUE_NAMESPACE::RunEthTest, mesh_device);
     }
 }

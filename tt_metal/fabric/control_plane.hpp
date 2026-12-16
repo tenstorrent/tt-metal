@@ -21,7 +21,7 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt_stl/span.hpp>
 
 #include <map>

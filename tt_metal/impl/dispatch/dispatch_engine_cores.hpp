@@ -10,7 +10,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // tt::ChipId
 #include <tt-umd/types/core_coordinates.hpp>         // CoreType

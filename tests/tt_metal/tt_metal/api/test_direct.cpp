@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <sys/types.h>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <iostream>
 #include <map>
@@ -20,11 +19,9 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -46,67 +43,88 @@ using namespace tt::test_utils::df;
 using namespace tt::tt_metal;
 
 namespace unit_tests::dram::direct {
+/// @brief Runs a single DM kernel on one core that moves `byte_size` bytes between a DRAM buffer (bank 0) and an L1
+/// address, then waits for it to finish.
+void run_single_dm_dram_l1_kernel(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const std::string& kernel_path,
+    const CoreCoord& core,
+    uint32_t dram_byte_address,
+    uint32_t l1_byte_address,
+    uint32_t byte_size) {
+    const KernelSpecName KERNEL{"dram_l1_kernel"};
+
+    // On WH/BH pin the kernel to RISCV_0 / its default NOC via config_1xx.
+    DataMovementHardwareConfig dm_cfg;
+    if (mesh_device->arch() != ARCH::QUASAR) {
+        dm_cfg = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                    .noc = tt_metal::NOC::RISCV_0_default,
+                },
+        };
+    }
+
+    KernelSpec kernel_spec{
+        .unique_id = KERNEL,
+        .source = kernel_path,
+        .runtime_arg_schema = {.runtime_arg_names = {"dram_addr", "dram_bank_id", "l1_addr", "size"}},
+        .hw_config = dm_cfg,
+    };
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {KERNEL},
+        .target_nodes = NodeCoord(core.x, core.y),
+    };
+    ProgramSpec spec{
+        .name = "dram_l1_direct",
+        .kernels = {kernel_spec},
+        .work_units = {wu},
+    };
+    Program program(*mesh_device, spec);
+
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = KERNEL,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                NodeCoord(core.x, core.y),
+                {{"dram_addr", dram_byte_address},
+                 {"dram_bank_id", 0u},
+                 {"l1_addr", l1_byte_address},
+                 {"size", byte_size}}),
+        },
+    };
+    program.set_program_run_args(params);
+
+    LaunchProgram(*mesh_device, std::move(program));
+}
+
 /// @brief Does Dram --> Reader --> L1 on a single core
-/// @param device
-/// @param test_config - Configuration of the test -- see struct
-/// @return
 bool reader_only(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const size_t& byte_size,
     const size_t& l1_byte_address,
     const CoreCoord& reader_core) {
     bool pass = true;
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
     auto input_dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = byte_size},
         {.page_size = byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
         mesh_device.get());
-    uint32_t dram_byte_address = input_dram_buffer->address();
-    // TODO (abhullar): Use L1 buffer after bug with L1 banking and writing to < 1 MB is fixed.
-    //                  Try this after KM uplifts TLB setup
-    // auto l1_buffer =
-    //     CreateBuffer(device, byte_size, l1_byte_address, byte_size, tt_metal::BufferType::L1);
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_dram_to_l1.cpp",
-        reader_core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
-    ////////////////////////////////////////////////////////////////////////////
 
     auto inputs = generate_uniform_random_vector<uint32_t>(0, 100, byte_size / sizeof(uint32_t));
     slow_dispatch::WriteToBuffer(*input_dram_buffer, inputs);
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
+    run_single_dm_dram_l1_kernel(
+        mesh_device,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_dram_to_l1.cpp",
         reader_core,
-        {
-            static_cast<uint32_t>(dram_byte_address),
-            0,
-            static_cast<uint32_t>(l1_byte_address),
-            static_cast<uint32_t>(byte_size),
-        });
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+        static_cast<uint32_t>(input_dram_buffer->address()),
+        static_cast<uint32_t>(l1_byte_address),
+        static_cast<uint32_t>(byte_size));
 
     std::vector<uint32_t> dest_core_data;
-    // tt_metal::detail::ReadFromBuffer(l1_buffer, dest_core_data);
     slow_dispatch::ReadFromL1(*mesh_device, reader_core, l1_byte_address, byte_size, dest_core_data);
     pass &= (dest_core_data == inputs);
     if (not pass) {
@@ -116,64 +134,27 @@ bool reader_only(
 }
 
 /// @brief Does L1 --> Writer --> Dram on a single core
-/// @param device
-/// @param test_config - Configuration of the test -- see struct
-/// @return
 bool writer_only(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const size_t& byte_size,
     const size_t& l1_byte_address,
     const CoreCoord& writer_core) {
     bool pass = true;
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
     auto output_dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = byte_size},
         {.page_size = byte_size, .buffer_type = tt_metal::BufferType::DRAM},
         mesh_device.get());
-    uint32_t dram_byte_address = output_dram_buffer->address();
-    // TODO (abhullar): Use L1 buffer after bug with L1 banking and writing to < 1 MB is fixed.
-    //                  Try this after KM uplifts TLB setup
-    // auto l1_buffer =
-    //     CreateBuffer(device, byte_size, l1_byte_address, byte_size, tt_metal::BufferType::L1);
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_l1_to_dram.cpp",
-        writer_core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
-    ////////////////////////////////////////////////////////////////////////////
 
     auto inputs = generate_uniform_random_vector<uint32_t>(0, 100, byte_size / sizeof(uint32_t));
     slow_dispatch::WriteToL1(*mesh_device, writer_core, l1_byte_address, inputs);
-    // tt_metal::detail::WriteToBuffer(l1_buffer, inputs);
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
+    run_single_dm_dram_l1_kernel(
+        mesh_device,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_l1_to_dram.cpp",
         writer_core,
-        {
-            static_cast<uint32_t>(dram_byte_address),
-            0,
-            static_cast<uint32_t>(l1_byte_address),
-            static_cast<uint32_t>(byte_size),
-        });
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+        static_cast<uint32_t>(output_dram_buffer->address()),
+        static_cast<uint32_t>(l1_byte_address),
+        static_cast<uint32_t>(byte_size));
 
     std::vector<uint32_t> dest_buffer_data;
     slow_dispatch::ReadFromBuffer(*output_dram_buffer, dest_buffer_data);

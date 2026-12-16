@@ -14,7 +14,6 @@
 #include <unistd.h>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
@@ -40,13 +39,13 @@ tt::umd::DeviceBufferAccess to_umd_access(PinnedMemoryDeviceAccess access) {
 // PinnedMemoryImpl implementation
 PinnedMemoryImpl::PinnedMemoryImpl(
     MetalEnvImpl& metal_env,
-    const std::vector<IDevice*>& devices,
+    const std::vector<ChipId>& device_ids,
     void* host_buffer,
     size_t buffer_size,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) :
     metal_env_(&metal_env), buffer_size_(buffer_size), map_to_noc_(map_to_noc), device_access_(access) {
-    initialize_from_devices(devices, host_buffer, buffer_size, map_to_noc, access);
+    initialize_from_devices(device_ids, host_buffer, buffer_size, map_to_noc, access);
 }
 
 PinnedMemoryImpl::~PinnedMemoryImpl() {
@@ -88,12 +87,12 @@ PinnedMemoryImpl& PinnedMemoryImpl::operator=(PinnedMemoryImpl&& other) noexcept
 }
 
 void PinnedMemoryImpl::initialize_from_devices(
-    const std::vector<IDevice*>& devices,
+    const std::vector<ChipId>& device_ids,
     void* host_buffer,
     size_t buffer_size,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) {
-    if (devices.empty()) {
+    if (device_ids.empty()) {
         throw std::invalid_argument("Cannot create PinnedMemory with empty device list");
     }
 
@@ -112,8 +111,7 @@ void PinnedMemoryImpl::initialize_from_devices(
     std::unordered_map<ChipId, ChipId> device_to_mmio_map;
     std::unordered_set<ChipId> unique_mmio_devices;
 
-    for (IDevice* device : devices) {
-        ChipId device_id = device->id();
+    for (ChipId device_id : device_ids) {
         ChipId mmio_device_id = cluster.get_associated_mmio_device(device_id);
         device_to_mmio_map[device_id] = mmio_device_id;
         unique_mmio_devices.insert(mmio_device_id);
@@ -361,15 +359,7 @@ void* PinnedMemoryImpl::lock() {
 void PinnedMemoryImpl::unlock() {}
 
 // PinnedMemory pimpl wrapper implementation
-PinnedMemory::PinnedMemory(
-    distributed::MeshDevice& mesh_device,
-    const std::vector<IDevice*>& devices,
-    void* host_buffer,
-    size_t buffer_size,
-    bool map_to_noc,
-    PinnedMemoryDeviceAccess access) :
-    pImpl(std::make_unique<PinnedMemoryImpl>(
-        mesh_device.impl().metal_env(), devices, host_buffer, buffer_size, map_to_noc, access)) {}
+PinnedMemory::PinnedMemory(std::unique_ptr<PinnedMemoryImpl> impl) : pImpl(std::move(impl)) {}
 
 PinnedMemory::~PinnedMemory() = default;
 
@@ -425,17 +415,17 @@ std::shared_ptr<PinnedMemory> PinnedMemory::Create(
 
     // Convert coordinates to devices using the mesh view
     const auto& view = mesh_device.get_view();
-    std::vector<IDevice*> devices;
-    devices.reserve(coordinates.size());
+    std::vector<ChipId> device_ids;
+    device_ids.reserve(coordinates.size());
     for (const auto& coord : coordinates) {
         if (view.contains(coord)) {
             if (auto* device = view.impl().get_device(coord)) {
-                devices.push_back(device);
+                device_ids.push_back(device->id());
             }
         }
     }
 
-    if (devices.empty()) {
+    if (device_ids.empty()) {
         throw std::invalid_argument("No valid devices found in the specified coordinate range set");
     }
 
@@ -443,8 +433,8 @@ std::shared_ptr<PinnedMemory> PinnedMemory::Create(
     void* host_ptr = static_cast<void*>(bytes.data());
     size_t buffer_size = bytes.size();
 
-    auto pinned_memory = std::shared_ptr<PinnedMemory>(
-        new PinnedMemory(mesh_device, devices, host_ptr, buffer_size, map_to_noc, access));
+    auto pinned_memory = std::shared_ptr<PinnedMemory>(new PinnedMemory(std::make_unique<PinnedMemoryImpl>(
+        mesh_device.impl().metal_env(), device_ids, host_ptr, buffer_size, map_to_noc, access)));
     HostBufferSetPinnedMemory(host_buffer, pinned_memory);
     return pinned_memory;
 }

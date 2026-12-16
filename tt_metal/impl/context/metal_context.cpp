@@ -15,7 +15,7 @@
 #include "metal_context.hpp"
 #include "simulator_termination.hpp"
 #include "context_types.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "context/metal_env_accessor.hpp"
 #include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
@@ -42,10 +42,10 @@
 #include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include "impl/device/mock_device.hpp"
 #include "device/device_manager.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/discovery/system_mesh.hpp>
 
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -116,14 +116,11 @@ void validate_worker_l1_size(size_t& worker_l1_size, const Hal& hal) {
 }
 }  // namespace
 
-ContextId extract_context_id(const IDevice* device) {
-    if (const auto* device_concrete = dynamic_cast<const Device*>(device)) {
-        return device_concrete->get_context_id();  // Its mesh's, without locking the mesh.
-    }
-    const auto mesh_device = const_cast<IDevice*>(device)->get_mesh_device();  // get_mesh_device is not const
-    TT_ASSERT(mesh_device != nullptr, "Device is neither a Device nor part of a MeshDevice");
-    return mesh_device->impl().get_context_id();
+ContextId extract_context_id(const Device* device) {
+    return device->get_context_id();  // Its mesh's, without locking the mesh.
 }
+
+ContextId extract_context_id(const distributed::MeshDeviceImpl* device) { return device->get_context_id(); }
 
 void MetalContext::initialize_device_manager(
     const std::vector<ChipId>& device_ids,
@@ -338,11 +335,6 @@ void MetalContext::reinitialize_dispatch_managers() {
         dispatch_core_config_, num_hw_cqs_, MetalEnvAccessor(*this->env_).impl(), *this);
     dispatch_query_manager_ = std::make_unique<DispatchQueryManager>(
         *this->env_, *dispatch_core_manager_, dispatch_core_config_, num_hw_cqs_);
-}
-
-void MetalContext::set_fast_dispatch_mode(bool enable) {
-    rtoptions().set_fast_dispatch(enable);
-    reinitialize_dispatch_managers();
 }
 
 void MetalContext::teardown() {
@@ -788,25 +780,6 @@ void MetalContext::init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker
         DispatchCoreConfig{},
         ttsl::Span<const std::uint32_t>{},
         rtoptions().get_mock_cluster_desc_path());
-}
-
-// ─── Command queue id stack ──────────────────────────────────────────────────
-
-thread_local MetalContext::CommandQueueIdStack MetalContext::command_queue_id_stack_for_thread_;
-
-uint8_t MetalContext::current_command_queue_id_for_thread() {
-    if (!MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
-        return 0;
-    }
-    const auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    return cq_stack.empty() ? 0 : cq_stack.back();
-}
-
-MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-const MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() const {
-    return MetalContext::command_queue_id_stack_for_thread_;
 }
 
 bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {

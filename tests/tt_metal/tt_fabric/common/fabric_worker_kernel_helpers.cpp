@@ -5,12 +5,11 @@
 #include "fabric_fixture.hpp"
 #include "fabric_command_interface.hpp"
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/utils/math.hpp>
-#include <stdexcept>
-#include <chrono>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <llrt/tt_cluster.hpp>
-#include "tests/tt_metal/tt_fabric/common/fabric_worker_kernel_helpers.hpp"
 
 namespace tt::tt_fabric::test_utils {
 
@@ -51,7 +50,11 @@ std::shared_ptr<tt_metal::Program> create_traffic_generator_program(
     const tt::tt_metal::CoreCoord& logical_core,
     const FabricNodeId& dest_fabric_node,
     const WorkerMemoryLayout& mem_layout) {
-    auto program = std::make_shared<tt_metal::Program>(CreateProgram(*device));
+    using namespace tt::tt_metal;
+    using tt::tt_metal::experimental::Fabric1DTargets;
+    using tt::tt_metal::experimental::FabricConnectionBinding;
+    using tt::tt_metal::experimental::FabricConnectionsSpec;
+    using tt::tt_metal::experimental::FabricConnectionsSpecName;
 
     // Get source fabric node ID from logical first device
     auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
@@ -67,47 +70,55 @@ std::shared_ptr<tt_metal::Program> create_traffic_generator_program(
 
     // Get the physical NOC coords for the remote core
     auto physical_core = device->worker_core_from_logical_core(remote_logical_core);
-    uint32_t virt_noc_x = physical_core.x;
-    uint32_t virt_noc_y = physical_core.y;
 
-    // Compile-time args for the kernel
-    std::vector<uint32_t> compile_args = {
-        mem_layout.source_buffer_address,      // 0: source_buffer_address
-        mem_layout.packet_payload_size_bytes,  // 1: packet_payload_size_bytes
-        mem_layout.teardown_signal_address,    // 2: teardown_signal_address
-        virt_noc_x,                             // 3: virt_noc_x
-        virt_noc_y,                             // 4: virt_noc_y
-        remote_buffer_addr,                     // 5: remote_buffer_addr
+    // The destination is the neighbour of the source chip: the fabric connection targets its direction.
+    const auto direction = control_plane.get_forwarding_direction(src_fabric_node, dest_fabric_node);
+    TT_FATAL(
+        direction.has_value(),
+        "No forwarding direction found for source {} to destination {}",
+        src_fabric_node,
+        dest_fabric_node);
+
+    KernelSpec kernel{
+        .unique_id = KernelSpecName{"traffic_generator"},
+        .source = std::filesystem::path{
+            "tests/tt_metal/tt_fabric/fabric_data_movement/kernels/fabric_traffic_generator.cpp"},
+        .num_threads = 1,
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0},
+            },
     };
+    kernel.advanced_options.fabric_connection_bindings = {FabricConnectionBinding{
+        .fabric_connections_spec_name = FabricConnectionsSpecName{"to_dest"}, .accessor_name = "to_dest"}};
+    kernel.runtime_arg_schema.common_runtime_arg_names = {
+        "packet_payload_size_bytes", "teardown_signal_address", "virt_noc_x", "virt_noc_y", "remote_buffer_addr"};
 
-    // Create the traffic generator kernel
-    auto kernel_id = tt_metal::CreateKernel(
-        *program,
-        "tests/tt_metal/tt_fabric/fabric_data_movement/kernels/fabric_traffic_generator.cpp",
-        logical_core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = compile_args
-        });
+    ProgramSpec spec;
+    spec.name = "fabric_traffic_generator";
+    spec.work_units = {WorkUnitSpec{
+        .name = "traffic_generator", .kernels = {KernelSpecName{"traffic_generator"}}, .target_nodes = logical_core}};
+    spec.kernels = {std::move(kernel)};
+    spec.advanced_options.fabric_connections = {FabricConnectionsSpec{
+        .unique_id = FabricConnectionsSpecName{"to_dest"},
+        .targets = Fabric1DTargets{*direction},
+        .links = {{logical_core, 0}}}};
 
-    // Runtime args: start with basic args, then append fabric connection
-    std::vector<uint32_t> runtime_args = {
-        dest_fabric_node.chip_id,        // 0: dest_chip_id
-        dest_fabric_node.mesh_id.get(),  // 1: dest_mesh_id
-    };
+    ProgramRunArgs args;
+    args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+        .kernel = KernelSpecName{"traffic_generator"},
+        .common_runtime_arg_values =
+            {{"packet_payload_size_bytes", mem_layout.packet_payload_size_bytes},
+             {"teardown_signal_address", mem_layout.teardown_signal_address},
+             {"virt_noc_x", static_cast<uint32_t>(physical_core.x)},
+             {"virt_noc_y", static_cast<uint32_t>(physical_core.y)},
+             {"remote_buffer_addr", remote_buffer_addr}},
+    });
 
-    // Get a valid link index for the connection
-    auto link_indices = tt::tt_fabric::get_forwarding_link_indices(*device, src_fabric_node, dest_fabric_node);
-    TT_FATAL(!link_indices.empty(), "No forwarding link indices found for source {} to destination {}", src_fabric_node, dest_fabric_node);
-
-    // Append fabric connection runtime args
-    tt::tt_fabric::append_fabric_connection_rt_args(
-        *device, src_fabric_node, dest_fabric_node, 0, *program, logical_core, runtime_args, CoreType::WORKER);
-
-    // Set runtime args
-    tt_metal::SetRuntimeArgs(*program, kernel_id, logical_core, runtime_args);
-
+    auto program = std::make_shared<tt_metal::Program>(*device, spec);
+    program->set_program_run_args(args);
     return program;
 }
 
@@ -129,24 +140,6 @@ void signal_worker_teardown(
         sizeof(uint32_t),
         tt_cxy_pair(mesh_device->get_device_ids()[0], virtual_core),
         teardown_signal_address);
-}
-
-void wait_for_worker_complete(
-    fabric_router_tests::BaseFabricFixture* fixture,
-    const std::shared_ptr<tt_metal::distributed::MeshDevice>& device,
-    std::chrono::milliseconds timeout) {
-    // Wait for the worker program to complete with timeout
-    // This blocks until the program completes or timeout expires
-
-    auto start = std::chrono::steady_clock::now();
-
-    // Call the fixture's wait method to block until program completes
-    fixture->WaitForSingleProgramDone(device);
-
-    auto elapsed = std::chrono::steady_clock::now() - start;
-    if (elapsed > timeout) {
-        throw std::runtime_error("Worker kernel did not complete within timeout");
-    }
 }
 
 } // namespace tt::tt_fabric::test_utils

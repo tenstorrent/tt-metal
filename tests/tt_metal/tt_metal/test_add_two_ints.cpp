@@ -9,7 +9,6 @@
 #include <vector>
 
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>

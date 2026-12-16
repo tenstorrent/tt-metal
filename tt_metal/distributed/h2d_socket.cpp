@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
+#include "tt_metal/distributed/h2d_socket.hpp"
 #include "tt_metal/distributed/h2d_socket_impl.hpp"
-#include <internal/mesh_device.hpp>
-#include <internal/service/service_core_manager.hpp>
-#include <internal/l1_ecc_halt.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
+#include "impl/internal/service/service_core_manager.hpp"
+#include "impl/debug/device_error_watch.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
-#include <tt-metalium/experimental/sockets/named_shm.hpp>
+#include "tt_metal/distributed/named_shm.hpp"
 #include "tt_metal/distributed/hd_socket_connector_state.hpp"
-#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
+#include "tt_metal/distributed/hd_socket_descriptor.hpp"
 #include "tt_metal/distributed/pcie_core_writer.hpp"
-#include <tt-metalium/experimental/sockets/shm_resource_tracker.hpp>
+#include "tt_metal/distributed/shm_resource_tracker.hpp"
 #include <tt-umd/driver_atomics.hpp>
 #include "tt_metal/impl/buffers/h2d_socket_internal.hpp"
 #include "impl/context/metal_context.hpp"
@@ -28,8 +28,8 @@
 #include "emulated_program_runner.hpp"  // emule::pump_device
 #endif
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/per_core_allocation/mesh_buffer.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include "tt_metal/distributed/core_writer.hpp"
 #include "tt_metal/distributed/noc_pinned_buffer.hpp"
@@ -40,6 +40,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal::distributed {
 
@@ -180,8 +181,8 @@ void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_d
     // On a claimed service core the worker-grid BankManager can't reach L1; allocate from the service-core allocator.
     std::optional<DeviceAddr> preallocated_addr;
     auto& svc = mesh_device->impl().metal_context().get_service_core_manager();
-    auto* recv_device = mesh_device->is_local(recv_core_.device_coord)
-                            ? internal::get_device(*mesh_device, recv_core_.device_coord)
+    auto* recv_device = mesh_device->impl().is_local(recv_core_.device_coord)
+                            ? mesh_device->impl().get_device(recv_core_.device_coord)
                             : nullptr;
     if (recv_device && svc.claimed_cores(recv_device->id()).contains(recv_core_.core_coord)) {
         svc_config_l1_addr_ = svc.allocate_l1(recv_device, recv_core_.core_coord, config_buffer_size);
@@ -201,8 +202,8 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
     }
 
     auto& svc = mesh_device->impl().metal_context().get_service_core_manager();
-    auto* recv_device = mesh_device->is_local(recv_core_.device_coord)
-                            ? internal::get_device(*mesh_device, recv_core_.device_coord)
+    auto* recv_device = mesh_device->impl().is_local(recv_core_.device_coord)
+                            ? mesh_device->impl().get_device(recv_core_.device_coord)
                             : nullptr;
     if (recv_device && svc.claimed_cores(recv_device->id()).contains(recv_core_.core_coord)) {
         const uint64_t alloc_size = fifo_size_ + pcie_alignment;
@@ -260,7 +261,7 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
     ReplicatedBufferConfig data_mesh_buffer_specs{
         .size = total_data_buffer_size,
     };
-    const bool recv_is_local = mesh_device->is_local(recv_core_.device_coord);
+    const bool recv_is_local = mesh_device->impl().is_local(recv_core_.device_coord);
     if (!per_core) {
         data_buffer_ = MeshBuffer::create(data_mesh_buffer_specs, data_buffer_specs, mesh_device.get());
     } else if (recv_is_local) {
@@ -351,7 +352,7 @@ void H2DSocketImpl::init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_de
         // Per-device translation (see metal_SocDescriptor::dram_bank_endpoint_coords): the
         // mesh-level translation validates that every device agrees and throws when they do not,
         // which a logical DRAM coord on a harvested mesh does not.
-        IDevice* recv_device = internal::get_device(*mesh_device, recv_core_.device_coord);
+        auto* recv_device = internal::get_device(*mesh_device, recv_core_.device_coord);
         recv_device_id = recv_device->id();
         recv_virtual_core = recv_device->virtual_core_from_logical_core(recv_core_.core_coord, recv_umd_core_type);
     }
@@ -733,7 +734,7 @@ H2DSocketImpl::~H2DSocketImpl() noexcept {
             config_buffer_.reset();
             data_buffer_.reset();
             auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
-            auto* recv_device = internal::get_device(*mesh_device_, recv_core_.device_coord);
+            auto* recv_device = mesh_device_->impl().get_device(recv_core_.device_coord);
             if (svc_config_l1_addr_.has_value()) {
                 svc.deallocate_l1(recv_device, recv_core_.core_coord, svc_config_l1_addr_.value());
             }
@@ -878,7 +879,7 @@ void H2DSocketImpl::set_page_size(uint32_t page_size) {
 }
 
 void H2DSocketImpl::barrier(std::optional<uint32_t> timeout_ms) {
-    if (mesh_device_ && !mesh_device_->is_local(recv_core_.device_coord)) {
+    if (mesh_device_ && !mesh_device_->impl().is_local(recv_core_.device_coord)) {
         return;
     }
     // Re-sync bytes_sent_ and write_ptr_ from connector SHM each iteration (mirrors D2HSocket::barrier).

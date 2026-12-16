@@ -50,57 +50,12 @@ struct ReplicatedBufferConfig {
     DeviceAddr size = 0;
 };
 
-// Specifies sharded MeshBuffer.
-// Write APIs for sharded buffers will split the data so that each device in the virtual mesh will only get a fraction
-// of the data.
-struct [[deprecated(
-    "Use ReplicatedBufferConfig with per-device writes, or a TT-NN distributed tensor, instead. This API will be "
-    "removed after 2027-01-01.")]] ShardedBufferConfig {
-    // Note: Only 2D sharding and replication is supported by the APIs exposed through this struct.
-    // This interface will likely change over time depending on the status of native ND sharding.
-    // Global buffer size. Each device will get a fraction of this size.
-    DeviceAddr global_size = 0;
-
-    // Global shape of the buffer; at metal-level, we expect the shape to be aligned with the mesh shape.
-    Shape2D global_buffer_shape = {0, 0};
-
-    // Shard shape, sent to each device.
-    Shape2D shard_shape = {0, 0};
-
-    // Orientation of the shards in a mesh.
-    ShardOrientation shard_orientation = ShardOrientation::ROW_MAJOR;
-
-    // Computes the number of bytes per datum in the sharded buffer.
-    uint32_t compute_datum_size_bytes() const;
-
-    std::pair<bool, bool> replicated_dims() const;
-
-    Shape2D physical_shard_shape() const;
-};
-
-enum class [[deprecated(
-    "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
-    "2027-01-01.")]] MeshBufferLayout : uint8_t {
-    REPLICATED,
-    SHARDED
-};
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-using MeshBufferConfig
-    [[deprecated("Use ReplicatedBufferConfig instead. This API will be removed after 2027-01-01.")]] =
-        std::variant<ReplicatedBufferConfig, ShardedBufferConfig>;
-#pragma GCC diagnostic pop
-
 class MeshBuffer;
 
 }  // namespace tt::tt_metal::distributed
 
 // Forward declaration for experimental per-core allocation friend
 namespace tt::tt_metal::experimental::per_core_allocation {
-struct PerNodeMeshDeviceMemorySpan;
-distributed::MeshBuffer create_sram_buffer_view(
-    distributed::MeshDevice&, const TensorSpec&, const PerNodeMeshDeviceMemorySpan&);
 std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
     const tt::tt_metal::distributed::ReplicatedBufferConfig& replicated_config,
     const tt::tt_metal::distributed::DeviceLocalBufferConfig& device_local_config,
@@ -110,8 +65,8 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
 
 namespace tt::tt_metal::distributed {
 
-// MeshBuffer allocates a buffer across a mesh of devices according to the specified configuration: either full
-// replication, or 2D sharding. The allocation is done in lock-step across all devices in the mesh.
+// MeshBuffer allocates a buffer replicated across a mesh of devices: each device gets a buffer of the same size at the
+// same address. The allocation is done in lock-step across all devices in the mesh.
 class MeshBuffer {
 public:
     static std::shared_ptr<MeshBuffer> create(
@@ -119,18 +74,7 @@ public:
         const DeviceLocalBufferConfig& device_local_config,
         MeshDevice* mesh_device,
         std::optional<DeviceAddr> address = std::nullopt);
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    [[deprecated(
-        "Use the overload that takes a ReplicatedBufferConfig instead. This API will be removed after "
-        "2027-01-01.")]]
-    static std::shared_ptr<MeshBuffer> create(
-        const MeshBufferConfig& mesh_buffer_config,
-        const DeviceLocalBufferConfig& device_local_config,
-        MeshDevice* mesh_device,
-        std::optional<DeviceAddr> address = std::nullopt);
-#pragma GCC diagnostic pop
-    // Creates a non-owning MeshBuffer at `address` on `mesh_device`, with `source`'s global config and
+    // Creates a non-owning MeshBuffer at `address` on `mesh_device`, with `source`'s replicated config and
     // `device_local_config`.
     static std::shared_ptr<MeshBuffer> create_view(
         const MeshBuffer& source,
@@ -161,28 +105,8 @@ public:
     DeviceAddr device_local_size() const { return device_local_size_; }
     DeviceAddr address() const { return address_; };
 
-    [[deprecated(
-        "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
-        "2027-01-01.")]] MeshBufferLayout
-    global_layout() const;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    [[deprecated(
-        "Use create_view() to create a MeshBuffer over existing memory with the same config, or replicated_config() to "
-        "read the config. This API will be removed after 2027-01-01.")]]
-    const MeshBufferConfig& global_config() const {
-        return config_;
-    }
-#pragma GCC diagnostic pop
-    // The config of a replicated MeshBuffer. Fails for a MeshBuffer created with the deprecated ShardedBufferConfig.
-    const ReplicatedBufferConfig& replicated_config() const;
+    const ReplicatedBufferConfig& replicated_config() const { return config_; }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    [[deprecated(
-        "ShardedBufferConfig is deprecated. This API will be removed after 2027-01-01.")]] const ShardedBufferConfig&
-    global_shard_spec() const;
-#pragma GCC diagnostic pop
     const DeviceLocalBufferConfig& device_local_config() const { return device_local_config_; }
 
     Buffer* get_device_buffer(const MeshCoordinate& device_coord) const;
@@ -206,13 +130,6 @@ public:
     // single device. This allows users of this object that only need to query single device
     // attributes to do so without having to keep track of MeshDevice attributes.
     Buffer* get_reference_buffer() const;
-    // The backing buffer represents the buffer object keeping the MeshBuffer alive/allocated
-    // at its specific address. The backing buffer will not be populated if an address was passed
-    // into the creation API.
-    [[deprecated(
-        "Use unique_id() to identify the allocation, get_device_buffer() for per-device attributes, or a MeshTensor "
-        "to bind a circular buffer. This API will be removed after 2026-12-03.")]]
-    Buffer* get_backing_buffer() const;
 
     // Identifies the device allocation this MeshBuffer owns. The Buffers holding the allocation share this ID, so the
     // allocator and graph tracking report the allocation under it. Like Buffer::unique_id(), it stays the same after
@@ -220,28 +137,13 @@ public:
     // std::nullopt if the MeshBuffer never owned an allocation: it was created at an explicit address.
     std::optional<std::uint64_t> unique_id() const { return unique_id_; }
 
-    [[deprecated(
-        "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
-        "2027-01-01.")]]
-    uint32_t datum_size_bytes() const;
-    [[deprecated(
-        "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
-        "2027-01-01.")]]
-    Shape2D physical_shard_shape() const;
-    [[deprecated(
-        "ShardedBufferConfig is deprecated, so every MeshBuffer is replicated. This API will be removed after "
-        "2027-01-01.")]]
-    std::pair<bool, bool> replicated_dims() const;
     uint32_t page_size() const { return device_local_config_.page_size; }
     uint32_t num_pages() const;
 
 private:
-    // The private members hold and take the deprecated MeshBufferConfig until ShardedBufferConfig is removed.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     // Creates an owning `MeshBuffer`, backed by an allocation made through `backing_buffer`.
     MeshBuffer(
-        const MeshBufferConfig& config,
+        const ReplicatedBufferConfig& config,
         const DeviceLocalBufferConfig& device_local_config,
         DeviceAddr device_local_size,
         MeshDevice* mesh_device,
@@ -259,7 +161,7 @@ private:
 
     // Creates a non-owning `MeshBuffer` as "view" over an existing `address`.
     MeshBuffer(
-        const MeshBufferConfig& config,
+        const ReplicatedBufferConfig& config,
         const DeviceLocalBufferConfig& device_local_config,
         DeviceAddr address,
         DeviceAddr device_local_size,
@@ -276,7 +178,7 @@ private:
 
     void initialize_device_buffers();
     static std::weak_ptr<const void> devices_lifetime_of(MeshDevice& mesh_device);
-    MeshBufferConfig config_;
+    ReplicatedBufferConfig config_;
     DeviceLocalBufferConfig device_local_config_;
     std::weak_ptr<MeshDevice> mesh_device_;
     // A handle to the devices' lifetime, which expires when every MeshDevice that held them, such as a submesh and its
@@ -306,18 +208,11 @@ private:
     // MeshDeviceImpl::close_count() when the entries were last checked against a live MeshDevice.
     mutable std::atomic<uint64_t> cached_close_count_ = 0;
 
-    friend tt::tt_metal::distributed::MeshBuffer
-    tt::tt_metal::experimental::per_core_allocation::create_sram_buffer_view(
-        tt::tt_metal::distributed::MeshDevice&,
-        const tt::tt_metal::TensorSpec&,
-        const tt::tt_metal::experimental::per_core_allocation::PerNodeMeshDeviceMemorySpan&);
-
     friend std::shared_ptr<MeshBuffer> tt::tt_metal::experimental::per_core_allocation::create_on_single_device(
         const tt::tt_metal::distributed::ReplicatedBufferConfig&,
         const tt::tt_metal::distributed::DeviceLocalBufferConfig&,
         tt::tt_metal::distributed::MeshDevice*,
         const tt::tt_metal::distributed::MeshCoordinate&);
-#pragma GCC diagnostic pop
 };
 
 }  // namespace tt::tt_metal::distributed

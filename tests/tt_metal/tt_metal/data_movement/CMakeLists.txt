@@ -1,8 +1,6 @@
 # Include source file lists (module owners maintain sources.cmake)
 include(sources.cmake)
 
-add_subdirectory(noc_estimator)
-
 add_executable(unit_tests_data_movement ${UNIT_TESTS_DATA_MOVEMENT_SRC})
 TT_ENABLE_UNITY_BUILD(unit_tests_data_movement)
 tt_reuse_precompile_headers(unit_tests_data_movement metal_test_pch)

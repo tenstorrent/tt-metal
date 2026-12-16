@@ -28,7 +28,7 @@ struct metal_SocDescriptor;
 
 namespace tt::tt_metal {
 
-class IDevice;
+class Device;
 class MetalContext;
 
 namespace distributed {
@@ -61,7 +61,7 @@ CoreCoord dram_sender_dispatch_engine(ContextId context_id, ChipId device_id);
 // Virtual NoC coord of the core holding endpoint `sender_logical`'s state on `device`; receivers return
 // their credits there.
 CoreCoord dram_sender_virtual_core(
-    const distributed::MeshDevice& mesh_device, const IDevice* device, const CoreCoord& sender_logical);
+    const distributed::MeshDevice& mesh_device, const Device* device, const CoreCoord& sender_logical);
 
 // The address that a NoC transaction, a dispatcher write among them, names for `local_addr` in the L1 of a
 // core holding DRAM-sender endpoint state (dram_sender_virtual_core).
@@ -129,7 +129,7 @@ std::vector<uint32_t> recv_index_bases_per_sender(const std::vector<std::pair<Co
 // is resolved per device because DRAM harvesting can place it differently on each.
 void write_dram_sender_l1(
     const distributed::MeshDevice& mesh_device,
-    IDevice* device,
+    Device* device,
     const CoreCoord& sender_logical,
     DeviceAddr local_addr,
     std::span<const std::byte> bytes);

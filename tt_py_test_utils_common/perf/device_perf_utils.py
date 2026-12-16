@@ -88,6 +88,9 @@ def post_process_ops_log_detailed(
     if has_signposts:
         # there are explicit start and stop points in the model we want to measure between
         markers = df[df["OP TYPE"] == "signpost"]["OP CODE"]
+        if markers.empty:
+            # Signposts and OP CODE / OP TYPE came from ttnn, which was removed (the columns now read "<removed>").
+            raise ValueError(f"{filename} has no signposts to measure between")
         start = markers[markers == "start"].index[0]
         stop = markers[markers == "stop"].index[0]
         df = df.iloc[start + 1 : stop]

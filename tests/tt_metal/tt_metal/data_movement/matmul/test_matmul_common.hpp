@@ -213,8 +213,9 @@ inline bool fits_compute_grid(distributed::MeshDevice& mesh_device, const Matmul
            config.start_logical_core.y + config.num_subblocks_r_dim <= compute_grid.y;
 }
 
-// Quasar has no legacy kernels, so there the in0 and in1 kernels run as a Metal 2.0 program on `cores`. Each kernel
-// binds its own sender, sender_valid, receiver, barrier and barrier_done semaphores, which start at 0.
+// Runs the in0 and in1 kernels as a Metal 2.0 program on `cores`. Each kernel binds its own sender, sender_valid,
+// receiver, barrier and barrier_done semaphores, which start at 0. On Wormhole/Blackhole, in0 (kernels[0]) runs on
+// RISCV_0 / NOC_0 and in1 (kernels[1]) on RISCV_1 / NOC_1.
 inline Program create_matmul_program_2_0(
     distributed::MeshDevice& mesh_device,
     const CoreRangeSet& cores,
@@ -222,14 +223,18 @@ inline Program create_matmul_program_2_0(
     const ProgramRunArgs& run_args) {
     ProgramSpec spec{.name = "dm_matmul"};
     WorkUnitSpec work_unit{.name = "matmul_cores", .target_nodes = cores};
-    for (auto& kernel : kernels) {
+    for (size_t i = 0; i < kernels.size(); i++) {
+        auto& kernel = kernels[i];
         for (const std::string semaphore : {"sender", "sender_valid", "receiver", "barrier", "barrier_done"}) {
             const SemaphoreSpecName name{kernel.unique_id.get() + "_" + semaphore};
             spec.semaphores.push_back({.unique_id = name, .target_nodes = cores});
             kernel.semaphore_bindings.push_back({.semaphore_spec_name = name, .accessor_name = semaphore});
         }
         kernel.num_threads = 1;
-        kernel.hw_config = DataMovementHardwareConfig{};
+        kernel.hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = i == 0 ? DataMovementProcessor::RISCV_0 : DataMovementProcessor::RISCV_1,
+                .noc = i == 0 ? NOC::RISCV_0_default : NOC::RISCV_1_default}};
         work_unit.kernels.push_back(kernel.unique_id);
         spec.kernels.push_back(std::move(kernel));
     }

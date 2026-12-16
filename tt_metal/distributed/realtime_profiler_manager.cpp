@@ -31,14 +31,14 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
+#include "tt_metal/distributed/mesh_socket.hpp"
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -64,6 +64,7 @@
 #include "tt_metal/impl/profiler/profiler.hpp"                // tt::tt_metal::SyncInfo, DeviceProfiler
 #include "tt_metal/impl/profiler/profiler_state_manager.hpp"  // ProfilerStateManager
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal::distributed {
 
@@ -128,7 +129,7 @@ struct RealtimeProfilerEligibility {
 // instance()) so a mock device isn't falsely enabled via the silicon DEFAULT_CONTEXT_ID fallback (#38445/#39849).
 // Checks: not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, fabric tensix datamover off, a tensix reserved and
 // in-grid, kernels not nullified, L1 bank fits the layout.
-RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* device, ContextId context_id) {
+RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(Device* device, ContextId context_id) {
     auto device_id = device->id();
     auto& metal = MetalContext::instance(context_id);
     const auto& hal = metal.hal();
@@ -613,11 +614,11 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
         "tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp";
 
     for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
-        if (!mesh_device->is_local(coord)) {
+        if (!mesh_device->impl().is_local(coord)) {
             continue;
         }
 
-        IDevice* device = internal::get_device(*mesh_device, coord);
+        Device* device = mesh_device->impl().get_device(coord);
         auto device_id = device->id();
 
         auto eligibility = evaluate_realtime_profiler_eligibility(device, context_id_);

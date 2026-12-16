@@ -5,16 +5,16 @@
 #include "fd_kernel.hpp"
 
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <utility>
 #include <variant>
 #include "impl/buffers/semaphore.hpp"
 
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "dispatch.hpp"
 #include "dispatch/kernel_config/relay_mux.hpp"
 #include "dispatch_s.hpp"
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include "prefetch.hpp"
 #include "tensor_prefetcher.hpp"
 #include "impl/context/context_descriptor.hpp"

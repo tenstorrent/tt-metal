@@ -10,8 +10,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -129,7 +127,7 @@ KernelCacheStatus CompileProgramTestWrapper(
     std::unordered_map<std::string, std::string> pre_compile_kernel_to_hash_str =
         get_last_program_binary_path(program, get_kernel_root_path(device));
 
-    program.impl().compile(&device);
+    program.impl().compile(&device.impl());
 
     std::unordered_map<std::string, std::string> post_compile_kernel_to_hash_str =
         get_last_program_binary_path(program, get_kernel_root_path(device));
@@ -257,7 +255,7 @@ CompiledProgram create_and_compile_program(
 
     Program program = create_program(device, program_attributes);
     // Already done by the Program constructor, except on a mock device.
-    program.impl().compile(&device);
+    program.impl().compile(&device.impl());
 
     const auto post_compile_kernel_to_hash_str = get_last_program_binary_path(program, kernel_root_path);
     return CompiledProgram{

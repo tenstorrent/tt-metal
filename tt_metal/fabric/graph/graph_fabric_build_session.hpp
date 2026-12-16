@@ -19,7 +19,7 @@ public:
     explicit GraphFabricBuildSession(FabricContext& fabric_context);
 
     std::unique_ptr<FabricBuilder> make_device_builder(
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         FabricContext& fabric_context,
         CoreType dispatch_core_type) const override;

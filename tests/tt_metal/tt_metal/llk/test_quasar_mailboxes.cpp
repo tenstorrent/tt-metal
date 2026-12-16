@@ -6,10 +6,9 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "tt-metalium/workload/legacy/host_api.hpp"
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -24,7 +23,7 @@ namespace {
 
 // A scratch slot at the top of L1 where the kernels write results for the host to read back.
 // `size_bytes` is rounded up to the L1 alignment.
-std::uint32_t top_of_l1_result_addr(IDevice& device, std::uint32_t size_bytes) {
+std::uint32_t top_of_l1_result_addr(distributed::MeshDevice& device, std::uint32_t size_bytes) {
     const std::uint32_t l1_alignment = device.allocator()->get_alignment(BufferType::L1);
     const std::uint32_t aligned = (size_bytes + l1_alignment - 1) / l1_alignment * l1_alignment;
     return static_cast<std::uint32_t>(device.l1_size_per_core()) - aligned;

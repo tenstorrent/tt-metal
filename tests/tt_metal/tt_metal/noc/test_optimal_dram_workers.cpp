@@ -16,7 +16,6 @@
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "distributed/mesh_device_impl.hpp"

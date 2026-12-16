@@ -25,7 +25,7 @@ namespace tt::tt_metal {
 
 class MemoryConfigImpl;
 
-// Defined in experimental/tensor_serialization_support.hpp, which includes this header.
+// Defined in the internal impl/tensor/tensor_serialization_support.hpp, which includes this header.
 struct PrepopulatedShardSpecs;
 
 class MemoryConfig final {

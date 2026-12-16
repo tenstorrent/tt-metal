@@ -206,46 +206,6 @@ jobs:
       scan-targets: 'tt_metal'
       post-pr-suggestions: ${{ inputs.post-pr-suggestions || false }}
 
-  clang-tidy-incremental-ttnn:
-    name: 🤖 Clang Tidy (TTNN)
-    needs: [resolve-docker-pull-refs, build-docker-image, determine-scan-type]
-    if: >-
-      ${{ always() && !failure() && !cancelled() &&
-          needs.determine-scan-type.outputs.do-scan == 'true' &&
-          needs.determine-scan-type.outputs.do-full-scan != 'true' }}
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/clang-tidy-reusable.yaml
-    secrets: inherit
-    with:
-      platform: ${{ inputs.platform || 'Ubuntu 24.04' }}
-      architecture: ${{ inputs.architecture || 'amd64' }}
-      ci-build-docker-image: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
-      prereq-targets: 'tt_metal'
-      scan-targets: 'ttnn'
-      post-pr-suggestions: ${{ inputs.post-pr-suggestions || false }}
-
-  clang-tidy-incremental-tt-train:
-    name: 🤖 Clang Tidy (tt-train)
-    needs: [resolve-docker-pull-refs, build-docker-image, determine-scan-type]
-    if: >-
-      ${{ always() && !failure() && !cancelled() &&
-          needs.determine-scan-type.outputs.do-scan == 'true' &&
-          needs.determine-scan-type.outputs.do-full-scan != 'true' }}
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/clang-tidy-reusable.yaml
-    secrets: inherit
-    with:
-      platform: ${{ inputs.platform || 'Ubuntu 24.04' }}
-      architecture: ${{ inputs.architecture || 'amd64' }}
-      ci-build-docker-image: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
-      prereq-targets: 'tt_metal ttnn'
-      scan-targets: 'tt-train'
-      post-pr-suggestions: ${{ inputs.post-pr-suggestions || false }}
-
   clang-tidy-incremental-catchall:
     name: 🤖 Clang Tidy (catchall)
     needs: [resolve-docker-pull-refs, build-docker-image, determine-scan-type]
@@ -262,7 +222,7 @@ jobs:
       platform: ${{ inputs.platform || 'Ubuntu 24.04' }}
       architecture: ${{ inputs.architecture || 'amd64' }}
       ci-build-docker-image: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
-      prereq-targets: 'tt_metal ttnn'
+      prereq-targets: 'tt_metal'
       scan-targets: ''
       post-pr-suggestions: ${{ inputs.post-pr-suggestions || false }}
 
@@ -319,8 +279,8 @@ jobs:
       - name: 📦 Compute CPM cache key
         id: cpm-key
         run: |
-          # Same key as build-artifact.yaml (tracy on, tt-train on). Keep the two in sync.
-          echo "key=cpm-z9l-tracy-on-tttrain-on-${{ hashFiles(
+          # Same key as build-artifact.yaml (tracy on). Keep the two in sync.
+          echo "key=cpm-z9l-tracy-on-${{ hashFiles(
             'cmake/CPM.cmake',
             'third_party/CMakeLists.txt',
             'third_party/*.patch',
@@ -328,10 +288,7 @@ jobs:
             'tt_metal/third_party/tracy/cmake/CPM.cmake',
             'tt_metal/third_party/tracy/cmake/vendor.cmake',
             'tt_metal/third_party/umd/cmake/CPM.cmake',
-            'tt_metal/third_party/umd/third_party/CMakeLists.txt',
-            'tt-train/cmake/CPM.cmake',
-            'tt-train/cmake/dependencies.cmake',
-            'tt-train/sources/examples/mnist_mlp/CMakeLists.txt') }}" >> "$GITHUB_OUTPUT"
+            'tt_metal/third_party/umd/third_party/CMakeLists.txt') }}" >> "$GITHUB_OUTPUT"
 
       - name: 📦 Restore CPM source cache (Garage S3)
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false }}

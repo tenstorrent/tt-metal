@@ -10,6 +10,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "distributed/mesh_device_internal.hpp"
 #include "distributed/host_region.hpp"
 #include <tt_stl/small_vector.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -17,8 +18,6 @@
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <array>
@@ -36,7 +35,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include "device/device_impl.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include "mesh_trace.hpp"
@@ -54,14 +53,13 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
-#include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
@@ -368,27 +366,6 @@ void MeshDeviceImpl::push_corruptible_allocation_scope() {
     tt::tt_metal::push_corruptible_allocation_scope(this->trace_allocators());
 }
 void MeshDeviceImpl::pop_corruptible_allocation_scope() { tt::tt_metal::pop_corruptible_allocation_scope(); }
-
-namespace trace_allocation_tracker {
-
-void register_active_trace(MeshDevice* device, const MeshTraceId& trace_id) {
-    device->impl().register_active_trace(trace_id);
-}
-void unregister_active_trace(MeshDevice* device, const MeshTraceId& trace_id) {
-    device->impl().unregister_active_trace(trace_id);
-}
-std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(const MeshDevice* device, const MeshTraceId& trace_id) {
-    return device->impl().get_unsafe_tracked_ids(trace_id);
-}
-void remove_unsafe_tracked_id(MeshDevice* device, size_t buffer_unique_id) {
-    device->impl().remove_unsafe_tracked_id(buffer_unique_id);
-}
-std::vector<size_t> drain_pending_traceback_ids() { return tt::tt_metal::drain_pending_traceback_ids(); }
-std::unordered_set<size_t> get_all_unsafe_tracked_ids() { return tt::tt_metal::get_all_unsafe_tracked_ids(); }
-void push_corruptible_allocation_scope(MeshDevice* device) { device->impl().push_corruptible_allocation_scope(); }
-void pop_corruptible_allocation_scope(MeshDevice* device) { device->impl().pop_corruptible_allocation_scope(); }
-
-}  // namespace trace_allocation_tracker
 
 MeshDeviceImpl::MeshDeviceImpl(
     std::shared_ptr<ScopedDevices> mesh_handle,
@@ -898,7 +875,8 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create_submesh(
         context_id_);
 
     const auto& allocator_config = reference_device()->allocator_impl()->get_config();
-    submesh->initialize(
+    submesh->pimpl_->initialize_impl(
+        submesh.get(),
         num_hw_cqs(),
         allocator_config.l1_small_size,
         allocator_config.trace_region_size,
@@ -974,7 +952,7 @@ std::vector<Device*> MeshDeviceImpl::get_devices() const {
     // is NOT usable here — it requires is_internal_state_initialized, which is already false by
     // the time some teardown callers reach this. view_->num_devices() is the shape-based total
     // (local + remote) and stays valid regardless of init/teardown state.
-    TT_ASSERT(!local_devices_.empty() || view_->num_devices() > 0, "Mesh Device should have at least 1 IDevice");
+    TT_ASSERT(!local_devices_.empty() || view_->num_devices() > 0, "Mesh Device should have at least 1 device");
     return local_devices_;
 }
 
@@ -990,10 +968,6 @@ const std::vector<Device*>& MeshDeviceImpl::get_local_devices(const MeshCoordina
 }
 
 // TODO: Remove this function once we have a proper view interface
-Device* MeshDeviceImpl::get_device(size_t row_idx, size_t col_idx) const {
-    return get_device(MeshCoordinate{static_cast<uint32_t>(row_idx), static_cast<uint32_t>(col_idx)});
-}
-
 Device* MeshDeviceImpl::get_device(const MeshCoordinate& coord) const { return view_->impl().get_device(coord); }
 
 tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate& coord) const {
@@ -1174,11 +1148,6 @@ void MeshDeviceImpl::reshape(const MeshShape& new_shape) {
     local_devices_ = view_->impl().get_devices();
     local_devices_by_range_.clear();
     establish_device_property_caches();
-}
-
-bool MeshDeviceImpl::close() {
-    TT_THROW("close() is not supported on MeshDeviceImpl - use close_impl() instead");
-    return false;
 }
 
 uint64_t MeshDeviceImpl::close_count() { return mesh_device_close_count.load(std::memory_order_acquire); }
@@ -1454,13 +1423,6 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot load a sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
-    // Sub-device managers aren't supported with manual Fast Dispatch: the session's L1 preflight can't see
-    // buffers under a non-default manager, and loading one inside a session left terminate_fast_dispatch
-    // hanging on a Blackhole Galaxy. Loads need the Fast Dispatch flag, which a session sets, so refuse here.
-    TT_FATAL(
-        !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
-        "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
-        "DispatchContext::initialize_fast_dispatch is active.");
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
@@ -1655,29 +1617,6 @@ CoreCoord MeshDeviceImpl::ethernet_core_from_logical_core(const CoreCoord& logic
         return device->ethernet_core_from_logical_core(logical_core);
     });
 }
-std::unordered_set<CoreCoord> MeshDeviceImpl::get_active_ethernet_cores(bool /*skip_reserved_tunnel_cores*/) const {
-    TT_THROW("get_active_ethernet_cores() is not supported on MeshDevice - use individual devices instead");
-}
-
-std::unordered_set<CoreCoord> MeshDeviceImpl::get_inactive_ethernet_cores() const {
-    TT_THROW("get_inactive_ethernet_cores() is not supported on MeshDevice - use individual devices instead");
-}
-
-bool MeshDeviceImpl::is_inactive_ethernet_core(CoreCoord /*logical_core*/) const {
-    TT_THROW("is_inactive_ethernet_core() is not supported on MeshDevice - use individual devices instead");
-}
-
-std::tuple<ChipId, CoreCoord> MeshDeviceImpl::get_connected_ethernet_core(CoreCoord /*eth_core*/) const {
-    TT_THROW("get_connected_ethernet_core() is not supported on MeshDevice - use individual devices instead");
-}
-
-bool MeshDeviceImpl::is_active_ethernet_core(CoreCoord /*logical_core*/, bool /*skip_reserved_tunnel_cores*/) const {
-    TT_THROW("is_active_ethernet_core() is not supported on MeshDevice - use individual devices instead");
-}
-
-std::vector<CoreCoord> MeshDeviceImpl::get_ethernet_sockets(ChipId /*connected_chip_id*/) const {
-    TT_THROW("get_ethernet_sockets() is not supported on MeshDevice - use individual devices instead");
-}
 
 // Core and worker management methods (These are OK)
 CoreRangeSet MeshDeviceImpl::worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const {
@@ -1736,9 +1675,6 @@ uint32_t MeshDeviceImpl::get_noc_multicast_encoding(uint8_t noc_index, const Cor
     });
 }
 
-// System memory and command queue management
-SystemMemoryManager& MeshDeviceImpl::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
-
 void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     TracyTTMetalReleaseMeshTrace(*this, this->get_device_ids(), *trace_id);
 
@@ -1753,8 +1689,6 @@ void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     if (tensor_prefetcher_) {
         tensor_prefetcher_->release_trace(trace_id);
     }
-
-    tt::tt_metal::experimental::inspector::ReleaseTraceDebugEntries(trace_id);
 
     this->unregister_active_trace(trace_id);
 }
@@ -1869,16 +1803,6 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
 uint32_t MeshDeviceImpl::get_trace_buffers_size() const { return trace_buffers_size_; }
 void MeshDeviceImpl::set_trace_buffers_size(uint32_t size) { trace_buffers_size_ = size; }
 
-bool MeshDeviceImpl::initialize(
-    const uint8_t /*num_hw_cqs*/,
-    size_t /*l1_small_size*/,
-    size_t /*trace_region_size*/,
-    size_t /*worker_l1_size*/,
-    ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
-    bool /*minimal*/) {
-    TT_THROW("initialize() is not supported on MeshDeviceImpl - use initialize_impl() instead");
-    return false;
-}
 
 // Dispatch and initialization
 bool MeshDeviceImpl::initialize_impl(
@@ -2026,13 +1950,13 @@ std::shared_ptr<experimental::HostRegion> MeshDeviceImpl::host_region() {
     return host_region_;
 }
 
-void MeshDeviceImpl::check_dram_bank(const IDevice* device, uint32_t bank_id) const {
+void MeshDeviceImpl::check_dram_bank(const Device* device, uint32_t bank_id) const {
     const uint32_t num_banks = metal_env().get_cluster().get_soc_desc(device->id()).get_num_dram_views();
     TT_FATAL(
         bank_id < num_banks, "bank_id={} out of range for device {} (num_banks={})", bank_id, device->id(), num_banks);
 }
 
-CoreCoord MeshDeviceImpl::pick_unused_dram_logical_core(const IDevice* device, uint32_t bank_id) const {
+CoreCoord MeshDeviceImpl::pick_unused_dram_logical_core(const Device* device, uint32_t bank_id) const {
     TT_FATAL(device != nullptr, "Cannot select a DRAM sender core for a null device");
     // On a dispatch engine an endpoint is only a role of its bank; no DRAM core is occupied.
     if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine) {
@@ -2043,7 +1967,7 @@ CoreCoord MeshDeviceImpl::pick_unused_dram_logical_core(const IDevice* device, u
         metal_env().get_cluster().get_soc_desc(device->id()), bank_id, device->id());
 }
 
-std::vector<CoreCoord> MeshDeviceImpl::dram_sender_logical_cores(const IDevice* device, uint32_t bank_id) const {
+std::vector<CoreCoord> MeshDeviceImpl::dram_sender_logical_cores(const Device* device, uint32_t bank_id) const {
     TT_FATAL(device != nullptr, "Cannot enumerate DRAM sender cores for a null device");
     // A dispatch engine holds every endpoint, so a second one per bank would only split the bank's
     // receivers into two pipes without adding a data path.
@@ -2103,10 +2027,6 @@ uint32_t MeshDeviceImpl::num_sub_devices() const {
     return sub_device_manager_tracker_->get_active_sub_device_manager()->num_sub_devices();
 }
 
-bool MeshDeviceImpl::is_mmio_capable() const {
-    TT_THROW("is_mmio_capable() is not supported on MeshDevice - use individual devices instead");
-    return reference_device()->is_mmio_capable();
-}
 
 void MeshDeviceImpl::quiesce_internal() {
     TT_FATAL(
@@ -2173,14 +2093,11 @@ const std::unique_ptr<Allocator>& MeshDeviceImpl::allocator(SubDeviceId sub_devi
     return this->allocator_impl(sub_device_id)->view();
 }
 
-std::shared_ptr<distributed::MeshDevice> MeshDeviceImpl::get_mesh_device() {
-    // This should be called from MeshDevice, not MeshDeviceImpl
-    TT_THROW("get_mesh_device() should not be called on MeshDeviceImpl directly");
-    return nullptr;
-}
+std::shared_ptr<distributed::MeshDevice> MeshDeviceImpl::get_mesh_device() { return owner_->shared_from_this(); }
 
 MeshDevice::MeshDevice(std::unique_ptr<MeshDeviceImpl> impl) : pimpl_(std::move(impl)) {
     TT_FATAL(pimpl_ != nullptr, "MeshDevice requires a non-null MeshDeviceImpl");
+    pimpl_->owner_ = this;
 }
 
 MeshDevice::~MeshDevice() {
@@ -2208,13 +2125,6 @@ CoreCoord MeshDevice::virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord
 std::vector<CoreCoord> MeshDevice::worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const {
     return pimpl_->worker_cores_from_logical_cores(logical_cores);
 }
-std::vector<CoreCoord> MeshDevice::ethernet_cores_from_logical_cores(
-    const std::vector<CoreCoord>& logical_cores) const {
-    return pimpl_->ethernet_cores_from_logical_cores(logical_cores);
-}
-std::vector<CoreCoord> MeshDevice::get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const {
-    return pimpl_->get_optimal_dram_bank_to_logical_worker_assignment(noc);
-}
 std::unordered_map<uint32_t, CoreCoord> MeshDevice::get_optimal_dram_bank_to_logical_worker_assignment(
     NOC noc, const MeshCoordinate& coord) const {
     return pimpl_->get_optimal_dram_bank_to_logical_worker_assignment(noc, coord);
@@ -2228,30 +2138,6 @@ CoreCoord MeshDevice::worker_core_from_logical_core(const CoreCoord& logical_cor
 CoreCoord MeshDevice::logical_core_from_worker_core(const CoreCoord& virtual_coord) const {
     return pimpl_->logical_core_from_worker_core(virtual_coord);
 }
-CoreCoord MeshDevice::ethernet_core_from_logical_core(const CoreCoord& logical_core) const {
-    return pimpl_->ethernet_core_from_logical_core(logical_core);
-}
-CoreCoord MeshDevice::logical_core_from_ethernet_core(const CoreCoord& ethernet_core) const {
-    return pimpl_->logical_core_from_ethernet_core(ethernet_core);
-}
-std::unordered_set<CoreCoord> MeshDevice::get_active_ethernet_cores(bool skip_reserved_tunnel_cores) const {
-    return pimpl_->get_active_ethernet_cores(skip_reserved_tunnel_cores);
-}
-std::unordered_set<CoreCoord> MeshDevice::get_inactive_ethernet_cores() const {
-    return pimpl_->get_inactive_ethernet_cores();
-}
-bool MeshDevice::is_active_ethernet_core(CoreCoord logical_core, bool skip_reserved_tunnel_cores) const {
-    return pimpl_->is_active_ethernet_core(logical_core, skip_reserved_tunnel_cores);
-}
-std::tuple<ChipId, CoreCoord> MeshDevice::get_connected_ethernet_core(CoreCoord eth_core) const {
-    return pimpl_->get_connected_ethernet_core(eth_core);
-}
-std::vector<CoreCoord> MeshDevice::get_ethernet_sockets(ChipId connected_chip_id) const {
-    return pimpl_->get_ethernet_sockets(connected_chip_id);
-}
-bool MeshDevice::is_inactive_ethernet_core(CoreCoord logical_core) const {
-    return pimpl_->is_inactive_ethernet_core(logical_core);
-}
 CoreCoord MeshDevice::compute_with_storage_grid_size() const { return pimpl_->compute_with_storage_grid_size(); }
 CoreRangeSet MeshDevice::worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const {
     return pimpl_->worker_cores(core_type, sub_device_id);
@@ -2262,10 +2148,6 @@ uint32_t MeshDevice::num_worker_cores(HalProgrammableCoreType core_type, SubDevi
 const std::unique_ptr<Allocator>& MeshDevice::allocator() const { return pimpl_->allocator(); }
 const std::unique_ptr<Allocator>& MeshDevice::allocator(SubDeviceId sub_device_id) const {
     return pimpl_->allocator(sub_device_id);
-}
-const std::unique_ptr<AllocatorImpl>& MeshDevice::allocator_impl() const { return pimpl_->allocator_impl(); }
-const std::unique_ptr<AllocatorImpl>& MeshDevice::allocator_impl(SubDeviceId sub_device_id) const {
-    return pimpl_->allocator_impl(sub_device_id);
 }
 CoreCoord MeshDevice::logical_core_from_dram_channel(uint32_t dram_channel) const {
     return pimpl_->logical_core_from_dram_channel(dram_channel);
@@ -2283,14 +2165,12 @@ std::optional<DeviceAddr> MeshDevice::lowest_occupied_compute_l1_address(
     ttsl::Span<const SubDeviceId> sub_device_ids) const {
     return pimpl_->lowest_occupied_compute_l1_address(sub_device_ids);
 }
-const std::set<CoreCoord>& MeshDevice::ethernet_cores() const { return pimpl_->ethernet_cores(); }
 uint32_t MeshDevice::get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const {
     return pimpl_->get_noc_unicast_encoding(noc_index, core);
 }
 uint32_t MeshDevice::get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const {
     return pimpl_->get_noc_multicast_encoding(noc_index, cores);
 }
-SystemMemoryManager& MeshDevice::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 MeshTraceId MeshDevice::begin_mesh_trace(MeshCommandQueue& cq) {
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     return pimpl_->begin_mesh_trace(static_cast<uint8_t>(cq.id()));
@@ -2307,35 +2187,16 @@ void MeshDevice::replay_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trac
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     pimpl_->replay_mesh_trace(static_cast<uint8_t>(cq.id()), trace_id, blocking);
 }
-MeshTraceId MeshDevice::begin_mesh_trace(uint8_t cq_id) { return pimpl_->begin_mesh_trace(cq_id); }
-void MeshDevice::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
-    pimpl_->begin_mesh_trace(cq_id, trace_id);
-}
-void MeshDevice::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) { pimpl_->end_mesh_trace(cq_id, trace_id); }
-void MeshDevice::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking) {
-    pimpl_->replay_mesh_trace(cq_id, trace_id, blocking);
-}
 void MeshDevice::release_mesh_trace(const MeshTraceId& trace_id) { pimpl_->release_mesh_trace(trace_id); }
 std::shared_ptr<MeshTraceBuffer> MeshDevice::get_mesh_trace(const MeshTraceId& trace_id) {
     return pimpl_->get_mesh_trace(trace_id);
 }
 uint32_t MeshDevice::get_trace_buffers_size() const { return pimpl_->get_trace_buffers_size(); }
 void MeshDevice::set_trace_buffers_size(uint32_t size) { pimpl_->set_trace_buffers_size(size); }
-bool MeshDevice::initialize(
-    uint8_t num_hw_cqs,
-    size_t l1_small_size,
-    size_t trace_region_size,
-    size_t worker_l1_size,
-    ttsl::Span<const std::uint32_t> l1_bank_remap,
-    bool minimal) {
-    return pimpl_->initialize_impl(
-        this, num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size, l1_bank_remap, minimal);
-}
 bool MeshDevice::close() { return pimpl_->close_impl(this); }
 void MeshDevice::enable_program_cache() { pimpl_->enable_program_cache(); }
 void MeshDevice::clear_program_cache() { pimpl_->clear_program_cache(); }
 void MeshDevice::disable_and_clear_program_cache() { pimpl_->disable_and_clear_program_cache(); }
-program_cache::detail::ProgramCache& MeshDevice::get_program_cache() { return pimpl_->get_program_cache(); }
 std::size_t MeshDevice::num_program_cache_entries() { return pimpl_->num_program_cache_entries(); }
 HalProgrammableCoreType MeshDevice::get_programmable_core_type(CoreCoord virtual_core) const {
     return pimpl_->get_programmable_core_type(virtual_core);
@@ -2376,12 +2237,6 @@ void MeshDevice::set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_de
 }
 void MeshDevice::reset_sub_device_stall_group() { pimpl_->reset_sub_device_stall_group(); }
 uint32_t MeshDevice::num_sub_devices() const { return pimpl_->num_sub_devices(); }
-bool MeshDevice::is_mmio_capable() const { return pimpl_->is_mmio_capable(); }
-std::shared_ptr<distributed::MeshDevice> MeshDevice::get_mesh_device() { return shared_from_this(); }
-std::vector<IDevice*> MeshDevice::get_devices() const {
-    auto devices = pimpl_->get_devices();
-    return {devices.begin(), devices.end()};
-}
 tt_fabric::FabricNodeId MeshDevice::get_fabric_node_id(const MeshCoordinate& coord) const {
     return pimpl_->get_fabric_node_id(coord);
 }
@@ -2389,8 +2244,6 @@ DeviceIds MeshDevice::get_device_ids() const { return pimpl_->get_device_ids(); 
 size_t MeshDevice::num_devices() const { return pimpl_->num_devices(); }
 size_t MeshDevice::num_rows() const { return pimpl_->num_rows(); }
 size_t MeshDevice::num_cols() const { return pimpl_->num_cols(); }
-IDevice* MeshDevice::get_device(size_t row_idx, size_t col_idx) const { return pimpl_->get_device(row_idx, col_idx); }
-bool MeshDevice::is_local(const MeshCoordinate& coord) const { return pimpl_->is_local(coord); }
 const MeshShape& MeshDevice::shape() const { return pimpl_->shape(); }
 void MeshDevice::reshape(const MeshShape& new_shape) { pimpl_->reshape(new_shape); }
 const MeshDeviceView& MeshDevice::get_view() const { return pimpl_->get_view(); }
@@ -2415,10 +2268,6 @@ std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const Mesh
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
 MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
-MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
-    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
-}
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));
 }
@@ -2427,3 +2276,15 @@ void MeshDevice::wait_for_thread_pool() { pimpl_->wait_for_thread_pool(); }
 std::ostream& operator<<(std::ostream& os, const MeshDevice& mesh_device) { return os << mesh_device.to_string(); }
 
 }  // namespace tt::tt_metal::distributed
+
+namespace tt::tt_metal::internal {
+
+Device* get_device(const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& coord) {
+    return mesh_device.impl().get_device(coord);
+}
+
+Device* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_device_id) {
+    return mesh_device.impl().get_device(physical_device_id);
+}
+
+}  // namespace tt::tt_metal::internal

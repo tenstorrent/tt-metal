@@ -10,10 +10,10 @@
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/per_core_allocation/memory_config.hpp"
+#include "impl/range_lockstep_allocation/buffer.hpp"
+#include "impl/range_lockstep_allocation/memory_config.hpp"
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 
 #include "page_config_impl.hpp"
@@ -367,10 +367,6 @@ tt::tt_metal::Shape TensorLayoutImpl::compute_padded_shape(const tt::tt_metal::S
 TensorLayout::TensorLayout(DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config) :
     TensorLayout(std::make_unique<TensorLayoutImpl>(dtype, page_config, memory_config)) {}
 
-TensorLayout::TensorLayout(
-    DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config, const Alignment& alignment) :
-    TensorLayout(std::make_unique<TensorLayoutImpl>(dtype, page_config, memory_config, alignment)) {}
-
 TensorLayout::TensorLayout(std::unique_ptr<TensorLayoutImpl> impl) : impl_(std::move(impl)) {
     TT_FATAL(impl_ != nullptr, "TensorLayout requires a non-null TensorLayoutImpl.");
 }
@@ -407,16 +403,6 @@ PageConfig TensorLayout::get_page_config() const { return impl().get_page_config
 DataType TensorLayout::get_data_type() const { return impl().get_data_type(); }
 const MemoryConfig& TensorLayout::get_memory_config() const { return impl().get_memory_config(); }
 const Alignment& TensorLayout::get_alignment() const { return impl().get_alignment(); }
-
-tt::tt_metal::Shape TensorLayout::compute_padded_shape(const tt::tt_metal::Shape& shape) const {
-    return impl().compute_padded_shape(shape);
-}
-
-TensorLayout TensorLayout::with_memory_config(MemoryConfig memory_config) const {
-    TensorLayout result = *this;
-    result.impl().set_memory_config(std::move(memory_config));
-    return result;
-}
 
 bool TensorLayout::operator==(const TensorLayout& other) const { return impl() == other.impl(); }
 bool TensorLayout::operator!=(const TensorLayout& other) const { return impl() != other.impl(); }

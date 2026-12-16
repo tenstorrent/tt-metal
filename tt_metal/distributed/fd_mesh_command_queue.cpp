@@ -22,7 +22,6 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -56,7 +55,7 @@
 #include "tt_metal/impl/device/dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include <distributed/mesh_device_impl.hpp>
 #include "dispatch/simple_trace_allocator.hpp"
@@ -176,7 +175,7 @@ struct MeshReadEventDescriptor {
 };
 
 struct MeshBufferReadDescriptor {
-    std::unordered_map<IDevice*, uint32_t> num_reads_per_dev;
+    std::unordered_map<Device*, uint32_t> num_reads_per_dev;
     // Keeps host-buffer memory alive until the reader thread finishes the async memcpy.
     // Without this, a caller that discards the returned Tensor before synchronize_device()
     // would free the destination buffer while the NumaAwareExecutor thread is still copying
@@ -216,14 +215,12 @@ FDMeshCommandQueue::FDMeshCommandQueue(
         config_buffer_mgr_,
         expected_num_workers_completed_,
         DispatchSettings::DISPATCH_MESSAGE_ENTRIES,
-        mesh_device_->allocator_impl()->get_config().l1_unreserved_base);
+        mesh_device_->impl().allocator_impl()->get_config().l1_unreserved_base);
     this->populate_virtual_program_dispatch_core();
 
     for (auto* device : mesh_device_->impl().get_devices()) {
-        if (auto* physical_device = dynamic_cast<Device*>(device)) {
-            physical_device->update_smc_dispatch_telemetry_for_fast_dispatch(
-                this->id_, build_smc_dispatch_core_coords(*physical_device, this->id_));
-        }
+        device->update_smc_dispatch_telemetry_for_fast_dispatch(
+            this->id_, build_smc_dispatch_core_coords(*device, this->id_));
     }
 
     this->populate_read_descriptor_queue();
@@ -499,7 +496,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         cross_node_program_completion_counts_[*sub_device_id].clear();
         for (auto* device : mesh_device_->impl().get_devices()) {
             program_dispatch::reset_expected_num_workers_completed_on_device(
-                static_cast<Device*>(device),  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+                device,
                 sub_device_id,
                 expected_num_workers_completed,
                 id());
@@ -958,7 +955,7 @@ void FDMeshCommandQueue::read_shard_from_device(
     void* dst,
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
     const std::optional<BufferRegion>& region,
-    std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+    std::unordered_map<Device*, uint32_t>& num_txns_per_device,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
     if (!mesh_device_->impl().is_local(device_coord)) {
         return;
@@ -976,7 +973,7 @@ void FDMeshCommandQueue::read_shard_from_device(
         device_buffer->impl().view(*device_buffer, region.value_or(BufferRegion(0, device_buffer->size())));
     this->count_transfer_bytes(shard_view->size());
 
-    auto* device = shard_view->device();
+    Device* device = mesh_device_->impl().get_device(device_coord);
     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
 
     if (is_sharded(shard_view->buffer_layout())) {
@@ -1035,7 +1032,7 @@ void FDMeshCommandQueue::increment_num_entries_in_completion_queue() {
 }
 
 void FDMeshCommandQueue::submit_memcpy_request(
-    std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+    std::unordered_map<Device*, uint32_t>& num_txns_per_device,
     bool blocking,
     std::vector<MemoryPin> memory_pins) {
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
@@ -1228,12 +1225,12 @@ void FDMeshCommandQueue::read_completion_queue() {
     }
 }
 
-MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& FDMeshCommandQueue::get_read_descriptor_queue(IDevice* device) {
+MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& FDMeshCommandQueue::get_read_descriptor_queue(Device* device) {
     return *(read_descriptors_[device->id()]);
 }
 
 void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor& read_buffer_descriptor) {
-    auto reader_lambda = [this](IDevice* device, uint32_t num_reads) {
+    auto reader_lambda = [this](Device* device, uint32_t num_reads) {
         auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
         for (int i = 0; i < num_reads; i++) {
             buffer_dispatch::copy_completion_queue_data_into_user_space(
@@ -1250,7 +1247,7 @@ void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor
         // per MeshCQ (since we run out of host resources with 2 reader threads per
         // physical device).
         std::lock_guard<std::mutex> lock(reader_thread_pool_mutex_);
-        std::vector<std::pair<IDevice*, uint32_t>> reads(
+        std::vector<std::pair<Device*, uint32_t>> reads(
             read_buffer_descriptor.num_reads_per_dev.begin(), read_buffer_descriptor.num_reads_per_dev.end());
         std::vector<uint32_t> device_ids;
         device_ids.reserve(reads.size());
@@ -1322,7 +1319,7 @@ void FDMeshCommandQueue::reset_worker_state(
         entry.device_batches.reserve(devices.size());
         for (auto* device : devices) {
             entry.device_batches.push_back(program_dispatch::build_sub_device_setup_commands(
-                static_cast<Device*>(device),  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+                device,
                 workers_per_sub_device,
                 core_go_message_mapping,
                 reset_launch_msg_state));
@@ -1351,7 +1348,7 @@ void FDMeshCommandQueue::reset_worker_state(
         config_buffer_mgr_,
         expected_num_workers_completed_,
         mesh_device_->num_sub_devices(),
-        mesh_device_->allocator_impl()->get_config().l1_unreserved_base);
+        mesh_device_->impl().allocator_impl()->get_config().l1_unreserved_base);
     if (reset_launch_msg_state) {
         std::for_each(
             this->cq_shared_state_->worker_launch_message_buffer_state.begin(),
@@ -1526,8 +1523,7 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
         for (const auto& coord : device_range) {
             if (mesh_device_->impl().is_local(coord)) {
                 local_devices.emplace_back(
-                    coordinate_index_in_range(device_range, coord),
-                    static_cast<Device*>(mesh_device_->impl().get_device(coord)));  // NOLINT
+                    coordinate_index_in_range(device_range, coord), mesh_device_->impl().get_device(coord));
             }
         }
     }
@@ -1702,7 +1698,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
             continue;
         }
 
-        IDevice& device = *mesh_device_->impl().get_device(coord);
+        Device& device = *mesh_device_->impl().get_device(coord);
         const Buffer& device_buffer = *buffer.get_device_buffer(coord);
         const DeviceAddr aligned_page_size = device_buffer.aligned_page_size();
         HostCq& cq = host_cq(device, id_);
@@ -1917,7 +1913,7 @@ void FDMeshCommandQueue::record_end() {
             uint32_t start = hal.get_dev_addr(core_type, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
             uint32_t size;
             if (core_type == HalProgrammableCoreType::TENSIX) {
-                size = mesh_device_->allocator_impl()->get_config().l1_unreserved_base - start;
+                size = mesh_device_->impl().allocator_impl()->get_config().l1_unreserved_base - start;
             } else {
                 size = hal.get_dev_size(core_type, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
             }
@@ -2168,7 +2164,7 @@ void FDMeshCommandQueue::wait_for_completion(bool reset_launch_msg_state) {
             config_buffer_mgr_,
             expected_num_workers_completed_,
             mesh_device_->num_sub_devices(),
-            mesh_device_->allocator_impl()->get_config().l1_unreserved_base);
+            mesh_device_->impl().allocator_impl()->get_config().l1_unreserved_base);
         if (reset_launch_msg_state) {
             std::for_each(
                 this->cq_shared_state_->worker_launch_message_buffer_state.begin(),

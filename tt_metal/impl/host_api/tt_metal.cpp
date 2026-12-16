@@ -5,7 +5,6 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
@@ -14,13 +13,11 @@
 #include "device/device_manager.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
 #include "host_api/helpers.hpp"
-#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include "impl/buffers/global_semaphore_impl.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/utils/runtime_config.hpp>
-#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -35,24 +32,18 @@
 #include <variant>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include "impl/buffers/circular_buffer_config.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <filesystem>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "context/metal_context.hpp"
 #include "kernels/kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "device/device_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include "lightmetal/host_api_capture_helpers.hpp"
-#include "lightmetal/lightmetal_capture.hpp"
-#include <tt-metalium/experimental/lightmetal/lightmetal_binary.hpp>
-#include <tt-metalium/experimental/lightmetal/lightmetal_api.hpp>
-#include <tt-metalium/experimental/offline_kernel_compile.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <fmt/format.h>
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -73,7 +64,7 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 
 #ifdef TT_METAL_USE_EMULE
 #include "emulated_program_runner.hpp"
@@ -82,7 +73,6 @@
 #include "impl/emulation/emule_live_ranges.hpp"
 
 namespace tt::tt_metal {
-struct RuntimeArgsData;
 struct TraceDescriptor;
 
 namespace {
@@ -217,7 +207,7 @@ inline void SetRuntimeArgsImpl(
 namespace detail {
 
 bool WriteToDeviceL1(
-    IDevice* device,
+    Device* device,
     const CoreCoord& logical_core,
     uint32_t address,
     std::span<const std::uint8_t> host_buffer,
@@ -236,7 +226,7 @@ bool WriteToDeviceL1(
 }
 
 bool WriteToDeviceL1(
-    IDevice* device,
+    Device* device,
     const CoreCoord& logical_core,
     uint32_t address,
     std::vector<uint32_t>& host_buffer,
@@ -250,7 +240,7 @@ bool WriteToDeviceL1(
 }
 
 bool ReadFromDeviceL1(
-    IDevice* device,
+    Device* device,
     const CoreCoord& logical_core,
     uint32_t address,
     std::span<uint8_t> host_buffer,
@@ -270,7 +260,7 @@ bool ReadFromDeviceL1(
 }
 
 bool ReadFromDeviceL1(
-    IDevice* device,
+    Device* device,
     const CoreCoord& logical_core,
     uint32_t address,
     uint32_t size,
@@ -294,62 +284,7 @@ std::string get_platform_architecture_name() { return tt::get_string_lowercase(g
 
 namespace slow_dispatch {
 
-void ConfigureProgramWithoutLaunch(
-    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    ZoneScoped;
-    // Debug breadcrumbs, one per step: a hang in this path has no Python frame below it, and the
-    // step name is what says where it stopped.
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] enter", device->id());
-
-    // Same prologue as LaunchProgram: compile, finalize offsets, write configs and binaries, then
-    // runtime args (configure first: it allocates the scratchpads whose addresses become CRTAs).
-    program.impl().compile(device);
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] compiled", device->id());
-    program.impl().finalize_dataflow_buffer_configs();
-    if (!program.impl().is_finalized()) {
-        program.impl().finalize_offsets(device);
-    }
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] finalized", device->id());
-    ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] configured", device->id());
-    WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] rtargs written", device->id());
-
-    auto device_id = device->id();
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
-    metal_ctx.get_cluster().dram_barrier(device_id);
-    metal_ctx.get_cluster().l1_barrier(device_id);
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] barriers done", device->id());
-
-    // Only the launch message: it names kernel_config_base and the text offsets. send_go=false
-    // leaves firmware parked.
-    const auto& hal = metal_ctx.hal();
-    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
-    for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
-         programmable_core_type_index++) {
-        CoreType core_type = hal.get_core_type(programmable_core_type_index);
-        for (const auto& logical_core : logical_cores_used_in_program[programmable_core_type_index]) {
-            auto* kg = program.impl().kernels_on_core(logical_core, programmable_core_type_index);
-            dev_msgs::launch_msg_t local_launch_msg = kg->launch_msg;
-            local_launch_msg.view().kernel_config().host_assigned_id() = program.get_runtime_id();
-            SetKernelTextOffsets(
-                local_launch_msg,
-                hal,
-                program,
-                programmable_core_type_index,
-                device_id,
-                logical_core,
-                kernel_config_buffer);
-            auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
-            slow_dispatch::WriteLaunchMsgToCore(
-                *device, physical_core, local_launch_msg.view(), kg->go_msg.view(), /*send_go=*/false);
-        }
-    }
-    log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] launch msgs written, done", device_id);
-}
-
-bool StageCompiledProgram(
-    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+bool StageCompiledProgram(Device* device, Program& program) {
     ZoneScoped;
 
     auto device_id = device->id();
@@ -363,8 +298,8 @@ bool StageCompiledProgram(
         // Configure before writing runtime args: ConfigureDeviceWithProgram allocates the ephemeral
         // scratchpad buffers whose addresses are passed as common runtime args, so the write must see
         // them (matches LaunchProgram and the non-emule path below).
-        ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-        WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+        ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false);
+        WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false);
         emule::execute_program_emulated(device, program);
         return false;
     }
@@ -373,13 +308,13 @@ bool StageCompiledProgram(
     // Verify program was prepared by prior LaunchProgram call
     TT_FATAL(
         program.impl().is_finalized(),
-        "Program must be finalized before calling DispatchCompiledProgramToDevice (target device {}). "
+        "Program must be finalized before calling DispatchCompiledProgram (target device {}). "
         "Call LaunchProgram on another device first.",
         device_id);
 
     TT_FATAL(
         program.impl().is_compiled(),
-        "Program must be compiled on at least one device before calling DispatchCompiledProgramToDevice (target device "
+        "Program must be compiled on at least one device before calling DispatchCompiledProgram (target device "
         "{}). "
         "Call LaunchProgram on another device first.",
         device_id);
@@ -392,17 +327,15 @@ bool StageCompiledProgram(
 
     // First configure (allocate buffers + write configs/binaries), then write runtime args.
     // This allows us to allocate ephemeral scratchpad buffers, and pass their locations as implicit CRTAs.
-    ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-    WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+    ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false);
+    WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false);
 
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
     return true;
 }
 
-void SendCompiledProgramGo(
-    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    auto device_id = device->id();
+void SendCompiledProgramGo(Device* device, Program& program) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
     std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
@@ -416,14 +349,6 @@ void SendCompiledProgramGo(
             // Use a thread-local copy of launch_msg to avoid racing on the shared KernelGroup state
             dev_msgs::launch_msg_t local_launch_msg = kg->launch_msg;
             local_launch_msg.view().kernel_config().host_assigned_id() = program.get_runtime_id();
-            SetKernelTextOffsets(
-                local_launch_msg,
-                hal,
-                program,
-                programmable_core_type_index,
-                device_id,
-                logical_core,
-                kernel_config_buffer);
 
             auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
             slow_dispatch::WriteLaunchMsgToCore(
@@ -436,83 +361,19 @@ void SendCompiledProgramGo(
     }
 }
 
-void DispatchCompiledProgram(
-    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    if (!StageCompiledProgram(device, program, kernel_config_buffer)) {
+void DispatchCompiledProgram(Device* device, Program& program) {
+    if (!StageCompiledProgram(device, program)) {
         return;
     }
     host_capture::begin_program(MetalContext::instance(extract_context_id(device)), *device, program);
-    SendCompiledProgramGo(device, program, kernel_config_buffer);
+    SendCompiledProgramGo(device, program);
 }
 
 }  // namespace slow_dispatch
 
-namespace experimental {
-
-void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
-    slow_dispatch::ConfigureProgramWithoutLaunch(device, program, /*kernel_config_buffer=*/nullptr);
-}
-
-void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
-    slow_dispatch::DispatchCompiledProgram(device, program, /*kernel_config_buffer=*/nullptr);
-}
-
-struct CapturedKernelConfig::Impl {
-    uint32_t kernel_config_base;
-    uint32_t kernel_config_size;
-    std::vector<uint8_t> launch_kernel_config;
-};
-
-CapturedKernelConfig::CapturedKernelConfig(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
-
-uint32_t CapturedKernelConfig::kernel_config_base() const { return impl_->kernel_config_base; }
-
-uint32_t CapturedKernelConfig::kernel_config_size() const { return impl_->kernel_config_size; }
-
-const std::vector<uint8_t>& CapturedKernelConfig::launch_kernel_config() const { return impl_->launch_kernel_config; }
-
-CapturedKernelConfig CaptureKernelConfig(IDevice* device, const CoreCoord& logical_core) {
-    // Decode through the generated view firmware compiles against, so the layout is stated once.
-    const auto& hal = MetalContext::instance(extract_context_id(device)).hal();
-    const auto core_type = HalProgrammableCoreType::TENSIX;
-    auto factory = hal.get_dev_msgs_factory(core_type);
-    auto launch = factory.create<dev_msgs::launch_msg_t>();
-
-    std::vector<uint32_t> raw;
-    detail::ReadFromDeviceL1(
-        device,
-        logical_core,
-        hal.get_dev_addr(core_type, HalL1MemAddrType::MAILBOX) +
-            factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::launch),
-        launch.size(),
-        raw);
-
-    auto view = factory.create_view<dev_msgs::launch_msg_t>(reinterpret_cast<const std::byte*>(raw.data()));
-    auto kc = view.kernel_config();
-
-    uint32_t kernel_config_size = 0;
-    for (uint32_t i = 0; i < kc.kernel_text_offset().size(); i++) {
-        kernel_config_size = std::max(kernel_config_size, kc.kernel_text_offset()[i] + kc.kernel_text_size()[i]);
-    }
-    // Binaries run from a kernel config buffer (experimental::EnqueueMeshWorkload) sit past the window, and stay
-    // there: capture only the window, which holds the rest of the kernel config.
-    const uint32_t window_size = static_cast<uint32_t>(
-        device->allocator_impl()->get_config().l1_unreserved_base -
-        hal.get_dev_addr(core_type, HalL1MemAddrType::KERNEL_CONFIG));
-    kernel_config_size = std::min(kernel_config_size, window_size);
-
-    std::vector<uint8_t> launch_kernel_config(kc.size());
-    std::memcpy(launch_kernel_config.data(), kc.data(), kc.size());
-    return CapturedKernelConfig(std::make_shared<CapturedKernelConfig::Impl>(
-        kc.kernel_config_base()[0], kernel_config_size, std::move(launch_kernel_config)));
-}
-
-}  // namespace experimental
-
 namespace detail {
 
 void ReleaseOwnership() {
-    experimental::DispatchContext::get().reset();
     MetalContext::destroy_all_instances();
 }
 
@@ -543,17 +404,7 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
 
 }  // namespace detail
 
-namespace experimental::core_subset_write {
-
-void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet& logical_core_filter) {
-    slow_dispatch::WriteToBuffer(buffer, host_buffer, logical_core_filter);
-}
-
-}  // namespace experimental::core_subset_write
-
 size_t GetNumAvailableDevices() { return MetalContext::instance().get_cluster().number_of_user_devices(); }
-
-bool IsGalaxyCluster() { return MetalContext::instance().get_cluster().is_galaxy_cluster(); }
 
 size_t GetNumPCIeDevices() { return MetalContext::instance().get_cluster().number_of_pci_devices(); }
 
@@ -575,8 +426,6 @@ std::string SerializeClusterDescriptor() {
 
 // This function is used to set a default root directory for the tt_metal library.
 void SetRootDir(const std::string& root_dir) { tt::llrt::RunTimeOptions::set_root_dir(root_dir); }
-
-Program CreateProgram() { return Program(); }
 
 Program CreateProgram(distributed::MeshDevice& mesh_device) {
     return Program(std::make_shared<detail::ProgramImpl>(mesh_device.impl().get_context_id()));
@@ -769,7 +618,6 @@ KernelHandle CreateKernel(
     const std::variant<DataMovementConfig, ComputeConfig>& config) {
     std::visit([](const auto& cfg) { ValidateKernelConfigDefines(cfg.defines); }, config);
 
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
     CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
     KernelSource kernel_src = KernelSource::from_path(program.impl().get_context_id(), file_name);
     KernelHandle kernel = std::visit(
@@ -783,11 +631,6 @@ KernelHandle CreateKernel(
         },
         config);
 
-    const std::variant<DataMovementConfig, ComputeConfig, EthernetConfig> cfg_variant = std::visit(
-        [&](const auto& cfg) -> std::variant<DataMovementConfig, ComputeConfig, EthernetConfig> { return cfg; },
-        config);
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureCreateKernel, kernel, program, file_name, core_spec, cfg_variant);
-
     return kernel;
 }
 
@@ -799,37 +642,6 @@ KernelHandle CreateKernel(
     ValidateKernelConfigDefines(config.defines);
     CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
     KernelSource kernel_src = KernelSource::from_path(program.impl().get_context_id(), file_name);
-    return CreateEthernetKernel(program, kernel_src, core_ranges, config);
-}
-
-KernelHandle CreateKernelFromString(
-    Program& program,
-    const std::string& kernel_src_code,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const std::variant<DataMovementConfig, ComputeConfig>& config) {
-    std::visit([](const auto& cfg) { ValidateKernelConfigDefines(cfg.defines); }, config);
-    CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
-    KernelSource kernel_src = KernelSource::from_source(kernel_src_code);
-    return std::visit(
-        [&](const auto& cfg) -> KernelHandle {
-            using T = std::decay_t<decltype(cfg)>;
-            if constexpr (std::is_same_v<T, DataMovementConfig>) {
-                return CreateDataMovementKernel(program, kernel_src, core_ranges, cfg);
-            } else {
-                return CreateComputeKernel(program, kernel_src, core_ranges, cfg);
-            }
-        },
-        config);
-}
-
-KernelHandle CreateKernelFromString(
-    Program& program,
-    const std::string& kernel_src_code,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const EthernetConfig& config) {
-    ValidateKernelConfigDefines(config.defines);
-    CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
-    KernelSource kernel_src = KernelSource::from_source(kernel_src_code);
     return CreateEthernetKernel(program, kernel_src, core_ranges, config);
 }
 
@@ -876,78 +688,13 @@ KernelHandle CreateKernel(
     return CreateDramKernel(program, kernel_src, core_ranges, config);
 }
 
-KernelHandle CreateKernelFromString(
-    Program& program,
-    const std::string& kernel_src_code,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const DramConfig& config) {
-    ValidateKernelConfigDefines(config.defines);
-    CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
-    KernelSource kernel_src = KernelSource::from_source(kernel_src_code);
-    return CreateDramKernel(program, kernel_src, core_ranges, config);
-}
-
 CBHandle CreateCircularBuffer(
     Program& program,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const CircularBufferConfig& config) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
     CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
     auto cb_handle = program.impl().add_circular_buffer(core_ranges, config);
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureCreateCircularBuffer, cb_handle, program, core_spec, config);
     return cb_handle;
-}
-
-const CircularBufferConfig& GetCircularBufferConfig(Program& program, CBHandle cb_handle) {
-    return program.impl().get_circular_buffer(cb_handle)->config();
-}
-
-void UpdateCircularBufferTotalSize(Program& program, CBHandle cb_handle, uint32_t total_size) {
-    std::shared_ptr<CircularBufferImpl> circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    if (not circular_buffer->globally_allocated()) {
-        program.impl().invalidate_circular_buffer_allocation();
-    }
-    circular_buffer->set_total_size(total_size);
-}
-
-void UpdateCircularBufferPageSize(Program& program, CBHandle cb_handle, uint8_t buffer_index, uint32_t page_size) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    circular_buffer->set_page_size(buffer_index, page_size);
-}
-
-void UpdateDynamicCircularBufferAddress(Program& program, CBHandle cb_handle, const Buffer& buffer) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    TT_FATAL(!circular_buffer->is_global_circular_buffer(), "CircularBuffer must not be a GlobalCircularBuffer!");
-    circular_buffer->set_global_buffer(buffer, circular_buffer->size(), circular_buffer->config().address_offset());
-}
-
-void UpdateDynamicCircularBufferAddress(
-    Program& program, CBHandle cb_handle, const Buffer& buffer, uint32_t address_offset) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    TT_FATAL(!circular_buffer->is_global_circular_buffer(), "CircularBuffer must not be a GlobalCircularBuffer!");
-    circular_buffer->set_global_buffer(buffer, circular_buffer->size(), address_offset);
-}
-
-void UpdateDynamicCircularBufferAddress(Program& program, CBHandle cb_handle, const MeshTensor& tensor) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    TT_FATAL(!circular_buffer->is_global_circular_buffer(), "CircularBuffer must not be a GlobalCircularBuffer!");
-    circular_buffer->set_global_buffer(
-        *tensor.mesh_buffer().get_reference_buffer(),
-        circular_buffer->size(),
-        circular_buffer->config().address_offset());
-}
-
-void UpdateDynamicCircularBufferAddressAndTotalSize(
-    Program& program, CBHandle cb_handle, const Buffer& buffer, uint32_t total_size) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    circular_buffer->set_global_buffer(buffer, total_size, circular_buffer->config().address_offset());
-}
-
-void UpdateDynamicCircularBufferAddressAndTotalSize(
-    Program& program, CBHandle cb_handle, const MeshTensor& tensor, uint32_t total_size) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    circular_buffer->set_global_buffer(
-        *tensor.mesh_buffer().get_reference_buffer(), total_size, circular_buffer->config().address_offset());
 }
 
 uint32_t CreateSemaphore(
@@ -972,25 +719,11 @@ uint32_t CreateSemaphore(
     return program.impl().create_semaphore(crs, initial_value, core_type);
 }
 
-GlobalSemaphore CreateGlobalSemaphore(
-    distributed::MeshDevice& device, CoreRangeSet cores, uint32_t initial_value, BufferType buffer_type) {
-    return GlobalSemaphore(
-        GlobalSemaphoreImpl(device.mesh_command_queue(0), std::move(cores), initial_value, buffer_type));
-}
-
-void AssignGlobalBufferToProgram(const std::shared_ptr<Buffer>& buffer, Program& program) {
-    MetalContext& metal_ctx = MetalContext::instance(program.impl().get_context_id());
-    metal_ctx.device_manager()->check_dispatch_mode(metal_ctx.rtoptions().get_fast_dispatch());
-    program.impl().add_buffer(buffer);
-}
-
 void SetRuntimeArgs(
     const Program& program,
     KernelHandle kernel_id,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     ttsl::Span<const uint32_t> runtime_args) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureSetRuntimeArgsUint32, program, kernel_id, core_spec, runtime_args);
     ValidateLegacyRuntimeArgsAPI(program, "SetRuntimeArgs");
     std::visit([&](auto&& core_spec) { SetRuntimeArgsImpl(program, kernel_id, core_spec, runtime_args); }, core_spec);
 }
@@ -1000,158 +733,9 @@ void SetRuntimeArgs(
     KernelHandle kernel_id,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     std::initializer_list<uint32_t> runtime_args) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureSetRuntimeArgsUint32, program, kernel_id, core_spec, runtime_args);
     ZoneScoped;
     ValidateLegacyRuntimeArgsAPI(program, "SetRuntimeArgs");
     std::visit([&](auto&& core_spec) { SetRuntimeArgsImpl(program, kernel_id, core_spec, runtime_args); }, core_spec);
 }
-
-void SetRuntimeArgs(
-    const Program& program,
-    KernelHandle kernel,
-    const std::vector<CoreCoord>& core_spec,
-    const std::vector<std::vector<uint32_t>>& runtime_args) {
-    ZoneScoped;
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureSetRuntimeArgsUint32VecPerCore, program, kernel, core_spec, runtime_args);
-    ValidateLegacyRuntimeArgsAPI(program, "SetRuntimeArgs");
-    TT_FATAL(
-        core_spec.size() == runtime_args.size(),
-        "Mismatch between number of cores {} and number of runtime args {} getting updated",
-        core_spec.size(),
-        runtime_args.size());
-    auto k = program.impl().get_kernel(kernel);
-    for (size_t i = 0; i < core_spec.size(); i++) {
-        k->set_runtime_args(core_spec[i], runtime_args[i]);
-    }
-}
-
-void SetCommonRuntimeArgs(const Program& program, KernelHandle kernel_id, ttsl::Span<const uint32_t> runtime_args) {
-    ZoneScoped;
-    ValidateLegacyRuntimeArgsAPI(program, "SetCommonRuntimeArgs");
-    if (!runtime_args.empty()) {
-        program.impl().get_kernel(kernel_id)->set_common_runtime_args(runtime_args);
-    }
-}
-
-void SetCommonRuntimeArgs(
-    const Program& program, KernelHandle kernel_id, std::initializer_list<uint32_t> runtime_args) {
-    ZoneScoped;
-    ValidateLegacyRuntimeArgsAPI(program, "SetCommonRuntimeArgs");
-    if (runtime_args.size() != 0) {
-        program.impl().get_kernel(kernel_id)->set_common_runtime_args(runtime_args);
-    }
-}
-
-RuntimeArgsData& GetRuntimeArgs(const Program& program, KernelHandle kernel_id, const CoreCoord& logical_core) {
-    ValidateLegacyRuntimeArgsAPI(program, "GetRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->runtime_args_data(logical_core);
-}
-
-std::vector<std::vector<RuntimeArgsData>>& GetRuntimeArgs(const Program& program, KernelHandle kernel_id) {
-    ValidateLegacyRuntimeArgsAPI(program, "GetRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->runtime_args_data();
-}
-
-RuntimeArgsData& GetCommonRuntimeArgs(const Program& program, KernelHandle kernel_id) {
-    ValidateLegacyRuntimeArgsAPI(program, "GetCommonRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->common_runtime_args_data();
-}
-
-namespace experimental::lightmetal {
-
-// This is nop if compile time define not set.
-void LightMetalBeginCapture() {
-#if defined(TT_ENABLE_LIGHT_METAL_TRACE) && (TT_ENABLE_LIGHT_METAL_TRACE == 1)
-    log_debug(tt::LogMetalTrace, "Begin LightMetalBinary Capture");
-    auto& lm_capture_ctx = LightMetalCaptureContext::get();
-    lm_capture_ctx.reset();            // Clear previous traces if any, ensure tracing disabled
-    lm_capture_ctx.set_tracing(true);  // Enable tracing
-#else
-    log_warning(tt::LogMetalTrace, "TT_ENABLE_LIGHT_METAL_TRACE!=1, ignoring LightMetalBeginCapture()");
-#endif
-}
-
-// This is nop if compile time define not set, return empty vector.
-LightMetalBinary LightMetalEndCapture() {
-#if defined(TT_ENABLE_LIGHT_METAL_TRACE) && (TT_ENABLE_LIGHT_METAL_TRACE == 1)
-    log_debug(tt::LogMetalTrace, "End LightMetalBinary Capture");
-    auto& lm_capture_ctx = LightMetalCaptureContext::get();
-    TT_ASSERT(lm_capture_ctx.is_tracing(), "Light Metal Capture was not enabled.");
-    lm_capture_ctx.set_tracing(false);  // Disable tracing
-    return lm_capture_ctx.create_light_metal_binary();
-#else
-    log_warning(tt::LogMetalTrace, "TT_ENABLE_LIGHT_METAL_TRACE!=1, ignoring LightMetalEndCapture()");
-    return {};
-#endif
-}
-
-}  // namespace experimental::lightmetal
-
-void PushCurrentCommandQueueIdForThread(uint8_t cq_id) {
-    auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    cq_stack.push_back(cq_id);
-}
-
-uint8_t PopCurrentCommandQueueIdForThread() {
-    auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    TT_FATAL(!cq_stack.empty(), "Current command queue id stack is empty!");
-    uint8_t cq_id = cq_stack.back();
-    cq_stack.pop_back();
-    return cq_id;
-}
-
-uint8_t GetCurrentCommandQueueIdForThread() { return MetalContext::current_command_queue_id_for_thread(); }
-
-namespace experimental {
-
-CBHandle CreateCircularBuffer(
-    Program& program,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const CircularBufferConfig& config,
-    const GlobalCircularBuffer& global_circular_buffer) {
-    CoreRangeSet core_ranges = detail::GetCoreRangeSet(core_spec);
-    return program.impl().add_circular_buffer(core_ranges, config, global_circular_buffer);
-}
-
-void UpdateDynamicCircularBufferAddress(
-    Program& program, CBHandle cb_handle, const GlobalCircularBuffer& global_circular_buffer) {
-    auto circular_buffer = program.impl().get_circular_buffer(cb_handle);
-    TT_FATAL(circular_buffer->is_global_circular_buffer(), "CircularBuffer must be linked to a GlobalCircularBuffer!");
-    circular_buffer->set_global_circular_buffer(global_circular_buffer);
-}
-
-PrecompiledKernelNotFoundError::PrecompiledKernelNotFoundError(
-    std::string kernel_name,
-    size_t compile_hash,
-    std::string precompiled_dir,
-    PrecompiledKernelConfig::FallbackPolicy fallback_policy) :
-    std::runtime_error(fmt::format(
-        "Precompiled kernel binary not found. Kernel: \"{}\", compile_hash: {:#x}, searched in: \"{}\". "
-        "Either build/install the offline binaries there, set PrecompiledKernelConfig::fallback_policy to "
-        "JitCompile, or catch PrecompiledKernelNotFoundError for details.",
-        kernel_name,
-        compile_hash,
-        precompiled_dir)),
-    kernel_name_(std::move(kernel_name)),
-    compile_hash_(compile_hash),
-    precompiled_dir_(std::move(precompiled_dir)),
-    fallback_policy_(fallback_policy) {}
-
-KernelHandle CreateKernelFromPrecompiled(
-    Program& program,
-    const std::string& file_name,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const std::variant<DataMovementConfig, ComputeConfig>& config,
-    const PrecompiledKernelConfig& precompiled_config) {
-    std::visit([](const auto& cfg) { ValidateKernelConfigDefines(cfg.defines); }, config);
-
-    KernelHandle kernel_handle = CreateKernel(program, file_name, core_spec, config);
-    program.impl().get_kernel(kernel_handle)->set_precompiled_config(precompiled_config);
-    return kernel_handle;
-}
-
-}  // namespace experimental
 
 }  // namespace tt::tt_metal

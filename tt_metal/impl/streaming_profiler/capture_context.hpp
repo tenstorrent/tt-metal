@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-#include <tt-metalium/experimental/streaming_profiler.hpp>
+#include "impl/streaming_profiler/api.hpp"
 
 #include "hostdev/streaming_profiler_common.h"
 

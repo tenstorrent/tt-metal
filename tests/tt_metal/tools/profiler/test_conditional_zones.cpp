@@ -12,14 +12,15 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -28,45 +29,52 @@ using namespace tt::tt_metal;
 constexpr int LOOP_COUNT = 110;
 constexpr int LOOP_SIZE = 50;
 
+// A single-threaded kernel built with the shared defines.
+KernelSpec MakeKernel(
+    const char* name,
+    const char* source,
+    const KernelSpec::CompilerOptions::Defines& defines,
+    decltype(KernelSpec::hw_config) hw) {
+    return KernelSpec{
+        .unique_id = KernelSpecName{name},
+        .source = source,
+        .num_threads = 1,
+        .compiler_options = {.defines = defines},
+        .hw_config = std::move(hw),
+    };
+}
+
+DataMovementHardwareConfig Gen1DM(DataMovementProcessor processor, NOC noc) {
+    return DataMovementHardwareConfig{
+        .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}};
+}
+
 void RunConditionalZones(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     CoreCoord compute_with_storage_size = mesh_device->compute_with_storage_grid_size();
-    CoreCoord start_core = {0, 0};
-    CoreCoord end_core = {compute_with_storage_size.x - 1, compute_with_storage_size.y - 1};
-    CoreRange all_cores(start_core, end_core);
+    const NodeRange all_nodes(
+        NodeCoord{0, 0}, NodeCoord{compute_with_storage_size.x - 1, compute_with_storage_size.y - 1});
 
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-
-    std::map<std::string, std::string> kernel_defines = {
+    const KernelSpec::CompilerOptions::Defines defines = {
         {"LOOP_COUNT", std::to_string(LOOP_COUNT)},
         {"LOOP_SIZE", std::to_string(LOOP_SIZE)},
         {"ZONE_CT_ON", "1"},
         {"ZONE_CT_OFF", "0"}};
+    const char* dm_src = "tests/tt_metal/tools/profiler/kernels/conditional_zones_dm.cpp";
+    const char* compute_src = "tests/tt_metal/tools/profiler/kernels/conditional_zones_compute.cpp";
 
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tools/profiler/kernels/conditional_zones_dm.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .defines = kernel_defines});
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tools/profiler/kernels/conditional_zones_dm.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .defines = kernel_defines});
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tools/profiler/kernels/conditional_zones_compute.cpp",
-        all_cores,
-        tt_metal::ComputeConfig{.defines = kernel_defines});
-
-    workload.add_program(device_range, std::move(program));
+    const ProgramSpec spec{
+        .name = "conditional_zones",
+        .kernels =
+            {MakeKernel("brisc", dm_src, defines, Gen1DM(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default)),
+             MakeKernel("ncrisc", dm_src, defines, Gen1DM(DataMovementProcessor::RISCV_1, NOC::RISCV_1_default)),
+             MakeKernel("compute", compute_src, defines, ComputeHardwareConfig{})},
+        .work_units = {WorkUnitSpec{
+            .name = "conditional_zones",
+            .kernels = {KernelSpecName{"brisc"}, KernelSpecName{"ncrisc"}, KernelSpecName{"compute"}},
+            .target_nodes = all_nodes,
+        }},
+    };
+    distributed::MeshWorkload workload(*mesh_device, spec);
     distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 }
 

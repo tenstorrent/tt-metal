@@ -7,9 +7,7 @@
 #include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
-#include <tt-metalium/experimental/host_bfp_conversion.hpp>
+#include "impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
@@ -26,7 +24,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 
@@ -34,11 +32,9 @@ namespace detail {
 
 // Encode face rows directly from the logical matrix. The ordinary path first
 // creates a full-size tile-layout buffer, only to read it once for BFP packing.
-// A row stride also allows mesh column slices to bypass a contiguous copy.
 // Keep the ordinary path for padding, nonstandard tiles and other source types.
 template <typename T>
-std::optional<HostTensor> try_encode_bfp_matrix(
-    std::span<const T> buffer, const TensorSpec& spec, size_t row_stride = 0) {
+std::optional<HostTensor> try_encode_bfp_matrix(std::span<const T> buffer, const TensorSpec& spec) {
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, bfloat16>) {
         const auto dtype = spec.data_type();
         const auto& tile = spec.tile();
@@ -53,9 +49,7 @@ std::optional<HostTensor> try_encode_bfp_matrix(
         if (width % 32 != 0 || height % 32 != 0) {
             return std::nullopt;
         }
-        row_stride = row_stride == 0 ? width : row_stride;
-        if (row_stride < width || (height != 0 && width != 0 &&
-                                   (buffer.size() < width || height - 1 > (buffer.size() - width) / row_stride))) {
+        if (buffer.size() < width * height) {
             return std::nullopt;
         }
         auto encode = [&]<int bits>() {
@@ -77,7 +71,7 @@ std::optional<HostTensor> try_encode_bfp_matrix(
                 tile_count,
                 geometry,
                 true,
-                row_stride,
+                width,
                 width / geometry.width);
             HostBuffer output(ttsl::Span<uint32_t>(packed.get(), words), MemoryPin(packed));
             return HostTensor::from_buffer(std::move(output), spec);
@@ -88,18 +82,6 @@ std::optional<HostTensor> try_encode_bfp_matrix(
 }
 
 }  // namespace detail
-
-namespace experimental {
-template <typename T>
-std::optional<HostTensor> try_create_bfp_host_tensor(
-    std::span<const T> buffer, const TensorSpec& spec, size_t row_stride) {
-    return detail::try_encode_bfp_matrix(buffer, spec, row_stride);
-}
-
-template std::optional<HostTensor> try_create_bfp_host_tensor<float>(std::span<const float>, const TensorSpec&, size_t);
-template std::optional<HostTensor> try_create_bfp_host_tensor<bfloat16>(
-    std::span<const bfloat16>, const TensorSpec&, size_t);
-}  // namespace experimental
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -135,6 +117,12 @@ HostTensor from_span_impl(std::span<const T> buffer, const TensorSpec& spec, T p
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
+
+// Factories behind HostTensor::from_span / from_vector, which pass a zero pad value.
+template <typename T>
+HostTensor host_tensor_from_vector_with_pad_value(const std::vector<T>& buffer, TensorSpec spec, T pad_value);
+template <typename T>
+HostTensor host_tensor_from_vector_with_pad_value(std::vector<T>&& buffer, TensorSpec spec, T pad_value);
 
 template <typename T>
 HostTensor host_tensor_from_span_with_pad_value(std::span<const T> buffer, TensorSpec spec, T pad_value) {
@@ -291,14 +279,6 @@ std::vector<T> HostTensor::to_vector() const {
 // Explicit template instantiations
 // ============================================================================
 
-template HostTensor host_tensor_from_span_with_pad_value<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec, bfloat16);
-template HostTensor host_tensor_from_span_with_pad_value<float>(ttsl::Span<const float>, TensorSpec, float);
-template HostTensor host_tensor_from_span_with_pad_value<int32_t>(ttsl::Span<const int32_t>, TensorSpec, int32_t);
-template HostTensor host_tensor_from_span_with_pad_value<uint32_t>(ttsl::Span<const uint32_t>, TensorSpec, uint32_t);
-template HostTensor host_tensor_from_span_with_pad_value<uint16_t>(ttsl::Span<const uint16_t>, TensorSpec, uint16_t);
-template HostTensor host_tensor_from_span_with_pad_value<uint8_t>(ttsl::Span<const uint8_t>, TensorSpec, uint8_t);
-template HostTensor host_tensor_from_span_with_pad_value<int8_t>(ttsl::Span<const int8_t>, TensorSpec, int8_t);
-
 template HostTensor HostTensor::from_span<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec);
 template HostTensor HostTensor::from_span<float>(ttsl::Span<const float>, TensorSpec);
 template HostTensor HostTensor::from_span<int32_t>(ttsl::Span<const int32_t>, TensorSpec);
@@ -314,25 +294,6 @@ template HostTensor HostTensor::from_borrowed_data<uint32_t>(ttsl::Span<uint32_t
 template HostTensor HostTensor::from_borrowed_data<uint16_t>(ttsl::Span<uint16_t>, const Shape&, MemoryPin);
 template HostTensor HostTensor::from_borrowed_data<uint8_t>(ttsl::Span<uint8_t>, const Shape&, MemoryPin);
 template HostTensor HostTensor::from_borrowed_data<int8_t>(ttsl::Span<int8_t>, const Shape&, MemoryPin);
-
-template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(
-    const std::vector<bfloat16>&, TensorSpec, bfloat16);
-template HostTensor host_tensor_from_vector_with_pad_value<float>(const std::vector<float>&, TensorSpec, float);
-template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(const std::vector<int32_t>&, TensorSpec, int32_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(
-    const std::vector<uint32_t>&, TensorSpec, uint32_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint16_t>(
-    const std::vector<uint16_t>&, TensorSpec, uint16_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint8_t>(const std::vector<uint8_t>&, TensorSpec, uint8_t);
-template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(const std::vector<int8_t>&, TensorSpec, int8_t);
-
-template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(std::vector<bfloat16>&&, TensorSpec, bfloat16);
-template HostTensor host_tensor_from_vector_with_pad_value<float>(std::vector<float>&&, TensorSpec, float);
-template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(std::vector<int32_t>&&, TensorSpec, int32_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(std::vector<uint32_t>&&, TensorSpec, uint32_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint16_t>(std::vector<uint16_t>&&, TensorSpec, uint16_t);
-template HostTensor host_tensor_from_vector_with_pad_value<uint8_t>(std::vector<uint8_t>&&, TensorSpec, uint8_t);
-template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(std::vector<int8_t>&&, TensorSpec, int8_t);
 
 template HostTensor HostTensor::from_vector<bfloat16>(const std::vector<bfloat16>&, TensorSpec);
 template HostTensor HostTensor::from_vector<float>(const std::vector<float>&, TensorSpec);

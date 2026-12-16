@@ -14,17 +14,6 @@
 
 namespace tt::tt_metal {
 
-void ValidateSemaphoreSpec(const SemaphoreSpec& sem, tt::ARCH arch) {
-    const uint32_t init_value = sem.advanced_options.initial_value;
-    if (is_gen2_arch(arch)) {
-        TT_FATAL(
-            init_value == 0,
-            "SemaphoreSpec '{}' has initial_value={} but only zero is supported on Quasar",
-            sem.unique_id,
-            init_value);
-    }
-}
-
 void ValidateSemaphoreBindings(const KernelSpec& kernel, tt::ARCH arch) {
     std::unordered_set<std::string> accessor_names;
     for (const auto& binding : kernel.semaphore_bindings) {
@@ -79,19 +68,11 @@ void ValidateComputeSemaphores(const ValidationContext& ctx) {
         "{} semaphores are bound by compute kernels; a program may bind at most one compute semaphore "
         "(one Tensix hardware semaphore is reserved for compute).",
         sem_has_compute.size());
-    // The compute semaphore lives in the Tensix Sync Unit, which the host cannot write; it is seeded
-    // to 0 by compute_kernel_hw_startup() on the device, so no other initial value can be honored.
-    // Its capacity (max_value) is a 4-bit hardware field and has no meaning for a DM semaphore.
+    // A compute semaphore's capacity (max_value) is a 4-bit hardware field and has no meaning for a
+    // DM semaphore.
     for (const auto& sem : spec.semaphores) {
         const bool compute_bound = sem_has_compute.contains(std::string_view{*sem.unique_id});
-        const uint32_t init_value = sem.advanced_options.initial_value;
         const uint32_t max_value = sem.advanced_options.max_value;
-        TT_FATAL(
-            !compute_bound || init_value == 0,
-            "SemaphoreSpec '{}' is bound by a compute kernel but has initial_value={}. Compute "
-            "semaphores always start at 0 (seeded by compute_kernel_hw_startup on the device).",
-            sem.unique_id,
-            init_value);
         TT_FATAL(
             !compute_bound || max_value <= 15,
             "SemaphoreSpec '{}' has max_value={}; a compute semaphore's capacity is at most 15 (4-bit "

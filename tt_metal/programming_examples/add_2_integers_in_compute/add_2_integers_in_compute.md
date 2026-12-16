@@ -1,197 +1,110 @@
-# Add 2 Integers in Compute Kernel
+# Adding Two Integers in a Compute Kernel
 
-In this example, we will build a TT-Metal program that will add two vectors containing integers together, using data movement and compute kernels.
+We will add two tiles of numbers with the compute engine of a Tensix node (core). This introduces the usual
+structure of a Metalium program: a **reader** kernel brings data from DRAM, a **compute** kernel works on it and a
+**writer** kernel stores the result, with **dataflow buffers** connecting them.
 
-This program can be found in
-[add_2_integers_in_compute.cpp](../../../tt_metal/programming_examples/add_2_integers_in_compute/add_2_integers_in_compute.cpp).
+The full example program is at [add_2_integers_in_compute.cpp](add_2_integers_in_compute.cpp).
 
 To build and execute, you may use the following commands:
 ```bash
     ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_add_2_integers_in_compute
 ```
-## Set up device and program/collaboration mechanisms
 
-``` cpp
-std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-distributed::MeshWorkload workload;
-distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
-constexpr CoreCoord core = {0, 0};
+## Tensors
+
+Tensix computes on tiles of 32x32 values, usually bfloat16 (one tile is 2048 bytes). Our inputs and output are
+one-tile tensors in DRAM. With `Layout::TILE`, each tile is one page of the tensor. `HostTensor::from_vector` takes
+row-major data and converts it into tiles on the way to the device; `to_vector` converts back.
+
+```cpp
+const TensorSpec tile_spec(
+    Shape{TILE_HEIGHT, TILE_WIDTH},
+    TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE),
+                 MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+MeshTensor src0_tensor = MeshTensor::allocate_on_device(*mesh_device, tile_spec);
+// ... src1_tensor, dst_tensor
 ```
 
-We follow the standard procedure for the initial steps in setting up the host workload. The device that the workload will execute on is identified, and the corresponding command queue is accessed. The workload and program are initialized, and the core indicated for utilization in this example is at the coordinates `{0, 0}` in accordance with the logical mesh layout.
+## Dataflow buffers
 
-## Configure and initialize DRAM buffer
+A dataflow buffer (DFB) is a FIFO in the node's L1 with one producer kernel and one consumer kernel. Here `in0`
+and `in1` carry tiles from the reader to the compute kernel and `out` carries the result to the writer. Each entry
+holds one tile. A DFB used by a compute kernel declares the data format of its entries.
 
-``` cpp
-constexpr uint32_t n_elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_WIDTH;
-constexpr uint32_t single_tile_size = sizeof(bfloat16) * n_elements_per_tile;
-distributed::DeviceLocalBufferConfig dram_config{
-    .page_size = single_tile_size,
-    .buffer_type = tt_metal::BufferType::DRAM};
-distributed::ReplicatedBufferConfig distributed_buffer_config{
-    .size = single_tile_size};
-```
-
-We define the tile size to fit BFloat16 values before setting up the configuration for the DRAM buffer. Each tile is 32x32 = 1024 bytes; doubling this allows us to tile up BFloat16 values. We specify the page_size and type of the buffer in the `DeviceLocalBufferConfig`. Our DRAM configuration will be interleaved for this example, which makes the data layout row-based. The `ReplicatedBufferConfig` allows the user to seamlessly port a buffer configuration across an arbitrary-sized mesh of devices. Note that our choice of data format and buffer configuration has significant impact on the performance of the application, as we are able to reduce data traffic by packing values.
-
-Next, we allocate memory for each buffer with the specified configuration for each of the input vectors and another buffer for the output vector. The source data will be sent to the corresponding DRAM buffers to be accessed by the cores, and the results of the computation will be sent to the DRAM to be read by the destination vector.
-
-``` cpp
-auto src0_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
-auto src1_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
-auto dst_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
-```
-
-## Configure and Initialize Circular Buffers
-
-``` cpp
-constexpr uint32_t num_tiles = 1;
-auto make_cb_config = [&](CBIndex cb_index) {
-    return CircularBufferConfig(num_tiles * single_tile_size, {{cb_index, DataFormat::Float16_b}})
-        .set_page_size(cb_index, single_tile_size);
-};
-
-tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_0));
-tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_1));
-tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_16));
-```
-
-L1 circular buffers will be used communicate data to and from the compute engine. We create circular buffers for the source vectors and destination vector. The source data will be sent from the DRAM buffers to the circular buffer of each specified core, then the results for a given core will be stored at another circular buffer index before being sent to DRAM.
-
-## Kernel setup
-
-``` cpp
-KernelHandle binary_reader_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/add_2_integers_in_compute/kernels/dataflow/reader_binary_1_tile.cpp",
-    core,
-    DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-
-KernelHandle unary_writer_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/add_2_integers_in_compute/kernels/dataflow/writer_1_tile.cpp",
-    core,
-    DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-```
-
-Data movement kernels are used for reading to and writing from the DRAM.
-A kernel is initialized for each of these operations, with a unique RISC-V processor assigned to each kernel. These kernels will read the data from the DRAM buffers into the circular buffers prior to the addition operation, then write the output data to the DRAM from the circular buffers so that they may be accessed by the host.
-
-``` cpp
-KernelHandle eltwise_binary_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/add_2_integers_in_compute/kernels/compute/add_2_tiles.cpp",
-    core,
-    ComputeConfig{.math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
-```
-
-In addition to the data movement kernels, we need to create a compute kernel for the addition operation. We use the kernel code for adding 2 tiles as specified in the above code block. The kernel function will use the data provided in the circular buffers for the computation.
-
-## Program execution
-
-``` cpp
-std::vector<bfloat16> src0_vec(n_elements_per_tile);
-std::vector<bfloat16> src1_vec(n_elements_per_tile);
-std::mt19937 rng(std::random_device{}());
-std::uniform_real_distribution<float> dist1(0.0f, 14.0f);
-std::uniform_real_distribution<float> dist2(0.0f, 8.0f);
-for (size_t i = 0; i < n_elements_per_tile; ++i) {
-    src0_vec[i] = bfloat16(dist1(rng));
-    src1_vec[i] = bfloat16(dist2(rng));
+```cpp
+DataflowBufferSpec{
+    .unique_id = DFBSpecName{"in0"},
+    .entry_size = single_tile_size,
+    .num_entries = 1,
+    .data_format_metadata = tt::DataFormat::Float16_b,
 }
-
-EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, false);
-EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, false);
 ```
 
-Next, we create two source vectors, each loaded with a constant value, before queueing the command to feed it to the corresponding DRAM buffers using `EnqueueWriteMeshBuffer`.
+## Kernels
 
-``` cpp
-SetRuntimeArgs(program, binary_reader_kernel_id, core, {src0_dram_buffer->address(), src1_dram_buffer->address()});
-SetRuntimeArgs(program, eltwise_binary_kernel_id, core, {});
-SetRuntimeArgs(program, unary_writer_kernel_id, core, {dst_dram_buffer->address()});
+Each kernel binds the DFBs it uses, as producer or consumer, and the tensors it reads or writes. The reader and
+writer run on the two data movement cores; the compute kernel runs on the three compute cores.
 
-workload.add_program(device_range, std::move(program));
-distributed::EnqueueMeshWorkload(cq, workload, false);
-distributed::Finish(cq);
+```cpp
+KernelSpec reader{
+    .unique_id = KernelSpecName{"reader"},
+    .source = ".../kernels/dataflow/reader_binary_1_tile.cpp",
+    .dfb_bindings = {ProducerOf(DFBSpecName{"in0"}, "in0"), ProducerOf(DFBSpecName{"in1"}, "in1")},
+    .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"src0"}, .accessor_name = "src0"}, /* src1 */},
+    .hw_config = CreateReaderDataMovementConfig(),
+};
+KernelSpec compute{
+    .unique_id = KernelSpecName{"compute"},
+    .source = ".../kernels/compute/add_2_tiles.cpp",
+    .dfb_bindings = {ConsumerOf(DFBSpecName{"in0"}, "in0"), ConsumerOf(DFBSpecName{"in1"}, "in1"),
+                     ProducerOf(DFBSpecName{"out"}, "out")},
+    .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4},
+};
+// writer: ConsumerOf "out", binds tensor "dst"
 ```
 
-For each of the kernels, we will set up the corresponding runtime arguments before adding the program to the `MeshWorkload` and executing it on the device. The reader kernel reads the source data into the circular buffers before having the compute kernel run the tile addition operation.
+The `ProgramSpec` collects the kernels, the DFBs and the tensor parameters, and puts all three kernels on node
+`{0, 0}`. The tensors themselves are passed in `ProgramRunArgs::tensor_args`.
 
-## Reader kernel function
+## Kernel code
 
-``` cpp
-uint32_t ublock_size_bytes_0 = get_tile_size(cb_id_in0);
-uint32_t ublock_size_bytes_1 = get_tile_size(cb_id_in1);
+The reader reserves a DFB entry, reads a tile into it over the NoC, and pushes it to the consumer:
 
-uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
-uint32_t l1_write_addr_in1 = get_write_ptr(cb_id_in1);
-
-cb_reserve_back(cb_id_in0, 1);
-noc_async_read(src0_noc_addr, l1_write_addr_in0, ublock_size_bytes_0);
-noc_async_read_barrier();
-cb_push_back(cb_id_in0, 1);
-
-cb_reserve_back(cb_id_in1, 1);
-noc_async_read(src1_noc_addr, l1_write_addr_in1, ublock_size_bytes_1);
-noc_async_read_barrier();
-cb_push_back(cb_id_in1, 1);
+```cpp
+TensorAccessor in0(tensor::src0);
+DataflowBuffer dfb_in0(dfb::in0);
+Noc noc;
+dfb_in0.reserve_back(1);
+noc.async_read(in0, dfb_in0, dfb_in0.get_entry_size(), {.page_id = 0}, {});
+noc.async_read_barrier();
+dfb_in0.push_back(1);
 ```
 
-The reader kernel reads in a one tile from each of the two source vectors that are stored in the DRAM, and stores these values in circular buffers in the given core, with each source vector having its own corresponding circular buffer.
+The compute kernel waits for both input tiles, adds them into the destination registers and packs the result into
+`out`. The `dfb::` tokens are passed directly to the compute APIs:
 
-## Compute kernel function
-
-``` cpp
-compute_kernel_hw_startup(cb_in0, cb_in1, cb_out0);
-add_init(cb_in0, cb_in1);
-
-// wait for a block of tiles in each of input CBs
-cb_wait_front(cb_in0, 1);
-cb_wait_front(cb_in1, 1);
-
-tile_regs_acquire(); // acquire 8 tile registers
-
-add_tiles(cb_in0, cb_in1, 0, 0, 0);
-
-tile_regs_commit(); // signal the packer
-
-tile_regs_wait(); // packer waits here
-pack_tile(0, cb_out0);
-tile_regs_release(); // packer releases
-
-cb_pop_front(cb_in0, 1);
-cb_pop_front(cb_in1, 1);
-
-cb_push_back(cb_out0, 1);
+```cpp
+compute_kernel_hw_startup(dfb::in0, dfb::in1, dfb::out);
+add_init(dfb::in0, dfb::in1);
+in0.wait_front(1);
+in1.wait_front(1);
+tile_regs_acquire();
+add_tiles(dfb::in0, dfb::in1, 0, 0, 0);
+tile_regs_commit();
+tile_regs_wait();
+out.reserve_back(1);
+pack_tile(0, dfb::out);
+tile_regs_release();
+in0.pop_front(1);
+in1.pop_front(1);
+out.push_back(1);
 ```
 
-In the compute kernel, a single tile is read from each of the circular buffers corresponding to the source data. These values are unpacked from their original data formats into unsigned integers. Then, `add_tiles()` computes the result of the addition between the two retrieved tiles. The result is then packed back into the original data format and written back to the corresponding circular buffer.
+The writer waits for the result tile in `out`, writes it to the `dst` tensor and pops it.
 
-## Writer kernel function
+## Run and check
 
-``` cpp
-uint64_t dst_noc_addr = get_noc_addr_from_bank_id<true>(dst_bank_id, dst_dram);
-
-constexpr uint32_t cb_id_out0 = tt::CBIndex::c_16;
-uint32_t ublock_size_bytes = get_tile_size(cb_id_out0);
-uint32_t l1_read_addr = get_read_ptr(cb_id_out0);
-
-cb_wait_front(cb_id_out0, 1);
-noc_async_write(l1_read_addr, dst_noc_addr, ublock_size_bytes);
-noc_async_write_barrier();
-cb_pop_front(cb_id_out0, 1);
-```
-
-At this point, the results of the addition are computed and stored in the circular buffers. We can now write these values to DRAM so that they can be accessed by the host.
-
-``` cpp
-std::vector<bfloat16> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
-mesh_device->close();
-```
-
-When the program is finished with execution, the output data is stored in the DRAM and must be read from the device using `ReadShard`.
+Upload the inputs, enqueue the workload, wait, read `dst_tensor` back with `enqueue_read_tensor(...).to_vector<bfloat16>()`
+and compare with the sums computed on the host.

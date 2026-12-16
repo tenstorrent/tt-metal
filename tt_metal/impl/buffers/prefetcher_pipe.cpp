@@ -6,7 +6,6 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe_dram_sender_internal.hpp"
@@ -42,10 +41,11 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
-#include <tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp>
+#include "impl/experimental/core_subset_write/mesh_command_queue.hpp"
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal::experimental {
 
@@ -278,7 +278,7 @@ distributed::MeshCommandQueue& PrefetcherPipeSpaceL1::command_queue() const {
 void PrefetcherPipeSpaceL1::allocate_from_arena(
     const CoreRangeSet& cores, uint32_t ring_size, uint32_t config_page_size) {
     const uint32_t l1_alignment = l1_alignment_for(device_);
-    auto& arena = device_->allocator_impl()->persistent_l1();
+    auto& arena = device_->impl().allocator_impl()->persistent_l1();
 
     // One ring allocation and one page allocation over the whole domain: every domain core gets
     // the same two addresses, which is the lockstep contract every carved pipe relies on.
@@ -294,10 +294,10 @@ void PrefetcherPipeSpaceL1::allocate_from_arena(
     const DeviceAddr persistent_end =
         std::max(data_allocation.address + data_allocation.size, config_allocation.address + config_allocation.size);
     for (const CoreCoord& core : corerange_to_cores(cores)) {
-        const auto& bank_ids = device_->allocator_impl()->get_bank_ids_from_logical_core(BufferType::L1, core);
+        const auto& bank_ids = device_->impl().allocator_impl()->get_bank_ids_from_logical_core(BufferType::L1, core);
         TT_FATAL(bank_ids.size() == 1, "Expected one L1 bank for PrefetcherPipeSpace core {}", core.str());
         const auto lowest_global_allocation =
-            device_->allocator_impl()->get_lowest_occupied_l1_address(bank_ids.front());
+            device_->impl().allocator_impl()->get_lowest_occupied_l1_address(bank_ids.front());
         TT_FATAL(
             !lowest_global_allocation.has_value() || persistent_end <= *lowest_global_allocation,
             "PrefetcherPipeSpace persistent L1 region [{}, {}) overlaps an existing L1 allocation at {} on core {}",
@@ -387,7 +387,7 @@ void PrefetcherPipeSpaceL1::release() noexcept {
         return;
     }
     try {
-        auto& arena = device_->allocator_impl()->persistent_l1();
+        auto& arena = device_->impl().allocator_impl()->persistent_l1();
         for (const uint64_t id : allocation_ids) {
             if (id != 0) {
                 arena.deallocate(id);

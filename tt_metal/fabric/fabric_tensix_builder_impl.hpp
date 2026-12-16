@@ -9,10 +9,10 @@
 #include <memory>
 #include <array>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 

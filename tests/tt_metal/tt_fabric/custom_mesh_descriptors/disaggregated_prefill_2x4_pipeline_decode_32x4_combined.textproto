@@ -1,5 +1,5 @@
 # Combined MGD: Blitz superpod-style prefill pipeline (64× 4×2 RING×LINE meshes per
-# `models/demos/deepseek_v3_b1/scaleout_configs/blitz_decode_mesh_graph_descriptor_superpod.textproto`)
+# `tests/tt_metal/tt_fabric/custom_mesh_descriptors/blitz_decode_mesh_graph_descriptor_superpod.textproto`)
 # plus one isolated 32×4 decode torus in the same graph. Prefill stages are chained with RELAXED
 # inter-stage links only; prefill and decode are not connected.
 

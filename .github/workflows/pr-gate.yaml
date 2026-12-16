@@ -169,10 +169,7 @@ jobs:
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
       cmake-changed: ${{ steps.find-changes.outputs.cmake-changed }}
       tt-metalium-changed: ${{ steps.find-changes.outputs.tt-metalium-changed }}
-      tt-nn-changed: ${{ steps.find-changes.outputs.tt-nn-changed }}
       tt-metalium-or-tt-nn-tests-changed: ${{ steps.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed }}
-      tt-train-changed: ${{ steps.find-changes.outputs.tt-train-changed }}
-      model-charts-changed: ${{ steps.find-changes.outputs.model-charts-changed }}
       llk-wormhole-changed: ${{ steps.find-changes.outputs.llk-wormhole-changed }}
       llk-blackhole-changed: ${{ steps.find-changes.outputs.llk-blackhole-changed }}
       llk-common-changed: ${{ steps.find-changes.outputs.llk-common-changed }}
@@ -318,55 +315,6 @@ jobs:
       test-category: pr_gate
       upload-coverage: false
       enable-kernel-ccache: true
-  # A second image because the tag reflects build-args, and smoke installs a
-  # different package set per product. The two builds run in parallel, so this
-  # costs no extra time on the critical path.
-  build-ttnn-smoke-image:
-    needs: [asan-build, build-docker-images, find-changed-files]
-    if: ${{
-      github.ref_name == 'main' ||
-      needs.find-changed-files.outputs.cmake-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-nn-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-      }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-      base-image: ${{ needs.build-docker-images.outputs.ci-test-tag }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
-      build-args: PRODUCT=tt-nn
-
-  ttnn-smoke-tests:
-    needs: [asan-build, build-docker-images, find-changed-files, build-ttnn-smoke-image]
-    # Gate on asan-build rather than on nothing having failed. A skipped image
-    # build (forks) or a failed one (a registry or buildx blip) must still let
-    # smoke run on the artifact path: it is in optional-jobs, and
-    # workflow-status counts a skipped optional job as success, so skipping here
-    # would take hardware coverage out of the gate without failing it.
-    if: ${{ !cancelled() && needs.asan-build.result == 'success' && (
-      github.ref_name == 'main' ||
-      needs.find-changed-files.outputs.cmake-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-nn-changed == 'true' ||
-      needs.find-changed-files.outputs.tt-metalium-or-tt-nn-tests-changed == 'true')
-      }}
-    uses: ./.github/workflows/smoke.yaml
-    secrets: inherit
-    with:
-      # Empty on forks, where smoke falls back to downloading the artifact.
-      prebuilt-image: ${{ needs.build-ttnn-smoke-image.outputs.image }}
-      docker-image: ${{ needs.asan-build.outputs.ci-test-docker-image }}
-      package-artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-      product: tt-nn
-      test-category: pr_gate
-      upload-coverage: false
-      enable-kernel-ccache: true
 
   build-docs:
     if: >-
@@ -422,104 +370,6 @@ jobs:
       build-type: 'ASan'
       enable-kernel-ccache: true
     secrets: inherit
-
-  build-ttnn-examples-image:
-    needs: [ asan-build, build-docker-images, find-changed-files ]
-    if: ${{
-        github.ref_name == 'main' ||
-        needs.find-changed-files.outputs.cmake-changed == 'true' ||
-        needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
-        needs.find-changed-files.outputs.tt-nn-changed == 'true'
-      }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
-      base-image: ${{ needs.build-docker-images.outputs.basic-dev-tag }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
-      build-args: |
-        PRODUCT=tt-nn
-        PROFILE=examples
-
-  ttnn-examples:
-    needs: [ asan-build, find-changed-files, build-docker-images, build-ttnn-examples-image ]
-    # Not !failure(): a failed image build must still let examples use the artifact.
-    if: ${{ !cancelled() && needs.asan-build.result == 'success' && (
-        github.ref_name == 'main' ||
-        needs.find-changed-files.outputs.cmake-changed == 'true' ||
-        needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
-        needs.find-changed-files.outputs.tt-nn-changed == 'true')
-      }}
-    uses: ./.github/workflows/sdk-examples.yaml
-    with:
-      # Empty on forks or a failed build; examples then use the artifact.
-      prebuilt-image: ${{ needs.build-ttnn-examples-image.outputs.image }}
-      docker-image: ${{ needs.asan-build.outputs.basic-dev-docker-image }}
-      package-artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-      product: tt-nn
-      build-type: 'ASan'
-      enable-kernel-ccache: true
-    secrets: inherit
-
-  build-train-smoke-image:
-    needs: [asan-build, build-docker-images, find-changed-files]
-    if: ${{
-      github.ref_name == 'main' ||
-      needs.find-changed-files.outputs.tt-train-changed == 'true'
-      }}
-    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    secrets: inherit
-    with:
-      artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-      base-image: ${{ needs.build-docker-images.outputs.ci-test-tag }}
-      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
-      build-args: PRODUCT=tt-ml
-
-  # tt-train C++ smoke tests from the tt-ml-validation package (tests/pipeline_reorg/train_pr_gate_tests.yaml).
-  train-smoke-tests:
-    needs: [asan-build, find-changed-files, build-train-smoke-image]
-    # Do not use !failure() or success() since a failed image build must still let train smoke use the artifact.
-    if: ${{ !cancelled() && needs.asan-build.result == 'success' && (
-      github.ref_name == 'main' ||
-      needs.find-changed-files.outputs.tt-train-changed == 'true')
-      }}
-    uses: ./.github/workflows/tt-train-tests.yaml
-    secrets: inherit
-    with:
-      test-category: pr_gate
-      enabled-skus: ALL_SKUS_IN_TESTS
-      prebuilt-image: ${{ needs.build-train-smoke-image.outputs.image }}
-      docker-image: ${{ needs.asan-build.outputs.ci-test-docker-image }}
-      package-artifact-name: ${{ needs.asan-build.outputs.packages-artifact-name }}
-
-  # A quick check that parses the models charts in README.md and models/README.md
-  # and ensures that models attributes are in sync.
-  model-charts-sync:
-    needs: [find-changed-files]
-    if: ${{ needs.find-changed-files.outputs.model-charts-changed == 'true' }}
-    runs-on: ubuntu-slim
-    steps:
-    - name: Checkout repo
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
-      timeout-minutes: 20
-    - name: Set up Python
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-      with:
-        python-version: '3.10'
-    - name: Run model charts sync Python script
-      run: |
-        # Run script that compares the models chart in README.md
-        # with the models chart in models/README.md
-        python .github/scripts/utils/model-charts-sync.py
 
   # Full clang-tidy scan (same checks enforced at merge gate).
   # force-scan=true → single full-scan job (avoids 4-way per-target split with high setup overhead).
@@ -727,12 +577,8 @@ jobs:
     needs:
       - asan-build
       - runtime-smoke-tests
-      - ttnn-smoke-tests
       - runtime-examples
-      - ttnn-examples
-      - train-smoke-tests
       - code-analysis
-      - model-charts-sync
       - build-docs
       - llk-smoke-tests
       - llk-quasar-tests
@@ -752,9 +598,8 @@ jobs:
           required-jobs: "verify-time-budgets"
           optional-jobs: >-
             asan-build, code-analysis,
-            runtime-smoke-tests, ttnn-smoke-tests, runtime-examples, ttnn-examples,
-            model-charts-sync, build-docs,
-            llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests,
-            train-smoke-tests
+            runtime-smoke-tests, runtime-examples,
+            build-docs,
+            llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"

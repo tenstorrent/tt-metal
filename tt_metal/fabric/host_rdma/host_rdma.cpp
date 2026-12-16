@@ -12,7 +12,7 @@
 #include <tt-umd/driver_atomics.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
@@ -32,7 +32,7 @@
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
-#include <internal/fabric/inter_domain.hpp>
+#include "tt_metal/fabric/inter_domain.hpp"
 
 namespace tt::tt_fabric::host_rdma {
 
@@ -50,7 +50,7 @@ namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
 std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::distributed::MeshDevice& mesh_device, tt_metal::CoreCoord logical_core, uint32_t layout_addr) {
-    tt_metal::Program program = tt_metal::CreateProgram();
+    tt_metal::Program program = tt_metal::CreateProgram(mesh_device);
     const auto kernel = tt_metal::CreateKernel(
         program,
         "tt_metal/fabric/impl/kernels/host_rdma_service.cpp",
@@ -80,7 +80,7 @@ std::unique_ptr<tt_metal::Program> launch_on_dram(
             .defines = mesh_device.impl().metal_context().get_control_plane().get_fabric_kernel_defines(),
             .opt_level = tt_metal::KernelBuildOptLevel::O2});
     tt_metal::SetRuntimeArgs(*program, kernel, logical_core, {layout_addr});
-    auto* device = mesh_device.get_devices().front();
+    auto* device = mesh_device.impl().get_devices().front();
     program->impl().compile(device, /*force_slow_dispatch=*/true);
     tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(*device, *program, /*force_slow_dispatch=*/true);
     tt_metal::slow_dispatch::LaunchProgramAsync(*device, *program, /*force_slow_dispatch=*/true);
@@ -106,7 +106,7 @@ std::unique_ptr<ServiceKernel> launch_service_kernel(
 // Waits for the service kernel to exit. The caller has told it to terminate.
 void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const ServiceKernel& kernel) {
     if (kernel.core == ServiceCore::Dram) {
-        tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.get_devices().front(), *kernel.program);
+        tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.impl().get_devices().front(), *kernel.program);
     } else {
         tt_metal::distributed::Finish(mesh_device.mesh_command_queue(0));
     }
@@ -186,8 +186,8 @@ HostRdmaService::HostRdmaService(
     core_(core) {
     const auto& hal = context_.hal();
     const auto& fabric_context = context_.get_control_plane().get_fabric_context();
-    TT_FATAL(mesh_device_->get_devices().size() == 1, "The host_rdma service runs on a unit mesh (one chip)");
-    chip_ = mesh_device_->get_devices().front()->id();
+    TT_FATAL(mesh_device_->impl().get_devices().size() == 1, "The host_rdma service runs on a unit mesh (one chip)");
+    chip_ = mesh_device_->impl().get_devices().front()->id();
     node_ = context_.get_control_plane().get_fabric_node_id_from_physical_chip_id(chip_);
     const bool on_dram = core_ == ServiceCore::Dram;
     const auto hal_core =

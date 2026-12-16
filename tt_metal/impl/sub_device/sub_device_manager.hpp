@@ -24,19 +24,21 @@
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 
 namespace tt::tt_metal::distributed {
+class MeshDevice;
 struct MeshTraceBuffer;
-}
+}  // namespace tt::tt_metal::distributed
 namespace tt::tt_metal {
-
-class IDevice;
 
 class SubDeviceManager {
 public:
     // Constructor used for the default/global device
     SubDeviceManager(
-        IDevice* device, std::unique_ptr<AllocatorImpl>&& global_allocator, ttsl::Span<const SubDevice> sub_devices);
+        distributed::MeshDevice* device,
+        std::unique_ptr<AllocatorImpl>&& global_allocator,
+        ttsl::Span<const SubDevice> sub_devices);
     // Constructor used for regular sub-devices
-    SubDeviceManager(ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, IDevice* device);
+    SubDeviceManager(
+        ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, distributed::MeshDevice* device);
 
     SubDeviceManager(const SubDeviceManager& other) = delete;
     SubDeviceManager& operator=(const SubDeviceManager& other) = delete;
@@ -94,7 +96,7 @@ private:
     std::vector<SubDevice> sub_devices_;
     std::vector<SubDeviceId> sub_device_ids_;
     std::vector<SubDeviceId> sub_device_stall_group_;
-    IDevice* device_;
+    distributed::MeshDevice* device_;
     tt::tt_metal::ContextId context_id_;
 
     DeviceAddr local_l1_size_;

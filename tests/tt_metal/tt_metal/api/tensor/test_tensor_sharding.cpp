@@ -27,9 +27,9 @@
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/tensor_serialization_support.hpp>
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
+#include "tt_metal/impl/range_lockstep_allocation/memory_config.hpp"
+#include "tt_metal/impl/tensor/tensor_serialization_support.hpp"
 
 using namespace tt::tt_metal;
 

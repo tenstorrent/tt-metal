@@ -8,7 +8,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc_semaphore.h"
 
-// Metal 2.0 versions of barrier_sync() and of the K-step multicast in the legacy matmul kernels, on bound semaphores.
+// Barrier and K-step multicast shared by the matmul kernels, on bound semaphores.
 
 // A multicast rectangle, from start to end on NOC0 and from end to start on NOC1 (opposite routing).
 struct McastRect {

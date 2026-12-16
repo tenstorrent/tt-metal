@@ -178,7 +178,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "--tt-metal-path",
         type=Path,
         default=default_tt_metal_path(),
-        help="tt-metal repo root (contains build/test/tt_metal/unit_tests_deployment).",
+        help="tt-metal repo root (test binaries, tests/; a removed test reports <removed>).",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
@@ -406,8 +406,9 @@ def run_diag(
                 tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset, gddr_mbytes=gddr_mbytes
             ),
         )
-    # tests phase prints its own per-test lines as they run — no inline summary.
-    _finish(report, test_phase, t0, summary=False)
+    # tests phase prints its own per-test lines as they run — no inline summary. A phase whose tests all skipped
+    # (removed from tt-metal: REMOVED) stays SKIP rather than reading as a clean PASS.
+    _finish(report, test_phase, t0, summary=False, all_skip_stays_skip=True)
 
     # Phase 3b: retest (test -> reset -> test) for boot-dependent faults.
     if plan.retest:

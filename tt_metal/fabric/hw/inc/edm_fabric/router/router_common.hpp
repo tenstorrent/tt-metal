@@ -20,7 +20,7 @@
 #include "api/alignment.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_counters.hpp"
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 #include "hostdevcommon/fabric_common.h"
 #include "hostdevcommon/fabric_telemetry_msgs.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_erisc_router_ct_args.hpp"

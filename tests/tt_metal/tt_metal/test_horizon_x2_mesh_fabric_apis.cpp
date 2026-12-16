@@ -9,10 +9,9 @@
 #include "context/metal_context.hpp"
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -115,8 +114,8 @@ void HorizonFabricUnicastCommon(
     uint32_t noc_packet_type,
     bool with_state) {
     auto& cluster = MetalContext::instance().get_cluster();
-    distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
-    distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
+    distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue(0);
+    distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue(0);
 
     const CoreCoord logical_core{0, 0};
     const CoreCoord tgt_virt =
@@ -248,8 +247,8 @@ void HorizonConnectionManagerCommon(
     uint32_t noc_pkt_type,
     bool with_state) {
     auto& cluster = MetalContext::instance().get_cluster();
-    distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
-    distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
+    distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue(0);
+    distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue(0);
 
     const CoreCoord logical_core{0, 0};
     const CoreCoord tgt_virt =

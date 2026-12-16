@@ -9,8 +9,6 @@
 #include <string>
 #include "impl/context/context_types.hpp"
 #include "impl/program/program_impl.hpp"
-#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
 
 namespace tt::tt_metal {
@@ -18,7 +16,6 @@ namespace tt::tt_metal {
 namespace distributed {
 class MeshBuffer;
 class MeshDeviceImpl;
-class MeshWorkloadImpl;
 class MeshSocket;
 struct MeshCoreCoord;
 }  // namespace distributed
@@ -40,17 +37,17 @@ public:
     static void program_set_binary_status(
         const detail::ProgramImpl* program, std::size_t device_id, ProgramBinaryStatus status) noexcept;
     static void program_compile_started(
-        const detail::ProgramImpl* program, const IDevice* device, uint64_t build_key) noexcept;
+        const detail::ProgramImpl* program, const Device* device, uint64_t build_key) noexcept;
     static void program_compile_already_exists(
-        const detail::ProgramImpl* program, const IDevice* device, uint64_t build_key) noexcept;
+        const detail::ProgramImpl* program, const Device* device, uint64_t build_key) noexcept;
     static void program_kernel_compile_finished(
         const detail::ProgramImpl* program,
-        const IDevice* device,
+        const Device* device,
         const std::shared_ptr<Kernel>& kernel,
         const tt::tt_metal::JitBuildOptions& build_options,
         const std::string& binary_root) noexcept;
     static void program_compile_finished(
-        const detail::ProgramImpl* program, const IDevice* device, uint64_t build_key) noexcept;
+        const detail::ProgramImpl* program, const Device* device, uint64_t build_key) noexcept;
 
     static void mesh_device_created(
         const distributed::MeshDeviceImpl* mesh_device, std::optional<int> parent_mesh_id) noexcept;
@@ -70,14 +67,6 @@ public:
 
     static void global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept;
     static void global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept;
-
-    static void emit_debug_entry(
-        const distributed::MeshWorkloadImpl* mesh_workload,
-        uint64_t runtime_id,
-        std::string_view operation_name,
-        std::vector<TensorSpec> tensor_specs,
-        std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
-    static void release_trace(distributed::MeshTraceId trace_id) noexcept;
 
     // static method for logging dispatch core info
     static void set_dispatch_core_info(

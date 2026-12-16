@@ -6,9 +6,13 @@
 
 #include <cstddef>
 #include <tt_stl/strong_type.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 
 namespace tt::tt_metal {
+
+class Device;
+namespace distributed {
+class MeshDeviceImpl;
+}  // namespace distributed
 
 // Due to the number of existing MetalContext instance calls in the codebase,
 // we use a ContextId for objects to access the corresponding MetalContext instance to make the
@@ -22,10 +26,10 @@ constexpr ContextId DEFAULT_CONTEXT_ID = ContextId{0};
 // Limit the number of context IDs so they can be stored in an array
 constexpr size_t MAX_CONTEXT_COUNT = 32;
 
-// Helper function to extract the context ID from the public API device type by casting it to the impl type.
-// This function may perform a dynamic cast on the IDevice so should not be used in performance critical paths.
+// The context a chip or a mesh belongs to.
 // TODO: Remove these extract_context_id functions once all child objects have MetalEnv and MetalContext references
 // passed in
-ContextId extract_context_id(const IDevice* device);
+ContextId extract_context_id(const Device* device);
+ContextId extract_context_id(const distributed::MeshDeviceImpl* device);
 
 }  // namespace tt::tt_metal

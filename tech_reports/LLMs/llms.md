@@ -352,7 +352,7 @@ The attention module in prefill mode expects input shape `(1, bsz=1, seqlen, hid
 > [!NOTE]
 > `bsz=1` is required. For multiple batches, run prefill iteratively and populate the KV cache at `batch_id`.
 
-An end-to-end example of the prefill attention module is in the [attention.py](../../models/ttt_compat/tt/attention.py) file, under the `forward_prefill` method. In short, we break down the attention module in prefill mode into the following steps:
+An end-to-end example of the prefill attention module is in the [attention.py](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/attention.py) file, under the `forward_prefill` method. In short, we break down the attention module in prefill mode into the following steps:
 1. QKV projections matmuls.
    - We combine the QKV projection weights into a single tensor, and perform standard `ttnn.linear`. For example:
      ```python
@@ -425,7 +425,7 @@ An end-to-end example of the prefill attention module is in the [attention.py](.
 ### 2.4.2 Attention Decode
 The attention module in decode mode expects input shape `(1, seqlen=1, bsz, hidden_dim)` and outputs a tensor of the same shape. Decode mode expects sequence length of one and parallelizes over batch size due to the auto-regressive nature of decoding.
 
-An end-to-end example of the decode attention module is in the [attention.py](../../models/ttt_compat/tt/attention.py) file, under the `forward_decode` method. The decode mode is broken down into the following steps:
+An end-to-end example of the decode attention module is in the [attention.py](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/attention.py) file, under the `forward_decode` method. The decode mode is broken down into the following steps:
 
 1. **QKV Projections Matmuls**
    - This works the same as in prefill mode, using `ttnn.linear`. Note that the input shape is `(1, 1, bsz, dim)` instead of `(1, 1, seqlen, dim)`.
@@ -519,7 +519,7 @@ For purely causal attention you do not need this section: prefer `is_causal=True
 | Padding | The tokenizer, when batching variable-length inputs | `[batch, seq]`, expanded to 4D |
 | Tile padding | KV length padded up to a multiple of 32 | the padded columns must be masked |
 
-The third is specific to tile-based hardware, and who handles it depends on the path. `scaled_dot_product_attention` keeps the unpadded KV length: the mask's logical width must match K's, and the op masks the tile padding itself, so don't widen that mask. When a path stores the padded length in its logical shape instead, the padding is yours to mask: a `kv_len` of 100 becomes 128 columns, and unless the extra 28 are blocked they add to the softmax denominator and silently change the result. See the decode path in [models/demos/ttnn_falcon7b/tt/common.py](../../models/demos/ttnn_falcon7b/tt/common.py), which rounds `kv_len` up to a multiple of 32 and fills the added columns with the blocking value.
+The third is specific to tile-based hardware, and who handles it depends on the path. `scaled_dot_product_attention` keeps the unpadded KV length: the mask's logical width must match K's, and the op masks the tile padding itself, so don't widen that mask. When a path stores the padded length in its logical shape instead, the padding is yours to mask: a `kv_len` of 100 becomes 128 columns, and unless the extra 28 are blocked they add to the softmax denominator and silently change the result. See the decode path in [models/demos/ttnn_falcon7b/tt/common.py](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/ttnn_falcon7b/tt/common.py), which rounds `kv_len` up to a multiple of 32 and fills the added columns with the blocking value.
 
 #### Converting a 2D mask to a 4D additive mask
 
@@ -564,7 +564,7 @@ Mask shapes are enforced with hard asserts, so a mismatch is a crash rather than
 
 Two consequences of the interleaved `scale_mask_softmax` row. A full causal mask of `[batch, 1, q_len, kv_len]` is rejected unless `q_len` is `1` or `32`, so callers on that path reshape to `(batch, 1, -1, 32)`. And since every intermediate dimension must be `1`, it accepts only **head-uniform** masks: a per-head bias — ALiBi, or any learned relative-position bias — needs a separate `ttnn.add` before `ttnn.softmax`, forgoing the fusion.
 
-These constraints are defined in [softmax_device_operation.cpp](../../ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_device_operation.cpp) and [sdpa_decode_device_operation.cpp](../../ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp); the [softmax OP documentation](../../ttnn/cpp/ttnn/operations/normalization/softmax/docs/Softmax.md) covers the full set of softmax variants.
+These constraints are defined in [softmax_device_operation.cpp](https://github.com/tenstorrent/tt-metal/blob/main/ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_device_operation.cpp) and [sdpa_decode_device_operation.cpp](https://github.com/tenstorrent/tt-metal/blob/main/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp); the [softmax OP documentation](https://github.com/tenstorrent/tt-metal/blob/main/ttnn/cpp/ttnn/operations/normalization/softmax/docs/Softmax.md) covers the full set of softmax variants.
 
 ### 2.4.4 Miscellaneous Facts
 Flash attention and flash decode are the major OPs for attention. They are optimized for latency and throughput, and perform better than vanilla implementations. For more information see: [Flash Attention Tech Report](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/FlashAttention/FlashAttention.md).
@@ -1142,7 +1142,7 @@ The intermediate activations in prefill mode are kept in DRAM, due to the large 
 
 ##### 3.2.1.1 Reshaping for Large Matrix Multiplications
 
-Please see the [attention source code](../../models/ttt_compat/tt/attention.py) for reference.
+Please see the [attention source code](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/attention.py) for reference.
 
 In prefill mode, when the input sequence length is very large, the model reshapes its input tensors to process sequences in smaller chunks in parallel for larger matmuls, such as `wqkv`, `wo` in the attention module, and `w1`, `w2`, `w3` in the MLP module. This reshaping prevents running out of memory in cases of long prefill sequence lengths. For example:
 
@@ -1419,15 +1419,15 @@ Where K and N are height and width of the weight tensor, DF is the data format m
 
 ##### 3.3.10 Exemplary parallelization scheme: Llama3
 
-For our [Llama3 family of models](../../models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
+For our [Llama3 family of models](https://github.com/tenstorrent/tt-metal/tree/main/models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
 
 | Matmul            | N300            | T3000           | TG              |
 |-------------------|-----------------|-----------------|-----------------|
-| [_QKV projection_](../../models/ttt_compat/tt/attention.py) | Column Parallel | Column Parallel | 2D              |
-| [_Dense out_](../../models/ttt_compat/tt/attention.py)  | Row Parallel    | Row Parallel    | 2D              |
-| [_FF1_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF3_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF2_](../../models/ttt_compat/tt/mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
+| [_QKV projection_](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/attention.py) | Column Parallel | Column Parallel | 2D              |
+| [_Dense out_](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/attention.py)  | Row Parallel    | Row Parallel    | 2D              |
+| [_FF1_](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF3_](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF2_](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
 
 
 ### 3.4 Continuous Batching
@@ -1499,7 +1499,7 @@ See [Matrix Engine](../matrix_engine/matrix_engine.md) for background on `comput
 #### 4.3.1 Memory Configs
 For the LLM context, memory configs are not as important in prefill mode, where activations are large due to the long sequence lengths. Memory configs should generally be DRAM interleaved; otherwise it wouldn't fit on L1. In prefill mode, each OP should consume DRAM interleaved inputs and produce DRAM interleaved outputs.
 
-Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](../../models/ttt_compat/tt/model_config.py)).
+Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](https://github.com/tenstorrent/tt-metal/blob/main/models/ttt_compat/tt/model_config.py)).
 
 ```python
 input_memcfg = ttnn.create_sharded_memory_config(
@@ -1663,9 +1663,9 @@ The following is a list of metrics used to evaluate accuracy:
 - **Specialized Benchmark Eval Scores:** Metrics that evaluate specific capabilities of LLMs, such as MMLU for multitask language understanding, or BIG-bench for diverse general knowledge tasks.
 
 To thoroughly test the accuracy of a model, a bottom up approach is taken such that sub-modules are tested all the way up to the full token generation.
-- **Sub-module Unit Tests:** Each sub-module of the model should have its own test. For example, [tt-transformers](../../models/tt_transformers) has a separate [MLP test](../../models/tt_transformers/tests/test_mlp.py), [attention test](../../models/tt_transformers/tests/test_attention.py), and [decoder layer test](../../models/tt_transformers/tests/test_decoder.py). For each of these tests, the outputs produced by the TT implementation of the model are compared against those of the original reference model, typically from Hugging Face, on CPU for a small set of inputs. MLP, attention, and other small sub-modules should have a PCC of ~0.999, while a PCC of ~0.998 would be reasonable for a full decoder layer.
+- **Sub-module Unit Tests:** Each sub-module of the model should have its own test. For example, [tt-transformers](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_transformers) has a separate [MLP test](../../models/tt_transformers/tests/test_mlp.py), [attention test](../../models/tt_transformers/tests/test_attention.py), and [decoder layer test](../../models/tt_transformers/tests/test_decoder.py). For each of these tests, the outputs produced by the TT implementation of the model are compared against those of the original reference model, typically from Hugging Face, on CPU for a small set of inputs. MLP, attention, and other small sub-modules should have a PCC of ~0.999, while a PCC of ~0.998 would be reasonable for a full decoder layer.
 - **Model-level Unit Tests:** In addition to the sub-module unit tests, there should also be unit tests for a full layer of the model with all sub-modules, and the full model comprising of all layers. For example, the [model test](../../models/tt_transformers/tests/test_model.py) runs one or many layers of the model over multiple iterations and checks the PCC against the reference model. The full model PCC should be approximately ~0.99.
-- **Dataset Evaluation:** Once a model has been brought up with sufficient accuracy on the smaller unit tests, it should be tested on a larger set of prompts such as a full dataset or a subset of it. For example, the [Falcon7b perplexity test](../../models/demos/falcon7b_common/tests/perplexity/test_perplexity_falcon.py) loads a subset of the [WikiText dataset](https://huggingface.co/datasets/Salesforce/wikitext) and computes several metrics (including perplexity and top-1/5 accuracy) for evaluating the TT model with respect to the ground truth from the dataset. The results of these metrics should be within a couple percentage points of difference to those obtained from running the evaluation with the reference model on CPU / GPU.
+- **Dataset Evaluation:** Once a model has been brought up with sufficient accuracy on the smaller unit tests, it should be tested on a larger set of prompts such as a full dataset or a subset of it. For example, the [Falcon7b perplexity test](https://github.com/tenstorrent/tt-metal/blob/main/models/demos/falcon7b_common/tests/perplexity/test_perplexity_falcon.py) loads a subset of the [WikiText dataset](https://huggingface.co/datasets/Salesforce/wikitext) and computes several metrics (including perplexity and top-1/5 accuracy) for evaluating the TT model with respect to the ground truth from the dataset. The results of these metrics should be within a couple percentage points of difference to those obtained from running the evaluation with the reference model on CPU / GPU.
 
 #### 4.4.2 Debugging Accuracy
 

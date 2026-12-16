@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <sys/types.h>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "allocator/allocator.hpp"
 #include "dispatch/host_cq.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>

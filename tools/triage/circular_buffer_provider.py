@@ -41,13 +41,12 @@ WORMHOLE: Arch = (32, 4, 3)
 BLACKHOLE: Arch = (64, 10, 8)
 STREAM_REG_BASE = 0xFFB40000
 STREAM_REG_STRIDE = 0x1000
-L1_ALIGNMENT = 16  # global CB counters count L1_ALIGNMENT-byte units
 
 
 @dataclass
 class CircularBufferData:
     cb: int = triage_field("CB")
-    kind: str = triage_field("Kind")  # local, global sender or global receiver
+    kind: str = triage_field("Kind")  # always local (global CBs were removed from the runtime)
     address: int = triage_field("Address", hex_serializer)
     size: int = triage_field("Size")
     page_size: int = triage_field("Page Size")
@@ -59,7 +58,7 @@ class CircularBufferData:
 
 @dataclass
 class CircularBufferDataWithContent(CircularBufferData):
-    content: str | None = triage_field("Content")  # whole FIFO as hex, None for a global sender
+    content: str | None = triage_field("Content")  # whole FIFO as hex
 
 
 class CircularBufferProvider:
@@ -81,8 +80,9 @@ class CircularBufferProvider:
         kernel_config = core.mailboxes.launch[core.launch_msg_rd_ptr].kernel_config
         if int(kernel_config.enables) == 0:
             return []
-        cbs = self._read_local_cbs(location, kernel_config, core.kernel_config_base, arch)
-        return cbs + self._read_remote_cbs(location, kernel_config, core.kernel_config_base, arch)
+        # Remote (GlobalCircularBuffer) CB configs are no longer written: GlobalCircularBuffer was removed from the
+        # runtime, so every CB is local.
+        return self._read_local_cbs(location, kernel_config, core.kernel_config_base, arch)
 
     def _read_local_cbs(
         self, location: OnChipCoordinate, kernel_config, config_base: int, arch: Arch
@@ -102,41 +102,6 @@ class CircularBufferProvider:
             row = (cb, "local", address, size, page_size, pages, pushed, popped, occupancy)
             if self.include_content:
                 content = read_from_device(location, address, num_bytes=size).hex()
-                cbs.append(CircularBufferDataWithContent(*row, content))
-            else:
-                cbs.append(CircularBufferData(*row))
-        return cbs
-
-    def _read_remote_cbs(
-        self, location: OnChipCoordinate, kernel_config, config_base: int, arch: Arch
-    ) -> list[CircularBufferData]:
-        num_cbs = arch[0]
-        base = config_base + int(kernel_config.remote_cb_offset)
-        cbs: list[CircularBufferData] = []
-        for cb in range(int(kernel_config.min_remote_cb_start_index), num_cbs):
-            # Remote configs are laid out from the last CB index down.
-            config_addr, page_size = read_words_from_device(location, base + 8 * (num_cbs - 1 - cb), word_count=2)
-            if config_addr == 0:
-                continue
-            is_sender, num_receivers, address, size, _, _, counters, _ = read_words_from_device(
-                location, config_addr, word_count=8
-            )
-            # A sender has a counter pair per receiver, a receiver only its own; keep the one furthest behind.
-            slots = num_receivers if is_sender else 1
-            sent_addrs = [counters + 2 * L1_ALIGNMENT * i for i in range(slots)]
-            pairs = [
-                (read_word_from_device(location, a), read_word_from_device(location, a + L1_ALIGNMENT))  # sent, acked
-                for a in sent_addrs
-            ]
-            sent, acked = max(pairs, key=lambda pair: (pair[0] - pair[1]) & 0xFFFFFFFF)
-            units = page_size // L1_ALIGNMENT  # counter units per page
-            pushed, popped = sent // units, acked // units
-            occupancy = ((sent - acked) & 0xFFFFFFFF) // units
-            kind = "global sender" if is_sender else "global receiver"
-            pages = size // page_size
-            row = (cb, kind, address, size, page_size, pages, pushed, popped, occupancy)
-            if self.include_content:
-                content = None if is_sender else read_from_device(location, address, num_bytes=size).hex()
                 cbs.append(CircularBufferDataWithContent(*row, content))
             else:
                 cbs.append(CircularBufferData(*row))

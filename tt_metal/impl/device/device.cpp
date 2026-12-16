@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/fmt.hpp>
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "context/metal_env_accessor.hpp"
 #include "device_impl.hpp"
 
 #include <core_descriptor.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <initializer_list>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
@@ -42,14 +42,12 @@
 #include "memory_tracking/shm_tracking_processor.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_manager.hpp"
 #include "impl/profiler/host_capture.hpp"
-#include "lightmetal/lightmetal_capture.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
@@ -75,10 +73,6 @@
 #include <impl/dispatch/dispatch_telemetry.hpp>
 
 namespace tt::tt_metal {
-
-void IDevice::set_program_cache_misses_allowed(bool allowed) {
-    this->get_program_cache().set_cache_misses_allowed(allowed);
-}
 
 Device::Device(
     MetalEnv* env,
@@ -352,7 +346,7 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
     dispatch_topology->configure_dispatch_cores(this);
 
     // Run the cq program
-    command_queue_program.impl().finalize_offsets(this);
+    command_queue_program.impl().finalize_offsets(*this);
     slow_dispatch::ConfigureDeviceWithProgram(*this, command_queue_program, /*force_slow_dispatch=*/true);
     MetalEnvAccessor(*env_).impl().get_cluster().l1_barrier(this->id());
 }
@@ -951,21 +945,9 @@ HostCq& Device::host_cq(uint8_t cq_id) {
     return *host_cqs_[cq_id];
 }
 
-SystemMemoryManager& Device::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
+HostCq& host_cq(Device& device, uint8_t cq_id) { return device.host_cq(cq_id); }
 
-namespace {
-
-Device& as_device(IDevice& device) {
-    auto* concrete = dynamic_cast<Device*>(&device);
-    TT_FATAL(concrete != nullptr, "Device {} has no host CQs; pass a single device", device.id());
-    return *concrete;
-}
-
-}  // namespace
-
-HostCq& host_cq(IDevice& device, uint8_t cq_id) { return as_device(device).host_cq(cq_id); }
-
-CqBacking& cq_backing(IDevice& device) { return as_device(device).cq_backing(); }
+CqBacking& cq_backing(Device& device) { return device.cq_backing(); }
 
 void Device::enable_program_cache() {
     log_info(tt::LogMetal, "Enabling program cache on device {}", this->id_);

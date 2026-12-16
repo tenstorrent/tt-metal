@@ -30,7 +30,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <tt-metalium/discovery/system_mesh.hpp>
 
 // NOLINTBEGIN(bugprone-branch-clone)

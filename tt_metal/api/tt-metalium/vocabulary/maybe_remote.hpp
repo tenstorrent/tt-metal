@@ -16,12 +16,6 @@
 
 #include <tt_stl/assert.hpp>
 
-namespace tt::tt_metal {
-
-class IDevice;
-
-}  // namespace tt::tt_metal
-
 namespace tt::tt_metal::distributed {
 
 /**
@@ -128,7 +122,6 @@ public:
 
 // Type aliases for common use cases
 using MaybeRemoteDeviceId = MaybeRemote<int>;
-using MaybeRemoteDevice = MaybeRemote<IDevice*>;
 
 // ============================================================================
 // MaybeRemote Implementation

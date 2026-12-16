@@ -14,12 +14,10 @@ on:
   workflow_run:
     workflows:
       - "Package and release"
-      - "(Release) Model Status for Console Deployment"
       - "(Runtime) Unit Tests"
       - "(Runtime) Integration Tests"
       - "(Runtime) Sanity Tests"
       - "(Runtime) Performance Tests"
-      - "Blaze Models Prefill tests"
       - "LLK perf"
     types:
       - completed

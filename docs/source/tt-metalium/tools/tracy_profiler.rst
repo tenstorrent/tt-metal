@@ -203,6 +203,14 @@ Python
 
 Python provides the standard ``sys.setprofile`` and ``sys.settrace`` functions for tracing and profiling Python code. These are used to integrate Python profiling with Tracy.
 
+.. note::
+
+   Python zones, line zones and signposts reach Tracy through ttnn's Python bindings. ttnn was removed from
+   tt-metal: without an installed ttnn the ``tracy`` module still runs the profiled script or binary and captures
+   C++ host zones and device data, but records no Python zones and no signposts (``signpost`` only logs). Host op
+   data (op names, attributes, tensors, kernel sources and hashes, program hash, performance model) also came from
+   ttnn, so the ``-r`` op report keeps those columns with the value ``<removed>``.
+
 There are several ways to profile Python code with Tracy in Metalium projects.
 
 Python Scripts

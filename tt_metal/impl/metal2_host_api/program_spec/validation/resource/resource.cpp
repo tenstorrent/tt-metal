@@ -33,9 +33,6 @@ void ValidateResourceSpecs(
     for (const auto& scratchpad : spec.scratchpads) {
         ValidateScratchpadSpec(scratchpad, collected, l1_alignment, arch);
     }
-    for (const auto& sem : spec.semaphores) {
-        ValidateSemaphoreSpec(sem, arch);
-    }
     for (const auto& pipe : spec.advanced_options.prefetcher_pipe_parameters) {
         ValidatePrefetcherPipeParameter(pipe, l1_alignment);
     }

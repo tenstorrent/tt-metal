@@ -16,12 +16,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -92,16 +91,15 @@ protected:
 
     Elfs compile_brisc_kernel() {
         distributed::MeshDevice* device = devices_.at(0).get();
-        Program program = CreateProgram(*device);
-        const std::map<std::string, std::string> defines = {{"NOP_COUNT", "\"8\""}};
-        KernelHandle handle = CreateKernel(
-            program,
-            kNocDmKernel,
-            CoreCoord{0, 0},
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .defines = defines});
-        program.impl().compile(device);
-        auto kernel = program.impl().get_kernel(handle);
+        KernelSpec spec{
+            .unique_id = KernelSpecName{"brisc"},
+            .source = std::filesystem::path(kNocDmKernel),
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+        };
+        spec.compiler_options.defines = {{"NOP_COUNT", "\"8\""}};
+        std::shared_ptr<Kernel> kernel = compile_single_kernel_spec(std::move(spec));
         auto& context = MetalContext::instance(kernel->get_context_id());
         auto& build_env_manager = context.build_env_manager();
         const auto& hal = context.hal();

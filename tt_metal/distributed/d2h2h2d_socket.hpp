@@ -17,7 +17,7 @@
 #include "tt_metal/distributed/host_region.hpp"
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 namespace distributed {
 class MeshDevice;
 }
@@ -57,7 +57,7 @@ public:
     // is pinned, and the window created after. That order lives here and nowhere else.
     static std::unique_ptr<D2H2H2DSocket> create(
         const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh,
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         const Config& cfg,
         std::string& err);
 

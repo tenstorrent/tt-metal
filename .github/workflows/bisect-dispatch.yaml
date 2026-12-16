@@ -129,8 +129,7 @@ jobs:
         - /dev/hugepages-1G:/dev/hugepages-1G
         # BH-Quietbox-2 (qb2) exposes the model store at /mnt/models on the host rather than
         # /mnt/MLPerf, so mount that into the container's /mnt/MLPerf. All other runners use the
-        # direct 1:1 /mnt/MLPerf mount. See .github/workflows/models-unit-tests-impl.yaml
-        # (yyz4-mnt-models cache mode) for the equivalent mapping.
+        # direct 1:1 /mnt/MLPerf mount.
         - ${{ inputs.runner-label == 'BH-Quietbox-2' && '/mnt/models:/mnt/MLPerf:ro' || '/mnt/MLPerf:/mnt/MLPerf:ro' }}
       options: >
         --device /dev/tenstorrent

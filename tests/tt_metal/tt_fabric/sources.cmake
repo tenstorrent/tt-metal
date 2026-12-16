@@ -8,7 +8,6 @@ set(UNIT_TESTS_FABRIC_SRC
     common/fabric_command_interface.cpp
     common/channel_trimming_test_utils.cpp
     fabric_router/test_routing_tables.cpp
-    fabric_router/test_pipeline_builder.cpp
     fabric_router/test_mesh_graph_descriptor.cpp
     fabric_router/test_express_ring_topology.cpp
     fabric_router/test_2d_route_codec.cpp
@@ -33,21 +32,12 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_injection_policies.cpp
     fabric_router/test_stream_assignment.cpp
     fabric_router/test_fabric_topology_helpers.cpp
-    fabric_router/test_fabric_opt_level.cpp
     fabric_router/test_channel_trimming_capture.cpp
     fabric_router/test_channel_trimming_replay.cpp
     fabric_router/test_static_sized_channels_allocator.cpp
-    fabric_router/test_named_compile_time_args.cpp
     fabric_router/test_router_channel_layouts.cpp
     fabric_router/test_router_layouts_mock.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
-    disaggregation/test_kv_chunk_address_table_protobuf.cpp
-    fabric_data_movement/test_basic_fabric_apis.cpp
-    fabric_data_movement/test_basic_1d_fabric.cpp
-    fabric_data_movement/test_mesh_multicast_source_inject.cpp
-    fabric_data_movement/test_sparse_mcast_perpage.cpp
-    fabric_data_movement/test_basic_fabric_mux.cpp
-    fabric_data_movement/test_basic_fabric_mux_v2.cpp
     fabric_data_movement/test_host_rdma.cpp
     fabric_data_movement/test_host_rdma_completions.cpp
     fabric_data_movement/test_fabric_traffic_generator_kernel.cpp
@@ -64,11 +54,9 @@ set(UNIT_TESTS_FABRIC_SRC
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp
-    inter_domain/test_inter_domain.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)
 
 set(TEST_SYSTEM_HEALTH_SMOKE_SOURCES system_health/test_system_health.cpp)
 
-set(TEST_FABRIC_SMOKE_SOURCES fabric_data_movement/test_basic_fabric_smoke.cpp)

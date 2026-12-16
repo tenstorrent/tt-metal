@@ -8,27 +8,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <algorithm>
 #include <cstring>
-#include <exception>
-#include <functional>
-#include <map>
 #include <memory>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include "single_node_dfb_program.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -54,7 +46,7 @@ struct DropoutConfig {
     float fill_constant;
     uint32_t seed_0;
     uint32_t seed_1;
-    // Produce the tile dropout works on with an FPU add (c_0 + c_0) instead of a datacopy, so that an FPU
+    // Produce the tile dropout works on with an FPU add (in + in) instead of a datacopy, so that an FPU
     // binary init is the last ADDR_MOD_3 programmer before dropout_tile (dropout_kernel_init still runs after
     // it and programs ADDR_MOD_7). The input is doubled, so kept = 2 * fill * scale.
     // Defaulted: TensixComputeDropout leaves it unset.
@@ -115,8 +107,8 @@ bool check_result(
     return check_dropout(src0_vec_bfloat16, res_vec, probability, scale_factor, input_gain);
 }
 
-// Quasar: the same dropout program over the 2.0 host API.
-bool test_dropout_standalone_quasar(
+// Runs dropout over num_tiles constant tiles on node {0,0}; returns whether rate and scaling check out.
+bool test_dropout_standalone(
     distributed::MeshDevice& mesh_device,
     float probability,
     uint32_t seed,
@@ -155,150 +147,6 @@ bool test_dropout_standalone_quasar(
     return check_result(src0_vec, result_vec, probability, scale_factor_f, fpu_add_input, res_vec);
 }
 
-bool test_dropout_standalone(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    float probability,
-    uint32_t seed,
-    float const_bias,
-    std::vector<bfloat16>& res_vec,
-    bool fpu_add_input) {
-    if (mesh_device->arch() == tt::ARCH::QUASAR) {
-        return test_dropout_standalone_quasar(*mesh_device, probability, seed, const_bias, res_vec, fpu_add_input);
-    }
-    bool pass = true;
-    uint32_t int_probability = probability * (double)INT_MAX;
-    float scale_factor_f = 1.0f / (1.0f - probability);
-    uint32_t scale_factor;
-    std::memcpy(&scale_factor, &scale_factor_f, sizeof(uint32_t));
-
-    try {
-        /*
-         * Setup program to execute along with its buffers and kernels to use
-         */
-        auto& cq = mesh_device->mesh_command_queue(0);
-        auto zero_coord = distributed::MeshCoordinate(0, 0);
-        auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
-
-        constexpr CoreCoord core = {0, 0};
-        constexpr uint32_t single_tile_size = 2 * 1024;
-        constexpr uint32_t num_tiles = 128;
-        constexpr uint32_t dram_buffer_size = single_tile_size * num_tiles;
-
-        distributed::ReplicatedBufferConfig global_config{.size = dram_buffer_size};
-        distributed::DeviceLocalBufferConfig dram_config{
-            .page_size = dram_buffer_size, .buffer_type = tt_metal::BufferType::DRAM};
-        auto src0_dram_buffer = distributed::MeshBuffer::create(global_config, dram_config, mesh_device.get());
-        auto dst_dram_buffer = distributed::MeshBuffer::create(global_config, dram_config, mesh_device.get());
-
-        /*
-         * Use circular buffers to set input and output buffers that the
-         * compute engine will use.
-         */
-        constexpr uint32_t src0_cb_index = CBIndex::c_0;
-        constexpr uint32_t num_input_tiles = 2;
-        CircularBufferConfig cb_src0_config =
-            CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(src0_cb_index, single_tile_size);
-        tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
-
-        constexpr uint32_t output_cb_index = CBIndex::c_16;
-        constexpr uint32_t num_output_tiles = 2;
-        CircularBufferConfig cb_output_config =
-            CircularBufferConfig(num_output_tiles * single_tile_size, {{output_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(output_cb_index, single_tile_size);
-        tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
-
-        /*
-         * Specify data movement kernels for reading/writing data to/from
-         * DRAM.
-         */
-        KernelHandle unary_reader_kernel_id = CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary.cpp",
-            core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-
-        KernelHandle unary_writer_kernel_id = CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-            core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-        /*
-         * Set the parameters that the compute kernel will use.
-         */
-        vector<uint32_t> compute_kernel_args = {num_tiles, 1, seed, int_probability, scale_factor};
-
-        constexpr bool math_approx_mode = false;
-        std::map<std::string, std::string> sfpu_defines = {
-            {"SFPU_OP_DROPOUT_INCLUDE", "1"},
-        };
-        if (fpu_add_input) {
-            sfpu_defines["DROPOUT_INPUT_FPU_ADD"] = "1";
-        }
-
-        CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/compute/dropout_sfpu.cpp",
-            core,
-            ComputeConfig{
-                .math_approx_mode = math_approx_mode,
-                .compile_args = compute_kernel_args,
-                .defines = sfpu_defines,
-            });
-
-        /*
-         * Create source data and write to DRAM.
-         */
-        std::vector<uint32_t> src0_vec = create_constant_vector_of_bfloat16(dram_buffer_size, const_bias);
-
-        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/true);
-
-        /*
-         * Configure program and runtime kernel arguments, then execute.
-         */
-        SetRuntimeArgs(
-            program_,
-            unary_reader_kernel_id,
-            core,
-            {
-                src0_dram_buffer->address(),
-                0,  // dram bank id
-                num_tiles,
-            });
-
-        SetRuntimeArgs(
-            program_,
-            unary_writer_kernel_id,
-            core,
-            {dst_dram_buffer->address(),
-             0,  // dram bank id
-             num_tiles});
-
-        distributed::EnqueueMeshWorkload(cq, workload, false);
-        distributed::Finish(cq);
-
-        /*
-         * Read the result and compare to a golden result. Record pass/fail
-         * and teardown.
-         */
-        std::vector<uint32_t> result_vec;
-        distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking=*/true);
-
-        pass &= check_result(src0_vec, result_vec, probability, scale_factor_f, fpu_add_input, res_vec);
-    } catch (const std::exception& e) {
-        log_error(tt::LogTest, "Test failed with exception!");
-        log_error(tt::LogTest, "{}", e.what());
-        throw;
-    }
-
-    return pass;
-}
-
 void test_dropout(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const DropoutConfig& test_config) {
     bool pass = true;
     float probability = test_config.probability;
@@ -307,8 +155,8 @@ void test_dropout(const std::shared_ptr<distributed::MeshDevice>& mesh_device, c
     uint32_t seed_1 = test_config.seed_1;
 
     std::vector<bfloat16> res_0, res_1, res_2;
-    pass &= test_dropout_standalone(mesh_device, probability, seed_0, fill_constant, res_0, test_config.fpu_add_input);
-    pass &= test_dropout_standalone(mesh_device, probability, seed_0, fill_constant, res_1, test_config.fpu_add_input);
+    pass &= test_dropout_standalone(*mesh_device, probability, seed_0, fill_constant, res_0, test_config.fpu_add_input);
+    pass &= test_dropout_standalone(*mesh_device, probability, seed_0, fill_constant, res_1, test_config.fpu_add_input);
     bool repeatable = std::equal(res_0.begin(), res_0.end(), res_1.begin());
     if (!repeatable) {
         log_error(tt::LogTest, "Same parameters gave different results probability={}, seed={}", probability, seed_0);
@@ -319,7 +167,7 @@ void test_dropout(const std::shared_ptr<distributed::MeshDevice>& mesh_device, c
 
     if (probability != 0.0 && probability != 1.0) {
         pass &=
-            test_dropout_standalone(mesh_device, probability, seed_1, fill_constant, res_2, test_config.fpu_add_input);
+            test_dropout_standalone(*mesh_device, probability, seed_1, fill_constant, res_2, test_config.fpu_add_input);
         bool unique = !std::equal(res_0.begin(), res_0.end(), res_2.begin());
         if (!unique) {
             log_error(

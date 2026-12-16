@@ -10,10 +10,10 @@
 #include <memory>
 #include <unordered_map>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder_impl.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -68,7 +68,7 @@ public:
     size_t get_base_l1_address(FabricTensixCoreType core_id) const;
 
     // Get NOC coordinates for ethernet channel (requires device)
-    std::pair<uint32_t, uint32_t> get_noc_xy(tt::tt_metal::IDevice* device, uint32_t eth_chan_id) const;
+    std::pair<uint32_t, uint32_t> get_noc_xy(tt::tt_metal::Device* device, uint32_t eth_chan_id) const;
 
     // Get channel base address for mux channel ID
     size_t get_channels_base_address(FabricTensixCoreType core_id, size_t tensix_channel_id) const;
@@ -142,7 +142,7 @@ public:
 
     // Get NOC coordinates for a (routing_plane_id, direction) pair on a device
     std::pair<uint32_t, uint32_t> get_noc_xy_for_direction(
-        tt::tt_metal::IDevice* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
+        tt::tt_metal::Device* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
 
     // UDM mode: Worker assignment info
     struct WorkerTensixInfo {
@@ -315,7 +315,7 @@ public:
     // Static builder method called from topology to construct a tensix builder
     static FabricTensixDatamoverBuilder build(
         const FabricContext& fabric_context,
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         tt::tt_fabric::FabricNodeId local_fabric_node_id,
         tt::tt_fabric::FabricNodeId remote_fabric_node_id,
@@ -329,7 +329,7 @@ public:
     // routing_plane_id specifies which routing plane (link index) this tensix builder belongs to
     static FabricTensixDatamoverBuilder build_for_missing_direction(
         const FabricContext& fabric_context,
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         tt::tt_fabric::FabricNodeId local_fabric_node_id,
         routing_plane_id_t routing_plane_id,

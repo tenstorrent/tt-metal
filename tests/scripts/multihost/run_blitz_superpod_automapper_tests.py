@@ -42,7 +42,7 @@ Examples:
   # Real superpod (16 physical hosts; tt-run launched from first host if not already on-cluster)
   python_env/bin/python3 tests/scripts/multihost/run_blitz_superpod_automapper_tests.py \\
       --hosts bh-glx-d03u02,bh-glx-d03u08,bh-glx-d04u02,... \\
-      --mesh-graph-descriptor models/demos/deepseek_v3_b1/scaleout_configs/blitz_decode_mesh_graph_descriptor_superpod.textproto \\
+      --mesh-graph-descriptor tests/tt_metal/tt_fabric/custom_mesh_descriptors/blitz_decode_mesh_graph_descriptor_superpod.textproto \\
       --tcp-interface cnx1
 
   # Real single pod (4 hosts; canonical only)

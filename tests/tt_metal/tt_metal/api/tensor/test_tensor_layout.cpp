@@ -19,7 +19,7 @@
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <gmock/gmock.h>
 #include <tt_metal/impl/tensor/spec/layout/tensor_layout_impl.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 #include <tt-metalium/vocabulary/node_coord.hpp>
 
 namespace tt::tt_metal {
@@ -186,7 +186,7 @@ TEST_P(TensorLayoutLegacyPaddingRoundtipTests, Tensor_LagacyPaddingRoundtrip) {
     const auto& params = GetParam();
     TensorLayout layout = tt::tt_metal::experimental::tensor_layout_from_padded_shape(
         DataType::BFLOAT16, Layout::ROW_MAJOR, DefaultMemoryConfig, params.shape, params.padded_shape);
-    EXPECT_EQ(layout.compute_padded_shape(params.shape), params.padded_shape);
+    EXPECT_EQ(layout.impl().compute_padded_shape(params.shape), params.padded_shape);
 
     ::test_utils::test_tensor_on_device(params.shape, layout);
 }
@@ -287,7 +287,7 @@ TEST_P(TensorLayoutRowMajorPaddedShapeAlignmentTests, FromPaddedShape_ComputesFu
     EXPECT_EQ(layout.get_alignment(), params.expected_alignment);
     EXPECT_EQ(layout.impl().compute_physical_shape(params.shape), params.expected_physical_shape);
     EXPECT_EQ(layout.impl().compute_strides(params.shape), params.expected_strides);
-    EXPECT_EQ(layout.compute_padded_shape(params.shape), params.padded_shape);
+    EXPECT_EQ(layout.impl().compute_padded_shape(params.shape), params.padded_shape);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -355,7 +355,7 @@ TEST_P(TensorLayoutTilePaddedAlignmentTests, Tensor_TilePaddedAlignmentRegressio
 
     // Roundtrip: compute_padded_shape on the logical shape must recover the
     // originally supplied legacy padded shape.
-    EXPECT_EQ(layout.compute_padded_shape(params.shape), params.padded_shape);
+    EXPECT_EQ(layout.impl().compute_padded_shape(params.shape), params.padded_shape);
 
     // End-to-end: allocating a device tensor with this spec and writing a
     // host buffer of `compute_packed_buffer_size_bytes` into it must succeed.
@@ -422,7 +422,7 @@ TEST_P(TensorLayoutTile2DInterleavedAlignmentTests, FromPaddedShape_TileAlignmen
 
     EXPECT_EQ(layout.get_alignment(), params.expected_alignment);
     // Padded shape roundtrip: alignment must still recover the supplied legacy padded shape.
-    EXPECT_EQ(layout.compute_padded_shape(params.shape), params.padded_shape);
+    EXPECT_EQ(layout.impl().compute_padded_shape(params.shape), params.padded_shape);
 }
 
 INSTANTIATE_TEST_SUITE_P(

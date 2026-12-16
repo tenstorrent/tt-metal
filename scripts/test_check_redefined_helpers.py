@@ -156,7 +156,6 @@ def test_canonical_headers_are_clean():
         "tt_metal/api/tt-metalium/data_formats/tile_constants.hpp",
         "tt_metal/hw/inc/api/tile_constants.h",
         "tt_metal/hw/inc/api/alignment.h",
-        "ttnn/cpp/ttnn/operations/core/program_cache_l1.hpp",
     ):
         with open(os.path.join(REPO, rel), encoding="utf-8") as handle:
             assert chk.find_violations(rel, handle.read()) == []

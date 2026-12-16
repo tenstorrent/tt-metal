@@ -6,8 +6,7 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt_stl/reflection.hpp>
 #include "llrt.hpp"
@@ -333,28 +332,6 @@ protected:
     MeshDevice2x4Fabric2DFixture() :
         MeshDeviceFixtureBase(
             Config{.mesh_shape = MeshShape{2, 4}, .num_cqs = 1, .fabric_config = tt_fabric::FabricConfig::FABRIC_2D}) {}
-};
-
-class MeshDevice1x4Fabric2DUDMFixture : public MeshDeviceFixtureBase {
-protected:
-    MeshDevice1x4Fabric2DUDMFixture() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{1, 4},
-            .num_cqs = 1,
-            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-            .fabric_tensix_config = tt_fabric::FabricTensixConfig::UDM,
-            .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED}) {}
-};
-
-class MeshDevice2x4Fabric2DUDMFixture : public MeshDeviceFixtureBase {
-protected:
-    MeshDevice2x4Fabric2DUDMFixture() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{2, 4},
-            .num_cqs = 1,
-            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-            .fabric_tensix_config = tt_fabric::FabricTensixConfig::UDM,
-            .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED}) {}
 };
 
 }  // namespace tt::tt_metal

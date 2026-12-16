@@ -14,8 +14,8 @@
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/chrono.h>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/indestructible.hpp>
@@ -98,7 +98,7 @@ static_assert(
         kernel_profiler::PROFILER_L1_BUFFER_SIZE,
     "the scratch must fit in a profiler ring");
 
-std::vector<Tile> plan_tiles(IDevice* device, ContextId context_id) {
+std::vector<Tile> plan_tiles(Device* device, ContextId context_id) {
     auto& mc = MetalContext::instance(context_id);
     auto& cluster = mc.get_cluster();
     const auto& hal = mc.hal();
@@ -198,7 +198,7 @@ KernelHandle create_tile_kernel(Program& program, HalProgrammableCoreType hal_ty
 
 // One chip's tiles, each running its tile kernel.
 struct Network {
-    IDevice* device = nullptr;
+    Device* device = nullptr;
     uint32_t chip = 0;
     std::vector<Tile> tiles;
     struct Kind {
@@ -212,7 +212,7 @@ struct Network {
 
 uint64_t table_of(const Tile& tile) { return tile.host_scratch + offsetof(kernel_profiler::TileSyncScratch, table); }
 
-Network launch_network(IDevice* device, ContextId context_id) {
+Network launch_network(Device* device, ContextId context_id) {
     auto& mc = MetalContext::instance(context_id);
     auto& cluster = mc.get_cluster();
     const auto& hal = mc.hal();

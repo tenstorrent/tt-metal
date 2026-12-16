@@ -18,7 +18,7 @@
 
 namespace tt::tt_metal {
 
-class IDevice;
+class Device;
 class MetalContext;
 class MetalEnvImpl;
 
@@ -129,7 +129,7 @@ private:
     AuxRegionAllocator aux_region_allocator_;
 };
 
-// The device's CQ backing. The device must be a single device, not a MeshDevice.
-CqBacking& cq_backing(IDevice& device);
+// The device's CQ backing.
+CqBacking& cq_backing(Device& device);
 
 }  // namespace tt::tt_metal

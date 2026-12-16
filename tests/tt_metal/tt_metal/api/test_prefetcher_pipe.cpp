@@ -26,15 +26,12 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 
-#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -45,6 +42,8 @@
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/program/dispatch.hpp"
+#include "impl/program/slow_dispatch.hpp"
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "mesh_dispatch_fixture.hpp"
 #include "tests/tt_metal/tt_metal/api/cross_node_dfb_test_utils.hpp"
@@ -328,18 +327,20 @@ Program& persistent_run_on_mesh_device(
     return workload_out.get_programs().at(device_range);
 }
 
-// Enqueue a blank kernel with a CB on `cores` and hand back its workload. While the workload is
+// Enqueue a blank kernel with a scratchpad on `cores` and hand back its workload. While the workload is
 // alive its Program keeps that program-local L1 placed, as an op held in the program cache does.
-distributed::MeshWorkload run_program_with_cb(
+distributed::MeshWorkload run_program_with_program_local_l1(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CoreRangeSet& cores) {
-    Program program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        blank_kernel_path,
-        cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    CreateCircularBuffer(
-        program, cores, CircularBufferConfig(2048, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, 2048));
+    m2::KernelSpec kernel = make_dm_kernel("blank", blank_kernel_path);
+    kernel.scratchpad_bindings.push_back(
+        m2::KernelSpec::ScratchpadBinding{.scratchpad_spec_name = m2::ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    m2::ProgramSpec spec{
+        .name = "program_local_l1",
+        .kernels = {kernel},
+        .scratchpads = {m2::ScratchpadSpec{.unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = 2048}},
+        .work_units = {work_unit("blank_wu", {"blank"}, cores)},
+    };
+    Program program(*mesh_device, spec);
     distributed::MeshWorkload workload;
     persistent_run_on_mesh_device(mesh_device, std::move(program), workload);
     return workload;
@@ -368,27 +369,28 @@ void expect_l1_buffer_placed_clear_of(
 
 // Overlap producer/consumer across two programs (cross-program shape). Prefer a single Program
 // when both ends can share one LaunchProgram — more reliable on RTL sim.
-// Slow dispatch: default Finish only tracks the last enqueue's cores; async SD merges the wait
-// set. Fast dispatch already runs the two programs back to back.
+// Fast dispatch already runs the two programs back to back. The slow-dispatch queue waits for a
+// workload's cores before it launches the next one, so there both programs are launched directly
+// and waited on together.
 void persistent_run_overlapping_programs(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, Program first_program, Program second_program) {
-    const bool fast_dispatch = MetalContext::instance().rtoptions().get_fast_dispatch();
-    if (!fast_dispatch) {
-        experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(mesh_device.get());
-    }
-    {
-        const auto device_range = persistent_unit_mesh_device_range();
-        distributed::MeshWorkload first_workload;
-        first_workload.add_program(device_range, std::move(first_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), first_workload, false);
-        distributed::MeshWorkload second_workload;
-        second_workload.add_program(device_range, std::move(second_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), second_workload, false);
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
         distributed::Finish(mesh_device->mesh_command_queue(0));
+        Device& device = *mesh_device->impl().get_devices()[0];
+        slow_dispatch::LaunchProgramAsync(device, first_program, /*force_slow_dispatch=*/false);
+        slow_dispatch::LaunchProgramAsync(device, second_program, /*force_slow_dispatch=*/false);
+        slow_dispatch::WaitProgramDone(device, first_program);
+        slow_dispatch::WaitProgramDone(device, second_program);
+        return;
     }
-    if (!fast_dispatch) {
-        experimental::DispatchContext::get().disable_asynchronous_slow_dispatch(mesh_device.get());
-    }
+    const auto device_range = persistent_unit_mesh_device_range();
+    distributed::MeshWorkload first_workload;
+    first_workload.add_program(device_range, std::move(first_program));
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), first_workload, false);
+    distributed::MeshWorkload second_workload;
+    second_workload.add_program(device_range, std::move(second_program));
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), second_workload, false);
+    distributed::Finish(mesh_device->mesh_command_queue(0));
 }
 
 // Run `num_pushes` entries of credit through the pipe with no payload, so both endpoints reach
@@ -1354,7 +1356,7 @@ TEST_F(PrefetcherPipeFixture, AllocatorSpaceTakesItsL1FromTheAllocator) {
         first_ring_address = space.buffer_address();
         first_config_address = space.config_address();
         EXPECT_EQ(space.config_address() % PREFETCHER_PIPE_CREDIT_BLOCK_ALIGN, 0u);
-        EXPECT_TRUE(mesh_device->allocator_impl()->persistent_l1().occupied_ranges().empty());
+        EXPECT_TRUE(mesh_device->impl().allocator_impl()->persistent_l1().occupied_ranges().empty());
 
         // The allocator places a later L1 buffer around the space.
         expect_l1_buffer_placed_clear_of(*mesh_device, space);
@@ -1370,17 +1372,14 @@ TEST_F(PrefetcherPipeFixture, AllocatorSpaceCanBeCreatedAfterProgramLocalL1) {
     if (const auto reason = insufficient_worker_grid_reason(3); !reason.empty()) {
         GTEST_SKIP() << reason;
     }
-    if (is_quasar()) {
-        GTEST_SKIP() << "Places its CB through the legacy host API";
-    }
     auto mesh_device = devices_[0];
     constexpr uint32_t entry_size = 256;
     constexpr uint32_t num_entries = 4;
     const CoreCoord sender(0, 0);
     const CoreRangeSet receivers(CoreRange({1, 0}, {2, 0}));
-    const distributed::MeshWorkload cached_workload = run_program_with_cb(mesh_device, receivers);
+    const distributed::MeshWorkload cached_workload = run_program_with_program_local_l1(mesh_device, receivers);
 
-    // The live program's CB seals the persistent arena on the receivers.
+    // The live program's scratchpad seals the persistent arena on the receivers.
     auto config = one_pipe_space_config(sender, receivers, entry_size * num_entries);
     config.l1_source = experimental::PrefetcherPipeL1Source::PersistentArena;
     EXPECT_THROW(experimental::CreatePrefetcherPipeSpace(mesh_device->mesh_command_queue(0), config), std::exception);
@@ -1521,8 +1520,8 @@ TEST_F(PrefetcherPipeFixture, ProgramSpec_AssignsDistinctSlotsPerAccessor) {
     EXPECT_EQ(per_core.at(CoreCoord(0, 0))[0].pipe_identity, pipe0.identity());
     EXPECT_EQ(per_core.at(CoreCoord(0, 1))[0].pipe_identity, pipe1.identity());
 
-    program.impl().compile(mesh_device.get());
-    program.impl().finalize_offsets(mesh_device.get());
+    program.impl().compile(&mesh_device->impl());
+    program.impl().finalize_offsets(*mesh_device->impl().reference_device());
 
     const auto& hal = MetalContext::instance().hal();
     const uint32_t index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
@@ -1567,8 +1566,8 @@ TEST_F(PrefetcherPipeFixture, ProgramRunArgs_AddressStableAcrossRebuild) {
 
     {
         Program program = make_sender_program(*mesh_device, pipe, {.entry_size = 256});
-        program.impl().compile(mesh_device.get());
-        program.impl().finalize_offsets(mesh_device.get());
+        program.impl().compile(&mesh_device->impl());
+        program.impl().finalize_offsets(*mesh_device->impl().reference_device());
     }
     {
         Program program = make_sender_program(*mesh_device, pipe, {.entry_size = 256});
@@ -3632,8 +3631,8 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CrossSubDevice_CoordinatedLivePeerN
 
     // Semaphores are allocated top-down before the PrefetcherPipe. The test-only
     // sender staging scratch is placed immediately above the persistent arena.
-    auto resized_sem = CreateGlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
-    auto go_sem = CreateGlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
+    auto resized_sem = GlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
+    auto go_sem = GlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
 
     auto pipe = make_pipe(mesh_device.get(), sender_core, receiver_cores, e1 * ring_depth_e1);
     distributed::Synchronize(*mesh_device, std::nullopt);
@@ -3681,8 +3680,8 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CrossSubDevice_ResizePadWaitsForRoo
         mesh_device->create_sub_device_manager({sender_sub_device, receiver_sub_device}, /*local_l1_size=*/0);
     mesh_device->load_sub_device_manager(sub_device_manager);
 
-    auto resized_sem = CreateGlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
-    auto go_sem = CreateGlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
+    auto resized_sem = GlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
+    auto go_sem = GlobalSemaphore(*mesh_device, sender_cores, /*initial_value=*/0);
 
     auto pipe = make_pipe(mesh_device.get(), sender_core, receiver_cores, e1 * ring_depth_e1);
     distributed::Synchronize(*mesh_device, std::nullopt);

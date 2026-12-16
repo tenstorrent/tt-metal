@@ -193,7 +193,6 @@ public:
     // batches it held back. The receiver must finish its clock map first, because those batches are placed through it.
     // Detaching the last receiver writes the file sinks.
     void detach_receiver(Receiver& receiver);
-    bool is_active() const;
 
     // The Tracy sink and the CSV writers rtoptions select; subsequent calls do nothing.
     void register_builtin_consumers(const tt::llrt::RunTimeOptions& rtoptions);

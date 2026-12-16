@@ -5,15 +5,16 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "noc_nonblocking_api.h"
 
 void kernel_main() {
     // Compile-time arguments
-    const uint32_t base_l1_src_address = get_compile_time_arg_val(0);
-    const uint32_t dst_pcie_lo = get_compile_time_arg_val(1);
-    const uint32_t dst_pcie_hi = get_compile_time_arg_val(2);
-    const uint32_t num_16b_writes = get_compile_time_arg_val(3);
-    const uint32_t pcie_xy_enc = get_compile_time_arg_val(4);
+    const uint32_t base_l1_src_address = get_arg(args::base_l1_src_address);
+    const uint32_t dst_pcie_lo = get_arg(args::dst_pcie_lo);
+    const uint32_t dst_pcie_hi = get_arg(args::dst_pcie_hi);
+    const uint32_t num_16b_writes = get_arg(args::num_16b_writes);
+    const uint32_t pcie_xy_enc = get_arg(args::pcie_xy_enc);
 
     // 64-bit PCIe destination address
     uint64_t dst_base = (static_cast<uint64_t>(dst_pcie_hi) << 32) | static_cast<uint64_t>(dst_pcie_lo);

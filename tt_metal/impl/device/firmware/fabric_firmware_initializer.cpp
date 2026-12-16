@@ -34,6 +34,7 @@
 #include "fabric/fabric_builder_context.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <llrt/llrt.hpp>
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal {
 
@@ -562,7 +563,7 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
         return nullptr;
     }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
-    fabric_program->impl().finalize_offsets(dev);
+    fabric_program->impl().finalize_offsets(*dev);
     return fabric_program;
 }
 

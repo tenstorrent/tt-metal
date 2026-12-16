@@ -125,14 +125,6 @@ struct MeshSocketRecord {
     peerIsHost @9 :Bool;
 }
 
-struct MeshWorkloadRuntimeEntry {
-    workloadId @0 :UInt64;
-    runtimeId @1 :UInt64;
-    operationName @2 :Text;
-    operationParameters @3 :Text;
-    traceId @4 :UInt32 = 0xFFFFFFFF;
-}
-
 # Build environment info for a specific device
 # Used to get correct firmware path for each device and build config,
 # enabling correct firmware path resolution without relying on relative
@@ -232,7 +224,6 @@ struct ChipBlocksByType {
 enum ConfigurationScope {
     environment @0;
     rtOptions @1;
-    ttnnConfig @2;
 }
 
 struct ConfigurationEntry {
@@ -280,21 +271,18 @@ interface Inspector {
     # Get mapping from metal device ID to unique ID for all devices
     getMetalDeviceIdMappings @6 () -> (mappings :List(MetalDeviceIdToUniqueId));
 
-    # Get runtime entries for mesh workloads
-    getMeshWorkloadRuntimeEntries @7 () -> (runtimeEntries :List(MeshWorkloadRuntimeEntry));
-
     # Chip -> block type -> list of logical (x,y). One entry per chip.
-    getBlocksByType @8 () -> (chips :List(ChipBlocksByType));
+    getBlocksByType @7 () -> (chips :List(ChipBlocksByType));
 
-    # Get configuration data (environment variables, runtime options, TTNN config)
-    getConfiguration @9 () -> (entries :List(ConfigurationEntry));
+    # Get configuration data (environment variables, runtime options)
+    getConfiguration @8 () -> (entries :List(ConfigurationEntry));
 
     # Get the host's SystemMesh shape (global + local).
-    getSystemMesh @10 () -> (systemMesh :SystemMeshData);
+    getSystemMesh @9 () -> (systemMesh :SystemMeshData);
 
     # Get MeshSockets created during this run (config buffer address + graph edges).
-    getSockets @11 () -> (sockets :List(MeshSocketRecord));
+    getSockets @10 () -> (sockets :List(MeshSocketRecord));
 
     # Get GlobalSemaphores currently alive.
-    getGlobalSemaphores @12 () -> (semaphores :List(GlobalSemaphoreRecord));
+    getGlobalSemaphores @11 () -> (semaphores :List(GlobalSemaphoreRecord));
 }

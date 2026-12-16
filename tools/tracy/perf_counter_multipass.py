@@ -124,14 +124,22 @@ def perf_counter_groups_to_bitfield(groups):
     return bits
 
 
+# Prints the arch of the first PCIe device (tt::ARCH prints as e.g. "wormhole_b0"). Reads PCI info only.
+_UMD_ARCH_PROBE = (
+    "import tt_umd; infos = tt_umd.PCIDevice.enumerate_devices_info(); "
+    "infos = list(infos.values()) if hasattr(infos, 'values') else list(infos); "
+    "print(str(infos[0].get_arch()))"
+)
+
+
 def detect_device_arch():
-    """Arch name in lower case from the environment or a ttnn child process; None if unknown. A child process on
-    purpose: a ttnn import here would hold the device until this capture process exits and block the workload."""
+    """Arch name in lower case from the environment or the PCI device info UMD reads in a child process; None if
+    unknown. A child process on purpose: the probe must not keep anything open while the workload runs."""
     declared = next((os.environ.get(v) for v in ARCH_ENV_VARS if os.environ.get(v)), None)
     if declared is None:
         try:
             probe = subprocess.run(
-                [sys.executable, "-c", "import ttnn; print(ttnn.get_arch_name())"],
+                [sys.executable, "-c", _UMD_ARCH_PROBE],
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -139,7 +147,7 @@ def detect_device_arch():
             )
             declared = probe.stdout.strip().splitlines()[-1]
         except (subprocess.SubprocessError, OSError, IndexError):
-            logger.debug("Failed to detect device arch via ttnn")
+            logger.debug("Failed to detect device arch via tt_umd")
     return declared.strip().lower() if declared is not None else None
 
 

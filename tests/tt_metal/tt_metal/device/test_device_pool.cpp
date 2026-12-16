@@ -6,11 +6,11 @@
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include "device/device_manager.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <vector>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "hostdevcommon/common_values.hpp"
 #include "context/metal_context.hpp"
 #include "impl/allocator/allocator.hpp"

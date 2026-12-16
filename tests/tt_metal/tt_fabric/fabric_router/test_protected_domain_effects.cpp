@@ -10,7 +10,7 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 #include "tt-metalium/discovery/cluster.hpp"
 #include "impl/context/metal_context.hpp"

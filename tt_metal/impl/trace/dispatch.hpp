@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <cstdint>
 #include <cstddef>
 #include <unordered_map>

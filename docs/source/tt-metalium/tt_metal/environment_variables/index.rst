@@ -22,7 +22,6 @@ TT_METAL_HOME
 
 - **Development:** Used by test scripts and build tools to locate repository files
 - **Documentation builds:** Referenced when checking spelling and building docs
-- **CMake builds:** Used as a fallback when building tt-train standalone
 
 TT_METAL_RUNTIME_ROOT
 ---------------------

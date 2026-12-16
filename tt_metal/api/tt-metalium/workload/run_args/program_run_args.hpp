@@ -221,13 +221,6 @@ ProgramRunArgs MergeProgramRunArgs(
     ProgramRunArgs base, std::span<const ProgramRunArgs> rest, ValidationMode validation = ValidationMode::FULL);
 // Invocation: auto full = MergeProgramRunArgs(std::move(base_run_args), {appended_run_args});
 
-// Helper function to merge two or more ProgramRunArgs objects into one.
-// Same as the ValidationMode overload, with skip_validation == true meaning ValidationMode::SKIP.
-[[deprecated(
-    "Use the MergeProgramRunArgs overload that takes a ValidationMode instead. This overload will be removed after "
-    "2026-12-17.")]]
-ProgramRunArgs MergeProgramRunArgs(ProgramRunArgs base, std::span<const ProgramRunArgs> rest, bool skip_validation);
-
 //-----------------------------------------------------
 // Helper function for per-node runtime argument values
 //-----------------------------------------------------

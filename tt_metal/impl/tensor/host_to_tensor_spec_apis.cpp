@@ -7,17 +7,16 @@
 #include <type_traits>
 
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
-#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "impl/tensor/distributed_tensor_apis.hpp"
+#include "impl/per_core_allocation/memory_config.hpp"
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 
 #include <tt_stl/span.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 #include "tensor_impl.hpp"
 
@@ -177,14 +176,6 @@ template <typename T>
 HostTensor to_tensor_spec(const HostTensor& tensor, const TensorSpec& dest_spec) {
     return host_tensor_to_tensor_spec_with_pad_value(tensor, dest_spec, T{0});
 }
-
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<float>(const HostTensor&, const TensorSpec&, float);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<bfloat16>(const HostTensor&, const TensorSpec&, bfloat16);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<int32_t>(const HostTensor&, const TensorSpec&, int32_t);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint32_t>(const HostTensor&, const TensorSpec&, uint32_t);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint16_t>(const HostTensor&, const TensorSpec&, uint16_t);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint8_t>(const HostTensor&, const TensorSpec&, uint8_t);
-template HostTensor host_tensor_to_tensor_spec_with_pad_value<int8_t>(const HostTensor&, const TensorSpec&, int8_t);
 
 template HostTensor to_tensor_spec<float>(const HostTensor&, const TensorSpec&);
 template HostTensor to_tensor_spec<bfloat16>(const HostTensor&, const TensorSpec&);

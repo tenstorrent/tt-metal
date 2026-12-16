@@ -7,7 +7,6 @@
 #include "context/metal_env_accessor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <common/TracyTTDeviceData.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include "llrt/core_descriptor.hpp"
 #include "llrt/hal.hpp"
@@ -15,7 +14,7 @@
 #include "impl/threading/thread_pool.hpp"
 #include "internal/profiler/event_metadata.hpp"
 #include "distributed/fd_mesh_command_queue.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 #include <stack>
@@ -501,31 +500,8 @@ std::vector<std::reference_wrapper<const tracy::TTDeviceMarker>> getSortedDevice
     return device_markers_vec;
 }
 
-std::set<experimental::ProgramAnalysisData> translateProgramsPerfResults(
-    const ProgramsPerfResults& programs_perf_results) {
-    ZoneScoped;
-
-    std::set<experimental::ProgramAnalysisData> programs_analyses_data;
-    for (const auto& [program_execution_uid, program_perf_results] :
-         programs_perf_results.program_execution_uid_to_perf_results) {
-        experimental::ProgramAnalysisData program_analysis_data;
-        program_analysis_data.program_execution_uid = program_execution_uid;
-        TT_ASSERT(
-            program_perf_results.analysis_results.size() == programs_perf_results.analysis_results_configs.size());
-        for (uint32_t i = 0; i < program_perf_results.analysis_results.size(); ++i) {
-            const AnalysisResultsConfig results_config = programs_perf_results.analysis_results_configs[i];
-            program_analysis_data.program_analyses_results[results_config.analysis_name] =
-                program_perf_results.analysis_results[i];
-        }
-        program_analysis_data.core_count = program_perf_results.program_meta_data.num_fw_cores;
-        program_analysis_data.num_available_cores = program_perf_results.program_meta_data.num_available_worker_cores;
-        programs_analyses_data.insert(program_analysis_data);
-    }
-    return programs_analyses_data;
-}
-
 bool doAllDispatchCoresComeAfterNonDispatchCores(
-    MetalContext& metal_ctx, const IDevice* device, const std::vector<CoreCoord>& virtual_cores) {
+    MetalContext& metal_ctx, const Device* device, const std::vector<CoreCoord>& virtual_cores) {
     const auto& dispatch_core_config = metal_ctx.get_dispatch_core_config();
     auto& env = MetalEnvAccessor(metal_ctx.get_env()).impl();
     const std::vector<CoreCoord> logical_dispatch_cores =
@@ -661,12 +637,12 @@ bool compareCoalescedMarkersByCoreAndTimestamp(
 }
 
 auto coalesceFabricEvents(
-    std::unordered_map<experimental::ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>>&
+    std::unordered_map<ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>>&
         timestamped_datapoints_by_op,
     MetalEnvImpl& env,
     ChipId device_id) {
     std::unordered_map<
-        experimental::ProgramExecutionUID,
+        ProgramExecutionUID,
         std::vector<std::variant<FabricEventMarkers, tracy::TTDeviceMarker>>>
         coalesced_events_by_op;
     using EMD = KernelProfilerNocEventMetadata;
@@ -805,7 +781,7 @@ auto coalesceFabricEvents(
     return coalesced_events_by_op;
 }
 
-std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> convertNocTracePacketsToJson(
+std::unordered_map<ProgramExecutionUID, nlohmann::json::array_t> convertNocTracePacketsToJson(
     const std::map<CoreCoord, std::map<tracy::RiscType, std::set<tracy::TTDeviceMarker>>>&
         device_markers_per_core_risc_map,
     MetalEnvImpl& env,
@@ -814,18 +790,18 @@ std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> c
     double device_sync_freq_scale,
     int64_t device_sync_shift) {
     if (!env.get_rtoptions().get_profiler_noc_events_enabled()) {
-        return std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t>();
+        return std::unordered_map<ProgramExecutionUID, nlohmann::json::array_t>();
     }
 
     using EMD = KernelProfilerNocEventMetadata;
-    std::unordered_map<experimental::ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>>
+    std::unordered_map<ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>>
         timestamped_datapoints_by_op;
-    std::unordered_map<experimental::ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>> zones_by_op;
+    std::unordered_map<ProgramExecutionUID, std::vector<tracy::TTDeviceMarker>> zones_by_op;
     // Separate out zones and noc events, and group by runtime id
     for (const auto& [core, risc_map] : device_markers_per_core_risc_map) {
         for (const auto& [risc, device_markers] : risc_map) {
             for (const tracy::TTDeviceMarker& marker : device_markers) {
-                experimental::ProgramExecutionUID program_execution_uid(
+                ProgramExecutionUID program_execution_uid(
                     marker.runtime_host_id, marker.trace_id, marker.trace_id_counter);
                 if (isMarkerAZoneEndpoint(marker)) {
                     if (marker.marker_name != "SYNC-ZONE-SENDER" && marker.marker_name != "SYNC-ZONE-RECEIVER" &&
@@ -856,7 +832,7 @@ std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> c
 
     // Group fabric event markers into a single struct to process later
     std::unordered_map<
-        experimental::ProgramExecutionUID,
+        ProgramExecutionUID,
         std::vector<std::variant<FabricEventMarkers, tracy::TTDeviceMarker>>>
         coalesced_events_by_op = coalesceFabricEvents(timestamped_datapoints_by_op, env, device_id);
 
@@ -871,7 +847,7 @@ std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> c
     }
 
     // Convert to json
-    std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> json_events_by_op;
+    std::unordered_map<ProgramExecutionUID, nlohmann::json::array_t> json_events_by_op;
     for (auto& [program_execution_uid, markers] : coalesced_events_by_op) {
         for (auto& marker_it : markers) {
             if (std::holds_alternative<tracy::TTDeviceMarker>(marker_it)) {
@@ -1148,7 +1124,7 @@ std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> c
 }
 
 void dumpJsonNocTraces(
-    const std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t>& noc_trace_data,
+    const std::unordered_map<ProgramExecutionUID, nlohmann::json::array_t>& noc_trace_data,
     ChipId device_id,
     const std::filesystem::path& output_dir) {
     // create output directory if it does not exist
@@ -1262,14 +1238,14 @@ void dumpDeviceResultsToCSV(
     log_file_ofs.close();
 }
 
-bool isGalaxyMMIODevice(const Cluster& cluster, distributed::MeshDevice* mesh_device, IDevice* device) {
+bool isGalaxyMMIODevice(const Cluster& cluster, distributed::MeshDevice* mesh_device, Device* device) {
     if (mesh_device) {
         return false;
     }
     return cluster.is_galaxy_cluster() && device->is_mmio_capable();
 }
 
-bool useFastDispatch(MetalContext& ctx, distributed::MeshDevice* mesh_device, IDevice* device) {
+bool useFastDispatch(MetalContext& ctx, distributed::MeshDevice* mesh_device, Device* device) {
     auto& env = MetalEnvAccessor(ctx.get_env()).impl();
     return env.get_rtoptions().get_fast_dispatch() && ctx.device_manager()->is_dispatch_firmware_active() &&
            !isGalaxyMMIODevice(env.get_cluster(), mesh_device, device);
@@ -1278,7 +1254,7 @@ bool useFastDispatch(MetalContext& ctx, distributed::MeshDevice* mesh_device, ID
 void writeToCoreControlBuffer(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const std::vector<uint32_t>& data,
     bool force_slow_dispatch) {
@@ -1308,7 +1284,7 @@ void writeToCoreControlBuffer(
 }
 
 void DeviceProfiler::issueFastDispatchReadFromProfilerBuffer(
-    distributed::MeshDevice* mesh_device, IDevice* device, uint8_t active_dram_buffer_index) {
+    distributed::MeshDevice* mesh_device, Device* device, uint8_t active_dram_buffer_index) {
     ZoneScoped;
     TT_ASSERT(ctx_.device_manager()->is_dispatch_firmware_active());
     const DeviceAddr profiler_addr = getProfilerDramBufferAddress(active_dram_buffer_index);
@@ -1334,7 +1310,7 @@ void DeviceProfiler::issueFastDispatchReadFromProfilerBuffer(
     }
 }
 
-void DeviceProfiler::issueSlowDispatchReadFromProfilerBuffer(IDevice* device, uint8_t active_dram_buffer_index) {
+void DeviceProfiler::issueSlowDispatchReadFromProfilerBuffer(Device* device, uint8_t active_dram_buffer_index) {
     ZoneScoped;
     const DeviceAddr profiler_addr = getProfilerDramBufferAddress(active_dram_buffer_index);
     const uint32_t bank_size_bytes = getProfileBufferBankSizeBytes();
@@ -1379,7 +1355,7 @@ void DeviceProfiler::issueFastDispatchReadFromL1DataBuffer(
 
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void DeviceProfiler::issueSlowDispatchReadFromL1DataBuffer(
-    IDevice* /*device*/, const CoreCoord& worker_core, std::vector<uint32_t>& core_l1_data_buffer) {
+    Device* /*device*/, const CoreCoord& worker_core, std::vector<uint32_t>& core_l1_data_buffer) {
     ZoneScoped;
 
     const Hal& hal = env_.get_hal();
@@ -1397,7 +1373,7 @@ void DeviceProfiler::issueSlowDispatchReadFromL1DataBuffer(
 
 void DeviceProfiler::readL1DataBufferForCore(
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     std::vector<uint32_t>& core_l1_data_buffer,
     bool force_slow_dispatch) {
@@ -1411,7 +1387,7 @@ void DeviceProfiler::readL1DataBufferForCore(
 
 void DeviceProfiler::readL1DataBuffers(
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     bool force_slow_dispatch) {
     ZoneScoped;
@@ -1423,7 +1399,7 @@ void DeviceProfiler::readL1DataBuffers(
 }
 
 void DeviceProfiler::readControlBufferForCore(
-    distributed::MeshDevice* mesh_device, IDevice* device, const CoreCoord& virtual_core, bool force_slow_dispatch) {
+    distributed::MeshDevice* mesh_device, Device* device, const CoreCoord& virtual_core, bool force_slow_dispatch) {
     ZoneScoped;
     const auto& hal = env_.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env_, device_id, virtual_core);
@@ -1454,7 +1430,7 @@ void DeviceProfiler::readControlBufferForCore(
 
 void DeviceProfiler::readControlBuffers(
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     bool force_slow_dispatch) {
     ZoneScoped;
@@ -1465,7 +1441,7 @@ void DeviceProfiler::readControlBuffers(
 
 void DeviceProfiler::resetControlBuffers(
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     bool force_slow_dispatch) {
     ZoneScoped;
@@ -1502,7 +1478,7 @@ void DeviceProfiler::resetControlBuffers(
 }
 
 void DeviceProfiler::readProfilerBuffer(
-    distributed::MeshDevice* mesh_device, IDevice* device, uint8_t active_dram_buffer_index, bool force_slow_dispatch) {
+    distributed::MeshDevice* mesh_device, Device* device, uint8_t active_dram_buffer_index, bool force_slow_dispatch) {
     ZoneScoped;
     if (useFastDispatch(ctx_, mesh_device, device) && !force_slow_dispatch) {
         issueFastDispatchReadFromProfilerBuffer(mesh_device, device, active_dram_buffer_index);
@@ -1529,7 +1505,7 @@ void DeviceProfiler::addRuntimeIdToTrace(uint32_t trace_id, uint32_t runtime_id)
 }
 
 void DeviceProfiler::readRiscProfilerResults(
-    IDevice* device,
+    Device* device,
     const CoreCoord& worker_core,
     const ProfilerDataBufferSource data_source,
     const std::optional<ProfilerOptionalMetadata>& metadata,
@@ -2407,7 +2383,7 @@ DeviceAddr DeviceProfiler::getProfilerDramBufferAddress(uint8_t active_dram_buff
 
 bool DeviceProfiler::isLastFDReadDone() const { return this->is_last_fd_read_done; }
 
-DeviceProfiler::DeviceProfiler(const IDevice* device, const bool new_logs [[maybe_unused]]) :
+DeviceProfiler::DeviceProfiler(const Device* device, const bool new_logs [[maybe_unused]]) :
     device_arch(device->arch()),
     device_id(device->id()),
     ctx_(MetalContext::instance(extract_context_id(device))),
@@ -2433,8 +2409,6 @@ DeviceProfiler::DeviceProfiler(const IDevice* device, const bool new_logs [[mayb
         std::filesystem::path device_perf_report_path = this->device_logs_output_dir / PROFILER_DEVICE_PERF_REPORT_NAME;
         tt::filesystem::safe_remove(device_perf_report_path);
     }
-
-    ctx_.profiler_state_manager()->device_programs_perf_analyses_map[this->device_id] = {};
 
     const std::string noc_events_report_path = env_.get_rtoptions().get_profiler_noc_events_report_path();
     if (!noc_events_report_path.empty()) {
@@ -2466,10 +2440,6 @@ void DeviceProfiler::generateAnalysesForDeviceMarkers(
 
     const ProgramsPerfResults programs_perf_results =
         generatePerfResultsForPrograms(ctx_, analysis_configs, device_markers, *this->thread_pool);
-
-    std::vector<std::set<experimental::ProgramAnalysisData>>& device_programs_perf_analyses =
-        ctx_.profiler_state_manager()->device_programs_perf_analyses_map.at(this->device_id);
-    device_programs_perf_analyses.push_back(translateProgramsPerfResults(programs_perf_results));
 
     writeProgramsPerfResultsToCSV(
         ctx_, programs_perf_results, this->device_logs_output_dir / PROFILER_DEVICE_PERF_REPORT_NAME);
@@ -2553,7 +2523,7 @@ void DeviceProfiler::setOutputDir(const std::string& new_output_dir) {
 
 void DeviceProfiler::readResults(
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     const ProfilerReadState state,
     const ProfilerDataBufferSource data_source,
@@ -2602,7 +2572,7 @@ void DeviceProfiler::readResults(
 }
 
 void DeviceProfiler::processResults(
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     const ProfilerReadState state,
     const ProfilerDataBufferSource data_source,
@@ -2649,7 +2619,7 @@ void DeviceProfiler::writeDeviceResultsToFiles() const {
         log_warning(
             tt::LogAlways, "Profiler NoC events are enabled; this can add 1-15% cycle overhead to typical operations!");
         FabricRoutingLookup routing_lookup(env_.get_cluster());
-        std::unordered_map<experimental::ProgramExecutionUID, nlohmann::json::array_t> noc_trace_data =
+        std::unordered_map<ProgramExecutionUID, nlohmann::json::array_t> noc_trace_data =
             convertNocTracePacketsToJson(
                 device_markers_per_core_risc_map, env_, device_id, routing_lookup, freq_scale, shift);
 
@@ -2895,7 +2865,7 @@ void DeviceProfiler::destroyTracyContexts() {
 }
 
 bool DeviceProfiler::pollDebugDumpResults(
-    IDevice* device, const std::vector<CoreCoord>& virtual_cores, bool is_final_poll) {
+    Device* device, const std::vector<CoreCoord>& virtual_cores, bool is_final_poll) {
 #if defined(TRACY_ENABLE)
     ZoneScoped;
     if (!getDeviceProfilerState(env_)) {

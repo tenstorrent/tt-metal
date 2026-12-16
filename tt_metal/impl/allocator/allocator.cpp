@@ -4,10 +4,9 @@
 
 #include <memory>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/experimental/allocator.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include "impl/range_lockstep_allocation/buffer.hpp"
 #include "allocator_state.hpp"
-#include <tt-metalium/experimental/allocation_context.hpp>
+#include "impl/allocator/allocation_context.hpp"
 #include "allocator_types.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include "impl/buffers/buffer_impl.hpp"
@@ -198,7 +197,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             // gather their occupied ranges and keep the lockstep address clear of them.
             //
             // By default that means every bank, since an op may reach the buffer on a core outside
-            // its own shard grid; experimental/range_lockstep_allocation/buffer.hpp covers when a
+            // its own shard grid; impl/range_lockstep_allocation/buffer.hpp covers when a
             // buffer may instead be scanned against just the cores it occupies.
             //
             // Either way the scan spans devices: a mesh buffer holds the same address on all of them.
@@ -445,18 +444,6 @@ DeviceAddr AllocatorImpl::get_bank_size(const BufferType& buffer_type) const {
     return 0;
 }
 
-// Reject reserved, misaligned and out-of-range SRAM before constructing addressed buffers.
-void AllocatorImpl::validate_l1_range(DeviceAddr address, DeviceAddr size, BufferType buffer_type) const {
-    TT_FATAL(
-        buffer_type == BufferType::L1 || buffer_type == BufferType::L1_SMALL,
-        "SRAM range validation requires an L1 buffer type");
-    const DeviceAddr base =
-        buffer_type == BufferType::L1 ? config_->l1_unreserved_base : config_->worker_l1_size - config_->l1_small_size;
-    const DeviceAddr end = base + get_bank_size(buffer_type);
-    TT_FATAL(address % config_->l1_alignment == 0, "SRAM address must be aligned");
-    TT_FATAL(address >= base && address <= end && size <= end - address, "SRAM range is outside allocatable L1");
-}
-
 uint32_t AllocatorImpl::get_dram_channel_from_bank_id(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     TT_ASSERT(bank_id_to_dram_channel_.contains(bank_id));
@@ -554,19 +541,6 @@ Statistics AllocatorImpl::get_statistics(const BufferType& buffer_type) const {
         }
     }
     return stats;
-}
-
-MemoryBlockTable AllocatorImpl::get_memory_block_table(const BufferType& buffer_type) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->get_memory_block_table();
-        case BufferType::L1: return l1_manager_->get_memory_block_table();
-        case BufferType::L1_SMALL: return l1_small_manager_->get_memory_block_table();
-        case BufferType::TRACE: return trace_buffer_manager_->get_memory_block_table();
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
 }
 
 void AllocatorImpl::dump_memory_blocks(const BufferType& buffer_type, std::ostream& out) const {
@@ -808,15 +782,3 @@ Statistics Allocator::get_statistics(const BufferType& buffer_type) const { retu
 size_t Allocator::get_worker_l1_size() const { return impl_->get_worker_l1_size(); }
 
 }  // namespace tt::tt_metal
-
-namespace tt::tt_metal::experimental {
-
-void synchronize_allocator_state(Allocator* target, const std::vector<Allocator*>& sources) {
-    AllocatorState merged_state;
-    for (auto* source : sources) {
-        merged_state.merge(source->impl().extract_state());
-    }
-    target->impl().override_state(merged_state);
-}
-
-}  // namespace tt::tt_metal::experimental

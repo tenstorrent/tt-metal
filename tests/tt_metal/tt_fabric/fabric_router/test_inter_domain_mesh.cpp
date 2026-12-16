@@ -9,7 +9,7 @@
 #include <string>
 
 #include <fmt/format.h>
-#include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
+#include "tt_metal/fabric/mesh_graph_descriptor.hpp"
 
 #include "tt_metal/fabric/inter_domain_mesh.hpp"
 

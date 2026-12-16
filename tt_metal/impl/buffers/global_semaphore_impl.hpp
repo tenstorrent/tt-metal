@@ -31,15 +31,6 @@ public:
         std::optional<uint32_t> initial_value,
         BufferType buffer_type);
 
-    // Dedicated constructor for creating a global semaphore **without allocation**.
-    // The instantiation of GlobalSemphore will be emplaced onto the address specified.
-    GlobalSemaphoreImpl(
-        distributed::MeshCommandQueue& mesh_cq,
-        CoreRangeSet cores,
-        std::optional<uint32_t> initial_value,
-        BufferType buffer_type,
-        uint64_t address);
-
     // Copy/move semantics
     GlobalSemaphoreImpl(const GlobalSemaphoreImpl&) = default;
     GlobalSemaphoreImpl& operator=(const GlobalSemaphoreImpl&) = default;
@@ -62,7 +53,6 @@ private:
     void setup_buffer(
         std::optional<uint32_t> initial_value,
         BufferType buffer_type,
-        std::optional<uint64_t> address,
         distributed::MeshCommandQueue& mesh_cq);
 
     std::shared_ptr<distributed::MeshBuffer> buffer_;

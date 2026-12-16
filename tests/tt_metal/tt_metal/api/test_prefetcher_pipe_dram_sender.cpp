@@ -6,15 +6,12 @@
 // remote dataflow buffer that ordinary worker cores consume through the device PrefetcherPipe
 // class.
 //
-// These tests exercise the plumbing the Tensor prefetcher's PrefetcherPipe delivery path is built
-// on, without involving the prefetcher itself:
+// These tests exercise the host side of the plumbing the Tensor prefetcher's PrefetcherPipe delivery
+// path is built on, without involving the prefetcher itself:
 //   * the host stamping a real PrefetcherPipe sender config page into DRISC L1,
-//   * credits crossing L1 address spaces in both directions (sender credit -> worker L1,
-//     receiver ack -> DRISC L1),
-//   * the sender keeping each receiver's write cursor in that receiver's SENT credit slot in the
-//     config page, so the cursor survives across programs,
 //   * per-sender DRISC L1 placement: a pipe reserves its config page on its own sender core, so a
-//     whole set of pipes costs the small DRISC zone one offset.
+//     whole set of pipes costs the small DRISC zone one offset,
+//   * carving, re-carving and binding pipe sets.
 
 #include <gtest/gtest.h>
 
@@ -29,12 +26,10 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -52,6 +47,7 @@
 #include "impl/kernels/kernel.hpp"  // DramConfig
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal {
 
@@ -59,7 +55,6 @@ class PrefetcherPipeDramSenderFixture : public DramSenderFixture {};
 
 namespace {
 
-constexpr const char* kSenderKernel = "tests/tt_metal/tt_metal/test_kernels/misc/prefetcher_pipe_dram_smoke_sender.cpp";
 constexpr const char* kReceiverKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/prefetcher_pipe_receiver.cpp";
 
 constexpr uint32_t kEntrySize = 256;  // multiple of L1_ALIGNMENT (16 on Blackhole)
@@ -112,211 +107,6 @@ PipeSet make_pipe_set(
     return set;
 }
 
-// Distinct bytes per (receiver, entry, word) so a mis-addressed write shows up as the wrong
-// receiver's or wrong slot's data rather than as a hang.
-uint32_t pattern_word(uint32_t receiver, uint32_t entry, uint32_t word) {
-    return 0xD0FB0000u | (receiver << 12) | (entry << 8) | (word & 0xFFu);
-}
-
-// Where the host parks the sender's payload pattern in DRISC L1: above the arena's fixed zone, in
-// the region the arena reports as free for a co-resident DRISC kernel.
-DeviceAddr drisc_pattern_base(distributed::MeshDevice& mesh_device) {
-    return mesh_device.impl().drisc_l1_arena().kernel_working_region_base();
-}
-
-uint64_t drisc_noc_addr(distributed::MeshDevice& mesh_device, DeviceAddr local_addr) {
-    return mesh_device.impl().metal_env().get_hal().get_l1_noc_offset(HalProgrammableCoreType::DRAM) + local_addr;
-}
-
-tt_cxy_pair drisc_cxy(distributed::MeshDevice& mesh_device, const CoreCoord& sender_logical) {
-    auto* device = mesh_device.impl().get_devices().at(0);
-    return tt_cxy_pair(device->id(), device->virtual_core_from_logical_core(sender_logical, CoreType::DRAM));
-}
-
-void write_drisc_l1(
-    distributed::MeshDevice& mesh_device,
-    const CoreCoord& sender_logical,
-    DeviceAddr local_addr,
-    const std::vector<uint32_t>& words) {
-    mesh_device.impl().metal_env().get_cluster().write_core(
-        words.data(),
-        words.size() * sizeof(uint32_t),
-        drisc_cxy(mesh_device, sender_logical),
-        drisc_noc_addr(mesh_device, local_addr));
-}
-
-std::vector<uint32_t> read_drisc_l1(
-    distributed::MeshDevice& mesh_device, const CoreCoord& sender_logical, DeviceAddr local_addr, uint32_t num_words) {
-    std::vector<uint32_t> out(num_words, 0);
-    mesh_device.impl().metal_env().get_cluster().read_core(
-        out.data(),
-        num_words * sizeof(uint32_t),
-        drisc_cxy(mesh_device, sender_logical),
-        drisc_noc_addr(mesh_device, local_addr));
-    return out;
-}
-
-// Preload the payload the sender pushes: receiver r's entry i at
-// pattern_base + (r * num_entries + i) * entry_size, matching the smoke kernel's addressing.
-// `entry_label` distinguishes successive programs' batches in the pattern bytes.
-void preload_pattern(
-    distributed::MeshDevice& mesh_device,
-    const CoreCoord& sender_logical,
-    uint32_t num_entries,
-    uint32_t num_receivers,
-    uint32_t entry_label,
-    uint32_t entry_size = kEntrySize) {
-    const uint32_t words_per_entry = entry_size / sizeof(uint32_t);
-    std::vector<uint32_t> pattern(static_cast<size_t>(num_receivers) * num_entries * words_per_entry, 0);
-    for (uint32_t r = 0; r < num_receivers; ++r) {
-        for (uint32_t i = 0; i < num_entries; ++i) {
-            for (uint32_t w = 0; w < words_per_entry; ++w) {
-                pattern[(r * num_entries + i) * words_per_entry + w] = pattern_word(r, entry_label + i, w);
-            }
-        }
-    }
-    write_drisc_l1(mesh_device, sender_logical, drisc_pattern_base(mesh_device), pattern);
-}
-
-// One push/pop cycle. The DRISC senders first fill at most one ring, then the worker receiver
-// Program drains it. Receivers get their generated pipe slots through ProgramSpec/ProgramRunArgs;
-// DRAM cores remain a legacy-program detail because Metal 2.0 WorkUnits target worker nodes.
-//
-// num_entries must fit the ring so a sender can publish its whole batch even if its receivers
-// start late.
-void run_push_and_pop(
-    distributed::MeshDevice& mesh_device, PipeSet& set, uint32_t num_entries, uint32_t entry_size = kEntrySize) {
-    std::vector<experimental::PrefetcherPipeParamName> pipe_names;
-    std::vector<experimental::PrefetcherPipeParameter> pipe_parameters;
-    ProgramRunArgs run_args;
-    for (size_t s = 0; s < set.pipes.size(); ++s) {
-        experimental::PrefetcherPipeParamName name{fmt::format("pipe_{}", s)};
-        pipe_names.push_back(name);
-        pipe_parameters.push_back(experimental::PrefetcherPipeParameter{
-            .unique_id = name,
-            .receivers = set.pipes[s].receiver_cores(),
-            .ring_size = set.pipes[s].ring_size(),
-            .entry_size = entry_size});
-        run_args.advanced_options.prefetcher_pipe_args.emplace(
-            name, experimental::PrefetcherPipeArgument{set.pipes[s]});
-    }
-    KernelSpec receiver{.unique_id = KernelSpecName{"receiver"}, .source = std::filesystem::path{kReceiverKernel}};
-    receiver.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = pipe_names, .accessor_name = "in"}};
-    receiver.compile_time_args = {{"num_entries", num_entries}};
-    receiver.hw_config = DataMovementHardwareConfig{
-        .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
-            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}};
-    ProgramSpec spec{
-        .name = "dram_sender_pipe_receiver",
-        .kernels = {std::move(receiver)},
-        .work_units =
-            {{.name = "receiver_wu",
-              .kernels = {KernelSpecName{"receiver"}},
-              .target_nodes = experimental::GetPrefetcherPipeReceiverCores(set.pipe_refs())}},
-        .advanced_options = {.prefetcher_pipe_parameters = std::move(pipe_parameters)}};
-    Program receiver_program(mesh_device, spec);
-    receiver_program.set_program_run_args(run_args);
-
-    const uint32_t pattern_base = static_cast<uint32_t>(drisc_pattern_base(mesh_device));
-    Program sender_program = CreateProgram(mesh_device);
-    for (size_t s = 0; s < set.pipes.size(); ++s) {
-        experimental::PrefetcherPipe& pipe = set.pipes[s];
-        const auto config_page_addr = static_cast<uint32_t>(experimental::sender_state_drisc_l1_base(pipe));
-        CreateKernel(
-            sender_program,
-            kSenderKernel,
-            set.mapping[s].first,
-            DramConfig{.noc = NOC::NOC_0, .compile_args = {config_page_addr, num_entries, pattern_base, entry_size}});
-    }
-
-    // The sender consumes receiver credits after the first entry, while the receiver waits for
-    // sender data. Queue both programs before waiting so those two sides can make progress
-    // concurrently under slow dispatch.
-    experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(&mesh_device);
-    {
-        distributed::MeshWorkload sender_workload;
-        sender_workload.add_program(distributed::MeshCoordinateRange({0, 0}, {0, 0}), std::move(sender_program));
-        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), sender_workload, /*blocking=*/false);
-
-        distributed::MeshWorkload receiver_workload;
-        receiver_workload.add_program(distributed::MeshCoordinateRange({0, 0}, {0, 0}), std::move(receiver_program));
-        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), receiver_workload, /*blocking=*/false);
-        distributed::Finish(mesh_device.mesh_command_queue(0));
-    }
-    experimental::DispatchContext::get().disable_asynchronous_slow_dispatch(&mesh_device);
-}
-
-// Read one entry-sized slot out of a receiver's ring.
-std::vector<uint32_t> read_ring_slot(
-    distributed::MeshDevice& mesh_device,
-    experimental::PrefetcherPipe& pipe,
-    const CoreCoord& receiver_logical,
-    uint32_t slot,
-    uint32_t entry_size) {
-    std::vector<uint32_t> out;
-    detail::ReadFromDeviceL1(
-        mesh_device.impl().get_devices().at(0),
-        receiver_logical,
-        pipe.buffer_address() + slot * entry_size,
-        entry_size,
-        out,
-        CoreType::WORKER);
-    return out;
-}
-
-void expect_ring_slot(
-    distributed::MeshDevice& mesh_device,
-    experimental::PrefetcherPipe& pipe,
-    const CoreCoord& receiver_logical,
-    uint32_t slot,
-    uint32_t receiver_label,
-    uint32_t entry_label,
-    uint32_t entry_size = kEntrySize) {
-    const auto got = read_ring_slot(mesh_device, pipe, receiver_logical, slot, entry_size);
-    ASSERT_EQ(got.size(), entry_size / sizeof(uint32_t));
-    for (uint32_t w = 0; w < got.size(); ++w) {
-        const uint32_t expected = pattern_word(receiver_label, entry_label, w);
-        ASSERT_EQ(got[w], expected) << "receiver " << receiver_logical.str() << " ring slot " << slot << " word " << w
-                                    << ": expected 0x" << std::hex << expected << ", got 0x" << got[w] << std::dec;
-    }
-}
-
-// Every receiver acked everything its sender published, read back from that sender's DRISC-L1
-// credit blocks. The page header words name both block bases, and within a block a receiver's slot
-// is one L1_ALIGNMENT -- a DRAM-sender pipe reserves one credit lane per receiver.
-void expect_credits_drained(distributed::MeshDevice& mesh_device, PipeSet& set, uint32_t expected_units_per_receiver) {
-    const uint32_t l1_alignment = mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
-    const uint32_t stride_words = l1_alignment / sizeof(uint32_t);
-
-    for (size_t s = 0; s < set.pipes.size(); ++s) {
-        const auto& [sender_logical, receivers] = set.mapping[s];
-        const uint32_t num_receivers = receivers.num_cores();
-        const DeviceAddr page_base = experimental::sender_state_drisc_l1_base(set.pipes[s]);
-        const auto header = read_drisc_l1(mesh_device, sender_logical, page_base, PREFETCHER_PIPE_CONFIG_HEADER_WORDS);
-        const auto read_block = [&](uint32_t base_word) {
-            return read_drisc_l1(
-                mesh_device, sender_logical, page_base + header[base_word], num_receivers * stride_words);
-        };
-        const auto sent_block = read_block(PREFETCHER_PIPE_CFG_PAGES_SENT_OFFSET);
-        const auto acked_block = read_block(PREFETCHER_PIPE_CFG_PAGES_ACKED_OFFSET);
-        for (uint32_t r = 0; r < num_receivers; ++r) {
-            const uint32_t sent = sent_block[r * stride_words];
-            const uint32_t acked = acked_block[r * stride_words];
-            EXPECT_EQ(sent, expected_units_per_receiver)
-                << "sender " << sender_logical.str() << " receiver " << r << " published " << sent << " credit units";
-            EXPECT_EQ(sent, acked) << "sender " << sender_logical.str() << " receiver " << r
-                                   << " left credits outstanding (sent=" << sent << ", acked=" << acked << ")";
-        }
-    }
-}
-
-// Credit is counted in L1_ALIGNMENT-byte units, so a run's expected credit is the bytes it moved --
-// payload plus any pad the sender published to snap onto a new entry grid.
-uint32_t credit_units(distributed::MeshDevice& mesh_device, uint32_t bytes) {
-    const uint32_t l1_alignment = mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
-    return bytes / l1_alignment;
-}
-
 // Receivers in bank-local slab order, which is the order the sender's NOC XY table uses and hence
 // the order pattern_word's receiver label follows.
 std::vector<CoreCoord> receivers_in_slab_order(const CoreRangeSet& receivers) {
@@ -325,49 +115,10 @@ std::vector<CoreCoord> receivers_in_slab_order(const CoreRangeSet& receivers) {
 
 }  // namespace
 
-// One DRISC sender fills a whole ring on every core in `receiver_cores` and each receiver checks it
-// landed its own entries. Parameterized on the receiver set: a receiver's credit slot is its index in
-// a row-wise flatten of that set, so a set spanning both rows and columns is what catches a sender NOC
-// XY table ordered differently than the receivers' config pages.
-static void run_one_sender_smoke(distributed::MeshDevice& mesh_device, const CoreRangeSet& receiver_cores) {
-    // dual_senders_per_bank=false forces a single sender for the bank, so every receiver hangs off
-    // one DRISC core and the set collapses to one pipe.
-    PipeSet set = make_pipe_set(mesh_device, {{/*bank_id=*/0, receiver_cores}}, /*dual_senders_per_bank=*/false);
-    ASSERT_EQ(set.pipes.size(), 1u);
-    ASSERT_EQ(set.pipes[0].sender_core().x, 0u) << "a pipe's DRAM-logical sender x is the bank it is fed from";
-    ASSERT_EQ(set.pipes[0].sender_core_type(), experimental::SenderCoreType::Dram);
-
-    const CoreCoord sender_logical = set.mapping.at(0).first;
-    preload_pattern(mesh_device, sender_logical, kRingDepth, receiver_cores.num_cores(), /*entry_label=*/0);
-    run_push_and_pop(mesh_device, set, kRingDepth);
-
-    const auto receivers = receivers_in_slab_order(receiver_cores);
-    for (uint32_t r = 0; r < receivers.size(); ++r) {
-        for (uint32_t i = 0; i < kRingDepth; ++i) {
-            expect_ring_slot(
-                mesh_device, set.pipes[0], receivers[r], /*slot=*/i, /*receiver_label=*/r, /*entry_label=*/i);
-        }
-    }
-    expect_credits_drained(mesh_device, set, credit_units(mesh_device, kRingDepth * kEntrySize));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, SmokeOneSenderFourReceivers) {
-    run_one_sender_smoke(*mesh_device_, CoreRangeSet(CoreRange({0, 0}, {3, 0})));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, SmokeReceiverGridSpansRowsAndColumns) {
-    // A 2x2 receiver grid, where row-wise and column-wise flattening disagree: (1,0) and (0,1) trade
-    // places. A sender whose NOC XY table is ordered one way while the receivers' credit slots are
-    // assigned the other way credits the wrong receiver -- each side then waits on a counter nobody
-    // advances, so this hangs rather than returning bad data.
-    run_one_sender_smoke(*mesh_device_, CoreRangeSet(CoreRange({0, 0}, {1, 1})));
-}
-
 TEST_F(PrefetcherPipeDramSenderFixture, TwoPipeSetsOnOneSenderKeepDisjointConfigPages) {
     // Two pipe sets driven by the same DRISC sender (bank 0, one sender each), with disjoint
     // receivers. Each reserves its own config page on that core, so their credit counters and write
-    // cursors never overlap: both stay live across both runs, each run drives one of them, and each
-    // set's receivers get exactly that set's data while its counters drain to what it sent.
+    // cursors never overlap.
     const CoreRangeSet receivers_a(CoreRange({0, 0}));
     const CoreRangeSet receivers_b(CoreRange({1, 0}));
     PipeSet set_a = make_pipe_set(*mesh_device_, {{/*bank_id=*/0, receivers_a}}, /*dual_senders_per_bank=*/false);
@@ -381,48 +132,6 @@ TEST_F(PrefetcherPipeDramSenderFixture, TwoPipeSetsOnOneSenderKeepDisjointConfig
     EXPECT_TRUE(page_a + page_size <= page_b || page_b + page_size <= page_a)
         << "the two sets' config pages on sender " << sender_logical.str() << " overlap: 0x" << std::hex << page_a
         << " and 0x" << page_b << ", " << std::dec << page_size << " B each";
-
-    // Distinct entry labels per run, so set A's ring showing set B's bytes (or the reverse) is visible.
-    preload_pattern(*mesh_device_, sender_logical, kRingDepth, /*num_receivers=*/1, /*entry_label=*/0);
-    run_push_and_pop(*mesh_device_, set_a, kRingDepth);
-    preload_pattern(*mesh_device_, sender_logical, kRingDepth, /*num_receivers=*/1, /*entry_label=*/kRingDepth);
-    run_push_and_pop(*mesh_device_, set_b, kRingDepth);
-
-    for (uint32_t i = 0; i < kRingDepth; ++i) {
-        expect_ring_slot(*mesh_device_, set_a.pipes[0], CoreCoord{0, 0}, i, /*receiver_label=*/0, /*entry_label=*/i);
-        expect_ring_slot(
-            *mesh_device_, set_b.pipes[0], CoreCoord{1, 0}, i, /*receiver_label=*/0, /*entry_label=*/kRingDepth + i);
-    }
-    expect_credits_drained(*mesh_device_, set_a, credit_units(*mesh_device_, kRingDepth * kEntrySize));
-    expect_credits_drained(*mesh_device_, set_b, credit_units(*mesh_device_, kRingDepth * kEntrySize));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, CursorPersistsAcrossPrograms) {
-    // The sender's write cursors live in its config page, beside the credit counters, and no
-    // Attach resets either. A second program must therefore resume mid-ring rather than restart at
-    // slot 0.
-    constexpr uint32_t kNumReceivers = 2;
-    constexpr uint32_t kBatch = 2;
-    const CoreRangeSet receiver_cores(CoreRange({0, 0}, {kNumReceivers - 1, 0}));
-
-    PipeSet set = make_pipe_set(*mesh_device_, {{/*bank_id=*/0, receiver_cores}}, /*dual_senders_per_bank=*/false);
-    const CoreCoord sender_logical = set.mapping.at(0).first;
-
-    preload_pattern(*mesh_device_, sender_logical, kBatch, kNumReceivers, /*entry_label=*/0);
-    run_push_and_pop(*mesh_device_, set, kBatch);
-
-    // Second batch carries different bytes so landing on slots 0-1 again would be visible.
-    preload_pattern(*mesh_device_, sender_logical, kBatch, kNumReceivers, /*entry_label=*/kBatch);
-    run_push_and_pop(*mesh_device_, set, kBatch);
-
-    const auto receivers = receivers_in_slab_order(receiver_cores);
-    for (uint32_t r = 0; r < receivers.size(); ++r) {
-        for (uint32_t i = 0; i < 2 * kBatch; ++i) {
-            expect_ring_slot(
-                *mesh_device_, set.pipes[0], receivers[r], /*slot=*/i, /*receiver_label=*/r, /*entry_label=*/i);
-        }
-    }
-    expect_credits_drained(*mesh_device_, set, credit_units(*mesh_device_, 2 * kBatch * kEntrySize));
 }
 
 TEST_F(PrefetcherPipeDramSenderFixture, DualSendersSplitBankReceivers) {
@@ -443,29 +152,6 @@ TEST_F(PrefetcherPipeDramSenderFixture, DualSendersSplitBankReceivers) {
     EXPECT_EQ(set.pipes.at(0).receiver_cores().num_cores(), (kNumReceivers + 1) / 2);
     EXPECT_EQ(set.pipes.at(0).impl().recv_index_base(), 0u);
     EXPECT_EQ(set.pipes.at(1).impl().recv_index_base(), (kNumReceivers + 1) / 2);
-
-    // Each sender addresses its own receivers as local indices 0..n-1, so the pattern is preloaded
-    // per sender with labels restarting at 0.
-    for (const auto& [sender_logical, receivers] : set.mapping) {
-        preload_pattern(*mesh_device_, sender_logical, kRingDepth, receivers.num_cores(), /*entry_label=*/0);
-    }
-    run_push_and_pop(*mesh_device_, set, kRingDepth);
-
-    for (size_t s = 0; s < set.mapping.size(); ++s) {
-        const auto local_receivers = receivers_in_slab_order(set.mapping[s].second);
-        for (uint32_t r = 0; r < local_receivers.size(); ++r) {
-            for (uint32_t i = 0; i < kRingDepth; ++i) {
-                expect_ring_slot(
-                    *mesh_device_,
-                    set.pipes[s],
-                    local_receivers[r],
-                    /*slot=*/i,
-                    /*receiver_label=*/r,
-                    /*entry_label=*/i);
-            }
-        }
-    }
-    expect_credits_drained(*mesh_device_, set, credit_units(*mesh_device_, kRingDepth * kEntrySize));
 }
 
 TEST_F(PrefetcherPipeDramSenderFixture, PipesOnDistinctSendersShareOneDriscOffset) {
@@ -654,231 +340,6 @@ TEST_F(PrefetcherPipeDramSenderFixture, BindingAcceptsAnyEntrySizeTheRingHolds) 
     EXPECT_ANY_THROW(make_consumer(ring_size + kEntrySize));
 }
 
-TEST_F(PrefetcherPipeDramSenderFixture, EntrySizeNotDividingRingWrapsOnTheGap) {
-    // An entry size the ring does not divide leaves a trailing gap that holds no entry. The sender
-    // lands back on slot 0 only if it credits that gap along with the entry reaching the usable
-    // limit: the cursor advances by the units credited, so an uncredited gap would leave the next
-    // lap starting inside the gap instead of at the ring base.
-    constexpr uint32_t kNumReceivers = 2;
-    const CoreRangeSet receiver_cores(CoreRange({0, 0}, {kNumReceivers - 1, 0}));
-    PipeSet set = make_pipe_set(*mesh_device_, {{/*bank_id=*/0, receiver_cores}}, /*dual_senders_per_bank=*/false);
-    const CoreCoord sender_logical = set.mapping.at(0).first;
-    const uint32_t ring_size = set.pipes[0].ring_size();
-
-    const uint32_t l1_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::L1);
-    // Two thirds of the creation entry size, rounded down to L1 alignment: divides neither it nor
-    // the ring, so every lap ends on a gap.
-    const uint32_t entry_size = ((kEntrySize * 2) / 3) / l1_alignment * l1_alignment;
-    ASSERT_GT(entry_size, 0u);
-    ASSERT_NE(ring_size % entry_size, 0u) << "this test is only meaningful with a trailing gap";
-    const uint32_t entries_per_lap = ring_size / entry_size;
-
-    // One full lap, then a second carrying different bytes: the second must overwrite slot 0
-    // onward, which it does only if the first lap's wrap landed the cursor back on the ring base.
-    preload_pattern(*mesh_device_, sender_logical, entries_per_lap, kNumReceivers, /*entry_label=*/0, entry_size);
-    run_push_and_pop(*mesh_device_, set, entries_per_lap, entry_size);
-    preload_pattern(
-        *mesh_device_, sender_logical, entries_per_lap, kNumReceivers, /*entry_label=*/entries_per_lap, entry_size);
-    run_push_and_pop(*mesh_device_, set, entries_per_lap, entry_size);
-
-    const auto receivers = receivers_in_slab_order(receiver_cores);
-    for (uint32_t r = 0; r < receivers.size(); ++r) {
-        for (uint32_t i = 0; i < entries_per_lap; ++i) {
-            expect_ring_slot(
-                *mesh_device_,
-                set.pipes[0],
-                receivers[r],
-                /*slot=*/i,
-                /*receiver_label=*/r,
-                /*entry_label=*/entries_per_lap + i,
-                entry_size);
-        }
-    }
-    // Two laps credit exactly two rings' worth: the payload plus one gap per lap. This is the
-    // assertion that fails if the gap term is dropped.
-    expect_credits_drained(*mesh_device_, set, credit_units(*mesh_device_, 2 * ring_size));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, EntryLargerThanNocBurstIsSplitIntoPackets) {
-    // A block larger than one NoC packet has to go out as several packets; a single oversized
-    // packet command would not deliver it intact. One receiver and a two-entry ring keep the
-    // sender's DRISC-side pattern (receivers * entries * entry_size) inside its working region.
-    constexpr uint32_t kNumReceivers = 1;
-    constexpr uint32_t kNumEntries = 2;
-    constexpr uint32_t kLargeEntrySize = 20 * 1024;
-    const uint32_t max_packet_bytes = mesh_device_->impl().metal_env().get_hal().get_noc_max_burst_size_bytes();
-    ASSERT_GT(kLargeEntrySize, max_packet_bytes) << "this test needs an entry that spans several NoC packets";
-    ASSERT_LE(
-        kNumReceivers * kNumEntries * kLargeEntrySize,
-        mesh_device_->impl().drisc_l1_arena().kernel_working_region_size());
-
-    const CoreRangeSet receiver_cores(CoreRange({0, 0}));
-    PipeSet set = make_pipe_set(
-        *mesh_device_,
-        {{/*bank_id=*/0, receiver_cores}},
-        /*dual_senders_per_bank=*/false,
-        kLargeEntrySize,
-        kNumEntries);
-    const CoreCoord sender_logical = set.mapping.at(0).first;
-
-    preload_pattern(*mesh_device_, sender_logical, kNumEntries, kNumReceivers, /*entry_label=*/0, kLargeEntrySize);
-    run_push_and_pop(*mesh_device_, set, kNumEntries, kLargeEntrySize);
-
-    for (uint32_t i = 0; i < kNumEntries; ++i) {
-        expect_ring_slot(
-            *mesh_device_,
-            set.pipes[0],
-            receiver_cores.ranges().front().start_coord,
-            /*slot=*/i,
-            /*receiver_label=*/0,
-            /*entry_label=*/i,
-            kLargeEntrySize);
-    }
-    expect_credits_drained(*mesh_device_, set, credit_units(*mesh_device_, kNumEntries * kLargeEntrySize));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, BlockSizeChangeAcrossPrograms) {
-    // Two consumers of one pipe set that read different block sizes. The ring size is fixed at
-    // creation and both sizes divide it, so the DRAM sender snaps each cursor onto the new grid and
-    // publishes the skipped bytes as pad credits, which the receivers' own resize consumes. Each
-    // endpoint snaps its own pointer, so the two snaps have to agree by arithmetic.
-    constexpr uint32_t kNumReceivers = 2;
-    constexpr uint32_t kFirstEntrySize = kEntrySize;
-    constexpr uint32_t kSecondEntrySize = 2 * kEntrySize;
-    // Leaves the cursor at 3/4 of the ring, which is not on the second size's grid: the snap has to
-    // wrap it to zero and credit the quarter ring it skips.
-    constexpr uint32_t kFirstBatch = 3;
-    constexpr uint32_t kSecondBatch = 2;
-    constexpr uint32_t kRingBytes = kEntrySize * kRingDepth;
-    static_assert(kRingBytes % kFirstEntrySize == 0);
-    static_assert(kRingBytes % kSecondEntrySize == 0);
-    static_assert(kFirstBatch * kFirstEntrySize < kRingBytes);
-    constexpr uint32_t kPadBytes = kRingBytes - kFirstBatch * kFirstEntrySize;
-    const CoreRangeSet receiver_cores(CoreRange({0, 0}, {kNumReceivers - 1, 0}));
-
-    PipeSet set = make_pipe_set(*mesh_device_, {{/*bank_id=*/0, receiver_cores}}, /*dual_senders_per_bank=*/false);
-    const CoreCoord sender_logical = set.mapping.at(0).first;
-
-    preload_pattern(*mesh_device_, sender_logical, kFirstBatch, kNumReceivers, /*entry_label=*/0, kFirstEntrySize);
-    run_push_and_pop(*mesh_device_, set, kFirstBatch, kFirstEntrySize);
-
-    preload_pattern(
-        *mesh_device_, sender_logical, kSecondBatch, kNumReceivers, /*entry_label=*/kFirstBatch, kSecondEntrySize);
-    run_push_and_pop(*mesh_device_, set, kSecondBatch, kSecondEntrySize);
-
-    const auto receivers = receivers_in_slab_order(receiver_cores);
-    for (uint32_t r = 0; r < receivers.size(); ++r) {
-        // The second batch starts over at ring offset 0: the snap wrapped the cursor rather than
-        // leaving a partial entry at the end of the ring.
-        for (uint32_t i = 0; i < kSecondBatch; ++i) {
-            expect_ring_slot(
-                *mesh_device_,
-                set.pipes[0],
-                receivers[r],
-                /*slot=*/i,
-                /*receiver_label=*/r,
-                /*entry_label=*/kFirstBatch + i,
-                kSecondEntrySize);
-        }
-    }
-    // Pad bytes are credited like payload, so sent == acked only if both endpoints snapped by the
-    // same amount.
-    expect_credits_drained(
-        *mesh_device_,
-        set,
-        credit_units(*mesh_device_, kFirstBatch * kFirstEntrySize + kPadBytes + kSecondBatch * kSecondEntrySize));
-}
-
-TEST_F(PrefetcherPipeDramSenderFixture, DriscKernelReadsDramAndWorkerL1OverNoc) {
-    // The Tensor prefetcher reads a device-written expert mask before it streams, which makes it a
-    // DRISC kernel that issues NoC reads rather than only DMAs and NoC writes. Both of a bank's
-    // sender roles read a DRAM page in their own bank, one in another bank, and one page of worker
-    // L1, all through virtual NoC coordinates resolved on the host the way the prefetcher resolves
-    // its mask page.
-    constexpr uint32_t kPageBytes = 256;
-    constexpr uint32_t kOwnBank = 0;
-    constexpr uint32_t kOtherBank = 1;
-    const CoreCoord kWorker{0, 0};
-    IDevice* device = mesh_device_->get_devices().at(0);
-    const auto& allocator = device->allocator();
-    const uint32_t num_banks = allocator->get_num_banks(BufferType::DRAM);
-    ASSERT_GT(num_banks, kOtherBank);
-
-    // One page per bank: interleaved page p lives in bank p.
-    auto dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = num_banks * kPageBytes},
-        distributed::DeviceLocalBufferConfig{.page_size = kPageBytes, .buffer_type = BufferType::DRAM},
-        mesh_device_);
-    std::vector<uint32_t> dram_words(num_banks * kPageBytes / sizeof(uint32_t));
-    for (uint32_t w = 0; w < dram_words.size(); ++w) {
-        dram_words[w] = 0xD7A40000u | w;
-    }
-    distributed::EnqueueWriteMeshBuffer(
-        mesh_device_->mesh_command_queue(0), dram_buffer, dram_words, /*blocking=*/true);
-
-    std::vector<uint32_t> worker_words(kPageBytes / sizeof(uint32_t));
-    for (uint32_t w = 0; w < worker_words.size(); ++w) {
-        worker_words[w] = 0x10C40000u | w;
-    }
-    const auto worker_addr = static_cast<uint32_t>(allocator->get_base_allocator_addr(HalMemType::L1));
-    detail::WriteToDeviceL1(device, kWorker, worker_addr, worker_words, CoreType::WORKER);
-
-    Buffer* dram_device_buffer = dram_buffer->get_device_buffer(distributed::MeshCoordinate(0, 0));
-    const auto dram_source = [&](uint32_t bank) {
-        const CoreCoord xy = mesh_device_->impl()
-                                 .metal_env()
-                                 .get_cluster()
-                                 .get_soc_desc(device->id())
-                                 .get_preferred_worker_core_for_dram_view(
-                                     static_cast<int>(allocator->impl().get_dram_channel_from_bank_id(bank)),
-                                     static_cast<uint8_t>(NOC::NOC_0));
-        return std::vector<uint32_t>{
-            static_cast<uint32_t>(xy.x),
-            static_cast<uint32_t>(xy.y),
-            static_cast<uint32_t>(dram_device_buffer->page_address(bank, /*page_index=*/bank))};
-    };
-    const CoreCoord worker_xy = device->worker_core_from_logical_core(kWorker);
-    std::vector<uint32_t> rt_args = {3};
-    for (const auto& source :
-         {dram_source(kOwnBank),
-          dram_source(kOtherBank),
-          std::vector<uint32_t>{static_cast<uint32_t>(worker_xy.x), static_cast<uint32_t>(worker_xy.y), worker_addr}}) {
-        rt_args.insert(rt_args.end(), source.begin(), source.end());
-    }
-
-    // A NoC read lands at the same offset within a DRAM-alignment word as its source.
-    const uint32_t dram_alignment = allocator->get_alignment(BufferType::DRAM);
-    const auto dst_l1_base = static_cast<uint32_t>(align(drisc_pattern_base(*mesh_device_), dram_alignment));
-    const std::vector<CoreCoord> senders = mesh_device_->impl().dram_sender_logical_cores(device, kOwnBank);
-    Program program = CreateProgram(*mesh_device_);
-    for (const CoreCoord& sender : senders) {
-        const KernelHandle kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/misc/drisc_noc_read.cpp",
-            sender,
-            DramConfig{.noc = NOC::NOC_0, .compile_args = {dst_l1_base, kPageBytes}});
-        SetRuntimeArgs(program, kernel, sender, rt_args);
-    }
-    distributed::MeshWorkload workload;
-    workload.add_program(distributed::MeshCoordinateRange({0, 0}, {0, 0}), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, /*blocking=*/true);
-
-    const uint32_t words_per_page = kPageBytes / sizeof(uint32_t);
-    const auto dram_page = [&](uint32_t bank) {
-        return std::vector<uint32_t>(
-            dram_words.begin() + bank * words_per_page, dram_words.begin() + (bank + 1) * words_per_page);
-    };
-    const std::vector<std::vector<uint32_t>> expected = {dram_page(kOwnBank), dram_page(kOtherBank), worker_words};
-    for (const CoreCoord& sender : senders) {
-        const auto got = read_drisc_l1(*mesh_device_, sender, dst_l1_base, expected.size() * words_per_page);
-        for (uint32_t i = 0; i < expected.size(); ++i) {
-            const std::vector<uint32_t> got_page(
-                got.begin() + i * words_per_page, got.begin() + (i + 1) * words_per_page);
-            EXPECT_EQ(got_page, expected[i]) << "sender " << sender.str() << " source " << i;
-        }
-    }
-}
-
 // One MeshDevice spanning two chips, which is what makes the per-device fan-out inside one pipe set
 // observable. A MeshDispatchFixture would hand back unit meshes (one 1x1 MeshDevice per chip),
 // collapsing every per-device loop below to a single iteration.
@@ -961,7 +422,7 @@ TEST_F(PrefetcherPipeDramSenderMultiDeviceFixture, ConfigPagesUsePerDeviceDramTo
 
                 // The receiver's config page names its sender in its NOC XY table: where it aims its
                 // ack atomics. With dual senders and two receivers, role s owns receiver s. Reads the
-                // physical IDevice, not the mesh, because each device is checked separately.
+                // physical Device, not the mesh, because each device is checked separately.
                 const CoreCoord receiver_logical = receivers_per_bank[bank][sender_role];
                 std::vector<uint32_t> receiver_page;
                 tt::tt_metal::detail::ReadFromDeviceL1(

@@ -12,7 +12,6 @@
 #include <tuple>
 #include <vector>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "gmock/gmock.h"
 #include "hostdevcommon/common_values.hpp"

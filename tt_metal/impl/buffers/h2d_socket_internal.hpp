@@ -8,7 +8,7 @@
 #include <memory>
 
 #include <tt_stl/span.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/mesh_socket.hpp"
 
 namespace tt::tt_metal::distributed {
 class H2DSocket;

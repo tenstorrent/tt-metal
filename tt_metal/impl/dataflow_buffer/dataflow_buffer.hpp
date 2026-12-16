@@ -10,7 +10,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 
 #include "tt_metal/hw/inc/api/dataflow/dfb_access.h"
 

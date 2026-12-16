@@ -6,7 +6,7 @@
 
 #include "tt-metalium/execution/mesh_command_queue.hpp"
 
-#include <tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp>
+#include "tt_metal/impl/experimental/core_subset_write/mesh_command_queue.hpp"
 
 #include "tt_metal/impl/dispatch/host_transfer_stats.hpp"
 #include "tt_metal/impl/threading/thread_pool.hpp"
@@ -17,6 +17,10 @@
 #include <mutex>
 #include <functional>
 #include <utility>
+
+namespace tt::tt_metal {
+class Device;
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::distributed {
 
@@ -51,10 +55,10 @@ protected:
         void* dst,
         std::shared_ptr<experimental::PinnedMemory> pinned_memory,
         const std::optional<BufferRegion>& region,
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) = 0;
     virtual void submit_memcpy_request(
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         bool blocking,
         std::vector<MemoryPin> memory_pins = {}) = 0;
     // Must be called with lock_api_function_() held.
@@ -126,10 +130,6 @@ protected:
 
 private:
     std::atomic<uint64_t> transfer_bytes_{0};
-
-    // Helper functions for read and write entire Sharded-MeshBuffers
-    void write_sharded_buffer(const MeshBuffer& buffer, const void* src);
-    void read_sharded_buffer(MeshBuffer& buffer, void* dst);
 
     // Must be called with lock_api_function_() held.
     void enqueue_read_shards_nolock(

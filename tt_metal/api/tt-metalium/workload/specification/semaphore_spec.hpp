@@ -21,6 +21,7 @@ namespace tt::tt_metal {
 //
 // INSTANCING: One semaphore cell per node in the set of target_nodes.
 //             (May be backed by a hardware semaphore register or reserved SRAM.)
+//             Every semaphore instance starts at zero.
 //
 // PLACEMENT: Specified directly via target_nodes. Unlike DFBs, semaphores are
 //   remote resources for kernels. Placement cannot be inferred from kernel

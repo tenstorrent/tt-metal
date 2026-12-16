@@ -10,7 +10,6 @@
 #include <fmt/format.h>
 
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "tt_metal/distributed/host_rdma_window.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -55,7 +54,7 @@ D2H2H2DSocket::~D2H2H2DSocket() {
 
 std::unique_ptr<D2H2H2DSocket> D2H2H2DSocket::create(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     const Config& cfg,
     std::string& err) {
     err.clear();

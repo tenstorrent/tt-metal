@@ -14,7 +14,7 @@
 
 #include "hostdevcommon/fabric_common.h"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // RoutingDirection
+#include "tt_metal/fabric/mesh_graph.hpp"  // RoutingDirection
 
 namespace tt::tt_fabric {
 

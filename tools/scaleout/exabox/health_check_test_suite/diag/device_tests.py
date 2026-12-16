@@ -20,10 +20,13 @@ from pathlib import Path
 from typing import Sequence
 
 from .common import emit_result, emit_running, log
-from .model import FAIL, PASS, SKIP, Check, Phase
+from .model import FAIL, PASS, REMOVED, SKIP, Check, Phase
 
 # tt-metal deployment test binary candidate paths relative to repo root.
 # build_metal.sh defaults to build_Release/; raw cmake invocations often use build/.
+# The unit_tests_deployment target is no longer built (removed with the Metal 1.0 API); with no binary, every TESTS
+# entry reports REMOVED as a SKIP (see removed_check) and the other steps still run. A build that still has the binary
+# runs them as before.
 DEPLOYMENT_BIN_CANDIDATES = [
     "build_Release/test/tt_metal/unit_tests_deployment",
     "build/test/tt_metal/unit_tests_deployment",
@@ -76,6 +79,7 @@ GTEST_ENV_KEYS = tuple(
 
 
 # Pytest-based tests, keyed like TESTS but run through the repo venv's pytest
+# (tests/dram, which held the targets below, was removed; a target whose file is gone reports REMOVED as a SKIP)
 # (python_env/bin/pytest, falling back to PATH) instead of the gtest binary.
 # Each entry is a pytest node id plus its extra args and, optionally, environment
 # set for that run only ("{logs_dir}" in a value becomes the check's log
@@ -140,6 +144,15 @@ PYTEST_COUNT_RE = re.compile(r"(\d+) (passed|failed|error)")
 PYTEST_FAILED_LINE_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
 
 
+def removed_check(name: str, why: str, fields: Sequence[str], phase: Phase) -> None:
+    """Record a step whose test has been removed from tt-metal: a SKIP (not a FAIL: the unit is not at fault) with
+    details REMOVED, and every field a run would have filled in present with the value REMOVED."""
+    emit_result(name, SKIP, suffix=f"{REMOVED} ({why})")
+    data = {key: REMOVED for key in fields}
+    data["testcases"] = REMOVED
+    phase.add(Check(name=name, status=SKIP, details=f"{REMOVED} ({why})", data=data, ip="other"))
+
+
 def parse_pytest_summary_counts(line: str) -> tuple[int, int] | None:
     """Extract (passed, failed) from a pytest end-of-run summary line, or None
     if the line isn't one. Fixture/collection `error` counts fold into failed.
@@ -165,6 +178,15 @@ def run_pytest_test(
     """Run one PYTESTS entry, mirroring the gtest flow: stream output to the
     per-test log, count testcases, and record a Check with the same
     `passed=N failed=N` details format the CSV analyzer parses."""
+    target_file = spec["target"].split("::", 1)[0]
+    if not (tt_metal / target_file).is_file():
+        removed_check(
+            name,
+            f"{target_file} is not in this tt-metal",
+            ("target", "command", "rc", "duration_s", "env_overrides", "log_file"),
+            phase,
+        )
+        return
     pytest_bin = resolve_pytest(tt_metal)
     if pytest_bin is None:
         if dry_run:
@@ -305,6 +327,14 @@ def run_didt_runner(
 ) -> None:
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed: a run that never wrote its status, or ran nothing, is a FAIL."""
+    if not (tt_metal / DIDT_RUNNER).is_file():
+        removed_check(
+            name,
+            f"{DIDT_RUNNER} is not in this tt-metal",
+            ("config", "command", "rc", "duration_s", "log_file", "status_json"),
+            phase,
+        )
+        return
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
     # interpreter and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell). A
@@ -423,18 +453,6 @@ def run_tests(
         (tt_metal / c for c in DEPLOYMENT_BIN_CANDIDATES if (tt_metal / c).is_file()),
         None,
     )
-    if binary is None and any(n in TESTS for n in names):
-        # Pytest and runner entries don't need the gtest binary — record the FAIL
-        # for the gtest set but keep going so they still run.
-        phase.add(
-            Check(
-                name="deployment_binary_present",
-                status=FAIL,
-                details=f"none of {DEPLOYMENT_BIN_CANDIDATES} found under {tt_metal}",
-                ip="other",
-            )
-        )
-
     env = os.environ.copy()
     env["TT_METAL_HOME"] = str(tt_metal)
     env["TT_METAL_RUNTIME_ROOT"] = str(tt_metal)  # newer name post-rename
@@ -457,6 +475,13 @@ def run_tests(
             run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
             continue
         if binary is None:
+            # The deployment gtests were removed from tt-metal: report each as REMOVED and keep going.
+            removed_check(
+                name,
+                "unit_tests_deployment is no longer built",
+                ("filter", "command", "rc", "duration_s", "env_overrides", "log_file"),
+                phase,
+            )
             continue
         spec = TESTS[test]
         filt = spec["filter"]

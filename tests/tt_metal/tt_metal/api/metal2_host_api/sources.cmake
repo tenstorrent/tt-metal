@@ -21,7 +21,6 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/scratchpad_allocations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/dfb_advanced_options.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/kernel_advanced_options.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/semaphore_advanced_options.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/data_movement_hardware_config/config_1xx.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/dataflow_buffer_spec/borrowed_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/dataflow_buffer_spec/dataflow_buffer_spec.cpp

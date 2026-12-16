@@ -8,21 +8,20 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/tensor_host_pad_apis.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -179,165 +178,6 @@ TEST(HostTensorSpecPreservation, ToTileLayoutBfpTileMismatchThrows) {
     auto source = HostTensor::from_vector<float>(data, source_spec);
 
     EXPECT_ANY_THROW(std::ignore = to_tile_layout(source, Tile({16, 16})));
-}
-
-TEST(HostTensorSpecPreservation, PadUnpadResetsMemoryConfigToDefault) {
-    const Shape logical{2, 3};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(logical.volume());
-    // tensor_host_pad_apis.hpp post-condition: host pad/unpad emit MemoryConfig{} (interleaved DRAM).
-    auto memory_config = MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
-    auto source_spec =
-        TensorSpec(logical, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
-    auto source = HostTensor::from_vector<float>(data, source_spec);
-
-    const Shape padded{4, 6};
-    auto padded_tensor = pad(source, padded, Shape{0, 0}, 0.0f);
-
-    auto expected_pad_spec = TensorSpec(
-        logical,
-        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
-            DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical, padded));
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(padded_tensor.tensor_spec(), expected_pad_spec));
-    EXPECT_EQ(padded_tensor.memory_config(), MemoryConfig{});
-    EXPECT_EQ(padded_tensor.padded_shape(), padded);
-    EXPECT_EQ(padded_tensor.logical_shape(), logical);
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(padded_tensor);
-
-    auto unpadded = unpad(padded_tensor, Shape{0, 0}, Shape{2, 3});
-    auto expected_unpad_spec =
-        TensorSpec(logical, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-    EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(unpadded.tensor_spec(), expected_unpad_spec));
-    EXPECT_EQ(unpadded.memory_config(), MemoryConfig{});
-    EXPECT_EQ(unpadded.logical_shape(), logical);
-    EXPECT_EQ(unpadded.padded_shape(), logical);
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(unpadded);
-
-    auto values = unpadded.to_vector<float>();
-    ASSERT_EQ(values.size(), data.size());
-    for (size_t i = 0; i < data.size(); ++i) {
-        EXPECT_EQ(values[i], data[i]);
-    }
-}
-
-// The bounds checks are TT_FATAL, so they also run in release builds.
-TEST(HostTensorSpecPreservation, UnpadOutOfRangeThrows) {
-    const Shape shape{4, 6};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    auto spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-    auto source = HostTensor::from_vector<float>(data, spec);
-
-    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{0, 0}, Shape{4, 7}));
-    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{5, 0}, Shape{4, 6}));
-    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{3, 0}, Shape{2, 6}));
-}
-
-TEST(HostTensorSpecPreservation, PadShardedLegacyResetsToInterleaved) {
-    const Shape shape{32, 32};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    auto memory_config = MemoryConfig{
-        TensorMemoryLayout::HEIGHT_SHARDED,
-        BufferType::L1,
-        ShardSpec{CoreRangeSet({CoreRange({0, 0}, {0, 0})}), {32, 32}, ShardOrientation::ROW_MAJOR}};
-    auto source_spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
-    auto source = HostTensor::from_vector<float>(data, source_spec);
-
-    auto padded = pad(source, Shape{64, 32}, Shape{0, 0}, 0.0f);
-    EXPECT_FALSE(padded.memory_config().is_sharded());
-    EXPECT_EQ(padded.memory_config(), MemoryConfig{});
-    EXPECT_EQ(padded.padded_shape(), Shape({64, 32}));
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(padded);
-}
-
-TEST(HostTensorSpecPreservation, UnpadShardedLegacyResetsToInterleaved) {
-    const Shape shape{32, 32};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    auto memory_config = MemoryConfig{
-        TensorMemoryLayout::HEIGHT_SHARDED,
-        BufferType::L1,
-        ShardSpec{CoreRangeSet({CoreRange({0, 0}, {0, 0})}), {32, 32}, ShardOrientation::ROW_MAJOR}};
-    auto source_spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
-    auto source = HostTensor::from_vector<float>(data, source_spec);
-
-    auto unpadded = unpad(source, Shape{0, 0}, Shape{16, 32});
-    EXPECT_FALSE(unpadded.memory_config().is_sharded());
-    EXPECT_EQ(unpadded.memory_config(), MemoryConfig{});
-    EXPECT_EQ(unpadded.logical_shape(), Shape({16, 32}));
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(unpadded);
-}
-
-TEST(HostTensorSpecPreservation, PadShardedConvertibleNdResetsToInterleaved) {
-    const Shape shape{32, 32};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    // Convertible ND: 2D height-sharded via NdShardSpec (auto-fills legacy shard_spec).
-    NdShardSpec nd_shard_spec{Shape{32, 32}, CoreRangeSet({CoreRange({0, 0}, {0, 0})}), ShardOrientation::ROW_MAJOR};
-    MemoryConfig memory_config{BufferType::L1, nd_shard_spec};
-    auto source_spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
-    ASSERT_TRUE(source_spec.memory_config().is_sharded());
-    ASSERT_TRUE(source_spec.memory_config().shard_spec().has_value());
-    auto source = HostTensor::from_vector<float>(data, source_spec);
-
-    auto padded = pad(source, Shape{64, 32}, Shape{0, 0}, 0.0f);
-    EXPECT_FALSE(padded.memory_config().is_sharded());
-    EXPECT_EQ(padded.memory_config(), MemoryConfig{});
-    EXPECT_EQ(padded.padded_shape(), Shape({64, 32}));
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(padded);
-}
-
-TEST(HostTensorSpecPreservation, UnpadShardedConvertibleNdResetsToInterleaved) {
-    const Shape shape{32, 32};
-    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    NdShardSpec nd_shard_spec{Shape{32, 32}, CoreRangeSet({CoreRange({0, 0}, {0, 0})}), ShardOrientation::ROW_MAJOR};
-    MemoryConfig memory_config{BufferType::L1, nd_shard_spec};
-    auto source_spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), memory_config));
-    auto source = HostTensor::from_vector<float>(data, source_spec);
-
-    auto unpadded = unpad(source, Shape{0, 0}, Shape{16, 32});
-    EXPECT_FALSE(unpadded.memory_config().is_sharded());
-    EXPECT_EQ(unpadded.memory_config(), MemoryConfig{});
-    EXPECT_EQ(unpadded.logical_shape(), Shape({16, 32}));
-    CMAKE_UNIQUE_NAMESPACE::expect_packed_sizes(unpadded);
-}
-
-TEST(HostTensorSpecPreservation, UnpadMultiDeviceHostStoragePerShard) {
-    const Shape shape{4, 6};
-    const Shape start{1, 2};
-    const Shape end{3, 5};
-    auto source_spec =
-        TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-
-    auto topology = TensorTopology::create_fully_replicated_tensor_topology(distributed::MeshShape(1, 2));
-    auto distributed_buffer = DistributedHostBuffer::create(distributed::MeshShape(1, 2));
-    auto data_0 = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    auto data_1 = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
-    for (auto& v : data_1) {
-        v += 100.0f;
-    }
-    distributed_buffer.emplace_shard(
-        distributed::MeshCoordinate(0, 0), [&]() { return HostBuffer(std::vector<float>(data_0)); });
-    distributed_buffer.emplace_shard(
-        distributed::MeshCoordinate(0, 1), [&]() { return HostBuffer(std::vector<float>(data_1)); });
-    auto source = host_tensor_from_buffer_with_topology(std::move(distributed_buffer), source_spec, topology);
-
-    auto unpadded = unpad(source, start, end);
-    EXPECT_EQ(unpadded.logical_shape(), Shape({2, 3}));
-    EXPECT_EQ(get_tensor_topology(unpadded), topology);
-    EXPECT_EQ(unpadded.buffer().shard_coords(), source.buffer().shard_coords());
-
-    // Each shard is unpadded from its own data.
-    for (const auto& [coord, data] :
-         {std::pair{distributed::MeshCoordinate(0, 0), &data_0},
-          std::pair{distributed::MeshCoordinate(0, 1), &data_1}}) {
-        std::vector<float> expected;
-        for (uint32_t row = start[0]; row < end[0]; ++row) {
-            for (uint32_t col = start[1]; col < end[1]; ++col) {
-                expected.push_back((*data)[(row * shape[1]) + col]);
-            }
-        }
-        auto shard = unpadded.buffer().get_shard(coord);
-        ASSERT_TRUE(shard.has_value());
-        auto view = shard->view_as<float>();
-        EXPECT_EQ(std::vector<float>(view.begin(), view.end()), expected);
-    }
 }
 
 }  // namespace

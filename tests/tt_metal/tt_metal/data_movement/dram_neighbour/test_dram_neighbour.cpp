@@ -10,7 +10,6 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/impl/dispatch/dispatch_query_manager.hpp"
@@ -70,8 +69,6 @@ void print_detailed_comparison(const vector<uint32_t>& packed_golden, const vect
 /// @param test_config - Configuration of the test
 /// @return true if test passes
 bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourConfig& test_config) {
-    Program program = CreateProgram(mesh_device);
-
     uint32_t num_pages = test_config.num_banks * test_config.pages_per_bank;
     const size_t total_size_bytes = num_pages * test_config.page_size_bytes;
     const map<uint32_t, uint32_t>& core_dram_map = test_config.core_dram_map;
@@ -98,15 +95,10 @@ bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourC
         .buffer_type = BufferType::DRAM,
         .sharding_args = BufferShardingArgs(shard_spec)};
 
-    Shape2D global_shape = {32, 32 * num_pages};
-    distributed::ShardedBufferConfig sharded_buffer_config{
-        .global_size = total_size_bytes,
-        .global_buffer_shape = global_shape,
-        .shard_shape = global_shape,
-        .shard_orientation = ShardOrientation::ROW_MAJOR,
-    };
+    // Test runs on a single chip, so the whole buffer lives on that one device.
+    distributed::ReplicatedBufferConfig buffer_config{.size = total_size_bytes};
 
-    auto mesh_buffer = distributed::MeshBuffer::create(sharded_buffer_config, per_device_buffer_config, &mesh_device);
+    auto mesh_buffer = distributed::MeshBuffer::create(buffer_config, per_device_buffer_config, &mesh_device);
     uint32_t input_buffer_address = mesh_buffer->address();  // need to read from different dram starting point
 
     // Generate input
@@ -114,14 +106,6 @@ bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourC
         -100.0f, 100.0f, total_size_bytes / sizeof(bfloat16), chrono::system_clock::now().time_since_epoch().count());
 
     vector<uint32_t>& packed_golden = packed_input;
-
-    // Compile-time arguments
-    vector<uint32_t> reader_compile_args = {
-        (uint32_t)test_config.num_of_transactions,
-        (uint32_t)test_config.pages_per_bank,
-        (uint32_t)test_config.page_size_bytes,
-        (uint32_t)test_config.test_id,
-        (uint32_t)test_config.num_banks};
 
     // Worker cores
     vector<CoreCoord> worker_cores;
@@ -143,96 +127,66 @@ bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourC
     }
 
     const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/dram_neighbour/kernels/";
-    if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        // Quasar has no legacy kernels: the same reader as a Metal 2.0 program, with named args. The barrier counter
-        // is an L1 word on the coordinator core, after its polling word, zeroed by the host before launch.
-        uint32_t barrier_addr = l1_addr[0] + total_size_bytes + hal::get_l1_alignment();
-        vector<uint32_t> zero = {0};
-        slow_dispatch::WriteToL1(mesh_device, coordinator_core, barrier_addr, zero);
-        MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
+    // The barrier counter is an L1 word on the coordinator core, after its polling word, zeroed by the host before
+    // launch.
+    uint32_t barrier_addr = l1_addr[0] + total_size_bytes + hal::get_l1_alignment();
+    vector<uint32_t> zero = {0};
+    slow_dispatch::WriteToL1(mesh_device, coordinator_core, barrier_addr, zero);
+    MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
 
-        KernelSpec reader_spec{
-            .unique_id = KernelSpecName{"reader"},
-            .source = kernels_dir + "dram_neighbour_read_2_0.cpp",
-            .num_threads = 1,
-            .compile_time_args =
-                {{"num_of_transactions", test_config.num_of_transactions},
-                 {"pages_per_bank", test_config.pages_per_bank},
-                 {"page_size_bytes", test_config.page_size_bytes},
-                 {"test_id", test_config.test_id},
-                 {"num_banks", test_config.num_banks}},
-            .runtime_arg_schema =
-                {.runtime_arg_names =
-                     {"src_addr",
-                      "l1_addr",
-                      "bank_id",
-                      "barrier_addr",
-                      "barrier_coord_x",
-                      "barrier_coord_y",
-                      "num_cores",
-                      "local_barrier_addr"}},
-            .hw_config = DataMovementHardwareConfig{},
-        };
-        ProgramSpec spec{
-            .name = "dram_neighbour_test",
-            .kernels = {reader_spec},
-            .work_units = {WorkUnitSpec{
-                .name = "readers", .kernels = {reader_spec.unique_id}, .target_nodes = core_range_set}},
-        };
-        program = Program(mesh_device, spec);
+    KernelSpec reader_spec{
+        .unique_id = KernelSpecName{"reader"},
+        .source = kernels_dir + "dram_neighbour_read_2_0.cpp",
+        .num_threads = 1,
+        .compile_time_args =
+            {{"num_of_transactions", test_config.num_of_transactions},
+             {"pages_per_bank", test_config.pages_per_bank},
+             {"page_size_bytes", test_config.page_size_bytes},
+             {"test_id", test_config.test_id},
+             {"num_banks", test_config.num_banks}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src_addr",
+                  "l1_addr",
+                  "bank_id",
+                  "barrier_addr",
+                  "barrier_coord_x",
+                  "barrier_coord_y",
+                  "num_cores",
+                  "local_barrier_addr"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default}},
+    };
+    ProgramSpec spec{
+        .name = "dram_neighbour_test",
+        .kernels = {reader_spec},
+        .work_units = {WorkUnitSpec{
+            .name = "readers", .kernels = {reader_spec.unique_id}, .target_nodes = core_range_set}},
+    };
+    Program program(mesh_device, spec);
 
-        ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = reader_spec.unique_id};
-        for (uint32_t i = 0; i < num_cores; i++) {
-            uint32_t dram_bank_id = core_dram_map.at(
-                (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
-            AddRuntimeArgsForNode(
-                reader_run_args.runtime_arg_values,
-                worker_cores[i],
-                {{"src_addr", input_buffer_address},
-                 {"l1_addr", l1_addr[i]},
-                 {"bank_id", dram_bank_id},
-                 {"barrier_addr", barrier_addr},
-                 {"barrier_coord_x", coordinator_phys.x},
-                 {"barrier_coord_y", coordinator_phys.y},
-                 {"num_cores", num_cores},
-                 {"local_barrier_addr", l1_addr[i] + total_size_bytes}});
-        }
-        ProgramRunArgs run_args;
-        run_args.kernel_run_args.push_back(reader_run_args);
-        program.set_program_run_args(run_args);
-    } else {
-        auto reader_kernel = CreateKernel(
-            program,
-            kernels_dir + "dram_neighbour_read.cpp",
-            core_range_set,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = reader_compile_args});
-
-        // ===== Barrier synchronization setup =====
-        // CreateSemaphore allocates semaphores on all specified cores (same ID maps to same L1 offset).
-        // We only use the coordinator's semaphore - all cores increment it via NOC and poll until num_cores.
-        // Creating on all cores ensures get_semaphore(id) works correctly on every core.
-        uint32_t reader_barrier_sem_id = CreateSemaphore(program, core_range_set, 0);
-
-        // Set runtime args: each core reads its adjacent bank
-        for (uint32_t i = 0; i < num_cores; i++) {
-            uint32_t dram_bank_id = core_dram_map.at(
-                (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
-            uint32_t local_barrier_addr = l1_addr[i] + total_size_bytes;
-            std::vector<uint32_t> core_runtime_args = {
-                input_buffer_address,
-                l1_addr[i],
-                dram_bank_id,
-                reader_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
-                coordinator_phys.x,
-                coordinator_phys.y,
-                num_cores,
-                local_barrier_addr};
-            tt::tt_metal::SetRuntimeArgs(program, reader_kernel, worker_cores[i], core_runtime_args);
-        }
+    ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = reader_spec.unique_id};
+    for (uint32_t i = 0; i < num_cores; i++) {
+        uint32_t dram_bank_id = core_dram_map.at(
+            (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            worker_cores[i],
+            {{"src_addr", input_buffer_address},
+             {"l1_addr", l1_addr[i]},
+             {"bank_id", dram_bank_id},
+             {"barrier_addr", barrier_addr},
+             {"barrier_coord_x", coordinator_phys.x},
+             {"barrier_coord_y", coordinator_phys.y},
+             {"num_cores", num_cores},
+             {"local_barrier_addr", l1_addr[i] + total_size_bytes}});
     }
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(reader_run_args);
+    program.set_program_run_args(run_args);
 
     log_info(tt::LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, runtime_host_id);
     program.set_runtime_id(runtime_host_id++);

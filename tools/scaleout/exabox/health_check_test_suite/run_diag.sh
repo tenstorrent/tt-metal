@@ -93,7 +93,7 @@ Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location
-  --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
+  --tt-metal-path PATH   Override tt-metal repo root (test binaries and tests/; removed ones report <removed>)
   --gddr-mbytes N        MB tested per GDDR controller by the GDDR tests (DRAM_TEST_MBYTES;
                          default: the test's own 32 MB of each 4 GB controller)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)

@@ -17,11 +17,10 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/mesh_buffer.hpp"
+#include "tt_metal/impl/range_lockstep_allocation/buffer.hpp"
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"

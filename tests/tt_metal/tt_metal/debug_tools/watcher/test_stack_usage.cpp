@@ -5,8 +5,6 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <gtest/gtest.h>
@@ -33,22 +31,17 @@ void RunOneTest(
     std::optional<uint32_t> quasar_dms_per_kernel = std::nullopt) {
     const auto& hal = MetalContext::instance().hal();
     const bool is_quasar = hal.get_arch() == tt::ARCH::QUASAR;
-    // TENSIX cores use the Metal 2.0 variant; idle-ETH cores use the legacy kernel.
     const std::string path_metal2 = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_stack_2_0.cpp";
-    const std::string path_legacy = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_stack.cpp";
 
     // Set up program
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto* device = mesh_device->impl().get_devices()[0];
 
     CoreCoord coord = {0, 0};
-    std::vector<uint32_t> compile_args{free};
     std::vector<std::string> expected{"Stack usage summary:"};
 
-    // Helper to add expected message in watcher logs. The "kernel" path reflects whichever
-    // source file was compiled for that processor (Metal 2.0 for TENSIX, legacy for idle-ETH).
+    // Helper to add expected message in watcher logs.
     auto add_expected_msg = [&](const std::string& cpu, const std::string& kernel_path) {
         expected.push_back(fmt::format(
             "{} highest stack usage: {} bytes free, on core "
@@ -152,23 +145,6 @@ void RunOneTest(
         .work_units = {wu},
     };
     Program program(*mesh_device, spec);
-
-    // Idle-ETH cores: invoke the original (legacy) kernel via the legacy host API.
-    if (!is_quasar) {
-        const auto& inactive_eth_cores = device->get_inactive_ethernet_cores();
-        if (!inactive_eth_cores.empty() && fixture->IsSlowDispatch()) {
-            CoreCoord idle_coord = CoreCoord(*inactive_eth_cores.begin());
-            CreateKernel(
-                program,
-                path_legacy,
-                idle_coord,
-                tt_metal::EthernetConfig{
-                    .eth_mode = Eth::IDLE,
-                    .noc = tt_metal::NOC::NOC_0,
-                    .processor = DataMovementProcessor::RISCV_0,
-                    .compile_args = compile_args});
-        }
-    }
     workload.add_program(device_range, std::move(program));
 
     // Add expected messages for the DMs that ran a user kernel. On Quasar DM0/DM1 are reserved
@@ -185,12 +161,6 @@ void RunOneTest(
             hal.get_processor_index(HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE, type_idx);
         add_expected_msg(
             hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, processor_idx, false), path_metal2);
-    }
-    const auto& inactive_eth_cores = device->get_inactive_ethernet_cores();
-    if (!inactive_eth_cores.empty() && fixture->IsSlowDispatch()) {
-        // TODO: replace string literal "ierisc" with hal.get_processor_class_name() after
-        // unifying all tests + watcher_device_reader::get_riscv_name() with same method
-        add_expected_msg("ierisc", path_legacy);
     }
 
     fixture->RunProgram(mesh_device, workload, true);

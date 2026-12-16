@@ -37,8 +37,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -554,7 +553,7 @@ struct SelectorLocation {
 // for a mask, the list length for a list.
 SelectorLocation resolve_group_selector(
     const MeshDevice& mesh_device,
-    const std::vector<IDevice*>& devices,
+    const std::vector<Device*>& devices,
     const experimental::TensorPrefetcherGroupSelector& selector,
     uint32_t num_words,
     uint32_t tensor_idx) {
@@ -617,7 +616,7 @@ SelectorLocation resolve_group_selector(
     const MemoryConfig& memory_config = mask.memory_config();
     auto& cluster = mesh_device.impl().metal_env().get_cluster();
     std::optional<SelectorLocation> location;
-    for (IDevice* device : devices) {
+    for (Device* device : devices) {
         SelectorLocation here;
         if (memory_config.buffer_type() == BufferType::DRAM && !memory_config.is_sharded() &&
             dram_senders_on_dispatch_engine(mesh_device)) {
@@ -693,7 +692,7 @@ void TensorPrefetcherManager::enumerate_dram_senders() {
     // Two roles per bank on DRAM cores (the free subchannel, then the NOC1-endpoint subchannel); one on a
     // dispatch engine, which holds every endpoint.
     const size_t roles_per_bank = on_dispatch_engine() ? 1 : 2;
-    const auto senders_on = [this, roles_per_bank](const IDevice* device) {
+    const auto senders_on = [this, roles_per_bank](const Device* device) {
         std::vector<CoreCoord> senders;
         senders.reserve(roles_per_bank * num_banks_);
         for (uint32_t b = 0; b < num_banks_; ++b) {
@@ -710,7 +709,7 @@ void TensorPrefetcherManager::enumerate_dram_senders() {
         return senders;
     };
 
-    const IDevice* reference_device = devices_.front();
+    const Device* reference_device = devices_.front();
     sender_logical_cores_ = senders_on(reference_device);
     for (size_t d = 1; d < devices_.size(); ++d) {
         TT_FATAL(
@@ -1094,7 +1093,7 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
     // a zeroed slot is never lost; zeroing from the kernel could erase it. The host counts of waits
     // restart with the slots, before the worker that owns them starts.
     const std::vector<std::byte> zero_slots(signal_slots_bytes, std::byte{0});
-    for (IDevice* device : devices_) {
+    for (Device* device : devices_) {
         for (const CoreCoord& sender : sender_logical_cores_) {
             write_dram_sender_l1(*mesh_device_, device, sender, signal_slots_l1_addr_, zero_slots);
         }
@@ -1849,7 +1848,7 @@ void TensorPrefetcherManager::enqueue_cq_signal_and_wait_locked(
     std::vector<DeviceMemoryAddress> targets;
     targets.reserve(target_devices.size() * num_senders_);
     for (const auto& coord : target_devices) {
-        IDevice* device = devices_[device_index_by_coord_.at(coord)];
+        Device* device = devices_[device_index_by_coord_.at(coord)];
         const size_t device_targets_begin = targets.size();
         for (uint32_t s = 0; s < num_senders_; ++s) {
             // Per-device translation; see metal_SocDescriptor::dram_bank_endpoint_coords.

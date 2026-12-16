@@ -15,10 +15,12 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
-#include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt_metal/impl/tensor/spec/layout/tensor_layout_impl.hpp>
+#include "impl/tensor/mesh_tensor_impl.hpp"
 
 namespace test_utils {
 
@@ -47,8 +49,12 @@ void test_tensor_on_device(
     auto tensor = MeshTensor::allocate_on_device(device, TensorSpec(input_shape, layout));
 
     auto& cq = device.mesh_command_queue(0);
-    enqueue_write_tensor(cq, host_data.data(), tensor);
-    enqueue_read_tensor(cq, tensor, readback_data.data());
+    const auto coord = *distributed::MeshCoordinateRange(device.shape()).begin();
+    const auto& mesh_buffer = tensor.impl().raw_mesh_buffer();
+    cq.enqueue_write_shards(
+        mesh_buffer, {distributed::ShardDataTransfer{coord}.host_data(host_data.data())}, /*blocking=*/false);
+    cq.enqueue_read_shards(
+        {distributed::ShardDataTransfer{coord}.host_data(readback_data.data())}, mesh_buffer, /*blocking=*/true);
 
     auto it = std::mismatch(host_data.begin(), host_data.end(), readback_data.begin());
     if (it.first != host_data.end()) {
@@ -56,7 +62,7 @@ void test_tensor_on_device(
         EXPECT_EQ(*it.first, *it.second) << "First mismatch at index " << i;
     }
 
-    EXPECT_EQ(tensor.padded_shape(), layout.compute_padded_shape(input_shape));
+    EXPECT_EQ(tensor.padded_shape(), layout.impl().compute_padded_shape(input_shape));
 }
 
 void test_tensor_on_device(const tt::tt_metal::Shape& input_shape, const tt::tt_metal::TensorLayout& layout) {

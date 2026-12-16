@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <cstdint>
 #include "impl/dispatch/vector_aligned.hpp"
@@ -17,7 +18,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "dispatch/dispatch_settings.hpp"
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include "program_impl.hpp"
 #include "tt-metalium/mesh/sub_device_types.hpp"
 #include "dispatch/worker_config_buffer.hpp"
@@ -26,7 +27,6 @@
 namespace tt::tt_metal {
 class CommandSink;
 class Device;
-class IDevice;
 class LaunchMessageRingBufferState;
 class MetalContext;
 class Program;
@@ -39,6 +39,7 @@ struct ProgramCommandSequence;
 namespace distributed {
 class MeshWorkloadImpl;
 class MeshDevice;
+class MeshDeviceImpl;
 }  // namespace distributed
 
 namespace program_dispatch {
@@ -164,7 +165,7 @@ std::vector<PrefetcherPipeCoreGroup> partition_cores_by_prefetcher_pipe_payload(
     const detail::ProgramImpl& program, const CoreRangeSet& kernel_group_cores);
 
 uint32_t finalize_kernel_bins(
-    IDevice* device,
+    const Device& build_chip,
     uint32_t programmable_core_type_index,
     const std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& kernels,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
@@ -310,7 +311,8 @@ std::vector<vector_aligned<uint32_t>> build_sub_device_setup_commands(
     bool reset_launch_msg_state);
 
 // ProgramImpl version - does not support CQs
-uint32_t program_base_addr_on_core(detail::ProgramImpl& program, IDevice* device, HalProgrammableCoreType core_type);
+uint32_t program_base_addr_on_core(
+    detail::ProgramImpl& program, const distributed::MeshDeviceImpl* mesh, HalProgrammableCoreType core_type);
 
 // MeshWorkloadImpl version - supports both CQs and not having CQs
 uint32_t program_base_addr_on_core(

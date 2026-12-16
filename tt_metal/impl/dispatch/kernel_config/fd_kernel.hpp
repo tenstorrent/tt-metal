@@ -5,7 +5,7 @@
 #pragma once
 
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -26,7 +26,7 @@
 
 namespace tt::tt_metal {
 
-class IDevice;
+class Device;
 class Program;
 enum DispatchWorkerType : uint32_t;
 enum NOC : uint8_t;
@@ -152,7 +152,7 @@ public:
 
     // Translate core coord using the chip_id from the logical_cxy
     //
-    // IDevice::virtual_core_from_logical_core uses the chip_id of the device instance whereas this function uses the
+    // Device::virtual_core_from_logical_core uses the chip_id of the device instance whereas this function uses the
     // chip_id specified in the logical coordinate.
     static CoreCoord get_virtual_core_coord(
         const ContextDescriptor& descriptor, const tt_cxy_pair& logical_cxy, const CoreType& core_type);
@@ -174,7 +174,7 @@ public:
     // Get the port index for which a given kernel is upstream/downstream of this one
     int GetUpstreamPort(FDKernel* other) const { return GetPort(other, this->upstream_kernels_); }
     int GetDownstreamPort(FDKernel* other) const { return GetPort(other, this->downstream_kernels_); }
-    void AddDevice(tt::tt_metal::IDevice* device) { device_ = device; }
+    void AddDevice(tt::tt_metal::Device* device) { device_ = device; }
     void AddProgram(tt::tt_metal::Program* program) { program_ = program; }
 
     tt::tt_fabric::ControlPlane& get_control_plane_ref() const;
@@ -213,7 +213,7 @@ protected:
     static uint32_t GetTunnelStop(const ContextDescriptor& descriptor, ChipId device_id);
     // Create and populate semaphores for the EDM connection
     void create_edm_connection_sems(FDKernelEdmConnectionAttributes& attributes);
-    IDevice* device_ = nullptr;  // Set at configuration time by AddDeviceAndProgram()
+    Device* device_ = nullptr;  // Set at configuration time by AddDeviceAndProgram()
     Program* program_ = nullptr;
     tt_cxy_pair logical_core_;
     FDKernelType kernel_type_ = FDKernelType::UNSET;

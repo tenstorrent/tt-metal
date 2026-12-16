@@ -8,10 +8,9 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "debug_tools_fixture.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>

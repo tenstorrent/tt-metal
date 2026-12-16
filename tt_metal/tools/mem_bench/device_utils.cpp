@@ -2,22 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <map>
 #include <string>
 #include <string_view>
-#include <variant>
 
 #include "context.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "device_utils.hpp"
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-
-namespace tt::tt_metal {
-class Program;
-}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::tools::mem_bench {
 
@@ -36,7 +29,7 @@ std::vector<uint32_t> read_cores(distributed::MeshDevice* device, const CoreRang
 
 std::optional<CoreRange> configure_kernels(
     distributed::MeshDevice* device,
-    tt::tt_metal::Program& program,
+    ProgramSpec& spec,
     const Context& context,
     uint32_t start_y,
     uint32_t num_kernels,
@@ -70,33 +63,49 @@ std::optional<CoreRange> configure_kernels(
     }
     CoreRange core_range{start_coord, end_coord};
 
-    std::vector<uint32_t> pcie_bench_compile_args(12, 0);
+    // Unused args stay 0: the kernel skips the read path when my_rd_dst_addr is 0 and the write path when
+    // pcie_wr_size is 0.
+    KernelSpec::CompileTimeArgs compile_args = {
+        {"my_rd_dst_addr", 0},
+        {"pcie_rd_base", 0},
+        {"pcie_rd_size", 0},
+        {"pcie_rd_transfer_size", 0},
+        {"my_bytes_rd_addr", context.device_address.rd_bytes},
+        {"pcie_wr_base", 0},
+        {"pcie_wr_size", 0},
+        {"pcie_wr_transfer_size", 0},
+        {"my_bytes_wr_addr", context.device_address.wr_bytes},
+        {"my_total_work", total_kernel_transfer},
+        {"my_cycles_addr", context.device_address.cycles},
+    };
     if (is_writer) {
-        pcie_bench_compile_args[5] = 0;                     // reserved_0
-        pcie_bench_compile_args[6] = pcie_offset;           // pcie_wr_base
-        pcie_bench_compile_args[7] = pcie_size;             // pcie_wr_size
-        pcie_bench_compile_args[8] = kernel_transfer_size;  // pcie_wr_transfer_size
+        compile_args["pcie_wr_base"] = pcie_offset;
+        compile_args["pcie_wr_size"] = pcie_size;
+        compile_args["pcie_wr_transfer_size"] = kernel_transfer_size;
     } else {
-        pcie_bench_compile_args[0] = context.device_address.unreserved;  // my_rd_dst_addr
-        pcie_bench_compile_args[1] = pcie_offset;                        // pcie_rd_base
-        pcie_bench_compile_args[2] = pcie_size;                          // pcie_rd_size
-        pcie_bench_compile_args[3] = kernel_transfer_size;               // pcie_rd_transfer_size
+        compile_args["my_rd_dst_addr"] = context.device_address.unreserved;
+        compile_args["pcie_rd_base"] = pcie_offset;
+        compile_args["pcie_rd_size"] = pcie_size;
+        compile_args["pcie_rd_transfer_size"] = kernel_transfer_size;
     }
-    pcie_bench_compile_args[4] = context.device_address.rd_bytes;  // my_bytes_rd_addr
-    pcie_bench_compile_args[9] = context.device_address.wr_bytes;  // my_bytes_wr_addr
-    pcie_bench_compile_args[10] = total_kernel_transfer;
-    pcie_bench_compile_args[11] = context.device_address.cycles;
 
-    [[maybe_unused]] auto kernel = tt::tt_metal::CreateKernel(
-        program,
-        std::string{k_PcieBenchKernel},
-        core_range,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = tt::tt_metal::NOC_0,
-            .compile_args = pcie_bench_compile_args,
-            .defines = {},
-        });
+    const std::string kernel_name = is_writer ? "mem_bench_writer" : "mem_bench_reader";
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = KernelSpecName{kernel_name},
+        .source = std::filesystem::path{k_PcieBenchKernel},
+        .compile_time_args = std::move(compile_args),
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_1,
+                    .noc = NOC::NOC_0,
+                }},
+    });
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = kernel_name,
+        .kernels = {KernelSpecName{kernel_name}},
+        .target_nodes = core_range,
+    });
 
     return core_range;
 }

@@ -22,8 +22,10 @@
 #include <vector>
 
 #include <hostdevcommon/common_values.hpp>
+// Not used here, but leaked to programming examples
+#include <hostdevcommon/kernel_structs.h>  // IWYU pragma: keep
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
@@ -39,11 +41,9 @@
 namespace tt::tt_metal {
 class Allocator;
 class SubDevice;
-class SystemMemoryManager;
 
-namespace program_cache::detail {
-struct ProgramCache;
-}  // namespace program_cache::detail
+// Forward declaration
+enum NOC : uint8_t;
 
 }  // namespace tt::tt_metal
 
@@ -83,7 +83,7 @@ struct OpenMeshDeviceOptions {
     size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE;
 };
 
-class MeshDevice : public IDevice, public std::enable_shared_from_this<MeshDevice> {
+class MeshDevice : public std::enable_shared_from_this<MeshDevice> {
     friend class MeshDeviceImpl;
 
 private:
@@ -93,7 +93,7 @@ private:
     std::unique_ptr<MeshDeviceImpl> pimpl_;
 
 public:
-    ~MeshDevice() override;
+    ~MeshDevice();
 
     MeshDevice(const MeshDevice&) = delete;
     MeshDevice& operator=(const MeshDevice&) = delete;
@@ -101,38 +101,26 @@ public:
     MeshDevice(MeshDevice&&) = delete;
     MeshDevice& operator=(MeshDevice&&) = delete;
 
-    // IDevice interface implementation
-    tt::ARCH arch() const override;
-    int id() const override;
-    ChipId build_id() const override;
-    uint8_t num_hw_cqs() const override;
-    bool is_initialized() const override;
+    tt::ARCH arch() const;
+    int id() const;
+    ChipId build_id() const;
+    uint8_t num_hw_cqs() const;
+    bool is_initialized() const;
 
-    int num_dram_channels() const override;
-    uint32_t l1_size_per_core() const override;
-    uint32_t dram_size_per_channel() const override;
+    int num_dram_channels() const;
+    uint32_t l1_size_per_core() const;
+    uint32_t dram_size_per_channel() const;
     // Returns the AI clock frequency in MHz for this device.
     // This value is queried from the actual hardware via the cluster API
     // and reflects the device's current operating frequency.
-    int get_clock_rate_mhz() const override;
+    int get_clock_rate_mhz() const;
 
-    CoreCoord grid_size() const override;
-    CoreCoord logical_grid_size() const override;
-    CoreCoord dram_grid_size() const override;
-    CoreCoord virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const override;
+    CoreCoord grid_size() const;
+    CoreCoord logical_grid_size() const;
+    CoreCoord dram_grid_size() const;
+    CoreCoord virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const;
 
-    std::vector<CoreCoord> worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const override;
-    std::vector<CoreCoord> ethernet_cores_from_logical_cores(
-        const std::vector<CoreCoord>& logical_cores) const override;
-    // Deprecated: returns the assignment of the mesh's reference (front) device only. On a mesh with
-    // heterogeneous harvesting the optimal placement differs per device, so this silently returns the
-    // wrong cores for every device but the reference one. Use the MeshCoordinate overload below to get
-    // the assignment for a specific device.
-    [[deprecated(
-        "Returns only the reference device's assignment, which is incorrect on heterogeneously-harvested "
-        "meshes. Use get_optimal_dram_bank_to_logical_worker_assignment(noc, coord) instead.")]]
-    std::vector<CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const override;
-
+    std::vector<CoreCoord> worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const;
     // Returns the optimal DRAM-bank-to-logical-worker assignment for the device at `coord` as a map from
     // DRAM bank id to the logical worker core that should service it. The assignment is a device-local
     // physical property (it depends on that device's harvesting and DRAM configuration), so it may differ
@@ -142,108 +130,63 @@ public:
     std::unordered_map<uint32_t, CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(
         NOC noc, const MeshCoordinate& coord) const;
 
-    CoreCoord virtual_core_from_logical_core(const CoreCoord& logical_coord, const CoreType& core_type) const override;
-    CoreCoord worker_core_from_logical_core(const CoreCoord& logical_core) const override;
-    CoreCoord logical_core_from_worker_core(const CoreCoord& virtual_coord) const override;
-    CoreCoord ethernet_core_from_logical_core(const CoreCoord& logical_core) const override;
-    CoreCoord logical_core_from_ethernet_core(const CoreCoord& ethernet_core) const override;
-    std::unordered_set<CoreCoord> get_active_ethernet_cores(bool skip_reserved_tunnel_cores = false) const override;
-    std::unordered_set<CoreCoord> get_inactive_ethernet_cores() const override;
-    bool is_active_ethernet_core(CoreCoord logical_core, bool skip_reserved_tunnel_cores = false) const override;
-    std::tuple<ChipId, CoreCoord> get_connected_ethernet_core(CoreCoord eth_core) const override;
-    std::vector<CoreCoord> get_ethernet_sockets(ChipId connected_chip_id) const override;
-    bool is_inactive_ethernet_core(CoreCoord logical_core) const override;
-    CoreCoord compute_with_storage_grid_size() const override;
-    CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
-    uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
-    const std::unique_ptr<Allocator>& allocator() const override;
-    const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const override;
-    const std::unique_ptr<AllocatorImpl>& allocator_impl() const override;
-    const std::unique_ptr<AllocatorImpl>& allocator_impl(SubDeviceId sub_device_id) const override;
-    CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const override;
-    uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const override;
-    uint32_t dram_channel_from_virtual_core(const CoreCoord& virtual_core) const override;
-    std::optional<DeviceAddr> lowest_occupied_compute_l1_address() const override;
+    CoreCoord virtual_core_from_logical_core(const CoreCoord& logical_coord, const CoreType& core_type) const;
+    CoreCoord worker_core_from_logical_core(const CoreCoord& logical_core) const;
+    CoreCoord logical_core_from_worker_core(const CoreCoord& virtual_coord) const;
+    CoreCoord compute_with_storage_grid_size() const;
+    CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const;
+    uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const;
+    const std::unique_ptr<Allocator>& allocator() const;
+    const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const;
+    CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const;
+    uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const;
+    uint32_t dram_channel_from_virtual_core(const CoreCoord& virtual_core) const;
+    std::optional<DeviceAddr> lowest_occupied_compute_l1_address() const;
     std::optional<DeviceAddr> lowest_occupied_compute_l1_address(
-        ttsl::Span<const SubDeviceId> sub_device_ids) const override;
-    const std::set<CoreCoord>& ethernet_cores() const override;
-    uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const override;
-    uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const override;
-    [[deprecated("SystemMemoryManager was removed; see IDevice::sysmem_manager().")]]
-    SystemMemoryManager& sysmem_manager() override;
+        ttsl::Span<const SubDeviceId> sub_device_ids) const;
+    uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const;
+    uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const;
 
     // MeshTrace Internal APIs - these should be used to deprecate the single device backed trace APIs
     MeshTraceId begin_mesh_trace(MeshCommandQueue& cq);
     void begin_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id);
     void end_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id);
     void replay_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id, bool blocking);
-    [[deprecated(
-        "Use begin_mesh_trace(MeshCommandQueue&) instead. begin_mesh_trace(uint8_t) will be removed after September "
-        "9th, 2026.")]]
-    MeshTraceId begin_mesh_trace(uint8_t cq_id);
-    [[deprecated(
-        "Use begin_mesh_trace(MeshCommandQueue&, const MeshTraceId&) instead. begin_mesh_trace(uint8_t, const "
-        "MeshTraceId&) will be removed after September 9th, 2026.")]]
-    void begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
-    [[deprecated(
-        "Use end_mesh_trace(MeshCommandQueue&, const MeshTraceId&) instead. end_mesh_trace(uint8_t, const "
-        "MeshTraceId&) will be removed after September 9th, 2026.")]]
-    void end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
-    [[deprecated(
-        "Use replay_mesh_trace(MeshCommandQueue&, const MeshTraceId&, bool) instead. replay_mesh_trace(uint8_t, const "
-        "MeshTraceId&, bool) will be removed after September 9th, 2026.")]]
-    void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
     void release_mesh_trace(const MeshTraceId& trace_id);
     std::shared_ptr<MeshTraceBuffer> get_mesh_trace(const MeshTraceId& trace_id);
-    uint32_t get_trace_buffers_size() const override;
-    void set_trace_buffers_size(uint32_t size) override;
+    uint32_t get_trace_buffers_size() const;
+    void set_trace_buffers_size(uint32_t size);
 
-    // Initialization APIs
-    bool initialize(
-        uint8_t num_hw_cqs,
-        size_t l1_small_size,
-        size_t trace_region_size,
-        size_t worker_l1_size,
-        ttsl::Span<const std::uint32_t> l1_bank_remap = {},
-        bool minimal = false) override;
-    bool close() override;
-    void enable_program_cache() override;
-    void clear_program_cache() override;
-    void disable_and_clear_program_cache() override;
-    program_cache::detail::ProgramCache& get_program_cache() override;
-    std::size_t num_program_cache_entries() override;
-    HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
-    HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;
-    SubDeviceManagerId get_active_sub_device_manager_id() const override;
-    SubDeviceManagerId get_default_sub_device_manager_id() const override;
+    bool close();
+    void enable_program_cache();
+    void clear_program_cache();
+    void disable_and_clear_program_cache();
+    std::size_t num_program_cache_entries();
+    HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const;
+    HalMemType get_mem_type_of_core(CoreCoord virtual_core) const;
+    SubDeviceManagerId get_active_sub_device_manager_id() const;
+    SubDeviceManagerId get_default_sub_device_manager_id() const;
     SubDeviceManagerId create_sub_device_manager(
-        std::initializer_list<SubDevice> sub_devices, DeviceAddr local_l1_size) override;
+        std::initializer_list<SubDevice> sub_devices, DeviceAddr local_l1_size);
     SubDeviceManagerId create_sub_device_manager(
-        ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size) override;
-    void remove_sub_device_manager(SubDeviceManagerId sub_device_manager_id) override;
-    void load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) override;
-    void clear_loaded_sub_device_manager() override;
-    CoreCoord virtual_program_dispatch_core(uint8_t cq_id) const override;
-    const std::vector<SubDeviceId>& get_sub_device_ids() const override;
-    const std::vector<SubDeviceId>& get_sub_device_stall_group() const override;
-    void set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids) override;
-    void reset_sub_device_stall_group() override;
-    uint32_t num_sub_devices() const override;
-    bool is_mmio_capable() const override;
+        ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size);
+    void remove_sub_device_manager(SubDeviceManagerId sub_device_manager_id);
+    void load_sub_device_manager(SubDeviceManagerId sub_device_manager_id);
+    void clear_loaded_sub_device_manager();
+    CoreCoord virtual_program_dispatch_core(uint8_t cq_id) const;
+    const std::vector<SubDeviceId>& get_sub_device_ids() const;
+    const std::vector<SubDeviceId>& get_sub_device_stall_group() const;
+    void set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids);
+    void reset_sub_device_stall_group();
+    uint32_t num_sub_devices() const;
     // Returns true if this MeshDevice contains only remote devices (no local devices on this host).
     // Remote-only MeshDevices cannot perform operations requiring local device access like
     // allocator(), create_sub_device_manager(), etc. Use this to check before calling such methods.
     bool is_remote_only() const;
-    std::shared_ptr<distributed::MeshDevice> get_mesh_device() override;
 
     // A MeshDevice is a collection of devices arranged in a 2D grid.
     // The type parameter allows the caller to specify how to linearize the devices in the mesh.
 
-    // Returns the devices in the mesh in row-major order.
-    [[deprecated(
-        "Deprecated, retrieving physical devices can fail in distributed contexts. Iterate over MeshCoordinates or use "
-        "get_device_ids instead. This will be removed after 2026-11-19.")]]
-    std::vector<IDevice*> get_devices() const;
     tt_fabric::FabricNodeId get_fabric_node_id(const MeshCoordinate& coord) const;
 
     // Sub-context over the ranks driving this mesh's devices, or nullopt when this rank drives all of them. Created on
@@ -259,15 +202,6 @@ public:
     // TODO: #17477 - Remove the methods that assume 2D mesh.
     size_t num_rows() const;
     size_t num_cols() const;
-    [[deprecated("Deprecated, use get_device(const MeshCoordinate&) instead. This will be removed after 2026-11-19.")]]
-    IDevice* get_device(size_t row_idx, size_t col_idx) const;
-
-    // Returns true if the coordinate is local to this mesh device.
-    // Throws if the coordinate is out of bounds of this mesh device.
-    [[deprecated(
-        "Deprecated, is_local should be avoided as it is likely to cause issues in distributed contexts. This will be "
-        "removed after 28-02-2026.")]]
-    bool is_local(const MeshCoordinate& coord) const;
 
     const MeshShape& shape() const;
 
@@ -319,17 +253,8 @@ public:
 
     std::vector<std::shared_ptr<MeshDevice>> create_submeshes(const MeshShape& submesh_shape);
 
-    // This method will get removed once in favour of the ones in IDevice* and TT-Mesh bringup
-    // These are prefixed with "mesh_" to avoid conflicts with the IDevice* methods
     // Returns the mesh command queue with the given id.
     MeshCommandQueue& mesh_command_queue(uint8_t cq_id) const;
-
-    // Returns the mesh command queue with the given id, or, if cq_id is not provided, the queue selected through the
-    // deprecated PushCurrentCommandQueueIdForThread (command queue 0 if none). Kept for API stability.
-    [[deprecated(
-        "Metal is moving away from implicit (thread-local) command queue selection. Pass the command queue id "
-        "explicitly as a uint8_t: mesh_command_queue(cq_id). This overload will be removed after 2026-12-31.")]]
-    MeshCommandQueue& mesh_command_queue(std::optional<uint8_t> cq_id = std::nullopt) const;
 
     // Currently expose users to the dispatch thread pool through the MeshDevice
     void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);

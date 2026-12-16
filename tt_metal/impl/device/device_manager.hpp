@@ -17,10 +17,6 @@
 
 namespace tt::tt_metal {
 
-namespace experimental {
-class DispatchContext;
-}  // namespace experimental
-
 class ContextDescriptor;
 class FirmwareInitializer;
 enum class InitializerKey;
@@ -54,9 +50,6 @@ public:
     // Called by the mesh device
     void initialize_profiler();
     void initialize_fabric_and_dispatch_fw();
-    // Initialize dispatch firmware (compile + configure device CQs). This may be used by dispatchcontext to
-    // re-enable fast dispatch after it was disabled at runtime.
-    void initialize_dispatch_firmware(bool force_recreate_topology);
     void reset_dispatch_topology();
     const std::unordered_set<CoreCoord>& get_virtual_dispatch_cores(ChipId dev_id) const;
     const std::unordered_set<CoreCoord>& get_virtual_dispatch_routing_cores(ChipId dev_id) const;
@@ -104,8 +97,6 @@ private:
 
     void add_devices_to_pool(const std::vector<ChipId>& device_ids);
     Device* get_device(ChipId id) const;
-
-    friend class experimental::DispatchContext;
 };
 
 }  // namespace tt::tt_metal

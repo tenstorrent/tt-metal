@@ -22,14 +22,14 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/experimental/realtime_profiler.hpp>
+#include "impl/dispatch/data_collection.hpp"
 
 #include "tt_metal/common/broadcast_ring.hpp"
 
 namespace tt::tt_metal {
 namespace {
 
-using tt::tt_metal::experimental::ProgramRealtimeRecord;
+using tt::ProgramRealtimeRecord;
 
 constexpr uint32_t kBatchSeed = 0x9E3779B9u;
 

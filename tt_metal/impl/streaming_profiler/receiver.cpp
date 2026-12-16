@@ -22,7 +22,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include <tt-umd/pcie/silicon_tlb_window.hpp>
 #include <tt-umd/pcie/tlb_handle.hpp>

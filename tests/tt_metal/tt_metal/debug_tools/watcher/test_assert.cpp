@@ -16,13 +16,10 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt_stl/assert.hpp>
 #include "debug_tools_fixture.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "internal/tt-2xx/quasar/tensix_neo_reg.h"
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -31,8 +28,6 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "internal/tt-2xx/quasar/error_handling.h"
 #include "impl/debug/debug_helpers.hpp"
-#include "impl/dispatch/dispatch_engine_cores.hpp"
-#include "host_api/temp_quasar_api.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include "distributed/mesh_device_impl.hpp"
 
@@ -65,176 +60,96 @@ static void RunTest(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
-    auto* device = mesh_device->impl().get_devices()[0];
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     bool is_quasar = hal.get_arch() == tt::ARCH::QUASAR;
-    // TENSIX cores use the Metal 2.0 host API and the *_2_0.cpp kernel; ETH/DRAM cores remain on the legacy
-    // host API and continue to use the original kernel.
-    const bool use_legacy_api = processor.core_type != HalProgrammableCoreType::TENSIX;
-    const std::string kernel = use_legacy_api ? "tests/tt_metal/tt_metal/test_kernels/misc/watcher_asserts.cpp"
-                                              : "tests/tt_metal/tt_metal/test_kernels/misc/watcher_asserts_2_0.cpp";
+    TT_FATAL(processor.core_type == HalProgrammableCoreType::TENSIX, "Metal 2.0 kernels run on Tensix only");
+    const std::string kernel = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_asserts_2_0.cpp";
 
-    // Depending on riscv type, choose one core to run the test on (since the test hangs the board).
-    CoreCoord logical_core, virtual_core;
-    // Set up the kernel on the correct risc
-    KernelHandle assert_kernel = 0;
+    // Run on one core only (since the test hangs the board).
+    const CoreCoord logical_core{0, 0};
+    const CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(logical_core);
     const KernelSpecName ASSERT_KERNEL_NAME{"assert_kernel"};
     auto processor_idx =
         hal.get_processor_index(processor.core_type, processor.processor_class, processor.processor_type);
     std::string risc = hal.get_processor_class_name(processor.core_type, processor_idx, false);
-    switch (processor.core_type) {
-        case HalProgrammableCoreType::TENSIX: {
-            logical_core = {0, 0};
-            virtual_core = mesh_device->worker_core_from_logical_core(logical_core);
-            KernelSpec assert_kernel_spec{
-                .unique_id = ASSERT_KERNEL_NAME,
-                .source = kernel,
-                .runtime_arg_schema = {.runtime_arg_names = {"a", "b", "assert_type", "hw_assert_cause"}},
-            };
-            switch (processor.processor_class) {
-                case HalProcessorClassType::DM: {
-                    // On Quasar, all 6 user DMs (DM2..DM7) launch the kernel; only the one whose
-                    // kernel-local thread id matches target_thread_id executes the test, others exit early.
-                    // DM0/DM1 are reserved for internal use and are skipped by the outer test fixture.
-                    // On gen1, the test pins to a specific BRISC/NCRISC processor (no target_thread_id needed).
-                    auto gen1_processor =
-                        is_quasar ? tt::tt_metal::DataMovementProcessor::RISCV_0
-                                  : static_cast<tt::tt_metal::DataMovementProcessor>(processor.processor_type);
-                    auto gen1_noc = (gen1_processor == tt::tt_metal::DataMovementProcessor::RISCV_1)
-                                        ? tt_metal::NOC::RISCV_1_default
-                                        : tt_metal::NOC::RISCV_0_default;
-                    // Configure the KernelSpec per arch so it runs on either.
-                    if (is_quasar) {
-                        // processor.processor_type is the absolute DM index (2..7 for DM2..DM7).
-                        // Map to kernel-local thread id (0..5) since the kernel launches on the 6 user DMs.
-                        constexpr uint32_t kFirstUserDm = 2;
-                        uint32_t target_thread_id = static_cast<uint32_t>(processor.processor_type) - kFirstUserDm;
-                        assert_kernel_spec.num_threads = 6;
-                        assert_kernel_spec.compile_time_args = {{"target_thread_id", target_thread_id}};
-                        assert_kernel_spec.hw_config = DataMovementHardwareConfig{};
-                    } else {
-                        assert_kernel_spec.num_threads = 1;
-                        assert_kernel_spec.hw_config = DataMovementHardwareConfig{
-                            .config_1xx =
-                                DataMovementHardwareConfig::DataMovement1XXConfig{
-                                    .processor = gen1_processor,
-                                    .noc = gen1_noc,
-                                },
-                        };
-                    }
-                    break;
-                }
-                case HalProcessorClassType::COMPUTE: {
-                    uint32_t trisc_id = static_cast<uint32_t>(processor.processor_type);
-                    assert_kernel_spec.num_threads = 1;
-                    assert_kernel_spec.compiler_options = {
-                        .defines = {{fmt::format("TRISC{}", trisc_id), "1"}}};
-                    // Bind trisc_id so the kernel can early-return on TRISCs that aren't the target
-                    // of a Quasar compute HW-fault test.
-                    assert_kernel_spec.compile_time_args = {{"trisc_id", trisc_id}};
-                    assert_kernel_spec.hw_config = ComputeHardwareConfig{};
-                    break;
-                }
-                default: TT_THROW("Unsupported processor class type for TENSIX");
+    KernelSpec assert_kernel_spec{
+        .unique_id = ASSERT_KERNEL_NAME,
+        .source = kernel,
+        .runtime_arg_schema = {.runtime_arg_names = {"a", "b", "assert_type", "hw_assert_cause"}},
+    };
+    switch (processor.processor_class) {
+        case HalProcessorClassType::DM: {
+            // On Quasar, all 6 user DMs (DM2..DM7) launch the kernel; only the one whose
+            // kernel-local thread id matches target_thread_id executes the test, others exit early.
+            // DM0/DM1 are reserved for internal use and are skipped by the outer test fixture.
+            // On gen1, the test pins to a specific BRISC/NCRISC processor (no target_thread_id needed).
+            auto gen1_processor =
+                is_quasar ? tt::tt_metal::DataMovementProcessor::RISCV_0
+                          : static_cast<tt::tt_metal::DataMovementProcessor>(processor.processor_type);
+            auto gen1_noc = (gen1_processor == tt::tt_metal::DataMovementProcessor::RISCV_1)
+                                ? tt_metal::NOC::RISCV_1_default
+                                : tt_metal::NOC::RISCV_0_default;
+            // Configure the KernelSpec per arch so it runs on either.
+            if (is_quasar) {
+                // processor.processor_type is the absolute DM index (2..7 for DM2..DM7).
+                // Map to kernel-local thread id (0..5) since the kernel launches on the 6 user DMs.
+                constexpr uint32_t kFirstUserDm = 2;
+                uint32_t target_thread_id = static_cast<uint32_t>(processor.processor_type) - kFirstUserDm;
+                assert_kernel_spec.num_threads = 6;
+                assert_kernel_spec.compile_time_args = {{"target_thread_id", target_thread_id}};
+                assert_kernel_spec.hw_config = DataMovementHardwareConfig{};
+            } else {
+                assert_kernel_spec.num_threads = 1;
+                assert_kernel_spec.hw_config = DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = gen1_processor,
+                            .noc = gen1_noc,
+                        },
+                };
             }
-            WorkUnitSpec wu{
-                .name = "main",
-                .kernels = {ASSERT_KERNEL_NAME},
-                .target_nodes = NodeCoord{logical_core},
-            };
-            ProgramSpec spec{
-                .name = "watcher_assert",
-                .kernels = {assert_kernel_spec},
-                .work_units = {wu},
-            };
-            program = tt_metal::Program(*mesh_device, spec);
             break;
         }
-        case HalProgrammableCoreType::ACTIVE_ETH:
-        case HalProgrammableCoreType::IDLE_ETH: {
-            bool is_active = (processor.core_type == HalProgrammableCoreType::ACTIVE_ETH);
-            auto eth_cores =
-                is_active ? device->get_active_ethernet_cores(true) : device->get_inactive_ethernet_cores();
-            if (eth_cores.empty()) {
-                log_info(LogTest, "Skipping: device has no {} ethernet cores.", is_active ? "active" : "inactive");
-                GTEST_SKIP();
-            }
-            logical_core = *eth_cores.begin();
-            virtual_core = mesh_device->ethernet_core_from_logical_core(logical_core);
-            EthernetConfig eth_config{.noc = tt_metal::NOC::NOC_0};
-            if (!is_active) {
-                eth_config.eth_mode = Eth::IDLE;
-            }
-            assert_kernel = CreateKernel(program, kernel, logical_core, eth_config);
-            // TODO: replace string literals with hal.get_processor_class_name() after
-            // unifying all tests + watcher_device_reader::get_riscv_name() with same method
-            risc = is_active ? "erisc" : "ierisc";
+        case HalProcessorClassType::COMPUTE: {
+            uint32_t trisc_id = static_cast<uint32_t>(processor.processor_type);
+            assert_kernel_spec.num_threads = 1;
+            assert_kernel_spec.compiler_options = {
+                .defines = {{fmt::format("TRISC{}", trisc_id), "1"}}};
+            // Bind trisc_id so the kernel can early-return on TRISCs that aren't the target
+            // of a Quasar compute HW-fault test.
+            assert_kernel_spec.compile_time_args = {{"trisc_id", trisc_id}};
+            assert_kernel_spec.hw_config = ComputeHardwareConfig{};
             break;
         }
-        case HalProgrammableCoreType::DRAM: {
-            if (!hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
-                log_info(LogTest, "Skipping: DRAM programmable cores not available on this architecture.");
-                GTEST_SKIP();
-            }
-            // Subchannel 0 is the syseng-owned NOC0 DRAM endpoint (no DRISC firmware); use subchannel 1.
-            logical_core = {0, 1};
-            virtual_core = mesh_device->virtual_core_from_logical_core(logical_core, CoreType::DRAM);
-            assert_kernel = CreateKernel(program, kernel, logical_core, DramConfig{.noc = tt_metal::NOC::NOC_0});
-            risc = "drisc";
-            break;
-        }
-        case HalProgrammableCoreType::DISPATCH: {
-            if (!hal.has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
-                log_info(LogTest, "Skipping: dispatch-engine programmable cores not available on this architecture.");
-                GTEST_SKIP();
-            }
-            if (detail::sd_cq_kernel_tests_should_skip(*mesh_device)) {
-                log_info(LogTest, "Skipping: soc descriptor has no dispatch-engine cores.");
-                GTEST_SKIP();
-            }
-            if (MetalContext::instance().rtoptions().get_use_quasar_tensix_dispatch_cores()) {
-                log_info(
-                    LogTest,
-                    "Skipping: dispatch-engine watcher test requires default dispatch-engine path (unset "
-                    "TT_METAL_TENSIX_DISPATCH_CORES).");
-                GTEST_SKIP();
-            }
-            logical_core = detail::dispatch_engine_core(*mesh_device, 0);
-            virtual_core = detail::dispatch_engine_virtual_core(*mesh_device, 0);
-            const auto dm_processor = static_cast<DataMovementProcessor>(processor.processor_type);
-            assert_kernel = tt::tt_metal::detail::CreateDispatchEngineKernel(
-                program,
-                kernel,
-                logical_core,
-                dm_processor,
-                experimental::quasar::QuasarDataMovementConfig{.num_threads_per_cluster = 1, .is_legacy_kernel = true});
-            break;
-        }
-        case HalProgrammableCoreType::COUNT: TT_THROW("Unsupported programmable core type");
+        default: TT_THROW("Unsupported processor class type for TENSIX");
     }
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {ASSERT_KERNEL_NAME},
+        .target_nodes = NodeCoord{logical_core},
+    };
+    ProgramSpec spec{
+        .name = "watcher_assert",
+        .kernels = {assert_kernel_spec},
+        .work_units = {wu},
+    };
+    Program program(*mesh_device, spec);
     log_info(LogTest, "Running test on device {} core {}[{}]...", device_id, logical_core, virtual_core);
 
-    // Build runtime arg setter that targets either the Metal 2.0 named-name path (TENSIX) or
-    // the legacy handle (ETH/DRAM).
     auto set_args = [&](Program& prog, const std::vector<uint32_t>& args) {
-        if (use_legacy_api) {
-            SetRuntimeArgs(prog, assert_kernel, logical_core, args);
-        } else {
-            ProgramRunArgs params;
-            params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
-                .kernel = ASSERT_KERNEL_NAME,
-                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                    NodeCoord{logical_core},
-                    {
-                        {"a", args[0]},
-                        {"b", args[1]},
-                        {"assert_type", args[2]},
-                        {"hw_assert_cause", args[3]},
-                    }),
-            }};
-            prog.set_program_run_args(params);
-        }
+        ProgramRunArgs params;
+        params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+            .kernel = ASSERT_KERNEL_NAME,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                NodeCoord{logical_core},
+                {
+                    {"a", args[0]},
+                    {"b", args[1]},
+                    {"assert_type", args[2]},
+                    {"hw_assert_cause", args[3]},
+                }),
+        }};
+        prog.set_program_run_args(params);
     };
 
     // Write runtime args that should not trip an assert.
@@ -284,14 +199,7 @@ static void RunTest(
     // We should be able to find the expected watcher error in the log as well,
     // expected error message depends on the risc we're running on and the assert type.
     // TODO: replace below code snippet with helper after unifying all tests + watcher_device_reader
-    std::string core_str;
-    switch (processor.core_type) {
-        case HalProgrammableCoreType::ACTIVE_ETH: core_str = "acteth"; break;
-        case HalProgrammableCoreType::IDLE_ETH: core_str = "idleth"; break;
-        case HalProgrammableCoreType::DRAM: core_str = "dram"; break;
-        case HalProgrammableCoreType::DISPATCH: core_str = "dispatch"; break;
-        default: core_str = "worker";
-    }
+    const std::string core_str = "worker";
 
     uint64_t hw_fault_info = 0;
     // DM errors are using the error values, as they are directly returned by the hardware
@@ -330,7 +238,7 @@ static void RunTest(
             default: hw_fault_info = 0; break;
         }
     }
-    // Don't hardcode line number, the ASSERT location in watcher_asserts.cpp kernel
+    // Don't hardcode line number, the ASSERT location in watcher_asserts_2_0.cpp kernel
     // can shift as code changes. Use regex to match any line number for DebugAssertTripped
     // (get_debug_assert_message defaults to line 0, which we replace with \d+ below)
     const std::string msg = get_debug_assert_message(
@@ -419,12 +327,7 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
                      << " but only " << available_processors << " available on this architecture";
     }
 
-    // Dispatch mode validation:
-    // - IDLE_ETH and DRAM cores only support SD (FD not yet implemented)
-    // - TENSIX/ACTIVE_ETH cores: SD only used for Quasar watcher tests (TODO: Remove once FD enabled on Quasar)
-    bool is_idle_eth = (params.processor.core_type == HalProgrammableCoreType::IDLE_ETH);
-    bool is_dram = (params.processor.core_type == HalProgrammableCoreType::DRAM);
-    bool is_dispatch = (params.processor.core_type == HalProgrammableCoreType::DISPATCH);
+    // Dispatch mode validation: SD only used for Quasar watcher tests (TODO: Remove once FD enabled on Quasar)
     bool is_quasar = (tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR);
     bool using_slow_dispatch = this->IsSlowDispatch();
 
@@ -433,24 +336,8 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
         params.processor.processor_class == HalProcessorClassType::DM && params.processor.processor_type < 2) {
         GTEST_SKIP() << "DM0/DM1 are reserved for internal use on Quasar";
     }
-    if (is_quasar && is_dispatch && params.processor.processor_class == HalProcessorClassType::DM &&
-        params.processor.processor_type < 2) {
-        GTEST_SKIP() << "DM0/DM1 are reserved for internal use on dispatch-engine cores";
-    }
-
-    if ((is_idle_eth || is_dram || is_dispatch) && !using_slow_dispatch) {
-        log_info(
-            tt::LogTest,
-            "{} requires Slow Dispatch (Fast Dispatch not yet supported).",
-            is_dram ? "DRAM" : (is_dispatch ? "DISPATCH" : "IDLE_ETH"));
-        GTEST_SKIP();
-    }
-    bool is_active_eth = (params.processor.core_type == HalProgrammableCoreType::ACTIVE_ETH);
-    if (is_active_eth && !using_slow_dispatch) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (using_slow_dispatch && !is_quasar && !is_idle_eth && !is_dram && !is_dispatch) {
-        GTEST_SKIP() << "Slow Dispatch tests only run on Quasar, IDLE_ETH, DRAM, or DISPATCH cores";
+    if (using_slow_dispatch && !is_quasar) {
+        GTEST_SKIP() << "Slow Dispatch tests only run on Quasar";
     }
     if (!is_quasar && params.assert_type == dev_msgs::DebugAssertHwFault) {
         GTEST_SKIP() << "HW Fault tests only run on Quasar";
@@ -487,11 +374,7 @@ INSTANTIATE_TEST_SUITE_P(
         WatcherTestParams{"Trisc0", {TENSIX, COMPUTE, 0}},
         WatcherTestParams{"Trisc1", {TENSIX, COMPUTE, 1}},
         WatcherTestParams{"Trisc2", {TENSIX, COMPUTE, 2}},
-        WatcherTestParams{"Trisc3", {TENSIX, COMPUTE, 3}},  // Trisc3 only Runs on Quasar
-        WatcherTestParams{"Erisc", {ACTIVE_ETH, DM, 0}},
-        WatcherTestParams{"IErisc", {IDLE_ETH, DM, 0}},
-        WatcherTestParams{"Drisc", {DRAM, DM, 0}},
-        WatcherTestParams{"DispatchDM2", {DISPATCH, DM, 2}}),
+        WatcherTestParams{"Trisc3", {TENSIX, COMPUTE, 3}}),  // Trisc3 only Runs on Quasar
     [](const ::testing::TestParamInfo<WatcherTestParams>& info) { return info.param.test_name; });
 
 INSTANTIATE_TEST_SUITE_P(
@@ -547,11 +430,7 @@ INSTANTIATE_TEST_SUITE_P(
         WatcherTestParams{"Trisc1", {TENSIX, COMPUTE, 1}, dev_msgs::DebugAssertNCriscNOCPostedWritesSentTripped},
         WatcherTestParams{"Trisc2", {TENSIX, COMPUTE, 2}, dev_msgs::DebugAssertNCriscNOCReadsFlushedTripped},
         WatcherTestParams{
-            "Trisc3", {TENSIX, COMPUTE, 3}, dev_msgs::DebugAssertRtaOutOfBounds},  // Trisc3 only Runs on Quasar
-        WatcherTestParams{"Erisc", {ACTIVE_ETH, DM, 0}, dev_msgs::DebugAssertNCriscNOCNonpostedAtomicsFlushedTripped},
-        WatcherTestParams{"IErisc", {IDLE_ETH, DM, 0}, dev_msgs::DebugAssertNCriscNOCReadsFlushedTripped},
-        WatcherTestParams{"Drisc", {DRAM, DM, 0}, dev_msgs::DebugAssertTripped},
-        WatcherTestParams{"DispatchDM2", {DISPATCH, DM, 2}, dev_msgs::DebugAssertTripped}),
+            "Trisc3", {TENSIX, COMPUTE, 3}, dev_msgs::DebugAssertRtaOutOfBounds}),  // Trisc3 only Runs on Quasar
     [](const ::testing::TestParamInfo<WatcherTestParams>& info) { return info.param.test_name; });
 
 }  // namespace

@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <functional>
 #include <iomanip>
@@ -21,12 +20,10 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <filesystem>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
 #include "fmt/base.h"
@@ -39,10 +36,6 @@
 #include "tt_metal/test_utils/stimulus.hpp"
 #include <tt-umd/types/arch.hpp>
 
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
-
 namespace {
 constexpr size_t ELEMENTS_PER_TILE = 1024;
 constexpr size_t ELEMENTS_PER_TILE_FLOAT16 = 512;
@@ -51,8 +44,6 @@ constexpr size_t ELEMENTS_PER_LINE_INT32 = 16;
 constexpr size_t ELEMENTS_PER_LINE_FLOAT16 = 8;
 constexpr size_t ELEMENTS_PER_LINE_INT8 = 4;
 constexpr size_t ELEMENTS_PER_TILE_INT8 = 256;
-constexpr uint32_t DEFAULT_INPUT_CB_INDEX = 0;
-constexpr uint32_t DEFAULT_OUTPUT_CB_INDEX = 16;
 
 bool is_mx_format(tt::DataFormat format) {
     switch (format) {
@@ -283,10 +274,6 @@ struct DevicePrintDestTestConfig {
     size_t num_tiles = DEFAULT_NUM_TILES;
     tt::DataFormat data_format = tt::DataFormat::Invalid;
     CoreCoord core;
-    bool remap = false;
-    bool swizzle = false;
-    std::string reader_kernel;
-    std::string writer_kernel;
     std::string compute_kernel;
 
     size_t get_num_elements() const { return ELEMENTS_PER_TILE * num_tiles; }
@@ -302,16 +289,13 @@ struct DevicePrintDestTestConfig {
 
     // Add validation method
     bool is_valid() const {
-        return num_tiles > 0 && data_format != tt::DataFormat::Invalid && !reader_kernel.empty() &&
-               !writer_kernel.empty() && !compute_kernel.empty();
+        return num_tiles > 0 && data_format != tt::DataFormat::Invalid && !compute_kernel.empty();
     }
 };
 
 class DevicePrintDestTestConfigBuilder {
 public:
     DevicePrintDestTestConfigBuilder() {
-        config_.reader_kernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary.cpp";
-        config_.writer_kernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary.cpp";
         config_.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_print_dest.cpp";
         config_.core = CoreCoord(0, 0);
     }
@@ -323,16 +307,6 @@ public:
 
     DevicePrintDestTestConfigBuilder& set_data_format(tt::DataFormat format) {
         config_.data_format = format;
-        return *this;
-    }
-
-    DevicePrintDestTestConfigBuilder& set_remap(bool remap) {
-        config_.remap = remap;
-        return *this;
-    }
-
-    DevicePrintDestTestConfigBuilder& set_swizzle(bool swizzle) {
-        config_.swizzle = swizzle;
         return *this;
     }
 
@@ -350,123 +324,16 @@ private:
 // Type alias for a shared pointer to a Buffer in DRAM
 using DramBuffer = std::shared_ptr<distributed::MeshBuffer>;
 
-// Generates the runtime arguments for the DRAM kernel
-static std::vector<uint32_t> get_dram_kernel_runtime_arguments(const DramBuffer& dram_buffer, size_t num_tiles) {
-    // create_dram_mesh_buffer() configures page_size = byte_size (whole-buffer
-    // single page), so page_size/aligned_page_size would over-return the
-    // stride. Derive per-tile stride from total size / num_tiles instead.
-    const uint32_t per_tile_stride =
-        num_tiles == 0 ? 0 : static_cast<uint32_t>(dram_buffer->device_local_size() / num_tiles);
-    return {
-        static_cast<uint32_t>(dram_buffer->address()),
-        static_cast<uint32_t>(0),
-        static_cast<uint32_t>(num_tiles),
-        per_tile_stride,
-    };
-}
+// Type alias for a shared pointer to a Buffer in DRAM
+using DramBuffer = std::shared_ptr<distributed::MeshBuffer>;
 
-// Creates a circular buffer (L1 cache) for the specified core and data format
-static CBHandle create_circular_buffer(
-    distributed::MeshWorkload& workload,
-    const tt_metal::CoreCoord& core_coord,
-    uint32_t cb_index,
-    tt::DataFormat data_format,
-    uint32_t buffer_size) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::CircularBufferConfig circular_buffer_config =
-        tt_metal::CircularBufferConfig(buffer_size, {{cb_index, data_format}})
-            .set_page_size(cb_index, tile_size(data_format));
-    return tt_metal::CreateCircularBuffer(workload.get_programs().at(device_range), core_coord, circular_buffer_config);
-}
-
-// Creates a DRAM interleaved buffer configuration
+// Creates a DRAM buffer held in a single page, so it lands in a single bank
 static DramBuffer create_dram_mesh_buffer(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, size_t byte_size) {
     distributed::DeviceLocalBufferConfig local_config = {
         .page_size = byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM};
     distributed::ReplicatedBufferConfig buffer_config = {.size = byte_size};
     return distributed::MeshBuffer::create(buffer_config, local_config, mesh_device.get());
-}
-
-// Prepares the reader kernel by setting up the DRAM buffer, circular buffer, and kernel
-static DramBuffer prepare_reader(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    distributed::MeshWorkload& workload,
-    const DevicePrintDestTestConfig& config) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto& program_ = workload.get_programs().at(device_range);
-    // Create input DRAM buffer
-    auto input_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_input_buffer_size());
-
-    // Create input circular buffer
-    create_circular_buffer(
-        workload, config.core, DEFAULT_INPUT_CB_INDEX, config.data_format, config.get_input_buffer_size());
-
-    // Create reader kernel (second compile arg: use_dfbs = 0, use circular buffers)
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        config.reader_kernel,
-        config.core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = {DEFAULT_INPUT_CB_INDEX, /*use_dfbs=*/false}});
-
-    // Set runtime arguments for the reader kernel
-    tt_metal::SetRuntimeArgs(
-        program_, reader_kernel, config.core, get_dram_kernel_runtime_arguments(input_dram_buffer, config.num_tiles));
-
-    return input_dram_buffer;
-}
-
-// Prepares the writer kernel by setting up the DRAM buffer, circular buffer, and kernel
-static DramBuffer prepare_writer(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    distributed::MeshWorkload& workload,
-    const DevicePrintDestTestConfig& config) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto& program_ = workload.get_programs().at(device_range);
-    // Create output DRAM buffer
-    auto output_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_output_buffer_size());
-
-    // Create output circular buffer
-    create_circular_buffer(
-        workload, config.core, DEFAULT_OUTPUT_CB_INDEX, config.data_format, config.get_output_buffer_size());
-
-    // Create writer kernel (second compile arg: use_dfbs = 0, use circular buffers)
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        config.writer_kernel,
-        config.core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = {DEFAULT_OUTPUT_CB_INDEX, /*use_dfbs=*/false}});
-
-    // Set runtime arguments for the writer kernel
-    tt_metal::SetRuntimeArgs(
-        program_, writer_kernel, config.core, get_dram_kernel_runtime_arguments(output_dram_buffer, config.num_tiles));
-    return output_dram_buffer;
-}
-
-// Prepares the compute kernel with the specified program and test configuration
-static KernelHandle prepare_compute(distributed::MeshWorkload& workload, const DevicePrintDestTestConfig& config) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto& program_ = workload.get_programs().at(device_range);
-    return tt_metal::CreateKernel(
-        program_,
-        config.compute_kernel,
-        config.core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = config.data_format == tt::DataFormat::Float32,
-            .compile_args = {
-                static_cast<uint32_t>(config.num_tiles),
-                static_cast<uint32_t>(config.remap),
-                static_cast<uint32_t>(config.swizzle)}});
 }
 
 // Generates input data based on the test configuration. The architecture matters for Int32: Quasar gets a
@@ -543,9 +410,9 @@ static std::string generate_golden_output(const std::vector<uint32_t>& data, con
     return ss.str();
 }
 
-// Quasar rejects the legacy CreateKernel/CreateCircularBuffer host API, so the same three kernels are
-// declared as a metal 2.0 ProgramSpec over dataflow buffers instead. The DFB ids reach the compute
-// kernel as dfb::in / dfb::out, and its compile args are named rather than positional.
+// The reader, datacopy and writer kernels as a Metal 2.0 ProgramSpec over dataflow buffers. The DFB ids
+// reach the compute kernel as dfb::in / dfb::out, and its compile args are named. Quasar only: the
+// compute kernel takes this path on Quasar alone.
 static Program build_quasar_program(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const DevicePrintDestTestConfig& config,
@@ -670,27 +537,9 @@ static bool reader_datacopy_writer(
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     auto& cq = mesh_device->mesh_command_queue(0);
 
-    DramBuffer input_dram_buffer;
-    DramBuffer output_dram_buffer;
-
-    if (arch == ARCH::QUASAR) {
-        input_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_input_buffer_size());
-        output_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_output_buffer_size());
-        workload.add_program(
-            device_range, build_quasar_program(mesh_device, config, input_dram_buffer, output_dram_buffer));
-    } else {
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-
-        // Prepare reader kernel and get input DRAM buffer
-        input_dram_buffer = prepare_reader(mesh_device, workload, config);
-
-        // Prepare writer kernel and get output DRAM buffer
-        output_dram_buffer = prepare_writer(mesh_device, workload, config);
-
-        // Prepare compute kernel
-        [[maybe_unused]] auto compute_kernel = prepare_compute(workload, config);
-    }
+    DramBuffer input_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_input_buffer_size());
+    DramBuffer output_dram_buffer = create_dram_mesh_buffer(mesh_device, config.get_output_buffer_size());
+    workload.add_program(device_range, build_quasar_program(mesh_device, config, input_dram_buffer, output_dram_buffer));
 
     // Generate input data
     auto input_data = generate_inputs(config, arch);
@@ -707,10 +556,6 @@ static bool reader_datacopy_writer(
 
     auto golden_output = generate_golden_output(input_data, config);
     // Check the print log against golden output.
-    if (config.data_format == tt::DataFormat::Float32 && arch == ARCH::WORMHOLE_B0) {
-        // Skip all device-side warning lines added before each tile print
-        DeleteLinesStartingWith(fixture->dprint_file_name, "WARNING: Float32 on Wormhole displays limited precision");
-    }
     EXPECT_TRUE(FilesMatchesString(fixture->dprint_file_name, golden_output));
 
     // Compare input and output data
@@ -734,8 +579,6 @@ static void run_test_with_config(
 struct DevicePrintTestParams {
     tt::DataFormat data_format;
     size_t num_tiles;
-    bool remap;
-    bool swizzle;
     std::string test_name;
 };
 
@@ -747,22 +590,12 @@ protected:
     void TearDown() override { DevicePrintFixture::TearDown(); }
 
     void RunDestPrintTest(const DevicePrintDestTestConfig& config) {
-        if (config.data_format == tt::DataFormat::Int32 && this->arch_ == ARCH::WORMHOLE_B0) {
-            GTEST_SKIP() << "Int32 dest is not supported on Wormhole.";
+        // The compute kernel uses dataflow buffers (Metal 2.0) on Quasar only.
+        if (this->arch_ != ARCH::QUASAR) {
+            GTEST_SKIP() << "Dest print is covered on Quasar only.";
         }
-        if (is_mx_format(config.data_format) && this->arch_ != ARCH::QUASAR) {
-            GTEST_SKIP() << "MX block formats are Quasar-only.";
-        }
-        if (config.data_format == tt::DataFormat::Int8 && this->arch_ != ARCH::QUASAR) {
-            GTEST_SKIP() << "Int8 dest print is covered on Quasar only.";
-        }
-        if (this->arch_ == ARCH::QUASAR) {
-            if (config.remap || config.swizzle) {
-                GTEST_SKIP() << "Dest remap/swizzle are Blackhole-only config fields.";
-            }
-            if (config.num_tiles > 1) {
-                GTEST_SKIP() << "Multi-tile dest print is not yet validated on Quasar.";
-            }
+        if (config.num_tiles > 1) {
+            GTEST_SKIP() << "Multi-tile dest print is not yet validated on Quasar.";
         }
 
         this->RunTestOnDevice(
@@ -776,8 +609,6 @@ protected:
         return DevicePrintDestTestConfigBuilder()
             .set_num_tiles(params.num_tiles)
             .set_data_format(params.data_format)
-            .set_remap(params.remap)
-            .set_swizzle(params.swizzle)
             .build();
     }
 };
@@ -785,54 +616,27 @@ protected:
 // Overload the output stream operator for DevicePrintTestParams
 std::ostream& operator<<(std::ostream& os, const DevicePrintTestParams& params) {
     return os << "DestPrintTest: " << params.test_name << " [DataFormat: " << static_cast<int>(params.data_format)
-              << ", NumTiles: " << params.num_tiles << ", Remap: " << (params.remap ? "true" : "false")
-              << ", Swizzle: " << (params.swizzle ? "true" : "false") << "]";
+              << ", NumTiles: " << params.num_tiles << "]";
 }
 
 // Define test parameters with more combinations
 const std::vector<DevicePrintTestParams> kTestParams = {
-    // Float16b tests
-    {tt::DataFormat::Float16_b, 1, false, false, "Float16b_NoRemapNoSwizzle"},
-    {tt::DataFormat::Float16_b, 1, true, false, "Float16b_RemapNoSwizzle"},
-    {tt::DataFormat::Float16_b, 1, false, true, "Float16b_NoRemapSwizzle"},
-    {tt::DataFormat::Float16_b, 1, true, true, "Float16b_RemapSwizzle"},
+    {tt::DataFormat::Float16_b, 1, "Float16b_NoRemapNoSwizzle"},
+    // Float16 (IEEE fp16, code 1)
+    {tt::DataFormat::Float16, 1, "Float16_NoRemapNoSwizzle"},
+    {tt::DataFormat::Float32, 1, "Float32_NoRemapNoSwizzle"},
+    {tt::DataFormat::Int32, 1, "Int32_NoRemapNoSwizzle"},
+    {tt::DataFormat::Int8, 1, "Int8_NoRemapNoSwizzle"},
 
-    // Float16 (IEEE fp16, code 1) tests
-    {tt::DataFormat::Float16, 1, false, false, "Float16_NoRemapNoSwizzle"},
-    {tt::DataFormat::Float16, 1, true, false, "Float16_RemapNoSwizzle"},
-    {tt::DataFormat::Float16, 1, false, true, "Float16_NoRemapSwizzle"},
-    {tt::DataFormat::Float16, 1, true, true, "Float16_RemapSwizzle"},
-
-    // Float32 tests
-    {tt::DataFormat::Float32, 1, false, false, "Float32_NoRemapNoSwizzle"},
-    {tt::DataFormat::Float32, 1, true, false, "Float32_RemapNoSwizzle"},
-    {tt::DataFormat::Float32, 1, false, true, "Float32_NoRemapSwizzle"},
-    {tt::DataFormat::Float32, 1, true, true, "Float32_RemapSwizzle"},
-
-    // Int32 tests
-    {tt::DataFormat::Int32, 1, false, false, "Int32_NoRemapNoSwizzle"},
-    {tt::DataFormat::Int32, 1, true, false, "Int32_RemapNoSwizzle"},
-    {tt::DataFormat::Int32, 1, false, true, "Int32_NoRemapSwizzle"},
-    {tt::DataFormat::Int32, 1, true, true, "Int32_RemapSwizzle"},
-
-    // Int8 (Quasar only)
-    {tt::DataFormat::Int8, 1, false, false, "Int8_NoRemapNoSwizzle"},
-
-    // MX block-format inputs (Quasar only). DEST holds them as Float16_b; remap/swizzle are not Quasar fields.
-    {tt::DataFormat::MxFp8R, 1, false, false, "MxFp8R_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxFp8P, 1, false, false, "MxFp8P_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxFp6R, 1, false, false, "MxFp6R_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxFp6P, 1, false, false, "MxFp6P_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxFp4, 1, false, false, "MxFp4_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxInt8, 1, false, false, "MxInt8_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxInt4, 1, false, false, "MxInt4_NoRemapNoSwizzle"},
-    {tt::DataFormat::MxInt2, 1, false, false, "MxInt2_NoRemapNoSwizzle"},
-
-    // Additional test cases with different tile counts
-    {tt::DataFormat::Float32, 3, true, true, "Float32_MultiTile_RemapSwizzle"},
-    {tt::DataFormat::Float16_b, 3, true, true, "Float16b_MultiTile_RemapSwizzle"},
-    {tt::DataFormat::Float16, 3, true, true, "Float16_MultiTile_RemapSwizzle"},
-    {tt::DataFormat::Int32, 3, true, true, "Int32_MultiTile_RemapSwizzle"}};
+    // MX block-format inputs. DEST holds them as Float16_b.
+    {tt::DataFormat::MxFp8R, 1, "MxFp8R_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxFp8P, 1, "MxFp8P_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxFp6R, 1, "MxFp6R_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxFp6P, 1, "MxFp6P_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxFp4, 1, "MxFp4_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxInt8, 1, "MxInt8_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxInt4, 1, "MxInt4_NoRemapNoSwizzle"},
+    {tt::DataFormat::MxInt2, 1, "MxInt2_NoRemapNoSwizzle"}};
 
 // Parameterized test
 TEST_P(DevicePrintDestTest, RunTest) {

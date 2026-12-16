@@ -30,7 +30,7 @@ Intra `channels` sit on the mesh. Intermesh `channels` sit on each connection. I
 In the process, set relaxed system health before fabric init:
 
 ```cpp
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 tt::tt_fabric::SetFabricConfig(
     tt::tt_fabric::FabricConfig::FABRIC_2D,

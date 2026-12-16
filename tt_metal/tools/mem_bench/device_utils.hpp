@@ -7,27 +7,24 @@
 #include <stdint.h>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <optional>
 #include <vector>
 
 #include "context.hpp"
 
-namespace tt::tt_metal {
-class Program;
-
-namespace tools::mem_bench {
+namespace tt::tt_metal::tools::mem_bench {
 struct Context;
-}  // namespace tools::mem_bench
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::tools::mem_bench
 
 namespace tt::tt_metal::tools::mem_bench {
 
 std::vector<uint32_t> read_cores(distributed::MeshDevice* device, const CoreRange& cores, uint32_t addr);
 
+// Adds a PCIe bench kernel (and the work unit placing it) to `spec`. Returns the cores it runs on.
 std::optional<CoreRange> configure_kernels(
     distributed::MeshDevice* device,
-    tt::tt_metal::Program& program,
+    ProgramSpec& spec,
     const Context& context,
     uint32_t start_y,
     uint32_t num_kernels,

@@ -15,7 +15,7 @@
 #include <utility>
 
 #include <tt-metalium/execution/mesh_command_queue.hpp>
-#include <tt-metalium/experimental/allocation_context.hpp>
+#include "impl/allocator/allocation_context.hpp"
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
@@ -45,7 +45,7 @@
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
 #include "tt_metal/impl/trace/trace_node.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 
 namespace tt::tt_metal {
 
@@ -509,7 +509,7 @@ void CommandList::Impl::deallocate() {
 }
 
 void CommandList::Impl::verify_no_dram_overlap() const {
-    const auto& allocator = mesh_device->allocator_impl();
+    const auto& allocator = mesh_device->impl().allocator_impl();
     const auto allocations = allocator->get_dram_allocations();
     for (const auto& region : registry.tensor_regions) {
         if (region.buffer_type != BufferType::DRAM || region.size_per_bank == 0) {
@@ -754,7 +754,7 @@ CommandListData CommandListBuilderImpl::serialize_range(
         const auto core_type = hal.get_programmable_core_type(i);
         const uint32_t start = hal.get_dev_addr(core_type, HalL1MemAddrType::KERNEL_CONFIG);
         const uint32_t size = core_type == HalProgrammableCoreType::TENSIX
-                                  ? mesh_device.allocator_impl()->get_config().l1_unreserved_base - start
+                                  ? mesh_device.impl().allocator_impl()->get_config().l1_unreserved_base - start
                                   : hal.get_dev_size(core_type, HalL1MemAddrType::KERNEL_CONFIG);
         ringbuffer_configs.push_back({start, size});
     }
@@ -956,7 +956,7 @@ std::shared_ptr<MeshBuffer> CommandListBuilderImpl::allocate_and_commit(
     const size_t page_size = trace_dispatch::compute_interleaved_trace_buf_page_size(
         descriptor.max_command_stream_bytes(), mesh_device.allocator()->get_num_banks(BufferType::DRAM));
     const size_t padded_size = round_up(descriptor.max_command_stream_bytes(), page_size);
-    const auto trace_region_size = mesh_device.allocator_impl()->get_config().trace_region_size;
+    const auto trace_region_size = mesh_device.impl().allocator_impl()->get_config().trace_region_size;
     const BufferType buffer_type = trace_region_size == 0 ? BufferType::DRAM : BufferType::TRACE;
     const std::optional<bool> bottom_up = trace_region_size == 0 ? std::optional<bool>{false} : std::nullopt;
 

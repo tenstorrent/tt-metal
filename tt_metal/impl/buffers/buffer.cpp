@@ -7,7 +7,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -20,13 +20,13 @@
 #include <utility>
 #include "context/context_types.hpp"
 #include "fmt/base.h"
-#include "lightmetal/host_api_capture_helpers.hpp"
 #include <tt_stl/strong_type.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
+#include "distributed/mesh_device_impl.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tracy/Tracy.hpp"
 
@@ -34,8 +34,8 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include "impl/buffers/generate_buffer_page_mapping.hpp"
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/range_lockstep_allocation/buffer.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -134,8 +134,7 @@ bool is_l1_impl(BufferType buffer_type) { return buffer_type == BufferType::L1 o
 // LiveDramRanges symbols are always linked but never touched. Uses the device's own
 // context (matching the Tracy lookups below) so it is correct under multiple contexts.
 //
-// extract_context_id() calls MeshDevice::get_mesh_device() -> shared_from_this(), which
-// throws std::bad_weak_ptr when the MeshDevice is mid-destruction (e.g. buffers freed from
+// Resolving the device's context could throw std::bad_weak_ptr when the MeshDevice is mid-destruction (e.g. buffers freed from
 // ~ProgramImpl during device teardown). This runs inside ~Buffer (noexcept), so an escaping
 // throw would std::terminate. Treat that case as non-emule: the range registry is being torn
 // down anyway, so skipping the removal is harmless (and hardware already returns false here).
@@ -144,9 +143,20 @@ bool is_l1_impl(BufferType buffer_type) { return buffer_type == BufferType::L1 o
 // already be dangling at teardown. See Buffer::deallocate().
 std::atomic<bool> emule_device_seen{false};
 
-inline bool is_emule_device(const IDevice* device) {
+// The members below exist on both Device and MeshDeviceImpl with the same meaning for allocation.
+ContextId context_id_of(const DeviceOrMesh& device) {
+    return std::visit([](const auto* d) { return d->get_context_id(); }, device);
+}
+int id_of(const DeviceOrMesh& device) {
+    return std::visit([](const auto* d) { return static_cast<int>(d->id()); }, device);
+}
+SubDeviceManagerId active_sub_device_manager_id_of(const DeviceOrMesh& device) {
+    return std::visit([](const auto* d) { return d->get_active_sub_device_manager_id(); }, device);
+}
+
+inline bool is_emule_device(const DeviceOrMesh& device) {
     try {
-        bool emule = MetalContext::instance(extract_context_id(device)).get_cluster().get_target_device_type() ==
+        bool emule = MetalContext::instance(context_id_of(device)).get_cluster().get_target_device_type() ==
                      tt::TargetDevice::Emule;
         if (emule) {
             emule_device_seen.store(true, std::memory_order_relaxed);
@@ -169,19 +179,19 @@ inline bool is_emule_device(const IDevice* device) {
 // union produces an answer for the mesh as a whole rather than for one chip, which is as precise
 // as a mesh-wide shard grid can be asked to be; MeshBuffer then re-creates a Buffer per coordinate
 // against that coordinate's own device, and those get an exact per-chip answer.
-std::unordered_set<CoreCoord> claimed_service_cores(const IDevice* device) {
-    const auto& service_cores = MetalContext::instance(extract_context_id(device)).get_service_core_manager().impl();
+std::unordered_set<CoreCoord> claimed_service_cores(const DeviceOrMesh& device) {
+    const auto& service_cores = MetalContext::instance(context_id_of(device)).get_service_core_manager().impl();
     std::unordered_set<CoreCoord> claimed;
     if (!service_cores.has_any_claims()) {
         return claimed;
     }
-    if (const auto* mesh = dynamic_cast<const distributed::MeshDevice*>(device)) {
-        for (auto chip_id : mesh->get_device_ids()) {
+    if (auto* const* mesh = std::get_if<distributed::MeshDeviceImpl*>(&device)) {
+        for (auto chip_id : (*mesh)->get_device_ids()) {
             const auto chip_claimed = service_cores.claimed_cores(chip_id);
             claimed.insert(chip_claimed.begin(), chip_claimed.end());
         }
     } else {
-        claimed = service_cores.claimed_cores(device->id());
+        claimed = service_cores.claimed_cores(std::get<Device*>(device)->id());
     }
     return claimed;
 }
@@ -194,7 +204,7 @@ void validate_buffer_parameters(
     const std::optional<ShardSpecBuffer>& shard_spec,
     const std::optional<BufferDistributionSpec>& buffer_distribution_spec,
     const AllocatorImpl& allocator,
-    const IDevice* device) {
+    const DeviceOrMesh& device) {
     if (is_sharded(buffer_layout)) {
         TT_FATAL(
             shard_spec.has_value() || buffer_distribution_spec.has_value(),
@@ -367,7 +377,7 @@ std::tuple<std::vector<std::vector<uint32_t>>, std::vector<std::array<uint32_t, 
 
 void validate_sub_device_id(
     std::optional<SubDeviceId> sub_device_id,
-    IDevice* device,
+    const DeviceOrMesh& device,
     BufferType buffer_type,
     const std::optional<ShardSpecBuffer>& shard_spec) {
     // No need to validate if we're using the global allocator or not sharding
@@ -376,7 +386,9 @@ void validate_sub_device_id(
     }
     TT_FATAL(shard_spec.has_value(), "Specifying sub-device for buffer requires buffer to be sharded");
     TT_FATAL(is_l1_impl(buffer_type), "Specifying sub-device for buffer requires buffer to be L1");
-    const auto& sub_device_cores = device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id.value());
+    const auto sub_device_cores = std::visit(
+        [&](const auto* d) { return d->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id.value()); },
+        device);
     const auto& shard_cores = shard_spec->grid();
     TT_FATAL(
         sub_device_cores.contains(shard_cores),
@@ -385,13 +397,14 @@ void validate_sub_device_id(
         sub_device_cores);
 }
 
-void validate_sub_device_manager_id(std::optional<SubDeviceManagerId> sub_device_manager_id, IDevice* device) {
+void validate_sub_device_manager_id(
+    std::optional<SubDeviceManagerId> sub_device_manager_id, const DeviceOrMesh& device) {
     if (sub_device_manager_id.has_value()) {
         TT_FATAL(
-            sub_device_manager_id.value() == device->get_active_sub_device_manager_id(),
+            sub_device_manager_id.value() == active_sub_device_manager_id_of(device),
             "Sub-device manager id mismatch. Buffer sub-device manager id: {}, Device active sub-device manager id: {}",
             sub_device_manager_id.value(),
-            device->get_active_sub_device_manager_id());
+            active_sub_device_manager_id_of(device));
     }
 }
 
@@ -491,7 +504,7 @@ UncompressedBufferPageMapping generate_buffer_page_mapping(const Buffer& buffer)
 }
 
 BufferImpl::BufferImpl(
-    IDevice* device,
+    DeviceOrMesh device,
     DeviceAddr size,
     DeviceAddr page_size,
     const BufferType buffer_type,
@@ -512,7 +525,8 @@ BufferImpl::BufferImpl(
     buffer_distribution_spec_(sharding_args.buffer_distribution_spec()),
     per_core_allocation_(experimental::per_core_allocation::is_per_core_allocation(sharding_args)),
     range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)) {
-    TT_FATAL(this->device_ != nullptr, "Device needs to not be null.");
+    TT_FATAL(
+        std::visit([](const auto* d) { return d != nullptr; }, this->device_), "Device needs to not be null.");
     // BufferShardingArgs does not know the buffer type; this is the first point where both are visible.
     TT_FATAL(
         !this->range_lockstep_allocation_ || buffer_type == BufferType::L1,
@@ -520,10 +534,11 @@ BufferImpl::BufferImpl(
         enchantum::to_string(buffer_type));
     if (this->sub_device_id_.has_value()) {
         validate_sub_device_id(this->sub_device_id_, this->device_, buffer_type, shard_spec_);
-        this->sub_device_manager_id_ = this->device_->get_active_sub_device_manager_id();
-        this->allocator_ = device->allocator_impl(*this->sub_device_id_).get();
+        this->sub_device_manager_id_ = active_sub_device_manager_id_of(this->device_);
+        this->allocator_ =
+            std::visit([&](const auto* d) { return d->allocator_impl(*this->sub_device_id_).get(); }, this->device_);
     } else {
-        this->allocator_ = device->allocator_impl().get();
+        this->allocator_ = std::visit([](const auto* d) { return d->allocator_impl().get(); }, this->device_);
     }
     validate_buffer_parameters(
         size,
@@ -550,7 +565,7 @@ BufferImpl& Buffer::impl() {
 }
 
 std::shared_ptr<Buffer> BufferImpl::create(
-    IDevice* device,
+    DeviceOrMesh device,
     DeviceAddr size,
     DeviceAddr page_size,
     const BufferType buffer_type,
@@ -569,7 +584,7 @@ std::shared_ptr<Buffer> BufferImpl::create(
 }
 
 std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
-    IDevice* device,
+    DeviceOrMesh device,
     DeviceAddr size,
     DeviceAddr page_size,
     const BufferType buffer_type,
@@ -581,7 +596,7 @@ std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
 }
 
 std::shared_ptr<Buffer> BufferImpl::create_owning(
-    IDevice* device,
+    DeviceOrMesh device,
     DeviceAddr size,
     DeviceAddr page_size,
     const BufferType buffer_type,
@@ -589,7 +604,6 @@ std::shared_ptr<Buffer> BufferImpl::create_owning(
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id,
     const std::optional<size_t> unique_id) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
 
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device,
@@ -609,23 +623,12 @@ std::shared_ptr<Buffer> BufferImpl::create_owning(
 
     buffer->impl().allocate_impl(*buffer);
 
-    LIGHT_METAL_TRACE_FUNCTION_CALL(
-        CaptureBufferCreate,
-        buffer,
-        device,
-        std::nullopt,
-        size,
-        page_size,
-        buffer_type,
-        sharding_args,
-        bottom_up,
-        sub_device_id);
 
     return buffer;
 }
 
 std::shared_ptr<Buffer> BufferImpl::create(
-    IDevice* device,
+    DeviceOrMesh device,
     DeviceAddr address,
     DeviceAddr size,
     DeviceAddr page_size,
@@ -633,7 +636,6 @@ std::shared_ptr<Buffer> BufferImpl::create(
     const BufferShardingArgs& sharding_args,
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id) {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, false /* owns data */));
 
@@ -643,33 +645,22 @@ std::shared_ptr<Buffer> BufferImpl::create(
     // Explicit-address (non-owning) buffers skip allocate_impl(), so register their
     // extent here (removed in deallocate()): per-core for L1,
     // full size for DRAM — mirroring the allocate_impl() registration.
-    if (is_emule_device(device) && buffer->impl().size_ != 0) {
+    if (is_emule_device(buffer->impl().device_) && buffer->impl().size_ != 0) {
         if (buffer_type == BufferType::L1 || buffer_type == BufferType::L1_SMALL) {
             tt::tt_metal::emule::LiveL1Ranges::add(
-                device->id(),
+                id_of(buffer->impl().device_),
                 static_cast<uint32_t>(address),
                 static_cast<uint32_t>(address + buffer->aligned_size_per_bank()),
                 buffer->impl().unique_id_);
         } else if (buffer_type == BufferType::DRAM) {
             tt::tt_metal::emule::LiveDramRanges::add(
-                device->id(),
+                id_of(buffer->impl().device_),
                 static_cast<uint32_t>(address),
                 static_cast<uint32_t>(address + size),
                 buffer->impl().unique_id_);
         }
     }
 
-    LIGHT_METAL_TRACE_FUNCTION_CALL(
-        CaptureBufferCreate,
-        buffer,
-        device,
-        address,
-        size,
-        page_size,
-        buffer_type,
-        sharding_args,
-        bottom_up,
-        sub_device_id);
 
     return buffer;
 }
@@ -729,13 +720,13 @@ void BufferImpl::allocate_impl(Buffer& self) {
             if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
                 // Per-core footprint, not the aggregate size_ (spans all banks).
                 tt::tt_metal::emule::LiveL1Ranges::add(
-                    device_->id(),
+                    id_of(device_),
                     static_cast<uint32_t>(address_),
                     static_cast<uint32_t>(address_ + self.aligned_size_per_bank()),
                     unique_id_);
             } else if (buffer_type_ == BufferType::DRAM) {
                 tt::tt_metal::emule::LiveDramRanges::add(
-                    device_->id(),
+                    id_of(device_),
                     static_cast<uint32_t>(address_),
                     static_cast<uint32_t>(address_ + size_),
                     unique_id_);
@@ -743,11 +734,11 @@ void BufferImpl::allocate_impl(Buffer& self) {
         }
 
 #if defined(TRACY_ENABLE)
-        if (tt::tt_metal::MetalContext::instance(extract_context_id(device_))
+        if (tt::tt_metal::MetalContext::instance(context_id_of(device_))
                 .rtoptions()
                 .get_profiler_buffer_usage_enabled()) {
             TracyAllocN(
-                reinterpret_cast<const void*>(address_), size_, get_buffer_location_name(buffer_type_, device_->id()));
+                reinterpret_cast<const void*>(address_), size_, get_buffer_location_name(buffer_type_, id_of(device_)));
         }
 #endif
     }
@@ -766,9 +757,9 @@ void BufferImpl::deallocate(Buffer& self) {
             // Guard on status: the explicit-call + destructor double-deallocate must remove once.
             if (allocation_status_ == AllocationStatus::ALLOCATED && size_ != 0) {
                 if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
-                    tt::tt_metal::emule::LiveL1Ranges::remove(device_->id(), unique_id_);
+                    tt::tt_metal::emule::LiveL1Ranges::remove(id_of(device_), unique_id_);
                 } else if (buffer_type_ == BufferType::DRAM) {
-                    tt::tt_metal::emule::LiveDramRanges::remove(device_->id(), unique_id_);
+                    tt::tt_metal::emule::LiveDramRanges::remove(id_of(device_), unique_id_);
                 }
             }
             allocation_status_ = AllocationStatus::DEALLOCATED;
@@ -783,48 +774,45 @@ void BufferImpl::deallocate_impl(Buffer& self) {
         return;
     }
 
-    if (device_->is_initialized() && size_ != 0) {
+    if (std::visit([](const auto* d) { return d->is_initialized(); }, device_) && size_ != 0) {
         // address_ is only modified from this thread, no sync required
         GraphTracker::instance().track_deallocate(&self);
         if (!GraphTracker::instance().hook_deallocate(&self) && !hooked_allocation_) {
 #if defined(TRACY_ENABLE)
-            if (tt::tt_metal::MetalContext::instance(extract_context_id(device_))
+            if (tt::tt_metal::MetalContext::instance(context_id_of(device_))
                     .rtoptions()
                     .get_profiler_buffer_usage_enabled()) {
                 TracyFreeN(
                     reinterpret_cast<const void*>(self.address()),
-                    get_buffer_location_name(buffer_type_, device_->id()));
+                    get_buffer_location_name(buffer_type_, id_of(device_)));
             }
 #endif
             validate_sub_device_manager_id(sub_device_manager_id_, device_);
             if (is_emule_device(device_)) {
                 if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
-                    tt::tt_metal::emule::LiveL1Ranges::remove(device_->id(), unique_id_);
-                    tt::tt_metal::emule::LiveL1PaddingRanges::clear(device_->id(), static_cast<uint32_t>(address_));
+                    tt::tt_metal::emule::LiveL1Ranges::remove(id_of(device_), unique_id_);
+                    tt::tt_metal::emule::LiveL1PaddingRanges::clear(id_of(device_), static_cast<uint32_t>(address_));
                 } else if (buffer_type_ == BufferType::DRAM) {
-                    tt::tt_metal::emule::LiveDramRanges::remove(device_->id(), unique_id_);
+                    tt::tt_metal::emule::LiveDramRanges::remove(id_of(device_), unique_id_);
                 }
             }
             allocator_->deallocate_buffer(&self);
         }
-
-        // Capture deallocates here instead of higher levels.
-        LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-        LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDeallocate, self);
     }
 
     allocation_status_ = AllocationStatus::DEALLOCATED;
 }
 
 Buffer::~Buffer() {
-    LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDelete, *this);
     if (impl_ && impl_->allocation_status_ != BufferImpl::AllocationStatus::DEALLOCATED) {
         impl_->deallocate(*this);
     }
 }
 
-IDevice* Buffer::device() const { return impl_->device_; }
+distributed::MeshDevice* Buffer::device() const {
+    const auto* mesh_impl = impl_->mesh_device();
+    return mesh_impl != nullptr ? &mesh_impl->mesh_device() : nullptr;
+}
 DeviceAddr Buffer::size() const { return impl_->size_; }
 bool Buffer::is_allocated() const { return impl_->is_allocated(); }
 BufferType Buffer::buffer_type() const { return impl_->buffer_type_; }

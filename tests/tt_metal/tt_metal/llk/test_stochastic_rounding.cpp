@@ -5,23 +5,17 @@
 #include <bit>
 #include <cmath>
 #include <gtest/gtest.h>
-#include <map>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include "command_queue_fixture.hpp"
 #include "single_node_dfb_program.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/test_utils/packing.hpp"
-#include <tt-umd/types/arch.hpp>
 
 namespace tt::tt_metal {
 
@@ -113,8 +107,8 @@ StochasticRoundingResult count_rounding(
     };
 }
 
-/// @brief Quasar: the same stochastic rounding program over the 2.0 host API.
-StochasticRoundingResult run_stochastic_rounding_quasar(
+/// @brief Float32 input -> SFPU stochastic round -> BFloat16 output, on node {0,0}.
+StochasticRoundingResult run_stochastic_rounding(
     distributed::MeshDevice& mesh_device, const StochasticRoundingConfig& test_config) {
     const RoundingBounds bounds = rounding_bounds(test_config);
     const auto num_tiles = static_cast<uint32_t>(test_config.num_tiles);
@@ -141,127 +135,6 @@ StochasticRoundingResult run_stochastic_rounding_quasar(
     return count_rounding(dest_buffer_data, test_config, bounds);
 }
 
-/// @brief Run stochastic rounding and return the results.
-/// @param cq - Mesh command queue
-/// @param test_config - Test configuration
-/// @return StochasticRoundingResult with counts of rounded up/down values
-StochasticRoundingResult run_stochastic_rounding(
-    distributed::MeshCommandQueue& cq, const StochasticRoundingConfig& test_config) {
-    if (cq.device()->arch() == tt::ARCH::QUASAR) {
-        return run_stochastic_rounding_quasar(*cq.device(), test_config);
-    }
-    size_t num_tiles = test_config.num_tiles;
-    uint32_t seed = test_config.seed;
-    const RoundingBounds bounds = rounding_bounds(test_config);
-    const float test_value = bounds.test_value;
-
-    const size_t tile_byte_size_input = 4U * tt::constants::TILE_HW;   // Float32: 4 bytes per element
-    const size_t tile_byte_size_output = 2U * tt::constants::TILE_HW;  // BFloat16: 2 bytes per element
-    const size_t input_byte_size = num_tiles * tile_byte_size_input;
-    const size_t output_byte_size = num_tiles * tile_byte_size_output;
-    const size_t num_elements = num_tiles * tt::constants::TILE_HW;
-
-    tt_metal::Program program = tt_metal::CreateProgram(*cq.device());
-    auto mesh_workload = distributed::MeshWorkload();
-
-    auto input_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = input_byte_size},
-        {.page_size = input_byte_size, .buffer_type = tt_metal::BufferType::DRAM},
-        cq.device());
-    auto output_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = output_byte_size},
-        {.page_size = output_byte_size, .buffer_type = tt_metal::BufferType::DRAM},
-        cq.device());
-
-    uint32_t input_dram_byte_address = input_dram_buffer->address();
-    uint32_t output_dram_byte_address = output_dram_buffer->address();
-
-    std::vector<uint32_t> packed_input(num_elements);
-    uint32_t test_value_bits = std::bit_cast<uint32_t>(test_value);
-    std::fill(packed_input.begin(), packed_input.end(), test_value_bits);
-
-    std::vector<uint32_t> compute_kernel_args = {
-        static_cast<uint32_t>(num_tiles),  // per_core_block_cnt
-        seed                               // seed for PRNG
-    };
-
-    std::vector<uint32_t> reader_rt_args = {
-        input_dram_byte_address,
-        0,
-        static_cast<uint32_t>(num_tiles),
-    };
-
-    std::vector<uint32_t> writer_rt_args = {
-        output_dram_byte_address,
-        0,
-        static_cast<uint32_t>(num_tiles),
-    };
-
-    CoreRange core_range({0, 0}, {0, 0});
-    CoreRangeSet cores({core_range});
-
-    // Input CB: Float32
-    tt_metal::CircularBufferConfig l1_input_cb_config =
-        tt_metal::CircularBufferConfig(input_byte_size, {{tt::CBIndex::c_0, tt::DataFormat::Float32}})
-            .set_page_size(tt::CBIndex::c_0, tile_byte_size_input);
-    tt_metal::CreateCircularBuffer(program, core_range, l1_input_cb_config);
-
-    // Output CB: BFloat16
-    tt_metal::CircularBufferConfig l1_output_cb_config =
-        tt_metal::CircularBufferConfig(output_byte_size, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}})
-            .set_page_size(tt::CBIndex::c_16, tile_byte_size_output);
-    tt_metal::CreateCircularBuffer(program, core_range, l1_output_cb_config);
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary.cpp",
-        cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    std::map<std::string, std::string> sfpu_defines = {
-        {"SFPU_OP_ROUND_FAMILY_INCLUDE", "1"},
-    };
-
-    // We want to retain float32 precision when copying tile to DST register
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    unpack_to_dest_mode[tt::CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
-
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/stochastic_rounding_sfpu.cpp",
-        cores,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = true,
-            .unpack_to_dest_mode = unpack_to_dest_mode,
-            .math_approx_mode = false,
-            .compile_args = compute_kernel_args,
-            .defines = sfpu_defines});
-
-    for (const CoreCoord& core_coord : core_range) {
-        SetRuntimeArgs(program, writer_kernel, core_coord, writer_rt_args);
-        SetRuntimeArgs(program, reader_kernel, core_coord, reader_rt_args);
-    }
-
-    mesh_workload.add_program(distributed::MeshCoordinateRange(cq.device()->shape()), std::move(program));
-
-    distributed::EnqueueWriteMeshBuffer(cq, input_dram_buffer, packed_input, false);
-    distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
-    distributed::Finish(cq);
-
-    std::vector<uint32_t> dest_buffer_data;
-    distributed::ReadShard(cq, dest_buffer_data, output_dram_buffer, distributed::MeshCoordinate(0, 0));
-
-    return count_rounding(dest_buffer_data, test_config, bounds);
-}
-
 }  // namespace unit_tests::compute::stochastic_rounding
 
 using namespace unit_tests::compute::stochastic_rounding;
@@ -279,7 +152,7 @@ TEST_P(StochasticRoundingSingleCardFixture, TensixStochasticRoundingCorrectness)
         test_config.seed,
         test_config.base_value);
 
-    auto result = run_stochastic_rounding(devices_.at(0)->mesh_command_queue(0), test_config);
+    auto result = run_stochastic_rounding(*devices_.at(0), test_config);
     EXPECT_EQ(result.count_rounded_down + result.count_rounded_up, result.total);
 }
 
@@ -312,7 +185,7 @@ TEST_P(StochasticRoundingDistributionFixture, TensixStochasticRoundingDistributi
         test_config.base_value,
         test_config.fraction);
 
-    auto result = run_stochastic_rounding(devices_.at(0)->mesh_command_queue(0), test_config);
+    auto result = run_stochastic_rounding(*devices_.at(0), test_config);
 
     float actual_ratio = static_cast<float>(result.count_rounded_up) / static_cast<float>(result.total);
     float expected_ratio = test_config.fraction;

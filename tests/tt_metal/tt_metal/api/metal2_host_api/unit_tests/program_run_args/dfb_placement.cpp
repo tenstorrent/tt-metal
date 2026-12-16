@@ -14,6 +14,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/dfb_placement_test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -38,7 +39,7 @@ TYPED_TEST(DFBPlacementRunArgsTest, CPU_DFBPlacementResizeReservesLargerRegion) 
     Program program(fixture_device, spec);
     ProgramRunArgs args{.dfb_run_overrides = {{.dfb = DFBSpecName{"dfb_0"}, .num_entries = 8}}};
     program.set_program_run_args(args);
-    program.impl().compile_and_allocate(&fixture_device, false);
+    program.impl().compile_and_allocate(&fixture_device.impl(), false);
     const auto first = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_0"));
     const auto next = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_1"));
     EXPECT_GE(next->uniform_alloc_addr(), first->uniform_alloc_addr() + 8 * spec.dataflow_buffers[0].entry_size);
@@ -51,7 +52,7 @@ TYPED_TEST(DFBPlacementRunArgsTest, CPU_DFBPlacementResizeKeepsExcludedMemoryAva
     Program program(fixture_device, spec);
     ProgramRunArgs args{.dfb_run_overrides = {{.dfb = DFBSpecName{"dfb_0"}, .num_entries = 8}}};
     program.set_program_run_args(args);
-    program.impl().compile_and_allocate(&fixture_device, false);
+    program.impl().compile_and_allocate(&fixture_device.impl(), false);
     const auto first = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_0"));
     const auto second = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_1"));
     EXPECT_EQ(first->uniform_alloc_addr(), second->uniform_alloc_addr());

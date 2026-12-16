@@ -39,7 +39,7 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "tt-metalium/vocabulary/mesh_coord.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt_metal/fabric/routing_table_generator.hpp"

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "impl/range_lockstep_allocation/buffer.hpp"
+#include "impl/per_core_allocation/buffer.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include <tt_stl/assert.hpp>

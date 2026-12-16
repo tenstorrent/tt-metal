@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "impl/tensor/topology/tensor_topology.hpp"
 
 #include "host_tensor_impl.hpp"
 #include "spec/layout/tensor_layout_impl.hpp"

@@ -6,7 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-logger/tt-logger.hpp>
 

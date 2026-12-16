@@ -12,10 +12,10 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
+#include "tt_metal/impl/range_lockstep_allocation/buffer.hpp"
+#include "tt_metal/impl/range_lockstep_allocation/memory_config.hpp"
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include <cstdint>
 #include <cstdlib>
 #include "noc_overlay_parameters.h"
@@ -16,24 +17,23 @@
 //
 
 // reader kernel
-constexpr uint32_t my_rd_dst_addr = get_compile_time_arg_val(0);  // L1
-constexpr uint32_t pcie_rd_base = get_compile_time_arg_val(1);
-constexpr uint32_t pcie_rd_size = get_compile_time_arg_val(2);
+constexpr uint32_t my_rd_dst_addr = get_arg(args::my_rd_dst_addr);  // L1
+constexpr uint32_t pcie_rd_base = get_arg(args::pcie_rd_base);
+constexpr uint32_t pcie_rd_size = get_arg(args::pcie_rd_size);
 constexpr uint32_t pcie_rd_end = pcie_rd_base + pcie_rd_size;
-constexpr uint32_t pcie_rd_transfer_size = get_compile_time_arg_val(3);
-constexpr uint32_t my_bytes_rd_addr = get_compile_time_arg_val(4);
+constexpr uint32_t pcie_rd_transfer_size = get_arg(args::pcie_rd_transfer_size);
+constexpr uint32_t my_bytes_rd_addr = get_arg(args::my_bytes_rd_addr);
 
 // writer kernel
-constexpr uint32_t reserved_0 = get_compile_time_arg_val(5);
-constexpr uint32_t pcie_wr_base = get_compile_time_arg_val(6);
-constexpr uint32_t pcie_wr_size = get_compile_time_arg_val(7);
+constexpr uint32_t pcie_wr_base = get_arg(args::pcie_wr_base);
+constexpr uint32_t pcie_wr_size = get_arg(args::pcie_wr_size);
 constexpr uint32_t pcie_wr_end = pcie_wr_base + pcie_wr_size;
-constexpr uint32_t pcie_wr_transfer_size = get_compile_time_arg_val(8);
-constexpr uint32_t my_bytes_wr_addr = get_compile_time_arg_val(9);
+constexpr uint32_t pcie_wr_transfer_size = get_arg(args::pcie_wr_transfer_size);
+constexpr uint32_t my_bytes_wr_addr = get_arg(args::my_bytes_wr_addr);
 
 // common to both
-constexpr uint32_t my_total_work = get_compile_time_arg_val(10);  // Total bytes to read+write
-constexpr uint32_t my_cycles_addr = get_compile_time_arg_val(11);
+constexpr uint32_t my_total_work = get_arg(args::my_total_work);  // Total bytes to read+write
+constexpr uint32_t my_cycles_addr = get_arg(args::my_cycles_addr);
 
 static_assert(my_bytes_rd_addr && my_bytes_wr_addr, "Must provide addresses for my_bytes_rd/wr_addr");
 static_assert(my_cycles_addr, "Must provide L1 address for cycles elapsed");

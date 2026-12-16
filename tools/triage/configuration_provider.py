@@ -9,7 +9,7 @@ Usage:
 
 Description:
     Data provider that fetches Inspector configuration (environment variables,
-    runtime options, TTNN configuration) once and caches it for other scripts.
+    runtime options) once and caches it for other scripts.
     Provides lookups by (scope, name).
 
 Owner:
@@ -45,7 +45,7 @@ class ConfigurationProvider:
         return self._entries
 
     def get(self, name: str, default: str | None = None) -> str | None:
-        # Names are unique across scopes (environment/rtOptions/ttnnConfig use disjoint conventions).
+        # Names are unique across scopes (environment/rtOptions use disjoint conventions).
         for entry in self._entries:
             if entry.name == name:
                 return entry.value

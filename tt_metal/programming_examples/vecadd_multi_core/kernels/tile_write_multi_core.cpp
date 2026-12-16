@@ -4,35 +4,41 @@
 
 #include <cstdint>
 
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+
 void kernel_main() {
-    uint32_t c_addr = get_arg_val<uint32_t>(0);
-    uint32_t n_tiles = get_arg_val<uint32_t>(1);
-    uint32_t start_tile_id = get_arg_val<uint32_t>(2);
+    // This node's slice of the work (per-node runtime arguments)
+    const uint32_t n_tiles = get_arg(args::n_tiles);
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
 
-    // The circular buffer that we are going to read from and write to DRAM
-    constexpr uint32_t cb_out0 = get_compile_time_arg_val(0);
+    // The dataflow buffer that we are going to read from and write to DRAM
+    DataflowBuffer out(dfb::out);
+    const uint32_t tile_size_bytes = out.get_entry_size();
 
-    // Address generator for the output buffer. This is faster than doing plain
-    // DRAM writes.
-    constexpr auto c_args = TensorAccessorArgs<1>();
-    const auto c = TensorAccessor(c_args, c_addr);
+    // Accessor for the output tensor.
+    TensorAccessor c(tensor::c);
 
-    // Calculate the range of tiles this core should process
+    // Calculate the range of tiles this node should process
     const uint32_t end_tile_id = start_tile_id + n_tiles;
 
-    // Loop over the assigned tiles and write them to the output buffer
+    Noc noc;
+
+    // Loop over the assigned tiles and write them to the output tensor
     for (uint32_t i = start_tile_id; i < end_tile_id; i++) {
-        // Make sure there is a tile in the circular buffer
-        cb_wait_front(cb_out0, 1);
-        uint32_t cb_out0_addr = get_read_ptr(cb_out0);
+        // Make sure there is a tile in the dataflow buffer
+        out.wait_front(1);
         // write the tile to DRAM
-        noc_async_write_page(i, c, cb_out0_addr);
-        // This will wait until the write is done. As an alternative, noc_async_writes_flushed()
+        noc.async_write(out, c, tile_size_bytes, {}, {.page_id = i});
+        // This will wait until the write is done. As an alternative, async_writes_flushed()
         // can be faster because it waits until the write request is sent. In that case, you
-        // have to use noc_async_write_barrier() at least once at the end of data movement
+        // have to use async_write_barrier() at least once at the end of data movement
         // kernel to make sure all writes are done.
-        noc_async_write_barrier();
+        noc.async_write_barrier();
         // Mark the tile as consumed
-        cb_pop_front(cb_out0, 1);
+        out.pop_front(1);
     }
 }

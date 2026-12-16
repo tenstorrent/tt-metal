@@ -23,6 +23,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -183,9 +184,9 @@ TEST_F(SRAMArenaDFBTest, CPU_LocalReallocationPreservesBorrowedAddress) {
     ProgramRunArgs args;
     args.advanced_options.sram_arena_args = {{SRAMArenaParamName{"arena"}, std::cref(arena)}};
     program.set_program_run_args(args);
-    program.impl().compile_and_allocate(&fixture_device(), false);
+    program.impl().compile_and_allocate(&fixture_device().impl(), false);
     program.impl().invalidate_dataflow_buffer_allocation();
-    program.impl().compile_and_allocate(&fixture_device(), false);
+    program.impl().compile_and_allocate(&fixture_device().impl(), false);
     EXPECT_EQ(ArenaDFB(program).core_lookup_.at(NodeCoord{0, 0}).second, ArenaBase(arena) + 1024);
     EXPECT_EQ(ArenaDFB(program).core_lookup_.at(NodeCoord{1, 0}).second, ArenaBase(arena) + 1024);
 }

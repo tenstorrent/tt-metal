@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <vector>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -322,13 +322,6 @@ template std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_run_time_args<tt:
     tt::tt_metal::Program&,
     const tt::tt_metal::CoreCoord&) const;
 
-template std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_run_time_args<tt::tt_metal::ProgramDescriptor>(
-    const tt::tt_metal::distributed::MeshDevice&,
-    const FabricNodeId&,
-    const FabricNodeId&,
-    uint32_t,
-    tt::tt_metal::ProgramDescriptor&,
-    const tt::tt_metal::CoreCoord&) const;
 
 template std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_run_time_args<tt::tt_metal::Program>(
     const ControlPlane&,
@@ -338,13 +331,6 @@ template std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_run_time_args<tt:
     tt::tt_metal::Program&,
     const tt::tt_metal::CoreCoord&) const;
 
-template std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_run_time_args<tt::tt_metal::ProgramDescriptor>(
-    const ControlPlane&,
-    const FabricNodeId&,
-    const FabricNodeId&,
-    uint32_t,
-    tt::tt_metal::ProgramDescriptor&,
-    const tt::tt_metal::CoreCoord&) const;
 
 uint8_t FabricMuxConfig::get_num_buffers(FabricMuxChannelType channel_type) const {
     return channel_type == FabricMuxChannelType::FULL_SIZE_CHANNEL ? num_buffers_full_size_channel_
@@ -505,15 +491,6 @@ uint32_t FabricMuxConfig::validate_program_local_l1_placement() const {
         "offsets into the map, but base_l1_address is {}",
         memory_map_.status.base_address);
     return static_cast<uint32_t>(tt::align(get_memory_map_end_address(), noc_aligned_address_size_bytes_));
-}
-
-void FabricMuxConfig::place_in_program_local_l1(
-    tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::CoreRangeSet& mux_cores) {
-    const uint32_t map_size = validate_program_local_l1_placement();
-    const auto placement = detail::reserve_fabric_mux_program_local_l1(desc, mux_cores, map_size);
-    in_program_local_l1_ = true;
-    program_local_l1_cb_index_ = placement.cb_index;
-    l1_base_semaphore_id_ = placement.l1_base_semaphore_id;
 }
 
 void FabricMuxConfig::place_in_program_local_l1(

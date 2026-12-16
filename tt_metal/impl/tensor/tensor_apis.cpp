@@ -14,7 +14,7 @@
 #include "tensor_impl.hpp"
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include "impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
@@ -30,7 +30,7 @@
 #include <tt_stl/reflection.hpp>
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 

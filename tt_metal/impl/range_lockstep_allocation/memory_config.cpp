@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "impl/range_lockstep_allocation/memory_config.hpp"
+#include "impl/per_core_allocation/memory_config.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "impl/tensor/spec/memory_config/memory_config_impl.hpp"

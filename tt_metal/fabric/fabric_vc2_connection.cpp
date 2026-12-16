@@ -7,12 +7,11 @@
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <optional>
@@ -106,43 +105,10 @@ void append_fabric_vc2_connection_rt_args(
     uint32_t worker_buffer_index_semaphore_id;
     uint32_t worker_flow_control_semaphore_id;
 
-    if constexpr (std::is_same_v<ProgramOrDescriptor, tt::tt_metal::ProgramDescriptor>) {
-        auto teardown_sem_id_opt = worker_program_or_desc.find_available_semaphore_id(worker_core, CoreType::WORKER);
-        TT_FATAL(teardown_sem_id_opt.has_value(), "No available semaphore ID for teardown semaphore");
-        worker_teardown_semaphore_id = teardown_sem_id_opt.value();
-        worker_program_or_desc.semaphores.push_back(
-            tt::tt_metal::SemaphoreDescriptor{
-                .id = worker_teardown_semaphore_id,
-                .core_type = CoreType::WORKER,
-                .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-                .initial_value = 0});
+    worker_teardown_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
+    worker_buffer_index_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
+    worker_flow_control_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
 
-        auto buffer_index_sem_id_opt =
-            worker_program_or_desc.find_available_semaphore_id(worker_core, CoreType::WORKER);
-        TT_FATAL(buffer_index_sem_id_opt.has_value(), "No available semaphore ID for buffer index semaphore");
-        worker_buffer_index_semaphore_id = buffer_index_sem_id_opt.value();
-        worker_program_or_desc.semaphores.push_back(
-            tt::tt_metal::SemaphoreDescriptor{
-                .id = worker_buffer_index_semaphore_id,
-                .core_type = CoreType::WORKER,
-                .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-                .initial_value = 0});
-
-        auto flow_control_sem_id_opt =
-            worker_program_or_desc.find_available_semaphore_id(worker_core, CoreType::WORKER);
-        TT_FATAL(flow_control_sem_id_opt.has_value(), "No available semaphore ID for flow control semaphore");
-        worker_flow_control_semaphore_id = flow_control_sem_id_opt.value();
-        worker_program_or_desc.semaphores.push_back(
-            tt::tt_metal::SemaphoreDescriptor{
-                .id = worker_flow_control_semaphore_id,
-                .core_type = CoreType::WORKER,
-                .core_ranges = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(worker_core, worker_core)),
-                .initial_value = 0});
-    } else {
-        worker_teardown_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
-        worker_buffer_index_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
-        worker_flow_control_semaphore_id = tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0);
-    }
 
     // Resolve VC2 sender channel addresses via explicit SenderWorkerAdapterSpec
     const auto router_direction = control_plane.routing_direction_to_eth_direction(forwarding_direction.value());
@@ -272,13 +238,5 @@ template void append_fabric_vc2_connection_rt_args<tt::tt_metal::Program>(
     const tt::tt_metal::CoreCoord&,
     std::vector<uint32_t>&);
 
-template void append_fabric_vc2_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-    const FabricContext&,
-    const FabricNodeId&,
-    const FabricNodeId&,
-    uint32_t,
-    tt::tt_metal::ProgramDescriptor&,
-    const tt::tt_metal::CoreCoord&,
-    std::vector<uint32_t>&);
 
 }  // namespace tt::tt_fabric

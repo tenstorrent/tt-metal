@@ -17,6 +17,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -69,7 +70,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"compute"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentConstructsWhenNoBindingsJITSmoke) {
@@ -113,7 +114,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentConstructsDataflowBufferJITSmoke) {
@@ -140,7 +141,7 @@ void kernel_main() {
 )"};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentConstructsDataflowBufferComputeJITSmoke) {
@@ -188,7 +189,7 @@ void kernel_main() {
 )"};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentPrUsageExampleJITSmoke) {
@@ -241,7 +242,7 @@ void kernel_main() {
         spec.work_units = {MakeMinimalWorkUnit("work_unit", node, {"dm_kernel", "compute_kernel"})};
 
         Program program(*mesh_device_, spec);
-        EXPECT_NO_THROW(program.impl().compile(mesh_device_.get())) << "with_bias=" << with_bias;
+        EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl())) << "with_bias=" << with_bias;
     };
 
     compile_variant(/*with_bias=*/false);
@@ -278,7 +279,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentConstructsTensorAccessorJITSmoke) {
@@ -316,7 +317,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GetTokenIfPresentDisambiguatesMultipleBindingsJITSmoke) {
@@ -395,7 +396,7 @@ void kernel_main() {
 )"};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 }  // namespace

@@ -21,12 +21,13 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_fabric {
 
@@ -254,7 +255,7 @@ ComputeMeshRouterBuilder::ComputeMeshRouterBuilder(
 std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
     const FabricContext& fabric_context,
     CoreType dispatch_core_type,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     tt::tt_metal::Program& program,
     FabricNodeId local_node,
     const RouterLocation& location,

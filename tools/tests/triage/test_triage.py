@@ -114,10 +114,6 @@ HANG_APP_EXPECTED_RESULTS = {
                 },
             },
         },
-        "running_operations": {
-            "expected_op_name_contains": "AddIntegersHang",
-            "assert_no_na": True,
-        },
     },
     HANG_APP_ADD_2_INTEGERS_LIGHTWEIGHT_ASSERT: {
         "lightweight_asserts": {
@@ -680,49 +676,9 @@ class TestTriage:
         assert len(result) > 0, "Expected at least one configuration entry"
 
     def test_dump_running_operations(self):
-        result = self.run_triage_script("dump_running_operations.py")
-
-        expected = self.expected_results.get("running_operations")
-        if not expected:
-            return
-
-        assert result is not None, "Expected non-None result from dump_running_operations.py"
-        assert len(result) > 0, "Expected at least one running operation in dump_running_operations output"
-
-        live_ops = [op for op in result if op.host_assigned_id]
-        assert len(live_ops) > 0, (
-            "Expected at least one running op with a non-zero host_assigned_id; "
-            "got only background entries (op_id == 0)"
-        )
-
-        if expected.get("assert_no_na"):
-            for op in live_ops:
-                assert op.operation_name != "N/A", (
-                    f"Op id {op.host_assigned_id}: operation_name resolved to N/A. "
-                    f"Dispatcher host_assigned_id failed to lookup against "
-                    f"Inspector getMeshWorkloadRuntimeEntries()."
-                )
-                assert op.operation_parameters != "N/A", (
-                    f"Op id {op.host_assigned_id}: operation_parameters resolved to N/A. "
-                    f"Op was named '{op.operation_name}' but params were empty in Inspector."
-                )
-
-        expected_name = expected.get("expected_op_name_contains")
-        if expected_name:
-            matching = [op for op in live_ops if expected_name in op.operation_name]
-            assert len(matching) > 0, (
-                f"No running op with name containing '{expected_name}'. "
-                f"Got: {[op.operation_name for op in live_ops]}"
-            )
-            assert any(
-                "writer_1_tile: tensor::out[0]=0x2, tensor::out[1]=0x800, ct_marker=0x5678" in op.compile_time_args
-                for op in matching
-            ), f"Writer compile-time args missing. Got: {[op.compile_time_args for op in matching]}"
-            assert any(
-                re.fullmatch(r"writer_1_tile: incremented_semaphore=0x[0-9a-f]+, tensor::out=0x[0-9a-f]+", line)
-                for op in matching
-                for line in op.common_runtime_args
-            ), f"Writer common runtime args missing. Got: {[op.common_runtime_args for op in matching]}"
+        # Operation names and parameters came from Inspector's mesh workload runtime entries, which were removed from
+        # the runtime; the script must still run (and show the removed fields as "<removed>").
+        self.run_triage_script("dump_running_operations.py")
 
     def test_dump_semaphores(self):
         result = self.run_triage_script("dump_semaphores.py")

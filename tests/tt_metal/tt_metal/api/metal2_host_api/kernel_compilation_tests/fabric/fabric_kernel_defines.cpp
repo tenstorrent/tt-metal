@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // JIT-compile test for the fabric kernel defines: with fabric enabled, a ProgramSpec data-movement
-// kernel is compiled with ControlPlane::get_fabric_kernel_defines(), as a CreateKernel one is
-// (mock 2-chip Wormhole).
+// kernel is compiled with ControlPlane::get_fabric_kernel_defines() (mock 2-chip Wormhole).
 
 #include <gtest/gtest.h>
 
@@ -17,10 +16,10 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include "tt_metal/impl/device/mock_device.hpp"
 
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
@@ -75,7 +74,7 @@ TEST_P(ProgramSpecFabricDefinesTest, CPU_DataMovementKernelGetsFabricKernelDefin
 
     auto& mesh_device = devices_.at(0);
     Program program(*mesh_device, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device->impl()));
 }
 
 INSTANTIATE_TEST_SUITE_P(

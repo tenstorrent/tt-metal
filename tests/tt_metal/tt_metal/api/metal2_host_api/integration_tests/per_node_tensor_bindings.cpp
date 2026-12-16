@@ -15,7 +15,7 @@
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
 
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"

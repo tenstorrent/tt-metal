@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""tt-run: the MPI launcher (tools/tt_run/ttrun.py), runnable from a checkout without installing a wheel."""
+
+import os
+import sys
+
+tt_run_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tt_run")
+if tt_run_dir not in sys.path:
+    sys.path.insert(0, tt_run_dir)
+
+from ttrun import main
+
+if __name__ == "__main__":
+    main()

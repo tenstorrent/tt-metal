@@ -26,7 +26,7 @@
 
 namespace tt::tt_metal {
 
-class IDevice;
+class Device;
 class Program;
 class DataCollector;
 class RealtimeProfilerTracyHandler;
@@ -85,7 +85,7 @@ public:
 
 private:
     struct DeviceState {
-        IDevice* device = nullptr;
+        Device* device = nullptr;
         uint32_t chip_id = 0;
         MeshCoordinate mesh_coord = MeshCoordinate(0);
         CoreCoord realtime_profiler_core;

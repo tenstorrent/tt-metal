@@ -13,7 +13,7 @@
 
 namespace tt::tt_metal {
 
-class IDevice;
+class Device;
 
 // One hardware command queue of a device, seen from the host. It owns the ring state of the issue and completion
 // queues and how far the host has got with events, and writes through the device's CqBacking.
@@ -95,7 +95,7 @@ private:
     std::atomic<uint32_t> last_completed_event_{0};
 };
 
-// The device's CQ cq_id. The device must be a single device, not a MeshDevice.
-HostCq& host_cq(IDevice& device, uint8_t cq_id);
+// The device's CQ cq_id.
+HostCq& host_cq(Device& device, uint8_t cq_id);
 
 }  // namespace tt::tt_metal

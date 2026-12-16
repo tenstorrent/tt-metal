@@ -20,7 +20,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/mesh_socket.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>

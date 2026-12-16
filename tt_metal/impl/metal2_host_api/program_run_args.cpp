@@ -14,14 +14,14 @@
 #include <variant>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
+#include "impl/kernels/runtime_args_data.hpp"
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/mesh_socket.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
@@ -454,7 +454,7 @@ void ValidateGlobalSemaphoreArgs(
         TT_FATAL(
             device != nullptr, "GlobalSemaphoreArgument references unknown GlobalSemaphoreParameter '{}'.", param_name);
         TT_FATAL(
-            arg.get().device() == static_cast<const IDevice*>(device),
+            arg.get().device() == device,
             "GlobalSemaphoreArgument for '{}' supplies a GlobalSemaphore created on a different MeshDevice than the "
             "one this Program was built for.",
             param_name);
@@ -797,8 +797,7 @@ void BindPrefetcherPipeArgs(
 // Named RTAs/CRTAs and vararg RTAs/CRTAs are validated separately:
 //   - Named args must have EVERY declared name set (and no extras). Named RTA values are
 //     required for every node the kernel runs on.
-//   - Vararg counts per-node must match the schema. A node with no vararg entry in the schema
-//     expects zero varargs (but may still have named RTAs, if the schema declares them).
+//   - Each node's vararg count must match the kernel's num_runtime_varargs (the same on every node).
 void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params) {
     const detail::ProgramImpl& program_impl = program.impl();
 
@@ -837,29 +836,24 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
                 kernel_name,
                 node_coord.str());
 
-            auto it_schema = schema->num_runtime_varargs_per_node.find(node_coord);
-            const size_t expected_varargs =
-                (it_schema != schema->num_runtime_varargs_per_node.end()) ? it_schema->second : 0;
             TT_FATAL(
-                args.size() == expected_varargs,
+                args.size() == schema->num_runtime_varargs,
                 "Kernel '{}' node {} expects {} vararg runtime args, but {} were provided",
                 kernel_name,
                 node_coord.str(),
-                expected_varargs,
+                schema->num_runtime_varargs,
                 args.size());
         }
-        // Every node with a non-zero schema vararg entry must have values provided.
-        // Zero-count entries should already be filtered out during schema expansion
-        for (const auto& [node_coord, expected_count] : schema->num_runtime_varargs_per_node) {
-            if (expected_count == 0) {
-                continue;
+        // With a non-zero vararg count, every node the kernel runs on must have values provided.
+        if (schema->num_runtime_varargs > 0) {
+            for (const CoreCoord& node_coord : kernel_nodes) {
+                TT_FATAL(
+                    nodes_with_vararg_params.contains(node_coord),
+                    "Kernel '{}' is missing vararg runtime args for node {} (expected {} args)",
+                    kernel_name,
+                    node_coord.str(),
+                    schema->num_runtime_varargs);
             }
-            TT_FATAL(
-                nodes_with_vararg_params.contains(node_coord),
-                "Kernel '{}' is missing vararg runtime args for node {} (expected {} args)",
-                kernel_name,
-                node_coord.str(),
-                expected_count);
         }
 
         // Validate vararg CRTA count
@@ -987,7 +981,7 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
         const bool has_anything_to_supply =
             !schema->runtime_arg_names.empty() || !schema->common_runtime_arg_names.empty() ||
             !schema->runtime_array_arg_slots.empty() || !schema->common_runtime_array_arg_slots.empty() ||
-            !schema->num_runtime_varargs_per_node.empty() || schema->num_common_runtime_varargs > 0;
+            schema->num_runtime_varargs > 0 || schema->num_common_runtime_varargs > 0;
         TT_FATAL(
             !has_anything_to_supply,
             "Kernel '{}' is registered in the Program with a non-empty RTA/CRTA schema but has no "
@@ -1802,15 +1796,12 @@ void ValidateUpdateProgramRunArgs(const Program& program, const ProgramRunArgs& 
                 "Kernel '{}' is setting runtime_varargs for node {}, but the kernel does not run on that node.",
                 kernel_name,
                 node_coord.str());
-            auto it_schema = schema->num_runtime_varargs_per_node.find(node_coord);
-            const size_t expected_varargs =
-                (it_schema != schema->num_runtime_varargs_per_node.end()) ? it_schema->second : 0;
             TT_FATAL(
-                args.size() == expected_varargs,
+                args.size() == schema->num_runtime_varargs,
                 "Kernel '{}' node {} expects {} vararg runtime args, but {} were provided",
                 kernel_name,
                 node_coord.str(),
-                expected_varargs,
+                schema->num_runtime_varargs,
                 args.size());
         }
 
@@ -2190,10 +2181,6 @@ ProgramRunArgs MergeProgramRunArgs(
         }
     }
     return base;
-}
-
-ProgramRunArgs MergeProgramRunArgs(ProgramRunArgs base, std::span<const ProgramRunArgs> rest, bool skip_validation) {
-    return MergeProgramRunArgs(std::move(base), rest, skip_validation ? ValidationMode::SKIP : ValidationMode::FULL);
 }
 
 }  // namespace tt::tt_metal

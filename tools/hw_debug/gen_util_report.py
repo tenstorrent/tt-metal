@@ -27,6 +27,9 @@ import glob
 import pandas as pd
 import re
 
+# Value of the report columns whose data the runtime no longer produces (see tracy/process_ops_logs.py).
+REMOVED_FIELD = "<removed>"
+
 
 # Run tracy with specified options
 def run_profile_command(command, output_dir, subdir, profile_options):
@@ -67,7 +70,12 @@ def process_cleanup_data(df):
 # Merge perf dataframe with NPE dataframe on GLOBAL CALL COUNT and METAL TRACE REPLAY SESSION ID.
 # Takes NPE util columns from npe_df and everything else from perf_df.
 def merge_dataframes(perf_df, npe_df):
-    merge_keys = ["GLOBAL CALL COUNT", "METAL TRACE REPLAY SESSION ID"]
+    # Reports built from device data alone have no trace replay session column.
+    merge_keys = [
+        k
+        for k in ["GLOBAL CALL COUNT", "METAL TRACE REPLAY SESSION ID"]
+        if k in perf_df.columns and k in npe_df.columns
+    ]
     npe_cols = ["NOC UTIL (%)", "DRAM BW UTIL (%)", "NPE CONG IMPACT (%)"]
 
     # Get NPE columns that exist
@@ -86,6 +94,9 @@ def merge_dataframes(perf_df, npe_df):
 # Filter dataframe to keep only rows with the highest METAL TRACE REPLAY SESSION ID."""
 def filter_highest_session_id(df):
     col = "METAL TRACE REPLAY SESSION ID"
+    if col not in df.columns:
+        print(f"  {col} is not in the report (no trace replay data); keeping all rows")
+        return df
     df[col] = pd.to_numeric(df[col], errors="coerce")
     max_id = df[col].max()
     return df[df[col] == max_id]
@@ -141,8 +152,16 @@ def extract_performance_metrics(df):
         if total > 0:
             extracted_df["% of Total Cycles"] = (extracted_df["DEVICE KERNEL DURATION [ns]"] / total) * 100
 
+    # Input/output tensor info came from ttnn's op profiler, which was removed: the report says so when its op columns
+    # are REMOVED_FIELD.
+    host_op_data_removed = "OP CODE" in df.columns and len(df) > 0 and (df["OP CODE"] == REMOVED_FIELD).all()
+
     # Add logical size and mem config columns for each input/output
     for prefix in ["INPUT_0", "INPUT_1", "INPUT_2", "OUTPUT_0"]:
+        if host_op_data_removed:
+            extracted_df[f"{prefix}_LOGICAL_SIZE"] = REMOVED_FIELD
+            extracted_df[f"{prefix}_MEM_CONFIG"] = REMOVED_FIELD
+            continue
         # Logical size: [W, Z, Y, X]
         pad_cols = [f"{prefix}_{d}_PAD[LOGICAL]" for d in ["W", "Z", "Y", "X"]]
         if all(c in df.columns for c in pad_cols):

@@ -340,17 +340,6 @@ def test_cmd_strips_indented_comments(tmp_path: Path):
     assert "run_the_thing --filter 'name.*_short'" in cmd
 
 
-def test_models_merge_gate_placeholder_skips(tmp_path: Path):
-    """The real (currently empty) models gate list must not fail on merge_group."""
-    matrix = run_matrix(
-        PIPELINE / "models_merge_gate_tests.yaml",
-        "ALL_SKUS_IN_TESTS",
-        "--event",
-        "merge_group",
-    )
-    assert matrix == []
-
-
 def test_broken_merge_queue_alias_fails(tmp_path: Path):
     tests = tmp_path / "tests.yaml"
     tests.write_text(

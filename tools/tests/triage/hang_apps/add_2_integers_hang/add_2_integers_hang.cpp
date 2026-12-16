@@ -6,8 +6,7 @@
 #include <iostream>
 #include <random>
 #include <sys/prctl.h>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -161,8 +160,8 @@ int main() {
     // Read by dump_semaphores: the writer kernel bumps the program semaphore twice and incremented_semaphore once,
     // nothing touches global_semaphore. The program semaphore starts at zero, which is all Quasar allows; a non-zero
     // initial value is also deprecated on every architecture. Global semaphores have no such limit.
-    auto global_semaphore = CreateGlobalSemaphore(*mesh_device, CoreRange(node), 3);
-    auto incremented_semaphore = CreateGlobalSemaphore(*mesh_device, CoreRange(node), 5);
+    GlobalSemaphore global_semaphore(*mesh_device, CoreRange(node), 3);
+    GlobalSemaphore incremented_semaphore(*mesh_device, CoreRange(node), 5);
 
     ProgramSpec spec{
         .name = "add_2_integers_hang",

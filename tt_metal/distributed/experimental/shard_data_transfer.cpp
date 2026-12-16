@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/shard_data_transfer.hpp>
-
 #include <memory>
 #include <utility>
 
@@ -22,12 +20,6 @@ public:
         const distributed::ShardDataTransfer& shard_data_transfer) {
         return shard_data_transfer.pinned_memory_;
     }
-    static void SetHostPageStride(distributed::ShardDataTransfer& shard_data_transfer, uint64_t host_page_stride) {
-        shard_data_transfer.host_page_stride_ = host_page_stride;
-    }
-    static uint64_t GetHostPageStride(const distributed::ShardDataTransfer& shard_data_transfer) {
-        return shard_data_transfer.host_page_stride_;
-    }
 };
 
 void ShardDataTransferSetPinnedMemory(
@@ -38,15 +30,6 @@ void ShardDataTransferSetPinnedMemory(
 const std::shared_ptr<PinnedMemory>& ShardDataTransferGetPinnedMemory(
     const distributed::ShardDataTransfer& shard_data_transfer) {
     return ShardDataTransferHelper::GetPinnedMemory(shard_data_transfer);
-}
-
-void ShardDataTransferSetHostPageStride(
-    distributed::ShardDataTransfer& shard_data_transfer, uint64_t host_page_stride) {
-    ShardDataTransferHelper::SetHostPageStride(shard_data_transfer, host_page_stride);
-}
-
-uint64_t ShardDataTransferGetHostPageStride(const distributed::ShardDataTransfer& shard_data_transfer) {
-    return ShardDataTransferHelper::GetHostPageStride(shard_data_transfer);
 }
 
 }  // namespace tt::tt_metal::experimental

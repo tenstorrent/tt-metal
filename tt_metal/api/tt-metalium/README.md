@@ -23,7 +23,7 @@ Include them as `<tt-metalium/<folder>/<header>.hpp>`. Headers are grouped by th
 ## Stability
 
 - **Folders above:** stable API.
-- **`legacy/` sub-folders** (`mesh/legacy/`, `workload/legacy/`): still supported, but a stable replacement exists, and new code should use it. `mesh/legacy/device.hpp` (`IDevice`) is replaced by `MeshDevice`. `workload/legacy/` holds the Metal 1.0 way of building programs (`CreateProgram`, `CreateKernel`, circular buffers, runtime args, `ProgramDescriptor`), replaced by `workload/specification/` and `workload/run_args/`.
+- Programs are built only with Metal 2.0 (`workload/specification/` and `workload/run_args/`). The Metal 1.0 host API (`CreateProgram`, `CreateKernel`, circular buffers, runtime args) is no longer public; the runtime keeps the part its own system programs use internally (`tt_metal/impl/program/legacy_host_api.hpp`).
 - **`experimental/`:** for users who accept change. Things graduate out of it into the folders above.
 - Headers under `tt_metal/api/internal/` are for Tenstorrent components only, not part of the public API.
 

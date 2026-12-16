@@ -7,22 +7,22 @@
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 
 void kernel_main() {
-    const uint32_t in0_cb = get_compile_time_arg_val(0);
-    const uint32_t in1_cb = get_compile_time_arg_val(1);
-    const uint32_t out_cb = get_compile_time_arg_val(2);
-    const uint32_t in0_num_tiles = get_compile_time_arg_val(3);
-    const uint32_t in1_num_tiles = get_compile_time_arg_val(4);
-    const uint32_t out_num_tiles = get_compile_time_arg_val(5);
-    const uint32_t out_r = get_compile_time_arg_val(6);
-    const uint32_t out_c = get_compile_time_arg_val(7);
-    const uint32_t in0_k = get_compile_time_arg_val(8);
+    constexpr uint32_t in0_cb = dfb::in0;
+    constexpr uint32_t in1_cb = dfb::in1;
+    constexpr uint32_t out_cb = dfb::out;
+    const uint32_t in0_num_tiles = get_compile_time_arg_val(0);
+    const uint32_t in1_num_tiles = get_compile_time_arg_val(1);
+    const uint32_t out_num_tiles = get_compile_time_arg_val(2);
+    const uint32_t out_r = get_compile_time_arg_val(3);
+    const uint32_t out_c = get_compile_time_arg_val(4);
+    const uint32_t in0_k = get_compile_time_arg_val(5);
 
-    CircularBuffer cb0(in0_cb);
-    CircularBuffer cb1(in1_cb);
-    CircularBuffer cb_out(out_cb);
+    DataflowBuffer cb0(dfb::in0);
+    DataflowBuffer cb1(dfb::in1);
+    DataflowBuffer cb_out(dfb::out);
 
     // we are looking at block
     // out = in0[r x k]*in1[k x c]

@@ -33,7 +33,7 @@ class MeshDevice;
 class D2HSocket;
 }  // namespace distributed
 class Program;
-class IDevice;
+class Device;
 class Hal;
 class MetalContext;
 
@@ -56,7 +56,7 @@ void zero_profiler_control(tt::Cluster& cluster, uint32_t chip, const CoreCoord&
 
 // Compiles the program, then launches it without waiting for it. It compiles first because launching onto an idle eth
 // core that holds no valid binary wedges the core and can take the host down.
-void launch_resident(IDevice* device, Program& program);
+void launch_resident(Device* device, Program& program);
 
 struct CapturedSocket {
     distributed::D2HSocket* socket = nullptr;  // owned by the DevicePrograms that booted it
@@ -125,7 +125,7 @@ private:
     struct DeviceCtx {
         distributed::MeshDevice* mesh;
         distributed::MeshCoordinate coord;
-        IDevice* device;
+        Device* device;
         uint32_t index = 0;
         uint32_t chip_id = 0;
         uint32_t worker_count = 0;

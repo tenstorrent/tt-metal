@@ -45,16 +45,6 @@ TEST_F(ProgramSpecTestBlackhole, CPU_SecondComputeBoundSemaphoreIsRejected) {
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("at most one compute semaphore")));
 }
 
-// The compute semaphore is seeded to 0 on the device by compute_kernel_hw_startup; the host cannot
-// write the Tensix Sync Unit, so any other initial value is rejected up front.
-TEST_F(ProgramSpecTestBlackhole, CPU_ComputeBoundSemaphoreWithNonzeroInitialValueIsRejected) {
-    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
-    BindSemaphoreToKernels(spec, "compute_sem", {"compute_kernel"});
-    spec.semaphores.back().advanced_options.initial_value = 1;
-
-    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
-}
-
 // The capacity (max_value) is the 4-bit hardware Max register: 1..15 on a compute semaphore, meaningless
 // on a DM one.
 TEST_F(ProgramSpecTestBlackhole, CPU_ComputeBoundSemaphoreMaxValueInRangeSucceeds) {

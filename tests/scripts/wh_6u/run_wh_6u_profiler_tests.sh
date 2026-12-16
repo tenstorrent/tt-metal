@@ -12,13 +12,9 @@ run_device_profiler_test() {
 }
 
 run_realtime_profiler_cross_reference_tg_test() {
-    remove_default_log_locations
-    # Cross-reference real-time profiler durations against device profiler
-    # on a full TG (8x4) mesh. This test was consolidated into the unified
-    # real-time profiler test suite (tests/ttnn/tracy/test_realtime_profiler.py)
-    # under the name test_cross_reference_tg; the old standalone file
-    # test_profiler_cross_reference_TG.py no longer exists.
-    TT_METAL_DEVICE_PROFILER=1 pytest tests/ttnn/tracy/test_realtime_profiler.py::test_cross_reference_tg --timeout 2400
+    # Kept because CI's matrix calls it by name. Its workload
+    # (tests/ttnn/tracy/test_realtime_profiler.py::test_cross_reference_tg) was removed with ttnn.
+    echo "Skipping ${FUNCNAME[0]}: its workload was a ttnn test (tests/ttnn/tracy), removed with ttnn"
 }
 
 # Umbrella that runs every individual test in sequence. Kept for callers that
@@ -30,8 +26,6 @@ run_profiling_test() {
 
 main() {
     cd $TT_METAL_HOME
-
-    TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false}'
 
     if [[ -z "$ARCH_NAME" ]]; then
         echo "Must provide ARCH_NAME in environment" 1>&2
@@ -45,7 +39,11 @@ main() {
     fi
 
     # If a function name is provided as first argument, run that function
-    if [[ -n "$1" ]] && [[ "$(type -t "$1")" == "function" ]]; then
+    if [[ -n "$1" ]]; then
+        if [[ "$(type -t "$1")" != "function" ]]; then
+            echo "Unknown test function: $1" 1>&2
+            exit 1
+        fi
         echo "Running function: $1"
         "$@"
     else

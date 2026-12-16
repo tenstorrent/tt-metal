@@ -19,7 +19,6 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -172,7 +171,7 @@ distributed::MeshWorkload MakeCounterWorkload(
 }
 
 void RunCounterHub(distributed::MeshDevice& mesh_device, HubMode hub_mode) {
-    auto sem = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore sem(mesh_device, kHubAndSenders, 0);
     auto workload = MakeCounterWorkload(mesh_device, hub_mode, sem);
 
     const uint32_t report_addr = ReportAddr(mesh_device);
@@ -196,7 +195,7 @@ TEST_F(GlobalSemaphoreMetal2Test, ManyToOneUpThenDown) { RunCounterHub(*devices_
 // The semaphore outlives the program: a second program keeps counting from where the first stopped.
 TEST_F(GlobalSemaphoreMetal2Test, ValuePersistsAcrossPrograms) {
     auto& mesh_device = *devices_.at(0);
-    auto sem = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore sem(mesh_device, kHubAndSenders, 0);
     for (int run = 0; run < 2; run++) {
         auto workload = MakeCounterWorkload(mesh_device, HubMode::NONE, sem);
         distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/true);
@@ -209,8 +208,8 @@ TEST_F(GlobalSemaphoreMetal2Test, ValuePersistsAcrossPrograms) {
 TEST_F(GlobalSemaphoreMetal2Test, UpdateProgramRunArgsSwitchesSemaphore) {
     auto& mesh_device = *devices_.at(0);
     auto& cq = mesh_device.mesh_command_queue(0);
-    auto first = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
-    auto second = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore first(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore second(mesh_device, kHubAndSenders, 0);
     ASSERT_NE(first.address(), second.address());
 
     auto workload = MakeCounterWorkload(mesh_device, HubMode::NONE, first);
@@ -229,20 +228,20 @@ TEST_F(GlobalSemaphoreMetal2Test, UpdateProgramRunArgsSwitchesSemaphore) {
 TEST_F(GlobalSemaphoreMetal2TraceTest, TraceReplayUsesCaptureTimeAddress) {
     auto& mesh_device = *devices_.at(0);
     auto& cq = mesh_device.mesh_command_queue(0);
-    auto first = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
-    auto second = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore first(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore second(mesh_device, kHubAndSenders, 0);
 
     auto workload = MakeCounterWorkload(mesh_device, HubMode::NONE, first);
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true);  // warmup: capture cannot load binaries
 
-    const auto tid = distributed::BeginTraceCapture(&mesh_device, cq.id());
+    const auto tid = mesh_device.begin_mesh_trace(cq);
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    mesh_device.end_mesh_trace(cq.id(), tid);
+    mesh_device.end_mesh_trace(cq, tid);
 
     ProgramRunArgs update;
     update.global_semaphore_args = {{GlobalSemaphoreParamName{"counter"}, std::cref(second)}};
     OnlyProgram(workload).update_program_run_args(update);
-    mesh_device.replay_mesh_trace(cq.id(), tid, /*blocking=*/true);
+    mesh_device.replay_mesh_trace(cq, tid, /*blocking=*/true);
 
     EXPECT_EQ(ReadWord(mesh_device, kHub, first.address()), 2 * kPerRun);
     EXPECT_EQ(ReadWord(mesh_device, kHub, second.address()), 0u);
@@ -256,7 +255,7 @@ TEST_F(GlobalSemaphoreMetal2TraceTest, TraceReplayUsesCaptureTimeAddress) {
 void RunMcast(distributed::MeshDevice& mesh_device, bool increment, uint32_t initial, uint32_t value) {
     const CoreRange dests({1, 0}, {3, 1});
     const CoreRangeSet all(std::vector<CoreRange>{CoreRange(kHub, kHub), dests});
-    auto sem = CreateGlobalSemaphore(mesh_device, all, initial);
+    GlobalSemaphore sem(mesh_device, all, initial);
 
     ProgramSpec spec;
     spec.name = "global_semaphore_mcast";
@@ -306,7 +305,7 @@ TEST_F(GlobalSemaphoreMetal2Test, IncMulticastAddsToEveryDest) { RunMcast(*devic
 // The host flips the semaphore while the kernel is polling value().
 TEST_F(GlobalSemaphoreMetal2Test, StopFlagSeenThroughValue) {
     auto& mesh_device = *devices_.at(0);
-    auto sem = CreateGlobalSemaphore(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
+    GlobalSemaphore sem(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
 
     ProgramSpec spec;
     spec.name = "global_semaphore_stop_flag";
@@ -346,8 +345,8 @@ TEST_F(GlobalSemaphoreMetal2Test, StopFlagSeenThroughValue) {
 TEST_F(GlobalSemaphoreMetal2Test, AddressMatchesHostAndFollowsTheBinding) {
     auto& mesh_device = *devices_.at(0);
     auto& cq = mesh_device.mesh_command_queue(0);
-    auto first = CreateGlobalSemaphore(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
-    auto second = CreateGlobalSemaphore(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
+    GlobalSemaphore first(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
+    GlobalSemaphore second(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
     ASSERT_NE(first.address(), second.address());
 
     ProgramSpec spec;
@@ -484,7 +483,7 @@ class GlobalSemaphoreQuasarTest : public QuasarMeshDeviceSingleCardFixture {};
 TEST_F(GlobalSemaphoreQuasarTest, ManyToOneUpThenDown) {
     auto& mesh_device = *devices_.at(0);
     const auto nodes = QuasarNodes(mesh_device);
-    auto sem = CreateGlobalSemaphore(mesh_device, ToCoreRangeSet(nodes), 0);
+    GlobalSemaphore sem(mesh_device, ToCoreRangeSet(nodes), 0);
     const uint32_t total = static_cast<uint32_t>(nodes.size()) * kQuasarSenderThreads * kQuasarIncrements;
 
     const uint32_t report_addr = ReportAddr(mesh_device);
@@ -506,8 +505,8 @@ TEST_F(GlobalSemaphoreQuasarTest, ValuePersistsAndUpdateSwitchesSemaphore) {
     auto& mesh_device = *devices_.at(0);
     auto& cq = mesh_device.mesh_command_queue(0);
     const auto nodes = QuasarNodes(mesh_device);
-    auto first = CreateGlobalSemaphore(mesh_device, ToCoreRangeSet(nodes), 0);
-    auto second = CreateGlobalSemaphore(mesh_device, ToCoreRangeSet(nodes), 0);
+    GlobalSemaphore first(mesh_device, ToCoreRangeSet(nodes), 0);
+    GlobalSemaphore second(mesh_device, ToCoreRangeSet(nodes), 0);
     const uint32_t per_run = static_cast<uint32_t>(nodes.size()) * kQuasarSenderThreads * kQuasarIncrements;
 
     auto workload = MakeWorkload(mesh_device, MakeQuasarCounterProgram(mesh_device, nodes, /*with_hub=*/false, first));
@@ -532,7 +531,7 @@ TEST_F(GlobalSemaphoreQuasarTest, MulticastSetAndInc) {
     }
     const CoreCoord dest = mesh_device.worker_core_from_logical_core(nodes[1]);
     for (const bool increment : {false, true}) {
-        auto sem = CreateGlobalSemaphore(mesh_device, ToCoreRangeSet(nodes), 5);
+        GlobalSemaphore sem(mesh_device, ToCoreRangeSet(nodes), 5);
         ProgramSpec spec;
         spec.name = "global_semaphore_mcast_quasar";
         spec.global_semaphore_parameters = OneParameter("flag");
@@ -575,7 +574,7 @@ TEST_F(GlobalSemaphoreQuasarTest, MulticastSetAndInc) {
 
 TEST_F(GlobalSemaphoreMetal2Test, SetProgramRunArgsWithoutTheSemaphoreFails) {
     auto& mesh_device = *devices_.at(0);
-    auto sem = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore sem(mesh_device, kHubAndSenders, 0);
     Program program(mesh_device, MakeCounterSpec(HubMode::NONE));
     ProgramRunArgs args = MakeCounterRunArgs(mesh_device, HubMode::NONE, sem);
     args.global_semaphore_args = {};
@@ -586,7 +585,7 @@ TEST_F(GlobalSemaphoreMetal2Test, SetProgramRunArgsWithoutTheSemaphoreFails) {
 
 TEST_F(GlobalSemaphoreMetal2Test, UnknownGlobalSemaphoreArgFails) {
     auto& mesh_device = *devices_.at(0);
-    auto sem = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore sem(mesh_device, kHubAndSenders, 0);
     Program program(mesh_device, MakeCounterSpec(HubMode::NONE));
     ProgramRunArgs args = MakeCounterRunArgs(mesh_device, HubMode::NONE, sem);
     args.global_semaphore_args.insert({GlobalSemaphoreParamName{"other"}, std::cref(sem)});
@@ -606,7 +605,7 @@ TEST_F(GlobalSemaphoreMetal2Test, SemaphoreFromAnotherMeshDeviceFails) {
     auto& mesh_device = *devices_.at(0);
     // A submesh is a separate MeshDevice, so this needs only one chip.
     auto other_mesh = mesh_device.create_submesh(distributed::MeshShape{1, 1});
-    auto other_sem = CreateGlobalSemaphore(*other_mesh, kHubAndSenders, 0);
+    GlobalSemaphore other_sem(*other_mesh, kHubAndSenders, 0);
     Program program(mesh_device, MakeCounterSpec(HubMode::NONE));
     EXPECT_THAT(
         [&] { program.set_program_run_args(MakeCounterRunArgs(mesh_device, HubMode::NONE, other_sem)); },
@@ -615,7 +614,7 @@ TEST_F(GlobalSemaphoreMetal2Test, SemaphoreFromAnotherMeshDeviceFails) {
 
 TEST_F(GlobalSemaphoreMetal2Test, MergeProgramRunArgsRejectsTheSameSemaphoreTwice) {
     auto& mesh_device = *devices_.at(0);
-    auto sem = CreateGlobalSemaphore(mesh_device, kHubAndSenders, 0);
+    GlobalSemaphore sem(mesh_device, kHubAndSenders, 0);
     ProgramRunArgs base;
     base.global_semaphore_args = {{GlobalSemaphoreParamName{"counter"}, std::cref(sem)}};
     const std::vector<ProgramRunArgs> rest{base};

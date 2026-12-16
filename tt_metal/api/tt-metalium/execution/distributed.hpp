@@ -31,8 +31,6 @@ class MeshDevice;
 
 namespace tt::tt_metal {
 
-class IDevice;
-
 namespace distributed {
 
 void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload, bool blocking);
@@ -57,9 +55,7 @@ void ReadShard(
     bool blocking = true) {
     // TODO: #26591 - `is_local` Handling should be done under `MeshCommandQueue`.
     // Tracking removal of free function APIs in this file in this issue.
-    auto* mesh_device = mesh_cq.device();
-    auto devices = mesh_device->get_view().get_devices(MeshCoordinateRange(coord, coord));
-    if (devices.empty()) {
+    if (!mesh_cq.device()->get_view().is_local(coord)) {
         return;
     }
 
@@ -90,9 +86,7 @@ void EnqueueReadMeshBuffer(
     std::vector<DType>& dst,
     std::shared_ptr<MeshBuffer>& mesh_buffer,
     bool blocking = true) {
-    // This API supports reading MeshBuffers sharded across devices
-    // and a Unit-MeshBuffer with a replicated layout.
-    // size() is the total size of a sharded MeshBuffer.
+    // This API supports reading a MeshBuffer on a Unit-Mesh only; use ReadShard otherwise.
     dst.resize(mesh_buffer->size() / sizeof(DType));
     mesh_cq.enqueue_read_mesh_buffer(dst.data(), mesh_buffer, blocking);
 }
@@ -108,19 +102,6 @@ void Synchronize(
     MeshDevice& device,
     ttsl::optional_reference<MeshCommandQueue> mesh_cq,
     ttsl::Span<const SubDeviceId> sub_device_ids = {});
-
-[[deprecated(
-    "Use MeshDevice::begin_mesh_trace(MeshCommandQueue&) instead. BeginTraceCapture(MeshDevice*, uint8_t) will be "
-    "removed after September 9th, 2026.")]]
-MeshTraceId BeginTraceCapture(MeshDevice* device, uint8_t cq_id);
-
-// Takes the device by pointer, so the reference-taking overload above is the only candidate for a MeshDevice lvalue
-// and this one the only candidate for a MeshDevice*. That keeps Synchronize(device, std::nullopt, ...) unambiguous
-// without any tie-breaking machinery.
-[[deprecated(
-    "Use Synchronize(MeshDevice&, ttsl::optional_reference<MeshCommandQueue>, ...) instead, passing std::nullopt for "
-    "all queues. Synchronize(MeshDevice*, std::optional<uint8_t>, ...) will be removed after September 9th, 2026.")]]
-void Synchronize(MeshDevice* device, std::optional<uint8_t> cq_id, ttsl::Span<const SubDeviceId> sub_device_ids = {});
 
 void Finish(MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> sub_device_ids = {});
 

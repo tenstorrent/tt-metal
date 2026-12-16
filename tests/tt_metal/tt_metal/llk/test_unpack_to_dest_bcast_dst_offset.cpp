@@ -14,12 +14,8 @@
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -205,104 +201,9 @@ std::map<std::string, std::string> compute_defines(BcastDim dim) {
     return {{"BCAST_DIM_VAL", std::to_string(static_cast<uint32_t>(dim))}, {"NUM_ITERS_VAL", std::to_string(kIters)}};
 }
 
-// Wormhole B0 / Blackhole: legacy circular buffers and ComputeConfig::unpack_to_dest_mode.
-bool run_unpack_to_dest_bcast_dst_offset(const std::shared_ptr<distributed::MeshDevice>& mesh_device, BcastDim dim) {
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-
-    distributed::MeshWorkload workload;
-    Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    CoreCoord core = {0, 0};
-    const uint32_t bf16_tile_bytes = kTileHW * 2;
-    const uint32_t fp32_tile_bytes = kTileHW * 4;
-
-    auto make_dram = [&](uint32_t bytes) {
-        return distributed::MeshBuffer::create(
-            distributed::ReplicatedBufferConfig{.size = bytes},
-            distributed::DeviceLocalBufferConfig{
-                .page_size = bytes, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false},
-            mesh_device.get());
-    };
-    auto src_copy_buffer = make_dram(kIters * bf16_tile_bytes);   // c_0: one Float16_b tile per iteration
-    auto src_bcast_buffer = make_dram(kIters * fp32_tile_bytes);  // c_1: one Float32 tile per iteration
-    auto dst_buffer = make_dram(kIters * 2 * fp32_tile_bytes);    // c_16: (DST[0], DST[1]) per iteration
-
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
-            .set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(fp32_tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Float32}})
-            .set_page_size(tt::CBIndex::c_1, fp32_tile_bytes));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(2 * fp32_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float32}})
-            .set_page_size(tt::CBIndex::c_16, fp32_tile_bytes));
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    // Route c_1 onto the unpack-to-dest path: Float32 CB format alone is lowered to Tf32-in-SrcB
-    // under fp32_dest_acc_en (get_unpack_dst_formats), which never reaches the branch under test.
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    unpack_to_dest_mode[tt::CBIndex::c_1] = UnpackToDestMode::UnpackToDestFp32;
-
-    tt_metal::CreateKernel(
-        program_,
-        kComputeKernel,
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = true,
-            .unpack_to_dest_mode = unpack_to_dest_mode,
-            .math_approx_mode = false,
-            .defines = compute_defines(dim)});
-
-    Stimulus stim = make_stimulus(dim);
-    distributed::WriteShard(cq, src_copy_buffer, stim.a_all, zero_coord);
-    distributed::WriteShard(cq, src_bcast_buffer, stim.b_all, zero_coord);
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {static_cast<uint32_t>(src_copy_buffer->address()),
-         0u,
-         static_cast<uint32_t>(src_bcast_buffer->address()),
-         0u,
-         kIters});
-    tt_metal::SetRuntimeArgs(
-        program_, writer_kernel, core, {static_cast<uint32_t>(dst_buffer->address()), 0u, 2 * kIters});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    std::vector<uint32_t> device_tiled;
-    distributed::ReadShard(cq, device_tiled, dst_buffer, zero_coord);
-    return check_result(device_tiled, stim.golden_tiled);
-}
-
-// Quasar Metal 2.0 spec
+// Metal 2.0 spec (all architectures)
 // Float16_b copy operand on SrcA and Float32 broadcast operand marked UnpackToDest
-bool run_unpack_to_dest_bcast_dst_offset_quasar(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, BcastDim dim) {
+bool run_unpack_to_dest_bcast_dst_offset(const std::shared_ptr<distributed::MeshDevice>& mesh_device, BcastDim dim) {
     auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -347,11 +248,12 @@ bool run_unpack_to_dest_bcast_dst_offset_quasar(
         .data_format_metadata = tt::DataFormat::Float32,
     };
 
-    const DataMovementHardwareConfig dm_hw_config{
-        .config_2xx =
-            DataMovementHardwareConfig::DataMovement2XXConfig{
-                .disable_dfb_implicit_sync_for_all = true,
-            },
+    // Gen1 places the reader/writer by config_1xx; Quasar ignores it and uses config_2xx.
+    auto dm_hw_config = [](DataMovementHardwareConfig config) {
+        config.config_2xx = DataMovementHardwareConfig::DataMovement2XXConfig{
+            .disable_dfb_implicit_sync_for_all = true,
+        };
+        return config;
     };
     KernelSpec reader_spec{
         .unique_id = READER,
@@ -360,7 +262,7 @@ bool run_unpack_to_dest_bcast_dst_offset_quasar(
         .dfb_bindings = {ProducerOf(COPY_DFB, "in0"), ProducerOf(BCAST_DFB, "in1")},
         .runtime_arg_schema =
             {.runtime_arg_names = {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles"}},
-        .hw_config = dm_hw_config,
+        .hw_config = dm_hw_config(CreateReaderDataMovementConfig()),
     };
     KernelSpec writer_spec{
         .unique_id = WRITER,
@@ -368,7 +270,7 @@ bool run_unpack_to_dest_bcast_dst_offset_quasar(
         .num_threads = 1,
         .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
-        .hw_config = dm_hw_config,
+        .hw_config = dm_hw_config(CreateWriterDataMovementConfig()),
     };
 
     KernelSpec::CompilerOptions::Defines defines;
@@ -415,7 +317,7 @@ bool run_unpack_to_dest_bcast_dst_offset_quasar(
         .target_nodes = node,
     };
     ProgramSpec spec{
-        .name = "unpack_to_dest_bcast_dst_offset_quasar",
+        .name = "unpack_to_dest_bcast_dst_offset",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {copy_dfb_spec, bcast_dfb_spec, out_dfb_spec},
         .work_units = {wu},
@@ -558,7 +460,7 @@ bool run_16bit_on_32bit_dest_quasar(
     const char* compute_kernel,
     bool transpose_bf16,
     const char* program_name) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     const NodeCoord node{0, 0};
@@ -725,17 +627,13 @@ bool run_transpose_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed:
 
 TEST_F(LLKMeshDeviceFixture, TensixUnpackToDestRowBcastNonzeroDstOffset) {
     using unit_tests::compute::unpack_to_dest_bcast::BcastDim;
-    const bool quasar = this->arch_ == tt::ARCH::QUASAR;
     for (auto& device : this->devices_) {
         for (BcastDim dim : {BcastDim::ROW, BcastDim::COL, BcastDim::SCALAR, BcastDim::NONE}) {
             log_info(
                 tt::LogTest,
                 "unpack-to-dest {} into dst 0 after copy_tile into dst 1",
                 unit_tests::compute::unpack_to_dest_bcast::bcast_dim_name(dim));
-            const bool result =
-                quasar
-                    ? unit_tests::compute::unpack_to_dest_bcast::run_unpack_to_dest_bcast_dst_offset_quasar(device, dim)
-                    : unit_tests::compute::unpack_to_dest_bcast::run_unpack_to_dest_bcast_dst_offset(device, dim);
+            const bool result = unit_tests::compute::unpack_to_dest_bcast::run_unpack_to_dest_bcast_dst_offset(device, dim);
             EXPECT_TRUE(result) << "bcast dim " << unit_tests::compute::unpack_to_dest_bcast::bcast_dim_name(dim);
         }
     }

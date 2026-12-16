@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "impl/tensor/distributed_tensor_apis.hpp"
+#include "impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
 

@@ -40,7 +40,7 @@ MAPPING = (
 # a different Blackhole machine, dropped into one rank's slot to make the two ranks disagree (test_bad_descriptor)
 MGD = ROOT / "tt_metal/fabric/mesh_graph_descriptors/dual_bh_galaxy_torus_xy_graph_descriptor.textproto"
 PYTHON = os.environ.get("TT_SANITY_PYTHON", "python3")
-TTRUN = shutil.which("tt-run") or "tt-run"
+TTRUN = shutil.which("tt-run") or str(ROOT / "tools" / "tt-run")  # on PATH, else the in-tree wrapper
 
 # a row that must end gets this long; a row expected to hang today is given up on sooner, it is the whole budget
 DEADLINE_END = float(os.environ.get("TT_SANITY_DEADLINE", "90"))

@@ -18,7 +18,7 @@
 namespace tt::tt_fabric::graph {
 
 GraphFabricBuilder::GraphFabricBuilder(
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     tt::tt_metal::Program& program,
     FabricContext& fabric_context,
     CoreType dispatch_core_type,

@@ -58,7 +58,6 @@ This test suite now includes tests using the new device 2.0 NOC API. These tests
 
 ### Device 2.0 Kernels:
 - `requestor_2_0.cpp`: Implements the requestor (master/receiver) functionality using the NOC API with async read operations
-- `requestor.cpp`: Original requestor kernel for comparison
 
 Both API versions run the same test cases but use different underlying implementations. The device 2.0 tests serve as a validation and performance comparison for the new API.
 

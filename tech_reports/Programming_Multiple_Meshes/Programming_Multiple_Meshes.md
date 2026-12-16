@@ -245,7 +245,7 @@ The `mesh_id` in rank bindings must match a `mesh_id` defined in your MGD. If yo
 
 ### 4.3 Running with tt-run
 
-Full launcher documentation: [`ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md). **`--rank-binding` and `--mesh-graph-descriptor` are mutually exclusive.**
+Full launcher documentation: [`tools/tt_run/README.md`](../../tools/tt_run/README.md). **`--rank-binding` and `--mesh-graph-descriptor` are mutually exclusive.**
 
 **Auto allocation (primary):** MGD + `--hosts`, or MGD + `--mock-cluster-rank-binding` (no `--hosts`). Rank bindings and rankfile are produced under `generated/ttrun/<cache_id>/` (Phase 1), then your program runs (Phase 2).
 
@@ -684,7 +684,7 @@ if __name__ == "__main__":
 
 **Related Documentation**
 
-- [`ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md) - `tt-run` auto allocation, cache, legacy mode
+- [`tools/tt_run/README.md`](../../tools/tt_run/README.md) - `tt-run` auto allocation, cache, legacy mode
 - [Programming Mesh of Devices with TT-NN](../Programming_Mesh_of_Devices/Programming_Mesh_of_Devices_with_TT-NN.md) - Single-mesh programming model, tensor distribution, and collective operations
 - [TT-Distributed: Multi-Host Runtime](../TT-Distributed/MultiHostMeshRuntime.md) - Multi-host SPMD architecture for managing a single uniform logical mesh across multiple hosts
 - [TT-Fabric Architecture](../TT-Fabric/TT-Fabric-Architecture.md) - Network layer internals, routing, and deadlock avoidance

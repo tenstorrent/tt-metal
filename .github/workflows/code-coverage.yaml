@@ -6,7 +6,6 @@ name: "Nightly LLVM Code Coverage"
 # and publishes to tenstorrent/tt-metal-code-coverage (gh-pages).
 #
 # Areas:
-#   ttnn          — ttnn unit tests (Python, wheel-installed .so objects)
 #   metal-runtime — tt_metal C++ runtime unit tests (GTest binaries)
 #
 # To add a new area:
@@ -36,23 +35,9 @@ jobs:
     with:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-type: CodeCoverage
-      build-inplace-wheel: true
       tracy: false
-      skip-tt-train: false
       platform: "Ubuntu 22.04"
       enable-lto: false
-
-  run-ttnn-tests:
-    needs: [check-harbor, build-artifact]
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' }}
-    uses: ./.github/workflows/ttnn-sanity-tests-impl.yaml
-    secrets: inherit
-    with:
-      enabled-skus: "wh_n300_civ2"
-      docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      collect-coverage: true
 
   bake-test-env:
     needs: build-artifact
@@ -91,7 +76,7 @@ jobs:
 
   aggregate-coverage:
     name: "Aggregate & publish coverage"
-    needs: [check-harbor, build-artifact, run-ttnn-tests, run-metal-runtime-tests]
+    needs: [check-harbor, build-artifact, run-metal-runtime-tests]
     if: always()
     runs-on: tt-ubuntu-2204-large-stable
     timeout-minutes: 90
@@ -120,15 +105,7 @@ jobs:
         uses: ./.github/actions/setup-job
         with:
           build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-          wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
           auto-triage: false
-
-      - name: Download ttnn profdata artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: profdata-ttnn-*
-          path: /work/profdata-ttnn
-          merge-multiple: false
 
       - name: Download metal-runtime profdata artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -141,7 +118,7 @@ jobs:
         env:
           # Single source of truth for the list of areas.
           # Update this (and add a generate_area block below) when adding new areas.
-          COVERAGE_AREAS: "ttnn metal-runtime"
+          COVERAGE_AREAS: "metal-runtime"
         run: |
           set -euo pipefail
           IGNORE_REGEX='(^|/)\.cpmcache/|(^|/)build[^/]*/|(^|/)third_party/'
@@ -210,18 +187,6 @@ jobs:
 
             echo "::endgroup::"
           }
-
-          # ------------------------------------------------------------------ #
-          # Area: ttnn
-          #   Objects: wheel-installed .so files (profraw paths recorded against
-          #   these during test runs that install the wheel).
-          # ------------------------------------------------------------------ #
-          ttnn_objects=()
-          while IFS= read -r -d '' obj; do
-            ttnn_objects+=("$obj")
-          done < <(find /opt/venv/lib -path "*/ttnn/build/lib/*.so" -print0 2>/dev/null)
-          generate_area "ttnn" "${ttnn_objects[@]}" \
-            || echo "::warning::ttnn coverage generation failed — continuing with remaining areas"
 
           # ------------------------------------------------------------------ #
           # Area: metal-runtime

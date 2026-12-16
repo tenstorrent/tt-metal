@@ -10,7 +10,6 @@
 #include <stdexcept>
 #include "rpc_server_controller.hpp"
 #include "logger.hpp"
-#include <tt-metalium/experimental/inspector_config.hpp>
 #include "context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/utils/program_cache.hpp>
@@ -25,30 +24,12 @@
 
 namespace tt::tt_metal::inspector {
 
-std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
-    if (tensor_specs.empty()) {
-        return "Not captured";
-    }
-
-    constexpr size_t TENSOR_ARGS_BUFFER_SIZE = 4096;
-    fmt::memory_buffer buf;
-    buf.reserve(TENSOR_ARGS_BUFFER_SIZE);
-    for (size_t i = 0; i < tensor_specs.size(); ++i) {
-        if (i > 0) {
-            fmt::format_to(std::back_inserter(buf), ", ");
-        }
-        fmt::format_to(std::back_inserter(buf), "[{}]: {}", i, tensor_specs[i]);
-    }
-    return std::string(buf.data(), buf.size());
-}
-
 Data::Data(std::optional<int> rank, ContextId context_id) :
     context_id(context_id), logger(MetalContext::instance().rtoptions().get_inspector_log_path(), rank) {
     // Initialize RPC server if enabled
     const auto& rtoptions = MetalContext::instance().rtoptions();
     mesh_buffer_logging_enabled = rtoptions.get_inspector_log_mesh_buffers();
     mesh_socket_logging_enabled = rtoptions.get_inspector_log_mesh_sockets();
-    runtime_entries_logging_enabled = rtoptions.get_inspector_log_runtime_entries();
     if (rtoptions.get_inspector_rpc_server_enabled()) {
         try {
             int port = rtoptions.get_inspector_rpc_server_port();
@@ -65,8 +46,6 @@ Data::Data(std::optional<int> rank, ContextId context_id) :
             get_rpc_server().setGetSocketsCallback([this](auto result) { this->rpc_get_sockets(result); });
             get_rpc_server().setGetGlobalSemaphoresCallback(
                 [this](auto result) { this->rpc_get_global_semaphores(result); });
-            get_rpc_server().setGetMeshWorkloadRuntimeEntriesCallback(
-                [this](auto result) { this->rpc_get_mesh_workload_runtime_entries(result); });
             get_rpc_server().setGetDevicesInUseCallback([this](auto result) { this->rpc_get_devices_in_use(result); });
             get_rpc_server().setGetKernelCallback(
                 [this](auto params, auto result) { this->rpc_get_kernel(params, result); });
@@ -220,42 +199,6 @@ void Data::rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults:
             chip_ids.set(j, semaphore_data.chip_ids[j]);
         }
         semaphore.setResetValue(semaphore_data.reset_value ? int64_t{*semaphore_data.reset_value} : -1);
-    }
-}
-
-void Data::rpc_get_mesh_workload_runtime_entries(
-    rpc::Inspector::GetMeshWorkloadRuntimeEntriesResults::Builder& results) {
-    std::lock_guard<std::mutex> ring_lock(runtime_entries_mutex);
-    std::lock_guard<std::mutex> trace_lock(trace_runtime_entries_mutex);
-
-    const size_t ring_count = std::min(runtime_entries_write_pos, kRuntimeEntriesCapacity);
-    const size_t ring_start = runtime_entries_write_pos - ring_count;
-
-    size_t trace_count = 0;
-    for (const auto& [_, bucket] : trace_runtime_entries) {
-        trace_count += bucket.size();
-    }
-
-    // Sentinel matches the default in rpc.capnp (UInt32 max == "not traced"). Capnp has no native null.
-    constexpr uint32_t kNoTraceId = 0xFFFFFFFFu;
-    auto all_runtime_entries = results.initRuntimeEntries(ring_count + trace_count);
-    size_t out_idx = 0;
-    auto fill = [&](const inspector::MeshWorkloadRuntimeEntry& re) {
-        auto entry = all_runtime_entries[out_idx++];
-        entry.setWorkloadId(re.workload_id);
-        entry.setRuntimeId(re.runtime_id);
-        entry.setOperationName(std::string(re.operation_name));
-        entry.setOperationParameters(stringify_tensor_specs(re.tensor_specs));
-        entry.setTraceId(re.trace_id.has_value() ? **re.trace_id : kNoTraceId);
-    };
-
-    for (size_t i = 0; i < ring_count; ++i) {
-        fill(runtime_entries[(ring_start + i) % kRuntimeEntriesCapacity]);
-    }
-    for (const auto& [_, bucket] : trace_runtime_entries) {
-        for (const auto& re : bucket) {
-            fill(re);
-        }
     }
 }
 
@@ -510,23 +453,6 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
         crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
     }
 
-    // Blaze-only experimental named args (removal tracked by issue #50953)
-    for (const auto& [ns, fields] : kernel->named_ct_arg_namespaces()) {
-        for (const auto& [field, value] : fields) {
-            named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
-        }
-    }
-    for (const auto& [ns, entries] : kernel->named_runtime_arg_namespaces()) {
-        for (const auto& entry : entries) {
-            auto& names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
-            const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
-            names.resize(std::max<size_t>(names.size(), entry.index + entry.length));
-            for (uint32_t i = 0; i < entry.length; i++) {
-                names[entry.index + i] = entry.length == 1 ? name : fmt::format("{}[{}]", name, i);
-            }
-        }
-    }
-
     auto compile_time_args = out.initCompileTimeArgs(compile_time_arg_names.size() + named_compile_time_args.size());
     uint32_t i = 0;
     for (const uint32_t value : kernel->compile_time_args()) {
@@ -630,12 +556,21 @@ void Data::populate_core_entries_by_category(
     }
 }
 
-static std::vector<ConfigCallback>& get_config_callbacks() {
-    static std::vector<ConfigCallback> callbacks;
-    return callbacks;
-}
+namespace {
 
-void add_config_callback(ConfigCallback callback) { get_config_callbacks().push_back(std::move(callback)); }
+// Mirrors the ConfigurationScope enum in rpc.capnp.
+enum class ConfigScope : uint8_t {
+    Environment = 0,
+    RtOptions = 1,
+};
+
+struct ConfigurationEntry {
+    std::string name;
+    std::string value;
+    ConfigScope scope;
+};
+
+}  // namespace
 
 template <typename T>
 void add_rt_entry(std::vector<ConfigurationEntry>& entries, std::string name, const T& value) {
@@ -797,8 +732,6 @@ void collect_rtoptions_entries(std::vector<ConfigurationEntry>& entries, const t
     RT(inspector_rpc_server_enabled);
     RT(inspector_rpc_server_host);
     RT(inspector_rpc_server_port);
-    RT(inspector_capture_tensor_specs);
-    RT(inspector_log_runtime_entries);
     RT(inspector_log_mesh_buffers);
     RT(inspector_log_mesh_sockets);
     RT_CUSTOM("inspector_log_path", rt.get_inspector_log_path().string());
@@ -899,13 +832,6 @@ void Data::rpc_get_configuration(rpc::Inspector::GetConfigurationResults::Builde
     const auto& rt = MetalContext::instance().rtoptions();
     collect_rtoptions_entries(all_entries, rt);
 
-    // 3. External config providers (e.g. TTNN, registered at library load time)
-    for (const auto& cb : get_config_callbacks()) {
-        auto cb_entries = cb();
-        all_entries.insert(
-            all_entries.end(), std::make_move_iterator(cb_entries.begin()), std::make_move_iterator(cb_entries.end()));
-    }
-
     // Serialize into Cap'n Proto
     auto entries = results.initEntries(all_entries.size());
     for (size_t i = 0; i < all_entries.size(); ++i) {
@@ -916,7 +842,6 @@ void Data::rpc_get_configuration(rpc::Inspector::GetConfigurationResults::Builde
         switch (all_entries[i].scope) {
             case ConfigScope::Environment: entry.setScope(rpc::ConfigurationScope::ENVIRONMENT); break;
             case ConfigScope::RtOptions: entry.setScope(rpc::ConfigurationScope::RT_OPTIONS); break;
-            case ConfigScope::TtnnConfig: entry.setScope(rpc::ConfigurationScope::TTNN_CONFIG); break;
         }
     }
 }

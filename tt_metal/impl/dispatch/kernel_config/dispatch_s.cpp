@@ -7,8 +7,8 @@
 #include <span>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/buffers/semaphore.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/program/legacy_host_api.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include <map>
 #include <string>
 #include <variant>
@@ -17,7 +17,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "dispatch/command_queue_common.hpp"
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include "impl/device/device_impl.hpp"
 #include "dispatch.hpp"
 #include "fd_kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
@@ -37,6 +37,7 @@
 #include "impl/debug/dprint_server.hpp"
 #include "hostdev/device_print_structures.h"
 #include "hostdevcommon/dispatch_telemetry_types.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 using namespace tt::tt_metal;
 
@@ -45,7 +46,7 @@ namespace {
 // Zeros selected realtime_profiler_msg_t fields on dispatch_s L1 (REALTIME_PROFILER_MSG carve): signalling
 // fields and record ring indices before the FIFO, then the record slots.
 void zero_dispatch_s_realtime_profiler_msg_fields(
-    IDevice* device, const CoreCoord& logical_core, tt::CoreType core_type, const Hal& hal, uint32_t msg_base_l1_addr) {
+    Device* device, const CoreCoord& logical_core, tt::CoreType core_type, const Hal& hal, uint32_t msg_base_l1_addr) {
     const auto& factory = hal.get_realtime_profiler_msgs_factory(HalProgrammableCoreType::TENSIX);
     // WriteToDeviceL1(..., vector<uint32_t>&) requires a mutable vector (non-const ref overload).
     std::vector<uint32_t> zero_word = {0u};

@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <iostream>
@@ -13,10 +12,9 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/experimental/core_subset_write/buffer_write.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
@@ -148,33 +146,6 @@ bool l1_buffer_read_write(const std::shared_ptr<distributed::MeshDevice>& mesh_d
     return l1_buffer_read(mesh_device, test_config, write_info);
 }
 
-template <typename T>
-std::shared_ptr<distributed::MeshBuffer> make_height_sharded_l1_buffer(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const L1Config<T>& test_config) {
-    return make_l1_buffer(mesh_device, test_config);
-}
-
-template <typename T>
-std::vector<uint32_t> expected_host_after_filtered_write(
-    const std::shared_ptr<distributed::MeshBuffer>& buffer,
-    const L1Config<T>& test_config,
-    uint32_t sentinel_value,
-    uint32_t new_value,
-    const CoreRangeSet& filter) {
-    const auto mapping = buffer->get_reference_buffer()->get_buffer_page_mapping();
-    const uint32_t words_per_page = test_config.page_size_bytes / sizeof(uint32_t);
-    const uint32_t num_u32 = test_config.size_bytes / sizeof(uint32_t);
-    std::vector<uint32_t> expected(num_u32, sentinel_value);
-    for (auto it = mapping->begin(); it != mapping->end(); ++it) {
-        const auto mp = *it;
-        const CoreCoord& core = mapping->all_cores.at(mp.core_id);
-        const uint32_t v = (filter.empty() || !filter.contains(core)) ? sentinel_value : new_value;
-        const size_t base = static_cast<size_t>(mp.host_page) * words_per_page;
-        std::fill(expected.begin() + base, expected.begin() + base + words_per_page, v);
-    }
-    return expected;
-}
-
 }  // end namespace local_test_functions
 
 TEST_F(MeshDeviceFixture, TestInterleavedReadWrite) {
@@ -190,78 +161,6 @@ TEST_F(MeshDeviceFixture, TestHeightShardReadWrite) {
     for (auto& device : this->devices_) {
         L1Config test_config(*this);
         EXPECT_TRUE(local_test_functions::l1_buffer_read_write(device, test_config));
-    }
-}
-
-TEST_F(MeshDeviceFixture, TestHeightShardFilteredWrite_WritesOnlyFilteredCores) {
-    constexpr uint32_t k_sentinel = 0x11111111u;
-    constexpr uint32_t k_new = 0x22222222u;
-    for (auto& mesh_device : this->devices_) {
-        L1Config test_config(*this);
-        auto buffer = local_test_functions::make_height_sharded_l1_buffer(mesh_device, test_config);
-        const uint32_t num_u32 = test_config.size_bytes / sizeof(uint32_t);
-        std::vector<uint32_t> sentinel(num_u32, k_sentinel);
-        std::vector<uint32_t> newest(num_u32, k_new);
-        slow_dispatch::WriteToBuffer(*buffer, sentinel);
-        CoreRangeSet filter(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-        tt::tt_metal::experimental::core_subset_write::WriteToBuffer(
-            *buffer->get_reference_buffer(),
-            ttsl::Span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(newest.data()), newest.size() * sizeof(uint32_t)),
-            filter);
-        tt::tt_metal::MetalContext::instance().get_cluster().l1_barrier(mesh_device->get_device_ids()[0]);
-        std::vector<uint32_t> output;
-        slow_dispatch::ReadFromBuffer(*buffer, output);
-        auto expected =
-            local_test_functions::expected_host_after_filtered_write(buffer, test_config, k_sentinel, k_new, filter);
-        EXPECT_EQ(output, expected);
-    }
-}
-
-TEST_F(MeshDeviceFixture, TestHeightShardFilteredWrite_EmptyFilterIsNoop) {
-    constexpr uint32_t k_sentinel = 0xABCDEF01u;
-    for (auto& mesh_device : this->devices_) {
-        L1Config test_config(*this);
-        auto buffer = local_test_functions::make_height_sharded_l1_buffer(mesh_device, test_config);
-        const uint32_t num_u32 = test_config.size_bytes / sizeof(uint32_t);
-        std::vector<uint32_t> sentinel(num_u32, k_sentinel);
-        std::vector<uint32_t> newest(num_u32, 0x99999999u);
-        slow_dispatch::WriteToBuffer(*buffer, sentinel);
-        CoreRangeSet empty_filter;
-        tt::tt_metal::experimental::core_subset_write::WriteToBuffer(
-            *buffer->get_reference_buffer(),
-            ttsl::Span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(newest.data()), newest.size() * sizeof(uint32_t)),
-            empty_filter);
-        tt::tt_metal::MetalContext::instance().get_cluster().l1_barrier(mesh_device->get_device_ids()[0]);
-        std::vector<uint32_t> output;
-        slow_dispatch::ReadFromBuffer(*buffer, output);
-        EXPECT_EQ(output, sentinel);
-    }
-}
-
-TEST_F(MeshDeviceFixture, TestHeightShardFilteredWrite_FullFilterMatchesUnfiltered) {
-    constexpr uint32_t k_pattern = 0x50505050u;
-    for (auto& mesh_device : this->devices_) {
-        L1Config test_config(*this);
-        auto buffer_a = local_test_functions::make_height_sharded_l1_buffer(mesh_device, test_config);
-        auto buffer_b = local_test_functions::make_height_sharded_l1_buffer(mesh_device, test_config);
-        const uint32_t num_u32 = test_config.size_bytes / sizeof(uint32_t);
-        std::vector<uint32_t> data(num_u32, k_pattern);
-        slow_dispatch::WriteToBuffer(*buffer_a, data);
-        std::vector<uint32_t> sentinel(num_u32, 0x01010101u);
-        slow_dispatch::WriteToBuffer(*buffer_b, sentinel);
-        CoreRangeSet full_filter = test_config.shard_spec().grid();
-        tt::tt_metal::experimental::core_subset_write::WriteToBuffer(
-            *buffer_b->get_reference_buffer(),
-            ttsl::Span<const uint8_t>(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(uint32_t)),
-            full_filter);
-        tt::tt_metal::MetalContext::instance().get_cluster().l1_barrier(mesh_device->get_device_ids()[0]);
-        std::vector<uint32_t> out_a;
-        std::vector<uint32_t> out_b;
-        slow_dispatch::ReadFromBuffer(*buffer_a, out_a);
-        slow_dispatch::ReadFromBuffer(*buffer_b, out_b);
-        EXPECT_EQ(out_a, out_b);
     }
 }
 

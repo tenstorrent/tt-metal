@@ -4,7 +4,6 @@
 
 #include <fmt/base.h>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <utility>
@@ -19,9 +18,6 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/device.hpp>
-#include <tt-metalium/experimental/mesh_device_ownership.hpp>
-#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
@@ -29,10 +25,10 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
+#include "tt_metal/distributed/h2d_socket.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/dummy_mesh_command_queue.hpp"
 
@@ -185,76 +181,10 @@ TEST_F(BigMeshDualRankTest2x4, DistributedHostBuffer) {
     host_buffer.apply(validate_local_shards);
 }
 
-TEST_F(BigMeshDualRankTest2x4, SimpleShardedBufferTest) {
-    // Simple test with a 2x4 mesh, 64x128 buffer, 32x32 shards
-    uint32_t single_tile_size = ::tt::tile_size(DataFormat::UInt32);
-    DeviceLocalBufferConfig per_device_buffer_config{
-        .page_size = single_tile_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
-
-    Shape2D global_buffer_shape = {64, 128};
-    Shape2D shard_shape = {32, 32};
-
-    uint32_t global_buffer_size = global_buffer_shape.height() * global_buffer_shape.width() * sizeof(uint32_t);
-
-    ShardedBufferConfig sharded_config{
-        .global_size = global_buffer_size,
-        .global_buffer_shape = global_buffer_shape,
-        .shard_shape = shard_shape,
-        .shard_orientation = ShardOrientation::ROW_MAJOR,
-    };
-
-    auto mesh_buffer = MeshBuffer::create(sharded_config, per_device_buffer_config, mesh_device_.get());
-
-    // Create input data
-    std::vector<uint32_t> src_vec(global_buffer_shape.height() * global_buffer_shape.width(), 0);
-    std::iota(src_vec.begin(), src_vec.end(), 0);
-
-    // Write and read back
-    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), mesh_buffer, src_vec);
-    std::vector<uint32_t> dst_vec;
-    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(0), dst_vec, mesh_buffer);
-
-    // The expectation is that EnqueueWriteMeshBuffer/EnqueueReadMeshBuffer
-    // should handle sharding/unsharding transparently, so dst should equal src
-    for (int i = 0; i < dst_vec.size(); i++) {
-        auto shard_row = i / global_buffer_shape.width();
-        auto shard_col = i % global_buffer_shape.width();
-        auto device_row = shard_row / shard_shape.height();
-        auto device_col = shard_col / shard_shape.width();
-        if (mesh_device_->impl().is_local(MeshCoordinate(device_row, device_col))) {
-            EXPECT_EQ(dst_vec[i], src_vec[i]) << "Mismatch at index: " << i;
-        }
-    }
-}
-
-TEST_F(BigMeshDualRankTest2x4, WorkerCoreFromLogicalCoreRejectsCoordinatesOwnedByAnotherRank) {
-    const CoreCoord logical_core{0, 0};
-    int remote_coordinates = 0;
-
-    for (const auto& mesh_coordinate : MeshCoordinateRange(mesh_device_->shape())) {
-        if (mesh_device_->impl().is_local(mesh_coordinate)) {
-            EXPECT_EQ(
-                tt::tt_metal::experimental::Device::worker_core_from_logical_core(
-                    *mesh_device_, mesh_coordinate, logical_core),
-                mesh_device_->impl().get_device(mesh_coordinate)->worker_core_from_logical_core(logical_core));
-        } else {
-            ++remote_coordinates;
-            EXPECT_ANY_THROW(tt::tt_metal::experimental::Device::worker_core_from_logical_core(
-                *mesh_device_, mesh_coordinate, logical_core));
-        }
-    }
-
-    // The rejection is the point of this test: a binding that gives one rank the whole mesh would
-    // pass every assertion above without exercising it.
-    EXPECT_GT(remote_coordinates, 0);
-}
-
-// Each rank answers for every chip without communicating. At every coordinate the answer must be the rank that drives
-// that chip, which the ranks learn here by pooling their local chips.
-TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
-    // A copy, not a reference: set_current_world() below replaces the global a reference would follow.
-    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
-    const multihost::ContextPtr world = multihost::DistributedContext::get_current_world();
+// The ranks learn which rank drives each chip by pooling their local chips; coowner_ranks() must list exactly those
+// owners when there are several.
+TEST_F(BigMeshDualRankTest2x4, CoownerRanksOfEverySubmesh) {
+    const multihost::ContextPtr& world = multihost::DistributedContext::get_current_world();
     struct Case {
         std::shared_ptr<MeshDevice> mesh;
         size_t num_owners;
@@ -263,59 +193,26 @@ TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
         {mesh_device_, 2},
         // Off the origin and across both ranks' chips: coordinates are the submesh's own.
         {mesh_device_->create_submesh(MeshShape(2, 2), MeshCoordinate(0, 1)), 2},
-        // One rank's chips only: the other rank drives none of this mesh and still gets an answer.
+        // One rank's chips only.
         {mesh_device_->create_submesh(MeshShape(2, 2), MeshCoordinate(0, 0)), 1},
     };
-    // Every collective runs before any query, so a rank whose query throws cannot leave the other in one.
-    std::vector<std::vector<int>> owner_by_case;
-    for (const auto& c : cases) {
+    for (const auto& [mesh, num_owners] : cases) {
         std::vector<int> local_owner;
-        for (const auto& coord : MeshCoordinateRange(c.mesh->shape())) {
-            local_owner.push_back(c.mesh->impl().is_local(coord) ? *world->rank() : -1);
-        }
-        auto& owner = owner_by_case.emplace_back(local_owner.size());
-        world->all_reduce(ttsl::Span<int>(local_owner), ttsl::Span<int>(owner), multihost::ReduceOp::MAX);
-    }
-    // A one-rank world for the check at the end; split() is collective, so it is made here.
-    const multihost::ContextPtr solo = world->split(multihost::Color{*world->rank()}, multihost::Key{0});
-
-    for (size_t i = 0; i < cases.size(); ++i) {
-        const auto& [mesh, num_owners] = cases[i];
-        const auto& owner = owner_by_case[i];
-        std::vector<int> answers;
         for (const auto& coord : MeshCoordinateRange(mesh->shape())) {
-            answers.push_back(*experimental::get_owner_rank(*mesh, coord));
+            local_owner.push_back(mesh->impl().is_local(coord) ? *world->rank() : -1);
         }
-        EXPECT_EQ(answers, owner) << mesh->shape();
+        std::vector<int> owner(local_owner.size());
+        world->all_reduce(ttsl::Span<int>(local_owner), ttsl::Span<int>(owner), multihost::ReduceOp::MAX);
 
-        // The owners pooled must cover the case: a binding that gave one rank everything would pass the line above.
+        // The owners pooled must cover the case: a binding that gave one rank everything would pass trivially.
         const std::set<int> owners(owner.begin(), owner.end());
         EXPECT_EQ(owners.size(), num_owners) << mesh->shape();
         EXPECT_FALSE(owners.contains(-1)) << mesh->shape();
 
-        // coowner_ranks() shares the per-chip lookup; it lists the owners only when there are several.
         const auto expected_coowners =
             num_owners > 1 ? std::vector<int>(owners.begin(), owners.end()) : std::vector<int>{};
         EXPECT_EQ(mesh->impl().coowner_ranks(), expected_coowners) << mesh->shape();
     }
-
-    // The answer is relative to the mesh's communicator, so a one-rank current world installed while the mesh is open
-    // must not change it, for a chip of the other rank in particular.
-    std::optional<MeshCoordinate> remote_coord;
-    int remote_owner = -1;
-    size_t index = 0;
-    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
-        const int owner = owner_by_case[0][index++];
-        if (owner != *world->rank()) {
-            remote_coord = coord;
-            remote_owner = owner;
-            break;
-        }
-    }
-    ASSERT_TRUE(remote_coord.has_value());
-    multihost::DistributedContext::set_current_world(solo);
-    const auto restore_world = ttsl::make_cleanup([&] { multihost::DistributedContext::set_current_world(world); });
-    EXPECT_EQ(*experimental::get_owner_rank(*mesh_device_, *remote_coord), remote_owner) << *remote_coord;
 }
 
 TEST_F(BigMeshDualRankTest2x4, SubmeshCreationSingleSubmesh) {

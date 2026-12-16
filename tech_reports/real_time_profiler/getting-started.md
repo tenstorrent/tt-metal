@@ -6,7 +6,7 @@ You can register **multiple** callbacks; they are invoked concurrently. If a cal
 
 On some dispatch setups (e.g. ETH dispatch, remote chips without the needed resources) the profiler stays inactive — check `ttnn.device.IsProgramRealtimeProfilerActive()` before asserting on record counts.
 
-**C++:** `tt::tt_metal::experimental::RegisterProgramRealtimeProfilerCallback` in [`realtime_profiler.hpp`](../../tt_metal/api/tt-metalium/experimental/realtime_profiler.hpp). Example streaming to disk: [`test_realtime_profiler_csv.cpp`](../../tt_metal/programming_examples/profiler/test_realtime_profiler_csv/test_realtime_profiler_csv.cpp).
+**C++:** `tt::tt_metal::experimental::RegisterProgramRealtimeProfilerCallback` in [`realtime_profiler.hpp`](https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/api/tt-metalium/experimental/realtime_profiler.hpp). Example streaming to disk: [`test_realtime_profiler_csv.cpp`](https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/programming_examples/profiler/test_realtime_profiler_csv/test_realtime_profiler_csv.cpp).
 
 ---
 
@@ -44,7 +44,7 @@ finally:
     out.close()
 ```
 
-Same pattern is used in tests, e.g. [`tests/ttnn/tracy/matmul_workload.py`](../../tests/ttnn/tracy/matmul_workload.py) (collects dicts, then writes JSON after the run).
+Same pattern is used in tests, e.g. [`tests/ttnn/tracy/matmul_workload.py`](https://github.com/tenstorrent/tt-metal/blob/main/tests/ttnn/tracy/matmul_workload.py) (collects dicts, then writes JSON after the run).
 
 ---
 

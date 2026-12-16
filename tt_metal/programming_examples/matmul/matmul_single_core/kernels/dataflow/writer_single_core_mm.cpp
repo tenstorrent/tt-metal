@@ -2,37 +2,40 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdint>
+
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    // Runtime arguments to write data back into the output buffer.
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t Mt = get_arg_val<uint32_t>(1);
-    uint32_t Nt = get_arg_val<uint32_t>(2);
+    // Output dimensions in tiles (compile-time arguments)
+    constexpr uint32_t Mt = get_arg(args::Mt);
+    constexpr uint32_t Nt = get_arg(args::Nt);
 
-    constexpr uint32_t cb_id_out0 = 16;
+    // The output matrix (a tensor in TILE layout) and the dataflow buffer the results arrive in.
+    TensorAccessor c(tensor::c);
+    DataflowBuffer out(dfb::out);
+    const uint32_t tile_size_bytes = out.get_entry_size();
 
-    // Create the address generator for the output buffer. Due to us sharing buffer and circular buffer
-    // configuration parameters (e.g. same data type and same page size) in the host code, we can grab
-    // the same parameters from the circular buffer as we would from the DRAM buffer.
-    constexpr auto s_args = TensorAccessorArgs<0>();
-    const auto s = TensorAccessor(s_args, dst_addr);
+    Noc noc;
 
-    // Loop through the matrix dimensions Mt and Nt. bmm will generate C's tiles C=A*B, MN=MK*KN,
-    // in row major order, we just read them from CB and write out to DRAM
+    // Loop through the matrix dimensions Mt and Nt. The compute kernel generates C's tiles C=A*B, MN=MK*KN,
+    // in row major order, we just read them from the dataflow buffer and write them out to DRAM
     for (uint32_t m = 0; m < Mt; ++m) {
         for (uint32_t n = 0; n < Nt; ++n) {
             // Wait for the matrix multiplication kernel to produce an output
-            cb_wait_front(cb_id_out0, 1);
+            out.wait_front(1);
             // Write the output tile to DRAM.
-            uint32_t l1_read_addr = get_read_ptr(cb_id_out0);
-            noc_async_write_page(m * Nt + n, s, l1_read_addr);
-            noc_async_write_barrier();  // This will wait until the write is done. As an alternative,
-                                        // noc_async_write_flushed() can be faster because it waits
+            noc.async_write(out, c, tile_size_bytes, {}, {.page_id = m * Nt + n});
+            noc.async_write_barrier();  // This will wait until the write is done. As an alternative,
+                                        // async_writes_flushed() can be faster because it waits
                                         // until the write request is sent. In that case, you have to
-                                        // use noc_async_write_barrier() at least once at the end of
+                                        // use async_write_barrier() at least once at the end of
                                         // data movement kernel to make sure all writes are done.
-            cb_pop_front(cb_id_out0, 1);
+            out.pop_front(1);
         }
     }
 }

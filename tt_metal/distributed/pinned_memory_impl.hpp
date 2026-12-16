@@ -21,7 +21,6 @@ class SysmemBuffer;
 
 namespace tt::tt_metal {
 
-class IDevice;
 class MetalEnvImpl;
 using ChipId = int;
 
@@ -38,14 +37,14 @@ public:
     /**
      * @brief Construct PinnedMemory implementation from devices with existing host memory
      * @param metal_env Env owning the cluster and HAL these devices belong to.
-     * @param devices Vector of devices to map buffers for
+     * @param device_ids Ids of the devices to map buffers for
      * @param host_buffer Existing host memory to map (must not be null)
      * @param buffer_size Size of buffer to map
      * @param map_to_noc Whether to map the buffer to the NOC
      */
     PinnedMemoryImpl(
         MetalEnvImpl& metal_env,
-        const std::vector<IDevice*>& devices,
+        const std::vector<ChipId>& device_ids,
         void* host_buffer,
         size_t buffer_size,
         bool map_to_noc = false,
@@ -93,7 +92,7 @@ private:
     void drain_barrier_events();
 
     void initialize_from_devices(
-        const std::vector<IDevice*>& devices,
+        const std::vector<ChipId>& device_ids,
         void* host_buffer,
         size_t buffer_size,
         bool map_to_noc,

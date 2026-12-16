@@ -14,11 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/kernels/kernel_types.hpp"
+#include "impl/kernels/runtime_args_data.hpp"
 #include "impl/host_api/temp_quasar_api.hpp"
-#include <tt-metalium/experimental/offline_kernel_compile.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -35,6 +33,7 @@
 
 namespace tt::tt_metal {
 
+class Device;
 class JitBuildOptions;
 namespace detail {
 class ProgramImpl;
@@ -74,12 +73,6 @@ KernelHandle CreateKernel(
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const EthernetConfig& config);
 
-KernelHandle CreateKernelFromString(
-    Program& program,
-    const std::string& kernel_src_code,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const EthernetConfig& config);
-
 struct DramConfig {
     // The kernel can only initiate NOC transactions on a NIU firmware left in stream mode. NOC0
     // qualifies on every DRAM core; NOC1 only on cores that are no DRAM view's NOC1 endpoint. A
@@ -96,12 +89,6 @@ struct DramConfig {
 KernelHandle CreateKernel(
     Program& program,
     const std::string& file_name,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
-    const DramConfig& config);
-
-KernelHandle CreateKernelFromString(
-    Program& program,
-    const std::string& kernel_src_code,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const DramConfig& config);
 
@@ -329,29 +316,6 @@ public:
     std::vector<uint32_t> compile_time_args() const { return compile_time_args_; }
     std::unordered_map<std::string, uint32_t> named_compile_time_args() const { return named_compile_time_args_; }
 
-    ////////////////////////////////////////////////////////////
-    // Blaze-only experimental named args
-    // Removal is tracked by issue #50953
-    //
-    // All named-args declarations for this class are grouped in this single
-    // block for easy removal. Accessor/override methods are public; the
-    // backing members follow under `protected:`, and the enclosing `public:`
-    // access is restored after the closing fence.
-    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const { return named_runtime_arg_namespaces_; }
-    void set_named_runtime_arg_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
-        named_runtime_arg_namespaces_ = namespaces;
-    }
-    const NamedCTArgNamespaces& named_ct_arg_namespaces() const { return named_ct_arg_namespaces_; }
-    void set_named_ct_arg_namespaces(const NamedCTArgNamespaces& namespaces) { named_ct_arg_namespaces_ = namespaces; }
-    void process_named_runtime_args(std::function<void(const NamedRuntimeArgNamespaces&)>) const override;
-    void process_named_ct_arg_namespaces(std::function<void(const NamedCTArgNamespaces&)>) const override;
-
-protected:
-    NamedRuntimeArgNamespaces named_runtime_arg_namespaces_;
-    NamedCTArgNamespaces named_ct_arg_namespaces_;
-
-public:
-    ////////////////////////////////////////////////////////////
 
     // Note: When watcher assert is enabled, vector is stored as [count | args...]
     std::vector<uint32_t>& runtime_args(const CoreCoord& logical_core);
@@ -359,7 +323,6 @@ public:
     std::size_t logical_runtime_arg_count(const CoreCoord& logical_core) const;
     RuntimeArgsData& runtime_args_data(const CoreCoord& logical_core);
     std::vector<std::vector<std::vector<uint32_t>>>& runtime_args();
-    std::vector<std::vector<RuntimeArgsData>>& runtime_args_data();
     void set_runtime_args_count(CoreRangeSet& core_ranges, uint32_t count);
 
     // Note: When watcher assert is enabled, vector is stored as [count | args...]
@@ -374,7 +337,7 @@ public:
     uint32_t get_common_runtime_args_count() const { return this->common_runtime_args_count_; }
 
     virtual bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const = 0;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const = 0;
 
     virtual Config config() const = 0;
 
@@ -513,46 +476,36 @@ public:
     virtual uint8_t expected_num_binaries() const = 0;
     // Returns the HAL processor indices that use the given binary (for L1 offset / set_iram_text_size).
     virtual std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const;
-    uint32_t get_binary_packed_size(IDevice* device, int index) const;
-    uint32_t get_binary_text_size(IDevice* device, int index) const;
+    uint32_t get_binary_text_size(const Device* device, int index) const;
 
     bool is_idle_eth() const;
-
-    // Collects metadata of the kernel and the binaries within the kernel if device is non-null
-    // Note: device is nullable
-    detail::KernelMeta meta(IDevice* device) const;
 
     // Binary management (moved from KernelImpl)
     const std::vector<const ll_api::memory*>& binaries(uint64_t build_key) const;
     void set_binaries(uint64_t build_key, std::vector<const ll_api::memory*>&& binaries);
-    bool binaries_exist_on_disk(const IDevice* device, const std::string& binary_root) const;
+    bool binaries_exist_on_disk(const Device* device, const std::string& binary_root) const;
 
     virtual void set_build_options(JitBuildOptions& /*build_options*/) const {}
-    virtual void generate_binaries(IDevice* device, JitBuildOptions& build_options) const = 0;
-    virtual void read_binaries(IDevice* device, const std::string& binary_root) = 0;
+    virtual void generate_binaries(const Device* device, JitBuildOptions& build_options) const = 0;
+    virtual void read_binaries(const Device* device, const std::string& binary_root) = 0;
 
-    void register_kernel_elf_paths_with_watcher(IDevice& device, const std::string& binary_root) const;
+    void register_kernel_elf_paths_with_watcher(const Device& device, const std::string& binary_root) const;
 
     // Returns the ELF file paths indexed by processor index. Processor indices not used by this kernel are left empty.
-    std::vector<std::string> elf_paths_by_processor_index(const IDevice& device, const std::string& binary_root) const;
+    std::vector<std::string> elf_paths_by_processor_index(const Device& device, const std::string& binary_root) const;
 
     // Op-to-op R/W inference (POC): return the decoded per-binding read/write sets for this kernel (see
     // ll_api::BufRwInfo), unioned across its binaries. The metadata is harvested by the loader when the
     // binary is loaded (llrt::get_binary_metadata), so this does no ELF parsing itself; the kernel must
     // already be compiled -- call after a warm-up enqueue. binary_root is derived internally from `device`.
-    ll_api::BufRwInfo query_buf_rw(const IDevice& device) const;
+    ll_api::BufRwInfo query_buf_rw(const Device& device) const;
 
     // Resolve query_buf_rw's raw slots to bound objects (TensorParameter name + bound buffer address).
     // Non-const: reads the kernel's CRTA (where the runtime wrote the bound addresses), so the addresses are those
     // of the last Program::set_program_run_args / Program::update_tensor_args -- call after the final run-args update
     // for the enqueue being analyzed, and after the binary is compiled. A slot that can't be resolved marks the result
     // opaque. `program` is the one this kernel belongs to: it holds the address each borrowed-memory DFB is bound to.
-    ResolvedBufRw resolve_buf_rw(const IDevice& device, const detail::ProgramImpl& program);
-
-    void set_precompiled_config(experimental::PrecompiledKernelConfig config);
-    const std::optional<experimental::PrecompiledKernelConfig>& precompiled_config() const {
-        return precompiled_config_;
-    }
+    ResolvedBufRw resolve_buf_rw(const Device& device, const detail::ProgramImpl& program);
 
 protected:
     Kernel(
@@ -630,7 +583,6 @@ protected:
 
     // Build key -> binaries (moved from KernelImpl)
     std::unordered_map<uint64_t, std::vector<const ll_api::memory*>> binaries_;
-    std::optional<experimental::PrecompiledKernelConfig> precompiled_config_;
 
     // User-supplied include paths (-I), resolved to absolute paths
     // Populated by subclass constructors via set_compiler_include_paths()
@@ -643,7 +595,7 @@ protected:
 
     virtual std::string config_hash() const = 0;
 
-    std::vector<std::string> file_paths(const IDevice& device, const std::string& binary_root) const;
+    std::vector<std::string> file_paths(const Device& device, const std::string& binary_root) const;
 
 private:
     void register_kernel_with_watcher();
@@ -697,11 +649,11 @@ public:
     ~DataMovementKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -740,11 +692,11 @@ public:
     ~EthernetKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -780,11 +732,11 @@ public:
     ~DramKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -833,11 +785,11 @@ public:
     ~DispatchEngineKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -905,11 +857,11 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void set_build_options(JitBuildOptions& build_options) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -1005,11 +957,11 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 
@@ -1084,11 +1036,11 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
-    void read_binaries(IDevice* device, const std::string& binary_root) override;
+    void generate_binaries(const Device* device, JitBuildOptions& build_options) const override;
+    void read_binaries(const Device* device, const std::string& binary_root) override;
 
     bool configure(
-        IDevice* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
+        const Device* device, const CoreCoord& logical_core, uint32_t base_address, const uint32_t offsets[]) const override;
 
     Config config() const override { return this->config_; }
 

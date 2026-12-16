@@ -7,7 +7,6 @@
 #include <gtest/gtest.h>
 
 #include "mesh_dispatch_fixture.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include <limits>

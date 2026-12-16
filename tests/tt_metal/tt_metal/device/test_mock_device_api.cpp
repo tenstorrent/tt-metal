@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include "tt_metal/impl/device/mock_device.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
+#include "tt_metal/fabric/fabric.hpp"
+#include "tt_metal/distributed/d2h_socket.hpp"
+#include "tt_metal/distributed/h2d_socket.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-umd/types/arch.hpp>
 

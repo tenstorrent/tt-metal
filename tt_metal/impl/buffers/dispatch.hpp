@@ -18,7 +18,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 enum class TensorMemoryLayout;
 }  // namespace tt::tt_metal
 
@@ -62,7 +62,7 @@ namespace buffer_dispatch {
 struct BufferReadDispatchParams {
     ttsl::Span<const uint32_t> expected_num_workers_completed;
     uint32_t cq_id = 0;
-    IDevice* device = nullptr;
+    Device* device = nullptr;
     uint32_t padded_page_size = 0;
     uint32_t src_page_index = 0;
     uint32_t unpadded_dst_offset = 0;
@@ -147,7 +147,7 @@ void copy_completion_queue_data_into_user_space(
 
 // Selects all sub-devices in the sub device stall group if none are specified
 ttsl::Span<const SubDeviceId> select_sub_device_ids(
-    IDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids);
+    distributed::MeshDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids);
 
 ReadBufferDescriptor generate_sharded_buffer_read_descriptor(
     void* dst, ShardedBufferReadDispatchParams& dispatch_params, Buffer& buffer);

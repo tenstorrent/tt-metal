@@ -6,9 +6,8 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -36,17 +35,7 @@ GlobalSemaphoreImpl::GlobalSemaphoreImpl(
     std::optional<uint32_t> initial_value,
     BufferType buffer_type) :
     device_{mesh_cq.device()}, cores_{std::move(cores)} {
-    this->setup_buffer(initial_value, buffer_type, std::nullopt, mesh_cq);
-}
-
-GlobalSemaphoreImpl::GlobalSemaphoreImpl(
-    distributed::MeshCommandQueue& mesh_cq,
-    CoreRangeSet cores,
-    std::optional<uint32_t> initial_value,
-    BufferType buffer_type,
-    uint64_t address) :
-    device_{mesh_cq.device()}, cores_{std::move(cores)} {
-    this->setup_buffer(initial_value, buffer_type, address, mesh_cq);
+    this->setup_buffer(initial_value, buffer_type, mesh_cq);
 }
 
 distributed::MeshDevice& GlobalSemaphoreImpl::device() const { return *device_; }
@@ -72,7 +61,7 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
         mesh_cq.enqueue_write_mesh_buffer(buffer_, host_buffer.data(), /*blocking=*/true);
     } else {
         for (const auto& coord : distributed::MeshCoordinateRange(mesh_device.shape())) {
-            if (!mesh_device.is_local(coord)) {
+            if (!mesh_device.impl().is_local(coord)) {
                 continue;
             }
             tt::tt_metal::slow_dispatch::WriteToBuffer(*buffer_->get_device_buffer(coord), host_buffer);
@@ -84,7 +73,6 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
 void GlobalSemaphoreImpl::setup_buffer(
     std::optional<uint32_t> initial_value,
     BufferType buffer_type,
-    std::optional<uint64_t> address,
     distributed::MeshCommandQueue& mesh_cq) {
     TT_FATAL(
         buffer_type == BufferType::L1 or buffer_type == BufferType::L1_SMALL,
@@ -99,42 +87,13 @@ void GlobalSemaphoreImpl::setup_buffer(
             .buffer_type = buffer_type,
             .sharding_args = BufferShardingArgs(std::move(shard_parameters), TensorMemoryLayout::HEIGHT_SHARDED),
         },
-        device_,
-        address);
+        device_);
     Inspector::global_semaphore_created(buffer_.get(), cores_);
 
     if (initial_value.has_value()) {
         this->reset_semaphore_value(initial_value.value(), mesh_cq);
     }
 }
-
-namespace experimental {
-// Forge backdoor API.
-GlobalSemaphore CreateGlobalSemaphore(
-    distributed::MeshCommandQueue& mesh_cq,
-    const CoreRangeSet& cores,
-    std::optional<uint32_t> initial_value,
-    BufferType buffer_type,
-    uint64_t address) {
-    // Validate every destination in its selected SRAM region before any constructor can write.
-    for (auto* local_device : mesh_cq.device()->get_devices()) {
-        const auto& allocator = local_device->allocator_impl();
-        const auto footprint = tt::align(sizeof(uint32_t), allocator->get_alignment(BufferType::L1));
-        allocator->validate_l1_range(address, footprint, buffer_type);
-    }
-    return GlobalSemaphore{GlobalSemaphoreImpl{mesh_cq, cores, initial_value, buffer_type, address}};
-}
-
-GlobalSemaphore CreateGlobalSemaphore(
-    distributed::MeshDevice& device,
-    const CoreRangeSet& cores,
-    std::optional<uint32_t> initial_value,
-    BufferType buffer_type,
-    uint64_t address,
-    uint8_t cq_id) {
-    return CreateGlobalSemaphore(device.mesh_command_queue(cq_id), cores, initial_value, buffer_type, address);
-}
-}  // namespace experimental
 
 // GlobalSemaphore implementation
 
@@ -169,7 +128,7 @@ GlobalSemaphore& GlobalSemaphore::operator=(GlobalSemaphore&& other) noexcept = 
 
 GlobalSemaphore::~GlobalSemaphore() = default;
 
-IDevice* GlobalSemaphore::device() const { return &impl().device(); }
+distributed::MeshDevice* GlobalSemaphore::device() const { return &impl().device(); }
 
 GlobalSemaphoreImpl& GlobalSemaphore::impl() {
     TT_FATAL(impl_ != nullptr, "GlobalSemaphore is in a moved-from state.");

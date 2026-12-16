@@ -3,9 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/mesh_workload_runtime_args.hpp>
-#include <tt-metalium/experimental/program_preparation.hpp>
+#include "impl/allocator/allocation_context.hpp"
 #include <fmt/ranges.h>
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
@@ -37,7 +35,7 @@
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "impl/kernels/kernel_types.hpp"
 #include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "mesh_workload_impl.hpp"
@@ -47,7 +45,6 @@
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "impl/kernels/kernel.hpp"
-#include "impl/lightmetal/host_api_capture_helpers.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "llrt/tt_cluster.hpp"
@@ -59,7 +56,6 @@
 #include <impl/dispatch/dispatch_mem_map.hpp>
 
 namespace tt::tt_metal {
-class IDevice;
 class Kernel;
 enum class HalProgrammableCoreType;
 }  // namespace tt::tt_metal
@@ -231,13 +227,6 @@ void per_device_runtime_args_patches(
     }
 }
 
-namespace {
-void validate_per_device_runtime_args_mode() {
-    TT_FATAL(
-        !LightMetalCaptureContext::get().is_tracing(),
-        "Per-device runtime args are not supported during light-metal capture");
-}
-}  // namespace
 
 namespace {
 // The kernel's runtime args words on `core` (its common args when nullopt) that a per-device field may cover.
@@ -323,7 +312,6 @@ PerDeviceRuntimeArgsField* find_per_device_field(
 
 std::pair<Program*, PerDeviceRuntimeArgs*> MeshWorkloadImpl::per_device_target(
     const MeshCoordinateRange& program_range, bool metal2) {
-    validate_per_device_runtime_args_mode();
     const auto program_it = programs_.find(program_range);
     TT_FATAL(
         program_it != programs_.end(),
@@ -415,60 +403,6 @@ PerDeviceRuntimeArgsField& MeshWorkloadImpl::add_per_device_runtime_args_field(
     return *per_device.fields.back();
 }
 
-PerDeviceRuntimeArgsField& MeshWorkloadImpl::per_device_runtime_args_field(
-    const MeshCoordinateRange& program_range,
-    KernelHandle kernel_handle,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word,
-    uint32_t num_words,
-    bool metal2) {
-    if (auto* existing =
-            find_per_device_runtime_args_field(program_range, kernel_handle, core, first_word, num_words, metal2)) {
-        return *existing;
-    }
-    return add_per_device_runtime_args_field(
-        programs_.at(program_range), program_range, kernel_handle, core, first_word, num_words, metal2);
-}
-
-void MeshWorkloadImpl::set_per_device_runtime_args(
-    const MeshCoordinateRange& program_range,
-    const MeshCoordinate& device,
-    KernelHandle kernel,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word,
-    ttsl::Span<const uint32_t> values) {
-    TT_FATAL(
-        program_range.contains(device), "Per-device runtime args: device {} is not in range {}", device, program_range);
-    auto& field =
-        per_device_runtime_args_field(program_range, kernel, core, first_word, static_cast<uint32_t>(values.size()));
-    const uint32_t index = coordinate_index_in_range(program_range, device);
-    std::copy(values.begin(), values.end(), field.values.begin() + static_cast<size_t>(index) * field.num_words);
-    field.present[index] = 1;
-    field.dirty = true;
-    per_device_runtime_args_.at(program_range).dirty = true;
-}
-
-void MeshWorkloadImpl::set_per_device_runtime_args(
-    const MeshCoordinateRange& program_range,
-    KernelHandle kernel,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word,
-    uint32_t num_words,
-    ttsl::Span<const uint32_t> values_in_range_order) {
-    TT_FATAL(
-        values_in_range_order.size() == program_range.shape().mesh_size() * num_words,
-        "Per-device runtime args: expected {} values ({} devices x {} words), got {}",
-        program_range.shape().mesh_size() * num_words,
-        program_range.shape().mesh_size(),
-        num_words,
-        values_in_range_order.size());
-    auto& field = per_device_runtime_args_field(program_range, kernel, core, first_word, num_words);
-    std::copy(values_in_range_order.begin(), values_in_range_order.end(), field.values.begin());
-    std::fill(field.present.begin(), field.present.end(), 1);
-    field.dirty = true;
-    per_device_runtime_args_.at(program_range).dirty = true;
-}
-
 void MeshWorkloadImpl::set_device_specific_runtime_args(
     const MeshCoordinateRange& program_range, const DeviceSpecificRuntimeArgs& run) {
     auto* field = find_per_device_runtime_args_field(
@@ -488,33 +422,6 @@ void MeshWorkloadImpl::set_device_specific_runtime_args(
     std::ranges::fill(field->present, 1);
     field->dirty = true;
     per_device_runtime_args_.at(program_range).dirty = true;
-}
-
-void MeshWorkloadImpl::clear_per_device_runtime_args(
-    const MeshCoordinateRange& program_range,
-    const MeshCoordinate& device,
-    KernelHandle kernel,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word) {
-    TT_FATAL(
-        program_range.contains(device), "Per-device runtime args: device {} is not in range {}", device, program_range);
-    auto it = per_device_runtime_args_.find(program_range);
-    if (it == per_device_runtime_args_.end()) {
-        return;
-    }
-    const auto slot_it = it->second.fields_by_slot.find({kernel, core});
-    if (slot_it == it->second.fields_by_slot.end()) {
-        return;
-    }
-    const auto& slot = slot_it->second;
-    const auto field_it = std::lower_bound(slot.begin(), slot.end(), first_word, [](const auto* field, uint32_t word) {
-        return field->first_word < word;
-    });
-    if (field_it != slot.end() && (*field_it)->first_word == first_word) {
-        (*field_it)->present[coordinate_index_in_range(program_range, device)] = 0;
-        (*field_it)->dirty = true;
-        it->second.dirty = true;
-    }
 }
 
 void MeshWorkloadImpl::apply_run_arg_drops(
@@ -645,7 +552,6 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
     if (it == per_device_runtime_args_.end()) {
         return nullptr;
     }
-    validate_per_device_runtime_args_mode();
     const auto program_it = programs_.find(program_range);
     TT_FATAL(
         program_it != programs_.end() && holds_program(it->second, program_it->second),
@@ -712,7 +618,7 @@ bool uses_fd_program_configs(MetalEnvImpl& env) { return env.get_rtoptions().get
 
 void MeshWorkloadImpl::compile_program(const MeshCoordinateRange& device_range, MeshDevice* mesh_device) {
     auto& program = programs_.at(device_range);
-    program.impl().compile_and_allocate(mesh_device, false);
+    program.impl().compile_and_allocate(&mesh_device->impl(), false);
 }
 
 void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
@@ -753,10 +659,11 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
         // Slow dispatch lays out and launches each program on its own and finds its kernels by their own handles, so
         // the workload-wide layout, which tags each program's kernel groups with its device range, is fast dispatch's.
         fits_kernel_config_window_ = true;
+        const Device& build_chip = *mesh_device->impl().reference_device();
         for (auto& [_, program] : programs_) {
-            program.impl().finalize_offsets(mesh_device);
-            fits_kernel_config_window_ &= tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(
-                mesh_device->impl().get_context_id(), mesh_device, program.impl());
+            program.impl().finalize_offsets(build_chip);
+            fits_kernel_config_window_ &=
+                tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(build_chip, program.impl());
         }
     }
     for (auto& [device_range, program] : programs_) {
@@ -764,10 +671,9 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
             install_device_specific_runtime_args(device_range, program, *mesh_device);
         }
     }
-    // Fast dispatch runs the whole block from the KERNEL_CONFIG window; slow dispatch checks the block at launch, where
-    // it knows whether the Tensix binaries run from a kernel config buffer. Checked on every compile, not only the
-    // first, so that a finalized workload that does not fit keeps failing, and against the mode now rather than at
-    // finalize, since DispatchContext switches it at runtime. A workload that fits costs one bool test.
+    // Fast dispatch runs the whole block from the KERNEL_CONFIG window; slow dispatch checks the block at launch.
+    // Checked on every compile, not only the first, so that a finalized workload that does not fit keeps failing.
+    // A workload that fits costs one bool test.
     if (!fits_kernel_config_window_ && uses_fd_program_configs(mesh_device->impl().metal_env())) {
         throw_kernel_config_window_overflow(mesh_device);
     }
@@ -1005,7 +911,7 @@ const std::unordered_set<SubDeviceId>& MeshWorkloadImpl::determine_sub_device_id
     // Derive all programs before caching, so a refusal leaves no entry.
     std::unordered_set<SubDeviceId> sub_device_ids;
     for (auto& [device_range, program] : programs_) {
-        const auto& sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
+        const auto& sub_devices_for_program = program.impl().determine_sub_device_ids(&mesh_device->impl());
         sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
     }
     return sub_device_ids_by_manager.insert_or_assign(manager_id, std::move(sub_device_ids)).first->second;
@@ -1021,7 +927,7 @@ void MeshWorkloadImpl::check_single_sub_device(MeshDevice* mesh_device) {
                 std::vector<std::string> programs;
                 for (auto& [device_range, program] : programs_) {
                     const std::string placed =
-                        program.impl().describe_on_sub_device(mesh_device, SubDeviceId{static_cast<unsigned char>(i)});
+                        program.impl().describe_on_sub_device(&mesh_device->impl(), SubDeviceId{static_cast<unsigned char>(i)});
                     if (!placed.empty()) {
                         programs.push_back(fmt::format("program {}: {}", program.impl().get_id(), placed));
                     }
@@ -1073,9 +979,9 @@ uint32_t MeshWorkloadImpl::get_sem_size(
     uint32_t program_idx = 0;
     for (auto& [device_range, program] : programs_) {
         if (program_idx) {
-            TT_ASSERT(sem_size == program.impl().get_sem_size(mesh_device.get(), logical_core, core_type));
+            TT_ASSERT(sem_size == program.impl().get_sem_size(&mesh_device->impl(), logical_core, core_type));
         } else {
-            sem_size = program.impl().get_sem_size(mesh_device.get(), logical_core, core_type);
+            sem_size = program.impl().get_sem_size(&mesh_device->impl(), logical_core, core_type);
         }
         program_idx++;
     }
@@ -1100,9 +1006,9 @@ uint32_t MeshWorkloadImpl::get_cb_size(
     uint32_t program_idx = 0;
     for (auto& [device_range, program] : programs_) {
         if (program_idx) {
-            TT_ASSERT(cb_size == program.impl().get_cb_size(mesh_device.get(), logical_core, core_type));
+            TT_ASSERT(cb_size == program.impl().get_cb_size(&mesh_device->impl(), logical_core, core_type));
         } else {
-            cb_size = program.impl().get_cb_size(mesh_device.get(), logical_core, core_type);
+            cb_size = program.impl().get_cb_size(&mesh_device->impl(), logical_core, core_type);
         }
         program_idx++;
     }
@@ -1139,17 +1045,17 @@ void MeshWorkloadImpl::finalize_offsets(MeshDevice* mesh_device) {
     }
     ttsl::Span<tt::tt_metal::detail::ProgramImpl*> programs(program_impls.data(), program_impls.size());
 
+    // The programs are laid out for the mesh's reference chip, as they were compiled for it.
+    const Device& build_chip = *mesh_device->impl().reference_device();
     const uint32_t max_program_kernels_sizeB = tt::tt_metal::detail::ProgramImpl::finalize_program_offsets(
-        mesh_device->impl().get_context_id(),
-        mesh_device,
+        build_chip,
         kernels_getter,
         kernel_groups_getter,
         semaphores_getter,
         programs);
     // The programs share one layout, so any of them holds its sizes.
     fits_kernel_config_window_ =
-        programs.empty() || tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(
-                                mesh_device->impl().get_context_id(), mesh_device, *programs[0]);
+        programs.empty() || tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(build_chip, *programs[0]);
 
     set_finalized(max_program_kernels_sizeB, mesh_device->id());
 }
@@ -1167,7 +1073,7 @@ void MeshWorkloadImpl::throw_kernel_config_window_overflow(MeshDevice* mesh_devi
     if (!is_finalized()) {
         // Slow dispatch laid out each program on its own (see compile).
         for (auto& [_, program] : programs_) {
-            program.impl().check_kernel_config_fits(mesh_device, /*kernel_config_buffer=*/nullptr);
+            program.impl().check_kernel_config_fits(*mesh_device->impl().reference_device());
         }
         TT_THROW("throw_kernel_config_window_overflow called for a MeshWorkload that fits the KERNEL_CONFIG window");
     }
@@ -1179,12 +1085,10 @@ void MeshWorkloadImpl::throw_kernel_config_window_overflow(MeshDevice* mesh_devi
         [this](uint32_t index) -> std::vector<std::shared_ptr<KernelGroup>>& { return this->get_kernel_groups(index); };
     // The programs share one layout, so any of them holds its sizes.
     tt::tt_metal::detail::ProgramImpl::check_kernel_config_fits(
-        mesh_device->impl().get_context_id(),
-        mesh_device,
+        *mesh_device->impl().reference_device(),
         kernels_getter,
         kernel_groups_getter,
-        programs_.begin()->second.impl(),
-        /*kernel_config_buffer=*/nullptr);
+        programs_.begin()->second.impl());
     TT_THROW("throw_kernel_config_window_overflow called for a MeshWorkload that fits the KERNEL_CONFIG window");
 }
 
@@ -1201,23 +1105,11 @@ void MeshWorkload::add_program(const MeshCoordinateRange& device_range, Program&
 
 std::unordered_map<MeshCoordinateRange, Program>& MeshWorkload::get_programs() { return pimpl_->get_programs(); }
 
-void SetRuntimeArgsPerDevice(
-    MeshWorkload& mesh_workload,
-    const MeshCoordinateRange& program_range,
-    KernelHandle kernel,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word,
-    uint32_t num_words,
-    ttsl::Span<const uint32_t> values_in_range_order) {
-    mesh_workload.impl().set_per_device_runtime_args(
-        program_range, kernel, core, first_word, num_words, values_in_range_order);
-}
-
 bool ArePerDeviceRuntimeArgsSupported(MeshDevice& mesh_device, const MeshCoordinateRange& program_range) {
     // An emulated chip in slow dispatch launches one program per device itself; in fast dispatch it runs metal's
     // per-device runtime-arg commands like silicon.
     const auto& cluster = mesh_device.impl().metal_env().get_cluster();
-    return !program_range.wraparound_shape().has_value() && !LightMetalCaptureContext::get().is_tracing() &&
+    return !program_range.wraparound_shape().has_value() &&
            (cluster.get_target_device_type() != tt::TargetDevice::Emule || cluster.runs_dispatch_firmware());
 }
 
@@ -1254,46 +1146,6 @@ uint32_t MeshWorkload::get_cb_size(
 
 }  // namespace tt::tt_metal::distributed
 
-namespace tt::tt_metal::experimental::program_preparation {
-
-void prepare(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& workload) {
-    // EnqueueMeshWorkload is a no-op on a MeshDevice without local devices, so there is nothing to prepare.
-    TT_FATAL(!mesh_device.get_device_ids().empty(), "Cannot prepare a MeshWorkload for an inactive MeshDevice");
-    // Checked before compile(), which finalizes the workload; a finalized workload rejects add_program(), so a later
-    // check would leave the caller unable to fix the workload and retry.
-    TT_FATAL(!workload.get_programs().empty(), "Cannot prepare a MeshWorkload that has no programs");
-    workload.impl().compile(&mesh_device);
-    // In slow dispatch too, which compile() leaves to launch: a prepared workload runs from the window.
-    if (!workload.impl().fits_kernel_config_window()) {
-        workload.impl().throw_kernel_config_window_overflow(&mesh_device);
-    }
-}
-
-void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& workload) {
-    TT_FATAL(!mesh_device.get_device_ids().empty(), "Cannot compile a MeshWorkload for an inactive MeshDevice");
-    TT_FATAL(!workload.get_programs().empty(), "Cannot compile a MeshWorkload that has no programs");
-    if (distributed::uses_fd_program_configs(mesh_device.impl().metal_env())) {
-        workload.impl().compile(&mesh_device);
-        return;
-    }
-    // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
-    // on the first device it runs on and reusing that on the others. Do the same on the first local device.
-    for (auto& [device_range, program] : workload.get_programs()) {
-        for (const auto& coord : device_range) {
-            if (mesh_device.is_local(coord)) {
-                mesh_device.enqueue_to_thread_pool(
-                    [device = mesh_device.impl().get_device(coord), program = &program]() {
-                        slow_dispatch::PrepareProgram(*device, *program);
-                    });
-                break;
-            }
-        }
-    }
-    mesh_device.wait_for_thread_pool();
-}
-
-}  // namespace tt::tt_metal::experimental::program_preparation
-
 namespace tt::tt_metal::experimental {
 
 namespace {
@@ -1308,8 +1160,7 @@ ResolvedNamedArgs resolve_named_args(const Program& program, const ProgramRunArg
     const auto& program_impl = program.impl();
     TT_FATAL(
         program_impl.created_from_spec() || program_impl.has_metal2_registry(),
-        "MeshWorkload::update_program_run_args_for_device requires a Metal 2.0 (ProgramSpec) program; legacy "
-        "programs use distributed::SetRuntimeArgsPerDevice");
+        "MeshWorkload::update_program_run_args_for_device requires a Metal 2.0 (ProgramSpec) program");
     TT_FATAL(
         args.tensor_args.empty() && args.dfb_run_overrides.empty() && args.advanced_options.sram_arena_args.empty() &&
             args.advanced_options.prefetcher_pipe_args.empty() && args.advanced_options.mesh_socket_args.empty(),
@@ -1416,38 +1267,3 @@ void MeshWorkload::update_program_run_args_for_device(
 }
 
 }  // namespace tt::tt_metal::distributed
-
-namespace tt::tt_metal::experimental {
-
-void SetRuntimeArgsForDevice(
-    distributed::MeshWorkload& mesh_workload,
-    const distributed::MeshCoordinateRange& program_range,
-    const distributed::MeshCoordinate& device,
-    KernelHandle kernel,
-    const CoreCoord& core,
-    uint32_t first_word,
-    ttsl::Span<const uint32_t> values) {
-    mesh_workload.impl().set_per_device_runtime_args(program_range, device, kernel, core, first_word, values);
-}
-
-void SetCommonRuntimeArgsForDevice(
-    distributed::MeshWorkload& mesh_workload,
-    const distributed::MeshCoordinateRange& program_range,
-    const distributed::MeshCoordinate& device,
-    KernelHandle kernel,
-    uint32_t first_word,
-    ttsl::Span<const uint32_t> values) {
-    mesh_workload.impl().set_per_device_runtime_args(program_range, device, kernel, std::nullopt, first_word, values);
-}
-
-void UnsetRuntimeArgsForDevice(
-    distributed::MeshWorkload& mesh_workload,
-    const distributed::MeshCoordinateRange& program_range,
-    const distributed::MeshCoordinate& device,
-    KernelHandle kernel,
-    const std::optional<CoreCoord>& core,
-    uint32_t first_word) {
-    mesh_workload.impl().clear_per_device_runtime_args(program_range, device, kernel, core, first_word);
-}
-
-}  // namespace tt::tt_metal::experimental

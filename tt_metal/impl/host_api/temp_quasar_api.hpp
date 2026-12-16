@@ -10,7 +10,7 @@
 #include <variant>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 
 /**
  * The APIs in this file are for initial support of Quasar, our next-generation architecture.

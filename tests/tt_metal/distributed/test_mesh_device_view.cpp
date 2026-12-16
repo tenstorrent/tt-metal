@@ -252,12 +252,12 @@ TEST_F(MeshDeviceView2x4Test, ViewGetDevicesInRange) {
 
     // Get 2x2 subregion
     MeshCoordinateRange range(MeshCoordinate{0, 0}, MeshCoordinate(1, 1));
-    auto devices = view.get_devices(range);
+    auto devices = view.impl().get_devices(range);
     EXPECT_THAT(devices, SizeIs(4));
 
     // Get 1x4 row
     MeshCoordinateRange row_range(MeshCoordinate{0, 0}, MeshCoordinate(0, 3));
-    auto row_devices = view.get_devices(row_range);
+    auto row_devices = view.impl().get_devices(row_range);
     EXPECT_THAT(row_devices, SizeIs(4));
 }
 
@@ -281,32 +281,6 @@ TEST_F(MeshDeviceView2x4Test, ViewGetFabricNodeIdsInRange) {
     MeshCoordinateRange range(MeshCoordinate{0, 0}, MeshCoordinate(1, 1));
     auto fabric_ids = view.get_fabric_node_ids(range);
     EXPECT_THAT(fabric_ids, SizeIs(4));
-}
-
-TEST_F(MeshDeviceView2x4Test, ViewGetDevicesOnRow) {
-    const auto& view = mesh_device_->get_view();
-
-    auto row_0_devices = view.impl().get_devices_on_row(0);
-    EXPECT_THAT(row_0_devices, SizeIs(4));
-
-    auto row_1_devices = view.impl().get_devices_on_row(1);
-    EXPECT_THAT(row_1_devices, SizeIs(4));
-
-    // Out of bounds throws
-    EXPECT_ANY_THROW((void)view.impl().get_devices_on_row(2));
-}
-
-TEST_F(MeshDeviceView2x4Test, ViewGetDevicesOnColumn) {
-    const auto& view = mesh_device_->get_view();
-
-    auto col_0_devices = view.impl().get_devices_on_column(0);
-    EXPECT_THAT(col_0_devices, SizeIs(2));
-
-    auto col_3_devices = view.impl().get_devices_on_column(3);
-    EXPECT_THAT(col_3_devices, SizeIs(2));
-
-    // Out of bounds throws
-    EXPECT_ANY_THROW((void)view.impl().get_devices_on_column(4));
 }
 
 TEST_F(MeshDeviceView2x4Test, ViewGetFabricNodeIdsOnRow) {
@@ -431,14 +405,10 @@ TEST_F(MeshDeviceView2x4Test, View2DMethodsThrowOnNon2DMesh) {
 
     EXPECT_ANY_THROW((void)view_1d.num_rows());
     EXPECT_ANY_THROW((void)view_1d.num_cols());
-    EXPECT_ANY_THROW((void)view_1d.impl().get_devices_on_row(0));
-    EXPECT_ANY_THROW((void)view_1d.impl().get_devices_on_column(0));
     EXPECT_ANY_THROW((void)view_1d.get_fabric_node_ids_on_row(0));
     EXPECT_ANY_THROW((void)view_1d.get_fabric_node_ids_on_column(0));
     EXPECT_ANY_THROW((void)view_1d.get_line_coordinates());
     EXPECT_ANY_THROW((void)view_1d.get_ring_coordinates());
-    EXPECT_ANY_THROW((void)view_1d.impl().get_line_devices());
-    EXPECT_ANY_THROW((void)view_1d.impl().get_ring_devices());
     EXPECT_ANY_THROW((void)view_1d.get_line_fabric_node_ids());
     EXPECT_ANY_THROW((void)view_1d.get_ring_fabric_node_ids());
 }

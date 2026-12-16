@@ -48,7 +48,6 @@ target_precompile_headers(
         <tt_stl/reflection.hpp>
         <gtest/gtest.h>
         <gmock/gmock.h>
-        <tt-metalium/workload/legacy/host_api.hpp>
         <tt-metalium/execution/slow_dispatch.hpp>
         <tt-metalium/execution/distributed.hpp>
         <tt-metalium/mesh/mesh_device.hpp>
@@ -63,13 +62,7 @@ endif()
 if(TT_METAL_BUILD_TESTS)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tt_metal)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/scale_out)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/didt)
 endif(TT_METAL_BUILD_TESTS)
-
-if(TTNN_BUILD_TESTS)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tt_eager) # this should go away and be replaced with link to ttnn
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/ttnn)
-endif(TTNN_BUILD_TESTS)
 
 if(TT_METAL_USE_EMULE)
     add_subdirectory(emule)

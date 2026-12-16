@@ -2,122 +2,134 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
+#include <cstdint>
+#include <memory>
 #include <random>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/data_formats/bfloat16.hpp>
-#include "tt-metalium/data_formats/tile_constants.hpp"
-#include <tt-metalium/execution/distributed.hpp>
+#include <utility>
+#include <vector>
 
-using namespace tt;
+#include <fmt/base.h>
+
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
 using namespace tt::tt_metal;
+
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
 #endif
+
 int main() {
-    // Ensure printing from kernel is enabled (so we can see the output of the Data Movement kernels).
-    char* env_var = std::getenv("TT_METAL_DPRINT_CORES");
-    if (env_var == nullptr) {
-        fmt::print(
-            "WARNING: Please set the environment variable TT_METAL_DPRINT_CORES to 0,0 to see the output of the Data "
-            "Movement kernels.\n");
-        fmt::print("WARNING: For example, export TT_METAL_DPRINT_CORES=0,0\n");
-    }
-
-    // A MeshDevice is a software concept that allows developers to virtualize a cluster of connected devices as a
-    // single object, maintaining uniform memory and runtime state across all physical devices. A UnitMesh is a 1x1
-    // MeshDevice that allows users to interface with a single physical device.
+    // A unit mesh is a 1x1 MeshDevice: a single physical device.
     std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
-
-    // In Metalium, submitting operations to the device is done through a command queue. This includes
-    // uploading/downloading data to/from the device, and executing programs.
-    // A MeshCommandQueue is a software concept that allows developers to submit operations to a MeshDevice.
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
-    // A MeshWorkload is a collection of programs that are executed on a MeshDevice.
-    // The specific physical devices that the workload is executed on are determined by the MeshCoordinateRange.
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    // A program is a collection of kernels. Note that unlike OpenCL/CUDA where every core must run the
-    // same kernel at a given time. Metalium allows you to run different kernels on different cores
-    // simultaneously.
-    Program program = CreateProgram(*mesh_device);
-    // We will only be using one Tensix core for this particular example. As Tenstorrent processors are a 2D grid of
-    // cores we can specify the core coordinates as (0, 0).
-    constexpr CoreCoord core = {0, 0};
+    // We will only be using one Tensix node (core) for this particular example: (0, 0).
+    constexpr NodeCoord node = {0, 0};
 
     // Most data on Tensix is stored in tiles. A tile is a 2D array of (usually) 32x32 values. And the Tensix uses
     // BFloat16 as the most well supported data type. Thus the tile size is 32x32x2 = 2048 bytes.
-    constexpr uint32_t n_elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_WIDTH;
+    constexpr uint32_t n_elements_per_tile = tt::constants::TILE_HEIGHT * tt::constants::TILE_WIDTH;
     constexpr uint32_t single_tile_size = sizeof(bfloat16) * n_elements_per_tile;
 
-    // MeshBuffer Creation:
-    // To create a MeshBuffer, we need to specify the page size, the buffer type, and the size of the buffer.
-    // For this example, we will be using a DRAM buffer.
-    // A DeviceLocalBufferConfig is a configuration object that specifies the properties of a buffer that is allocated
-    // on a single device. A ReplicatedBufferConfig is a configuration object that specifies the properties of a buffer
-    // that is replicated across all devices in the Mesh.
-    distributed::DeviceLocalBufferConfig dram_config{
-        .page_size = single_tile_size,  // Number of bytes when round-robin between banks. Usually this is the same
-                                        // as the tile size for efficiency.
-        .buffer_type = tt_metal::BufferType::DRAM};  // Type of buffer (DRAM or L1(SRAM))
-    distributed::ReplicatedBufferConfig distributed_buffer_config{
-        .size = single_tile_size  // Size of the buffer in bytes
-    };
-    // Create 3 buffers in DRAM to hold the 2 input tiles and 1 output tile.
-    auto src0_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
-    auto src1_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
-    auto dst_dram_buffer = distributed::MeshBuffer::create(distributed_buffer_config, dram_config, mesh_device.get());
+    // Our inputs and output are one-tile tensors in DRAM. TILE layout makes each 32x32 tile one page; the host-side
+    // conversion from row-major data to tiles happens when the data is written (see HostTensor::from_vector).
+    const TensorSpec tile_spec(
+        Shape{tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    MeshTensor src0_tensor = MeshTensor::allocate_on_device(*mesh_device, tile_spec);
+    MeshTensor src1_tensor = MeshTensor::allocate_on_device(*mesh_device, tile_spec);
+    MeshTensor dst_tensor = MeshTensor::allocate_on_device(*mesh_device, tile_spec);
 
-    // Create 3 circular buffers. Think them like pipes moving data from one core to another. cb_src0 and cb_src1 are
-    // used to move data from the reader kernel to the compute kernel. cb_dst is used to move data from the compute
-    // kernel to the writer kernel. Each circular buffer is made up of 2 tiles. Thus when one tile is pushed and being
-    // used by the receiving end, the sending end can get the next piece of data ready to be pushed. Overlapping the
-    // operations. Leading to better performance. However there is a trade off, The more tiles in a circular buffer, the
-    // more memory is used. And Circular buffers are backed by L1(SRAM) memory and L1 is a precious resource. The
-    // hardware supports up to 32 circular buffers and they all act the same.
-    constexpr uint32_t num_tiles = 1;
-    auto make_cb_config = [&](CBIndex cb_index) {
-        return CircularBufferConfig(num_tiles * single_tile_size, {{cb_index, DataFormat::Float16_b}})
-            .set_page_size(cb_index, single_tile_size);
+    // Dataflow buffers (DFBs) are FIFOs in the node's SRAM that connect a producer kernel with a consumer kernel.
+    // Think of them as pipes moving tiles from one kernel to the next: "in0" and "in1" carry tiles from the reader
+    // to the compute kernel, "out" carries tiles from the compute kernel to the writer. Each entry holds one tile.
+    // DFBs used by compute kernels also declare the data format of their entries.
+    constexpr uint32_t num_entries = 1;
+    auto make_dfb = [&](const char* name) {
+        return DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = single_tile_size,
+            .num_entries = num_entries,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
     };
 
-    tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_0));
-    tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_1));
-    tt_metal::CreateCircularBuffer(program, core, make_cb_config(CBIndex::c_16));
+    // The reader, compute and writer kernels form a pipeline:
+    // * Reader: reads the input tiles from DRAM and pushes them into the "in0"/"in1" DFBs.
+    // * Compute: waits for the input tiles, adds them together and pushes the result into the "out" DFB.
+    // * Writer: waits for the result tile and writes it back to DRAM.
+    // Each binding names a program resource and gives it an accessor name, which the kernel source uses
+    // (dfb::in0, tensor::src0, ...). ProducerOf/ConsumerOf say which end of the DFB the kernel is.
+    KernelSpec reader{
+        .unique_id = KernelSpecName{"reader"},
+        .source = OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/dataflow/reader_binary_1_tile.cpp",
+        .dfb_bindings = {ProducerOf(DFBSpecName{"in0"}, "in0"), ProducerOf(DFBSpecName{"in1"}, "in1")},
+        .tensor_bindings =
+            {
+                {.tensor_parameter_name = TensorParamName{"src0"}, .accessor_name = "src0"},
+                {.tensor_parameter_name = TensorParamName{"src1"}, .accessor_name = "src1"},
+            },
+        .hw_config = CreateReaderDataMovementConfig(),
+    };
+    KernelSpec writer{
+        .unique_id = KernelSpecName{"writer"},
+        .source = OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/dataflow/writer_1_tile.cpp",
+        .dfb_bindings = {ConsumerOf(DFBSpecName{"out"}, "out")},
+        .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"dst"}, .accessor_name = "dst"}},
+        .hw_config = CreateWriterDataMovementConfig(),
+    };
+    // This kernel performs the actual addition of the two input tiles.
+    KernelSpec compute{
+        .unique_id = KernelSpecName{"compute"},
+        .source = OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/compute/add_2_tiles.cpp",
+        .dfb_bindings =
+            {
+                ConsumerOf(DFBSpecName{"in0"}, "in0"),
+                ConsumerOf(DFBSpecName{"in1"}, "in1"),
+                ProducerOf(DFBSpecName{"out"}, "out"),
+            },
+        .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4},
+    };
 
-    // Create the reader, writer and compute kernels. The kernels do the following:
-    // * Reader: Reads data from the DRAM buffer and pushes it into the circular buffer.
-    // * Compute: Waits for data to be available in the circular buffer, pops it, adds the two inputs together and
-    // pushes the result
-    //   into the output circular buffer.
-    // * Writer: Waits for data to be available in the output circular buffer, pops it and writes it back into DRAM.
-    // These kernels work together to form a pipeline. The reader reads data from the DRAM buffer and makes them
-    // available in the compute kernel. The compute kernel does math and pushes the result into the writer kernel. The
-    // writer kernel writes the result back to DRAM.
-    KernelHandle binary_reader_kernel_id = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/dataflow/reader_binary_1_tile.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+    auto tensor_parameter = [&](const char* name) {
+        return TensorParameter{.unique_id = TensorParamName{name}, .spec = tile_spec};
+    };
+    ProgramSpec spec{
+        .name = "add_2_integers_in_compute",
+        .kernels = {reader, writer, compute},
+        .dataflow_buffers = {make_dfb("in0"), make_dfb("in1"), make_dfb("out")},
+        .tensor_parameters = {tensor_parameter("src0"), tensor_parameter("src1"), tensor_parameter("dst")},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {KernelSpecName{"reader"}, KernelSpecName{"writer"}, KernelSpecName{"compute"}},
+            .target_nodes = node,
+        }},
+    };
+    Program program(*mesh_device, spec);
 
-    KernelHandle unary_writer_kernel_id = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/dataflow/writer_1_tile.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    // The tensors to operate on are passed with each run of the program.
+    ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {TensorParamName{"src0"}, TensorArgument{src0_tensor}},
+        {TensorParamName{"src1"}, TensorArgument{src1_tensor}},
+        {TensorParamName{"dst"}, TensorArgument{dst_tensor}},
+    };
+    program.set_program_run_args(run_args);
 
-    // This kernel performs the actual addition of the two input tiles
-    KernelHandle eltwise_binary_kernel_id = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "add_2_integers_in_compute/kernels/compute/add_2_tiles.cpp",
-        core,
-        ComputeConfig{
-            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
-
-    // Create the data that will be used as input to the kernels.
-    // src0 is a vector of bfloat16 values initialized to random values between 0.0f and 14.0f.
-    // src1 is a vector of bfloat16 values initialized to random values between 0.0f and 8.0f.
+    // Create the input data: src0 is random in [0, 14), src1 is random in [0, 8).
     std::vector<bfloat16> src0_vec(n_elements_per_tile);
     std::vector<bfloat16> src1_vec(n_elements_per_tile);
     std::mt19937 rng(std::random_device{}());
@@ -128,37 +140,21 @@ int main() {
         src1_vec[i] = bfloat16(dist2(rng));
     }
 
-    // Upload the data from host to the device. The last argument indicates if the operation is blocking or not.
-    // Setting it to false allows the function to immediately return after queuing the operation, enabling
-    // overlapping of data transfers with other operations. At the cost of user responsibility to ensure the data
-    // is not released before the operation is complete.
-    // In this case, we will wait for the program to finish eventually in the same scope, so we can set it
-    // to false safely.
-    EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, false);
-    EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, false);
+    // Upload the data from host to the device. The writes are queued; the command queue executes in order, so the
+    // data is on the device before the program runs.
+    cq.enqueue_write_tensor(HostTensor::from_vector(src0_vec, tile_spec), src0_tensor);
+    cq.enqueue_write_tensor(HostTensor::from_vector(src1_vec, tile_spec), src1_tensor);
 
-    // Setup arguments for the kernels in the program.
-    // Unlike OpenCL/CUDA, every kernel can have its own set of arguments.
-    SetRuntimeArgs(
-        program,
-        binary_reader_kernel_id,
-        core,
-        {(uint32_t)src0_dram_buffer->address(), (uint32_t)src1_dram_buffer->address()});
-    SetRuntimeArgs(program, eltwise_binary_kernel_id, core, {});
-    SetRuntimeArgs(program, unary_writer_kernel_id, core, {(uint32_t)dst_dram_buffer->address()});
-
-    // Add the program to the workload and execute it.
-    workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, false);
+    // Run the program on the whole (1x1) mesh and wait for it to finish.
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
     distributed::Finish(cq);
 
-    // Data can be read from a MeshBuffer using the ReadShard function. This function is used to read data from a
-    // specific shard of a MeshBuffer. The shard is specified by the MeshCoordinate. The last argument indicates if the
-    // operation is blocking or not.
-    std::vector<bfloat16> result_vec;
-    distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+    // Read the result back. to_vector() converts the tiles back into row-major order.
+    std::vector<bfloat16> result_vec = cq.enqueue_read_tensor(dst_tensor).to_vector<bfloat16>();
 
-    // compare the results with the expected values.
+    // Compare the results with the expected values.
     bool success = true;
     for (size_t i = 0; i < n_elements_per_tile; ++i) {
         float expected = static_cast<float>(src0_vec[i]) + static_cast<float>(src1_vec[i]);
@@ -174,4 +170,5 @@ int main() {
         fmt::print("Success: Result matches expected value!\n");
     }
     mesh_device->close();
+    return success ? 0 : 1;
 }

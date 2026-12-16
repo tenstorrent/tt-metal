@@ -23,8 +23,7 @@
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "impl/dispatch/command_queue_common.hpp"
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device_fixture.hpp"
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>

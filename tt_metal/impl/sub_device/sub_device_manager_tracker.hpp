@@ -15,18 +15,22 @@
 
 namespace tt::tt_metal {
 
-class IDevice;
+namespace distributed {
+class MeshDevice;
+}  // namespace distributed
 
 class Allocator;
 class SubDeviceManager;
 
-// This class is used by Device-like objects for tracking the SubDeviceManagers set up by the user
+// Tracks the SubDeviceManagers set up by the user on a MeshDevice
 class SubDeviceManagerTracker {
 public:
     // TODO: Potentially move the global allocator creation into here instead of from the device
     // This creates the SubDeviceManagerTracker with a default SubDeviceManager that has the entire grid as a sub-device
     SubDeviceManagerTracker(
-        IDevice* device, std::unique_ptr<AllocatorImpl>&& global_allocator, ttsl::Span<const SubDevice> sub_devices);
+        distributed::MeshDevice* device,
+        std::unique_ptr<AllocatorImpl>&& global_allocator,
+        ttsl::Span<const SubDevice> sub_devices);
 
     SubDeviceManagerTracker(const SubDeviceManagerTracker& other) = delete;
     SubDeviceManagerTracker& operator=(const SubDeviceManagerTracker& other) = delete;
@@ -67,7 +71,7 @@ public:
 private:
     void reset_sub_device_state(const std::unique_ptr<SubDeviceManager>& sub_device_manager);
 
-    IDevice* device_ = nullptr;
+    distributed::MeshDevice* device_ = nullptr;
 
     std::unordered_map<SubDeviceManagerId, std::unique_ptr<SubDeviceManager>> sub_device_managers_;
     SubDeviceManager* active_sub_device_manager_ = nullptr;

@@ -8,7 +8,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -16,7 +16,7 @@
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/code_profiling_types.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming_types.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
@@ -43,11 +43,12 @@
 #include "tt_metal/llrt/hal.hpp"
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal {
 class Program;
@@ -2062,7 +2063,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args(uint32_t ris
 FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
     const FabricContext& fabric_context,
     CoreType dispatch_core_type,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     tt::tt_metal::Program& /*program*/,
     const tt::tt_metal::CoreCoord& ethernet_core,
     const FabricNodeId& local_fabric_node_id,
@@ -2351,17 +2352,6 @@ tt::tt_metal::KernelBuildOptLevel FabricEriscDatamoverBuilder::get_kernel_opt_le
     const bool vc2_active = this->config.num_used_receiver_channels_per_vc[2] > 0;
     return (vc1_active && vc2_active) || inter_domain_scatter_ ? tt::tt_metal::KernelBuildOptLevel::Os
                                                                : tt::tt_metal::KernelBuildOptLevel::O3;
-}
-
-void FabricEriscDatamoverBuilder::teardown_from_host(
-    tt::tt_metal::IDevice* d, tt::tt_fabric::TerminationSignal termination_signal) const {
-    std::vector<uint32_t> val(1, termination_signal);
-    tt::tt_metal::detail::WriteToDeviceL1(
-        d,
-        d->logical_core_from_ethernet_core(tt::tt_metal::CoreCoord(this->noc_x_, this->noc_y_)),
-        config.termination_signal_address,
-        val,
-        CoreType::ETH);
 }
 
 void FabricEriscDatamoverBuilder::set_firmware_context_switch_interval(size_t interval) {

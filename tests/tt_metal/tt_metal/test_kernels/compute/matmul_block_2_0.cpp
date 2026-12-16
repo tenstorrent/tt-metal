@@ -7,7 +7,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"  // legacy compute_kernel_hw_startup + pack_tile (id-free block ops isolated)
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/compute/experimental/2_0/matmul.h"
 #include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"
 
@@ -25,26 +25,26 @@ void kernel_main() {
     constexpr std::uint32_t in1_block_tile_cnt = kt_dim * ct_dim;  // B block
     constexpr std::uint32_t out_block_tile_cnt = rt_dim * ct_dim;  // C block
 
-    CircularBuffer cb0(tt::CBIndex::c_0);
-    CircularBuffer cb1(tt::CBIndex::c_1);
-    CircularBuffer cb16(tt::CBIndex::c_16);
+    DataflowBuffer cb0(dfb::in0);
+    DataflowBuffer cb1(dfb::in1);
+    DataflowBuffer cb16(dfb::out);
 
-    constexpr auto in0_cb = experimental::Cb<tt::CBIndex::c_0>{};
-    constexpr auto in1_cb = experimental::Cb<tt::CBIndex::c_1>{};
-    constexpr auto d0 = experimental::to_llk_mem_descriptor(in0_cb);
-    constexpr auto d1 = experimental::to_llk_mem_descriptor(in1_cb);
-    using In0Op = experimental::LLKOperand<static_cast<DataFormat>(d0.format), d0.shape>;
-    using In1Op = experimental::LLKOperand<static_cast<DataFormat>(d1.format), d1.shape>;
+    constexpr auto in0_cb = ckernel::experimental::Cb<dfb::in0>{};
+    constexpr auto in1_cb = ckernel::experimental::Cb<dfb::in1>{};
+    constexpr auto d0 = ckernel::experimental::to_llk_mem_descriptor(in0_cb);
+    constexpr auto d1 = ckernel::experimental::to_llk_mem_descriptor(in1_cb);
+    using In0Op = ckernel::experimental::LLKOperand<static_cast<DataFormat>(d0.format), d0.shape>;
+    using In1Op = ckernel::experimental::LLKOperand<static_cast<DataFormat>(d1.format), d1.shape>;
 
     // hw_startup + pack stay legacy CB-id in both kernels; only matmul_block(_init) is id-free here.
-    compute_kernel_hw_startup<SrcOrder::Reverse>(tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16);
-    experimental::matmul_block_init(
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::in0, dfb::in1, dfb::out);
+    ckernel::experimental::matmul_block_init(
         In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()), false, ct_dim, rt_dim, kt_dim);
 
     tile_regs_acquire();
     cb0.wait_front(in0_block_tile_cnt);
     cb1.wait_front(in1_block_tile_cnt);
-    experimental::matmul_block(
+    ckernel::experimental::matmul_block(
         In0Op(in0_cb.read_address()), In1Op(in1_cb.read_address()), 0, 0, 0, ct_dim, rt_dim, kt_dim);
     cb0.pop_front(in0_block_tile_cnt);
     cb1.pop_front(in1_block_tile_cnt);
@@ -54,7 +54,7 @@ void kernel_main() {
     // Pack out (legacy CB-id in both kernels).
     cb16.reserve_back(out_block_tile_cnt);
     for (std::uint32_t i = 0; i < out_block_tile_cnt; ++i) {
-        pack_tile(i, tt::CBIndex::c_16);
+        pack_tile(i, dfb::out);
     }
     cb16.push_back(out_block_tile_cnt);
 

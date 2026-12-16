@@ -12,7 +12,7 @@
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena_properties.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
+#include "impl/range_lockstep_allocation/buffer.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>

@@ -24,10 +24,8 @@
 
 namespace tt::tt_metal {
 class HostTensor;
-class IDevice;
 class MemoryConfig;
 class MeshTensor;
-class SystemMemoryManager;
 class WorkerConfigBufferMgr;
 namespace distributed {
 class MeshDevice;

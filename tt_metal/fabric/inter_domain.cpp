@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <internal/fabric/inter_domain.hpp>
+#include "tt_metal/fabric/inter_domain.hpp"
 
 #include <thread>
 
 #include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 

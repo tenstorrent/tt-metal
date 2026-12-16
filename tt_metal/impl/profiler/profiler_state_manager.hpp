@@ -15,7 +15,6 @@
 #include <utility>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/experimental/profiler.hpp>
 #include "profiler.hpp"
 
 namespace tt {
@@ -33,14 +32,14 @@ namespace detail {
 void ReadDeviceProfilerResultsInternal(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const std::vector<CoreCoord>& virtual_cores,
     ProfilerReadState state,
     const std::optional<ProfilerOptionalMetadata>& metadata,
     bool include_l1 = false);
 }  // namespace detail
 
-void LaunchIntervalBasedProfilerReadThread(MetalContext& ctx, const std::vector<IDevice*>& active_devices);
+void LaunchIntervalBasedProfilerReadThread(MetalContext& ctx, const std::vector<Device*>& active_devices);
 uint32_t get_profiler_dram_bank_size_per_risc_bytes(llrt::RunTimeOptions& rtoptions);
 uint32_t get_profiler_dram_bank_size_for_hal_allocation(llrt::RunTimeOptions& rtoptions);
 
@@ -54,7 +53,7 @@ public:
 
     void cleanup_device_profilers();
     void start_debug_dump_thread(
-        std::vector<IDevice*> active_devices, std::unordered_map<ChipId, std::vector<CoreCoord>> virtual_cores_map);
+        std::vector<Device*> active_devices, std::unordered_map<ChipId, std::vector<CoreCoord>> virtual_cores_map);
     void signal_debug_dump_read();
     uint32_t calculate_optimal_num_threads_for_device_profiler_thread_pool() const;
 
@@ -74,8 +73,6 @@ public:
     MetalEnvImpl& env_;
     std::unordered_map<ChipId, DeviceProfiler> device_profiler_map;
     mutable std::recursive_mutex device_profiler_map_mutex;
-
-    std::map<ChipId, std::vector<std::set<experimental::ProgramAnalysisData>>> device_programs_perf_analyses_map;
 
     std::unordered_map<ChipId, std::vector<std::pair<uint64_t, uint64_t>>> device_host_time_pair;
     std::unordered_map<ChipId, std::unordered_map<ChipId, std::vector<std::pair<uint64_t, uint64_t>>>>

@@ -44,9 +44,6 @@ struct CoreBidirectionalConfig {
 bool run_dm(distributed::MeshDevice& mesh_device, const CoreBidirectionalConfig& test_config) {
     /* ================ SETUP ================ */
 
-    // Program
-    Program program = CreateProgram(mesh_device);
-
     // Buffer Parameters
     const size_t bytes_per_transaction = test_config.pages_per_transaction * test_config.bytes_per_page;
 
@@ -74,125 +71,62 @@ bool run_dm(distributed::MeshDevice& mesh_device, const CoreBidirectionalConfig&
 
     std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/core_bidirectional/kernels/";
 
-    if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        // Quasar has no legacy kernels: the same kernels as a Metal 2.0 program, with named compile-time args.
-        Group<KernelSpec> kernels;
-        if (test_config.same_kernel) {
-            kernels.push_back(KernelSpec{
-                .unique_id = KernelSpecName{"sender_and_requestor"},
-                .source = kernels_dir + "sender_and_requestor_2_0.cpp",
-                .num_threads = 1,
-                .compile_time_args =
-                    {{"test_id", test_config.test_id},
-                     {"l1_local_write_addr", l1_base_write_address},
-                     {"l1_local_read_addr", l1_base_read_address},
-                     {"num_of_transactions", test_config.num_of_transactions},
-                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
-                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
-                     {"write_vc", test_config.write_vc}},
-                .hw_config = DataMovementHardwareConfig{},
-            });
-        } else {
-            kernels.push_back(KernelSpec{
-                .unique_id = KernelSpecName{"sender"},
-                .source = kernels_dir + "sender_2_0.cpp",
-                .num_threads = 1,
-                .compile_time_args =
-                    {{"test_id", test_config.test_id},
-                     {"l1_local_write_addr", l1_base_write_address},
-                     {"num_of_transactions", test_config.num_of_transactions},
-                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
-                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
-                     {"write_vc", test_config.write_vc}},
-                .hw_config = DataMovementHardwareConfig{},
-            });
-            kernels.push_back(KernelSpec{
-                .unique_id = KernelSpecName{"requestor"},
-                .source = kernels_dir + "requestor_2_0.cpp",
-                .num_threads = 1,
-                .compile_time_args =
-                    {{"test_id", test_config.test_id},
-                     {"l1_local_read_addr", l1_base_read_address},
-                     {"num_of_transactions", test_config.num_of_transactions},
-                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
-                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates}},
-                .hw_config = DataMovementHardwareConfig{},
-            });
-        }
-        WorkUnitSpec work_unit{.name = "master_wu", .target_nodes = test_config.master_core_coord};
-        for (const auto& kernel : kernels) {
-            work_unit.kernels.push_back(kernel.unique_id);
-        }
-        program = Program(
-            mesh_device, ProgramSpec{.name = "core_bidirectional_test", .kernels = kernels, .work_units = {work_unit}});
-    } else if (test_config.same_kernel) {
-        // Sender and Requestor Kernel
-
-        std::string sender_and_requestor_kernel_filename = "sender_and_requestor.cpp";
-        std::string sender_and_requestor_kernel_path = kernels_dir + sender_and_requestor_kernel_filename;
-
-        vector<uint32_t> sender_and_requestor_compile_args = {
-            (uint32_t)test_config.test_id,
-            (uint32_t)l1_base_write_address,
-            (uint32_t)l1_base_read_address,
-            (uint32_t)test_config.num_of_transactions,
-            (uint32_t)bytes_per_transaction,
-            (uint32_t)packed_subordinate_core_coordinates,
-            (uint32_t)test_config.write_vc};
-
-        CreateKernel(
-            program,
-            sender_and_requestor_kernel_path,
-            test_config.master_core_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = sender_and_requestor_compile_args});
-
+    // On Wormhole/Blackhole all kernels use NOC_0: the sender (or the combined kernel) on RISCV_0 and the requestor on
+    // RISCV_1. The sender only writes and the requestor only reads, so the two can share NOC_0 in dedicated mode.
+    auto dm_config = [](DataMovementProcessor processor, DedicatedNocSharing sharing) {
+        return DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor, .noc = NOC::RISCV_0_default, .dedicated_noc_sharing = sharing}};
+    };
+    Group<KernelSpec> kernels;
+    if (test_config.same_kernel) {
+        kernels.push_back(KernelSpec{
+            .unique_id = KernelSpecName{"sender_and_requestor"},
+            .source = kernels_dir + "sender_and_requestor_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"test_id", test_config.test_id},
+                 {"l1_local_write_addr", l1_base_write_address},
+                 {"l1_local_read_addr", l1_base_read_address},
+                 {"num_of_transactions", test_config.num_of_transactions},
+                 {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                 {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                 {"write_vc", test_config.write_vc}},
+            .hw_config = dm_config(DataMovementProcessor::RISCV_0, DedicatedNocSharing::EXCLUSIVE),
+        });
     } else {
-        // Sender Kernel
-
-        std::string sender_kernel_filename = "sender.cpp";
-        std::string sender_kernel_path = kernels_dir + sender_kernel_filename;
-
-        vector<uint32_t> sender_compile_args = {
-            (uint32_t)test_config.test_id,
-            (uint32_t)l1_base_write_address,
-            (uint32_t)test_config.num_of_transactions,
-            (uint32_t)bytes_per_transaction,
-            (uint32_t)packed_subordinate_core_coordinates,
-            (uint32_t)test_config.write_vc};
-
-        CreateKernel(
-            program,
-            sender_kernel_path,
-            test_config.master_core_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = sender_compile_args});
-
-        // Requestor Kernel
-
-        std::string requestor_kernel_filename = "requestor.cpp";
-        std::string requestor_kernel_path = kernels_dir + requestor_kernel_filename;
-
-        vector<uint32_t> requestor_compile_args = {
-            (uint32_t)test_config.test_id,
-            (uint32_t)l1_base_read_address,
-            (uint32_t)test_config.num_of_transactions,
-            (uint32_t)bytes_per_transaction,
-            (uint32_t)packed_subordinate_core_coordinates};
-
-        CreateKernel(
-            program,
-            requestor_kernel_path,
-            test_config.master_core_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = requestor_compile_args});
+        kernels.push_back(KernelSpec{
+            .unique_id = KernelSpecName{"sender"},
+            .source = kernels_dir + "sender_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"test_id", test_config.test_id},
+                 {"l1_local_write_addr", l1_base_write_address},
+                 {"num_of_transactions", test_config.num_of_transactions},
+                 {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                 {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                 {"write_vc", test_config.write_vc}},
+            .hw_config = dm_config(DataMovementProcessor::RISCV_0, DedicatedNocSharing::SHARED_DISJOINT_TRAFFIC),
+        });
+        kernels.push_back(KernelSpec{
+            .unique_id = KernelSpecName{"requestor"},
+            .source = kernels_dir + "requestor_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"test_id", test_config.test_id},
+                 {"l1_local_read_addr", l1_base_read_address},
+                 {"num_of_transactions", test_config.num_of_transactions},
+                 {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                 {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates}},
+            .hw_config = dm_config(DataMovementProcessor::RISCV_1, DedicatedNocSharing::SHARED_DISJOINT_TRAFFIC),
+        });
     }
+    WorkUnitSpec work_unit{.name = "master_wu", .target_nodes = test_config.master_core_coord};
+    for (const auto& kernel : kernels) {
+        work_unit.kernels.push_back(kernel.unique_id);
+    }
+    Program program(
+        mesh_device, ProgramSpec{.name = "core_bidirectional_test", .kernels = kernels, .work_units = {work_unit}});
 
     // Assign unique id
     log_info(tt::LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, unit_tests::dm::runtime_host_id);

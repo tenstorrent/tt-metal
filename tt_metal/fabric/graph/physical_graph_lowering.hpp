@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <hostdevcommon/fabric_common.h>
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 
 #include "channel_graph_lowering.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"

@@ -1,152 +1,118 @@
-# Add 2 Integers in RISC-V
+# Adding Two Integers in a Baby RISC-V
 
-RISC-V processors 1 and 5 of a Tensix core are used for data movement, yet also have basic computing capabilities. In this example, we will build a TT-Metalium program to add two integers using these processors.
+A Tensix node (core) has five small ("baby") RISC-V processors: two data movement cores and three compute cores.
+We will build a program that adds two integers on one of the data movement cores. This is not how you would add
+numbers in practice (the compute engines are far more capable), but it shows how a kernel gets data from DRAM,
+works on it in SRAM (L1), and writes it back.
 
-We'll go through this code section by section. Note that we have this exact, full example program in
-[add_2_integers_in_riscv.cpp](../../../tt_metal/programming_examples/add_2_integers_in_riscv/add_2_integers_in_riscv.cpp),
-so you can follow along.
+The full example program is at [add_2_integers_in_riscv.cpp](add_2_integers_in_riscv.cpp), the kernel at
+[kernels/reader_writer_add_in_riscv.cpp](kernels/reader_writer_add_in_riscv.cpp).
 
 To build and execute, you may use the following commands:
 ```bash
     ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_add_2_integers_in_riscv
 ```
-## Set up device, command queue, workload, and program
+
+Set `TT_METAL_DPRINT_CORES=0,0` to see the kernel print.
+
+## Mesh setup
 
 ```cpp
-std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
+auto mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-distributed::MeshWorkload workload;
-distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
-constexpr CoreCoord core = {0, 0};
+constexpr NodeCoord node = {0, 0};
 ```
 
-We create a 1x1 `MeshDevice` at mesh coordinate {0, 0}, obtain its `MeshCommandQueue` to submit work, define a `MeshWorkload` and its device range, create a `Program`, and indicate the `core` we intend to use at the coordinates `{0, 0}` for utilization in this example.
+## Tensors in DRAM
 
-## Configure DRAM and L1 buffers
+User data on the device lives in tensors. A `TensorSpec` gives the shape, data type, layout and memory placement.
+Each of our three tensors holds one `uint32_t` in DRAM. The inputs are uploaded with `enqueue_write_tensor`; the
+command queue executes in order, so they are on the device before the program runs.
 
 ```cpp
-constexpr uint32_t buffer_size = sizeof(uint32_t);
-distributed::DeviceLocalBufferConfig dram_config{
-    .page_size = buffer_size,
-    .buffer_type = BufferType::DRAM};
-distributed::DeviceLocalBufferConfig l1_config{
-    .page_size = buffer_size,
-    .buffer_type = BufferType::L1};
-distributed::ReplicatedBufferConfig buffer_config{
-    .size = buffer_size,
+const TensorSpec int_spec(
+    Shape{1, 1},
+    TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR),
+                 MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+MeshTensor src0_tensor = MeshTensor::allocate_on_device(*mesh_device, int_spec);
+// ... src1_tensor, dst_tensor
+cq.enqueue_write_tensor(HostTensor::from_vector(std::vector<uint32_t>{14}, int_spec), src0_tensor);
+cq.enqueue_write_tensor(HostTensor::from_vector(std::vector<uint32_t>{7}, int_spec), src1_tensor);
+```
+
+## Scratchpads in L1
+
+A RISC-V core cannot compute on DRAM directly: the kernel copies the inputs into L1 first. A `ScratchpadSpec`
+declares a piece of L1 that the runtime allocates for the program, private to the kernel that binds it.
+
+```cpp
+ScratchpadSpec{.unique_id = ScratchpadSpecName{"src0_l1"}, .size_per_node = sizeof(uint32_t)}
+```
+
+## The kernel and its bindings
+
+The kernel binds the three tensors and the three scratchpads. The accessor name of each binding becomes a token in
+the kernel source (`tensor::src0`, `scratch::src0`, ...).
+
+```cpp
+KernelSpec kernel{
+    .unique_id = KernelSpecName{"add_in_riscv"},
+    .source = "tt_metal/programming_examples/add_2_integers_in_riscv/kernels/reader_writer_add_in_riscv.cpp",
+    .scratchpad_bindings = {{.scratchpad_spec_name = ScratchpadSpecName{"src0_l1"}, .accessor_name = "src0"}, ...},
+    .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"src0"}, .accessor_name = "src0"}, ...},
+    .hw_config = CreateWriterDataMovementConfig(),
 };
 ```
 
-We configure DRAM and L1 buffers using `DeviceLocalBufferConfig`, and size them with `ReplicatedBufferConfig` for use across the mesh. The `ReplicatedBufferConfig` allows the user to seamlessly port a buffer configuration across an arbitrary-sized mesh of devices.
-
-## Create buffers
+The `ProgramSpec` declares the scratchpads, and declares the tensors as *tensor parameters*: it says what kind of
+tensors the program works on, while the actual tensors are passed with each run in `ProgramRunArgs`. The same
+compiled program can be run again on other tensors.
 
 ```cpp
-auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-auto src0_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
-auto src1_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
-auto dst_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
+ProgramSpec spec{
+    .name = "add_2_integers_in_riscv",
+    .kernels = {kernel},
+    .scratchpads = {/* src0_l1, src1_l1, dst_l1 */},
+    .tensor_parameters = {TensorParameter{.unique_id = TensorParamName{"src0"}, .spec = int_spec}, /* src1, dst */},
+    .work_units = {WorkUnitSpec{.name = "main", .kernels = {KernelSpecName{"add_in_riscv"}}, .target_nodes = node}},
+};
+Program program(*mesh_device, spec);
+
+ProgramRunArgs run_args;
+run_args.tensor_args = {{TensorParamName{"src0"}, TensorArgument{src0_tensor}}, /* src1, dst */};
+program.set_program_run_args(run_args);
 ```
 
-We create three DRAM buffers for inputs/outputs and three L1 buffers for on-core staging, all as `MeshBuffer`s on the same device.
+## Kernel code
 
-## Initialize source data and upload to DRAM
+The kernel reads both inputs over the NoC into its scratchpads, adds them, and writes the sum back to DRAM.
+NoC transfers are asynchronous: the barriers wait for them to complete.
 
 ```cpp
-std::vector<uint32_t> src0_vec = {14};
-std::vector<uint32_t> src1_vec = {7};
+TensorAccessor src0(tensor::src0);
+Scratchpad<uint32_t> src0_l1(scratch::src0);
+// ...
+Noc noc;
+noc.async_read(src0, src0_l1, sizeof(uint32_t), {.page_id = 0}, {});
+noc.async_read(src1, src1_l1, sizeof(uint32_t), {.page_id = 0}, {});
+noc.async_read_barrier();
 
-EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/false);
-EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, /*blocking=*/false);
+dst_l1[0] = src0_l1[0] + src1_l1[0];
+(void)ckernel::load_blocking(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&dst_l1[0]));
+
+noc.async_write(dst_l1, dst, sizeof(uint32_t), {}, {.page_id = 0});
+noc.async_write_barrier();
 ```
 
-We prepare two single-element host vectors and upload them asynchronously to the device.
+The `load_blocking` makes sure the store has landed in L1 before the NoC reads it: the RISC-V core and the NoC
+access L1 independently.
 
-## Create the Data Movement kernel
-
-```cpp
-KernelHandle kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/add_2_integers_in_riscv/kernels/reader_writer_add_in_riscv.cpp",
-    core,
-    DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-```
-
-The kernel runs on a RISC-V Data Movement core. It reads inputs from DRAM, adds them, and writes the result back to DRAM.
-
-## Set runtime arguments and execute
+## Run and check
 
 ```cpp
-SetRuntimeArgs(
-    program,
-    kernel_id,
-    core,
-    {
-        src0_dram_buffer->address(),
-        src1_dram_buffer->address(),
-        dst_dram_buffer->address(),
-        src0_l1_buffer->address(),
-        src1_l1_buffer->address(),
-        dst_l1_buffer->address(),
-    });
-
-workload.add_program(device_range, std::move(program));
+distributed::MeshWorkload workload;
+workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
 distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+std::vector<uint32_t> result_vec = cq.enqueue_read_tensor(dst_tensor).to_vector<uint32_t>();  // 21
 ```
-
-We pass DRAM and L1 addresses directly to the kernel, add the program to a `MeshWorkload`, and enqueue it non-blockingly.
-
-## Kernel function
-
-``` cpp
-// NoC coords (x,y) depending on DRAM location on-chip
-uint64_t src0_dram_noc_addr = get_noc_addr_from_bank_id<true>(src0_bank_id, src0_dram);
-uint64_t src1_dram_noc_addr = get_noc_addr_from_bank_id<true>(src1_bank_id, src1_dram);
-uint64_t dst_dram_noc_addr = get_noc_addr_from_bank_id<true>(dst_bank_id, dst_dram);
-
-constexpr uint32_t cb_id_in0 = tt::CBIndex::c_0; // index=0
-constexpr uint32_t cb_id_in1 = tt::CBIndex::c_1; // index=1
-
-// single-tile ublocks
-uint32_t ublock_size_bytes_0 = get_tile_size(cb_id_in0);
-uint32_t ublock_size_bytes_1 = get_tile_size(cb_id_in1);
-
-uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
-uint32_t l1_write_addr_in1 = get_write_ptr(cb_id_in1);
-```
-
-We first define the NoC addresses used for reading and writing data to/from DRAM, as well as retrieve the L1 addresses to access for data movement. Each kernel will access a single tile.
-
-``` cpp
-// Read data from DRAM -> L1 circular buffers
-noc_async_read(src0_dram_noc_addr, l1_write_addr_in0, ublock_size_bytes_0);
-noc_async_read_barrier();
-noc_async_read(src1_dram_noc_addr, l1_write_addr_in1, ublock_size_bytes_1);
-noc_async_read_barrier();
-
-// Do simple add in RiscV core
-uint32_t* dat0 = (uint32_t*) l1_write_addr_in0;
-uint32_t* dat1 = (uint32_t*) l1_write_addr_in1;
-
-dat0[0] = dat0[0] + dat1[0];
-
-// Write data from L1 circulr buffer (in0) -> DRAM
-noc_async_write(l1_write_addr_in0, dst_dram_noc_addr, ublock_size_bytes_0);
-noc_async_write_barrier();
-```
-
-In the kernel, tiles corresponding to each of the source vectors will be read from the DRAM into circular buffers. These tiles will then be accessed and added together. The sum is stored in one of the circular buffers temporarily before being written directly to DRAM to be accessed by the host.
-
-## Retrieve compute results
-
-``` cpp
-std::vector<uint32_t> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
-mesh_device->close();
-```
-
-We synchronously read back from the destination `MeshBuffer` using `ReadShard`, verify the result, and close the `MeshDevice`.

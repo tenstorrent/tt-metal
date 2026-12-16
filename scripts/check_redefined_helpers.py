@@ -39,10 +39,6 @@ ALLOWLIST = {
     "tt_metal/impl/data_format/tilize_utils.cpp",
     "tt_metal/hw/inc/api/tile_constants.h",
     "tt_metal/hw/inc/api/alignment.h",
-    "ttnn/cpp/ttnn/operations/math.hpp",
-    "ttnn/cpp/ttnn/operations/core/program_cache_l1.hpp",
-    "ttnn/cpp/ttnn/operations/data_movement/common/common.hpp",
-    "ttnn/cpp/ttnn/operations/data_movement/common/common.cpp",
 }
 
 # Low-level or vendored trees with their own copies. Not this check's job.

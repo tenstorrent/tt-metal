@@ -7,9 +7,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include <cstdint>
@@ -50,7 +48,7 @@ BufferShardingArgs one_shard_args(const CoreCoord& core) {
         TensorMemoryLayout::WIDTH_SHARDED);
 }
 
-std::shared_ptr<Buffer> make_width_sharded_buffer(IDevice* device, BufferType buffer_type, const CoreCoord& core) {
+std::shared_ptr<Buffer> make_width_sharded_buffer(Device* device, BufferType buffer_type, const CoreCoord& core) {
     return BufferImpl::create(device, kPageSize, kPageSize, buffer_type, one_shard_args(core));
 }
 
@@ -60,7 +58,7 @@ std::shared_ptr<Buffer> make_width_sharded_buffer(IDevice* device, BufferType bu
 // It is also the shape of the path this first went wrong on -- graph capture hooks the allocation
 // out, so an L1_SMALL config tensor there is constructed and never allocated.
 std::shared_ptr<Buffer> make_unallocated_width_sharded_buffer(
-    IDevice* device, BufferType buffer_type, const CoreCoord& core) {
+    Device* device, BufferType buffer_type, const CoreCoord& core) {
     return BufferImpl::create(
         device,
         device->allocator()->get_base_allocator_addr(HalMemType::L1),

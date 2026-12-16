@@ -12,29 +12,26 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "gmock/gmock.h"
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
+#include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers/test_helpers.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/device.hpp>
 #include <distributed/mesh_device_impl.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
 
@@ -97,30 +94,35 @@ std::shared_ptr<MeshDevice> create_unit_mesh_for_close_tests() {
         DispatchCoreType::WORKER);
 }
 
-// Compile a dummy CB program so ProgramImpl holds persistent-L1 seals and a kernel-binary
+// Compile a dummy DFB program so ProgramImpl holds persistent-L1 seals and a kernel-binary
 // MeshBuffer, then stash the MeshWorkload in the device program cache. Mirrors the TTNN
 // cached-op lifetime that hangs on hybrid multihost if close_impl destroys the cache.
 void compile_and_cache_dummy_workload(MeshDevice& mesh, const program_cache::detail::ProgramCacheKey& key) {
+    using namespace tt::tt_metal::test_helpers;
     mesh.enable_program_cache();
 
-    Program program = CreateProgram(mesh);
-    const CoreRangeSet cores(CoreRange({0, 0}, {0, 0}));
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    const CircularBufferConfig cb_config =
-        CircularBufferConfig(2048, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, 2048);
-    CreateCircularBuffer(program, cores, cb_config);
+    constexpr const char* kBlankKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp";
+    KernelSpec producer = MakeMinimalGen1DMKernel("producer", DataMovementProcessor::RISCV_0);
+    producer.source = kBlankKernel;
+    producer.dfb_bindings.push_back(ProducerOf(DFBSpecName{"dfb"}, "out"));
+    KernelSpec consumer = MakeMinimalGen1DMKernel("consumer", DataMovementProcessor::RISCV_1);
+    consumer.source = kBlankKernel;
+    consumer.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"dfb"}, "in"));
+    DataflowBufferSpec dfb = MakeMinimalDFB("dfb", /*entry_size=*/2048, /*num_entries=*/1);
+    dfb.data_format_metadata = tt::DataFormat::Float16_b;
+    const ProgramSpec spec{
+        .name = "dummy_cached",
+        .kernels = {producer, consumer},
+        .dataflow_buffers = {dfb},
+        .work_units = {MakeMinimalWorkUnit("main", NodeCoord{0, 0}, {"producer", "consumer"})},
+    };
 
-    MeshWorkload workload;
-    workload.add_program(MeshCoordinateRange(mesh.shape()), std::move(program));
+    MeshWorkload workload(mesh, spec);
     EnqueueMeshWorkload(mesh.mesh_command_queue(0), workload, false);
     Finish(mesh.mesh_command_queue(0));
 
     program_cache::detail::CachedMeshWorkload<int> cached(std::move(workload), /*shared_variables=*/0);
-    mesh.get_program_cache().insert(key, program_cache::detail::CachedProgramFactory(std::move(cached), 0));
+    mesh.impl().get_program_cache().insert(key, program_cache::detail::CachedProgramFactory(std::move(cached), 0));
 }
 
 TEST(MeshDeviceInitTest, CloseDoesNotClearProgramCache) {
@@ -277,71 +279,14 @@ TEST_F(MeshDevice2x4Test, GetOptimalDramBankToLogicalWorkerAssignmentPerDevice) 
     }
 }
 
-TEST_F(MeshDevice2x4Test, WorkerCoreFromLogicalCoreUsesSelectedDevice) {
-    const CoreCoord logical_core{0, 0};
-    auto& env = mesh_device_->impl().metal_env();
-    const auto& control_plane = env.get_control_plane();
-
-    for (const auto& mesh_coordinate : MeshCoordinateRange(mesh_device_->shape())) {
-        // Derive the expected coordinate from the chip's SoC descriptor rather than from the device
-        // object the implementation itself uses, so the two cannot agree by construction.
-        const auto physical_chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(
-            mesh_device_->impl().get_fabric_node_id(mesh_coordinate));
-        EXPECT_EQ(
-            tt::tt_metal::experimental::Device::worker_core_from_logical_core(
-                *mesh_device_, mesh_coordinate, logical_core),
-            env.get_cluster().get_virtual_coordinate_from_logical_coordinates(
-                physical_chip_id, logical_core, CoreType::WORKER));
-    }
-
-    EXPECT_ANY_THROW(tt::tt_metal::experimental::Device::worker_core_from_logical_core(
-        *mesh_device_, MeshCoordinate{mesh_device_->shape()[0], 0}, logical_core));
-}
-
-TEST(GetWorkerNocHopDistanceAPI, UnitMeshes) {
-    auto device_ids_set = tt::tt_metal::MetalContext::instance().get_cluster().user_exposed_chip_ids();
-    std::vector<int> device_ids(device_ids_set.begin(), device_ids_set.end());
-    auto devs = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(device_ids);
-    auto harvest_axis = tt::tt_metal::MetalContext::instance().hal().get_tensix_harvest_axis();
-    for (auto& [device_id, dev] : devs) {
-        bool unharvested = tt::tt_metal::MetalContext::instance().get_cluster().get_harvesting_mask(device_id) == 0;
-        if (unharvested || harvest_axis == HalTensixHarvestAxis::COL) {  // Only Y hop distance is consistent
-            auto noc_0_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 0), CoreCoord(0, 1), NOC::NOC_0);
-            auto noc_1_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 0), CoreCoord(0, 1), NOC::NOC_1);
-            EXPECT_EQ(noc_0_hop_distance, 1);
-            EXPECT_EQ(noc_1_hop_distance, dev->grid_size().y - 1);
-            noc_0_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 1), CoreCoord(0, 0), NOC::NOC_0);
-            noc_1_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 1), CoreCoord(0, 0), NOC::NOC_1);
-            EXPECT_EQ(noc_0_hop_distance, dev->grid_size().y - 1);
-            EXPECT_EQ(noc_1_hop_distance, 1);
-        } else if (unharvested || harvest_axis == HalTensixHarvestAxis::ROW) {  // Only X hop distance is consistent
-            auto noc_0_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 0), CoreCoord(1, 0), NOC::NOC_0);
-            auto noc_1_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(0, 0), CoreCoord(1, 0), NOC::NOC_1);
-            EXPECT_EQ(noc_0_hop_distance, 1);
-            EXPECT_EQ(noc_1_hop_distance, dev->grid_size().x - 1);
-            noc_0_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(1, 0), CoreCoord(0, 0), NOC::NOC_0);
-            noc_1_hop_distance = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                dev.get(), CoreCoord(1, 0), CoreCoord(0, 0), NOC::NOC_1);
-            EXPECT_EQ(noc_0_hop_distance, dev->grid_size().x - 1);
-            EXPECT_EQ(noc_1_hop_distance, 1);
-        }
-    }
-}
-
 TEST(ThrowOnMultipleMeshDeviceInitialization, UnitMeshes) {
     auto device_ids_set = tt::tt_metal::MetalContext::instance().get_cluster().user_exposed_chip_ids();
     std::vector<int> device_ids(device_ids_set.begin(), device_ids_set.end());
     auto unit_meshes = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(device_ids);
     for (auto& [_, unit_mesh] : unit_meshes) {
         EXPECT_EQ(unit_mesh->is_initialized(), true);
-        EXPECT_ANY_THROW(unit_mesh->initialize(
+        EXPECT_ANY_THROW(unit_mesh->impl().initialize_impl(
+            unit_mesh.get(),
             /*num_hw_cqs=*/1,
             /*l1_small_size=*/DEFAULT_L1_SMALL_SIZE,
             /*trace_region_size=*/DEFAULT_TRACE_REGION_SIZE,

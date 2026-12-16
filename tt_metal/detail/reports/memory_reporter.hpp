@@ -6,13 +6,12 @@
 
 #include <atomic>
 #include <fstream>
-#include <string>
 
 #include <tt-metalium/observability/memory_reporter.hpp>
+#include "impl/context/context_types.hpp"
 
 namespace tt::tt_metal {
-class IDevice;
-enum class BufferType;
+class AllocatorImpl;
 }  // namespace tt::tt_metal
 
 namespace tt::tt_metal::detail {
@@ -24,11 +23,9 @@ public:
     MemoryReporter(const MemoryReporter&) = delete;
     MemoryReporter(MemoryReporter&& other) noexcept = delete;
 
-    void flush_program_memory_usage(uint64_t program_id, const IDevice* device);
-
-    void dump_memory_usage_state(const IDevice* device, const std::string& prefix = "") const;
-
-    MemoryView get_memory_view(const IDevice* device, const BufferType& buffer_type) const;
+    // Appends the state of `allocator` (the allocator of the device or mesh `program_id` was compiled for) to the
+    // reports, which are created under the logs dir of `context_id` on first use.
+    void flush_program_memory_usage(uint64_t program_id, ContextId context_id, const AllocatorImpl& allocator);
 
     static void toggle(bool state);
     static MemoryReporter& inst();
@@ -37,7 +34,7 @@ public:
 private:
     MemoryReporter() = default;
     ~MemoryReporter();
-    void init_reports(const IDevice* device);
+    void init_reports(ContextId context_id);
     static std::atomic<bool> is_enabled_;
     std::ofstream program_l1_usage_summary_report_;
     std::ofstream program_memory_usage_summary_report_;

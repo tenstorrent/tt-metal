@@ -7,8 +7,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
 #include "tt_metal/distributed/host_ring_alias.hpp"
 #include "hostdevcommon/uva_layout.h"
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -19,7 +18,7 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 
-#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
+#include "tt_metal/distributed/hd_socket_descriptor.hpp"
 
 #include "tt_metal/distributed/hd_socket_connector_state.hpp"
 

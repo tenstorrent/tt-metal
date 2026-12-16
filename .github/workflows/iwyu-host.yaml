@@ -1,8 +1,7 @@
 name: "IWYU (host)"
 
 # Report-only Include What You Use scan of the host C++ build. Device/kernel
-# code is JIT-compiled at runtime and is covered separately by
-# kernel-clang-tidy.yaml. Nothing gates on the findings yet: the
+# code is JIT-compiled at runtime and is not covered here. Nothing gates on the findings yet: the
 # recommendations are summarised on the run and uploaded as an artifact.
 # Third-party umbrella-header exceptions live in .github/iwyu-host.imp.
 

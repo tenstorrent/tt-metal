@@ -1,157 +1,19 @@
 #!/bin/bash
 set -eo pipefail
 
-TT_CACHE_HOME=/mnt/MLPerf/huggingface/tt_cache
-
-run_t3000_ethernet_tests() {
-  # Record the start time
-  fail=0
-  start_time=$(date +%s)
-
-  echo "LOG_METAL: Running run_t3000_ethernet_tests"
-
-  pytest tests/tt_metal/microbenchmarks/ethernet/test_ethernet_bidirectional_bandwidth_microbenchmark.py ; fail+=$?
-  pytest tests/tt_metal/microbenchmarks/ethernet/test_ethernet_link_ping_latency.py ; fail+=$?
-
-  # Record the end time
-  end_time=$(date +%s)
-  duration=$((end_time - start_time))
-  echo "LOG_METAL: run_t3000_ethernet_tests $duration seconds to complete"
-  if [[ $fail -ne 0 ]]; then
-    exit 1
-  fi
-}
-
-run_t3000_llama3_70b_tests() {
-  # Record the start time
-  fail=0
-  start_time=$(date +%s)
-
-  echo "LOG_METAL: Running run_t3000_llama3_70b_tests"
-
-  # Run test_model (decode and prefill) for llama3 70B
-  llama70b=meta-llama/Llama-3.1-70B-Instruct
-  tt_cache_llama70b=$TT_CACHE_HOME/$llama70b
-  HF_MODEL=$llama70b TT_CACHE_PATH=$tt_cache_llama70b pytest models/ttt_compat/tests/test_model.py -k full ; fail+=$?
-  HF_MODEL=$llama70b TT_CACHE_PATH=$tt_cache_llama70b pytest models/ttt_compat/tests/test_model_prefill.py -k "performance and not accuracy" ; fail+=$?
-
-  # Record the end time
-  end_time=$(date +%s)
-  duration=$((end_time - start_time))
-  echo "LOG_METAL: run_t3000_llama3_70b_tests $duration seconds to complete"
-  if [[ $fail -ne 0 ]]; then
-    exit 1
-  fi
-}
-
-# run_t3000_llama3.2-11b-vision_freq_tests() {
-# # Record the start time
-#  fail=0
-#  start_time=$(date +%s)
-
-#  echo "LOG_METAL: Running run_t3000_llama3.2-11b-vision_freq_tests"
-
-# # Llama3.2-11B
-#  llama11b=meta-llama/Llama-3.2-11B-Vision-Instruct
-#  tt_cache_llama11b=$TT_CACHE_HOME/$llama11b
-
-#  HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b  pytest models/ttt_compat/tests/multimodal/test_llama_image_transformer.py ; fail+=$?
-#  HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_vision_encoder.py ; fail+=$?
-#  HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_cross_attention_transformer_text.py ; fail+=$?
-#  HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_cross_attention_transformer_vision.py ; fail+=$?
-
-# # Record the end time
-#  end_time=$(date +%s)
-#  duration=$((end_time - start_time))
-#  echo "LOG_METAL: run_t3000_llama3.2-11b-vision_freq_tests $duration seconds to complete"
-#  if [[ $fail -ne 0 ]]; then
-#    exit 1
-#  fi
-# }
-
-# run_t3000_spoof_n300_llama3.2-11b-vision_freq_tests() {
-#  # Record the start time
-#  fail=0
-#  start_time=$(date +%s)
-
-#  echo "LOG_METAL: Running run_t3000_spoof_n300_llama3.2-11b-vision_freq_tests"
-
-#  # Llama3.2-11B
-#  llama11b=meta-llama/Llama-3.2-11B-Vision-Instruct
-#  tt_cache_llama11b=$TT_CACHE_HOME/$llama11b
-#   # Use MESH_DEVICE env variable to run on an N300 mesh
-#  mesh_device=N300
-
-#  MESH_DEVICE=$mesh_device HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_image_transformer.py ; fail+=$?
-#  MESH_DEVICE=$mesh_device HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_vision_encoder.py ; fail+=$?
-#  MESH_DEVICE=$mesh_device HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_cross_attention_transformer_text.py ; fail+=$?
-#  MESH_DEVICE=$mesh_device HF_MODEL=$llama11b TT_CACHE_PATH=$tt_cache_llama11b pytest models/ttt_compat/tests/multimodal/test_llama_cross_attention_transformer_vision.py ; fail+=$?
-
-#  # Record the end time
-#  end_time=$(date +%s)
-#  duration=$((end_time - start_time))
-#  echo "LOG_METAL: run_t3000_spoof_n300_llama3.2-11b-vision_freq_tests $duration seconds to complete"
-#  if [[ $fail -ne 0 ]]; then
-#    exit 1
-#  fi
-# }
+# Both entry points below are still called by name from CI
+# (tests/pipeline_reorg/t3k_integration_tests.yaml); the TT-NN tests they ran were removed.
 
 run_t3000_tteager_tests() {
-  # Record the start time
-  fail=0
-  start_time=$(date +%s)
-
-  echo "LOG_METAL: Running run_t3000_tteager_tests"
-
-  # distributed layernorm
-  pytest tests/ttnn/unit_tests/operations/fused/test_distributed_layernorm.py ; fail+=$?
-
-  # Record the end time
-  end_time=$(date +%s)
-  duration=$((end_time - start_time))
-  echo "LOG_METAL: run_t3000_tteager_tests $duration seconds to complete"
-  if [[ $fail -ne 0 ]]; then
-    exit 1
-  fi
+  echo "LOG_METAL: run_t3000_tteager_tests skipped - TT-NN distributed layernorm test was removed"
 }
 
 run_t3000_trace_stress_tests() {
-  fail=0
-  start_time=$(date +%s)
-
-  echo "LOG_METAL: Running run_t3000_trace_stress_tests"
-  NUM_TRACE_LOOPS=15 pytest tests/ttnn/unit_tests/base_functionality/test_multi_device_trace.py ; fail+=$?
-
-  # Record the end time
-  end_time=$(date +%s)
-  duration=$((end_time - start_time))
-
-  echo "LOG_METAL: run_t3000_trace_stress_tests $duration seconds to complete"
-  if [[ $fail -ne 0 ]]; then
-    exit 1
-  fi
+  echo "LOG_METAL: run_t3000_trace_stress_tests skipped - TT-NN multi-device trace test was removed"
 }
 
 run_t3000_tests() {
-  # Run ethernet tests
-  run_t3000_ethernet_tests
-
-  # Run tteager tests
   run_t3000_tteager_tests
-
-  # Run trace tests
-  run_t3000_trace_stress_tests
-
-  # Run llama3-70b tests
-  run_t3000_llama3_70b_tests
-
-  # Run Llama3.2-11B Vision tests
-  # run_t3000_llama3.2-11b-vision_freq_tests
-
-  # Run Llama3.2-11B Vision tests on spoofed N300
-  # run_t3000_spoof_n300_llama3.2-11b-vision_freq_tests
-
-  # Run trace tests
   run_t3000_trace_stress_tests
 }
 

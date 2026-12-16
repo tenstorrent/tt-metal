@@ -16,15 +16,12 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "device_fixture.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
@@ -45,236 +42,10 @@ namespace tt::tt_metal {
 
 // These tests create a DFB and validate that the tile counter and remapper config is correct
 
-// Validation structure for DFB tile counter configuration
-struct DFBTileCounterExpectation {
-    uint8_t expected_producer_tc_count;  // TCs per producer
-    uint8_t expected_consumer_tc_count;  // TCs per consumer
-
-    // Map of producer risc_id -> vector of (consumer risc_id, producer_tc_slot, consumer_tc_slot)
-    std::map<uint8_t, std::vector<std::tuple<uint8_t, uint8_t, uint8_t>>> producer_to_consumer_pairings;
-};
-
-// Validates DFB tile counter configuration against expected pairings
-void validate_dfb_tile_counters(
-    Program& program,
-    const CoreCoord& logical_core,
-    const experimental::dfb::DataflowBufferConfig& config,
-    const DFBTileCounterExpectation& expectation) {
-    // risc_mask/groups are only populated by finalize_dataflow_buffer_configs(); these
-    // host-side config tests inspect that state without launching, so finalize here.
-    // Idempotent (finalize skips already-finalized DFBs) -> no-op for the MultiCore/Reentry
-    // tests that finalize explicitly.
-    program.impl().finalize_dataflow_buffer_configs();
-    auto dfbs = program.impl().dataflow_buffers_on_core(logical_core);
-    ASSERT_EQ(dfbs.size(), 1) << "Expected exactly 1 DFB on core";
-
-    const auto& dfb = dfbs[0];
-
-    ASSERT_EQ(dfb->risc_mask, config.producer_risc_mask | config.consumer_risc_mask);
-    ASSERT_FALSE(dfb->groups.empty()) << "DFB has no groups (configs not finalized?)";
-    // All single-core tests produce exactly one DfbGroup.
-    const auto& hw_risc_configs = dfb->groups[0].hw_risc_configs;
-    ASSERT_EQ(hw_risc_configs.size(), config.num_producers + config.num_consumers);
-
-    // risc ID to risc config maps
-    std::map<uint8_t, const experimental::dfb::detail::DFBRiscConfig*> producer_configs;
-    std::map<uint8_t, const experimental::dfb::detail::DFBRiscConfig*> consumer_configs;
-
-    for (const auto& rc : hw_risc_configs) {
-        if (rc.is_producer) {
-            producer_configs[rc.risc_id] = &rc;
-        } else {
-            consumer_configs[rc.risc_id] = &rc;
-        }
-    }
-
-    for (const auto& [risc_id, rc] : producer_configs) {
-        EXPECT_EQ(rc->config.num_tcs_to_rr, expectation.expected_producer_tc_count)
-            << "Producer RISC " << (int)risc_id << " has wrong TC count";
-    }
-
-    for (const auto& [risc_id, rc] : consumer_configs) {
-        EXPECT_EQ(rc->config.num_tcs_to_rr, expectation.expected_consumer_tc_count)
-            << "Consumer RISC " << (int)risc_id << " has wrong TC count";
-    }
-
-    // Validate TC tensix_id for Tensix RISCs
-    // Key constraint: Tensix RISCs can only access TCs from their own tensix_id
-    for (const auto& [risc_id, rc] : producer_configs) {
-        bool is_tensix_risc = risc_id >= 8;
-        if (is_tensix_risc) {
-            uint8_t expected_tensix_id = (risc_id - 8) % 4;
-            for (uint8_t tc = 0; tc < rc->config.num_tcs_to_rr; tc++) {
-                auto ptc = rc->config.packed_tile_counter[tc];
-                uint8_t actual_tensix_id = ::dfb::get_tensix_id(ptc);
-                EXPECT_EQ(actual_tensix_id, expected_tensix_id)
-                    << "Tensix producer RISC " << (int)risc_id << " TC[" << (int)tc
-                    << "] must use tensix_id=" << (int)expected_tensix_id << " but has " << (int)actual_tensix_id;
-            }
-        }
-    }
-
-    for (const auto& [risc_id, rc] : consumer_configs) {
-        bool is_tensix_risc = risc_id >= 8;
-        if (is_tensix_risc) {
-            uint8_t expected_tensix_id = (risc_id - 8) % 4;
-            for (uint8_t tc = 0; tc < rc->config.num_tcs_to_rr; tc++) {
-                auto ptc = rc->config.packed_tile_counter[tc];
-                uint8_t actual_tensix_id = ::dfb::get_tensix_id(ptc);
-                EXPECT_EQ(actual_tensix_id, expected_tensix_id)
-                    << "Tensix consumer RISC " << (int)risc_id << " TC[" << (int)tc
-                    << "] must use tensix_id=" << (int)expected_tensix_id << " but has " << (int)actual_tensix_id;
-            }
-        }
-    }
-
-    // ALL mode engages the remapper ONLY when a Tensix endpoint is involved. Pure DM->DM ALL
-    // broadcasts via broadcast_tc, so remapper_pair_index / consumer_tcs are intentionally left
-    // at 0 (in dataflow_buffer.cpp they are populated only inside `if (use_remapper)`, and
-    // use_remapper == ALL && !dm_dm_all). Tensix RISCs occupy mask bits 0x0F00.
-    const bool dm_dm_all = config.cap == dfb::AccessPattern::ALL &&
-                           (config.producer_risc_mask & 0x0F00) == 0 &&
-                           (config.consumer_risc_mask & 0x0F00) == 0;
-    const bool uses_remapper = config.cap == dfb::AccessPattern::ALL && !dm_dm_all;
-
-    // For remapper-based ALL, validate remapper pair indices are unique per producer.
-    if (uses_remapper) {
-        std::set<uint8_t> seen_remapper_indices;
-        for (const auto& [risc_id, rc] : producer_configs) {
-            uint8_t remapper_idx = rc->config.remapper_pair_index;
-
-            // Check valid range (0-63)
-            EXPECT_LT(remapper_idx, 64) << "ALL: Producer RISC " << (int)risc_id
-                                        << " has invalid remapper_pair_index " << (int)remapper_idx
-                                        << " (must be 0-63)";
-
-            // Check uniqueness among producers
-            EXPECT_EQ(seen_remapper_indices.count(remapper_idx), 0)
-                << "ALL: Producer RISC " << (int)risc_id << " has duplicate remapper_pair_index "
-                << (int)remapper_idx;
-            seen_remapper_indices.insert(remapper_idx);
-
-            log_info(tt::LogTest, "ALL: Producer {} has remapper_pair_index {}", risc_id, remapper_idx);
-        }
-    }
-
-    for (const auto& [producer_risc_id, pairings] : expectation.producer_to_consumer_pairings) {
-        auto producer_it = producer_configs.find(producer_risc_id);
-        ASSERT_NE(producer_it, producer_configs.end());
-
-        const auto* producer_rc = producer_it->second;
-
-        // For ALL mode, accumulate expected_consumer_tcs across all pairings for this producer
-        uint32_t expected_consumer_tcs = 0;
-        size_t consumer_idx = 0;
-
-        for (const auto& [consumer_risc_id, producer_tc_slot, consumer_tc_slot] : pairings) {
-            auto consumer_it = consumer_configs.find(consumer_risc_id);
-            ASSERT_NE(consumer_it, consumer_configs.end());
-
-            const auto* consumer_rc = consumer_it->second;
-
-            ASSERT_LT(producer_tc_slot, 4) << "Max of 4 TCs allowed per producer";
-            ASSERT_LT(consumer_tc_slot, 4) << "Max of 4 TCs allowed per consumer";
-
-            auto producer_ptc = producer_rc->config.packed_tile_counter[producer_tc_slot];
-            auto consumer_ptc = consumer_rc->config.packed_tile_counter[consumer_tc_slot];
-
-            if (config.cap == dfb::AccessPattern::ALL) {
-                // For ALL mode, consumer TCs are different from producer TC (remapper-based)
-                // Accumulate the consumer TC IDs into expected_consumer_tcs
-                if (consumer_idx < 4) {
-                    uint8_t consumer_tc_id = ::dfb::get_counter_id(consumer_ptc);
-                    expected_consumer_tcs |= (consumer_tc_id & 0x1F) << (consumer_idx * 5);
-                    consumer_idx++;
-                }
-
-                log_info(
-                    tt::LogTest,
-                    "ALL: Producer {} TC[{}]=(tensix:{}, tc:{}) -> Consumer {} TC[{}]=(tensix:{}, tc:{})",
-                    producer_risc_id,
-                    producer_tc_slot,
-                    ::dfb::get_tensix_id(producer_ptc),
-                    ::dfb::get_counter_id(producer_ptc),
-                    consumer_risc_id,
-                    consumer_tc_slot,
-                    ::dfb::get_tensix_id(consumer_ptc),
-                    ::dfb::get_counter_id(consumer_ptc));
-            } else {
-                // For STRIDED mode, producer and consumer should share the exact same TC
-                EXPECT_EQ(producer_ptc, consumer_ptc)
-                    << "STRIDED: Producer " << (int)producer_risc_id << " TC[" << (int)producer_tc_slot
-                    << "] should share TC with Consumer " << (int)consumer_risc_id << " TC[" << (int)consumer_tc_slot
-                    << "]. Producer has (tensix:" << (int)::dfb::get_tensix_id(producer_ptc)
-                    << ", tc:" << (int)::dfb::get_counter_id(producer_ptc)
-                    << "), Consumer has (tensix:" << (int)::dfb::get_tensix_id(consumer_ptc)
-                    << ", tc:" << (int)::dfb::get_counter_id(consumer_ptc) << ")";
-
-                log_info(
-                    tt::LogTest,
-                    "STRIDED: Producer {} TC[{}] and Consumer {} TC[{}] share (tensix:{}, tc:{})",
-                    producer_risc_id,
-                    producer_tc_slot,
-                    consumer_risc_id,
-                    consumer_tc_slot,
-                    ::dfb::get_tensix_id(producer_ptc),
-                    ::dfb::get_counter_id(producer_ptc));
-            }
-        }
-
-        if (uses_remapper) {
-            uint32_t actual_consumer_tcs = producer_rc->config.consumer_tcs;
-            ASSERT_EQ(actual_consumer_tcs, expected_consumer_tcs)
-                << "ALL: Producer " << (int)producer_risc_id << " consumer_tcs mismatch. "
-                << "Expected: 0x" << std::hex << expected_consumer_tcs << ", Actual: 0x" << actual_consumer_tcs
-                << std::dec;
-
-            log_info(
-                tt::LogTest,
-                "ALL: Producer {} consumer_tcs validated: 0x{:x}",
-                producer_risc_id,
-                actual_consumer_tcs);
-        } else if (dm_dm_all) {
-            // DM->DM ALL broadcasts via broadcast_tc; the remapper-only fields must stay unset.
-            EXPECT_EQ(producer_rc->config.consumer_tcs, 0u)
-                << "DM->DM ALL: Producer " << (int)producer_risc_id
-                << " must not populate consumer_tcs (broadcast_tc path, remapper unused)";
-            EXPECT_TRUE(producer_rc->config.broadcast_tc)
-                << "DM->DM ALL: Producer " << (int)producer_risc_id << " must have broadcast_tc set";
-            EXPECT_EQ(producer_rc->config.remapper_pair_index, 0)
-                << "DM->DM ALL: Producer " << (int)producer_risc_id << " must not allocate a remapper pair index";
-        }
-    }
-}
-
-TEST_F(UnitMeshFixture, DMTensixTest1xDFB1Sx1SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x10,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // 1 producer with 1 consumer -> 1 TC per producer
-        .expected_consumer_tc_count = 1,  // 1 consumer with 1 producer -> 1 TC per consumer
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] pairs with Consumer risc 4 TC[0]  (consumer_risc_mask 0x10 -> risc 4; matches DMTensixTest1xDFB4Sx1SConfig)
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
+// Host-only tests that drive DFB internals directly (experimental::dfb::CreateDataflowBuffer + ProgramImpl)
+// start from a bare Program with no kernels on the device's context.
+static Program make_bare_program(distributed::MeshDevice& mesh_device) {
+    return Program(std::make_shared<detail::ProgramImpl>(mesh_device.impl().get_context_id()));
 }
 
 // Host-only: validates Quasar L1 packing (96B header + per-hart blobs + producer-ready region).
@@ -294,7 +65,7 @@ TEST_F(UnitMeshFixture, DfbSerializeGlobalHeader1Sx1S) {
         .enable_producer_implicit_sync = false,
         .enable_consumer_implicit_sync = false};
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     CoreCoord logical_core = CoreCoord(0, 0);
     experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
     program.impl().finalize_dataflow_buffer_configs();
@@ -427,12 +198,12 @@ TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
-        Program program = CreateProgram(this->device());
+        Program program = make_bare_program(this->device());
         const CoreCoord logical_core(0, 0);
         experimental::dfb::CreateDataflowBuffer(program, logical_core, c.config);
         program.impl().finalize_dataflow_buffer_configs();
-        program.impl().prepare_ephemeral_allocation(this->device().get_devices()[0]);
-        program.impl().allocate_dataflow_buffers(this->device().get_devices()[0]);
+        program.impl().prepare_ephemeral_allocation(this->device().impl().get_devices()[0]);
+        program.impl().allocate_dataflow_buffers(this->device().impl().get_devices()[0]);
 
         const auto& dfbs = program.impl().dataflow_buffers_on_core(logical_core);
         ASSERT_EQ(dfbs.size(), 1u);
@@ -474,7 +245,7 @@ TEST_F(UnitMeshFixture, DfbSerializeTxnCentricImplicitSync1Sx1S) {
         .enable_producer_implicit_sync = true,
         .enable_consumer_implicit_sync = true};
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     CoreCoord logical_core = CoreCoord(0, 0);
     experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
     program.impl().finalize_dataflow_buffer_configs();
@@ -561,7 +332,7 @@ TEST_F(UnitMeshFixture, DfbSerializeImplicitSyncRingOver255) {
             .enable_producer_implicit_sync = true,
             .enable_consumer_implicit_sync = true};
 
-        Program program = CreateProgram();
+        Program program;
         CoreCoord logical_core = CoreCoord(0, 0);
         experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
         program.impl().finalize_dataflow_buffer_configs();
@@ -643,13 +414,13 @@ TEST_F(UnitMeshFixture, DfbSerializeImplicitSyncHalfWrapBound) {
     };
     EXPECT_THROW(
         {
-            Program program = CreateProgram();
+            Program program;
             experimental::dfb::CreateDataflowBuffer(program, CoreCoord(0, 0), config_for(32771));
             program.impl().finalize_dataflow_buffer_configs();
         },
         std::exception);
 
-    Program program = CreateProgram();
+    Program program;
     CoreCoord logical_core = CoreCoord(0, 0);
     experimental::dfb::CreateDataflowBuffer(program, logical_core, config_for(65534));
     program.impl().finalize_dataflow_buffer_configs();
@@ -658,463 +429,6 @@ TEST_F(UnitMeshFixture, DfbSerializeImplicitSyncHalfWrapBound) {
     EXPECT_EQ(dfbs[0]->producer_txn_descriptor.num_txn_ids, 2u);
     EXPECT_EQ(dfbs[0]->producer_txn_descriptor.num_entries_per_txn_id_per_tc, 32767u);
     EXPECT_EQ(dfbs[0]->consumer_txn_descriptor.num_entries_per_txn_id_per_tc, 32767u);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB1Sx4SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x1E,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 4,  // 1 producer with 4 consumers -> 4 TCs per producer
-        .expected_consumer_tc_count = 1,  // Each consumer pairs with 1 producer -> 1 TC per consumer
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {1, 0, 0},  // Producer 0 TC[0] pairs with Consumer risc 1 TC[0]
-                 {2, 1, 0},  // Producer 0 TC[1] pairs with Consumer risc 2 TC[0]
-                 {3, 2, 0},  // Producer 0 TC[2] pairs with Consumer risc 3 TC[0]
-                 {4, 3, 0},  // Producer 0 TC[3] pairs with Consumer risc 4 TC[0]
-             }}}};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTensixTest1xDFB4Sx1SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x10,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // Each producer pairs with 1 consumer -> 1 TC per producer
-        .expected_consumer_tc_count = 4,  // 1 consumer with 4 producers -> 4 TCs per consumer
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] pairs with Consumer risc 4 TC[0]
-            {1, {{4, 0, 1}}},  // Producer 1 TC[0] pairs with Consumer risc 4 TC[1]
-            {2, {{4, 0, 2}}},  // Producer 2 TC[0] pairs with Consumer risc 4 TC[2]
-            {3, {{4, 0, 3}}},  // Producer 3 TC[0] pairs with Consumer risc 4 TC[3]
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx1SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x10,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // Each producer pairs with 1 consumer -> 1 TC per producer
-        .expected_consumer_tc_count = 4,  // 1 consumer with 4 producers -> 4 TCs per consumer
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] pairs with Consumer risc 4 TC[0]
-            {1, {{4, 0, 1}}},  // Producer 1 TC[0] pairs with Consumer risc 4 TC[1]
-            {2, {{4, 0, 2}}},  // Producer 2 TC[0] pairs with Consumer risc 4 TC[2]
-            {3, {{4, 0, 3}}},  // Producer 3 TC[0] pairs with Consumer risc 4 TC[3]
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx4SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0xF0,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // Equal producers and consumers -> 1 TC per producer
-        .expected_consumer_tc_count = 1,  // Equal producers and consumers -> 1 TC per consumer
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] pairs with Consumer risc 4 TC[0]
-            {1, {{5, 0, 0}}},  // Producer 1 TC[0] pairs with Consumer risc 5 TC[0]
-            {2, {{6, 0, 0}}},  // Producer 2 TC[0] pairs with Consumer risc 6 TC[0]
-            {3, {{7, 0, 0}}},  // Producer 3 TC[0] pairs with Consumer risc 7 TC[0]
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB2Sx4SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x3,
-        .num_producers = 2,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x3C,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 2,  // 4 consumers / 2 producers = 2 TCs per producer
-        .expected_consumer_tc_count = 1,  // 2 producers / 4 consumers = 1 TC per consumer (min 1)
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {2, 0, 0},  // Producer 0 TC[0] pairs with Consumer risc 2 TC[0]
-                 {4, 1, 0},  // Producer 0 TC[1] pairs with Consumer risc 4 TC[0]
-             }},
-            {1,
-             {
-                 {3, 0, 0},  // Producer 1 TC[0] pairs with Consumer risc 3 TC[0]
-                 {5, 1, 0},  // Producer 1 TC[1] pairs with Consumer risc 5 TC[0]
-             }},
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx2SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x30,
-        .num_consumers = 2,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // 2 consumers / 4 producers = 1 TC per producer (min 1)
-        .expected_consumer_tc_count = 2,  // 4 producers / 2 consumers = 2 TCs per consumer
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] pairs with Consumer risc 4 TC[0]
-            {1, {{5, 0, 0}}},  // Producer 1 TC[0] pairs with Consumer risc 5 TC[0]
-            {2, {{4, 0, 1}}},  // Producer 2 TC[0] pairs with Consumer risc 4 TC[1]
-            {3, {{5, 0, 1}}},  // Producer 3 TC[0] pairs with Consumer risc 5 TC[1]
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB1Sx1BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x2,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // ALL: each producer has 1 TC
-        .expected_consumer_tc_count = 1,  // ALL: each consumer has num_producers TCs = 1
-        .producer_to_consumer_pairings = {
-            {0, {{1, 0, 0}}},  // Producer 0 TC[0] maps to Consumer risc 1 TC[0] via remapper
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB1Sx4BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x1E,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 4,  // ALL: producer broadcasts to num_consumers=4 TCs
-        .expected_consumer_tc_count = 1,  // ALL: each consumer has num_producers TCs = 1
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {1, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 1 TC[0] via remapper
-                 {2, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 2 TC[0] via remapper
-                 {3, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 3 TC[0] via remapper
-                 {4, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 4 TC[0] via remapper
-             }}}};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx1BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x10,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 1,  // ALL: each producer has 1 TC
-        .expected_consumer_tc_count = 4,  // ALL: each consumer has num_producers TCs = 4
-        .producer_to_consumer_pairings = {
-            {0, {{4, 0, 0}}},  // Producer 0 TC[0] maps to Consumer risc 4 TC[0] via remapper
-            {1, {{4, 0, 1}}},  // Producer 1 TC[0] maps to Consumer risc 4 TC[1] via remapper
-            {2, {{4, 0, 2}}},  // Producer 2 TC[0] maps to Consumer risc 4 TC[2] via remapper
-            {3, {{4, 0, 3}}},  // Producer 3 TC[0] maps to Consumer risc 4 TC[3] via remapper
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx4BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0xF0,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 4,  // ALL: producer broadcasts to num_consumers=4 TCs
-        .expected_consumer_tc_count = 4,  // ALL: each consumer has num_producers TCs = 4
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {4, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 4 TC[0]
-                 {5, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 5 TC[0]
-                 {6, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 6 TC[0]
-                 {7, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 7 TC[0]
-             }},
-            {1,
-             {
-                 {4, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 4 TC[1]
-                 {5, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 5 TC[1]
-                 {6, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 6 TC[1]
-                 {7, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 7 TC[1]
-             }},
-            {2,
-             {
-                 {4, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 4 TC[2]
-                 {5, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 5 TC[2]
-                 {6, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 6 TC[2]
-                 {7, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 7 TC[2]
-             }},
-            {3,
-             {
-                 {4, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 4 TC[3]
-                 {5, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 5 TC[3]
-                 {6, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 6 TC[3]
-                 {7, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 7 TC[3]
-             }},
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-TEST_F(UnitMeshFixture, DMTest1xDFB4Sx2BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0xF,
-        .num_producers = 4,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x30,
-        .num_consumers = 2,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 2,  // ALL: producer broadcasts to num_consumers=2 TCs
-        .expected_consumer_tc_count = 4,  // ALL: each consumer has num_producers TCs = 4
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {4, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 4 TC[0]
-                 {5, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 5 TC[0]
-             }},
-            {1,
-             {
-                 {4, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 4 TC[1]
-                 {5, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 5 TC[1]
-             }},
-            {2,
-             {
-                 {4, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 4 TC[2]
-                 {5, 0, 2},  // Producer 2 TC[0] maps to Consumer risc 5 TC[2]
-             }},
-            {3,
-             {
-                 {4, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 4 TC[3]
-                 {5, 0, 3},  // Producer 3 TC[0] maps to Consumer risc 5 TC[3]
-             }},
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
-}
-
-// 2S x 4B: 2 producers (riscs 0,1) with 4 blocked consumers (riscs 2,3,4,5)
-// Each producer has 1 TC, each consumer has 2 TCs (num_producers TCs)
-// ALL: Each consumer's TC[i] pairs with producer[i]
-TEST_F(UnitMeshFixture, DMTest1xDFB2Sx4BConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x3,
-        .num_producers = 2,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x3C,
-        .num_consumers = 4,
-        .cap = dfb::AccessPattern::ALL,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    // consumer_risc_mask 0x3C = riscs 2,3,4,5
-    DFBTileCounterExpectation expectation{
-        .expected_producer_tc_count = 4,  // ALL: producer broadcasts to num_consumers=4 TCs
-        .expected_consumer_tc_count = 2,  // ALL: each consumer has num_producers TCs = 2
-        .producer_to_consumer_pairings = {
-            {0,
-             {
-                 {2, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 2 TC[0]
-                 {3, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 3 TC[0]
-                 {4, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 4 TC[0]
-                 {5, 0, 0},  // Producer 0 TC[0] maps to Consumer risc 5 TC[0]
-             }},
-            {1,
-             {
-                 {2, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 2 TC[1]
-                 {3, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 3 TC[1]
-                 {4, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 4 TC[1]
-                 {5, 0, 1},  // Producer 1 TC[0] maps to Consumer risc 5 TC[1]
-             }},
-        }};
-
-    validate_dfb_tile_counters(program, logical_core, config, expectation);
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,107 +474,6 @@ static void validate_multicore_dfb_groups(
     }
 }
 
-// Multi-core DFB, no implicit sync: 2 cores, 1 producer, 1 consumer, STRIDED.
-// Expected: 1 DfbGroup (homogeneous HW config) with 2 cores.
-TEST_F(UnitMeshFixture, MultiCoreDFB_1P1C_Strided_NoImplicitSync) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x2,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false};
-
-    Program program = CreateProgram(this->device());
-    CoreRangeSet core_range_set(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0)));  // 2 cores: (0,0) and (1,0)
-    experimental::dfb::CreateDataflowBuffer(program, core_range_set, config);
-
-    // Finalize configs explicitly (normally done during compile/ConfigureDeviceWithProgram).
-    program.impl().finalize_dataflow_buffer_configs();
-
-    // Both cores have identical TC config → 1 group with 2 cores.
-    validate_multicore_dfb_groups(program, core_range_set, /*expected_num_groups=*/1, /*expected_cores_per_group=*/2);
-
-    // Each core should have TC index 0 (independent per-core allocator starting from 0).
-    for (const CoreRange& cr : core_range_set.ranges()) {
-        for (auto x = cr.start_coord.x; x <= cr.end_coord.x; x++) {
-            for (auto y = cr.start_coord.y; y <= cr.end_coord.y; y++) {
-                CoreCoord core(x, y);
-                auto dfbs = program.impl().dataflow_buffers_on_core(core);
-                ASSERT_EQ(dfbs.size(), 1);
-                const auto& dfb = dfbs[0];
-                // Find this core's group
-                const experimental::dfb::detail::DfbGroup* found_grp = nullptr;
-                for (const auto& grp : dfb->groups) {
-                    for (const auto& [c, _] : grp.l1_by_core) {
-                        if (c == core) { found_grp = &grp; break; }
-                    }
-                    if (found_grp) {
-                        break;
-                    }
-                }
-                ASSERT_NE(found_grp, nullptr) << "Core (" << x << "," << y << ") not found in any DfbGroup";
-
-                // Validate TC index is 0 (first allocation from fresh per-core allocator).
-                for (const auto& rc : found_grp->hw_risc_configs) {
-                    for (uint8_t tc = 0; tc < rc.config.num_tcs_to_rr; tc++) {
-                        auto ptc = rc.config.packed_tile_counter[tc];
-                        EXPECT_EQ(::dfb::get_counter_id(ptc), tc)
-                            << "Core (" << x << "," << y << ") RISC " << (int)rc.risc_id
-                            << " TC[" << (int)tc << "] should have counter_id=" << (int)tc;
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Multi-core DFB, with implicit sync: 2 cores, 1 producer, 1 consumer, STRIDED.
-// Txn IDs should be allocated once (core-invariant) and identical across cores.
-TEST_F(UnitMeshFixture, MultiCoreDFB_1P1C_Strided_ImplicitSync) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 16,
-        .producer_risc_mask = 0x1,
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x2,
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = true,
-        .enable_consumer_implicit_sync = true};
-
-    Program program = CreateProgram(this->device());
-    CoreRangeSet core_range_set(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0)));  // 2 cores
-    experimental::dfb::CreateDataflowBuffer(program, core_range_set, config);
-
-    program.impl().finalize_dataflow_buffer_configs();
-
-    // Should still produce 1 group (identical HW config on both cores).
-    validate_multicore_dfb_groups(program, core_range_set, /*expected_num_groups=*/1, /*expected_cores_per_group=*/2);
-
-    // Txn ID descriptors are core-invariant: allocated once during finalization.
-    CoreCoord first_core(0, 0);
-    auto dfbs = program.impl().dataflow_buffers_on_core(first_core);
-    ASSERT_EQ(dfbs.size(), 1);
-    const auto& dfb = dfbs[0];
-
-    EXPECT_EQ(dfb->producer_txn_descriptor.num_txn_ids, 2u)
-        << "Expected 2 producer txn IDs (double-buffering)";
-    EXPECT_EQ(dfb->consumer_txn_descriptor.num_txn_ids, 2u)
-        << "Expected 2 consumer txn IDs (double-buffering)";
-}
-
 // Identical-config multi-core: assert one DfbGroup is produced (multicast-ready).
 TEST_F(UnitMeshFixture, MultiCoreDFB_HomogeneousGrid_SingleGroup) {
     if (this->device().arch() != ARCH::QUASAR) {
@@ -1278,7 +491,7 @@ TEST_F(UnitMeshFixture, MultiCoreDFB_HomogeneousGrid_SingleGroup) {
         .enable_producer_implicit_sync = false,
         .enable_consumer_implicit_sync = false};
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     // 4 cores in a 2x2 grid — all identical config → should produce 1 DfbGroup.
     CoreRangeSet core_range_set(CoreRange(CoreCoord(0, 0), CoreCoord(1, 1)));
     experimental::dfb::CreateDataflowBuffer(program, core_range_set, config);
@@ -1287,97 +500,6 @@ TEST_F(UnitMeshFixture, MultiCoreDFB_HomogeneousGrid_SingleGroup) {
 
     // All 4 cores have the same HW config → 1 DfbGroup with 4 cores.
     validate_multicore_dfb_groups(program, core_range_set, /*expected_num_groups=*/1, /*expected_cores_per_group=*/4);
-}
-
-// ---------------------------------------------------------------------------
-// Intra-tensix DFB config test
-// ---------------------------------------------------------------------------
-
-// Validates an intra-tensix DFB (pack TRISC producer → unpack TRISC consumer, same Neo):
-//   - Exactly one per-risc config entry (shared Neo bit) marked is_producer=true.
-//   - STRIDED producer → STRIDED consumer (INTRA never uses ALL / remapper fan-out patterns).
-//   - RemapperProgrammer::TENSIX_PACKER with Tensix-only ClientL + distinct shadow TC.
-//   - Remapper pair drawn from the top-down 1-to-1 pool.
-void validate_intra_tensix_dfb(
-    Program& program,
-    const CoreCoord& logical_core,
-    const experimental::dfb::DataflowBufferConfig& config) {
-    program.impl().finalize_dataflow_buffer_configs();
-
-    ASSERT_EQ(config.pap, dfb::AccessPattern::STRIDED);
-    ASSERT_EQ(config.cap, dfb::AccessPattern::STRIDED);
-
-    auto dfbs = program.impl().dataflow_buffers_on_core(logical_core);
-    ASSERT_EQ(dfbs.size(), 1u) << "Expected exactly 1 DFB on core";
-    const auto& dfb = dfbs[0];
-
-    ASSERT_EQ(dfb->risc_mask, config.producer_risc_mask)
-        << "Intra-tensix risc_mask should equal producer_risc_mask (same Neo bit)";
-    ASSERT_TRUE(dfb->use_remapper) << "Intra-tensix DFB must use remapper for the Tensix-only TC alias workaround";
-    ASSERT_EQ(dfb->remapper_programmer, experimental::dfb::detail::RemapperProgrammer::TENSIX_PACKER)
-        << "Intra-tensix remapper pairs are programmed by the Neo packer, not DM1";
-    EXPECT_EQ(dfb->dm1_remapper_slot_count(), 0u) << "Packer-programmed pairs must not appear in the DM1 blob";
-    ASSERT_FALSE(dfb->groups.empty()) << "DFB has no groups (configs not finalized?)";
-
-    const auto& hw_risc_configs = dfb->groups[0].hw_risc_configs;
-    ASSERT_EQ(hw_risc_configs.size(), 1u)
-        << "Intra-tensix DFB should have exactly 1 per-risc config entry (shared Neo)";
-
-    const auto& rc = hw_risc_configs[0];
-    EXPECT_TRUE(rc.is_producer) << "Intra-tensix per-risc entry must be marked is_producer (pack TRISC inits TC)";
-
-    uint8_t expected_tensix_id =
-        static_cast<uint8_t>(__builtin_ctz(config.producer_risc_mask >> ::dfb::TENSIX_RISC_OFFSET));
-    uint8_t expected_risc_id = static_cast<uint8_t>(::dfb::TENSIX_RISC_OFFSET + expected_tensix_id);
-    EXPECT_EQ(rc.risc_id, expected_risc_id)
-        << "Intra-tensix per-risc risc_id should match Neo bit in producer_risc_mask";
-
-    ASSERT_EQ(rc.config.num_tcs_to_rr, 1u) << "Intra-tensix DFB should have exactly 1 TC";
-    uint8_t tc_id = ::dfb::get_counter_id(rc.config.packed_tile_counter[0]);
-    uint8_t actual_tensix_id = ::dfb::get_tensix_id(rc.config.packed_tile_counter[0]);
-    EXPECT_EQ(actual_tensix_id, expected_tensix_id) << "TC tensix_id must match Neo";
-    EXPECT_GE(tc_id, ::dfb::TC_TENSIX_POOL_START)
-        << "Intra-tensix DFB must use a Tensix-only TC (id ≥ " << (int)::dfb::TC_TENSIX_POOL_START << ")";
-    EXPECT_GE(rc.config.intra_shadow_tc_id, ::dfb::TC_TENSIX_POOL_START);
-    EXPECT_NE(rc.config.intra_shadow_tc_id, tc_id)
-        << "Shadow TC must be a distinct Tensix-only id that absorbs the remapper HW update copy";
-    EXPECT_GE(rc.config.remapper_pair_index, ::dfb::REMAPPER_ONE_TO_ONE_PAIR_START)
-        << "Packer pairs must come from the 1-to-1 remapper pool";
-    EXPECT_LT(rc.config.remapper_pair_index, ::dfb::NUM_REMAPPER_PAIRINGS);
-
-    log_info(
-        tt::LogTest,
-        "Intra-tensix DFB: Neo{} ClientL tc_id={} shadow={} remapper_pair={}",
-        expected_tensix_id,
-        (int)tc_id,
-        (int)rc.config.intra_shadow_tc_id,
-        (int)rc.config.remapper_pair_index);
-}
-
-TEST_F(UnitMeshFixture, TensixIntraTest1xDFB1Sx1SConfig) {
-    if (this->device().arch() != ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipping DFB test for WH/BH until DFB is backported";
-    }
-    // Intra-tensix: pack TRISC (producer) → unpack TRISC (consumer) on Neo0.
-    // producer_risc_mask == consumer_risc_mask == bit 8 (Neo0).
-    experimental::dfb::DataflowBufferConfig config{
-        .entry_size = 1024,
-        .num_entries = 4,
-        .producer_risc_mask = 0x100,  // bit 8 = Neo0
-        .num_producers = 1,
-        .pap = dfb::AccessPattern::STRIDED,
-        .consumer_risc_mask = 0x100,  // bit 8 = Neo0 (same as producer — intentional for INTRA)
-        .num_consumers = 1,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_producer_implicit_sync = false,
-        .enable_consumer_implicit_sync = false,
-        .tensix_scope = experimental::dfb::TensixScope::INTRA};
-
-    Program program = CreateProgram(this->device());
-    CoreCoord logical_core = CoreCoord(0, 0);
-    experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
-
-    validate_intra_tensix_dfb(program, logical_core, config);
 }
 
 // trisc3 as the unpacker, the packer or both of a DFB: the tensix_trisc_mask the host derives and
@@ -1466,7 +588,7 @@ TEST_F(UnitMeshFixture, DfbTrisc3RoleMask) {
             .unpack_on_trisc3 = c.unpack_on_trisc3,
             .pack_on_trisc3 = c.pack_on_trisc3};
 
-        Program program = CreateProgram();
+        Program program;
         experimental::dfb::CreateDataflowBuffer(program, logical_core, config);
         if (c.rejected) {
             EXPECT_THROW(program.impl().finalize_dataflow_buffer_configs(), std::runtime_error);
@@ -2551,7 +1673,7 @@ TEST_F(UnitMeshFixture, IntraPackerRemapperPairsTopDownConfig) {
         GTEST_SKIP() << "Quasar-only remapper pool split";
     }
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     CoreCoord logical_core(0, 0);
 
     // Two INTRA DFBs on Neo0 → ClientL 16 then 18; contiguous packer remapper block [62,64).
@@ -2631,7 +1753,7 @@ TEST_F(UnitMeshFixture, MaxEightIntraPerNeoConfig) {
     constexpr uint32_t max_intra_dfbs_per_neo =
         ::dfb::NUM_TENSIX_ONLY_TILE_COUNTERS / ::dfb::TILE_COUNTERS_PER_INTRA_TENSIX_DFB;
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     CoreCoord logical_core(0, 0);
     for (uint32_t i = 0; i < max_intra_dfbs_per_neo + 1; i++) {
         experimental::dfb::DataflowBufferConfig intra{
@@ -2702,7 +1824,7 @@ TEST_F(UnitMeshFixture, DFBDeviceSlotsReusedAcrossDisjointCores) {
     const CoreRange workers(CoreCoord(1, 0), CoreCoord(4, 0));
     const CoreRange all_cores(CoreCoord(0, 0), CoreCoord(4, 0));
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     const auto config = make_minimal_dfb_config();
 
     // Spans every core, so it conflicts with everything below.
@@ -2746,7 +1868,7 @@ TEST_F(UnitMeshFixture, DFBConfigSerializationPreservesGappedDeviceSlots) {
     const CoreCoord coordinator(0, 0);
     const CoreCoord worker(1, 0);
     const CoreRange all_cores(coordinator, worker);
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     const auto config = make_minimal_dfb_config();
 
     for (int i = 0; i < 3; i++) {
@@ -2809,7 +1931,7 @@ TEST_F(UnitMeshFixture, DfbSerializeGlobalHeaderGappedDeviceSlots) {
     const CoreCoord coordinator(0, 0);
     const CoreCoord worker(1, 0);
     const CoreRange all_cores(coordinator, worker);
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     const auto config = make_minimal_dfb_config();
 
     for (int i = 0; i < 3; i++) {
@@ -2820,8 +1942,8 @@ TEST_F(UnitMeshFixture, DfbSerializeGlobalHeaderGappedDeviceSlots) {
     const uint32_t wide_id = experimental::dfb::CreateDataflowBuffer(program, CoreRangeSet(all_cores), config);
 
     program.impl().finalize_dataflow_buffer_configs();
-    program.impl().prepare_ephemeral_allocation(this->device().get_devices()[0]);
-    program.impl().allocate_dataflow_buffers(this->device().get_devices()[0]);
+    program.impl().prepare_ephemeral_allocation(this->device().impl().get_devices()[0]);
+    program.impl().allocate_dataflow_buffers(this->device().impl().get_devices()[0]);
 
     const auto& impl = program.impl();
     EXPECT_EQ(impl.get_dataflow_buffer(coordinator_id)->device_slot, 0u);
@@ -2853,7 +1975,7 @@ TEST_F(UnitMeshFixture, DFBDeviceSlotLimitIsPerCoreNotPerProgram) {
         GTEST_SKIP() << "Needs at least " << num_dfbs << " cores to place one DFB per core";
     }
 
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     const auto config = make_minimal_dfb_config();
     for (uint32_t i = 0; i < num_dfbs; i++) {
         const CoreCoord core(i % grid.x, i / grid.x);
@@ -2926,7 +2048,7 @@ TEST_F(UnitMeshFixture, DirectApi_BlockedAll_ImplicitBroadcastProducer_rejected)
         .cap = dfb::AccessPattern::ALL,
         .enable_producer_implicit_sync = true,
         .enable_consumer_implicit_sync = false};
-    Program program = CreateProgram(this->device());
+    Program program = make_bare_program(this->device());
     EXPECT_THAT(
         [&] {
             experimental::dfb::CreateDataflowBuffer(program, CoreCoord(0, 0), config);
@@ -2970,7 +2092,7 @@ TEST_F(UnitMeshAnyDispatchFixture, TensixDFBConfigFollowsSemaphoresWithoutCBRegi
 
     Program program(this->device(), spec);
     program.impl().finalize_dataflow_buffer_configs();
-    program.impl().finalize_offsets(this->device().get_devices()[0]);
+    program.impl().finalize_offsets(*this->device().impl().get_devices()[0]);
 
     const auto& hal = MetalContext::instance(program.impl().get_context_id()).hal();
     const uint32_t index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);

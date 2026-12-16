@@ -9,7 +9,7 @@
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>

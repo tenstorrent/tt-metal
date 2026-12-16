@@ -162,16 +162,6 @@ struct KernelAdvancedOptions {
     //          Prefer named common runtime arguments unless varargs are strictly necessary.
     uint32_t num_common_runtime_varargs = 0;
 
-    // Per-node runtime vararg-count override.
-    // In very rare cases a kernel needs a DIFFERENT number of runtime varargs on
-    // different nodes. Each entry pairs a node set with its vararg count; nodes
-    // not listed default to num_runtime_varargs.
-    //
-    // CAUTION: This feature is deprecated and will be removed from the API once all existing
-    //          uses are refactored to avoid it. Do not add new uses of this feature.
-    [[deprecated("Per-node-vararg-count feature is deprecated and will be removed.")]]
-    Table<Nodes, /* num_varargs */ uint32_t> num_runtime_varargs_per_node;
-
     //--------------------------------
     // Compile time varargs
     //--------------------------------
@@ -539,8 +529,7 @@ struct AdvancedKernelRunArgs {
 
     // Unnamed runtime argument "varargs"
     // (Companion to the vararg schema declared on KernelAdvancedOptions).
-    // Specified per-node; each node's list must have num_runtime_varargs entries
-    // (unless overridden by the deprecated num_runtime_varargs_per_node).
+    // Specified per-node; each node's list must have num_runtime_varargs entries.
     Table<NodeCoord, Varargs> runtime_varargs;
 
     // Unnamed common runtime argument "varargs"
@@ -632,16 +621,6 @@ struct AdvancedProgramRunArgs {
 
 struct SemaphoreAdvancedOptions {
     ////////////////////////////////////////////////////////////////////////////////
-    // Non-zero initial value
-    ////////////////////////////////////////////////////////////////////////////////
-
-    // NOTE: Setting a non-zero initial value is not supported on 2nd-gen (2xx) architectures.
-    //       Once existing uses are refactored to avoid it, this feature will be removed
-    //       for 1st-gen (1xx) architectures as well. Do not add new uses of this feature.
-    [[deprecated("Non-zero semaphore initialization is deprecated and will be removed.")]]
-    uint32_t initial_value = 0;
-
-    ////////////////////////////////////////////////////////////////////////////////
     // Compute semaphores (experimental; Blackhole only)
     ////////////////////////////////////////////////////////////////////////////////
 
@@ -650,7 +629,7 @@ struct SemaphoreAdvancedOptions {
     // through an L1 ring, without a DFB). Data-movement kernels and other nodes cannot reach it.
     //
     // Rules: Not available on 11x architectures (Wormhole). At most one compute semaphore per Program. It cannot
-    // also be bound by a data-movement kernel, and its initial value is always 0. For kernel-side usage, see
+    // also be bound by a data-movement kernel. (All semaphores are initialized to 0.) For kernel-side usage, see
     // api/semaphore.h.
     //
     // max_value is the compute semaphore's capacity, in credits: typically the number of slots in the ring

@@ -6,14 +6,14 @@
 
 #include <stdint.h>
 #include <tt-metalium/mesh/sub_device_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/device_types.hpp>
 
 #include <tt_stl/span.hpp>
 #include "dispatch/host_cq.hpp"
 
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}  // namespace tt::tt_metal::distributed
 
 namespace tt::tt_metal {
 
@@ -31,7 +31,7 @@ struct ReadEventDescriptor {
 namespace event_dispatch {
 
 void issue_record_event_commands(
-    IDevice* device,
+    distributed::MeshDevice* device,
     ChipId device_id,
     uint32_t event_id,
     HostCq& cq,

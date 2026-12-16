@@ -13,7 +13,7 @@
 #include <vector>
 
 #include <tracy/TracyTTDevice.hpp>
-#include <tt-metalium/experimental/streaming_profiler.hpp>
+#include "impl/streaming_profiler/api.hpp"
 
 namespace tt::tt_metal::streaming_profiler {
 

@@ -39,13 +39,14 @@ DEFAULT_CHILD_CALLS = ["CompileProgram", "HWCommandQueue_write_buffer"]
 
 
 def signpost(header, message=None):
-    import ttnn
+    # Without ttnn (removed from tt-metal) the signpost only goes to the log, not to Tracy; see tracy_ttnn.
+    from tracy.tracy_ttnn import tracy_send_message
 
     if message:
-        ttnn.tracy_message(f"`TT_SIGNPOST: {header}\n{message}`")
+        tracy_send_message(f"`TT_SIGNPOST: {header}\n{message}`")
         logger.info(f"{header} : {message} ")
     else:
-        ttnn.tracy_message(f"`TT_SIGNPOST: {header}`")
+        tracy_send_message(f"`TT_SIGNPOST: {header}`")
         logger.info(f"{header}")
 
 

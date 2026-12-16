@@ -11,7 +11,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-// dropout_sfpu.cpp over the 2.0 host API (DataflowBuffer bindings, named compile-time args).
+// SFPU dropout over a stream of tiles (DataflowBuffer bindings, named compile-time args).
 void kernel_main() {
     constexpr uint32_t num_tiles = get_arg(args::num_tiles);
     constexpr uint32_t seed = get_arg(args::seed);

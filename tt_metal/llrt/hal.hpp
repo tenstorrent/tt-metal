@@ -36,7 +36,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/io_window_config.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include "impl/buffers/circular_buffer_constants.h"
 #include "llrt/hal_proc_set.hpp"  // IWYU pragma: export
 
 enum class AddressableCoreType : uint8_t;

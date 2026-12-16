@@ -47,12 +47,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# The tests/ttnn/tracy workloads were removed with ttnn. Functions that only ran them are kept (CI's matrix calls them
+# by name; an unknown name would run every test) and report that there is nothing left to run.
+skip_removed_ttnn_test() {
+    echo "Skipping $1: its workload was a ttnn test (tests/ttnn/tracy), removed with ttnn"
+}
+
 run_mid_run_data_dump() {
-    remove_default_log_locations
-    echo "Smoke test, checking mid-run device data dump for hangs"
-    mkdir -p $PROFILER_ARTIFACTS_DIR
-    python -m tracy -v -r -p --sync-host-device --dump-device-data-mid-run -m pytest tests/ttnn/tracy/test_profiler_sync.py::test_mesh_device
-    python $PROFILER_SCRIPTS_ROOT/compare_ops_logs.py
+    skip_removed_ttnn_test "${FUNCNAME[0]}"
 }
 
 run_device_profiler_test() {
@@ -66,44 +68,26 @@ run_device_profiler_test() {
 }
 
 run_perf_op_report_test() {
-    remove_default_log_locations
-    TT_METAL_DEVICE_PROFILER=1 pytest tests/ttnn/tracy/test_perf_op_report.py --noconftest -k "not TestOpSupportCount"
+    skip_removed_ttnn_test "${FUNCNAME[0]}"
 }
 
 run_accumulate_profiler_test() {
-    remove_default_log_locations
-    echo "Sanity test: L1-accumulate device profiling coexists with dispatch-core profiling, accumulates worker zones, and skips the perf report"
-    mkdir -p $PROFILER_ARTIFACTS_DIR
-    # 1000-matmul workload exercises the full accumulate path and accumulate<->dispatch-core coexistence (no marker mismatch).
-    python -m tracy -p --enable-accumulate-profiling --profile-dispatch-cores -m pytest tests/ttnn/tracy/test_dispatch_profiler.py::test_with_ops -k WORKER
-    python $PROFILER_TEST_SCRIPTS_ROOT/verify_accumulate_profiler.py
+    skip_removed_ttnn_test "${FUNCNAME[0]}"
 }
 
 run_realtime_profiler_test() {
-    remove_default_log_locations
-    # Consolidated real-time profiler test suite: callback smoke test, short-zone
-    # regression, host/device correlation, cross-reference vs device profiler,
-    # sync-accuracy check (and TG cross-reference, which auto-skips off-Galaxy).
-    # Each test runs its device-touching work in its own subprocess workload
-    # (so the pytest parent never takes the PCIe lock) and exports
-    # TT_METAL_DEVICE_PROFILER=1 itself when needed.  Per-test timeouts come
-    # from @pytest.mark.timeout decorators on the individual tests.
-    pytest tests/ttnn/tracy/test_realtime_profiler.py
+    skip_removed_ttnn_test "${FUNCNAME[0]}"
 }
 
 run_streaming_profiler_test() {
     remove_default_log_locations
-    # Blackhole only: the streaming profiler relay is a resident kernel on the DRISC (DRAM) cores; the pytests self-skip elsewhere.
-    # Host-only unit tests first, then the on-device workload and Tracy capture.
+    # Host-only unit tests. The on-device workload and Tracy capture were ttnn tests, removed with ttnn.
     ./build/test/tt_metal/tools/profiler/test_streaming_profiler_decode
     ./build/test/tt_metal/tools/profiler/test_streaming_profiler_fetch
-    pytest tests/ttnn/tracy/test_streaming_profiler.py tests/ttnn/tracy/test_streaming_profiler_ops_csv.py
 }
 
 run_sync_events_test() {
-    remove_default_log_locations
-    # Test sync event instrumentation for CB and semaphore APIs (streaming profiler only).
-    pytest tests/ttnn/tracy/test_sync_events_profiler.py
+    skip_removed_ttnn_test "${FUNCNAME[0]}"
 }
 
 run_perf_counter_analysis_test() {
@@ -126,8 +110,6 @@ run_profiling_test() {
 
 main() {
     cd $TT_METAL_HOME
-
-    TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false}'
 
     if [[ -z "$ARCH_NAME" ]]; then
         echo "Must provide ARCH_NAME in environment" 1>&2

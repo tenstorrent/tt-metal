@@ -1312,8 +1312,8 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
     data.noc_to_core.clear();
 
     // Build the (virtual NOC1 x, y) -> CoreDescriptor map dispatch_s reports headers in.
-    // Replicates Device::virtual_noc0_coordinate(NOC_1, virtual_core) without an IDevice
-    // (IDevices aren't registered yet at attach_device time): for Blackhole NOC0 and NOC1
+    // Replicates Device::virtual_noc0_coordinate(NOC_1, virtual_core) without a Device
+    // (Devices aren't registered yet at attach_device time): for Blackhole NOC0 and NOC1
     // share the virtual coordinate space, and for other archs the cluster's soc_desc
     // grid_size + HAL noc_coordinate transform yields the NOC1 coord.
     const auto& print_cores = get_print_cores(device_id);

@@ -9,7 +9,6 @@
 
 #include "device_fixture.hpp"
 #include "gtest/gtest.h"
-#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace tt::tt_metal {
 

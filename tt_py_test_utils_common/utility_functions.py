@@ -11,23 +11,10 @@ from typing import Union
 import numpy as np
 import torch
 from loguru import logger
-from ttnn.device import Arch
 from typing_extensions import deprecated
 
-import ttnn
-from ttnn.comparison import comp_pcc, comp_ulp, ulp
-
-
-def get_mesh_device():
-    """Fixture to provide mesh device configuration."""
-    mesh_device = os.environ.get("MESH_DEVICE", "N150")
-    mesh_config = {
-        "N150": (1, 1),
-        "N300": (2, 1),
-        "T3K": (8, 1),
-        "TG": (8, 4),
-    }.get(mesh_device, (ttnn.get_num_devices(), 1))
-    return mesh_config
+# Torch-only PCC/ULP comparisons (formerly ttnn.comparison); re-exported for existing callers.
+from tt_py_test_utils_common.comparison import comp_pcc, comp_ulp, ulp  # noqa: F401
 
 
 ### Math operations ###
@@ -157,125 +144,7 @@ profiler = Profiler()
 
 
 ### Turn flags on/off ###
-def enable_memory_reports():
-    """
-    Enables generating reports of memory allocation statistics in .reports/tt_metal dir
-    """
-    return ttnn.device.EnableMemoryReports()
-
-
-def disable_memory_reports():
-    """
-    Disables generating reports of memory allocation statistics
-    """
-    return ttnn.device.DisableMemoryReports()
-
-
 ### Tensor conversion ###
-def torch2tt_tensor(
-    py_tensor: torch.Tensor,
-    tt_device,
-    tt_layout=ttnn.TILE_LAYOUT,
-    tt_memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED),
-    tt_dtype=ttnn.bfloat16,
-):
-    size = list(py_tensor.size())
-
-    while len(size) < 4:
-        size.insert(0, 1)
-
-    tt_tensor = ttnn.Tensor(py_tensor.reshape(size), tt_dtype)
-    tt_tensor = tt_tensor.to(tt_layout)
-
-    if tt_device is not None:
-        tt_tensor = tt_tensor.to(tt_device, tt_memory_config)
-    else:
-        tt_tensor = tt_tensor.cpu()
-
-    return tt_tensor
-
-
-def tt_tensors_to_torch_tensors(
-    tt_tensors_device: ttnn.Tensor, mesh_device: Union[ttnn.MeshDevice, ttnn.Device], concat_dim: int = 0
-):
-    # Convert tensors to interleaved
-    if tt_tensors_device.is_sharded():
-        tt_tensors_device = ttnn.sharded_to_interleaved(tt_tensors_device)
-
-    # Convert tensors to RM layout
-    if tt_tensors_device.layout == ttnn.TILE_LAYOUT:
-        # Convert to bfloat16 to ensure untilize works
-        if tt_tensors_device.dtype != ttnn.bfloat16:
-            tt_tensors_device = ttnn.clone(
-                tt_tensors_device, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-        # Untilize using singlecore since multicore version runs out of l1 memory (Issue #9022)
-        tt_tensors_device = ttnn.untilize(tt_tensors_device, use_multicore=False)
-
-    return torch.cat([t.to_torch() for t in ttnn.get_device_tensors(tt_tensors_device.cpu())], dim=concat_dim)
-
-
-def tt2torch_tensor(tt_tensor):
-    tt_output = tt_tensor.cpu()
-    if tt_output.get_layout() != ttnn.ROW_MAJOR_LAYOUT:
-        tt_output = tt_output.to(ttnn.ROW_MAJOR_LAYOUT)
-    return tt_output.to_torch()
-
-
-def tt_to_torch_tensor(tt_tensor):
-    tt_output = tt_tensor.cpu().to(ttnn.ROW_MAJOR_LAYOUT)
-    return tt_output.to_torch()
-
-
-def torch_to_tt_tensor_rm(py_tensor, device, shape=None, put_on_device=True):
-    if shape is None:
-        shape = list(py_tensor.size())
-        while len(shape) < 4:
-            shape.insert(0, 1)
-
-    tt_tensor = ttnn.Tensor(py_tensor.reshape(shape), ttnn.bfloat16)
-    if put_on_device:
-        tt_tensor = tt_tensor.to(device)
-    return tt_tensor
-
-
-def torch_to_tt_tensor(py_tensor, device):
-    shape = list(py_tensor.size())
-    while len(shape) < 4:
-        shape.insert(0, 1)
-
-    tt_tensor = (
-        ttnn.Tensor(py_tensor.reshape(shape), ttnn.bfloat16)
-        .to(
-            ttnn.TILE_LAYOUT
-        )  # change memory layout of TT Tensor to TILE (as operation that will use it expects TILE layout)
-        .to(device)  # move TT Tensor from host to TT accelerator device (device is of type ttnn.device.Device)
-    )
-
-    return tt_tensor
-
-
-def unpad_from_zero(x, desired_shape):
-    if x.padded_shape[-1] == desired_shape[-1] and x.padded_shape[-2] == desired_shape[-2]:
-        x = tt2torch_tensor(x)
-    else:
-        x = x.cpu()
-        if x.get_layout() != ttnn.ROW_MAJOR_LAYOUT:
-            x = x.to(ttnn.ROW_MAJOR_LAYOUT)
-        x = x.unpad(
-            (0, 0, 0, 0),
-            (
-                desired_shape[0],
-                desired_shape[1],
-                desired_shape[2],
-                desired_shape[3],
-            ),
-        )
-
-        x = x.to_torch()
-    return x
-
-
 def pad_activation(x):
     """
     This function pads an activation with 0s as a pre-preprocessing step to tilization.
@@ -311,8 +180,6 @@ def pad_weight(x):
     """
     This function pads a weight/bias with 0s as a pre-preprocessing step to tilization.
 
-    tt_tensor = ttnn.Tensor(
-        py_tensor.reshape(shape), ttnn.bfloat16
     In the 2d case, it pads a vector to the right with 0s, and in the 2+d case,
     it pads the bottom and right corners of the last two dimensions.
 
@@ -469,10 +336,6 @@ def calculate_detailed_ulp_stats(expected, actual):
     Returns:
         dict: Dictionary with ULP statistics including max, mean, std, and percentiles
     """
-    if isinstance(actual, ttnn.Tensor):
-        actual = ttnn.to_torch(actual)
-    if isinstance(expected, ttnn.Tensor):
-        expected = ttnn.to_torch(expected)
 
     # Convert to bfloat16 if not already
     expected = expected.to(torch.bfloat16)
@@ -653,13 +516,6 @@ def print_diff_argmax(a, b, annotation=""):
     return diff.item()
 
 
-def print_diff_tt_pyt(a, b, annotation=""):
-    # first convert a pytorch tensor argument b to tt
-    padded_b = pad_weight(b)
-    pyt_a = tt2torch(a)  # untilizes also
-    return print_diff_argmax(pyt_a, padded_b, annotation)
-
-
 def ttP(x, count=4, offset=0, stride=1):
     if type(x) == torch.Tensor:
         t1 = x.reshape(-1)
@@ -836,18 +692,14 @@ def is_conv_supported_on_device(conv_params):
     return True
 
 
-def is_x2_harvested(device):
-    grid = device.compute_with_storage_grid_size()
-    return device.arch() == Arch.WORMHOLE_B0 and (grid.x, grid.y) == (8, 7)
-
-
-def is_single_chip():
-    return ttnn.GetNumAvailableDevices() == 1
+def _arch_name():
+    """The target arch from ARCH_NAME (the tt-metal build/CI convention); "" when unset. ttnn.get_arch_name(), which
+    asked the device, is gone with ttnn."""
+    return os.environ.get("ARCH_NAME", "")
 
 
 def is_quasar():
-    ARCH_NAME = ttnn.get_arch_name()
-    return "quasar" in ARCH_NAME
+    return "quasar" in _arch_name()
 
 
 def is_ttsim():
@@ -858,13 +710,11 @@ def is_ttsim():
 
 
 def is_blackhole():
-    ARCH_NAME = ttnn.get_arch_name()
-    return "blackhole" in ARCH_NAME
+    return "blackhole" in _arch_name()
 
 
 def is_wormhole_b0():
-    ARCH_NAME = ttnn.get_arch_name()
-    return "wormhole_b0" in ARCH_NAME
+    return "wormhole_b0" in _arch_name()
 
 
 def is_watcher_enabled():
@@ -920,32 +770,8 @@ def run_for_wormhole_b0_or_blackhole(reason_str="only runs for Wormhole B0 or Bl
     return ti_skip(not (is_wormhole_b0() or is_blackhole()), reason=reason_str)
 
 
-def run_for_n_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() != n, reason=reason_str)
-
-
-def skip_for_n_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() == n, reason=reason_str)
-
-
-def skip_for_n_or_less_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() <= n, reason=reason_str)
-
-
 def skip_for_slow_dispatch(reason_str="not working for slow dispatch"):
     return ti_skip(is_slow_dispatch(), reason=reason_str)
-
-
-def ttl_complex_2_torch_complex(tt_tensor):
-    torch_tensor = tt2torch_tensor(tt_tensor)
-
-    # extract real and imag parts of the complex tensor
-    real = torch_tensor[:, :, :, : torch_tensor.shape[-1] // 2].to(torch.bfloat16).to(torch.float)
-    imag = torch_tensor[:, :, :, torch_tensor.shape[-1] // 2 :].to(torch.bfloat16).to(torch.float)
-
-    # create torch complex tensor
-    result = torch.complex(real, imag)
-    return result
 
 
 def pad_and_fold_conv_filters_for_unity_stride(filter_pyt_nchw_tensor, stride_h, stride_w, align_c=4):
@@ -1063,23 +889,3 @@ def hf_empty_encoder_decoder_cache():
         return EncoderDecoderCache.from_legacy_cache(None)
     return EncoderDecoderCache(DynamicCache(), DynamicCache())  # transformers >= 5.x
 
-
-def copy_to_buffer(src: "ttnn.Tensor", dst: "ttnn.Tensor", target_dtype) -> None:
-    """Convert ``src`` to ``dst``'s layout/dtype/shape/memcfg and write it into
-    ``dst``. ``dst``'s device buffer is preserved (no reallocation) so any
-    captured trace and the DRAM prefetcher's recorded buffer addresses remain
-    valid. The final ``ttnn.to_memory_config`` with ``output_tensor=dst`` both
-    reshards to ``dst``'s memory config and copies into ``dst``'s buffer.
-    """
-    converted = src
-
-    if converted.layout != dst.layout:
-        converted = ttnn.to_layout(converted, layout=dst.layout)
-
-    if converted.dtype != target_dtype:
-        converted = ttnn.typecast(converted, dtype=target_dtype)
-
-    if tuple(converted.shape) != tuple(dst.shape):
-        converted = ttnn.reshape(converted, list(dst.shape))
-
-    ttnn.to_memory_config(converted, dst.memory_config(), output_tensor=dst)

@@ -13,7 +13,7 @@
 #include <tt_stl/assert.hpp>
 #include "allocator/allocator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device/device_manager.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -36,7 +36,7 @@
 namespace tt::tt_metal::event_dispatch {
 
 namespace {
-uint32_t get_packed_write_max_unicast_sub_cmds(IDevice* device) {
+uint32_t get_packed_write_max_unicast_sub_cmds(const distributed::MeshDevice* device) {
     const uint32_t num_workers =
         device->compute_with_storage_grid_size().x * device->compute_with_storage_grid_size().y;
     return std::max<uint32_t>(num_workers, device->num_hw_cqs());
@@ -44,7 +44,7 @@ uint32_t get_packed_write_max_unicast_sub_cmds(IDevice* device) {
 }  // namespace
 
 void issue_record_event_commands(
-    IDevice* device,
+    distributed::MeshDevice* device,
     ChipId device_id,
     uint32_t event_id,
     HostCq& cq,

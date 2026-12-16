@@ -11,13 +11,13 @@
 #include <vector>
 
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
@@ -27,7 +27,7 @@
 
 #include "common_tensor_test_utils.hpp"
 #include "tt_metal/test_utils/mx_utils.hpp"
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -494,13 +494,18 @@ TEST_P(HostTensorToDtypeMx, TileMxToFloat32ValueCheck) {
     const auto tile = Tile({16, 16});
     const auto& [packed, unpacked_golden] = CMAKE_UNIQUE_NAMESPACE::generate_mx_dataset(dtype, shape, tile);
 
-    auto source_spec = TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto source_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = CMAKE_UNIQUE_NAMESPACE::make_host_tensor(packed, source_spec);
 
     auto result = to_dtype(source, DataType::FLOAT32);
 
-    auto expected_spec =
-        TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto expected_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            DataType::FLOAT32, PageConfig(Layout::TILE, tile), memory_config, alignment));
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), expected_spec));
     EXPECT_EQ(result.dtype(), DataType::FLOAT32);
     EXPECT_EQ(result.layout(), Layout::TILE);
@@ -517,14 +522,18 @@ TEST_P(HostTensorToDtypeMx, Float32ToTileMxValueCheck) {
     const auto tile = Tile({16, 16});
     const auto& [floats, packed_golden] = CMAKE_UNIQUE_NAMESPACE::generate_float_to_mx_dataset(dtype, shape, tile);
 
-    auto source_spec =
-        TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto source_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            DataType::FLOAT32, PageConfig(Layout::TILE, tile), memory_config, alignment));
     auto source = CMAKE_UNIQUE_NAMESPACE::make_host_tensor(floats, source_spec);
 
     auto result = to_dtype(source, dtype);
 
-    auto expected_spec =
-        TensorSpec(shape, TensorLayout(dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
+    auto expected_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            dtype, PageConfig(Layout::TILE, tile), memory_config, alignment));
     EXPECT_TRUE(CMAKE_UNIQUE_NAMESPACE::exact_spec_match(result.tensor_spec(), expected_spec));
     EXPECT_EQ(result.dtype(), dtype);
     EXPECT_EQ(result.layout(), Layout::TILE);

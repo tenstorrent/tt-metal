@@ -12,7 +12,7 @@ namespace tt::tt_fabric {
 std::unique_ptr<FabricRouterBuilder> FabricRouterBuilder::create(
     const FabricContext& fabric_context,
     CoreType dispatch_core_type,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::Device* device,
     tt::tt_metal::Program& program,
     FabricNodeId local_node,
     const RouterLocation& location,

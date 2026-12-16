@@ -12,7 +12,6 @@
 #include <thread>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -159,7 +158,7 @@ TEST_F(CompileSetsKernelBinariesFixture, CompileSetsKernelBinaries) {
 
         auto mask =
             device->impl().metal_context().build_env_manager().get_device_build_env(device->build_id()).build_key();
-        program.impl().compile(device);
+        program.impl().compile(&device->impl());
         for (const auto& spec_name : kKernelSpecNames) {
             auto kernel = program.impl().get_kernel_by_spec_name(spec_name);
             TT_FATAL(kernel != nullptr, "Error");
@@ -211,7 +210,7 @@ TEST_F(CompileSetsKernelBinariesFixture, CompileSetsKernelBinaries) {
                 const auto& hal = MetalContext::instance().hal();
                 for (int j = 0; j < num_compiles; j++) {
                     auto mask = build_env_manager.get_device_build_env(device->build_id()).build_key();
-                    program.impl().compile(device);
+                    program.impl().compile(&device->impl());
                     for (const auto& spec_name : kKernelSpecNames) {
                         auto kernel = program.impl().get_kernel_by_spec_name(spec_name);
                         TT_FATAL(kernel != nullptr, "Error");

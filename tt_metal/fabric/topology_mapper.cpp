@@ -26,7 +26,7 @@
 #include <set>
 #include "tt_metal/impl/context/metal_context.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "tt_metal/fabric/topology_mapper_utils.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/routing_table_generator.hpp"

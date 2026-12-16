@@ -33,8 +33,8 @@
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 
@@ -48,8 +48,7 @@
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/experimental/core_subset_write/tensor.hpp>
+#include "tt_metal/impl/tensor/distributed_tensor_apis.hpp"
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt_stl/aligned_allocator.hpp>
 
@@ -154,43 +153,8 @@ TEST_F(MeshTensor1x1DeviceTest, WriteTensorPadsToMemoryConfig) {
     EXPECT_EQ(cq.enqueue_read_tensor(device_tensor).to_vector<uint32_t>(), data);
 }
 
-// Replicating a 1x1 host tensor onto a larger mesh takes the non-uniform write, which pads the host data too.
-TEST_F(MeshTensorDeviceTest, NonUniformWriteTensorPadsToMemoryConfig) {
-    if (mesh_device_->num_devices() < 2) {
-        GTEST_SKIP() << "Needs a mesh larger than the 1x1 host tensor";
-    }
-    const Shape shape{64, 10};
-    std::vector<uint32_t> data(shape.volume());
-    std::iota(data.begin(), data.end(), 1);
-    auto host_tensor = HostTensor::from_vector(
-        data, TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{})));
-
-    const MemoryConfig memory_config{
-        TensorMemoryLayout::HEIGHT_SHARDED,
-        BufferType::L1,
-        ShardSpec{NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}), {32, 16}, ShardOrientation::ROW_MAJOR}};
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    auto [device_tensor, coords] =
-        non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, *mesh_device_, memory_config);
-    ASSERT_EQ(device_tensor.padded_shape(), Shape({64, 16}));
-    ASSERT_EQ(coords.size(), mesh_device_->num_devices());
-
-    const auto read = cq.enqueue_read_tensor(device_tensor);
-    ASSERT_EQ(read.buffer().shard_coords().size(), mesh_device_->num_devices());
-    for (const auto& coord : read.buffer().shard_coords()) {
-        const auto shard = read.buffer().get_shard(coord);
-        ASSERT_TRUE(shard.has_value());
-        const auto rows = shard->view_as<uint32_t>();
-        for (uint32_t row = 0; row < shape[0]; row++) {
-            for (uint32_t col = 0; col < shape[1]; col++) {
-                ASSERT_EQ(rows[(row * 16) + col], data[(row * shape[1]) + col]) << "row " << row << ", column " << col;
-            }
-        }
-    }
-}
-
-// Writing a host tensor with other padding is rejected by every write path: the device buffer is laid out for the
-// device tensor's padding.
+// Writing a host tensor with other padding is rejected: the device buffer is laid out for the device tensor's
+// padding.
 TEST_F(MeshTensor1x1DeviceTest, WriteTensorRejectsDifferentPadding) {
     const Shape shape{30, 30};
     const auto device_spec = TensorSpec(
@@ -206,14 +170,6 @@ TEST_F(MeshTensor1x1DeviceTest, WriteTensorRejectsDifferentPadding) {
     auto& cq = mesh_device_->mesh_command_queue(0);
     const auto rejects_padding = ThrowsMessage<std::exception>(HasSubstr("Host tensor has padded shape"));
     EXPECT_THAT([&] { cq.enqueue_write_tensor(host_tensor, device_tensor); }, rejects_padding);
-    EXPECT_THAT(
-        [&] { non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, device_tensor); }, rejects_padding);
-    EXPECT_THAT(
-        [&] {
-            experimental::core_subset_write::enqueue_write_tensor(
-                cq, host_tensor, device_tensor, NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{0, 0}}));
-        },
-        rejects_padding);
 }
 
 TEST_F(MeshTensorDeviceTest, ConstructionWithMeshBuffer) {
@@ -523,30 +479,6 @@ void expect_host_tensors_eq(const HostTensor& expected, const HostTensor& actual
         EXPECT_THAT(
             std::vector<uint32_t>(act_span.begin(), act_span.end()),
             Pointwise(Eq(), std::vector<uint32_t>(exp_span.begin(), exp_span.end())));
-    }
-}
-
-// Verify the contract for a HEIGHT_SHARDED tensor with shard_shape {rows_per_shard, cols} on cores
-// {(0,0), (0,1)}: rows [0, rows_per_shard) live on (0,0); rows [rows_per_shard, 2*rows_per_shard)
-// live on (0,1).  Asserts that, in the *logical* row-major view of the shard, rows backed by a
-// filtered core hold `new_value` while the rest hold `sentinel_value`.
-void expect_height_sharded_filter_applied(
-    const std::vector<uint32_t>& logical_data,
-    uint32_t cols,
-    uint32_t rows_per_shard,
-    bool first_shard_was_filtered,
-    bool second_shard_was_filtered,
-    uint32_t sentinel_value,
-    uint32_t new_value) {
-    ASSERT_EQ(logical_data.size(), 2u * rows_per_shard * cols);
-    const uint32_t first_expected = first_shard_was_filtered ? new_value : sentinel_value;
-    const uint32_t second_expected = second_shard_was_filtered ? new_value : sentinel_value;
-    for (uint32_t row = 0; row < 2u * rows_per_shard; ++row) {
-        const uint32_t expected = (row < rows_per_shard) ? first_expected : second_expected;
-        for (uint32_t col = 0; col < cols; ++col) {
-            const size_t idx = static_cast<size_t>(row) * cols + col;
-            ASSERT_EQ(logical_data[idx], expected) << "mismatch at row=" << row << " col=" << col;
-        }
     }
 }
 
@@ -868,71 +800,6 @@ TEST_F(MeshTensorDeviceTest, UniformCopyToHost_ReusesPinnedMemoryCacheEntries) {
     EXPECT_FALSE(first_weak.expired());
 }
 
-// Verifies the user-facing contract: in a HEIGHT_SHARDED tensor with one shard per core, applying
-// a core filter restricts a write to the logical rows backed by those cores. The test does not
-// touch BufferPageMapping or raw device byte layout; it asserts on the logical row-major view
-// returned by enqueue_read_tensor.
-TEST_F(MeshTensorDataMovementTest, UniformCopyToDevice_WithCoreFilter_WritesOnlyFilteredCores) {
-    constexpr uint32_t kRowsPerShard = 32;
-    constexpr uint32_t kCols = 32;
-    constexpr uint32_t kSentinel = 0x11u;
-    constexpr uint32_t kNew = 0x22u;
-    const Shape shape{1, 1, 2 * kRowsPerShard, kCols};
-    CoreRangeSet shard_grid(CoreRange(CoreCoord(0, 0), CoreCoord(0, 1)));
-    ShardSpec shard_spec(shard_grid, {kRowsPerShard, kCols});
-    // Use L1 so that BufferPageMapping::all_cores equals the user's shard grid (Tensix cores).
-    MemoryConfig mem_cfg(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec);
-    auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, mem_cfg));
-    auto host_sentinel =
-        make_full_coverage_host_tensor(shape, mesh_device_->shape(), {kSentinel, kSentinel, kSentinel, kSentinel});
-    auto host_new = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {kNew, kNew, kNew, kNew});
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    MeshTensor device_tensor =
-        allocate_mesh_tensor_on_device_with_topology(*mesh_device_, spec, get_tensor_topology(host_sentinel));
-    cq.enqueue_write_tensor(host_sentinel, device_tensor);
-    // Filter to logical core (0,0) -- the first shard slot of the ShardSpec grid.
-    CoreRangeSet filter(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-    tt::tt_metal::experimental::core_subset_write::enqueue_write_tensor(cq, host_new, device_tensor, filter);
-
-    HostTensor result = cq.enqueue_read_tensor(device_tensor);
-    for (const auto& coord : result.buffer().shard_coords()) {
-        auto shard = result.buffer().get_shard(coord);
-        ASSERT_TRUE(shard.has_value());
-        auto span = shard->view_as<uint32_t>();
-        std::vector<uint32_t> data(span.begin(), span.end());
-        expect_height_sharded_filter_applied(
-            data,
-            kCols,
-            kRowsPerShard,
-            /*first_shard_was_filtered=*/true,
-            /*second_shard_was_filtered=*/false,
-            kSentinel,
-            kNew);
-    }
-}
-
-TEST_F(MeshTensorDataMovementTest, EnqueueWriteTensor_FilterEmpty_Noop) {
-    const Shape shape{1, 1, 64, 32};
-    CoreRangeSet shard_grid(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0)));
-    ShardSpec shard_spec(shard_grid, {32, 32});
-    MemoryConfig mem_cfg(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::DRAM, shard_spec);
-    auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, mem_cfg));
-    auto host_sentinel = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {5u, 5u, 5u, 5u});
-    auto host_new = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {9u, 9u, 9u, 9u});
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    MeshTensor device_tensor =
-        allocate_mesh_tensor_on_device_with_topology(*mesh_device_, spec, get_tensor_topology(host_sentinel));
-    cq.enqueue_write_tensor(host_sentinel, device_tensor);
-    CoreRangeSet empty_filter;
-    tt::tt_metal::experimental::core_subset_write::enqueue_write_tensor(cq, host_new, device_tensor, empty_filter);
-    cq.finish();
-
-    auto result = cq.enqueue_read_tensor(device_tensor);
-    expect_host_tensors_eq(host_sentinel, result);
-}
-
 // ---------------------------------------------------------------------------
 //  Uniform copy_to_device rejects non-uniform host tensor
 // ---------------------------------------------------------------------------
@@ -946,114 +813,6 @@ TEST_F(MeshTensorDataMovementTest, UniformCopyToDevice_RejectsPartialCoverage) {
     auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
     MeshTensor device_tensor = MeshTensor::allocate_on_device(*mesh_device_, spec);
     EXPECT_ANY_THROW(cq.enqueue_write_tensor(host_tensor, device_tensor));
-}
-
-// ---------------------------------------------------------------------------
-//  Non-uniform to_device / to_host roundtrip
-// ---------------------------------------------------------------------------
-
-TEST_F(MeshTensorDataMovementTest, NonUniformToDevice_ToHost_Roundtrip) {
-    const Shape shape{1, 1, 32, 32};
-    std::vector<distributed::MeshCoordinate> coords = {{0, 0}, {1, 0}};
-    std::vector<uint32_t> shard_fills = {7, 13};
-    auto host_tensor = make_partial_coverage_host_tensor(shape, mesh_device_->shape(), coords, shard_fills);
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    auto [device_tensor, written_coords] =
-        non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, *mesh_device_);
-    ASSERT_EQ(written_coords.size(), coords.size());
-
-    HostTensor result = non_uniform_data_movement::enqueue_read_tensor(cq, device_tensor, written_coords);
-    expect_host_tensors_eq(host_tensor, result);
-}
-
-// ---------------------------------------------------------------------------
-//  Non-uniform copy_to_device / copy_to_host roundtrip
-// ---------------------------------------------------------------------------
-
-TEST_F(MeshTensorDataMovementTest, NonUniformCopyToDevice_CopyToHost_Roundtrip) {
-    const Shape shape{1, 1, 32, 32};
-    std::vector<distributed::MeshCoordinate> coords = {{0, 1}, {1, 1}};
-    std::vector<uint32_t> shard_fills = {42, 99};
-    auto host_tensor = make_partial_coverage_host_tensor(shape, mesh_device_->shape(), coords, shard_fills);
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
-    MeshTensor device_tensor = MeshTensor::allocate_on_device(*mesh_device_, spec);
-
-    auto written_coords = non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, device_tensor);
-    ASSERT_EQ(written_coords.size(), coords.size());
-
-    auto result = non_uniform_data_movement::enqueue_read_tensor(cq, device_tensor, written_coords);
-    expect_host_tensors_eq(host_tensor, result);
-}
-
-// ---------------------------------------------------------------------------
-//  Non-uniform to_device with single shard (replicate)
-// ---------------------------------------------------------------------------
-
-TEST_F(MeshTensorDataMovementTest, NonUniformToDevice_SingleShard_Roundtrip) {
-    const Shape shape{1, 1, 32, 32};
-    auto host_tensor = make_single_shard_host_tensor(shape, 55);
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    auto [device_tensor, written_coords] =
-        non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, *mesh_device_);
-    HostTensor result = non_uniform_data_movement::enqueue_read_tensor(cq, device_tensor, written_coords);
-    auto expected = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {55, 55, 55, 55});
-    expect_host_tensors_eq(expected, result);
-}
-
-// ---------------------------------------------------------------------------
-//  Non-uniform D2H sheds extra shards from the host tensor
-// ---------------------------------------------------------------------------
-
-TEST_F(MeshTensorDataMovementTest, NonUniformToHost_ShedsExtraShards) {
-    const Shape shape{1, 1, 32, 32};
-    std::vector<uint32_t> shard_fills = {10, 20, 30, 40};
-    auto host_tensor = make_full_coverage_host_tensor(shape, mesh_device_->shape(), shard_fills);
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    MeshTensor device_tensor = cq.enqueue_write_tensor(host_tensor);
-
-    std::vector<distributed::MeshCoordinate> subset = {{0, 1}, {1, 0}};
-    HostTensor result = non_uniform_data_movement::enqueue_read_tensor(cq, device_tensor, subset);
-
-    ASSERT_EQ(result.buffer().shard_coords().size(), subset.size());
-    auto expected = make_partial_coverage_host_tensor(shape, mesh_device_->shape(), subset, {20, 30});
-    expect_host_tensors_eq(expected, result);
-}
-
-TEST_F(MeshTensorDataMovementTest, NonUniformCopyToHost_ShedsExtraShards) {
-    const Shape shape{1, 1, 32, 32};
-    std::vector<uint32_t> shard_fills = {5, 15, 25, 35};
-    auto host_tensor = make_full_coverage_host_tensor(shape, mesh_device_->shape(), shard_fills);
-
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    MeshTensor device_tensor = cq.enqueue_write_tensor(host_tensor);
-
-    // Pass a full-coverage host tensor as the destination, but only read back a subset of coords.
-    std::vector<distributed::MeshCoordinate> subset = {{1, 1}};
-    auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
-    auto dest = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {0, 0, 0, 0});
-    non_uniform_data_movement::enqueue_read_tensor(cq, device_tensor, dest, subset);
-
-    ASSERT_EQ(dest.buffer().shard_coords().size(), subset.size());
-    auto expected = make_partial_coverage_host_tensor(shape, mesh_device_->shape(), subset, {35});
-    expect_host_tensors_eq(expected, dest);
-}
-
-TEST_F(MeshTensorDataMovementTest, UniformEnqueueWriteTensor_FilteredWriteRejectsInterleavedLayout) {
-    const Shape shape{1, 1, 32, 32};
-    auto host_tensor = make_full_coverage_host_tensor(shape, mesh_device_->shape(), {1u, 2u, 3u, 4u});
-    auto& cq = mesh_device_->mesh_command_queue(0);
-    auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
-    MeshTensor device_tensor =
-        allocate_mesh_tensor_on_device_with_topology(*mesh_device_, spec, get_tensor_topology(host_tensor));
-    cq.enqueue_write_tensor(host_tensor, device_tensor);
-    CoreRangeSet filter(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-    EXPECT_ANY_THROW(
-        tt::tt_metal::experimental::core_subset_write::enqueue_write_tensor(cq, host_tensor, device_tensor, filter));
 }
 
 // ---------------------------------------------------------------------------

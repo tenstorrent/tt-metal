@@ -151,99 +151,6 @@ tests:
     name: "Loopback Packet Sizes"
     directory: "loopback"
 
-  17:
-    name: "Reshard Hardcoded Small"
-    directory: "reshard_hardcoded"
-    comment: |
-      This is a 2 reader reshard. It seems to be getting expected perf based on number of transactions
-      and transactions size. Reshard perf is dictated based on the number of transactions and the
-      transaction size. A small number of transactions will result in small perf due to large
-      round trip latency. It is suggested to use a large number of transactions, with large transaction
-      size to get the best performance.
-
-  18:
-    name: "Reshard Hardcoded Medium"
-    directory: "reshard_hardcoded"
-    comment: |
-      This is a 2 reader reshard. It seems to be getting expected perf based on number of transactions
-      and transactions size. Reshard perf is dictated based on the number of transactions and the
-      transaction size. A small number of transactions will result in small perf due to large
-      round trip latency. It is suggested to use a large number of transactions, with large transaction
-      size to get the best performance.
-
-  19:
-    name: "Reshard Hardcoded Many Cores"
-    directory: "reshard_hardcoded"
-    comment: |
-      This is a 8 reader reshard. It seems to be getting expected perf based on number of transactions
-      and transactions size. Reshard perf is dictated based on the number of transactions and the
-      transaction size. A small number of transactions will result in small perf due to large
-      round trip latency. It is suggested to use a large number of transactions, with large transaction
-      size to get the best performance.
-
-  20:
-    name: "Reshard Hardcoded 2 Cores to Many Cores"
-    directory: "reshard_hardcoded"
-    comment: |
-      This is a 2 core to 8 reader reshard. It seems to be getting expected perf based on number of
-      transactions and transactions size. Reshard perf is dictated based on the number of transactions
-      and the transaction size. A small number of transactions will result in small perf due to large
-      round trip latency. It is suggested to use a large number of transactions, with large transaction
-      size to get the best performance.
-
-  21:
-    name: "Conv Act with halo 3x3"
-    directory: "conv_hardcoded"
-    comment: |
-      Convolution has a large number of transactions and a small transaction size. The performance is
-      similar to what it would be for a similarly configured one from one. Convolution may benefit from
-      having multiple cores doing different parts of the convolution at the same time. This would
-      result in a larger effective bandwidth.
-
-  22:
-    name: "Conv Act with halo 3x3 Small"
-    directory: "conv_hardcoded"
-    comment: |
-      Convolution has a large number of transactions and a small transaction size. The performance is
-      similar to what it would be for a similarly configured one from one. Convolution may benefit from
-      having multiple cores doing different parts of the convolution at the same time. This would
-      result in a larger effective bandwidth.
-
-  23:
-    name: "Conv Halo Gather"
-    directory: "conv_hardcoded"
-    comment: |
-      The performance of this test is similar to how other tests perform based on the number of
-      transactions and the transaction size, but with extra degradation due to needing to read
-      parameters from L1.
-
-  24:
-    name: "One to All Multicast Linked Semaphore 2x2 Packet Sizes"
-    directory: "one_to_all"
-    comment: |
-      Unlike other One to All tests, we measure performance using the receiver cores.
-      This is because we no longer use write barriers to wait for all cores to finish writing.
-      Instead we use semaphores to wait for the receiver cores to finish receiving the data.
-      Transaction size limit is also extended to observe the saturation bandwidth.
-
-  25:
-    name: "One to All Multicast Linked Semaphore 5x5 Packet Sizes"
-    directory: "one_to_all"
-    comment: |
-      Unlike other One to All tests, we measure performance using the receiver cores.
-      This is because we no longer use write barriers to wait for all cores to finish writing.
-      Instead we use semaphores to wait for the receiver cores to finish receiving the data.
-      Transaction size limit is also extended to observe the saturation bandwidth.
-
-  26:
-    name: "One to All Multicast Linked Semaphore Packet Sizes"
-    directory: "one_to_all"
-    comment: |
-      Unlike other One to All tests, we measure performance using the receiver cores.
-      This is because we no longer use write barriers to wait for all cores to finish writing.
-      Instead we use semaphores to wait for the receiver cores to finish receiving the data.
-      Transaction size limit is also extended to observe the saturation bandwidth.
-
   30:
     name: "One from All Directed Ideal"
     directory: "one_from_all"
@@ -297,72 +204,6 @@ tests:
   55:
     name: "Loopback Directed Ideal"
     directory: "loopback"
-
-  56:
-    name: "One to All Multicast Linked Semaphore Directed Ideal"
-    directory: "one_to_all"
-
-  61:
-    name: "DRAM Interleaved Page Numbers"
-    directory: "interleaved"
-    web_viewer_name: "DRAM Page Numbers"
-
-  62:
-    name: "DRAM Interleaved Page Core Locations"
-    directory: "interleaved"
-
-  63:
-    name: "DRAM Interleaved Page Read Numbers"
-    directory: "interleaved"
-    web_viewer_name: "DRAM Read Numbers"
-
-  64:
-    name: "DRAM Interleaved Page Write Numbers"
-    directory: "interleaved"
-    web_viewer_name: "DRAM Write Numbers"
-
-  65:
-    name: "DRAM Interleaved Page Directed Ideal"
-    directory: "interleaved"
-
-  66:
-    name: "L1 Interleaved Page Numbers"
-    directory: "interleaved"
-    web_viewer_name: "L1 Page Numbers"
-
-  67:
-    name: "L1 Interleaved Page Core Locations"
-    directory: "interleaved"
-
-  68:
-    name: "L1 Interleaved Page Read Numbers"
-    directory: "interleaved"
-    web_viewer_name: "L1 Read Numbers"
-
-  69:
-    name: "L1 Interleaved Page Write Numbers"
-    directory: "interleaved"
-    web_viewer_name: "L1 Write Numbers"
-
-  71:
-    name: "L1 Interleaved Page Directed Ideal"
-    directory: "interleaved"
-
-  72:
-    name: "DRAM Interleaved Page Read Noc Swap"
-    directory: "interleaved"
-
-  73:
-    name: "DRAM Interleaved Page Write Noc Swap"
-    directory: "interleaved"
-
-  74:
-    name: "L1 Interleaved Page Read Noc Swap"
-    directory: "interleaved"
-
-  75:
-    name: "L1 Interleaved Page Write Noc Swap"
-    directory: "interleaved"
 
   80:
     name: "One Packet Read Sizes"
@@ -443,120 +284,6 @@ tests:
   102:
     name: "Multicast Single Scheme"
     directory: "one_to_all"
-
-  110:
-    name: "Multi Interleaved Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  111:
-    name: "Multi Interleaved Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Sizes"
-    bandwidth_mode: "combined"
-
-  112:
-    name: "Multi Interleaved Read Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  113:
-    name: "Multi Interleaved Read Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Read Sizes"
-    memory_type: "dram"
-    mechanism: "unicast"
-    pattern: "one_from_one"
-    bandwidth_mode: "combined"
-
-  114:
-    name: "Multi Interleaved Write Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  115:
-    name: "Multi Interleaved Write Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Write Sizes"
-    bandwidth_mode: "combined"
-
-  116:
-    name: "Multi Interleaved 2x2 Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  117:
-    name: "Multi Interleaved 2x2 Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  118:
-    name: "Multi Interleaved 2x2 Read Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  119:
-    name: "Multi Interleaved 2x2 Read Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  120:
-    name: "Multi Interleaved 2x2 Write Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  121:
-    name: "Multi Interleaved 2x2 Write Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  122:
-    name: "Multi Interleaved 6x6 Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  123:
-    name: "Multi Interleaved 6x6 Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  124:
-    name: "Multi Interleaved 6x6 Read Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  125:
-    name: "Multi Interleaved 6x6 Read Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  126:
-    name: "Multi Interleaved 6x6 Write Directed Ideal"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  127:
-    name: "Multi Interleaved 6x6 Write Sizes"
-    directory: "multi_interleaved"
-    bandwidth_mode: "combined"
-
-  128:
-    name: "Multi Interleaved Grid Sweep Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Grid Sweep Sizes"
-    bandwidth_mode: "combined"
-
-  129:
-    name: "Multi Interleaved Read Grid Sweep Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Grid Sweep Read Sizes"
-    bandwidth_mode: "combined"
-
-  130:
-    name: "Multi Interleaved Write Grid Sweep Sizes"
-    directory: "multi_interleaved"
-    web_viewer_name: "Grid Sweep Write Sizes"
-    bandwidth_mode: "combined"
 
   140:
     name: "Core Bidirectional Directed Ideal Same Kernel"
@@ -713,23 +440,6 @@ tests:
     name: "Multicast Schemes (Loopback Disabled)"
     directory: "one_to_all"
     web_viewer_name: "Multicast Schemes (Loopback Disabled)"
-
-  200:
-    name: "Deinterleave Single Core"
-    directory: "deinterleave_hardcoded"
-    comment: |
-      With a single core the graphs shows performance increases as the threshold increases.
-      This is because frequent flushes don't hide the round trip latency.
-
-  201:
-    name: "Deinterleave Multi Core"
-    directory: "deinterleave_hardcoded"
-    comment: |
-      With multiple cores the graph shows that a small threshold always provides bad performance.
-      This is because frequent flushes don't hide the round trip latency. At larger thresholds,
-      the performance starts to fluctuate due to head-of-line blocking and unfairness in the NOC.
-      Performance fluctuates because the flush disturbs the steady state and will randomly create
-      traffic that sometimes has head of line blocking, and sometimes does not.
 
   300:
     name: "All to All Directed Ideal"
@@ -947,59 +657,6 @@ tests:
     name: "Multicast Atomic Larger Increment - NOC 1 2.0"
     directory: "multicast_atomics"
 
-  400:
-    name: "I2S - DRAM Sharded Row Major Writer"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      Here, we are getting ~4B/cycle. There are multiple reasons for such BW.
-      The first one is the large number of get_noc_addr(stick_id, s0) calls, without them the BW
-      would be ~6.7B/cycle.
-      The second reason is two additional operations inside the for loop.
-      The third and the main reason that also applies for other tests in the Interleaved to Sharded test suite is
-      that in our ideal tests we are mostly using compile time arguments. This significantly speeds up the runtime since the
-      compiler can introduce a lot of optimizations because of that. In this example we have 6 runtime arguments in the loop,
-      which slows things a lot. Because of this, this performance is expected.
-      Another note is that the more transactions we have, the more BW will be degraded, because of the additional operations inside the loop.
-
-  401:
-    name: "I2S - DRAM Sharded Tile Writer"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      Here, we are getting ~16.7B/cycle which is the expected BW, for the config: num of transactions = 8, transaction size = 4096B
-
-  402:
-    name: "I2S - DRAM Interleaved Tile Reader"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      Here, we are getting ~11.5B/cycle when reading from DRAM, with the num of transactions = 4, and
-      transaction size = 2048B. Compared to our DRAM Interleaved Page Read Numbers, we can see that
-      that is the expected performance.
-
-  403:
-    name: "I2S - L1 Interleaved Tile Reader"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      When reading from L1 we are getting ~14B/cycle, which is also expected
-      compared to our L1 Interleaved Page Read Numbers
-
-  404:
-    name: "I2S - DRAM Interleaved Row Major Reader"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      Here, we are getting ~11B/cycle when reading from DRAM, with the num of transactions = 128,
-      and transaction size = 512B. Compared to our DRAM Interleaved Page Read Numbers, we can see that
-      that is a bit below expected performance, but when we take into account the runtime arguments overhead,
-      this is expected.
-
-  405:
-    name: "I2S - L1 Interleaved Row Major Reader"
-    directory: "interleaved_to_sharded_hardcoded"
-    comment: |
-      When reading from L1 with the same config we are also getting ~11.5B/cycle, which is ~60%
-      of the performance when compared to our L1 Interleaved Page Read Numbers. The reason for this is the
-      large number of get_noc_addr(stick_id, s0) calls. Without them, we get ~14.3B/cycle, compared
-      to the expected ~18B/cycle. The same reasoning as in the previous test applies here.
-
   500:
     name: "Inline Direct Write Performance Comparison"
     directory: "direct_write"
@@ -1061,30 +718,6 @@ tests:
   602:
     name: "Transaction ID - Read After Write One Packet Stateful"
     directory: "transaction_id"
-
-  603:
-    name: "PCIe Read Bandwidth"
-    directory: "pcie_read_bw"
-
-  604:
-    name: "PCIe Write Bandwidth Sweep"
-    directory: "pcie_write_bw"
-    web_viewer_name: "Bandwidth Sweep"
-    bandwidth_unit: "gbps"
-
-  605:
-    name: "PCIe Read Bandwidth Sweep"
-    directory: "pcie_read_bw"
-    web_viewer_name: "Bandwidth Sweep"
-    bandwidth_unit: "gbps"
-
-  606:
-    name: "PCIe Host Write (H2D) Bandwidth Sweep"
-    directory: "pcie_write_bw"
-
-  607:
-    name: "PCIe Host Read (D2H) Bandwidth Sweep"
-    directory: "pcie_read_bw"
 
   610:
     name: "Transaction ID - Write After Read"
@@ -1195,100 +828,6 @@ tests:
       Important: Since the multicast is transferring a lot of data, the NoC gets congested quickly.
       Because of this, for larger number of transactions, the noc api latency is increasing.
 
-  800:
-    name: "Noc Estimator - L1 One to One"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One to One"
-
-  801:
-    name: "Noc Estimator - L1 One from One"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One from One"
-
-  802:
-    name: "Noc Estimator - L1 One to All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One to All"
-
-  803:
-    name: "Noc Estimator - L1 One from All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One from All"
-
-  804:
-    name: "Noc Estimator - L1 All to All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 All to All"
-
-  805:
-    name: "Noc Estimator - L1 All from All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 All from All"
-
-  806:
-    name: "Noc Estimator - L1 One to Row"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One to Row"
-
-  807:
-    name: "Noc Estimator - L1 Row to Row"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 Row to Row"
-
-  808:
-    name: "Noc Estimator - L1 One to Column"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 One to Column"
-
-  809:
-    name: "Noc Estimator - L1 Column to Column"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "L1 Column to Column"
-
-  810:
-    name: "Noc Estimator - DRAM Sharded One from One"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Sharded One from One"
-
-  811:
-    name: "Noc Estimator - DRAM Sharded All from All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Sharded All from All"
-    bandwidth_mode: "combined"
-
-  812:
-    name: "Noc Estimator - DRAM Interleaved One from All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Interleaved One from All"
-
-  813:
-    name: "Noc Estimator - DRAM Interleaved All from All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Interleaved All from All"
-    bandwidth_mode: "combined"
-
-  814:
-    name: "Noc Estimator - DRAM Sharded One to One"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Sharded One to One"
-
-  815:
-    name: "Noc Estimator - DRAM Sharded All to All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Sharded All to All"
-    bandwidth_mode: "combined"
-
-  816:
-    name: "Noc Estimator - DRAM Interleaved One to All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Interleaved One to All"
-
-  817:
-    name: "Noc Estimator - DRAM Interleaved All to All"
-    directory: "noc_estimator_tests"
-    web_viewer_name: "DRAM Interleaved All to All"
-    bandwidth_mode: "combined"
-
   900:
     name: "Quasar Addrgen - Strided1D SrcOnly"
     directory: "quasar_examples"
@@ -1359,7 +898,6 @@ tests:
       EngineParity runs the same shapes through the current workaround (one NOC read per
       row) so the comparison in the directory README is like-for-like. Correctness only;
       every shape is checked datum for datum.
-
 
   1012:
     name: "1D Matmul Test 1012 - 2x2 K=2 Subblock K Sweep"

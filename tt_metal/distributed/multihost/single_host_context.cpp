@@ -168,8 +168,6 @@ ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks) const {
     return std::make_shared<SingleHostContext>();
 }
 
-bool SingleHostContext::supports_tagged_sub_context() const { return true; }
-
 void SingleHostContext::revoke_and_shrink() {
     TT_THROW("method revoke_and_shrink is unsupported for single-host distributed contexts.");
 }

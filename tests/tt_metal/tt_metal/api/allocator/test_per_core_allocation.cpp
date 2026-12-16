@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <numeric>
 #include <optional>
@@ -19,28 +20,26 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
-#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include "tt_metal/impl/per_core_allocation/buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/mesh_buffer.hpp"
+#include "tt_metal/impl/per_core_allocation/memory_config.hpp"
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "tt_metal/distributed/h2d_socket.hpp"
+#include "tt_metal/distributed/mesh_socket.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "tests/tt_metal/tt_metal/common/device_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/hd_socket_descriptor.hpp"
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 #include "tt_metal/hw/inc/hostdev/socket.h"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -85,33 +84,6 @@ TEST_F(PerCoreAllocationTest, BasicPerCoreAllocation) {
         EXPECT_GT(addr, 0u) << "Core " << i << " address should be non-zero (above L1 base)";
         EXPECT_LT(addr, device->l1_size_per_core()) << "Core " << i << " address exceeds L1 size";
     }
-}
-
-TEST_F(PerCoreAllocationTest, TensorAccessorArgsRejectsPerCoreBuffer) {
-    auto* device = this->devices_[0]->impl().get_devices()[0];
-    NodeRange node_range(NodeCoord(0, 0), NodeCoord(1, 0));
-    ShardSpecBuffer shard_spec(NodeRangeSet(node_range), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
-
-    auto per_core_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
-    per_core::set_per_core_allocation(per_core_args, true);
-    auto per_core_buf = BufferImpl::create(device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, per_core_args);
-    auto lockstep_buf = BufferImpl::create(
-        device,
-        2 * PAGE_SIZE,
-        PAGE_SIZE,
-        BufferType::L1,
-        BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED));
-
-    EXPECT_THROW(TensorAccessorArgs{*per_core_buf}, std::runtime_error);
-    EXPECT_NO_THROW(TensorAccessorArgs{*lockstep_buf});
-
-    // The MeshBuffer constructor, which MeshTensor ops go through, reads the reference device buffer.
-    auto per_core_mesh_buf = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = 2 * PAGE_SIZE},
-        distributed::DeviceLocalBufferConfig{
-            .page_size = PAGE_SIZE, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
-        this->devices_[0].get());
-    EXPECT_THROW(TensorAccessorArgs{*per_core_mesh_buf}, std::runtime_error);
 }
 
 TEST_F(PerCoreAllocationTest, PerCoreAndLockstepCoexist) {
@@ -173,7 +145,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSkipsPersistentL1OnSameCore) {
     auto shard_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
     experimental::per_core_allocation::set_per_core_allocation(shard_args, true);
     // Allocate through the MeshDevice allocator that owns the pipe's persistent L1.
-    auto buf = BufferImpl::create(mesh_device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, shard_args);
+    auto buf = BufferImpl::create(&mesh_device->impl(), 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, shard_args);
 
     const DeviceAddr per_core_size = buf->aligned_size_per_bank();
     const DeviceAddr ring_begin = pipe.buffer_address();
@@ -472,24 +444,29 @@ TEST_F(PerCoreAllocationTest, H2DSocketPerCoreEndToEndTransfer) {
     };
     auto landing_buffer = distributed::MeshBuffer::create(landing_config, landing_local_config, md.get());
 
-    auto recv_program = CreateProgram(*md);
-    CreateKernel(
-        recv_program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp",
-        recv_core.core_coord,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {
-                static_cast<uint32_t>(socket.get_config_buffer_address()),
-                static_cast<uint32_t>(landing_buffer->address()),
-                page_size,
-                data_size,
-                num_iterations,
-            }});
-
-    auto workload = distributed::MeshWorkload();
-    workload.add_program(distributed::MeshCoordinateRange(recv_core.device_coord), std::move(recv_program));
+    // The receiver reads its parameters as positional compile-time args (compile-time varargs).
+    KernelSpec receiver{
+        .unique_id = KernelSpecName{"receiver"},
+        .source = std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp"),
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+    };
+    receiver.advanced_options.compile_time_varargs = {
+        static_cast<uint32_t>(socket.get_config_buffer_address()),
+        static_cast<uint32_t>(landing_buffer->address()),
+        page_size,
+        data_size,
+        num_iterations,
+    };
+    const ProgramSpec recv_spec{
+        .name = "h2d_per_core_receiver",
+        .kernels = {receiver},
+        .work_units = {WorkUnitSpec{
+            .name = "main", .kernels = {KernelSpecName{"receiver"}}, .target_nodes = recv_core.core_coord}},
+    };
+    distributed::MeshWorkload workload(
+        *md, {{distributed::MeshCoordinateRange(recv_core.device_coord), recv_spec}});
     distributed::EnqueueMeshWorkload(md->mesh_command_queue(0), workload, false);
 
     const uint32_t page_size_words = page_size / sizeof(uint32_t);
@@ -513,128 +490,6 @@ TEST_F(PerCoreAllocationTest, H2DSocketPerCoreEndToEndTransfer) {
             tt_cxy_pair(internal::get_device(*md, recv_core.device_coord)->id(), recv_core_virtual),
             landing_buffer->address());
         EXPECT_EQ(src, readback) << "payload mismatch on iteration " << i;
-    }
-}
-
-// ================== Occupied-range query ==================
-
-namespace {
-
-bool covers(const per_core::AddressRanges& ranges, DeviceAddr begin, DeviceAddr end) {
-    return std::any_of(
-        ranges.begin(), ranges.end(), [&](const auto& r) { return r.first <= begin && end <= r.second; });
-}
-
-bool overlaps_any(const per_core::AddressRanges& ranges, DeviceAddr begin, DeviceAddr end) {
-    return std::any_of(ranges.begin(), ranges.end(), [&](const auto& r) { return r.first < end && begin < r.second; });
-}
-
-}  // namespace
-
-TEST_F(PerCoreAllocationTest, OccupiedRangesCoverLockstepAndPerCore) {
-    auto& mesh_device = *this->devices_[0];
-    auto* device = mesh_device.get_devices()[0];
-    const distributed::MeshCoordinate coord(0, 0);
-    ASSERT_GE(device->compute_with_storage_grid_size().x, 3);
-
-    const CoreCoord in_grid(0, 0);
-    const CoreCoord out_of_grid(2, 0);
-    const auto baseline_in = per_core::get_l1_occupied_ranges(mesh_device, coord, in_grid);
-    const auto baseline_out = per_core::get_l1_occupied_ranges(mesh_device, coord, out_of_grid);
-
-    {
-        CoreRange core_range(CoreCoord(0, 0), CoreCoord(1, 0));
-        ShardSpecBuffer shard_spec(CoreRangeSet(core_range), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
-        auto per_core_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
-        per_core::set_per_core_allocation(per_core_args, true);
-        auto per_core_buf = BufferImpl::create(device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, per_core_args);
-        auto lockstep_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
-        auto lockstep_buf = BufferImpl::create(device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, lockstep_args);
-
-        const DeviceAddr size = per_core_buf->aligned_size_per_bank();
-        const DeviceAddr per_core_addr = per_core::get_per_core_address(*per_core_buf, in_grid);
-        const DeviceAddr lockstep_addr = lockstep_buf->address();
-
-        const auto in = per_core::get_l1_occupied_ranges(mesh_device, coord, in_grid);
-        EXPECT_TRUE(covers(in, per_core_addr, per_core_addr + size));
-        EXPECT_TRUE(covers(in, lockstep_addr, lockstep_addr + size));
-
-        // Lockstep reserves every core; a per-core buffer only its own grid.
-        const auto out = per_core::get_l1_occupied_ranges(mesh_device, coord, out_of_grid);
-        EXPECT_TRUE(covers(out, lockstep_addr, lockstep_addr + size));
-        EXPECT_FALSE(overlaps_any(baseline_out, per_core_addr, per_core_addr + size));
-        EXPECT_FALSE(overlaps_any(out, per_core_addr, per_core_addr + size));
-    }
-
-    EXPECT_EQ(per_core::get_l1_occupied_ranges(mesh_device, coord, in_grid), baseline_in);
-    EXPECT_EQ(per_core::get_l1_occupied_ranges(mesh_device, coord, out_of_grid), baseline_out);
-}
-
-TEST_F(PerCoreAllocationTest, OccupiedRangesIncludePersistentL1) {
-    auto& mesh_device = *this->devices_[0];
-    const distributed::MeshCoordinate coord(0, 0);
-    ASSERT_GE(mesh_device.compute_with_storage_grid_size().x, 2);
-
-    const CoreCoord sender(0, 0);
-    const CoreCoord receiver(1, 0);
-    auto space = experimental::CreatePrefetcherPipeSpace(
-        mesh_device.mesh_command_queue(0),
-        experimental::PrefetcherPipeSpaceConfig{
-            .sender_cores = CoreRangeSet(CoreRange(sender)),
-            .receiver_domain = CoreRangeSet(CoreRange(receiver)),
-            .ring_size = 1024,
-            .max_receivers_per_pipe = 1,
-        });
-    auto pipe = space.create_pipe(sender, CoreRangeSet(CoreRange(receiver)));
-
-    for (const auto& core : {sender, receiver}) {
-        const auto ranges = per_core::get_l1_occupied_ranges(mesh_device, coord, core);
-        EXPECT_TRUE(covers(ranges, pipe.buffer_address(), pipe.buffer_address() + pipe.ring_size())) << core.str();
-        EXPECT_TRUE(covers(ranges, pipe.config_address(), pipe.config_address() + pipe.config_page_size()))
-            << core.str();
-    }
-}
-
-TEST_F(PerCoreAllocationTest, OccupiedRangesIncludePersistentL1AcrossSubmeshes) {
-    auto parent = this->devices_[0];
-    auto submesh = parent->create_submesh(distributed::MeshShape(1, 1));
-    const distributed::MeshCoordinate coord(0, 0);
-    ASSERT_GE(parent->compute_with_storage_grid_size().x, 2);
-
-    const CoreCoord sender(0, 0);
-    const CoreCoord receiver(1, 0);
-    // A pipe reserves persistent L1 on the mesh it is created on; the other mesh must still see it.
-    for (const auto& [owner, viewer] : {std::pair{parent, submesh}, std::pair{submesh, parent}}) {
-        auto space = experimental::CreatePrefetcherPipeSpace(
-            owner->mesh_command_queue(0),
-            experimental::PrefetcherPipeSpaceConfig{
-                .sender_cores = CoreRangeSet(CoreRange(sender)),
-                .receiver_domain = CoreRangeSet(CoreRange(receiver)),
-                .ring_size = 1024,
-                .max_receivers_per_pipe = 1,
-            });
-        auto pipe = space.create_pipe(sender, CoreRangeSet(CoreRange(receiver)));
-        const auto ranges = per_core::get_l1_occupied_ranges(*viewer, coord, sender);
-        EXPECT_TRUE(covers(ranges, pipe.buffer_address(), pipe.buffer_address() + pipe.ring_size()));
-        EXPECT_TRUE(covers(ranges, pipe.config_address(), pipe.config_address() + pipe.config_page_size()));
-    }
-}
-
-TEST_F(PerCoreAllocationTest, OccupiedRangesWholeDeviceMatchesPerCore) {
-    auto& mesh_device = *this->devices_[0];
-    auto* device = mesh_device.get_devices()[0];
-    const distributed::MeshCoordinate coord(0, 0);
-
-    CoreRange core_range(CoreCoord(0, 0), CoreCoord(1, 0));
-    ShardSpecBuffer shard_spec(CoreRangeSet(core_range), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
-    auto per_core_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
-    per_core::set_per_core_allocation(per_core_args, true);
-    auto per_core_buf = BufferImpl::create(device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, per_core_args);
-
-    const auto by_core = per_core::get_l1_occupied_ranges(mesh_device, coord);
-    EXPECT_EQ(by_core.size(), device->allocator()->get_num_banks(BufferType::L1));
-    for (const auto& [core, ranges] : by_core) {
-        EXPECT_EQ(ranges, per_core::get_l1_occupied_ranges(mesh_device, coord, core)) << core.str();
     }
 }
 
@@ -690,18 +545,6 @@ TEST_F(PerCoreAllocationTest, ClosedSubmeshFreesPerCoreAllocationOnOpenParent) {
         auto reallocated = distributed::MeshBuffer::create(buffer_config, local_config, parent.get());
         EXPECT_EQ(per_core::get_per_core_address(*reallocated, coord, core), address);
     }
-}
-
-using OccupiedRangesLockstepModeTest = MeshDeviceSingleCardBufferFixture;
-
-TEST_F(OccupiedRangesLockstepModeTest, OccupiedRangesRequireHybrid) {
-    auto& mesh_device = *this->devices_[0];
-    if (mesh_device.allocator_impl()->get_config().allocator_mode == AllocatorMode::HYBRID) {
-        GTEST_SKIP() << "Device opened in HYBRID mode";
-    }
-    const distributed::MeshCoordinate coord(0, 0);
-    EXPECT_ANY_THROW(per_core::get_l1_occupied_ranges(mesh_device, coord, CoreCoord(0, 0)));
-    EXPECT_ANY_THROW(per_core::get_l1_occupied_ranges(mesh_device, coord));
 }
 
 }  // namespace tt::tt_metal

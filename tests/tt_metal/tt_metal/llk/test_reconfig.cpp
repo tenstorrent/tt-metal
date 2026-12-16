@@ -22,13 +22,10 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
@@ -76,279 +73,6 @@ struct ReconfigConfig {
     // Whether or not to sync full/half DST between MATH and PACK:
     bool dst_full_sync_en = false;
 };
-
-using VariantVectorType = std::variant<std::vector<float>, std::vector<bfloat16>>;
-
-/// @brief Does Dramx3 --> Reader --> CB --> Add with acc --> CB --> Writer --> Dram
-/// @param device
-/// @param test_config - Configuration of the test -- see struct
-/// @return
-bool single_core_reconfig(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ReconfigConfig& test_config) {
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    bool pass = true;
-    std::uint32_t in0_id = 0;
-    std::uint32_t in1_id = 1;
-    std::uint32_t in2_id = 2;
-    std::uint32_t out0_id = 16;
-    std::uint32_t out1_id = 17;
-    static float out0_result_old = 0;
-    // Since golden is not perfect, some corner cases for these values will
-    // make the tests fail. However, this is a representative example since
-    // it utilizes the full BFP16 precision and range:
-    float in0_val = 1.0;
-    float in1_val = 127.0;
-    float in2_val = 0.0078125;
-    std::uint32_t single_tile_size_fp32 = 4 * tt::constants::TILE_HW;
-    std::uint32_t single_tile_size_bfp16b = 2 * tt::constants::TILE_HW;
-    std::uint32_t single_tile_size_bfp8b = tt::tile_size(tt::DataFormat::Bfp8_b);
-    std::uint32_t single_tile_size_out0 =
-        test_config.fp32_dest_acc_en ? single_tile_size_fp32 : single_tile_size_bfp16b;
-    const size_t dram_buffer_size_bfp16b = test_config.num_tiles * single_tile_size_bfp16b;
-    const size_t dram_buffer_size_bfp8b = test_config.num_tiles * single_tile_size_bfp8b;
-    const size_t dram_buffer_size_out0 = test_config.num_tiles * single_tile_size_out0;
-
-    CoreCoord core = {0, 0};
-
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    distributed::DeviceLocalBufferConfig dram_config_bfp16b{
-        .page_size = dram_buffer_size_bfp16b, .buffer_type = tt::tt_metal::BufferType::DRAM};
-    distributed::DeviceLocalBufferConfig dram_config_bfp8b{
-        .page_size = dram_buffer_size_bfp8b, .buffer_type = tt::tt_metal::BufferType::DRAM};
-
-    // This will be srcB in Bfp8_b
-    auto input0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = dram_buffer_size_bfp8b}, dram_config_bfp8b, mesh_device.get());
-    std::uint32_t input0_dram_byte_address = input0_dram_buffer->address();
-
-    // This will be srcA in Float16_b
-    auto input1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = dram_buffer_size_bfp16b}, dram_config_bfp16b, mesh_device.get());
-    std::uint32_t input1_dram_byte_address = input1_dram_buffer->address();
-
-    // This will be DEST in Float16_b
-    auto input2_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = dram_buffer_size_bfp16b}, dram_config_bfp16b, mesh_device.get());
-    std::uint32_t input2_dram_byte_address = input2_dram_buffer->address();
-
-    // This will be Output0 in Float32 or Float16_b depending on fp32_dest_acc_en
-    auto output0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = dram_buffer_size_out0},
-        {.page_size = dram_buffer_size_out0, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    std::uint32_t output0_dram_byte_address = output0_dram_buffer->address();
-
-    // This will be Output1 in Bfp8_b
-    auto output1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = dram_buffer_size_bfp8b}, dram_config_bfp8b, mesh_device.get());
-    std::uint32_t output1_dram_byte_address = output1_dram_buffer->address();
-
-    tt_metal::CircularBufferConfig l1_input0_cb_config =
-        tt_metal::CircularBufferConfig(dram_buffer_size_bfp8b, {{in0_id, tt::DataFormat::Bfp8_b}})
-            .set_page_size(in0_id, single_tile_size_bfp8b);
-    tt_metal::CreateCircularBuffer(program_, core, l1_input0_cb_config);
-
-    tt_metal::CircularBufferConfig l1_input1_cb_config =
-        tt_metal::CircularBufferConfig(dram_buffer_size_bfp16b, {{in1_id, tt::DataFormat::Float16_b}})
-            .set_page_size(in1_id, single_tile_size_bfp16b);
-    tt_metal::CreateCircularBuffer(program_, core, l1_input1_cb_config);
-
-    tt_metal::CircularBufferConfig l1_input2_cb_config =
-        tt_metal::CircularBufferConfig(dram_buffer_size_bfp16b, {{in2_id, tt::DataFormat::Float16_b}})
-            .set_page_size(in2_id, single_tile_size_bfp16b);
-    tt_metal::CreateCircularBuffer(program_, core, l1_input2_cb_config);
-
-    tt_metal::CircularBufferConfig l1_output0_cb_config =
-        tt_metal::CircularBufferConfig(
-            dram_buffer_size_out0,
-            {{out0_id, (test_config.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)}})
-            .set_page_size(out0_id, single_tile_size_out0);
-    tt_metal::CreateCircularBuffer(program_, core, l1_output0_cb_config);
-
-    tt_metal::CircularBufferConfig l1_output1_cb_config =
-        tt_metal::CircularBufferConfig(dram_buffer_size_bfp8b, {{out1_id, tt::DataFormat::Bfp8_b}})
-            .set_page_size(out1_id, single_tile_size_bfp8b);
-    tt_metal::CreateCircularBuffer(program_, core, l1_output1_cb_config);
-
-    vector<std::uint32_t> compute_kernel_args = {};
-    std::map<std::string, std::string> defines;
-
-    defines["LOAD_BUF2_DATA"] = "1";  // Needed always in order for reader kernel to load data from CB2
-    defines["EXPLICIT_RECONFIG"] = test_config.explicit_reconfig ? "1" : "0";
-    defines["SPLIT_SRC_RECONFIG"] = test_config.split_src_reconfig ? "1" : "0";
-    defines["BLOCK_COPY"] = test_config.block_copy ? "1" : "0";
-    defines["L1_ACC"] = test_config.l1_acc ? "1" : "0";
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .defines = defines});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    auto compute_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/reconfig.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
-            .dst_full_sync_en = test_config.dst_full_sync_en,
-            .compile_args = compute_kernel_args,
-            .defines = defines});
-
-    SetRuntimeArgs(
-        program_,
-        compute_kernel,
-        core,
-        {
-            std::uint32_t(test_config.num_tiles),
-            std::uint32_t(test_config.ublock_size_tiles),
-        });
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Stimulus Generation
-    ////////////////////////////////////////////////////////////////////////////
-    // Since we're testing compute threads' reconfiguration, it's not necessary
-    // for input tensors to be filled with random values, only that one src reg
-    // is in different format than the other. If thread reconfiguration is done
-    // incorrectly or underlying API/LLK is broken, this will be shown in either
-    // difference in output sizes or values.
-    std::vector<std::uint32_t> src0_vec = create_constant_vector_of_bfp8(dram_buffer_size_bfp8b, in0_val, false);
-    std::vector<std::uint32_t> src1_vec = create_constant_vector_of_bfloat16(dram_buffer_size_bfp16b, in1_val);
-    std::vector<std::uint32_t> src2_vec = create_constant_vector_of_bfloat16(dram_buffer_size_bfp16b, in2_val);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Golden Generation
-    ////////////////////////////////////////////////////////////////////////////
-    auto input0 = unpack_bfp8_tiles_into_float_vec(src0_vec, true, false);
-    auto input1 = unpack_uint32_vec_into_bfloat16_vec(src1_vec);
-    auto input2 = unpack_uint32_vec_into_bfloat16_vec(src2_vec);
-
-    // Intermediate result stored in temp_golden should be represented in
-    // 19 bits since that's the width of srcA/B/FPU. This is why it's
-    // float32 in golden. As for golden1, it should be Bfp8_b in the end,
-    // but since there's no available conversion from Float16_b to Bfp8_b,
-    // it remains in float and is then converted to Bfp8_b.
-    std::vector<float> temp_golden(input1.size());
-
-    // It's tricky to make a variable-type vector, so create two for each case
-    // of fp32_dest_acc_en, fp32 when true, fp16 when false
-    std::vector<float> golden0_fp32(input1.size());
-    std::vector<bfloat16> golden0_bfp16(input1.size());
-    // This vector will hold unpacked Bfp8 result:
-    std::vector<float> golden1(input1.size());
-    // This vector will hold packed fp16_b/fp32 result:
-    std::vector<std::uint32_t> packed_golden0(input1.size());
-    for (auto i = 0; i < temp_golden.size(); i++) {
-        // Do temp = SrcA + SrcB:
-        temp_golden[i] = static_cast<float>(input1[i]) + static_cast<float>(bfloat16(input0[i]));
-        // Do temp + DST, store in out0 vector depending on fp32_dest_acc_en:
-        if (test_config.fp32_dest_acc_en) {
-            golden0_fp32[i] = temp_golden[i] + static_cast<float>(input2[i]);
-        } else {
-            golden0_bfp16[i] = bfloat16(temp_golden[i] + static_cast<float>(input2[i]));
-        }
-        // Do out1 = temp + DST:
-        golden1[i] = static_cast<float>(bfloat16(temp_golden[i] + static_cast<float>(input2[i])));
-        // Do out0[bfp16] = temp + L1, this makes sense only if not fp32_dest_acc_en:
-        if (test_config.l1_acc && !test_config.fp32_dest_acc_en) {
-            golden0_bfp16[i] = bfloat16(static_cast<float>(golden0_bfp16[i]) + out0_result_old);
-        } else {
-            out0_result_old = static_cast<float>(golden0_bfp16[i]);
-        }
-        // Cast float32 to "packed "uint32 out0 vector if fp32_dest_acc_en:
-        if (test_config.fp32_dest_acc_en) {
-            packed_golden0[i] = std::bit_cast<std::uint32_t>(golden0_fp32[i]);
-        }
-    }
-    // Pack out0 vector if not fp32_dest_acc_en:
-    if (!test_config.fp32_dest_acc_en) {
-        packed_golden0 = pack_vector<std::uint32_t, bfloat16>(golden0_bfp16);
-    }
-    // Pack out1 vector:
-    std::vector<std::uint32_t> packed_golden1 = pack_as_bfp8_tiles(ttsl::make_const_span(golden1), true, false);
-
-    // ////////////////////////////////////////////////////////////////////////////
-    // //                      Compile and Execute Application
-    // ////////////////////////////////////////////////////////////////////////////
-    distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, src0_vec, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, src1_vec, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input2_dram_buffer, src2_vec, /*blocking=*/true);
-
-    static constexpr std::uint32_t k_input0_dram_bank_id = 0;
-    static constexpr std::uint32_t k_input1_dram_bank_id = 0;
-    static constexpr std::uint32_t k_input2_dram_bank_id = 0;
-    static constexpr std::uint32_t k_output0_dram_bank_id = 0;
-    static constexpr std::uint32_t k_output1_dram_bank_id = 0;
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {
-            (std::uint32_t)input0_dram_byte_address,
-            k_input0_dram_bank_id,  // dram bank id
-            (std::uint32_t)input1_dram_byte_address,
-            k_input1_dram_bank_id,
-            (std::uint32_t)test_config.num_tiles,
-            (std::uint32_t)input2_dram_byte_address,
-            k_input2_dram_bank_id,
-        });
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {
-            (std::uint32_t)output0_dram_byte_address,
-            k_output0_dram_bank_id,
-            (std::uint32_t)out0_id,
-            (std::uint32_t)output1_dram_byte_address,
-            k_output1_dram_bank_id,
-            (std::uint32_t)out1_id,
-            (std::uint32_t)test_config.num_tiles,
-            (std::uint32_t)test_config.ublock_size_tiles,
-        });
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    // ////////////////////////////////////////////////////////////////////////////
-    // //                      Comparison Checking
-    // ////////////////////////////////////////////////////////////////////////////
-    std::vector<std::uint32_t> dest0_buffer_data(src1_vec.size());
-    std::vector<std::uint32_t> dest1_buffer_data(src0_vec.size());
-    distributed::EnqueueReadMeshBuffer(cq, dest0_buffer_data, output0_dram_buffer, /*blocking=*/true);
-    distributed::EnqueueReadMeshBuffer(cq, dest1_buffer_data, output1_dram_buffer, /*blocking=*/true);
-
-    pass &= is_close_packed_vectors<bfloat16, std::uint32_t>(
-        dest0_buffer_data, packed_golden0, [&](const bfloat16& a, const bfloat16& b) {
-            return is_close(a, b, 0.0155f);
-        });
-    pass &= is_close_packed_vectors<bfloat16, std::uint32_t>(
-        dest1_buffer_data, packed_golden1, [&](const bfloat16& a, const bfloat16& b) {
-            return is_close(a, b, 0.0155);
-        });
-
-    return pass;
-}
 
 bool single_core_unpack_reconfig_quasar(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     // Three matmul_tiles ops with unpack reconfig between pairs; see reconfig_unpack_quasar.cpp.
@@ -1096,11 +820,22 @@ bool single_core_pack_reconfig_quasar(const std::shared_ptr<distributed::MeshDev
     return pass;
 }
 
-/// Quasar version of single_core_reconfig over the 2.0 host API (reconfig_2_0.cpp). Quasar has no Bfp8_b, so in0
-/// and out1 use MxFp8P instead; like Bfp8_b it unpacks to Float16_b, so SrcA/SrcB still differ in L1 format.
-bool single_core_reconfig_quasar(
+/// Dramx3 --> Reader --> DFB --> Add with acc --> DFB --> Writers --> Dram, over the 2.0 host API
+/// (reconfig_2_0.cpp). in0 and out1 use a block format that unpacks to Float16_b, so SrcA/SrcB differ in L1 format:
+/// Bfp8_b on Wormhole/Blackhole, MxFp8P on Quasar (which has no Bfp8_b).
+bool single_core_reconfig(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ReconfigConfig& test_config) {
-    constexpr tt::DataFormat mx_format = tt::DataFormat::MxFp8P;
+    const bool is_quasar = mesh_device->arch() == tt::ARCH::QUASAR;
+    const tt::DataFormat mx_format = is_quasar ? tt::DataFormat::MxFp8P : tt::DataFormat::Bfp8_b;
+    auto pack_block_tiles = [&](const std::vector<float>& values) {
+        return is_quasar
+                   ? tt::test_utils::pack_as_mx_tiles(mx_format, ttsl::make_const_span(values), /*row_major_input=*/false)
+                   : pack_as_bfp8_tiles(ttsl::make_const_span(values), /*row_major_input=*/false, /*is_exp_a=*/false);
+    };
+    auto unpack_block_tiles = [&](const std::vector<std::uint32_t>& packed) {
+        return is_quasar ? tt::test_utils::mx_to_floats(mx_format, packed, /*row_major_output=*/false)
+                         : unpack_bfp8_tiles_into_float_vec(packed, /*row_major_output=*/false, /*is_exp_a=*/false);
+    };
     const tt::DataFormat out0_format =
         test_config.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const std::uint32_t num_tiles = static_cast<std::uint32_t>(test_config.num_tiles);
@@ -1133,6 +868,7 @@ bool single_core_reconfig_quasar(
     const DFBSpecName OUT0_DFB{"out0"};
     const DFBSpecName OUT1_DFB{"out1"};
     const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};  // Gen1: one writer drains both outputs
     const KernelSpecName WRITER0{"writer0"};
     const KernelSpecName WRITER1{"writer1"};
     const KernelSpecName COMPUTE{"compute"};
@@ -1159,6 +895,7 @@ bool single_core_reconfig_quasar(
                 .disable_dfb_implicit_sync_for_all = true,
             },
     };
+    // Quasar: one writer per output.
     auto make_writer_spec = [&](const KernelSpecName& writer_id, const DFBSpecName& out_dfb) {
         return KernelSpec{
             .unique_id = writer_id,
@@ -1182,7 +919,17 @@ bool single_core_reconfig_quasar(
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles", "src2_addr", "src2_bank_id"}},
-        .hw_config = dm_hw_config,
+        .hw_config = is_quasar ? dm_hw_config : CreateReaderDataMovementConfig(),
+    };
+    // Gen1 has only two DM processors: the reader and one writer for both outputs.
+    const KernelSpec gen1_writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_binary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT0_DFB, "in0"), ConsumerOf(OUT1_DFB, "in1")},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"dst0_addr", "dst0_bank_id", "dst1_addr", "dst1_bank_id", "num_tiles"}},
+        .hw_config = CreateWriterDataMovementConfig(),
     };
 
     KernelSpec compute_spec{
@@ -1209,10 +956,19 @@ bool single_core_reconfig_quasar(
             },
     };
 
+    Group<KernelSpec> kernels = {reader_spec, compute_spec};
+    Group<KernelSpecName> kernel_names = {READER, COMPUTE};
+    if (is_quasar) {
+        kernels.push_back(make_writer_spec(WRITER0, OUT0_DFB));
+        kernels.push_back(make_writer_spec(WRITER1, OUT1_DFB));
+        kernel_names.insert(kernel_names.end(), {WRITER0, WRITER1});
+    } else {
+        kernels.push_back(gen1_writer_spec);
+        kernel_names.push_back(WRITER);
+    }
     ProgramSpec spec{
-        .name = "tile_copy_reconfig_quasar",
-        .kernels =
-            {reader_spec, make_writer_spec(WRITER0, OUT0_DFB), make_writer_spec(WRITER1, OUT1_DFB), compute_spec},
+        .name = "tile_copy_reconfig",
+        .kernels = kernels,
         .dataflow_buffers =
             {make_dfb(IN0_DFB, mx_tile_size, mx_format),
              make_dfb(IN1_DFB, bf16_tile_size, tt::DataFormat::Float16_b),
@@ -1221,7 +977,7 @@ bool single_core_reconfig_quasar(
              make_dfb(OUT1_DFB, mx_tile_size, mx_format)},
         .work_units = {WorkUnitSpec{
             .name = "main",
-            .kernels = {READER, WRITER0, WRITER1, COMPUTE},
+            .kernels = kernel_names,
             .target_nodes = node,
         }},
     };
@@ -1235,11 +991,10 @@ bool single_core_reconfig_quasar(
     for (auto& v : in0_floats) {
         v = in0_dist(rng);
     }
-    auto src0 =
-        tt::test_utils::pack_as_mx_tiles(mx_format, ttsl::make_const_span(in0_floats), /*row_major_input=*/false);
+    auto src0 = pack_block_tiles(in0_floats);
     auto src1 = create_random_vector_of_bfloat16(num_tiles * bf16_tile_size, 4, /*seed=*/0x3002);
     auto src2 = create_random_vector_of_bfloat16(num_tiles * bf16_tile_size, 1, /*seed=*/0x3003);
-    const auto in0 = tt::test_utils::mx_to_floats(mx_format, src0, /*row_major_output=*/false);
+    const auto in0 = unpack_block_tiles(src0);
     const auto in1 = unpack_uint32_vec_into_bfloat16_vec(src1);
     const auto in2 = unpack_uint32_vec_into_bfloat16_vec(src2);
 
@@ -1261,24 +1016,31 @@ bool single_core_reconfig_quasar(
                  {"src2_addr", static_cast<std::uint32_t>(in2_dram->address())},
                  {"src2_bank_id", 0u}}),
         },
-        ProgramRunArgs::KernelRunArgs{
-            .kernel = WRITER0,
-            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                node,
-                {{"dst_addr", static_cast<std::uint32_t>(out0_dram->address())},
-                 {"bank_id", 0u},
-                 {"num_tiles", num_tiles}}),
-        },
-        ProgramRunArgs::KernelRunArgs{
-            .kernel = WRITER1,
-            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                node,
-                {{"dst_addr", static_cast<std::uint32_t>(out1_dram->address())},
-                 {"bank_id", 0u},
-                 {"num_tiles", num_tiles}}),
-        },
         ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
+    if (is_quasar) {
+        for (const auto& [writer, out_dram] : {std::pair{WRITER0, out0_dram}, std::pair{WRITER1, out1_dram}}) {
+            params.kernel_run_args.push_back({
+                .kernel = writer,
+                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                    node,
+                    {{"dst_addr", static_cast<std::uint32_t>(out_dram->address())},
+                     {"bank_id", 0u},
+                     {"num_tiles", num_tiles}}),
+            });
+        }
+    } else {
+        params.kernel_run_args.push_back({
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst0_addr", static_cast<std::uint32_t>(out0_dram->address())},
+                 {"dst0_bank_id", 0u},
+                 {"dst1_addr", static_cast<std::uint32_t>(out1_dram->address())},
+                 {"dst1_bank_id", 0u},
+                 {"num_tiles", num_tiles}}),
+        });
+    }
     program.set_program_run_args(params);
 
     LaunchProgram(*mesh_device, std::move(program));
@@ -1299,7 +1061,7 @@ bool single_core_reconfig_quasar(
             out0.push_back(static_cast<float>(v));
         }
     }
-    const auto out1 = tt::test_utils::mx_to_floats(mx_format, out1_data, /*row_major_output=*/false);
+    const auto out1 = unpack_block_tiles(out1_data);
 
     // out0: Float32, or Float16_b rounding (one rounding per add). L1 accumulation doubles the Float16_b result.
     // out1: one E4M3 step (2^-3 relative) covers rounding into MxFp8P from either DEST width.
@@ -1382,12 +1144,7 @@ TEST_F(LLKMeshDeviceFixture, TensixTileCopyReconfigExplicitSplitDstAcc) {
                             .block_copy = block_copy,
                             .dst_full_sync_en = dst_full_sync_en};
                         for (auto& device : this->devices_) {
-                            if (this->arch_ == ARCH::QUASAR) {
-                                ASSERT_TRUE(
-                                    unit_tests::compute::reconfig::single_core_reconfig_quasar(device, test_config));
-                            } else {
-                                ASSERT_TRUE(unit_tests::compute::reconfig::single_core_reconfig(device, test_config));
-                            }
+                            ASSERT_TRUE(unit_tests::compute::reconfig::single_core_reconfig(device, test_config));
                         }
                     }
                 }
@@ -1400,17 +1157,11 @@ TEST_F(LLKMeshDeviceFixture, TensixTileCopyReconfigL1Acc) {
     for (bool l1_acc : {true, false}) {
         for (bool dst_full_sync_en : {true, false}) {
             log_info(LogTest, "L1 accumulation is {}, DstSyncFull = {}", l1_acc ? "on." : "off.", dst_full_sync_en);
+            // The kernel seeds the output entry itself before accumulating, so the golden is self-contained.
             unit_tests::compute::reconfig::ReconfigConfig test_config = {
-                .num_tiles = 1, .ublock_size_tiles = 1, .dst_full_sync_en = dst_full_sync_en};
+                .num_tiles = 1, .ublock_size_tiles = 1, .l1_acc = l1_acc, .dst_full_sync_en = dst_full_sync_en};
             for (auto& device : this->devices_) {
-                if (this->arch_ == ARCH::QUASAR) {
-                    // The WH/BH runner's L1-acc golden depends on L1 left over from a previous run, so l1_acc is
-                    // only set for the Quasar runner, which seeds the output entry itself.
-                    test_config.l1_acc = l1_acc;
-                    ASSERT_TRUE(unit_tests::compute::reconfig::single_core_reconfig_quasar(device, test_config));
-                } else {
-                    ASSERT_TRUE(unit_tests::compute::reconfig::single_core_reconfig(device, test_config));
-                }
+                ASSERT_TRUE(unit_tests::compute::reconfig::single_core_reconfig(device, test_config));
             }
         }
     }
@@ -1425,165 +1176,6 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixUnpackReconfigQuasarDfb) {
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixPackReconfigQuasarDfb) {
     for (auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::reconfig::single_core_pack_reconfig_quasar(device));
-    }
-}
-
-// ============================================================================
-// Conditional reconfig_data_format_srca/srcb(old, new) where old and new differ in BOTH data format and tile
-// geometry: the unpacker is configured for a Float16_b 32x32 CB (c_2), switched to a Float32 tiny-tile CB, and the
-// payload is passed through to c_16 (a copy of c_0 for srcA; zeros in c_0 plus the payload in c_1 for srcB, so the
-// reconfigured operand is the one carrying data). The reconfig must reprogram the face geometry as well as the
-// format, so the output equals the input. Inputs are bf16-representable so the Tf32 source path carries them exactly.
-// ============================================================================
-namespace unit_tests::compute::reconfig {
-
-enum class ReconfiguredSrc : std::uint8_t { A, B };
-
-// The CB the unpacker starts configured for (c_2, never pushed) and the CB that carries the payload. A null tile
-// is the full 32x32 tile.
-struct ReconfigOperands {
-    tt::DataFormat startup_format;
-    const Tile* startup_tile;
-    tt::DataFormat payload_format;
-    const Tile* payload_tile;
-};
-
-std::vector<std::uint32_t> run_reconfig_format_and_geometry(
-    distributed::MeshDevice& mesh_device,
-    ReconfiguredSrc src,
-    const ReconfigOperands& ops,
-    const std::vector<std::uint32_t>& src_vec,
-    std::uint32_t num_tiles) {
-    static constexpr std::uint32_t k_dram_bank_id = 0;
-    Program program = CreateProgram(mesh_device);
-    CoreCoord core = {0, 0};
-
-    auto tile_bytes = [](tt::DataFormat fmt, const Tile* t) {
-        return t != nullptr ? t->get_tile_size(fmt) : tt::tile_size(fmt);
-    };
-    const std::uint32_t payload_tile_size = tile_bytes(ops.payload_format, ops.payload_tile);
-    const std::uint32_t startup_tile_size = tile_bytes(ops.startup_format, ops.startup_tile);
-    const std::uint32_t buffer_size = num_tiles * payload_tile_size;
-
-    auto make_dram_buffer = [&]() {
-        return distributed::MeshBuffer::create(
-            distributed::ReplicatedBufferConfig{.size = buffer_size},
-            {.page_size = buffer_size, .buffer_type = BufferType::DRAM},
-            &mesh_device);
-    };
-    auto add_cb = [&](tt::CBIndex cb, tt::DataFormat fmt, std::uint32_t page_size, const Tile* cb_tile) {
-        CircularBufferConfig config = CircularBufferConfig(page_size, {{cb, fmt}}).set_page_size(cb, page_size);
-        if (cb_tile != nullptr) {
-            config.set_tile_dims(cb, *cb_tile);
-        }
-        CreateCircularBuffer(program, core, config);
-    };
-
-    const bool srcb = src == ReconfiguredSrc::B;
-    auto src_buffer = make_dram_buffer();
-    auto dst_buffer = make_dram_buffer();
-    std::shared_ptr<distributed::MeshBuffer> zeros_buffer;
-
-    add_cb(tt::CBIndex::c_0, ops.payload_format, payload_tile_size, ops.payload_tile);
-    if (srcb) {
-        zeros_buffer = make_dram_buffer();
-        add_cb(tt::CBIndex::c_1, ops.payload_format, payload_tile_size, ops.payload_tile);
-    }
-    // Only configures the unpacker before the reconfig; never pushed.
-    add_cb(tt::CBIndex::c_2, ops.startup_format, startup_tile_size, ops.startup_tile);
-    add_cb(tt::CBIndex::c_16, ops.payload_format, payload_tile_size, ops.payload_tile);
-
-    auto reader = CreateKernel(
-        program,
-        srcb ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp"
-             : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    auto writer = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    std::map<std::string, std::string> defines;
-    if (srcb) {
-        defines["RECONFIG_SRCB"] = "1";
-    }
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/reconfig_format_and_geometry.cpp",
-        core,
-        ComputeConfig{.fp32_dest_acc_en = true, .compile_args = {num_tiles}, .defines = defines});
-
-    auto& cq = mesh_device.mesh_command_queue(0);
-    distributed::EnqueueWriteMeshBuffer(cq, src_buffer, src_vec, /*blocking=*/true);
-    if (srcb) {
-        distributed::EnqueueWriteMeshBuffer(
-            cq, zeros_buffer, std::vector<std::uint32_t>(src_vec.size(), 0), /*blocking=*/true);
-        SetRuntimeArgs(
-            program,
-            reader,
-            core,
-            {zeros_buffer->address(), k_dram_bank_id, src_buffer->address(), k_dram_bank_id, num_tiles});
-    } else {
-        SetRuntimeArgs(program, reader, core, {src_buffer->address(), k_dram_bank_id, num_tiles});
-    }
-    SetRuntimeArgs(program, writer, core, {dst_buffer->address(), k_dram_bank_id, num_tiles});
-    LaunchProgram(mesh_device, std::move(program));
-
-    std::vector<std::uint32_t> result_vec;
-    distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_buffer, /*blocking=*/true);
-    return result_vec;
-}
-
-}  // namespace unit_tests::compute::reconfig
-
-TEST_F(LLKMeshDeviceFixture, TensixReconfigFormatAndGeometry) {
-    using unit_tests::compute::reconfig::ReconfigOperands;
-    using unit_tests::compute::reconfig::ReconfiguredSrc;
-    if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "the Quasar binary unpack init supports full 32x32 tiles only, so the srcB variant cannot run";
-    }
-    constexpr std::uint32_t num_tiles = 4;
-    constexpr std::uint32_t seed = 42;
-    constexpr float value_range = 10.0f;
-    constexpr std::uint32_t k_bf16_representable_mask = 0xFFFF0000u;
-    auto run_both = [&](const ReconfigOperands& ops, const std::vector<std::uint32_t>& src_vec, const char* label) {
-        for (const auto src : {ReconfiguredSrc::A, ReconfiguredSrc::B}) {
-            for (auto& device : this->devices_) {
-                auto result = unit_tests::compute::reconfig::run_reconfig_format_and_geometry(
-                    *device, src, ops, src_vec, num_tiles);
-                EXPECT_EQ(src_vec, result) << "src" << (src == ReconfiguredSrc::A ? "A" : "B") << ", " << label;
-            }
-        }
-    };
-    // Full Float16_b 32x32 -> tiny Float32. 8x32 changes the face size: without the geometry reprogramming both
-    // 8x32 cases come out wrong, since the payload rides on the reconfigured operand, and an LLK-assert build stops
-    // at the unpack-config check. 16x32 changes only the face count and passes either way; both 16x32 cases are
-    // controls.
-    for (const auto& shape : {std::array<std::uint32_t, 2>{16, 32}, std::array<std::uint32_t, 2>{8, 32}}) {
-        const Tile tile(shape);
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> dist(-value_range, value_range);
-        std::vector<std::uint32_t> src_vec(num_tiles * tile.get_tile_hw());
-        for (auto& word : src_vec) {
-            word = std::bit_cast<std::uint32_t>(dist(rng)) & k_bf16_representable_mask;
-        }
-        const std::string label = "full -> tiny " + std::to_string(shape[0]) + "x" + std::to_string(shape[1]);
-        run_both({tt::DataFormat::Float16_b, nullptr, tt::DataFormat::Float32, &tile}, src_vec, label.c_str());
-    }
-    // Tiny Float32 8x32 -> full Float16_b 32x32: the direction a matmul reload takes when it switches srcA from
-    // a tiny partials CB back to a full-tile input. Two bf16 datums per word.
-    {
-        const Tile tiny({8, 32});
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> dist(-value_range, value_range);
-        std::vector<std::uint32_t> src_vec(num_tiles * tt::constants::TILE_HW / 2);
-        for (auto& word : src_vec) {
-            const std::uint32_t lo = std::bit_cast<std::uint32_t>(dist(rng)) >> 16;
-            const std::uint32_t hi = std::bit_cast<std::uint32_t>(dist(rng)) >> 16;
-            word = (hi << 16) | lo;
-        }
-        run_both({tt::DataFormat::Float32, &tiny, tt::DataFormat::Float16_b, nullptr}, src_vec, "tiny 8x32 -> full");
     }
 }
 

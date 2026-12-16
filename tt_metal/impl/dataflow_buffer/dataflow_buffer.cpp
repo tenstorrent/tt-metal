@@ -17,6 +17,8 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_impl.hpp"
+#include "distributed/mesh_device_impl.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/utils/math.hpp>
@@ -3087,7 +3089,8 @@ void ProgramImpl::invalidate_dataflow_buffer_allocation() {
 }
 
 // Same as allocate_circular_buffers
-void ProgramImpl::allocate_dataflow_buffers(const IDevice* device) {
+template <ProgramL1Owner Owner>
+void ProgramImpl::allocate_dataflow_buffers(const Owner* owner) {
     if (not this->local_dataflow_buffer_allocation_needed_) {
         return;
     }
@@ -3108,7 +3111,7 @@ void ProgramImpl::allocate_dataflow_buffers(const IDevice* device) {
                 this->dfb_allocation_metadata_,
                 dfb->allocation_core_ranges(),
                 dfb->total_size(),
-                device->allocator()->get_alignment(BufferType::DRAM));
+                owner->allocator()->get_alignment(BufferType::DRAM));
             alloc_addr = static_cast<uint32_t>(computed_addr);
         }
         dfb->set_configured_address(alloc_addr);
@@ -3123,10 +3126,11 @@ void ProgramImpl::allocate_dataflow_buffers(const IDevice* device) {
 }
 
 // Same as validate_circular_buffer_region
-void ProgramImpl::validate_dataflow_buffer_region(const IDevice* device) {
+template <ProgramL1Owner Owner>
+void ProgramImpl::validate_dataflow_buffer_region(const Owner* owner) {
     std::optional<DeviceAddr> lowest_address =
-        device->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(device));
-    uint32_t max_l1_size = device->l1_size_per_core();
+        owner->lowest_occupied_compute_l1_address(this->determine_sub_device_ids(owner));
+    uint32_t max_l1_size = owner->l1_size_per_core();
 
     for (const auto& dfb_allocator : this->dfb_allocation_metadata_.regions) {
         if (dfb_allocator.l1_regions.empty()) {
@@ -3330,5 +3334,11 @@ void ProgramImpl::set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, J
         }
     }
 }
+
+template void ProgramImpl::allocate_dataflow_buffers<Device>(const Device*);
+template void ProgramImpl::allocate_dataflow_buffers<distributed::MeshDeviceImpl>(const distributed::MeshDeviceImpl*);
+template void ProgramImpl::validate_dataflow_buffer_region<Device>(const Device*);
+template void ProgramImpl::validate_dataflow_buffer_region<distributed::MeshDeviceImpl>(
+    const distributed::MeshDeviceImpl*);
 
 }  // namespace tt::tt_metal::detail

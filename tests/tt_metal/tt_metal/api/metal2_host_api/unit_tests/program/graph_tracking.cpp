@@ -49,7 +49,7 @@ public:
         uint64_t /*addr*/,
         uint64_t size,
         bool /*is_globally_allocated*/,
-        const IDevice* /*device*/) override {
+        const distributed::MeshDevice& /*mesh_device*/) override {
         cb_sizes.push_back(size);
     }
 
@@ -58,12 +58,15 @@ public:
         uint64_t /*addr*/,
         uint64_t size,
         bool borrows_memory,
-        const IDevice* /*device*/) override {
+        const distributed::MeshDevice& /*mesh_device*/) override {
         dfb_allocations.push_back(DfbAllocation{.size = size, .borrows_memory = borrows_memory});
     }
 
     void track_allocate_scratchpad(
-        const CoreRangeSet& /*core_range_set*/, uint64_t /*addr*/, uint64_t size, const IDevice* /*device*/) override {
+        const CoreRangeSet& /*core_range_set*/,
+        uint64_t /*addr*/,
+        uint64_t size,
+        const distributed::MeshDevice& /*mesh_device*/) override {
         scratchpad_sizes.push_back(size);
     }
 

@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// Programmatic mock-mode configuration (internal). Enables running TT-Metal without physical
+// hardware: configure mock mode before device creation, then use MeshDevice::create() normally.
+// MetalContext reads the registered config via get_mock_cluster_desc().
+
+#include <tt-umd/types/arch.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace tt::tt_metal::experimental {
+
+// arch: Target architecture (WORMHOLE_B0, BLACKHOLE or QUASAR)
+// num_chips: Number of chips to simulate (1, 2, 4, 8, 32, etc.)
+void configure_mock_mode(tt::ARCH arch, uint32_t num_chips = 1);
+
+// Auto-detect architecture from hardware and configure mock mode
+// Only works on machines with TT hardware present
+void configure_mock_mode_from_hw();
+
+// Disable mock mode (return to hardware mode)
+void disable_mock_mode();
+
+// Check if mock mode has been registered via API
+bool is_mock_mode_registered();
+
+// Get the cluster descriptor filename for the registered mock config
+// Returns nullopt if mock mode is not registered
+// Returns just the filename (e.g., "blackhole_P150.yaml"), caller prepends base path
+std::optional<std::string> get_mock_cluster_desc();
+
+// Get the cluster descriptor filename for a specific (arch, num_chips) pair.
+// Throws std::runtime_error if the configuration is not supported.
+//
+// To construct a MetalEnv for a mock cluster without going through the global configure_mock_mode()
+// flag, pass the descriptor filename, e.g.:
+//
+//     MetalEnv mock_env({.mock_cluster_desc_path =
+//         experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1)});
+//
+// Supported configurations (see implementation for the authoritative list):
+//   WORMHOLE_B0: 1, 2, 4, 8, 32
+//   BLACKHOLE:   1, 2, 4, 8, 32
+//   QUASAR:      1
+std::string get_mock_cluster_desc_name(tt::ARCH arch, uint32_t num_chips);
+
+}  // namespace tt::tt_metal::experimental

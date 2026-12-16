@@ -21,6 +21,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -261,7 +262,7 @@ TEST_F(ProgramRunArgsTestGen1, CPU_SRAMArenaScratchpadPreservedDuringReallocatio
     Program program(*mesh_device_, BorrowedScratchpadSpec(true));
     program.set_program_run_args(AllocationArgs(arena));
     program.impl().invalidate_dataflow_buffer_allocation();
-    program.impl().compile_and_allocate(mesh_device_.get(), false);
+    program.impl().compile_and_allocate(&mesh_device_->impl(), false);
     EXPECT_THAT(ScratchpadAddresses(program, "writer"), ::testing::Each(BorrowedAddress(arena)));
     EXPECT_THAT(ScratchpadAddresses(program, "reader"), ::testing::Each(BorrowedAddress(arena)));
 }

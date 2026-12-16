@@ -17,7 +17,9 @@ Description:
     Output:
       - One row per unique **Op Id** currently observed on at least one inspected core
         (Op Id == dispatcher host_assigned_id).
-      - Includes current Op Id/Name/Params, previous Op (Prev Op Id/Name/Params), and device/core coverage:
+      - Includes current Op Id/Name/Params, previous Op (Prev Op Id/Name/Params), and device/core coverage.
+        Op/Prev Op Name and Params show "<removed>": the runtime no longer records them (Prev Op columns show
+        "N/A" when there is no previous op).
           - Device Cnt / Core Cnt: total unique devices/cores running this Op Id
           - Devices / Cores: enumerated lists (may be truncated with "..." for readability)
           - CT Args / Common RT Args: one line per kernel the op runs, with its compile-time args and
@@ -30,7 +32,7 @@ Description:
       on the triage CLI to surface DONE cores in every consumer).
 
     Data sources:
-      - `operation_provider` (per-core dispatcher data + Inspector runtime map).
+      - `operation_provider` (per-core dispatcher data).
 
 Owner:
     onenezicTT
@@ -39,7 +41,6 @@ Owner:
 from dataclasses import dataclass
 
 from kernel_args_provider import run as get_kernel_args_provider, KernelArgsProvider, kernel_args_serializer
-from operation_param_parser import ParameterParser
 from operation_provider import (
     run as get_operation_provider,
     RunningOperationAggregation,
@@ -100,28 +101,13 @@ def _to_summary(
         else unique_cores[:MAX_CORES_DISPLAYED] + ["..."]
     )
 
-    operation_params_display = (
-        ParameterParser.format_multiline(agg.operation_parameters) if agg.operation_parameters else "N/A"
-    )
-    prev_operation_params_display = (
-        ParameterParser.format_multiline(agg.previous_operation_parameters)
-        if agg.previous_operation_parameters
-        else "N/A"
-    )
-
-    # Flag replayed ops inline with the name so the table makes it
-    # obvious which dispatches are coming from trace replay.
-    display_name = agg.operation_name or "N/A"
-    if agg.operation_name and agg.trace_id is not None:
-        display_name = f"{display_name} (trace id: {agg.trace_id})"
-
     return RunningOperationSummary(
         host_assigned_id=agg.host_assigned_id,
-        operation_name=display_name,
-        operation_parameters=operation_params_display,
+        operation_name=agg.operation_name or "N/A",
+        operation_parameters=agg.operation_parameters or "N/A",
         previous_host_assigned_id=agg.previous_host_assigned_id,
         previous_operation_name=agg.previous_operation_name or "N/A",
-        previous_operation_parameters=prev_operation_params_display,
+        previous_operation_parameters=agg.previous_operation_parameters or "N/A",
         device_count=len(agg.device_labels),
         core_count=len(agg.core_locations),
         devices=devices,

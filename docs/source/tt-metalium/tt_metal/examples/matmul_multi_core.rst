@@ -12,7 +12,7 @@ changes to:
 - Set up each core to process a subset of the tiles.
 - What changes (and what doesn't change) in the API usage to achieve this.
 
-It is important to note that this example builds on top of the previous single core matmul example, so it is recommended to understand the single core matmul example first. The single core matmul example is available under the ``tt_metal/programming_examples/matmul_single_core/`` directory.
+It is important to note that this example builds on top of the previous single core matmul example, so it is recommended to understand the single core matmul example first. The single core matmul example is available under the ``tt_metal/programming_examples/matmul/matmul_single_core/`` directory.
 
 The full source code for this example is available under the ``tt_metal/programming_examples/matmul/matmul_multi_core/`` directory.
 
@@ -105,7 +105,7 @@ Tenstorrent's AI processors support multiple parallelization strategies. The gri
 
 .. note::
 
-    The SPMD strategy is a standard approach in parallel computing and works well for many workloads. However, for matrix multiplication, the most efficient method on Tenstorrent's AI processors is to use a systolic array pattern, and use a subset of cores to read in and reuse the read data. This example does not cover that approach. See :ref:`MatMul_Multi_Core_example` for further optimizations, at the cost of genericity. SPMD remains a flexible and general-purpose strategy, making it suitable for a variety of tasks in Metalium.
+    The SPMD strategy is a standard approach in parallel computing and works well for many workloads. However, for matrix multiplication, the most efficient method on Tenstorrent's AI processors is to use a systolic array pattern, and use a subset of cores to read in and reuse the read data. This example does not cover that approach. SPMD remains a flexible and general-purpose strategy, making it suitable for a variety of tasks in Metalium.
 
 For a matrix of size ``288 x 288`` (9 tiles along each dimension, with each tile being 32x32), and 11 cores available, the work is divided as evenly as possible. In the example case, 10 cores are assigned 8 output tiles each, and the 11th core processes the remaining tile. The diagram below shows how the output tiles are distributed among the cores. Each color corresponds to a different core, and each tile is handled by only one core:
 
@@ -466,8 +466,6 @@ This concludes the multi-core matmul example and the basic usage of the Metalium
 * Set runtime arguments for each core to specify how many tiles to process and the starting tile index
 * Adjust the kernels to process only the assigned number of tiles and use the starting tile index for reading/writing data
 * Create kernels on the cores that will be used in the operation and handle edge cases like uneven work distribution or fewer cores than work
-
-Explore :ref:`MatMul_Multi_Core_example` for further optimizations, including data reuse and data multicast to truly harness the power of the Tenstorrent architecture.
 
 References
 ----------

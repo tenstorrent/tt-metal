@@ -84,9 +84,7 @@ target_sources(
         benchmark_thread_pool.cpp
         benchmark_mesh_fan_out.cpp
         benchmark_mesh_per_device_runtime_args.cpp
-        benchmark_mesh_workload.cpp
         benchmark_distributed_host_buffer.cpp
-        benchmark_hd_sockets.cpp
         benchmark_command_list.cpp
         hd_socket_test_utils.cpp
 )
@@ -119,10 +117,7 @@ set_target_properties(
 # argv, which is why none of them can be a source in distributed_benchmarks.
 # name | source | needs MPI | needs hd_socket_test_utils.cpp
 set(LEG_BENCHMARKS
-    "d2h_leg_benchmark|benchmark_d2h_leg.cpp|OFF|ON"
-    "h2d_leg_benchmark|benchmark_h2d_leg.cpp|OFF|ON"
     "h2h_leg_benchmark|benchmark_h2h_leg.cpp|ON|OFF"
-    "d2h2h2d_leg_benchmark|benchmark_d2h2h2d_leg.cpp|ON|ON"
 )
 
 foreach(spec IN LISTS LEG_BENCHMARKS)
@@ -181,54 +176,4 @@ foreach(spec IN LISTS LEG_BENCHMARKS)
     )
 endforeach()
 
-add_executable(multiproc_loopback_test)
-target_sources(multiproc_loopback_test PRIVATE test_multiproc_loopback.cpp)
-
-target_link_libraries(
-    multiproc_loopback_test
-    PRIVATE
-        tt_metal
-        test_common_libs
-)
-
-target_include_directories(
-    multiproc_loopback_test
-    PRIVATE
-        "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
-        ${PROJECT_SOURCE_DIR}/tests
-)
-
-set_target_properties(
-    multiproc_loopback_test
-    PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY
-            ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
-)
-
 add_subdirectory(multiprocess)
-
-# Multi-rank LayerCompletionRouter test (`mpirun -n 4`, host-only). Keeps its own main so the context sees argv.
-if(TARGET OpenMPI::MPI)
-    add_executable(layer_completion_router_mpi_test test_layer_completion_router_mpi.cpp)
-    target_precompile_headers(layer_completion_router_mpi_test REUSE_FROM metal_test_pch)
-    target_link_libraries(
-        layer_completion_router_mpi_test
-        PRIVATE
-            tt_metal
-            test_common_libs
-            OpenMPI::MPI
-    )
-    target_include_directories(
-        layer_completion_router_mpi_test
-        PRIVATE
-            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
-            ${PROJECT_SOURCE_DIR}/tests
-            ${PROJECT_SOURCE_DIR}
-    )
-    set_target_properties(
-        layer_completion_router_mpi_test
-        PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY
-                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
-    )
-endif()

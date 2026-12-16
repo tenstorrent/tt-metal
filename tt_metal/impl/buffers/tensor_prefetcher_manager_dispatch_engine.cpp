@@ -38,6 +38,7 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 namespace tt::tt_metal::distributed {
 
@@ -90,7 +91,7 @@ void TensorPrefetcherManager::start_on_dispatch_engine() {
     signal_slots_l1_addr_ = fifo_region_base_ + fifo::signal_slot_offset(0);
     signal_slot_stride_ = fifo::kLineBytes;
     const std::vector<std::byte> zero_slots(kNumSignalSlots * signal_slot_stride_, std::byte{0});
-    for (IDevice* device : devices_) {
+    for (Device* device : devices_) {
         write_dram_sender_l1(*mesh_device_, device, sender_logical_cores_.front(), signal_slots_l1_addr_, zero_slots);
         mesh_device_->impl().metal_env().get_cluster().l1_barrier(device->id());
     }
@@ -199,7 +200,7 @@ void TensorPrefetcherManager::wait_for_fifo_retired(uint32_t d, uint32_t target)
 }
 
 void TensorPrefetcherManager::write_fifo_slot(uint32_t d, std::span<const uint8_t> slot) {
-    IDevice* device = devices_[d];
+    Device* device = devices_[d];
     DeviceFifo& device_fifo = fifos_[d];
     auto& cluster = mesh_device_->impl().metal_env().get_cluster();
     // A slot is free once every kernel has retired it; they may still be pushing to receivers that

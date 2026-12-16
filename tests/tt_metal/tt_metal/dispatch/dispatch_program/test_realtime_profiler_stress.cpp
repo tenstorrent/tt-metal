@@ -14,6 +14,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <cmath>
 #include <cstdint>
 #include <thread>
@@ -27,13 +28,12 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/experimental/realtime_profiler.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "impl/dispatch/data_collection.hpp"
 
 #include "common/tt_backend_api_types.hpp"
 #include "tt_metal/common/env_lib.hpp"
@@ -44,11 +44,11 @@
 namespace tt::tt_metal {
 namespace {
 
-using tt::tt_metal::experimental::IsProgramRealtimeProfilerActive;
-using tt::tt_metal::experimental::ProgramRealtimeProfilerCallbackHandle;
-using tt::tt_metal::experimental::ProgramRealtimeRecordBatch;
-using tt::tt_metal::experimental::RegisterProgramRealtimeProfilerCallback;
-using tt::tt_metal::experimental::UnregisterProgramRealtimeProfilerCallback;
+using tt::IsProgramRealtimeProfilerActive;
+using tt::ProgramRealtimeProfilerCallbackHandle;
+using tt::ProgramRealtimeRecordBatch;
+using tt::RegisterProgramRealtimeProfilerCallback;
+using tt::UnregisterProgramRealtimeProfilerCallback;
 
 // Programs per trace: enough back-to-back launches for dispatch_s to reach its peak record rate. Replays run
 // back to back, so the load is sustained well beyond one trace.
@@ -102,26 +102,50 @@ constexpr uint64_t kStartupRaceSlackCycles = 100'000;
 // (rate ≈ 0.025%); 1% gives ~40x headroom over the observed baseline.
 constexpr double kMaxBadTimestampFraction = 0.01;
 
-distributed::MeshWorkload build_blank_kernel_workload(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-    Program program = CreateProgram(*mesh_device);
+// The same work on BRISC, NCRISC and the TRISCs of every node in `nodes`.
+Program make_three_risc_program(
+    distributed::MeshDevice& mesh_device,
+    const decltype(KernelSpec::source)& dm_source,
+    const decltype(KernelSpec::source)& compute_source,
+    const Nodes& nodes) {
+    auto dm_kernel = [&](const char* name, DataMovementProcessor processor, NOC noc) {
+        return KernelSpec{
+            .unique_id = KernelSpecName{name},
+            .source = dm_source,
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}},
+        };
+    };
+    const ProgramSpec spec{
+        .name = "realtime_profiler",
+        .kernels =
+            {dm_kernel("brisc", DataMovementProcessor::RISCV_0, NOC::NOC_0),
+             dm_kernel("ncrisc", DataMovementProcessor::RISCV_1, NOC::NOC_1),
+             KernelSpec{
+                 .unique_id = KernelSpecName{"trisc"},
+                 .source = compute_source,
+                 .hw_config = ComputeHardwareConfig{}}},
+        .work_units = {WorkUnitSpec{
+            .name = "all",
+            .kernels = {KernelSpecName{"brisc"}, KernelSpecName{"ncrisc"}, KernelSpecName{"trisc"}},
+            .target_nodes = nodes}},
+    };
+    return Program(mesh_device, spec);
+}
 
+distributed::MeshWorkload build_blank_kernel_workload(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     // Blank kernels on BRISC + NCRISC + TRISC on a single core. Single-core
     // minimizes dispatch payload (one launch_msg per RISC, one core's worth
     // of kernel-config state) so the dispatch_s -> RT-profiler mailbox
     // pulse rate is dominated by trace cmd consumption, not program
     // launch overhead.
     const CoreCoord stress_core{0, 0};
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        stress_core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        stress_core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", stress_core, ComputeConfig{});
+    Program program = make_three_risc_program(
+        *mesh_device,
+        std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp"),
+        std::filesystem::path("tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp"),
+        stress_core);
 
     program.set_runtime_id(static_cast<uint64_t>(kStressRuntimeId));
 
@@ -152,7 +176,7 @@ TEST(RealtimeProfilerStress, PeakLoadPreservesRecords) {
     // chip, kernels nullified, no valid RT core, worker_l1_size shrunk
     // below the ring size, ...) leaves RT profiler off; the test has
     // nothing to assert in that case so it skips cleanly.
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -312,7 +336,7 @@ TEST(RealtimeProfilerStress, DispatchStallIsReportedAndLossless) {
 
     auto mesh_device = open_full_mesh();
     ASSERT_NE(mesh_device, nullptr);
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -406,7 +430,7 @@ TEST(RealtimeProfilerStress, ConsumerDropAccountingUnderLoad) {
 
     auto mesh_device = open_full_mesh();
     ASSERT_NE(mesh_device, nullptr);
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }

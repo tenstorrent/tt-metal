@@ -20,13 +20,13 @@
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include "tt_metal/impl/device/mock_device.hpp"
 
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
+#include "impl/program/dispatch.hpp"
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/prefetcher_pipe_test_helpers.hpp"
-#include "tests/tt_metal/tt_metal/api/prefetcher_pipe_test_utils.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -54,6 +54,15 @@ using test_helpers::pipe_sender_node;
 using test_helpers::PipeSpaceOwner;
 using test_helpers::PrefetcherPipeSpecTestQuasar;
 using test_helpers::relay_dfb_name;
+// Every node of `cores` carries the same pipe slot entries, which dispatch writes as one multicast rectangle.
+void ExpectOneMulticastRectangle(const Program& program, const CoreRange& cores) {
+    const auto groups =
+        program_dispatch::partition_cores_by_prefetcher_pipe_payload(program.impl(), CoreRangeSet(cores));
+    ASSERT_EQ(groups.size(), 1u);
+    EXPECT_EQ(groups[0].cores.ranges().size(), 1u);
+    EXPECT_EQ(groups[0].cores.num_cores(), CoreRangeSet(cores).num_cores());
+}
+
 ProgramRunArgs PipeArgs(std::vector<std::pair<PrefetcherPipeParamName, PrefetcherPipe*>> pipes) {
     ProgramRunArgs params;
     for (auto& [name, pipe] : pipes) {
@@ -319,7 +328,7 @@ TEST_F(PrefetcherPipeSpecTestQuasar, CPU_ReceiverKernelExtraNodesGetTheReceivers
         EXPECT_EQ(extra->entry_size, receiver->entry_size);
         EXPECT_EQ(extra->relay_dfb_id, receiver->relay_dfb_id);
     }
-    prefetcher_pipe_test::expect_one_multicast_rectangle(program, receiver_kernel_cores);
+    ExpectOneMulticastRectangle(program, receiver_kernel_cores);
 }
 
 TEST_F(PrefetcherPipeSpecTestQuasar, CPU_SenderKernelExtraNodeGetsTheSendersEntry) {
@@ -340,7 +349,7 @@ TEST_F(PrefetcherPipeSpecTestQuasar, CPU_SenderKernelExtraNodeGetsTheSendersEntr
     ASSERT_NE(extra, nullptr);
     EXPECT_EQ(extra->pipe_identity, pipe.identity());
     EXPECT_EQ(extra->config_page_addr, sender->config_page_addr);
-    prefetcher_pipe_test::expect_one_multicast_rectangle(program, sender_kernel_cores);
+    ExpectOneMulticastRectangle(program, sender_kernel_cores);
 }
 
 TEST_F(PrefetcherPipeSpecTestQuasar, CPU_ReceiverKernelExtraNodeOnPipeSenderFails) {

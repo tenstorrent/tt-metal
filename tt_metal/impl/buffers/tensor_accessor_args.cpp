@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "impl/buffers/tensor_accessor_args.hpp"
 
 #include <limits>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
 #include <tt-metalium/vocabulary/node_coord.hpp>
+#include "impl/buffers/buffer_impl.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -76,7 +78,7 @@ void append_sharded_args(
     }
 
     if (add_bank_coords) {
-        auto* device = buffer.device();
+        auto* device = buffer.impl().device();
         auto bank_type = buffer.core_type();
         // Each coordinate is packed into 8 bits; a larger one would be silently truncated to another bank's coordinate.
         auto check_coord = [](const NodeCoord& coord) {
@@ -159,14 +161,6 @@ TensorAccessorArgs::TensorAccessorArgs(
     buffer_(tensor ? tensor->mesh_buffer().get_reference_buffer() : nullptr), args_config_(args_config) {
     update_args_config();
 }
-
-TensorAccessorArgs TensorAccessorArgs::create_dram_interleaved() {
-    TensorAccessorArgs args;
-    args.args_config_ = tensor_accessor::ArgConfig::IsDram;
-    return args;
-}
-
-TensorAccessorArgs TensorAccessorArgs::create_l1_interleaved() { return TensorAccessorArgs(); }
 
 void TensorAccessorArgs::update_args_config() {
     if (!buffer_) {

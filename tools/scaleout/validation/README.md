@@ -12,7 +12,7 @@ Additionally, the user can choose to send point to point traffic across all disc
 
 For multi-node validation, this tool relies on **MPI** as the distributed process launcher. In these cases, wrap your validation call with **`mpirun`** and pass the appropriate **hostfile** (or equivalent host list). That pattern applies directly to `./build/tools/scaleout/run_cluster_validation`.
 
-For **TT-Metal / TTNN** workloads that need **rank bindings** and a **Mesh Graph Descriptor** (for example SuperPod fabric tests), use **`tt-run`** instead of hand-rolling `mpirun` arguments when possible. `tt-run` can **auto-generate** rank bindings and rankfiles from an MGD plus `--hosts` (see [tt-run README](../../../ttnn/ttnn/distributed/README_ttrun.md)); you can still use **legacy** mode with an explicit `--rank-binding` and rankfile when you need full control.
+For **TT-Metal / TTNN** workloads that need **rank bindings** and a **Mesh Graph Descriptor** (for example SuperPod fabric tests), use **`tt-run`** instead of hand-rolling `mpirun` arguments when possible. `tt-run` can **auto-generate** rank bindings and rankfiles from an MGD plus `--hosts` (see [tt-run README](../../tt_run/README.md)); you can still use **legacy** mode with an explicit `--rank-binding` and rankfile when you need full control.
 
 ## Usage
 
@@ -79,7 +79,7 @@ hostname3 slots=1
 
 ### `tt-run` for TT stack tests (fabric, multi-mesh, etc.)
 
-For binaries that consume **rank bindings** and an **MGD** (see [SuperPod and Multi-Mesh Fabric Testing](#superpod-and-multi-mesh-fabric-testing) below), prefer **`tt-run`**. See the full launcher guide: [ttnn/ttnn/distributed/README_ttrun.md](../../../ttnn/ttnn/distributed/README_ttrun.md) (**auto allocation** vs **legacy** mode, `generated/ttrun/` cache, `--force-rediscovery`, mock clusters).
+For binaries that consume **rank bindings** and an **MGD** (see [SuperPod and Multi-Mesh Fabric Testing](#superpod-and-multi-mesh-fabric-testing) below), prefer **`tt-run`**. See the full launcher guide: [tools/tt_run/README.md](../../tt_run/README.md) (**auto allocation** vs **legacy** mode, `generated/ttrun/` cache, `--force-rediscovery`, mock clusters).
 
 ## Generated Output Files
 
@@ -281,7 +281,7 @@ Fabric tests use rank bindings to map MPI ranks to [mesh_id, mesh_host_rank]. Th
 
 When building rank bindings manually, you effectively stamp out the config for a single pod multiple times.
 
-**Auto allocation (recommended for many deployments):** With **`tt-run --mesh-graph-descriptor <mgd> --hosts <comma-separated-hosts>`**, Phase 1 runs `generate_rank_bindings` (or uses a cache hit under `generated/ttrun/<cache_id>/`) and writes **`rank_bindings.yaml`**, **`rankfile`**, and **`hostfile`** there. You do not need to author a rankfile by hand unless you switch to **legacy** mode or edit the generated files. Host order for MPI ranks follows **lexicographic sort** of the host multiset (see [README_ttrun.md](../../../ttnn/ttnn/distributed/README_ttrun.md)). If cached bindings are stale after a cluster change, use **`--force-rediscovery`**.
+**Auto allocation (recommended for many deployments):** With **`tt-run --mesh-graph-descriptor <mgd> --hosts <comma-separated-hosts>`**, Phase 1 runs `generate_rank_bindings` (or uses a cache hit under `generated/ttrun/<cache_id>/`) and writes **`rank_bindings.yaml`**, **`rankfile`**, and **`hostfile`** there. You do not need to author a rankfile by hand unless you switch to **legacy** mode or edit the generated files. Host order for MPI ranks follows **lexicographic sort** of the host multiset (see [README_ttrun.md](../../tt_run/README.md)). If cached bindings are stale after a cluster change, use **`--force-rediscovery`**.
 
 **Legacy / hand-crafted files:**
 
@@ -374,7 +374,7 @@ tt-run \
 
 After a successful **auto allocation** run, `tt-run` logs a **Phase 2–only** command using paths under `generated/ttrun/<cache_id>/` so you can re-run without Phase 1 when the cache still matches.
 
-For mock / single-machine 16-rank runs, use **`--mock-cluster-rank-binding`** with auto allocation (no `--hosts`); see [README_ttrun.md](../../../ttnn/ttnn/distributed/README_ttrun.md) and [tt-cluster-descriptors/README.md](../../../tt_metal/third_party/tt-cluster-descriptors/README.md).
+For mock / single-machine 16-rank runs, use **`--mock-cluster-rank-binding`** with auto allocation (no `--hosts`); see [README_ttrun.md](../../tt_run/README.md) and [tt-cluster-descriptors/README.md](../../../tt_metal/third_party/tt-cluster-descriptors/README.md).
 
 For rankfiles and generating cluster descriptors from multiple hosts, see [README_generate_cluster_descriptors.md](../../../scripts/scaleout/README_generate_cluster_descriptors.md).
 

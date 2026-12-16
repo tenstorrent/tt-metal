@@ -16,7 +16,7 @@
 // job executes on both N150 (WH) and P150b (BH). On configs where RT
 // profiler cannot be enabled (ETH dispatch, non-MMIO chip, kernels
 // nullified, IOMMU-off on BH, etc.) the test skips gracefully via
-// IsProgramRealtimeProfilerActive().
+// IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID).
 
 #include <chrono>
 #include <cstdint>
@@ -34,23 +34,22 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/experimental/realtime_profiler.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "impl/dispatch/data_collection.hpp"
 
 namespace tt::tt_metal {
 namespace {
 
-using tt::tt_metal::experimental::IsProgramRealtimeProfilerActive;
-using tt::tt_metal::experimental::ProgramRealtimeProfilerCallbackHandle;
-using tt::tt_metal::experimental::ProgramRealtimeRecord;
-using tt::tt_metal::experimental::ProgramRealtimeRecordBatch;
-using tt::tt_metal::experimental::RegisterProgramRealtimeProfilerCallback;
-using tt::tt_metal::experimental::UnregisterProgramRealtimeProfilerCallback;
+using tt::IsProgramRealtimeProfilerActive;
+using tt::ProgramRealtimeProfilerCallbackHandle;
+using tt::ProgramRealtimeRecord;
+using tt::ProgramRealtimeRecordBatch;
+using tt::RegisterProgramRealtimeProfilerCallback;
+using tt::UnregisterProgramRealtimeProfilerCallback;
 
 constexpr uint32_t kNumPrograms = 5;
 // Generous upper bound: the inlined NOP loop kernels below run ~40K
@@ -89,27 +88,46 @@ std::string make_sanity_kernel_source(uint32_t runtime_id) {
            "}\n";
 }
 
+// The same work on BRISC, NCRISC and the TRISCs of every node in `nodes`.
+Program make_three_risc_program(
+    distributed::MeshDevice& mesh_device,
+    const decltype(KernelSpec::source)& dm_source,
+    const decltype(KernelSpec::source)& compute_source,
+    const Nodes& nodes) {
+    auto dm_kernel = [&](const char* name, DataMovementProcessor processor, NOC noc) {
+        return KernelSpec{
+            .unique_id = KernelSpecName{name},
+            .source = dm_source,
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}},
+        };
+    };
+    const ProgramSpec spec{
+        .name = "realtime_profiler",
+        .kernels =
+            {dm_kernel("brisc", DataMovementProcessor::RISCV_0, NOC::NOC_0),
+             dm_kernel("ncrisc", DataMovementProcessor::RISCV_1, NOC::NOC_1),
+             KernelSpec{
+                 .unique_id = KernelSpecName{"trisc"},
+                 .source = compute_source,
+                 .hw_config = ComputeHardwareConfig{}}},
+        .work_units = {WorkUnitSpec{
+            .name = "all",
+            .kernels = {KernelSpecName{"brisc"}, KernelSpecName{"ncrisc"}, KernelSpecName{"trisc"}},
+            .target_nodes = nodes}},
+    };
+    return Program(mesh_device, spec);
+}
+
 // Runs a single compute program on all tensix cores on `mesh_device`,
 // tagged with `runtime_id`, so the RT profiler pipeline emits a record
 // carrying that runtime_id (records with runtime_id == 0 are filtered
 // out by the host-side receiver).
 void enqueue_sanity_program(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, uint32_t runtime_id, const CoreRange& all_cores) {
-    Program program = CreateProgram(*mesh_device);
-
-    const std::string kernel_src = make_sanity_kernel_source(runtime_id);
-
-    CreateKernelFromString(
-        program,
-        kernel_src,
-        all_cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    CreateKernelFromString(
-        program,
-        kernel_src,
-        all_cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    CreateKernelFromString(program, kernel_src, all_cores, ComputeConfig{});
+    const KernelSpec::SourceCode kernel_src{make_sanity_kernel_source(runtime_id)};
+    Program program = make_three_risc_program(*mesh_device, kernel_src, kernel_src, all_cores);
 
     program.set_runtime_id(static_cast<uint64_t>(runtime_id));
 
@@ -134,7 +152,7 @@ TEST(RealtimeProfilerSanity, FiveProgramsBackToBack) {
     // returns false the RT profiler was disabled for this dispatch config
     // (ETH dispatch, non-MMIO chip, kernels nullified, no valid RT core) —
     // treat that as a graceful skip rather than a failure.
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -214,7 +232,7 @@ TEST(RealtimeProfilerSanity, CloseDrainsRegisteredCallback) {
         kDeviceId, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, DispatchCoreConfig{DispatchCoreType::WORKER});
     ASSERT_NE(mesh_device, nullptr);
 
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -253,7 +271,7 @@ TEST(RealtimeProfilerSanity, ThrowingCallbackIsIsolated) {
         kDeviceId, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, DispatchCoreConfig{DispatchCoreType::WORKER});
     ASSERT_NE(mesh_device, nullptr);
 
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -300,7 +318,7 @@ TEST(RealtimeProfilerSanity, LastProgramRecordDeliveredOnFinish) {
         kDeviceId, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, DispatchCoreConfig{DispatchCoreType::WORKER});
     ASSERT_NE(mesh_device, nullptr);
 
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -352,7 +370,7 @@ TEST(RealtimeProfilerSanity, TraceReplayResolvesKernelSources) {
         kDeviceId, DEFAULT_L1_SMALL_SIZE, kTraceRegionSize, 1, DispatchCoreConfig{DispatchCoreType::WORKER});
     ASSERT_NE(mesh_device, nullptr);
 
-    if (!IsProgramRealtimeProfilerActive()) {
+    if (!IsProgramRealtimeProfilerActive(DEFAULT_CONTEXT_ID)) {
         mesh_device->close();
         GTEST_SKIP() << "Real-time profiler is not active on this dispatch config";
     }
@@ -366,19 +384,8 @@ TEST(RealtimeProfilerSanity, TraceReplayResolvesKernelSources) {
     CoreCoord compute_grid = mesh_device->compute_with_storage_grid_size();
     CoreRange all_cores(CoreCoord{0, 0}, CoreCoord{compute_grid.x - 1, compute_grid.y - 1});
 
-    const std::string kernel_src = make_sanity_kernel_source(kTraceRuntimeId);
-    Program program = CreateProgram(*mesh_device);
-    CreateKernelFromString(
-        program,
-        kernel_src,
-        all_cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    CreateKernelFromString(
-        program,
-        kernel_src,
-        all_cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    CreateKernelFromString(program, kernel_src, all_cores, ComputeConfig{});
+    const KernelSpec::SourceCode kernel_src{make_sanity_kernel_source(kTraceRuntimeId)};
+    Program program = make_three_risc_program(*mesh_device, kernel_src, kernel_src, all_cores);
     program.set_runtime_id(static_cast<uint64_t>(kWarmupRuntimeId));
 
     distributed::MeshWorkload workload;

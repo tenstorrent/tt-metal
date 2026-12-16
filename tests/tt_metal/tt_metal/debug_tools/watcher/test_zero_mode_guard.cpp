@@ -23,7 +23,6 @@
 #include <thread>
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>

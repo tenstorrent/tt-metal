@@ -6,7 +6,7 @@
 #include <fmt/base.h>
 #include <cstddef>
 #include <cstdint>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "tt_metal/distributed/mesh_event_impl.hpp"
 #include <memory>
 #include <vector>
@@ -15,7 +15,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "allocator/allocator.hpp"
 #include "command_queue_fixture.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "device/device_manager.hpp"
 #include "impl/dispatch/dispatch_settings.hpp"
 #include "impl/dispatch/host_cq.hpp"
@@ -237,8 +237,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEventsQueryBasic) {
     // Query a future event that hasn't completed and ensure it's not finished.
     auto future_event = std::make_shared<distributed::MeshEvent>(
         0xffff,
-        mesh_device.get(),
-        cq.id(),
+        cq,
         distributed::MeshCoordinateRange(distributed::MeshCoordinate(0, 0), distributed::MeshCoordinate(0, 0)));
     cq.enqueue_record_event();
     event_status = distributed::EventQuery(*future_event);

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "noc_nonblocking_api.h"
 #include "tt_metal/impl/dispatch/kernels/cq_common.hpp"
 
@@ -15,12 +16,12 @@
 // NOC_RET_ADDR_LO holds the low 32 bits of the destination and NOC_RET_ADDR_MID the high 32. If the loop reprograms
 // only LO, the two registers disagree once the address carries past 2^32.
 void kernel_main() {
-    const uint32_t dst_lo = get_compile_time_arg_val(0);
-    const uint32_t dst_hi = get_compile_time_arg_val(1);
-    const uint32_t pcie_xy_enc = get_compile_time_arg_val(2);
-    const uint32_t total_bytes = get_compile_time_arg_val(3);
-    const uint32_t result_l1_addr = get_compile_time_arg_val(4);
-    const uint32_t src_l1_addr = get_compile_time_arg_val(5);
+    const uint32_t dst_lo = get_arg(args::dst_lo);
+    const uint32_t dst_hi = get_arg(args::dst_hi);
+    const uint32_t pcie_xy_enc = get_arg(args::pcie_xy_enc);
+    const uint32_t total_bytes = get_arg(args::total_bytes);
+    const uint32_t result_l1_addr = get_arg(args::result_l1_addr);
+    const uint32_t src_l1_addr = get_arg(args::src_l1_addr);
 
     constexpr uint32_t cmd_buf = NCRISC_WR_CMD_BUF;
 

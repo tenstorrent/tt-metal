@@ -18,7 +18,6 @@ namespace tt::tt_metal {
 
 using DeviceAddr = std::uint64_t;
 
-class IDevice;
 class GlobalSemaphoreImpl;
 namespace distributed {
 class MeshCommandQueue;
@@ -73,7 +72,7 @@ public:
 
     ~GlobalSemaphore();
 
-    IDevice* device() const;
+    distributed::MeshDevice* device() const;
 
     DeviceAddr address() const;
 

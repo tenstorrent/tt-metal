@@ -15,7 +15,7 @@
 
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <common/TracyTTDeviceData.hpp>
-#include <tt-metalium/experimental/profiler.hpp>
+#include "impl/profiler/program_perf_types.hpp"
 #include "impl/threading/thread_pool.hpp"
 
 namespace tt::tt_metal {
@@ -78,7 +78,7 @@ struct AnalysisResultsConfig {
 
 struct AnalysisResults {
     AnalysisResultsConfig results_config;
-    std::unordered_map<experimental::ProgramExecutionUID, experimental::ProgramSingleAnalysisResult>
+    std::unordered_map<ProgramExecutionUID, ProgramSingleAnalysisResult>
         results_per_program_execution_uid;
 };
 
@@ -106,11 +106,11 @@ struct ProgramsPerfResults {
             uint32_t num_available_worker_cores = 0;
         };
         ProgramMetaData program_meta_data;
-        std::vector<experimental::ProgramSingleAnalysisResult> analysis_results;
+        std::vector<ProgramSingleAnalysisResult> analysis_results;
     };
 
     std::vector<AnalysisResultsConfig> analysis_results_configs;
-    std::map<experimental::ProgramExecutionUID, SingleProgramPerfResults> program_execution_uid_to_perf_results;
+    std::map<ProgramExecutionUID, SingleProgramPerfResults> program_execution_uid_to_perf_results;
 };
 
 ProgramsPerfResults generatePerfResultsForPrograms(
@@ -131,7 +131,7 @@ namespace detail {
 // - `bucket_edges_ns` will have size (buckets + 1)
 // - `bucket_counts` will have size (buckets)
 // - The bucket width is quantized to `quantum_ns` (default 100ns) and chosen to cover the full [min_ns..max_ns] span.
-experimental::DurationHistogram make_quantized_histogram_ns(
+DurationHistogram make_quantized_histogram_ns(
     const std::vector<uint64_t>& samples_ns,
     uint64_t min_ns,
     uint64_t max_ns,

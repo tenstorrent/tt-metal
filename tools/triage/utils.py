@@ -11,6 +11,11 @@ if TYPE_CHECKING:
     from rich.theme import Theme
 
 
+# Shown in place of data about a concept that was removed from the runtime (the column or field is kept, so output
+# layouts and consumers stay stable).
+REMOVED_FIELD = "<removed>"
+
+
 def resolve_mpi_rank() -> int | None:
     """This process's rank in the MPI world, or None when the run is single-rank."""
 

@@ -23,8 +23,9 @@ void kernel_main() {
 }
 ```
 
-Host callback — a zone arrives as one record, whole, when it closes. The public API is
-`<tt-metalium/experimental/streaming_profiler.hpp>` (namespace `tt::tt_metal::experimental::streaming_profiler`);
+Host callback — a zone arrives as one record, whole, when it closes. The API is the internal header
+`tt_metal/impl/streaming_profiler/api.hpp` (namespace `tt::tt_metal::experimental::streaming_profiler`; it is not part
+of the public tt-metalium API, so only code built with tt-metal can use it);
 register a callable taking the `Batch` of the record types you want:
 
 ```cpp

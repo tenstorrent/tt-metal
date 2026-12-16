@@ -2,68 +2,67 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// The same data-movement source on BRISC and NCRISC in one program must build two binaries, one per
+// processor (the kernel cache must not dedupe them). Mock Blackhole, compile only.
+
 #include <gtest/gtest.h>
 #include <enchantum/enchantum.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <type_traits>
-#include <unordered_map>
-#include <variant>
 
-#include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include "device_fixture.hpp"
-#include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "impl/context/metal_context.hpp"
+#include "impl/kernels/kernel.hpp"
+#include "impl/program/program_impl.hpp"
 #include "jit_build/build.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
-#include "impl/kernels/kernel.hpp"
-// Access to internal API: ProgramImpl::get_kernels, MeshDeviceImpl
-#include "impl/program/program_impl.hpp"
+#include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include "impl/context/metal_context.hpp"
 
-using namespace tt::tt_metal;
+namespace tt::tt_metal {
 
-TEST_F(MeshDeviceFixture, TensixTestEquivalentDataMovementKernelsWithDifferentProcessors) {
-    const std::string kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_4.cpp";
+// Named namespace (not anonymous): gtest's generated test classes derive from the fixture with external linkage.
+class KernelCompileCacheTest : public test_helpers::MockMeshDeviceFixture<tt::ARCH::BLACKHOLE> {};
 
-    for (const auto& mesh_device : this->devices_) {
-        jit_build_cache_clear();
+TEST_F(KernelCompileCacheTest, EquivalentDataMovementKernelsWithDifferentProcessors) {
+    const std::filesystem::path kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp";
+    jit_build_cache_clear();
 
-        DataMovementConfig config_riscv_0 = {.processor = DataMovementProcessor::RISCV_0};
-        DataMovementConfig config_riscv_1 = {.processor = DataMovementProcessor::RISCV_1};
+    auto make_dm_kernel = [&](const char* name, DataMovementProcessor processor, NOC noc) {
+        return KernelSpec{
+            .unique_id = KernelSpecName{name},
+            .source = kernel_file,
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}},
+        };
+    };
+    ProgramSpec spec{
+        .name = "kernel_compile_cache",
+        .kernels =
+            {make_dm_kernel("riscv_0", DataMovementProcessor::RISCV_0, NOC::NOC_0),
+             make_dm_kernel("riscv_1", DataMovementProcessor::RISCV_1, NOC::NOC_1)},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {KernelSpecName{"riscv_0"}, KernelSpecName{"riscv_1"}},
+            .target_nodes = CoreCoord{0, 0}}},
+    };
+    Program program(*mesh_device_, spec);
+    program.impl().compile(&mesh_device_->impl());
 
-        Program program = CreateProgram(*mesh_device);
-        KernelHandle kernel_handle_riscv_0 = CreateKernel(program, kernel_file, CoreCoord(0, 0), config_riscv_0);
-        KernelHandle kernel_handle_riscv_1 = CreateKernel(program, kernel_file, CoreCoord(0, 0), config_riscv_1);
-        program.impl().compile(mesh_device.get());
-
-        const uint32_t tensix_core_type =
-            MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
-        const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-        const int riscv_0_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(config_riscv_0.processor);
-        const int riscv_1_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(config_riscv_1.processor);
-        const JitBuildState& build_state_riscv_0 =
-            mesh_device->impl().metal_context().build_env_manager().get_kernel_build_state(
-                mesh_device->build_id(), tensix_core_type, dm_class_idx, riscv_0_id);
-        const JitBuildState& build_state_riscv_1 =
-            mesh_device->impl().metal_context().build_env_manager().get_kernel_build_state(
-                mesh_device->build_id(), tensix_core_type, dm_class_idx, riscv_1_id);
-
-        const auto& kernels = program.impl().get_kernels(static_cast<uint32_t>(HalProgrammableCoreType::TENSIX));
-        const std::string full_kernel_name_riscv_0 = kernels.at(kernel_handle_riscv_0)->get_full_kernel_name();
-        const std::string full_kernel_name_riscv_1 = kernels.at(kernel_handle_riscv_1)->get_full_kernel_name();
-
-        const std::string elf_file_path_riscv_0 = build_state_riscv_0.get_target_out_path(full_kernel_name_riscv_0);
-        const std::string elf_file_path_riscv_1 = build_state_riscv_1.get_target_out_path(full_kernel_name_riscv_1);
-
-        EXPECT_TRUE(std::filesystem::exists(elf_file_path_riscv_0));
-        EXPECT_TRUE(std::filesystem::exists(elf_file_path_riscv_1));
+    for (const char* name : {"riscv_0", "riscv_1"}) {
+        const auto kernel = program.impl().get_kernel_by_spec_name(name);
+        auto& context = MetalContext::instance(kernel->get_context_id());
+        const uint32_t core_idx =
+            context.hal().get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
+        const uint32_t class_idx = enchantum::to_underlying(kernel->get_kernel_processor_class());
+        const JitBuildState& build_state = context.build_env_manager().get_kernel_build_state(
+            mesh_device_->build_id(), core_idx, class_idx, kernel->get_kernel_processor_type(0));
+        const std::string elf_file_path = build_state.get_target_out_path(kernel->get_full_kernel_name());
+        EXPECT_TRUE(std::filesystem::exists(elf_file_path)) << name << ": " << elf_file_path;
     }
 }
+
+}  // namespace tt::tt_metal

@@ -9,7 +9,7 @@
 #include <functional>
 #include <memory>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/overloaded.hpp>
 
 using namespace tt::tt_metal;

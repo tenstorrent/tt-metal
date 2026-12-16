@@ -9,11 +9,11 @@
 // (aa85a788b33).
 //
 // The bug: ProgramImpl::compile() launches one async build step per kernel and waits
-// with sync_build_steps(). Each step's lambda captures compile()'s `IDevice* device`
+// with sync_build_steps(). Each step's lambda captures compile()'s `Device& build_chip`
 // BY REFERENCE. A naive `for (e : events) e.get();` returns on the FIRST exception and
 // abandons the still-in-flight sibling steps. When a kernel fails to compile, that
 // exception unwinds compile()'s frame while sibling steps keep running and dereference
-// the now-dangling `device` -> device->build_id() on a garbage vtable -> SIGSEGV on a
+// the now-dangling `build_chip` -> build_chip.id() on a dead frame -> SIGSEGV on a
 // worker thread, masking the real compile error.
 //
 // This test compiles ONE program that mixes several valid compute kernels (unique
@@ -41,7 +41,6 @@
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
@@ -120,7 +119,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithFailingKernelThrowsCleanly)
         };
         EXPECT_NO_THROW({
             Program good = Program(this->device(), good_spec);
-            good.impl().compile(&this->device());
+            good.impl().compile(&this->device().impl());
         });
     }
 
@@ -185,7 +184,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithFailingKernelThrowsCleanly)
     EXPECT_THROW(
         {
             Program program = Program(this->device(), spec);
-            program.impl().compile(&this->device());
+            program.impl().compile(&this->device().impl());
         },
         std::exception);
 

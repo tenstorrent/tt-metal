@@ -2,7 +2,7 @@
 
 ## Quick Links
 - Hardware reference (counter inventory, registers, limitations, derived metric catalogue): [tt_metal/tt-llk/docs/performance_counters/hardware_reference.md](../../tt_metal/tt-llk/docs/performance_counters/hardware_reference.md)
-- User guide: [docs/source/ttnn/ttnn/profiling_ttnn_operations.rst](../../docs/source/ttnn/ttnn/profiling_ttnn_operations.rst)
+- User guide: [docs/source/ttnn/ttnn/profiling_ttnn_operations.rst](https://github.com/tenstorrent/tt-metal/blob/main/docs/source/ttnn/ttnn/profiling_ttnn_operations.rst)
 - Counter names, per-arch select tables, register map (shared with the tt-llk harness): [tt_metal/tt-llk/tools/include/perf_counters/](../../tt_metal/tt-llk/tools/include/perf_counters/)
 - Profiler firmware side (record format, group bits, readout): [tt_metal/hw/inc/internal/profiler/perf_counters.hpp](../../tt_metal/hw/inc/internal/profiler/perf_counters.hpp)
 - Header parsers and metric formulas (shared with the tt-llk harness): [tt_metal/tt-llk/tools/python/tt_llk_perf/](../../tt_metal/tt-llk/tools/python/tt_llk_perf/)
@@ -47,7 +47,7 @@ With `--perf-counter-multipass` a request is split into passes (one L1 bank per 
 
 Available counter groups for `--profiler-capture-perf-counters`: `fpu`, `pack`, `unpack`, `l1_0`, `l1_1`, `instrn`, `all`. Blackhole also supports `l1_2`, `l1_3`, `l1_4`, `l1_5`; `all` expands to the running architecture's full set. Quasar has no L1 groups: `all` there is `fpu,pack,unpack,instrn` and a request naming an `l1_*` group is rejected. The multipass scheduler still splits those four groups 3 + 1; the environment variable path below takes all four in one run.
 
-One limit forces a request like `all` into several capture passes: the L1 banks share one count-time mux, so at most one L1 bank can count per run. The readout is table driven, so the four other groups fit next to any L1 bank (BRISC firmware with the five group mask: 8648 of 8704 bytes on Blackhole, 8692 with one DRAM bank harvested, 7584 of 7712 on Wormhole). `python -m tracy` schedules the passes automatically. A request that fits one pass runs once, exactly as before; a request that does not stops with the printed pass plan unless `--perf-counter-multipass` is given, in which case the workload is replayed once per pass and the per-pass device logs are merged. See the [user guide](../../docs/source/ttnn/ttnn/profiling_ttnn_operations.rst) for details.
+One limit forces a request like `all` into several capture passes: the L1 banks share one count-time mux, so at most one L1 bank can count per run. The readout is table driven, so the four other groups fit next to any L1 bank (BRISC firmware with the five group mask: 8648 of 8704 bytes on Blackhole, 8692 with one DRAM bank harvested, 7584 of 7712 on Wormhole). `python -m tracy` schedules the passes automatically. A request that fits one pass runs once, exactly as before; a request that does not stops with the printed pass plan unless `--perf-counter-multipass` is given, in which case the workload is replayed once per pass and the per-pass device logs are merged. See the [user guide](https://github.com/tenstorrent/tt-metal/blob/main/docs/source/ttnn/ttnn/profiling_ttnn_operations.rst) for details.
 
 ### Environment Variable
 

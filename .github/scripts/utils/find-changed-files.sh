@@ -39,12 +39,6 @@ WORKFLOWS_CHANGED=false
 
 while IFS= read -r FILE; do
     case "$FILE" in
-        # tt-train's specific patterns - must come before the generic CMake catch-all.
-        tt-train/*(*/)CMakeLists.txt|tt-train/*(*/)*.@(cmake|cmake.in)|cmake/packaging.cmake)
-            CMAKE_CHANGED=true
-            TTTRAIN_CHANGED=true
-            ANY_CODE_CHANGED=true
-            ;;
         CMakeLists.txt|**/CMakeLists.txt|**/*.cmake|*.cmake.in|**/*.cmake.in|CMakePresets.json)
             CMAKE_CHANGED=true
             ANY_CODE_CHANGED=true
@@ -169,26 +163,8 @@ while IFS= read -r FILE; do
             TTMETALIUM_TESTS_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;
-        ttnn/**/*.@(h|hpp|inl|c|cpp|py))
-            TTNN_CHANGED=true
-            ANY_CODE_CHANGED=true
-            ;;
         tests/tt_metal/**/*.@(h|hpp|c|cpp|py))
             TTMETALIUM_TESTS_CHANGED=true
-            ANY_CODE_CHANGED=true
-            ;;
-        tests/ttnn/**/*.@(h|hpp|c|cpp|py))
-            TTNN_TESTS_CHANGED=true
-            ANY_CODE_CHANGED=true
-            ;;
-        # The tt-train gate test lists. They are not source files but decide what the gates
-        # run, so a PR that only edits them must still build and run the train gate jobs.
-        tt-train/tests/ops/smoke_tests.txt|tt-train/tests/ops/run_smoke_tests.sh|tests/pipeline_reorg/train_pr_gate_tests.yaml|tests/pipeline_reorg/train_merge_gate_tests.yaml)
-            TTTRAIN_CHANGED=true
-            ANY_CODE_CHANGED=true
-            ;;
-        tt-train/*(*/)*.@(h|hpp|inl|c|cpp|py|fbs))
-            TTTRAIN_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;
         tools/**/*.@(h|hpp|inl|c|cpp|py))
@@ -206,13 +182,9 @@ while IFS= read -r FILE; do
             ;;
         docs/**|**/*.rst|**/*.md)
             DOCS_CHANGED=true
-            if [[ "$FILE" == "README.md" || "$FILE" == "models/README.md" ]]; then
+            if [[ "$FILE" == "README.md" ]]; then
                MODEL_CHARTS_CHANGED=true
             fi
-            ;;
-        models/**)
-            MODELS_CHANGED=true
-            ANY_CODE_CHANGED=true
             ;;
         .github/workflows/build-artifact.yaml|.github/workflows/build-docker-artifact.yaml)
             BUILD_WORKFLOWS_CHANGED=true
@@ -260,13 +232,11 @@ RAW_LLK_SFPI_CHANGED=$LLK_SFPI_CHANGED
 # (dir/**/*.ext) alternative: this script only enables extglob, not
 # globstar, so in case-pattern matching `dir/**/*.ext` requires at least
 # one subdirectory component and would miss files directly in `dir/`.
-# tests/scale_out and tests/tt_eager are included because the clang-tidy
-# CMake preset inherits TT_METAL_BUILD_TESTS=TRUE and TTNN_BUILD_TESTS=TRUE,
-# and tests/CMakeLists.txt builds those trees under exactly those flags.
+# tests/scale_out is included because the clang-tidy CMake preset inherits
+# TT_METAL_BUILD_TESTS=TRUE, and tests/CMakeLists.txt builds that tree under it.
 #
 # .fbs is included alongside the C/C++ extensions: FlatBuffer schemas
-# (tt_metal/impl/flatbuffer/*.fbs, tt_metal/api/.../serialized_descriptors/*.fbs,
-# ttnn/core/tensor/flatbuffer/*.fbs, tt-train/.../serialization/*.fbs) generate
+# (any *.fbs under the scanned trees) generate
 # *_generated.h headers via GENERATE_FBS_HEADER (cmake/flatbuffers.cmake) that
 # are compiled straight into their target's sources with no SKIP_LINTING or
 # HeaderFilterRegex exclusion — clang-tidy genuinely analyzes them, so an
@@ -290,7 +260,7 @@ CPP_SOURCE_FOR_CLANG_TIDY_CHANGED=false
 CLANG_TIDY_KEY_WORKFLOW_CHANGED=false
 while IFS= read -r FILE; do
     case "$FILE" in
-        @(tt_metal|ttnn|tests/tt_metal|tests/ttnn|tests/scale_out|tests/tt_eager|tt-train|tools|tt_stl)/*(*/)*.@(h|hpp|c|cpp|cc|inl|tpp|fbs))
+        @(tt_metal|tests/tt_metal|tests/scale_out|tools|tt_stl)/*(*/)*.@(h|hpp|c|cpp|cc|inl|tpp|fbs))
             CPP_SOURCE_FOR_CLANG_TIDY_CHANGED=true
             ;;
         # tt_metal/llrt/hal's codegen.py/codegen.sh regenerate dev_msgs.hpp,
@@ -420,6 +390,10 @@ else
     TTMETALIUM_OR_TTNN_TESTS_CHANGED=false
 fi
 
+# tt-nn-changed, tt-nn-tests-changed, tt-train-changed and models-changed no longer
+# have source trees (ttnn/, tests/ttnn/, tt-train/ and models/ were removed); they
+# are only raised by the submodule/workflow fallback above and are kept as outputs
+# for the gate workflows that still read them.
 declare -A changes=(
     [cmake-changed]=$CMAKE_CHANGED
     [clang-tidy-config-changed]=$CLANG_TIDY_CONFIG_CHANGED

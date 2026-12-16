@@ -25,7 +25,7 @@
 #include <tt_stl/assert.hpp>
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class Program;
 struct DeviceBuildEnv;
 }  // namespace tt::tt_metal
@@ -49,7 +49,7 @@ inline KernelTextSlot kernel_text_slot(
     throw_emule_not_built();
 }
 
-inline void compile_program(IDevice* /*device*/, Program& /*program*/, const DeviceBuildEnv& /*build_env*/) {
+inline void compile_program(Device* /*device*/, Program& /*program*/, const DeviceBuildEnv& /*build_env*/) {
     throw_emule_not_built();
 }
 

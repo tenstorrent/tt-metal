@@ -6,7 +6,6 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -23,6 +22,7 @@
 #include "tt-metalium/memory/buffer/mesh_buffer.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 
@@ -47,8 +47,8 @@ void initialize_cross_node_dfb(
     num_receivers_out = receiver_cores_out.num_cores();
 }
 
-void validate_entry_geometry(IDevice* device, uint32_t entry_size, uint32_t num_entries) {
-    const auto context_id = extract_context_id(device);
+void validate_entry_geometry(distributed::MeshDevice* device, uint32_t entry_size, uint32_t num_entries) {
+    const auto context_id = device->impl().get_context_id();
     const auto& hal = MetalContext::instance(context_id).hal();
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
 
@@ -79,12 +79,12 @@ ConfigPageLayout compute_config_page_layout(uint32_t max_num_receivers_per_sende
     return ConfigPageLayout{.noc_xy_offset = noc_xy_offset, .counters_offset = counters_offset, .page_size = page_size};
 }
 
-bool is_compatible_borrowed_device(distributed::MeshDevice* expected, IDevice* buffer_device) {
-    if (expected == buffer_device) {
-        return true;
+bool is_compatible_borrowed_device(distributed::MeshDevice* expected, const BufferImpl& buffer) {
+    if (buffer.mesh_device() != nullptr) {
+        return buffer.mesh_device() == &expected->impl();
     }
     for (auto* local : expected->impl().get_devices()) {
-        if (local == buffer_device) {
+        if (local == buffer.device()) {
             return true;
         }
     }
@@ -236,7 +236,7 @@ void CrossNodeDFB::validate_data_buffer(Buffer& data_buffer) const {
         "CrossNodeDFB data buffer must be L1 or L1_SMALL, got {}",
         static_cast<int>(buffer_type));
     TT_FATAL(
-        is_compatible_borrowed_device(device_, data_buffer.device()),
+        is_compatible_borrowed_device(device_, data_buffer.impl()),
         "CrossNodeDFB data buffer device does not match Create device");
     TT_FATAL(
         data_buffer.buffer_layout() == TensorMemoryLayout::HEIGHT_SHARDED,

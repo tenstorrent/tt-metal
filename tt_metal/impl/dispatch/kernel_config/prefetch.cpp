@@ -14,7 +14,7 @@
 
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "dispatch.hpp"
 #include "dispatch/kernel_config/fd_kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
@@ -30,6 +30,7 @@
 #include <impl/dispatch/dispatch_query_manager.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include "hostdevcommon/dispatch_telemetry_types.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 using namespace tt::tt_metal;
 

@@ -5,7 +5,7 @@
 #pragma once
 
 #include <vector>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 namespace tt::tt_fabric {
 

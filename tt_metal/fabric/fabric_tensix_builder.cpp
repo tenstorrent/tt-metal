@@ -629,7 +629,7 @@ size_t FabricTensixDatamoverConfig::get_base_l1_address(FabricTensixCoreType cor
 }
 
 std::pair<uint32_t, uint32_t> FabricTensixDatamoverConfig::get_noc_xy(
-    tt_metal::IDevice* device, uint32_t eth_chan_id) const {
+    tt_metal::Device* device, uint32_t eth_chan_id) const {
     tt::tt_metal::CoreCoord core = get_core_for_channel(device->id(), eth_chan_id);
     tt::tt_metal::CoreCoord physical_core = device->worker_core_from_logical_core(core);
     return {physical_core.x, physical_core.y};
@@ -842,7 +842,7 @@ tt::tt_metal::CoreCoord FabricTensixDatamoverConfig::get_core_for_direction(
 }
 
 std::pair<uint32_t, uint32_t> FabricTensixDatamoverConfig::get_noc_xy_for_direction(
-    tt_metal::IDevice* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
+    tt_metal::Device* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
     tt::tt_metal::CoreCoord logical_core = get_core_for_direction(device->id(), routing_plane_id, direction);
     tt::tt_metal::CoreCoord translated_core = device->worker_core_from_logical_core(logical_core);
     return {translated_core.x, translated_core.y};
@@ -921,7 +921,7 @@ FabricTensixDatamoverBuilder::FabricTensixDatamoverBuilder(
 
 FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build(
     const FabricContext& fabric_context,
-    tt_metal::IDevice* device,
+    tt_metal::Device* device,
     tt_metal::Program& /*program*/,
     tt::tt_fabric::FabricNodeId local_fabric_node_id,
     tt::tt_fabric::FabricNodeId remote_fabric_node_id,
@@ -993,7 +993,7 @@ FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build(
 
 FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build_for_missing_direction(
     const FabricContext& fabric_context,
-    tt_metal::IDevice* device,
+    tt_metal::Device* device,
     tt_metal::Program& /*program*/,
     tt::tt_fabric::FabricNodeId local_fabric_node_id,
     routing_plane_id_t routing_plane_id,

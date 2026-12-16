@@ -88,6 +88,7 @@ A few lines don't go through the outputs. `main()` prints them itself: a script 
   - If a data provider fails, every script that depends on it fails too.
 - **View / check script**: `ScriptConfig(depends=[...])`. It is thin: it gets providers, iterates with run_checks, and returns rows and/or logs checks. A check script can only check state (`check_noc_locations`), or check and return data (`check_arc`).
 - Several views can share one provider. For example, `operation_provider` makes one pass over the cores for `dump_running_operations`, `dump_op_window` and `dump_op_mesh`.
+- When the runtime stops providing data a script shows, keep the column or section and fill it with `utils.REMOVED_FIELD` (`"<removed>"`) instead of dropping it or failing. Example: operation names and parameters in `dump_running_operations`.
 
 ### Provider shape
 
@@ -365,9 +366,8 @@ If you don't want to execute your script directly, you can still do so by runnin
 
 - `test_triage.py`, `class TestTriage`: a class-scoped `cause_hang_with_app` fixture starts one hang app per config:
   - `add_2_integers_hang` with fast dispatch and lightweight asserts;
-  - `add_2_integers_hang` with slow dispatch;
-  - `ttnn_add_integers_hang` with fast and slow dispatch.
-- `TestMeshSocketTriage` uses `mesh_socket_hang`. Hang apps live in `tools/tests/triage/hang_apps/` (built into `build/tools/tests/triage/hang_apps/`). A hang app that is a Python script runs under the test's own interpreter (`sys.executable`), so the environment that runs the tests needs ttnn as well as triage's requirements.
+  - `add_2_integers_hang` with slow dispatch.
+- `TestMeshSocketTriage` uses `mesh_socket_hang`. Hang apps live in `tools/tests/triage/hang_apps/` (built into `build/tools/tests/triage/hang_apps/`). A hang app that is a Python script runs under the test's own interpreter (`sys.executable`), so the environment that runs the tests needs that app's imports as well as triage's requirements.
 - A test calls `result = self.run_triage_script("dump_x.py")` and asserts on row fields. The helper fails the test if any check failure was logged, and `test_triage_executes_no_errors` runs every script. So a new script must run clean on the hang apps. These tests don't pass `--sqlite-output-path`.
 - While iterating, run one test on one config: `pytest tools/tests/triage/test_triage.py -k "test_x and <param id>"`. The full file takes minutes.
 - To test new data, plant it in the hang app with known values and assert exact rows. In `test_dump_semaphores`, a program semaphore starts at 7 and is bumped twice to 9, and a global one is set to 3.

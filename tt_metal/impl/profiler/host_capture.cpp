@@ -14,14 +14,14 @@
 #include <vector>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 
 #include "impl/context/metal_context.hpp"
 #include "impl/profiler/dram_counters.hpp"
 #include "impl/profiler/eth_counters.hpp"
 #include "impl/profiler/profiler_paths.hpp"
+#include "impl/device/device_impl.hpp"
 #include "llrt/rtoptions.hpp"
 
 namespace tt::tt_metal::host_capture {
@@ -117,7 +117,7 @@ uint32_t LaunchTracker::window_flags(const Open& open) const {
     return (!internal_.empty() || internal_launches_ != open.internal_launches) ? FLAG_SERVICE_ACTIVE : 0u;
 }
 
-void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
+void begin_program(MetalContext& ctx, Device& device, const Program& program) {
     std::vector<size_t> active;
     for (size_t i = 0; i < families().size(); i++) {
         if (families()[i]->enabled(ctx.rtoptions())) {
@@ -154,15 +154,15 @@ void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
 
 bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return any_enabled(rtoptions); }
 
-void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, const Program& program) {
-    for (IDevice* device : devices) {
+void begin_programs(MetalContext& ctx, const std::vector<Device*>& devices, const Program& program) {
+    for (Device* device : devices) {
         begin_program(ctx, *device, program);
     }
 }
 
 // Runs a run hook of every enabled family that has one, with the device's capture lock held.
 template <typename Hook, typename... Args>
-void run_hook(MetalContext& ctx, IDevice& device, bool create, Hook Family::* hook, Args... args) {
+void run_hook(MetalContext& ctx, Device& device, bool create, Hook Family::* hook, Args... args) {
     if (!any_enabled(ctx.rtoptions())) {
         return;
     }
@@ -184,9 +184,9 @@ void run_hook(MetalContext& ctx, IDevice& device, bool create, Hook Family::* ho
     }
 }
 
-void begin_run(MetalContext& ctx, IDevice& device) { run_hook(ctx, device, true, &Family::begin_run); }
+void begin_run(MetalContext& ctx, Device& device) { run_hook(ctx, device, true, &Family::begin_run); }
 
-void after_firmware_start(MetalContext& ctx, IDevice& device) {
+void after_firmware_start(MetalContext& ctx, Device& device) {
     run_hook(
         ctx,
         device,
@@ -195,7 +195,7 @@ void after_firmware_start(MetalContext& ctx, IDevice& device) {
         std::string_view("after the fabric and dispatch firmware started"));
 }
 
-void end_run(MetalContext& ctx, IDevice& device) {
+void end_run(MetalContext& ctx, Device& device) {
     if (!any_enabled(ctx.rtoptions())) {
         return;
     }

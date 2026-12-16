@@ -3,13 +3,9 @@
 run_tg_tests() {
 
   if [[ "$1" == "unit" ]]; then
-    echo "LOG_METAL: running unit/distributed run_tg_frequent_tests"
-    ## ERISC IRAM is always on for WH; these tests mix fabric and non-fabric CCL and rely on consistent jit/build behavior.
-    pytest tests/ttnn/distributed/test_data_parallel_example_TG.py --timeout=900 ; fail+=$?
-    pytest tests/ttnn/distributed/test_multidevice_TG.py --timeout=900 ; fail+=$?
-    pytest tests/ttnn/unit_tests/base_functionality/test_multi_device_trace_TG.py --timeout=900 ; fail+=$?
-
-
+    # Kept because CI (tests/pipeline_reorg/galaxy_integration_tests.yaml) calls "--model unit".
+    # The TG distributed/multi-device tests it ran were TT-NN tests, removed with ttnn.
+    echo "LOG_METAL: run_tg_frequent_tests unit skipped - TT-NN TG distributed tests were removed"
   else
     echo "LOG_METAL: Unknown model type: $1"
     return 1

@@ -4,45 +4,33 @@
 
 #include <cstdint>
 
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    // Read parameters from the kernel arguments
-    uint32_t in0_addr = get_arg_val<uint32_t>(0);
-    uint32_t n_tiles = get_arg_val<uint32_t>(1);
+    constexpr uint32_t n_tiles = get_arg(args::n_tiles);
 
-    // The circular buffers to read the tiles into
-    constexpr uint32_t cb_in0 = tt::CBIndex::c_0;
+    // The input tensor (address and page layout come from the kernel's tensor binding) and the DFB to read into.
+    TensorAccessor src(tensor::src);
+    DataflowBuffer in(dfb::in);
 
-    // Get the tile size used in the circular buffers. We assume the
-    // circular buffers are created with the same tile size as the DRAM
-    // buffers (This is most of the cases).
-    const uint32_t tile_size_bytes = get_tile_size(cb_in0);
+    // One DFB entry is one tile, which is also the tensor's page size.
+    const uint32_t tile_size_bytes = in.get_entry_size();
 
-    // Create address generators for the input buffers. Consider these the
-    // pointers for interleaved buffers
-    // Setting the page size to be tile_size_bytes works because we set it up
-    // explicitly in host code. This is usually a good idea as it makes coding
-    // easy.
-    constexpr auto in0_args = TensorAccessorArgs<0>();
-    const auto in0 = TensorAccessor(in0_args, in0_addr);
-
-    // Create Device 2.0 Noc and CircularBuffer objects
     Noc noc;
-    CircularBuffer cb_in0_buf(cb_in0);
 
-    // Loop over all the tiles and read them into the circular buffers
+    // Loop over all the tiles and read them into the dataflow buffer
     for (uint32_t i = 0; i < n_tiles; i++) {
-        // First make sure there is space in the circular buffers to be written to.
-        cb_in0_buf.reserve_back(1);
-        // read the tile into the circular buffer
-        // We can overlap async reads and writes to reduce the data movement overhead.
-        noc.async_read(in0, cb_in0_buf, tile_size_bytes, {.page_id = i}, {.offset_bytes = 0});
+        // First make sure there is space in the dataflow buffer to be written to.
+        in.reserve_back(1);
+        // read the tile into the dataflow buffer
+        noc.async_read(src, in, tile_size_bytes, {.page_id = i}, {});
 
-        noc.async_read_barrier();  // Wait until tile reads are done
-        cb_in0_buf.push_back(1);   // mark the tiles as ready. From this point forward kernels
-                                   // calling `cb_wait_front` will see this tile
+        noc.async_read_barrier();  // Wait until the tile read is done
+        in.push_back(1);           // mark the tile as ready. From this point forward kernels
+                                   // calling `wait_front` will see this tile
     }
 }

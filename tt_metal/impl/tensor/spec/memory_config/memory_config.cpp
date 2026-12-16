@@ -6,8 +6,8 @@
 
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include "impl/per_core_allocation/memory_config.hpp"
+#include "impl/range_lockstep_allocation/memory_config.hpp"
 
 #include "memory_config_impl.hpp"
 

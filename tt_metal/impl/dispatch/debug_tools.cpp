@@ -21,7 +21,7 @@
 #include "device/device_manager.hpp"
 #include "dispatch_settings.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/workload/legacy/host_api.hpp"
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "system_memory_cq_interface.hpp"
 #include "host_cq.hpp"
@@ -30,10 +30,6 @@
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include <llrt/tt_cluster.hpp>
-
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
 
 namespace internal {
 
@@ -52,97 +48,6 @@ uint32_t read_host_cq_ptr(const HostCq& cq, CommandQueueHostAddrType type, bool 
     const CqBacking& backing = cq.backing();
     return backing.read_host_cq_word(
         cq.id(), backing.context().dispatch_mem_map().get_host_command_queue_addr(type), device_written);
-}
-
-void match_device_program_data_with_host_program_data(const char* host_file, const char* device_file) {
-    std::ifstream host_dispatch_dump_file;
-    std::ifstream device_dispatch_dump_file;
-
-    host_dispatch_dump_file.open(host_file);
-    device_dispatch_dump_file.open(device_file);
-
-    std::vector<std::pair<std::string, std::vector<std::string>>> host_map;
-
-    std::string line;
-    std::string type;
-
-    while (std::getline(host_dispatch_dump_file, line)) {
-        if (line.find('*') != std::string::npos) {
-            continue;
-        }
-        if (line.find("BINARY SPAN") != std::string::npos or line.find("SEM") != std::string::npos or
-            line.find("CB") != std::string::npos) {
-            type = line;
-        } else {
-            std::vector<std::string> host_data = {line};
-            while (std::getline(host_dispatch_dump_file, line) and (line.find('*') == std::string::npos)) {
-                host_data.push_back(line);
-            }
-            host_map.push_back(make_pair(type, std::move(host_data)));
-        }
-    }
-
-    std::vector<std::vector<std::string>> device_map;
-    std::vector<std::string> device_data;
-    while (std::getline(device_dispatch_dump_file, line) and line != "EXIT_CONDITION") {
-        if (line == "CHUNK") {
-            if (not device_data.empty()) {
-                device_map.push_back(device_data);
-            }
-            device_data.clear();
-        } else {
-            device_data.push_back(line);
-        }
-    }
-    std::getline(device_dispatch_dump_file, line);
-    device_map.push_back(device_data);
-
-    bool all_match = true;
-    for (const auto& [type, host_data] : host_map) {
-        bool match = false;
-
-        for (const std::vector<std::string>& device_data : device_map) {
-            if (host_data == device_data) {
-                log_info(tt::LogMetal, "Matched on {}", type);
-                match = true;
-                break;
-            }
-        }
-
-        if (not match) {
-            log_info(tt::LogMetal, "Mismatch between host and device program data on {}", type);
-        }
-        all_match &= match;
-    }
-
-    host_dispatch_dump_file.close();
-    device_dispatch_dump_file.close();
-
-    if (all_match) {
-        log_info(tt::LogMetal, "Full match between host and device program data");
-    }
-}
-
-void wait_for_program_vector_to_arrive_and_compare_to_host_program_vector(
-    const char* DISPATCH_MAP_DUMP, IDevice* device) {
-    std::string device_dispatch_dump_file_name = "device_" + std::string(DISPATCH_MAP_DUMP);
-    while (true) {
-        std::ifstream device_dispatch_dump_file;
-        device_dispatch_dump_file.open(device_dispatch_dump_file_name);
-        std::string line;
-        while (!device_dispatch_dump_file.eof()) {
-            std::getline(device_dispatch_dump_file, line);
-
-            if (line.find("EXIT_CONDITION") != std::string::npos) {
-                device_dispatch_dump_file.close();
-
-                match_device_program_data_with_host_program_data(
-                    DISPATCH_MAP_DUMP, device_dispatch_dump_file_name.c_str());
-                MetalContext::instance(extract_context_id(device)).device_manager()->close_device(device->id());
-                exit(0);
-            }
-        }
-    }
 }
 
 // Returns the number of bytes taken up by this dispatch command (including header).
@@ -649,7 +554,7 @@ void dump_command_queue_raw_data(std::ofstream& out_file, const HostCq& cq, cq_q
     std::cout << std::endl;
 }
 
-void dump_cqs(std::ofstream& cq_file, std::ofstream& iq_file, IDevice& device, bool dump_raw_data) {
+void dump_cqs(std::ofstream& cq_file, std::ofstream& iq_file, Device& device, bool dump_raw_data) {
     for (uint8_t cq_id = 0; cq_id < device.num_hw_cqs(); cq_id++) {
         const HostCq& cq = host_cq(device, cq_id);
         // Dump completion queue + issue queue

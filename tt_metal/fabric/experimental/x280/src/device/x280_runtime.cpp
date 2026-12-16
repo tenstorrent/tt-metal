@@ -15,8 +15,9 @@
 
 #include <llrt/tt_cluster.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -599,7 +600,7 @@ namespace {
 // which is the one silicon has; every other type through Metal's per-device
 // resolver, as MeshDevice's own resolver does.
 tt::tt_metal::CoreCoord resolve_common(
-    const std::vector<tt::tt_metal::IDevice*>& devices,
+    const std::vector<tt::tt_metal::Device*>& devices,
     const tt::tt_metal::CoreCoord& logical_coord,
     const tt::CoreType& core_type) {
     if (devices.empty()) {
@@ -656,7 +657,7 @@ TranslatedCoord X280Runtime::virtual_core_from_logical_core(
     if (!scope.is_initialized()) {
         fail("cannot resolve coordinates: the MeshDevice scope is closed");
     }
-    const auto c = resolve_common(scope.get_devices(), logical_coord, core_type);
+    const auto c = resolve_common(scope.impl().get_devices(), logical_coord, core_type);
     require_device_bound(c, noc, "logical coordinate");
     return TranslatedCoord(static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y));
 }
@@ -670,7 +671,7 @@ TranslatedCoord X280Runtime::virtual_core_from_logical_core(
     if (!scope.is_initialized()) {
         fail("cannot resolve coordinates: the MeshDevice scope is closed");
     }
-    auto* device = scope.get_device(chip);
+    auto* device = scope.impl().get_device(chip);
     if (device == nullptr) {
         fail("cannot resolve coordinates: the scope has no local chip at the requested mesh coordinate");
     }

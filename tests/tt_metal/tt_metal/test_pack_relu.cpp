@@ -13,7 +13,6 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>

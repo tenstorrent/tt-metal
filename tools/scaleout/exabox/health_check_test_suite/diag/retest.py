@@ -13,7 +13,7 @@ from typing import Mapping, Sequence
 
 from .common import print_phase_summary
 from .device_tests import run_tests
-from .model import FAIL, PASS, SKIP, Check, Phase
+from .model import FAIL, PASS, REMOVED, SKIP, Check, Phase
 from .resets import reset_loop
 from .snapshot import resolve_tt_smi, take_snapshot
 from .snapshot_checks import validate_snapshot
@@ -70,6 +70,13 @@ def run_retest(
     Returns the post-reset snapshot phases in order, named snapshot_after_* so normalize_health_report() judges the
     run on the last."""
     first = {c.name: c.status for c in first_run.checks}
+    # A test removed from tt-metal (its first-run check reports REMOVED) has nothing to rerun: say so, retest the rest.
+    removed = [n for c in first_run.checks for n in names if c.name == n and c.details.startswith(REMOVED)]
+    for n in removed:
+        phase.add(Check(name=f"{n}{RETEST_SUFFIX}", status=SKIP, details=f"{REMOVED} (not rerun)", ip="other"))
+    names = [n for n in names if n not in removed]
+    if not names:
+        return []
     not_passed = [n for n in names if first.get(n) != PASS]
     if not_passed:
         phase.add(

@@ -292,7 +292,7 @@ global_env:                    # Environment variables for all ranks
 
 **Command-Line Invocation**
 
-`tt-run` supports two modes (mutually exclusive); full detail: [`ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md).
+`tt-run` supports two modes (mutually exclusive); full detail: [`tools/tt_run/README.md`](../../tools/tt_run/README.md).
 
 **Auto allocation (primary):** pass a Mesh Graph Descriptor and hosts (or a mock-cluster mapping). Phase 1 runs `generate_rank_bindings` (or reuses `generated/ttrun/<cache_id>/`), then Phase 2 launches your program.
 
@@ -401,7 +401,7 @@ Test scripts demonstrating `tt-run` usage:
 
 **Related Documentation**
 
-- [`ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md) - `tt-run` auto allocation, `generated/ttrun/` cache, legacy mode, mock clusters
+- [`tools/tt_run/README.md`](../../tools/tt_run/README.md) - `tt-run` auto allocation, `generated/ttrun/` cache, legacy mode, mock clusters
 - Section 2.3: [Controlling Device Visibility](#23-controlling-device-visibility) - for `TT_VISIBLE_DEVICES` details
 - Section 2.1: [System Topology](#21-system-topology) - for understanding mesh configurations
 - [`tt_metal/fabric/MGD_README.md`](../../tt_metal/fabric/MGD_README.md) - MGD 2.0 schema and examples

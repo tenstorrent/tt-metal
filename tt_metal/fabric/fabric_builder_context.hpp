@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include <internal/fabric/inter_domain.hpp>
+#include "tt_metal/fabric/inter_domain.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"

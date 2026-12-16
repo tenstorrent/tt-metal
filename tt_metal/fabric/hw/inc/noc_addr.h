@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 
 #include "api/dataflow/dataflow_api.h"
 #include "noc_nonblocking_api.h"

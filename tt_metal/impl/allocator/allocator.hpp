@@ -12,12 +12,12 @@
 #include <vector>
 
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 
 #include "impl/allocator/allocator_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 namespace tt::tt_metal {
 
@@ -88,9 +88,6 @@ public:
     std::uint32_t get_num_banks(const BufferType& buffer_type) const;
     DeviceAddr get_bank_size(const BufferType& buffer_type) const;
 
-    // Check an addressed buffer against its ordinary or small SRAM allocation region.
-    void validate_l1_range(DeviceAddr address, DeviceAddr size, BufferType buffer_type = BufferType::L1) const;
-
     std::uint32_t get_dram_channel_from_bank_id(std::uint32_t bank_id) const;
     CoreCoord get_logical_core_from_bank_id(std::uint32_t bank_id) const;
 
@@ -122,7 +119,6 @@ public:
     size_t get_worker_l1_size() const;
 
     Statistics get_statistics(const BufferType& buffer_type) const;
-    MemoryBlockTable get_memory_block_table(const BufferType& buffer_type) const;
     void dump_memory_blocks(const BufferType& buffer_type, std::ostream& out) const;
 
     std::optional<DeviceAddr> get_lowest_occupied_l1_address(std::uint32_t bank_id) const;
@@ -130,7 +126,7 @@ public:
     void shrink_allocator_size(const BufferType& buffer_type, DeviceAddr shrink_size, bool bottom_up = true);
     void reset_allocator_size(const BufferType& buffer_type);
 
-    // See <tt-metalium/experimental/allocation_context.hpp> for the thread-local context stack API.
+    // See impl/allocator/allocation_context.hpp for the thread-local context stack API.
 
     // High water mark tracking for DRAM allocations during trace capture
     // Delegates to BankManager to account for banking properly

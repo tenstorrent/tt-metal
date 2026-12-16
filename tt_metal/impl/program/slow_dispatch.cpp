@@ -14,9 +14,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
-#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
+#include "impl/buffers/circular_buffer_constants.h"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdev/remote_dfb_constants.h"
 #include "impl/buffers/circular_buffer.hpp"
@@ -29,7 +29,6 @@
 #include "impl/emulation/host_sanitizers.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/allocator/allocator.hpp"
-#include "kernel_config_buffer_impl.hpp"
 #include "impl/profiler/host_capture.hpp"
 #include "kernels/kernel.hpp"
 #include "llrt.hpp"
@@ -39,7 +38,8 @@
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/jit_build/build_env_manager.hpp"
 #include "tracy/Tracy.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
+#include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/workload/program.hpp>
 
 #ifdef TT_METAL_USE_EMULE
@@ -53,7 +53,7 @@ namespace {
 void ConfigureKernelGroup(
     Program& program,
     const KernelGroup* kernel_group,
-    IDevice& device,
+    Device& device,
     const CoreCoord& logical_core,
     uint32_t kernel_text_base) {
     for (auto kernel_id : kernel_group->kernel_ids) {
@@ -65,10 +65,10 @@ void ConfigureKernelGroup(
 }
 
 // Bytes ConfigureKernelGroup writes: every kernel's configure() writes all of its binaries.
-uint64_t kernel_group_binary_bytes(Program& program, const KernelGroup* kernel_group, IDevice& device) {
-    const uint64_t build_key = MetalContext::instance(extract_context_id(&device))
+uint64_t kernel_group_binary_bytes(Program& program, const KernelGroup* kernel_group, Device& device) {
+    const uint64_t build_key = MetalContext::instance(device.get_context_id())
                                    .build_env_manager()
-                                   .get_device_build_env(device.build_id())
+                                   .get_device_build_env(device.id())
                                    .build_key();
     uint64_t bytes = 0;
     for (auto kernel_id : kernel_group->kernel_ids) {
@@ -111,64 +111,21 @@ bool program_targets_only_dram_cores(const Program& program, const Hal& hal) {
 
 }  // namespace
 
-uint32_t GetKernelTextBase(
-    const Hal& hal,
-    const Program& program,
-    uint32_t programmable_core_type_index,
-    ChipId device_id,
-    const CoreCoord& logical_core,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    const HalProgrammableCoreType core_type = hal.get_programmable_core_type(programmable_core_type_index);
-    const auto kernel_config_base = static_cast<uint32_t>(hal.get_dev_addr(core_type, HalL1MemAddrType::KERNEL_CONFIG));
-    if (kernel_config_buffer == nullptr || core_type != HalProgrammableCoreType::TENSIX) {
-        return kernel_config_base;
-    }
-    // Shifted back by the text section's offset in the block, so the section starts at the shard.
-    return static_cast<uint32_t>(kernel_config_buffer->address(device_id, logical_core)) -
-           program.impl().get_program_config(programmable_core_type_index).kernel_text_offset;
-}
-
-void SetKernelTextOffsets(
-    dev_msgs::launch_msg_t& launch_msg,
-    const Hal& hal,
-    const Program& program,
-    uint32_t programmable_core_type_index,
-    ChipId device_id,
-    const CoreCoord& logical_core,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
-    if (kernel_config_buffer == nullptr ||
-        hal.get_programmable_core_type(programmable_core_type_index) != HalProgrammableCoreType::TENSIX) {
-        return;
-    }
-    // Firmware finds each binary at kernel_config_base + its offset, in 32-bit arithmetic, so the offset reaches the
-    // shard wherever it is. kernel_config_base stays at KERNEL_CONFIG, where the rest of the block is.
-    const uint32_t shift =
-        GetKernelTextBase(hal, program, programmable_core_type_index, device_id, logical_core, kernel_config_buffer) -
-        static_cast<uint32_t>(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG));
-    for (uint32_t& kernel_text_offset : launch_msg.view().kernel_config().kernel_text_offset()) {
-        kernel_text_offset += shift;
-    }
-}
-
-void PrepareProgram(IDevice& device, Program& program) {
+void PrepareProgram(Device& device, Program& program) {
     // An emulated chip without dispatch firmware compiles the program when it launches it.
-    const auto& cluster = MetalContext::instance(extract_context_id(&device)).get_cluster();
+    const auto& cluster = MetalContext::instance(device.get_context_id()).get_cluster();
     if (cluster.get_target_device_type() != tt::TargetDevice::Emule || cluster.runs_dispatch_firmware()) {
         program.impl().compile(&device);
     }
     program.impl().finalize_dataflow_buffer_configs();
     if (!program.impl().is_finalized()) {
-        program.impl().finalize_offsets(&device);
+        program.impl().finalize_offsets(device);
     }
 }
 
-void ConfigureDeviceWithProgram(
-    IDevice& device,
-    Program& program,
-    bool force_slow_dispatch,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+void ConfigureDeviceWithProgram(Device& device, Program& program, bool force_slow_dispatch) {
     ZoneScoped;
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    MetalContext& metal_ctx = MetalContext::instance(device.get_context_id());
     // This function is shared between FD and SD.
     // We call this function when initializing HW Command Queues or when reading Profiler Device to Device
     // sync information from the accelerators.
@@ -179,36 +136,40 @@ void ConfigureDeviceWithProgram(
 
     auto device_id = device.id();
 
-    // Individual device allocators don't track mesh buffer allocations, so use the
-    // MeshDevice for validation when available to correctly detect CB/L1 buffer overlaps.
+    // Individual device allocators don't track mesh buffer allocations, so lay out L1 on the
+    // MeshDevice when there is one, to correctly detect CB/L1 buffer overlaps.
     auto mesh_device = device.get_mesh_device();
-    const IDevice* validation_device = mesh_device ? mesh_device.get() : &device;
 
     bool is_emulated = false;
 #ifdef TT_METAL_USE_EMULE
     is_emulated = metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
 #endif
 
-    // The block goes in each core type's KERNEL_CONFIG window, except the Tensix kernel binaries when they run from a
-    // kernel config buffer. Checked before the allocations below, so a program that does not fit fails without
-    // changing allocator or program state.
-    TT_FATAL(
-        kernel_config_buffer == nullptr || !is_emulated, "A kernel config buffer is not supported on emulated devices");
-    program.impl().check_kernel_config_fits(&device, kernel_config_buffer);
+    // The block goes in each core type's KERNEL_CONFIG window. Checked before the allocations below, so a program that
+    // does not fit fails without changing allocator or program state.
+    program.impl().check_kernel_config_fits(device);
 
-    try {
-        program.impl().prepare_ephemeral_allocation(validation_device);
-        program.impl().allocate_circular_buffers(validation_device);
-        program.impl().validate_circular_buffer_core_ranges(validation_device);
-        program.impl().validate_circular_buffer_region(validation_device);
-        program.impl().allocate_dataflow_buffers(validation_device);
+    // `l1_owner` is the MeshDeviceImpl or the lone Device.
+    auto lay_out_l1 = [&](const auto* l1_owner) {
+        program.impl().prepare_ephemeral_allocation(l1_owner);
+        program.impl().allocate_circular_buffers(l1_owner);
+        program.impl().validate_circular_buffer_core_ranges(l1_owner);
+        program.impl().validate_circular_buffer_region(l1_owner);
+        program.impl().allocate_dataflow_buffers(l1_owner);
         // Pre-size Metal 2.0 RTA/CRTA buffers from schema when not already reserved
         // (e.g. the Program constructor). Idempotent if Program::set_program_run_args already sized them.
         program.impl().reserve_runtime_arg_buffers();
         // Metal 2.0 scratchpads stack on the DFB allocations, so allocate them AFTER the DFBs are placed.
         // Scratchpads are passed as implicit CRTAs, so they must be allocated before the CRTAs are committed.
-        program.impl().allocate_scratchpads(validation_device);
-        program.impl().validate_dataflow_buffer_region(validation_device);
+        program.impl().allocate_scratchpads(l1_owner);
+        program.impl().validate_dataflow_buffer_region(l1_owner);
+    };
+    try {
+        if (mesh_device) {
+            lay_out_l1(&mesh_device->impl());
+        } else {
+            lay_out_l1(&device);
+        }
 
         // Emule-only static KERNEL_CONFIG-window overflow sanitizer (no-op on
         // hardware); a throw here is surfaced as an ASAN panic by the catch below.
@@ -243,12 +204,7 @@ void ConfigureDeviceWithProgram(
                     transfer_stats,
                     HostTransferCategory::ProgramBinariesSlowDispatch,
                     transfer_stats->enabled() ? kernel_group_binary_bytes(program, kernel_group, device) : 0);
-                ConfigureKernelGroup(
-                    program,
-                    kernel_group,
-                    device,
-                    logical_core,
-                    GetKernelTextBase(hal, program, index, device_id, logical_core, kernel_config_buffer));
+                ConfigureKernelGroup(program, kernel_group, device, logical_core, kernel_config_base);
             }
             // TODO: add support for CB for ethernet cores
             if (core_type == CoreType::WORKER) {
@@ -372,14 +328,10 @@ void ConfigureDeviceWithProgram(
 #endif
 }
 
-void WriteRuntimeArgsToDevice(
-    IDevice& device,
-    Program& program,
-    bool force_slow_dispatch,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+void WriteRuntimeArgsToDevice(Device& device, Program& program, bool force_slow_dispatch) {
     ZoneScoped;
     auto device_id = device.id();
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    MetalContext& metal_ctx = MetalContext::instance(device.get_context_id());
     // This function is shared between FD and SD.
     // We call this function when initializing HW Command Queues or when reading Profiler Device to Device
     // sync information from the accelerators.
@@ -390,7 +342,7 @@ void WriteRuntimeArgsToDevice(
     program.impl().validate_scratchpad_bindings();
     // Some callers write runtime args before configuring the program, so check here too that the block fits where
     // the args land.
-    program.impl().check_kernel_config_fits(&device, kernel_config_buffer);
+    program.impl().check_kernel_config_fits(device);
 
     const auto& hal = metal_ctx.hal();
     for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
@@ -455,19 +407,15 @@ void WriteRuntimeArgsToDevice(
     }
 }
 
-void WaitProgramDone(IDevice& device, const Program& program) {
-    auto& metal_ctx = MetalContext::instance(extract_context_id(&device));
+void WaitProgramDone(Device& device, const Program& program) {
+    auto& metal_ctx = MetalContext::instance(device.get_context_id());
     llrt::internal_::wait_for_idle(metal_ctx, device.id(), program.impl().logical_cores());
     host_capture::program_done(metal_ctx, device.id(), program);
 }
 
-void LaunchProgramAsync(
-    IDevice& device,
-    Program& program,
-    bool force_slow_dispatch,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+void LaunchProgramAsync(Device& device, Program& program, bool force_slow_dispatch) {
     ZoneScoped;
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    MetalContext& metal_ctx = MetalContext::instance(device.get_context_id());
     // Must be set by the user only when its safe to mix slow dispatch with fast dispatch (advanced feature).
     if (!force_slow_dispatch) {
         metal_ctx.device_manager()->check_dispatch_mode(/*fast_dispatch=*/false);
@@ -492,8 +440,8 @@ void LaunchProgramAsync(
 
     // First configure (allocate buffers + write configs/binaries), then write runtime args.
     // This allows us to allocate ephemeral scratchpad buffers, and pass their locations as implicit CRTAs.
-    ConfigureDeviceWithProgram(device, program, force_slow_dispatch, kernel_config_buffer);
-    WriteRuntimeArgsToDevice(device, program, force_slow_dispatch, kernel_config_buffer);
+    ConfigureDeviceWithProgram(device, program, force_slow_dispatch);
+    WriteRuntimeArgsToDevice(device, program, force_slow_dispatch);
 
 #ifdef TT_METAL_USE_EMULE
     // An emulated chip without dispatch firmware launches the program itself; PrepareProgram left its compile to it.
@@ -528,10 +476,6 @@ void LaunchProgramAsync(
             auto* kg = program.impl().kernels_on_core(logical_core, programmable_core_type_index);
             // Raw runtime id matches Tracy / fast dispatch; profiler ingest encodes with device_id once.
             kg->launch_msg.view().kernel_config().host_assigned_id() = program.get_runtime_id();
-            // A copy, so per-core kernel text offsets never stay in the group's launch message.
-            dev_msgs::launch_msg_t launch_msg = kg->launch_msg;
-            SetKernelTextOffsets(
-                launch_msg, hal, program, programmable_core_type_index, device_id, logical_core, kernel_config_buffer);
 
             auto physical_core = device.virtual_core_from_logical_core(logical_core, core_type);
             if (force_slow_dispatch) {
@@ -541,7 +485,7 @@ void LaunchProgramAsync(
             WriteLaunchMsgToCore(
                 device,
                 physical_core,
-                launch_msg.view(),
+                kg->launch_msg.view(),
                 kg->go_msg.view(),
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
@@ -549,12 +493,12 @@ void LaunchProgramAsync(
 }
 
 void WriteLaunchMsgToCore(
-    IDevice& device,
+    Device& device,
     const CoreCoord& virtual_core,
     dev_msgs::launch_msg_t::View launch_msg,
     dev_msgs::go_msg_t::ConstView go_msg,
     bool send_go) {
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    MetalContext& metal_ctx = MetalContext::instance(device.get_context_id());
     ScopedHostTransfer upload(
         &metal_ctx.host_transfer_stats(),
         HostTransferCategory::ProgramConfigSlowDispatch,

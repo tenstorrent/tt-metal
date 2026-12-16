@@ -4,7 +4,8 @@
 
 #include "hd_socket_test_utils.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal::distributed {
 

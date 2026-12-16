@@ -6,8 +6,8 @@
 
 #include <memory>
 #include <optional>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>               // RoutingDirection
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>         // Topology
+#include "tt_metal/fabric/mesh_graph.hpp"               // RoutingDirection
+#include "tt_metal/fabric/fabric_edm_types.hpp"         // Topology
 #include <hostdevcommon/fabric_common.h>                                // chan_id_t
 #include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"   // MasterRouterCandidate
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"          // ChipRoutingFacts
@@ -15,7 +15,7 @@
 #include <tt-umd/types/core_coordinates.hpp>                        // CoreType
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class Program;
 }  // namespace tt::tt_metal
 
@@ -93,7 +93,7 @@ public:
     static std::unique_ptr<FabricRouterBuilder> create(
         const FabricContext& fabric_context,
         CoreType dispatch_core_type,
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         FabricNodeId local_node,
         const RouterLocation& location,

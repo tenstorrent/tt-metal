@@ -19,7 +19,6 @@
 #include "perf_counters/eth_counters_inventory.h"
 
 namespace tt::tt_metal {
-class IDevice;
 class Program;
 class MetalContext;
 }  // namespace tt::tt_metal

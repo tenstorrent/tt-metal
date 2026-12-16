@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <sys/types.h>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <functional>
 #include <map>
 #include <sstream>
@@ -18,15 +17,10 @@
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
 #include "gtest/gtest.h"
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/df/float32.hpp"
 #include <tt-umd/types/arch.hpp>
-
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // A test for checking DEVICE_PRINT of configuration registers

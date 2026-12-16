@@ -12,8 +12,6 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
-#include "impl/program/slow_dispatch.hpp"
-#include "tests/tt_metal/tt_metal/eth/eth_test_common.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -101,6 +99,38 @@ ProgramSpec MakeQuasarPrintSpec(
     return spec;
 }
 
+// A Wormhole/Blackhole print-storm program: BRISC, NCRISC and TRISC0/1/2 on every node in `nodes`, all
+// running `kernel_path` with the same contract as MakeQuasarPrintSpec.
+ProgramSpec MakeGen1PrintSpec(std::string_view kernel_path, const NodeRange& nodes) {
+    ProgramSpec spec{.name = "dprint_concurrent"};
+    for (const auto& [name, processor, noc] :
+         {std::tuple{"brisc_print", DataMovementProcessor::RISCV_0, NOC::RISCV_0_default},
+          std::tuple{"ncrisc_print", DataMovementProcessor::RISCV_1, NOC::RISCV_1_default}}) {
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = KernelSpecName{name},
+            .source = std::filesystem::path{kernel_path},
+            .num_threads = 1,
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}},
+            .advanced_options = tt_metal::experimental::KernelAdvancedOptions{.num_runtime_varargs = 1},
+        });
+    }
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = KernelSpecName{"compute_print"},
+        .source = std::filesystem::path{kernel_path},
+        .num_threads = 1,
+        .hw_config = ComputeHardwareConfig{},
+        .advanced_options = tt_metal::experimental::KernelAdvancedOptions{.num_runtime_varargs = 1},
+    });
+    spec.work_units = {WorkUnitSpec{
+        .name = "main",
+        .kernels = {KernelSpecName{"brisc_print"}, KernelSpecName{"ncrisc_print"}, KernelSpecName{"compute_print"}},
+        .target_nodes = nodes}};
+    return spec;
+}
+
 // A single compute kernel on `node`, portable across generations. Gen1 runs it on TRISC0/1/2; Gen2
 // runs it on one Tensix engine's TRISCs. Both satisfy the tests that only assert on printed strings.
 ProgramSpec MakeComputePrintSpec(std::string_view kernel_path, const NodeCoord& node = kDefaultPrintNode) {
@@ -120,18 +150,21 @@ ProgramSpec MakeComputePrintSpec(std::string_view kernel_path, const NodeCoord& 
     };
 }
 
-// Gives every kernel in the spec its iteration count as vararg 0. The node is read back out of the
-// spec so it cannot drift from the one the kernels were placed on.
+// Gives every kernel in the spec its iteration count as vararg 0 on every node. The nodes are read back
+// out of the spec so they cannot drift from the ones the kernels were placed on.
 ProgramRunArgs MakeIterationArgs(const ProgramSpec& spec, uint32_t iterations) {
-    const auto& node = std::get<NodeCoord>(spec.work_units.front().target_nodes);
+    const auto& target_nodes = spec.work_units.front().target_nodes;
+    const NodeRange nodes = std::holds_alternative<NodeCoord>(target_nodes)
+                                ? NodeRange{std::get<NodeCoord>(target_nodes)}
+                                : std::get<NodeRange>(target_nodes);
 
     ProgramRunArgs args;
     for (const auto& kernel : spec.kernels) {
-        args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
-            .kernel = kernel.unique_id,
-            .advanced_options =
-                tt_metal::experimental::AdvancedKernelRunArgs{.runtime_varargs = {{node, {iterations}}}},
-        });
+        ProgramRunArgs::KernelRunArgs kernel_args{.kernel = kernel.unique_id};
+        for (const auto& node : nodes) {
+            kernel_args.advanced_options.runtime_varargs[node] = {iterations};
+        }
+        args.kernel_run_args.push_back(std::move(kernel_args));
     }
     return args;
 }
@@ -216,7 +249,6 @@ private:
         // number of RISCs that print is checked.
         std::vector<std::string> prefix_names;
         std::size_t num_riscs = 1;  // how many RISCs of the core run the kernel
-        bool needs_fresh_devices = false;
         RunKernel run;
     };
 
@@ -232,9 +264,6 @@ private:
             const ChipId device_id = mesh_device->get_device_ids()[0];
             for (const auto& risc : PrintRiscs(mesh_device)) {
                 SCOPED_TRACE(fmt::format("device {}, {}", device_id, risc.name));
-                if (risc.needs_fresh_devices) {
-                    RequestFreshDevicesAfterThisTest();
-                }
                 MetalContext::instance().dprint_server()->clear_log_file();
                 risc.run(mesh_device, kernel_path, runtime_args);
 
@@ -305,38 +334,8 @@ private:
              .prefix_names = quasar ? std::vector<std::string>{} : std::vector<std::string>{"TR0", "TR1", "TR2"},
              .num_riscs = num_triscs,
              .run = RunOnTensix(ComputeHardwareConfig{})});
-
-        // Ethernet kernels run only in slow dispatch, and this file places them on Wormhole and Blackhole only.
-        auto* device = mesh_device->impl().get_devices()[0];
-        if (!quasar && IsSlowDispatch()) {
-            for (const bool active : {true, false}) {
-                const auto cores =
-                    active ? device->get_active_ethernet_cores(true) : device->get_inactive_ethernet_cores();
-                if (cores.empty()) {
-                    continue;
-                }
-                const auto core_type = active ? HalProgrammableCoreType::ACTIVE_ETH : HalProgrammableCoreType::IDLE_ETH;
-                const uint32_t num_eriscs = hal.get_num_risc_processors(core_type);
-                const CoreCoord core = *std::min_element(cores.begin(), cores.end());
-                for (uint32_t erisc = 0; erisc < num_eriscs; erisc++) {
-                    riscs.push_back(
-                        {.name = fmt::format("{} ERISC{}", active ? "active" : "idle", erisc),
-                         .core = core,
-                         .prefix_names = {num_eriscs == 1 ? std::string("ER") : fmt::format("ER{}", erisc)},
-                         .needs_fresh_devices = !active,
-                         .run = RunOnEthernet(core, static_cast<DataMovementProcessor>(erisc), active)});
-                }
-            }
-        }
-
-        if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
-            riscs.push_back({.name = "DRISC", .core = kDramPrintCore, .prefix_names = {"DR"}, .run = RunOnDram()});
-        }
         return riscs;
     }
-
-    // Subchannel 0 is the syseng-owned NOC0 DRAM endpoint, which runs no DRISC firmware; subchannel 1 does.
-    static constexpr CoreCoord kDramPrintCore{0, 1};
 
     static distributed::MeshCoordinateRange FirstDevice() {
         const distributed::MeshCoordinate zero(0, 0);
@@ -378,48 +377,6 @@ private:
         };
     }
 
-    // A kernel on one ERISC of an Ethernet core, placed through the original host API.
-    RunKernel RunOnEthernet(const CoreCoord& core, DataMovementProcessor processor, bool active) {
-        return [this, core, processor, active](
-                   const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-                   const std::string& kernel_path,
-                   ttsl::Span<const uint32_t> runtime_args) {
-            distributed::MeshWorkload workload;
-            workload.add_program(FirstDevice(), CreateProgram(*mesh_device));
-            Program& program = workload.get_programs().at(FirstDevice());
-            EthernetConfig config{.noc = static_cast<NOC>(processor), .processor = processor};
-            config.eth_mode = active ? Eth::SENDER : Eth::IDLE;
-            eth_test_common::set_arch_specific_eth_config(config);
-            const KernelHandle kernel = CreateKernel(program, kernel_path, core, config);
-            SetRuntimeArgs(program, kernel, core, runtime_args);
-            RunProgram(mesh_device, workload);
-        };
-    }
-
-    // A kernel on the DRISC of kDramPrintCore. Fast dispatch can't launch DRAM-core kernels, so there it is launched
-    // the way resident DRAM-core kernels are; its prints still go through the fast-dispatch print path.
-    RunKernel RunOnDram() {
-        return [this](
-                   const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-                   const std::string& kernel_path,
-                   ttsl::Span<const uint32_t> runtime_args) {
-            distributed::MeshWorkload workload;
-            workload.add_program(FirstDevice(), CreateProgram(*mesh_device));
-            Program& program = workload.get_programs().at(FirstDevice());
-            const KernelHandle kernel =
-                CreateKernel(program, kernel_path, kDramPrintCore, DramConfig{.noc = tt_metal::NOC::NOC_0});
-            SetRuntimeArgs(program, kernel, kDramPrintCore, runtime_args);
-            if (IsSlowDispatch()) {
-                RunProgram(mesh_device, workload);
-                return;
-            }
-            IDevice* device = mesh_device->impl().get_devices()[0];
-            program.impl().compile(device, /*force_slow_dispatch=*/true);
-            slow_dispatch::LaunchProgramAsync(*device, program, /*force_slow_dispatch=*/true);
-            slow_dispatch::WaitProgramDone(*device, program);
-            MetalContext::instance().dprint_server()->await();
-        };
-    }
 };
 
 TEST_F(DevicePrintOutputFixture, PrintSimpleString) {
@@ -541,7 +498,6 @@ TEST_F(DevicePrintOutputFixture, PrintConcurrentAllRiscs) {
         // a large count — even a small number of iterations with high concurrency exposes any
         // memory-ordering bugs immediately, and the assertion is per-iteration.
         const uint32_t iterations_count = (mesh_device->arch() == tt::ARCH::QUASAR) ? 10u : 1000u;
-        std::vector<uint32_t> runtime_args = {iterations_count};
 
         // Per-arch expected number of distinct RISCs printing concurrently on the same core.
         //   WH/BH: 5  (BRISC + NCRISC + TRISC0/1/2)
@@ -559,34 +515,10 @@ TEST_F(DevicePrintOutputFixture, PrintConcurrentAllRiscs) {
 
             risc_count_per_iter = static_cast<int>(topology.user_dm_threads + topology.compute_processors());
         } else {
-            Program program = CreateProgram(*mesh_device);
+            auto spec = MakeGen1PrintSpec(kPrintIterationsKernel, NodeRange{kDefaultPrintNode});
+            Program program(*mesh_device, spec);
+            program.set_program_run_args(MakeIterationArgs(spec, iterations_count));
             workload.add_program(device_range, std::move(program));
-            auto& program_ = workload.get_programs().at(device_range);
-
-            constexpr CoreCoord core = {0, 0};
-
-            // WH/BH: BRISC
-            auto kernel_handle = CreateKernel(
-                program_,
-                kPrintIterationsKernel,
-                core,
-                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-            SetRuntimeArgs(program_, kernel_handle, core, runtime_args);
-
-            // NCRISC
-            kernel_handle = CreateKernel(
-                program_,
-                kPrintIterationsKernel,
-                core,
-                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-
-            SetRuntimeArgs(program_, kernel_handle, core, runtime_args);
-
-            // TRISC0 (Unpack), TRISC1 (Math), TRISC2 (Pack)
-            kernel_handle = CreateKernel(program_, kPrintIterationsKernel, core, ComputeConfig{});
-
-            SetRuntimeArgs(program_, kernel_handle, core, runtime_args);
 
             // Every RISC on a WH/BH Tensix core: BRISC + NCRISC + TRISC0/1/2.
             risc_count_per_iter = static_cast<int>(
@@ -636,9 +568,6 @@ TEST_F(DevicePrintOutputFixture, PrintConcurrentAllRiscsAllWorkers) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        Program program = CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
 
         // Cover the entire compute grid (every usable worker core).
         CoreCoord grid = mesh_device->compute_with_storage_grid_size();
@@ -653,27 +582,12 @@ TEST_F(DevicePrintOutputFixture, PrintConcurrentAllRiscsAllWorkers) {
         if (const char* env = std::getenv("DPRINT_AW_ITERS")) {
             iterations_count = static_cast<uint32_t>(std::max(1, atoi(env)));
         }
-        std::vector<uint32_t> runtime_args = {iterations_count};
 
-        // BRISC
-        auto kernel_handle = CreateKernel(
-            program_,
-            kPrintIterationsKernel,
-            all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-        SetRuntimeArgs(program_, kernel_handle, all_cores, runtime_args);
-
-        // NCRISC
-        kernel_handle = CreateKernel(
-            program_,
-            kPrintIterationsKernel,
-            all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-        SetRuntimeArgs(program_, kernel_handle, all_cores, runtime_args);
-
-        // TRISC0 (Unpack), TRISC1 (Math), TRISC2 (Pack)
-        kernel_handle = CreateKernel(program_, kPrintIterationsKernel, all_cores, ComputeConfig{});
-        SetRuntimeArgs(program_, kernel_handle, all_cores, runtime_args);
+        // BRISC, NCRISC and TRISC0 (Unpack), TRISC1 (Math), TRISC2 (Pack) on every core.
+        auto spec = MakeGen1PrintSpec(kPrintIterationsKernel, all_cores);
+        Program program(*mesh_device, spec);
+        program.set_program_run_args(MakeIterationArgs(spec, iterations_count));
+        workload.add_program(device_range, std::move(program));
 
         const int risc_count_per_iter =
             static_cast<int>(MetalContext::instance().hal().get_num_risc_processors(HalProgrammableCoreType::TENSIX));

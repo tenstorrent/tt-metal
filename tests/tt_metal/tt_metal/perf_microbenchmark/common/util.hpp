@@ -9,11 +9,10 @@
 #include <numeric>
 #include <vector>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "hostdevcommon/dprint_common.h"
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include <llrt/tt_cluster.hpp>
 
@@ -84,7 +83,7 @@ inline uint64_t get_t0_to_any_riscfw_end_cycle(
     return t0_to_any_riscfw_end;
 }
 
-inline int get_tt_npu_clock(tt::tt_metal::IDevice* device) {
+inline int get_tt_npu_clock(tt::tt_metal::Device* device) {
     return tt::tt_metal::MetalContext::instance().get_cluster().get_device_aiclk(device->id());
 }
 

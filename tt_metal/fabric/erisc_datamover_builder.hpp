@@ -5,12 +5,12 @@
 #pragma once
 
 #include <tt-metalium/data_formats/data_format.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <tt-metalium/workload/program.hpp>
 
 #include <tt-umd/types/cluster_descriptor_types.hpp>
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <hostdevcommon/fabric_common.h>
 #include <hostdevcommon/fabric_router_shape.h>
@@ -35,6 +35,7 @@ class Cluster;
 }  // namespace tt
 
 namespace tt::tt_metal {
+class Device;
 class Hal;
 }  // namespace tt::tt_metal
 
@@ -465,7 +466,7 @@ public:
     static FabricEriscDatamoverBuilder build(
         const FabricContext& fabric_context,
         CoreType dispatch_core_type,
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         const tt::tt_metal::CoreCoord& ethernet_core,
         const FabricNodeId& local_fabric_node_id,
@@ -537,11 +538,6 @@ public:
     void dump_to_log() const {
         // TODO
     }
-
-    void teardown_from_host(
-        tt::tt_metal::IDevice* d,
-        tt::tt_fabric::TerminationSignal termination_signal =
-            tt::tt_fabric::TerminationSignal::IMMEDIATELY_TERMINATE) const;
 
     void set_firmware_context_switch_interval(size_t interval);
     void set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType type);

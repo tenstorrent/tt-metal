@@ -1,11 +1,4 @@
 set(TT_METAL_PUBLIC_API
-    api/internal/service/service_core_manager.hpp
-    api/internal/disaggregation/layer_ack_decoder.hpp
-    api/internal/disaggregation/layer_completion_message.hpp
-    api/internal/disaggregation/layer_completion_queue.hpp
-    api/internal/disaggregation/layer_completion_router.hpp
-    api/internal/reload_table.hpp
-    api/internal/drisc_service/client.hpp
     api/tt-metalium/mesh/allocator.hpp
     api/tt-metalium/workload/specification/compute_modes.hpp
     api/tt-metalium/data_formats/bfloat16.hpp
@@ -17,16 +10,12 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/memory/buffer/buffer_distribution_spec.hpp
     api/tt-metalium/memory/buffer/buffer_page_mapping.hpp
     api/tt-metalium/memory/buffer/buffer_types.hpp
-    api/tt-metalium/workload/legacy/circular_buffer.hpp
-    api/tt-metalium/workload/legacy/circular_buffer_config.hpp
-    api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
     api/tt-metalium/discovery/metal_device_properties.hpp
     api/tt-metalium/discovery/metal_env.hpp
     api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
-    api/tt-metalium/mesh/legacy/device.hpp
     api/tt-metalium/vocabulary/device_types.hpp
     api/tt-metalium/mesh/dispatch_core_config.hpp
     api/tt-metalium/execution/distributed.hpp
@@ -34,41 +23,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/memory/buffer/distributed_host_buffer.hpp
     api/tt-metalium/experimental/sram_arena/sram_arena.hpp
     api/tt-metalium/experimental/sram_arena/sram_arena_properties.hpp
-    api/tt-metalium/experimental/allocation_context.hpp
-    api/tt-metalium/experimental/allocator.hpp
-    api/tt-metalium/experimental/dispatch_telemetry.hpp
-    api/tt-metalium/experimental/mesh_device_ownership.hpp
-    api/tt-metalium/experimental/mesh_device_properties.hpp
-    api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
-    api/tt-metalium/experimental/trace_allocation_tracker.hpp
-    api/tt-metalium/experimental/core_subset_write/buffer_write.hpp
-    api/tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp
-    api/tt-metalium/experimental/core_subset_write/tensor.hpp
-    api/tt-metalium/experimental/device.hpp
-    api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
-    api/tt-metalium/experimental/dispatch_context.hpp
-    api/tt-metalium/experimental/distributed_context.hpp
-    api/tt-metalium/experimental/fabric/fabric.hpp
-    api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
-    api/tt-metalium/experimental/fabric/mesh_graph.hpp
-    api/tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp
-    api/tt-metalium/experimental/fabric/pipeline_builder.hpp
-    api/tt-metalium/experimental/cb_descriptor_options.hpp
-    api/tt-metalium/experimental/forge_backdoor/global_semaphore.hpp
-    api/tt-metalium/experimental/global_circular_buffer.hpp
-    api/tt-metalium/experimental/inspector.hpp
-    api/tt-metalium/experimental/inspector_config.hpp
-    api/tt-metalium/experimental/jit_telemetry.hpp
-    api/tt-metalium/experimental/kernel_cache.hpp
-    api/tt-metalium/experimental/kernel_config_buffer.hpp
-    api/tt-metalium/experimental/operation_timeout.hpp
-    api/tt-metalium/experimental/lightmetal/lightmetal_api.hpp
-    api/tt-metalium/experimental/lightmetal/lightmetal_binary.hpp
-    api/tt-metalium/experimental/lightmetal/lightmetal_capture_utils.hpp
-    api/tt-metalium/experimental/lightmetal/lightmetal_replay.hpp
-    api/tt-metalium/experimental/mesh_program_descriptor.hpp
-    api/tt-metalium/experimental/blaze/named_kernel_args.hpp
     api/tt-metalium/experimental/metal2_host_api/advanced_options.hpp
     api/tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp
     api/tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp
@@ -91,49 +46,10 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/specification/tensor_spec_relaxations.hpp
     api/tt-metalium/workload/utils/group.hpp
     api/tt-metalium/workload/utils/table.hpp
-    api/tt-metalium/experimental/mock_device/mock_allocator.hpp
-    api/tt-metalium/experimental/mock_device/mock_device.hpp
-    api/tt-metalium/experimental/noc_estimator/noc_estimator.hpp
-    api/tt-metalium/experimental/noc_estimator/types.hpp
-    api/tt-metalium/experimental/offline_kernel_compile.hpp
-    api/tt-metalium/experimental/per_core_allocation/allocator_mode.hpp
-    api/tt-metalium/experimental/per_core_allocation/allocator_state.hpp
-    api/tt-metalium/experimental/per_core_allocation/buffer.hpp
-    api/tt-metalium/experimental/per_core_allocation/device_memory_span.hpp
-    api/tt-metalium/experimental/per_core_allocation/memory_config.hpp
-    api/tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp
-    api/tt-metalium/experimental/range_lockstep_allocation/buffer.hpp
-    api/tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp
-    api/tt-metalium/experimental/realtime_profiler.hpp
     api/tt-metalium/experimental/pinned_memory.hpp
-    api/tt-metalium/experimental/shard_data_transfer.hpp
     api/tt-metalium/experimental/prefetcher_pipe.hpp
-    api/tt-metalium/experimental/sender_core_type.hpp
-    api/tt-metalium/experimental/kernel_cores.hpp
-    api/tt-metalium/experimental/op_profiler_support.hpp
-    api/tt-metalium/experimental/profiler.hpp
-    api/tt-metalium/experimental/program_preparation.hpp
-    api/tt-metalium/experimental/streaming_profiler.hpp
-    api/tt-metalium/experimental/program_descriptor_patching.hpp
-    api/tt-metalium/experimental/sockets/d2h_socket.hpp
-    api/tt-metalium/experimental/sockets/d2h_stream_service_descriptor.hpp
-    api/tt-metalium/experimental/sockets/h2d_socket.hpp
-    api/tt-metalium/experimental/sockets/h2d_stream_service_descriptor.hpp
-    api/tt-metalium/experimental/sockets/hd_socket_descriptor.hpp
-    api/tt-metalium/experimental/sockets/mesh_socket.hpp
-    api/tt-metalium/experimental/sockets/named_shm.hpp
-    api/tt-metalium/experimental/sockets/shm_resource_tracker.hpp
-    api/tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp
-    api/tt-metalium/experimental/distributed_tensor/topology/distributed_tensor_configs.hpp
-    api/tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp
-    api/tt-metalium/experimental/byte_based_tensor_transfers.hpp
-    api/tt-metalium/experimental/tensor_apis_with_pad_values.hpp
-    api/tt-metalium/experimental/host_bfp_conversion.hpp
-    api/tt-metalium/experimental/tensor_host_pad_apis.hpp
     api/tt-metalium/experimental/tensor_prefetcher.hpp
-    api/tt-metalium/experimental/tensor_serialization_support.hpp
-    api/tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp
-    api/tt-metalium/experimental/work_split.hpp
+    api/tt-metalium/experimental/sender_core_type.hpp
     api/tt-metalium/memory/tensor/host_tensor.hpp
     api/tt-metalium/memory/tensor/mesh_tensor.hpp
     api/tt-metalium/memory/tensor/spec/layout/alignment.hpp
@@ -144,34 +60,12 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/memory/tensor/spec/tensor_spec.hpp
     api/tt-metalium/memory/tensor/tensor_apis.hpp
     api/tt-metalium/memory/tensor/tensor_types.hpp
-    api/tt-metalium/experimental/udm/mesh_builder.hpp
-    api/tt-metalium/experimental/udm/mesh_circular_buffer.hpp
-    api/tt-metalium/experimental/udm/mesh_kernel.hpp
-    api/tt-metalium/experimental/udm/mesh_program.hpp
-    api/tt-metalium/experimental/udm/mesh_semaphore.hpp
-    api/tt-metalium/experimental/udm/mesh_tensor_builder.hpp
-    api/tt-metalium/experimental/udm/mesh_utils.hpp
-    api/tt-metalium/experimental/udm/types.hpp
     api/tt-metalium/data_formats/face_geometry.hpp
-    api/tt-metalium/memory/cross_program/global_circular_buffer.hpp
     api/tt-metalium/memory/cross_program/global_semaphore.hpp
     api/tt-metalium/observability/capture_hooks.hpp
     api/tt-metalium/discovery/hal.hpp
     api/tt-metalium/vocabulary/hal_types.hpp
-    api/tt-metalium/workload/legacy/host_api.hpp
     api/tt-metalium/memory/buffer/host_buffer.hpp
-    api/tt-metalium/data_formats/int8.hpp
-    api/internal/blitz_decode_pipeline.hpp
-    api/internal/cluster.hpp
-    api/internal/cluster_noc_helpers.hpp
-    api/internal/mesh_device.hpp
-    api/internal/disaggregation/kv_chunk_address_table.hpp
-    api/internal/disaggregation/kv_chunk_table_cache.hpp
-    api/internal/fabric.hpp
-    api/internal/fabric/inter_domain.hpp
-    api/internal/graph_function_abort.hpp
-    api/internal/l1_ecc_halt.hpp
-    api/tt-metalium/workload/legacy/kernel_types.hpp
     api/tt-metalium/utils/math.hpp
     api/tt-metalium/vocabulary/maybe_remote.hpp
     api/tt-metalium/memory/utils/memory_pin.hpp
@@ -189,14 +83,11 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/data_formats/mxfp6.hpp
     api/tt-metalium/data_formats/mxfp8.hpp
     api/tt-metalium/data_formats/mxint.hpp
-    api/tt-metalium/workload/legacy/workload_descriptor.hpp
     api/tt-metalium/observability/profiler/device_profiler.hpp
     api/tt-metalium/observability/profiler/profiler_optional_metadata.hpp
     api/tt-metalium/observability/profiler/profiler_types.hpp
     api/tt-metalium/workload/program.hpp
     api/tt-metalium/utils/program_cache.hpp
-    api/tt-metalium/workload/legacy/program_descriptors.hpp
-    api/tt-metalium/workload/legacy/runtime_args_data.hpp
     api/tt-metalium/vocabulary/shape.hpp
     api/tt-metalium/vocabulary/shape2d.hpp
     api/tt-metalium/vocabulary/shape_base.hpp
@@ -204,102 +95,15 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/mesh/sub_device.hpp
     api/tt-metalium/mesh/sub_device_types.hpp
     api/tt-metalium/discovery/system_mesh.hpp
-    api/tt-metalium/workload/legacy/tensor_accessor_args.hpp
     api/tt-metalium/data_formats/tile.hpp
     api/tt-metalium/data_formats/tilize_utils.hpp
     api/tt-metalium/data_formats/data_format.hpp
     api/tt-metalium/execution/slow_dispatch.hpp
-    api/tt-metalium/data_formats/uint8.hpp
     api/tt-metalium/utils/runtime_config.hpp
     api/tt-metalium/utils/work_split.hpp
 )
-set(TT_METAL_DEPRECATED_API
-    api/tt-metalium/allocator.hpp
-    api/tt-metalium/base_types.hpp
-    api/tt-metalium/bfloat16.hpp
-    api/tt-metalium/bfloat2.hpp
-    api/tt-metalium/bfloat4.hpp
-    api/tt-metalium/bfloat8.hpp
-    api/tt-metalium/buffer.hpp
-    api/tt-metalium/buffer_distribution_spec.hpp
-    api/tt-metalium/buffer_page_mapping.hpp
-    api/tt-metalium/buffer_types.hpp
-    api/tt-metalium/circular_buffer.hpp
-    api/tt-metalium/circular_buffer_config.hpp
-    api/tt-metalium/circular_buffer_constants.h
-    api/tt-metalium/cluster.hpp
-    api/tt-metalium/constants.hpp
-    api/tt-metalium/core_coord.hpp
-    api/tt-metalium/device.hpp
-    api/tt-metalium/device_types.hpp
-    api/tt-metalium/dispatch_core_common.hpp
-    api/tt-metalium/distributed.hpp
-    api/tt-metalium/distributed_context.hpp
-    api/tt-metalium/distributed_host_buffer.hpp
-    api/tt-metalium/face_geometry.hpp
-    api/tt-metalium/float8.hpp
-    api/tt-metalium/global_circular_buffer.hpp
-    api/tt-metalium/global_semaphore.hpp
-    api/tt-metalium/graph_tracking.hpp
-    api/tt-metalium/hal.hpp
-    api/tt-metalium/hal_types.hpp
-    api/tt-metalium/host_api.hpp
-    api/tt-metalium/host_buffer.hpp
-    api/tt-metalium/int8.hpp
-    api/tt-metalium/kernel_types.hpp
-    api/tt-metalium/math.hpp
-    api/tt-metalium/maybe_remote.hpp
-    api/tt-metalium/memory_pin.hpp
-    api/tt-metalium/memory_reporter.hpp
-    api/tt-metalium/mesh_buffer.hpp
-    api/tt-metalium/mesh_command_queue.hpp
-    api/tt-metalium/mesh_config.hpp
-    api/tt-metalium/mesh_coord.hpp
-    api/tt-metalium/mesh_device.hpp
-    api/tt-metalium/mesh_device_view.hpp
-    api/tt-metalium/mesh_event.hpp
-    api/tt-metalium/mesh_trace_id.hpp
-    api/tt-metalium/mesh_workload.hpp
-    api/tt-metalium/mxfp4.hpp
-    api/tt-metalium/mxfp6.hpp
-    api/tt-metalium/mxfp8.hpp
-    api/tt-metalium/mxint.hpp
-    api/tt-metalium/profiler_optional_metadata.hpp
-    api/tt-metalium/profiler_types.hpp
-    api/tt-metalium/program.hpp
-    api/tt-metalium/program_cache.hpp
-    api/tt-metalium/program_descriptors.hpp
-    api/tt-metalium/runtime_args_data.hpp
-    api/tt-metalium/shape.hpp
-    api/tt-metalium/shape2d.hpp
-    api/tt-metalium/shape_base.hpp
-    api/tt-metalium/shard_data_transfer.hpp
-    api/tt-metalium/sub_device.hpp
-    api/tt-metalium/sub_device_types.hpp
-    api/tt-metalium/system_mesh.hpp
-    api/tt-metalium/tensor/host_tensor.hpp
-    api/tt-metalium/tensor/mesh_tensor.hpp
-    api/tt-metalium/tensor/spec/layout/alignment.hpp
-    api/tt-metalium/tensor/spec/layout/layout.hpp
-    api/tt-metalium/tensor/spec/layout/page_config.hpp
-    api/tt-metalium/tensor/spec/layout/tensor_layout.hpp
-    api/tt-metalium/tensor/spec/memory_config/memory_config.hpp
-    api/tt-metalium/tensor/spec/tensor_spec.hpp
-    api/tt-metalium/tensor/tensor_apis.hpp
-    api/tt-metalium/tensor/tensor_types.hpp
-    api/tt-metalium/tensor_accessor_args.hpp
-    api/tt-metalium/tile.hpp
-    api/tt-metalium/tilize_utils.hpp
-    api/tt-metalium/tt_backend_api_types.hpp
-    api/tt-metalium/tt_metal.hpp
-    api/tt-metalium/uint8.hpp
-    api/tt-metalium/work_split.hpp
-    api/tt-metalium/workload_descriptor.hpp
-)
-
 set(TT_METAL_SOURCES
     impl/host_api/tt_metal.cpp
-    impl/experimental/offline_compile/offline_kernel_compile.cpp
     impl/graph/graph_tracking.cpp
     impl/streaming_profiler/api.cpp
     impl/streaming_profiler/decode.cpp
@@ -318,7 +122,7 @@ set(TT_METAL_SOURCES
 )
 
 set(JITAPI_FILES
-    api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
+    fabric/fabric_edm_types.hpp
     core_descriptors/blackhole_140_arch.yaml
     core_descriptors/blackhole_140_arch_eth_dispatch.yaml
     core_descriptors/blackhole_140_arch_fabric_mux.yaml

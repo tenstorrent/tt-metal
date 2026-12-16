@@ -57,15 +57,6 @@ class DeviceBinaryStatus:
 
 
 @dataclass
-class MeshWorkloadRuntimeEntry:
-    workloadId: int
-    runtimeId: int
-    operationName: str = ""
-    operationParameters: str = ""
-    traceId: int = 0xFFFFFFFF
-
-
-@dataclass
 class ProgramData:
     id: int
     compiled: bool
@@ -316,47 +307,6 @@ class InspectorLogsData:
 
     def getMeshDevices(self):
         return self.mesh_devices
-
-    def _get_runtime_entries(self) -> list[MeshWorkloadRuntimeEntry]:
-        """Parse runtime entries from logs"""
-        yaml_path = os.path.join(self.log_directory, "mesh_workloads_log.yaml")
-        data = read_yaml(yaml_path)
-        runtime_entries = []
-        # Build a map from (workload_id, runtime_id) -> entry so runtime_entry logs can enrich them
-        entry_map: dict[tuple[int, int], MeshWorkloadRuntimeEntry] = {}
-        for entry in data:
-            if "workload_runtime_id" in entry:
-                info = entry["workload_runtime_id"]
-                wid = int(info.get("mesh_workload_id"))
-                rid = int(info.get("runtime_id"))
-                re = MeshWorkloadRuntimeEntry(workloadId=wid, runtimeId=rid)
-                runtime_entries.append(re)
-                entry_map[(wid, rid)] = re
-            elif "runtime_entry" in entry:
-                info = entry["runtime_entry"]
-                wid = int(info.get("mesh_workload_id"))
-                rid = int(info.get("runtime_id"))
-                trace_id = int(info["trace_id"])
-                existing = entry_map.get((wid, rid))
-                if existing is not None:
-                    existing.operationName = info.get("name", "")
-                    existing.operationParameters = info.get("parameters", "")
-                    existing.traceId = trace_id
-                else:
-                    re = MeshWorkloadRuntimeEntry(
-                        workloadId=wid,
-                        runtimeId=rid,
-                        operationName=info.get("name", ""),
-                        operationParameters=info.get("parameters", ""),
-                        traceId=trace_id,
-                    )
-                    runtime_entries.append(re)
-                    entry_map[(wid, rid)] = re
-        return runtime_entries
-
-    def getMeshWorkloadRuntimeEntries(self):
-        GetMeshWorkloadRuntimeEntriesResults = namedtuple("GetMeshWorkloadRuntimeEntriesResults", ["runtimeEntries"])
-        return GetMeshWorkloadRuntimeEntriesResults(runtimeEntries=self._get_runtime_entries())
 
     @cached_property
     def kernels(self) -> dict[int, KernelData]:

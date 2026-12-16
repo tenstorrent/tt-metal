@@ -2,19 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <algorithm>
-
-#include <tt-metalium/experimental/distributed_tensor/topology/distributed_tensor_configs.hpp>
+#include "impl/tensor/topology/distributed_tensor_configs.hpp"
 #include <tt_stl/overloaded.hpp>
 
 namespace tt::tt_metal::distributed {
-namespace {
-
-bool is_nonzero_mesh_offset(const MeshCoordinate& offset) {
-    return std::any_of(offset.coords().begin(), offset.coords().end(), [](uint32_t v) { return v != 0; });
-}
-
-}  // namespace
 
 std::ostream& operator<<(std::ostream& os, const MeshMapperConfig::Placement& placement) {
     std::visit(
@@ -23,26 +14,6 @@ std::ostream& operator<<(std::ostream& os, const MeshMapperConfig::Placement& pl
             [&](const MeshMapperConfig::Shard& shard) { os << "PlacementShard(" << shard.dim << ")"; },
         },
         placement);
-    return os;
-}
-
-std::ostream& operator<<(std::ostream& os, const MeshMapperConfig& config) {
-    os << "MeshMapperConfig(";
-    os << "placements: [";
-    for (int i = 0; i < config.placements.size(); ++i) {
-        if (i > 0) {
-            os << ", ";
-        }
-        os << config.placements[i];
-    }
-    os << "]";
-    if (config.mesh_shape_override.has_value()) {
-        os << ", mesh_shape_override=" << *config.mesh_shape_override;
-    }
-    if (is_nonzero_mesh_offset(config.mesh_offset_override)) {
-        os << ", mesh_offset_override=" << config.mesh_offset_override;
-    }
-    os << ")";
     return os;
 }
 
@@ -55,26 +26,6 @@ bool operator==(const MeshMapperConfig::Placement& lhs, const MeshMapperConfig::
         },
         lhs,
         rhs);
-}
-
-std::ostream& operator<<(std::ostream& os, const MeshComposerConfig& config) {
-    os << "MeshComposerConfig(";
-    os << "dims: [";
-    for (int i = 0; i < config.dims.size(); ++i) {
-        if (i > 0) {
-            os << ", ";
-        }
-        os << config.dims[i];
-    }
-    os << "]";
-    if (config.mesh_shape_override.has_value()) {
-        os << ", mesh_shape_override=" << *config.mesh_shape_override;
-    }
-    if (is_nonzero_mesh_offset(config.mesh_offset_override)) {
-        os << ", mesh_offset_override=" << config.mesh_offset_override;
-    }
-    os << ")";
-    return os;
 }
 
 }  // namespace tt::tt_metal::distributed

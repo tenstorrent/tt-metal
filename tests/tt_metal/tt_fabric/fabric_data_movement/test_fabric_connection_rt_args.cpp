@@ -14,7 +14,7 @@
 #include <optional>
 #include <stdexcept>
 
-#include <internal/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>

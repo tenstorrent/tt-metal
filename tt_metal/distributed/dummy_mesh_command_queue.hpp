@@ -25,10 +25,10 @@ protected:
         void* dst,
         std::shared_ptr<experimental::PinnedMemory> pinned_memory,
         const std::optional<BufferRegion>& region,
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
     void submit_memcpy_request(
-        std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
+        std::unordered_map<Device*, uint32_t>& num_txns_per_device,
         bool blocking,
         std::vector<MemoryPin> memory_pins = {}) override;
     void finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;

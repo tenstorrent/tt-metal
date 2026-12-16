@@ -21,9 +21,8 @@ These workflows also rely on Dockerized Metal Containers, allowing operators to 
 
 1. **Physical Validation** - Hammers the Ethernet links to ensure they're stable. Run this first to catch bad cables early.
 2. **Dispatch Tests** - Stress the compute/memory/data-movement blocks to verify chip stability.
-3. **Fabric Tests** - Test coordinated workloads across the whole cluster.
 
-If links are flaky, fabric tests will fail with routing errors - you'll waste time debugging software when it's actually a cable. Always validate hardware health before running workloads.
+If links are flaky, fabric workloads will fail with routing errors - you'll waste time debugging software when it's actually a cable. Always validate hardware health before running workloads.
 
 ### Prerequisites
 
@@ -80,7 +79,7 @@ For Galaxy clusters, use:
 ghcr.io/tenstorrent/tt-metal/exabox-tools:<tag>
 ```
 
-`run_validation.sh` and `recover.sh` use `exabox-tools:latest` when you omit `--image`; `run_fabric_tests.sh` and `run_dispatch_tests.sh` require it to be passed explicitly. Tags and how to build one are described below.
+`run_validation.sh` and `recover.sh` use `exabox-tools:latest` when you omit `--image`; `run_dispatch_tests.sh` requires it to be passed explicitly. Tags and how to build one are described below.
 
 For `:latest` the scripts run docker with `--pull=always`, so a moved tag is picked up on the next run. Pinned tags run from the local cache.
 
@@ -223,56 +222,9 @@ The script parses the test log and provides:
 
 If these tests fail, raise the issue in the `#exabox-infra` Slack channel and tag the syseng and scaleout teams.
 
-### Fabric Tests
+### Host Ring Order
 
-Stress tests for the TT-Fabric layer. Ensures TT-Fabric SW and FW is compatible with the cluster topology. Also stresses the physical ethernet interconnect, verifying cluster stability. Only run after physical validation passes.
-
-**Topology-Specific Scripts:**
-
-The current BH Exabox has two different cluster topologies (both with 4 Galaxies, 128 chips):
-- **8x16** (16×8 mesh topology) - Located in Aisle C - Used for DeepSeek-R1 implementation, machines in cluster:
-  - `bh-glx-c01u02,bh-glx-c01u08,bh-glx-c02u02,bh-glx-c02u08`
-  - `bh-glx-c03u02,bh-glx-c03u08,bh-glx-c04u02,bh-glx-c04u08`
-- **4x32** (32×4 mesh topology) - Located in Aisle B - Used for Wan2.2 implementation, machines in cluster:
-  - `bh-glx-c05u02,bh-glx-c05u08,bh-glx-c06u02,bh-glx-c06u08`
-
-The mesh shape affects how workloads are distributed across chips. Choose the script matching your cluster topology:
-
-```bash
-./tools/scaleout/exabox/run_fabric_tests.sh --hosts <hosts> --image <docker-image> --config 4x32
-./tools/scaleout/exabox/run_fabric_tests.sh --hosts <hosts> --image <docker-image> --config 8x16
-```
-
-Logs are saved to `fabric_test_logs/` in your current directory.
-
-Analyze results with:
-```bash
-python3 tools/scaleout/exabox/analyze_fabric_results.py fabric_test_logs/<log-file>.log
-```
-
-The script parses the test log and provides:
-
-- **Test Status**: Overall pass/fail status for fabric tests across all hosts
-- **Warnings & Failures**: Critical errors and runtime warnings detected during testing
-- **Recommendations**: Actionable next steps including escalation paths for persistent issues
-- **Final Test Result**: Clear pass/fail indication with appropriate exit code
-
-**Exit Codes for Automation:**
-The script returns specific exit codes for automated workflows:
-- `0` - All tests passed
-- `1` - MGD error (topology mismatch)
-- `2` - Firmware initialization failed
-- `3` - Fabric router sync timeout
-- `4` - Test hanging (incomplete log)
-- `5` - NOC address conflict
-- `6` - Ethernet core timeout
-- `50` - Inconclusive (manual review required)
-- `66` - Input error (log file not found)
-
-
-**Important: Host Ordering Matters for 4x32 Clusters**
-
-For 4x32 topology, you **must** specify hosts in physical connectivity order. The 4 Galaxies are connected in a ring (`1 <-> 2 <-> 3 <-> 4 <-> 1`). If you see `TT_FATAL: Graph specified in MGD could not fit in the discovered physical topology`, see [Fabric Test Fails with "Graph could not fit in physical topology"](./TROUBLESHOOTING.md#fabric-test-fails-with-graph-could-not-fit-in-physical-topology) for diagnosis and resolution.
+For 4x32 topology, the 4 Galaxies are connected in a ring (`1 <-> 2 <-> 3 <-> 4 <-> 1`), so multi-host workloads need the hosts in physical connectivity order.
 
 **Automatic Ring Order from Descriptors:**
 
@@ -291,9 +243,7 @@ python3 tools/scaleout/exabox/resolve_host_ring_order.py \
     --fsd /data/scaleout_configs/merged_fsd.textproto
 ```
 
-The tool outputs JSON with `ordered_hosts` — the hosts reordered so consecutive entries are physically connected. `run_fabric_tests.sh` can also call this automatically when `--cabling-descriptor-path` and `--deployment-descriptor-path` are provided.
-
-If these tests fail, raise the issue in the `#exabox-infra` Slack channel and tag the syseng and scaleout teams.
+The tool outputs JSON with `ordered_hosts` — the hosts reordered so consecutive entries are physically connected.
 
 **Exabox Physical Layout:**
 
@@ -361,13 +311,12 @@ DON'T:
 - **Don't combine `--skip-reset` with `--skip-validation`** — `recover.sh` fails fast with `Error: cannot use both --skip-reset and --skip-validation` (you must keep at least one of reset or validation).
 - **Don't declare success without the healthy-links banner.**
 
-**These scripts run a local build, not Docker.** Unlike the Docker-based qualification scripts above (`run_validation.sh`, `run_fabric_tests.sh`), the recovery scripts run binaries directly on the host, so a build has to exist somewhere. The vetted path above already provides one; only build tt-metal yourself if you're running from your own checkout (e.g. to test a local change) or on a site without the vetted path.
+**These scripts run a local build, not Docker.** Unlike the Docker-based qualification scripts above (`run_validation.sh`), the recovery scripts run binaries directly on the host, so a build has to exist somewhere. The vetted path above already provides one; only build tt-metal yourself if you're running from your own checkout (e.g. to test a local change) or on a site without the vetted path.
 
 | Script Type | Uses Docker? | Where the build comes from |
 |-------------|--------------|----------------------------|
 | `recover_*.sh` | No | Vetted pre-built path (Exabox), or your own `build_metal.sh` |
 | `run_validation.sh` | Yes | Docker image |
-| `run_fabric_tests.sh` | Yes | Docker image |
 
 **Building your own (only if not using the vetted path):**
 ```bash
@@ -399,8 +348,6 @@ Any other `run_cluster_validation` flag (e.g. `--hard-fail`, `--print-connectivi
 **DRAM Training Failed**: Usually a transient hardware issue that will go away with another cluster reset. If it persists after multiple resets, contact syseng in the `#exabox-infra` Slack channel.
 
 **Tests hanging**: Could be a workload issue or cluster issue. First, run validation scripts to ensure the cluster is healthy. If the cluster is unhealthy, contact syseng in the `#exabox-infra` Slack channel. If the cluster is healthy but the workload hangs, this is an application problem - debug the workload. Do NOT power cycle.
-
-**Fabric tests failing**: Make sure physical validation passed first.
 
 ## Validation Output
 
@@ -436,7 +383,6 @@ A missing cable or bad port/connection will show up as a **consistently missing 
 | `recover_*.sh` | Quick reset + 5 traffic iterations |
 | `run_validation.sh` | Full 50-loop validation |
 | `run_dispatch_tests.sh` | Chip stability stress tests |
-| `run_fabric_tests.sh` | Fabric connectivity tests |
 | `analyze_validation_results.py` | Parse validation logs |
 | `analyze_dispatch_results.py` | Parse dispatch test logs |
 | `analyze_fabric_results.py` | Parse fabric test logs |

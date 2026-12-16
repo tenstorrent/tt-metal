@@ -4,12 +4,12 @@
 
 #pragma once
 
-#include "tt-metalium/mesh/legacy/device.hpp"
 #include "dispatch/topology.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 
 namespace tt::tt_metal {
 
+class Device;
 class MetalContext;
 
 // Used so the host knows how to properly copy data into user space from the completion queue (in hugepages)
@@ -27,7 +27,7 @@ struct CoreDispatchParams {
     CoreCoord virtual_core;
     DeviceAddr address = 0;
     uint32_t size_bytes = 0;
-    IDevice* device = nullptr;
+    Device* device = nullptr;
     uint32_t cq_id = 0;
     CoreType dispatch_core_type{CoreType::COUNT};
     ttsl::Span<const uint32_t> expected_num_workers_completed;
@@ -37,12 +37,12 @@ struct CoreDispatchParams {
 struct CoreReadDispatchParams : public CoreDispatchParams {};
 
 void validate_core_read_write_bounds(
-    IDevice* device, const CoreCoord& virtual_core, DeviceAddr address, uint32_t size_bytes);
+    Device* device, const CoreCoord& virtual_core, DeviceAddr address, uint32_t size_bytes);
 
-DeviceAddr add_bank_offset_to_address(IDevice* device, const CoreCoord& virtual_core, DeviceAddr address);
+DeviceAddr add_bank_offset_to_address(Device* device, const CoreCoord& virtual_core, DeviceAddr address);
 
 void write_to_core(
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const void* src,
     DeviceAddr address,
@@ -57,7 +57,7 @@ void write_to_core(
 // DRAM-core (DRISC) L1, which the bounds check (DRAM-banked-memory semantics) would
 // otherwise reject.
 void write_to_core_unchecked(
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const void* src,
     DeviceAddr address,

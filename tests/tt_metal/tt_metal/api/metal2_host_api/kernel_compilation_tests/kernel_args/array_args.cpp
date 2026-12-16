@@ -16,6 +16,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -86,7 +87,7 @@ TEST_F(ProgramSpecTestGen1, CPU_ArrayArgsCompileInDataMovementKernel) {
     DeclareArrayArgs(dm_kernel);
 
     Program program(*mesh_device_, MakeSingleKernelSpec(dm_kernel));
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_ArrayArgsCompileInComputeKernel) {
@@ -95,7 +96,7 @@ TEST_F(ProgramSpecTestGen1, CPU_ArrayArgsCompileInComputeKernel) {
     DeclareArrayArgs(compute_kernel);
 
     Program program(*mesh_device_, MakeSingleKernelSpec(compute_kernel));
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_OutOfRangeConstantCtaArrayIndexFailsToCompile) {

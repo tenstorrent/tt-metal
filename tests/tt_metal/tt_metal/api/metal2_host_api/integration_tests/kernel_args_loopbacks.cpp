@@ -19,7 +19,6 @@
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 
 #include "impl/kernels/kernel.hpp"

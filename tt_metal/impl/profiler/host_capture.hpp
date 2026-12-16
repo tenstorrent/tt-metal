@@ -24,7 +24,7 @@ class RunTimeOptions;
 }
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class Program;
 class MetalContext;
 }  // namespace tt::tt_metal
@@ -96,11 +96,11 @@ struct Family {
     void (*begin)(MetalContext&, ChipId, const Launch&);       // right before the go signal
     void (*end)(MetalContext&, ChipId, const Launch&, Close);  // nothing to do on a chip the family never began on
     void (*release)(int context);                              // the context closes, its states go
-    void (*begin_run)(MetalContext&, IDevice&) = nullptr;      // the device is open
+    void (*begin_run)(MetalContext&, Device&) = nullptr;       // the device is open
     // The fabric and dispatch firmware run; `when` says which call site got here first.
-    void (*after_firmware_start)(MetalContext&, IDevice&, std::string_view when) = nullptr;
-    void (*end_run)(MetalContext&, IDevice&) = nullptr;  // the launch in flight is closed, the fabric still runs
-    const char* fast_dispatch_note = nullptr;            // replaces the generic fast dispatch warning
+    void (*after_firmware_start)(MetalContext&, Device&, std::string_view when) = nullptr;
+    void (*end_run)(MetalContext&, Device&) = nullptr;  // the launch in flight is closed, the fabric still runs
+    const char* fast_dispatch_note = nullptr;           // replaces the generic fast dispatch warning
 };
 
 // The launch in flight on one device and the internal programs, with no device access.
@@ -135,7 +135,7 @@ private:
 
 // Slow dispatch hooks. begin_program runs right before the go signal of a program, end_pending when the cores of the
 // launch in flight are idle (only that launch when a token is given), release when the context closes.
-void begin_program(MetalContext& ctx, IDevice& device, const Program& program);
+void begin_program(MetalContext& ctx, Device& device, const Program& program);
 
 // True when any capture family is enabled.
 bool enabled(const tt::llrt::RunTimeOptions& rtoptions);
@@ -143,16 +143,16 @@ bool enabled(const tt::llrt::RunTimeOptions& rtoptions);
 // begin_program of every device of a mesh workload in one pass, called after all of them are staged and before any
 // go signal, so no device starts later than another by the time a family needs to open its window and a family's
 // first-launch setup never runs next to a device that already runs.
-void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, const Program& program);
+void begin_programs(MetalContext& ctx, const std::vector<Device*>& devices, const Program& program);
 void end_pending(MetalContext& ctx, ChipId chip, Token token = nullptr);
 void release(MetalContext& ctx);
 
 // Run hooks of the families that have them, called by the device when it opens, when its firmware has started and
 // before it closes. begin_program also runs after_firmware_start for a device whose firmware start did not go through
 // the device manager.
-void begin_run(MetalContext& ctx, IDevice& device);
-void after_firmware_start(MetalContext& ctx, IDevice& device);
-void end_run(MetalContext& ctx, IDevice& device);
+void begin_run(MetalContext& ctx, Device& device);
+void after_firmware_start(MetalContext& ctx, Device& device);
+void end_run(MetalContext& ctx, Device& device);
 
 // Programs launched with force_slow_dispatch (profiler sync programs, the tensor prefetcher) are never measured. Their
 // launch and the wait that ends them go through these, so a window they overlap is flagged and their wait never ends a

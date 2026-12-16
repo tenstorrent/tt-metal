@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 // mesh_graph.hpp only forward-declares ClusterType; the MeshGraph constructor takes it by value.
 #include "tt-metalium/discovery/cluster.hpp"

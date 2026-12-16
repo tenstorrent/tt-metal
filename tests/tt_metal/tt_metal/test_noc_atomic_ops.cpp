@@ -13,10 +13,8 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
@@ -66,7 +64,6 @@ protected:
         slow_dispatch::WriteToL1(*mesh_device_, core, l1_unreserved_base, init);
 
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device_);
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -118,7 +115,7 @@ protected:
 
         WorkUnitSpec main_wu{.name = "main", .kernels = kernel_names, .target_nodes = core};
         ProgramSpec spec{.name = "noc_atomic_ops", .kernels = kernel_specs, .work_units = {main_wu}};
-        program = Program(*mesh_device_, spec);
+        Program program(*mesh_device_, spec);
         program.set_program_run_args(params);
         workload.add_program(device_range, std::move(program));
         RunProgram(mesh_device_, workload);

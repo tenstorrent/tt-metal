@@ -5,7 +5,7 @@
 #include <tt_stl/fmt.hpp>
 #include "hardware_command_queue.hpp"
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "dispatch_settings.hpp"
 #include "impl/context/metal_context.hpp"
 #include "host_cq.hpp"

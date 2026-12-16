@@ -15,14 +15,10 @@
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include "impl/buffers/circular_buffer.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -31,6 +27,7 @@
 #include "impl/program/program_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/context/metal_context.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 using std::vector;
 using namespace tt;
@@ -76,12 +73,12 @@ void check_semaphores_are_initialized(
             for (auto y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
                 auto logical_core = CoreCoord{x, y};
                 std::vector<uint32_t> res;
-                auto sem_base_addr = program.impl().get_sem_base_addr(&unit_mesh, logical_core, CoreType::WORKER);
+                auto sem_base_addr = program.impl().get_sem_base_addr(&unit_mesh.impl(), logical_core, CoreType::WORKER);
                 slow_dispatch::ReadFromL1(
                     unit_mesh,
                     logical_core,
                     sem_base_addr,
-                    program.impl().get_sem_size(&unit_mesh, logical_core, CoreType::WORKER),
+                    program.impl().get_sem_size(&unit_mesh.impl(), logical_core, CoreType::WORKER),
                     res);
                 std::vector<uint32_t> filtered_res;
                 static uint32_t num_u32_to_skip =
@@ -227,27 +224,16 @@ TEST_F(UnitMeshFixture, CoreRangeSet) {
         .hw_config = ComputeHardwareConfig{},
     };
 
-    // Semaphore i starts at value i, except on Quasar, where a SemaphoreSpec only supports an initial value of zero.
-    // Limitation on Quasar: with every initial value zero, check_semaphores_are_initialized cannot tell an
-    // initialized semaphore from L1 that happened to be zero; Wormhole and Blackhole check the distinct values.
-    // (api/test_semaphores.cpp TensixInitializeLegalSemaphores makes the Quasar initialization observable by
-    // overwriting the semaphores and running its program a second time.)
+    // 2.0 semaphores always start at zero. Limitation: with every initial value zero,
+    // check_semaphores_are_initialized cannot tell an initialized semaphore from L1 that happened to be zero.
     std::vector<SemaphoreSpec> semaphore_specs;
     std::vector<uint32_t> golden_sem_values;
     for (uint32_t i = 0; i < NUM_SEMAPHORES; i++) {
-        uint32_t initial_value = is_quasar ? 0 : i;
-        SemaphoreSpec semaphore_spec{
+        semaphore_specs.push_back(SemaphoreSpec{
             .unique_id = SemaphoreSpecName{"sem_" + std::to_string(i)},
             .target_nodes = core_ranges,
-        };
-// A non-zero initial value is a deprecated SemaphoreSpec option; it is what this test has always checked on
-// Wormhole and Blackhole.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        semaphore_spec.advanced_options.initial_value = initial_value;
-#pragma GCC diagnostic pop
-        semaphore_specs.push_back(std::move(semaphore_spec));
-        golden_sem_values.push_back(initial_value);
+        });
+        golden_sem_values.push_back(0);
     }
 
     ProgramSpec spec{
@@ -269,7 +255,7 @@ TEST_F(UnitMeshFixture, CoreRangeSet) {
 
     check_program_is_mapped_to_correct_cores(program, core_ranges, num_tiles, spec.dataflow_buffers.size());
 
-    program.impl().compile(&this->device());
+    program.impl().compile(&this->device().impl());
 
     std::vector<uint32_t> src_vec =
         create_random_vector_of_bfloat16(buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());

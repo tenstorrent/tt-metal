@@ -71,7 +71,6 @@ RUN --mount=from=sfpi-layer,source=/install,target=/sfpi-staging \
 # Copy requirements files first for better layer caching
 COPY tt_metal/python_env/requirements-dev.txt tt_metal/python_env/
 COPY docs/requirements-docs.txt docs/
-COPY tests/sweep_framework/requirements-sweeps.txt tests/sweep_framework/
 COPY tools/triage/requirements.txt tools/triage/
 RUN uv pip install --system --no-cache setuptools==80.10.2 && \
     uv pip install --system --no-cache -r tt_metal/python_env/requirements-dev.txt && \

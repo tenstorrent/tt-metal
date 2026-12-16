@@ -16,13 +16,13 @@
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
-#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
+#include "tt_metal/impl/tensor/topology/tensor_topology.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "common_tensor_test_utils.hpp"
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 namespace {

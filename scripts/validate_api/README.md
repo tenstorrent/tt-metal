@@ -17,9 +17,8 @@ Header locations below are relative to `tt_metal/api/`.
 | `internal/` | Tenstorrent components only | Stable, experimental, internal, legacy |
 
 Internal headers belong in `tt_metal/api/internal/`, never `tt_metal/api/tt-metalium/internal/`.
-See the [internal API README](../../tt_metal/api/internal/README.md) for the
-difference between internal infrastructure and experimental functionality
-intended for productization.
+The `internal/` tier is currently empty: runtime-internal headers live under `tt_metal/impl/`
+and other non-API directories.
 
 The boundary applies to transitive dependencies and exposed types as well as
 direct includes. Moving an include into a helper header or replacing it with a

@@ -24,13 +24,10 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -52,7 +49,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
@@ -274,30 +270,6 @@ bool check_is_close(
     TT_THROW("Testing infrastructure not setup for output data type {}", T_out);
 }
 
-auto CreateDramBuffer(distributed::MeshDevice& mesh_device, tt::DataFormat dformat, std::uint32_t num_tiles) {
-    std::uint32_t single_tile_size = tile_size(dformat);
-    std::uint32_t dram_buffer_size = single_tile_size * num_tiles;
-    distributed::DeviceLocalBufferConfig dram_config{
-        .page_size = single_tile_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig buffer_config{.size = dram_buffer_size};
-
-    return distributed::MeshBuffer::create(buffer_config, dram_config, &mesh_device);
-}
-
-CBHandle CreateCircularBufferHelper(
-    distributed::MeshWorkload& workload,
-    CoreCoord& core,
-    std::uint32_t num_pages,
-    tt::DataFormat dformat,
-    std::uint32_t id) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    std::uint32_t page_size = tile_size(dformat);
-    tt_metal::CircularBufferConfig l1_cb_config =
-        tt_metal::CircularBufferConfig(num_pages * page_size, {{id, dformat}}).set_page_size(id, page_size);
-    return tt_metal::CreateCircularBuffer(workload.get_programs().at(device_range), core, l1_cb_config);
-}
-
 static inline tt::tt_metal::TensorSpec make_flat_dram_tensor_spec(
     std::uint32_t entry_size, std::uint32_t total_entries) {
     const std::uint32_t entry_size_words = entry_size / sizeof(std::uint32_t);
@@ -316,8 +288,7 @@ void get_packed_tilized_input_output_pair(
     std::vector<std::uint32_t>& packed_tilized_input,
     std::vector<std::uint32_t>& packed_tilized_output);
 
-void run_single_core_unary_broadcast_quasar(
-    distributed::MeshDevice& mesh_device, const UnaryBroadcastConfig& test_config) {
+void run_single_core_unary_broadcast(distributed::MeshDevice& mesh_device, const UnaryBroadcastConfig& test_config) {
     const NodeCoord node{0, 0};
 
     constexpr std::uint32_t num_tiles = 32;
@@ -453,7 +424,7 @@ void run_single_core_unary_broadcast_quasar(
     };
 
     ProgramSpec spec{
-        .name = "unary_broadcast_quasar",
+        .name = "unary_broadcast",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src_dfb_spec, dst_dfb_spec},
         .tensor_parameters =
@@ -557,108 +528,6 @@ void get_packed_tilized_input_output_pair(
     }
 }
 
-void run_single_core_unary_broadcast(distributed::MeshDevice& mesh_device, const UnaryBroadcastConfig& test_config) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        run_single_core_unary_broadcast_quasar(mesh_device, test_config);
-        return;
-    }
-
-    auto& cq = mesh_device.mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    Program program = tt_metal::CreateProgram(mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-    CoreCoord core = {0, 0};
-
-    constexpr std::uint32_t num_tiles = 32;
-    constexpr std::uint32_t num_blocks = 4;
-    constexpr std::uint32_t block_size = num_tiles / num_blocks;
-    const tt::DataFormat in_t = test_config.in_t;
-    const tt::DataFormat out_t = test_config.out_t;
-
-    auto src_dram_buffer = CreateDramBuffer(mesh_device, in_t, num_tiles);
-    auto dst_dram_buffer = CreateDramBuffer(mesh_device, out_t, num_tiles);
-
-    const std::uint32_t dfb_num_entries = block_size * 2;
-
-    KernelHandle reader_kernel;
-    KernelHandle writer_kernel;
-
-    // Mesh DRAM: TensorAccessorArgs + reader_unary_8bank / writer_unary_8bank.
-    std::vector<std::uint32_t> reader_compile_args;
-    TensorAccessorArgs(src_dram_buffer).append_to(reader_compile_args);
-
-    CreateCircularBufferHelper(workload, core, dfb_num_entries, in_t, 0);
-    CreateCircularBufferHelper(workload, core, dfb_num_entries, out_t, 16);
-
-    std::vector<std::uint32_t> writer_compile_args = {static_cast<std::uint32_t>(tt::CBIndex::c_16)};
-    TensorAccessorArgs(dst_dram_buffer).append_to(writer_compile_args);
-
-    reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = reader_compile_args});
-
-    writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = writer_compile_args});
-
-    std::map<std::string, std::string> defines = {{"BCAST_DIM", broadcast_dim_to_type.at(test_config.broadcast_dim)}};
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unary_bcast.cpp",
-        core,
-        tt_metal::ComputeConfig{.compile_args = {num_blocks, block_size}, .defines = defines});
-
-    // reader_unary_8bank: arg 3 is num_tiles.
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {
-            (std::uint32_t)(src_dram_buffer->address()),
-            (std::uint32_t)0,  // dram bank id
-            (std::uint32_t)0,  // unused; keeps num_tiles at index 3
-            (std::uint32_t)num_tiles,
-        });
-
-    // writer_unary_8bank: arg 0 = base addr, arg 2 = num_tiles
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {
-            (std::uint32_t)(dst_dram_buffer->address()),
-            (std::uint32_t)0,  // unused
-            (std::uint32_t)num_tiles,
-        });
-
-    std::vector<std::uint32_t> packed_tilized_input;
-    std::vector<std::uint32_t> golden_packed_tilized_output;
-    get_packed_tilized_input_output_pair(
-        in_t, out_t, num_tiles, test_config.broadcast_dim, packed_tilized_input, golden_packed_tilized_output);
-    distributed::WriteShard(cq, src_dram_buffer, packed_tilized_input, zero_coord);
-
-    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    distributed::Finish(cq);
-
-    std::vector<std::uint32_t> dest_buffer_data;
-    distributed::ReadShard(cq, dest_buffer_data, dst_dram_buffer, zero_coord);
-
-    ASSERT_TRUE(check_is_close(golden_packed_tilized_output, dest_buffer_data, out_t, "unary_broadcast_dram_out"));
-}
 }  // namespace unit_tests::compute::unary_broadcast
 
 using namespace unit_tests::compute::unary_broadcast;

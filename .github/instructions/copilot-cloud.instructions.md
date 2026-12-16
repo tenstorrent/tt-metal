@@ -65,9 +65,7 @@ you pass go straight through to `build_metal.sh`:
 | `.github/scripts/copilot-build.sh` | default — the usual case |
 | `… --configure-only` | prove CMake still configures, without compiling (~6 min) |
 | `… --build-metal-tests` | you changed something under `tt_metal/` with tests |
-| `… --build-ttnn-tests` | likewise for `ttnn/` |
 | `… --build-programming-examples` | you touched `tt_metal/programming_examples/` |
-| `… --build-tt-train` | you touched `tt-train/` |
 | `… -b Debug` | you need assertions to reproduce something |
 
 `--enable-ccache` is always applied for you. Build the narrowest thing that

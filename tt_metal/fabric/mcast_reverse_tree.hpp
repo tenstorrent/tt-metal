@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 #include "axis_route_topology.hpp"
 #include "hostdevcommon/fabric_common.h"

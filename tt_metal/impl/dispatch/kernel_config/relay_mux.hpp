@@ -10,7 +10,7 @@
 #include "fd_kernel.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 namespace tt::tt_metal {
 
@@ -124,7 +124,7 @@ public:
         bool is_galaxy_cluster,
         tt::tt_fabric::FabricNodeId src_fabric_node_id,
         tt::tt_fabric::FabricNodeId dst_fabric_node_id,
-        IDevice* device);
+        Device* device);
 };
 
 // Helper function to assemble the dispatch_fabric_mux_client_config args

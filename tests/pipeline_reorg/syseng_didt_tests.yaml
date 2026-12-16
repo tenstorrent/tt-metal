@@ -146,17 +146,6 @@
   team: syseng
   budget_type: integration
 
-- name: didt_max_util_workload
-  cmd: ./build/test/didt/unit_tests_didt_max_util
-  skus:
-    bh_p100:
-      timeout: 2
-    bh_p150b_civ2:
-      timeout: 2
-  owner_id: U019C3M7J57 # Reem Tawfik
-  team: syseng
-  budget_type: integration
-
 - name: didt_matmul_run_to_run_determinism_p150
   cmd: pytest tests/didt/test_matmul_run_to_run_determinism.py::test_matmul_run_to_run_determinism -k "p150"
   skus:

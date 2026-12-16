@@ -63,7 +63,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_EmptyCompileTimeVarargsReadableFromKernel) {
@@ -83,7 +83,7 @@ void kernel_main() {
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // Template accessor bounds-checks at compile time: size==1 but get_compile_time_vararg<1>()
@@ -142,7 +142,7 @@ void kernel_main() {}
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // Same stress as above, on a compute (TRISC) kernel — CTA varargs are available on DM and compute.
@@ -178,7 +178,7 @@ void kernel_main() {}
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"compute_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // CTA varargs are a positional prefix ahead of TensorBinding CTA payloads.
@@ -229,7 +229,7 @@ void kernel_main() {
     EXPECT_TRUE(args_config.test(tensor_accessor::ArgConfig::IsDram))
         << "positional compile_args[N] must be the tensor args_config after the CTA-vararg prefix";
 
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // ============================================================================

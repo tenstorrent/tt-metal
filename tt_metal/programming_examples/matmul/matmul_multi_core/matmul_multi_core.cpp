@@ -2,270 +2,202 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdint>
+#include <exception>
+#include <memory>
 #include <random>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <utility>
+#include <vector>
+
+#include <fmt/base.h>
+
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <bmm_op.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <fmt/core.h>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include <matmul_common.hpp>
 
 using namespace tt::constants;
-using namespace std;
-using namespace tt;
 using namespace tt::tt_metal;
 
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
 #endif
-// Reference implementation of matrix multiplication.
-// Array A is of size MxK, Array B is of size KxN, and the output C is of size MxN.
-// The implementation is bare bones and does not include optimizations such as tiling or vectorization.
-// This is intended to be used as a golden reference for testing the Metalium implementation.
-void golden_matmul(
-    std::vector<bfloat16>& a,
-    std::vector<bfloat16>& b,
-    std::vector<bfloat16>& output,
-    uint32_t M,
-    uint32_t N,
-    uint32_t K) {
-    std::uint32_t idx_c = 0;
-    std::uint32_t idx_a = 0;
-    std::uint32_t idx_b = 0;
-
-    float c_f;
-    float float_tmp;
-    std::vector<bfloat16> c_bf(M * N, 0);
-
-    for (int i = 0; i < M; i++) {
-        for (int j = 0; j < N; j++) {
-            idx_c = j + (i * N);
-            idx_a = i * K;
-            idx_b = j;
-            c_f = 0;
-            for (int k_m = 0; k_m < K; k_m++) {
-                float_tmp = static_cast<float>(a[idx_a]) * static_cast<float>(b[idx_b]);
-                c_f += float_tmp;
-                idx_a += 1;
-                idx_b += N;
-            }
-            output.at(idx_c) = bfloat16(c_f);
-        }
-    }
-}
 
 /**
  * @brief Multi-core matrix multiplication using SPMD (Single Program, Multiple Data) parallelization.
  *
- * Performs C = A * B matrix multiplication by distributing output tiles across multiple cores.
- * Each core runs the same program but works on different portions of the output matrix,
+ * Performs C = A * B matrix multiplication by distributing output tiles across multiple Tensix nodes (cores).
+ * Each node runs the same kernels but works on different portions of the output matrix,
  * making this a simple and efficient parallelization scheme.
  *
- * The function uses three types of kernels running in parallel:
- * - Reader: Loads input matrix tiles from DRAM into circular buffers
+ * The program uses three kernels running in parallel on every node:
+ * - Reader: Loads input matrix tiles from DRAM into dataflow buffers
  * - Compute: Performs tile-wise matrix multiplication (A_tile * B_tile = C_tile)
  * - Writer: Stores computed output tiles back to DRAM
  *
  * Work distribution is handled automatically - if output tiles don't divide evenly
- * across cores, some cores get one extra tile to balance the workload.
+ * across nodes, some nodes get one extra tile to balance the workload.
  *
  * @param a Input matrix A in row-major format (bfloat16 elements)
  * @param b Input matrix B in row-major format (bfloat16 elements)
- * @param output Output matrix C to store A*B result (bfloat16 elements)
+ * @param output Output matrix C to store A*B result (bfloat16 elements, row-major)
  * @param M Number of rows in matrix A and output matrix C
  * @param N Number of columns in matrix B and output matrix C
  * @param K Number of columns in matrix A and rows in matrix B
  * @param mesh_device Target mesh device (1x1 or larger) for computation
  *
  * @note Matrix dimensions must be divisible by tile size (32x32) for this implementation
- * @note Uses circular buffers with 2 tiles for double-buffering to overlap compute and data movement
+ * @note Uses dataflow buffers with 2 tiles for double-buffering to overlap compute and data movement
  */
 void matmul_multi_core(
-    std::vector<bfloat16>& a,
-    std::vector<bfloat16>& b,
+    const std::vector<bfloat16>& a,
+    const std::vector<bfloat16>& b,
     std::vector<bfloat16>& output,
     uint32_t M,
     uint32_t N,
     uint32_t K,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-    // Check if the configuration is valid - matrices must be divisible by tile dimensions
-    TT_ASSERT(
-        (M * N) % TILE_HW == 0,
-        "Matrix dimensions M={} and N={} must be divisible by TILE_HW={} to use this matmul implementation",
-        M,
-        N,
-        TILE_HW);
-
-    // Set up mesh command queue, workload, device range, and program for multi-core execution
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    Program program = CreateProgram(*mesh_device);
 
-    // Get the compute grid size to determine how many cores are available
-    auto core_grid = mesh_device->compute_with_storage_grid_size();
-    auto num_output_tiles_total = (M * N) / TILE_HW;
-
-    // Use the split_work_to_cores utility function to distribute matrix multiplication work
-    // across available cores for efficient SPMD (Single Program, Multiple Data) execution.
-    // This function takes the total number of output tiles and available cores, then calculates
-    // how to divide the work when it cannot be evenly distributed. It returns two groups of cores:
-    // - Primary group: handles more tiles per core
-    // - Secondary group: handles fewer tiles per core
-    // The secondary group is empty if the work can be evenly distributed across all cores. This
-    // approach minimizes workload imbalance between cores for optimal performance.
-    auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core1, work_per_core2] =
-        split_work_to_cores(core_grid, num_output_tiles_total);
-
-    // Extracting Matrix dimensions from input/output vectors and converting to tile coordinates.
-    // The accelerator works with 32x32 tiles, so we need to convert from element dimensions
-    // to tile dimensions for proper addressing and computation.
     const uint32_t Mt = M / TILE_HEIGHT;  // Number of tiles in M dimension
     const uint32_t Kt = K / TILE_WIDTH;   // Number of tiles in K dimension
     const uint32_t Nt = N / TILE_WIDTH;   // Number of tiles in N dimension
-
-    // Create DRAM buffers for input and output matrices (replicated per device across the mesh).
-    // We allocate DRAM buffers for the input matrices and output matrix.
-    // Setting page_size to single_tile_size is the most common configuration for memory buffers in Metalium
-    // as it is generic, works for most cases and achieves good performance.
-    // Writing data from input vectors to source buffers.
     constexpr uint32_t single_tile_size = sizeof(bfloat16) * TILE_HEIGHT * TILE_WIDTH;  // 2 * 32 * 32 = 2048 bytes
 
-    distributed::DeviceLocalBufferConfig dram_config{
-        .page_size = single_tile_size, .buffer_type = tt_metal::BufferType::DRAM};
+    // Split the output tiles across the nodes of the compute grid.
+    const CoreCoord core_grid = mesh_device->compute_with_storage_grid_size();
+    const uint32_t num_output_tiles_total = Mt * Nt;
+    auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core1, work_per_core2] =
+        split_work_to_cores(core_grid, num_output_tiles_total);
 
-    distributed::ReplicatedBufferConfig buffer_config_A{.size = single_tile_size * Mt * Kt};
+    // The matrices live in DRAM as tensors in TILE layout.
+    const TensorSpec a_spec = matmul_common::matrix_spec(M, K);
+    const TensorSpec b_spec = matmul_common::matrix_spec(K, N);
+    const TensorSpec c_spec = matmul_common::matrix_spec(M, N);
+    MeshTensor a_tensor = MeshTensor::allocate_on_device(*mesh_device, a_spec);
+    MeshTensor b_tensor = MeshTensor::allocate_on_device(*mesh_device, b_spec);
+    MeshTensor c_tensor = MeshTensor::allocate_on_device(*mesh_device, c_spec);
 
-    distributed::ReplicatedBufferConfig buffer_config_B{.size = single_tile_size * Nt * Kt};
+    // Dataflow buffers connecting the kernels. One instance of each is allocated on every node that runs the kernels.
+    constexpr uint32_t num_dfb_tiles = 2;
+    auto make_dfb = [&](const char* name) {
+        return DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = single_tile_size,
+            .num_entries = num_dfb_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
+    };
 
-    distributed::ReplicatedBufferConfig buffer_config_C{.size = single_tile_size * Mt * Nt};
+    // Kt and Nt are the same on every node: compile-time arguments. Each node's share of the output tiles
+    // (num_output_tiles starting at start_tile_id) is a per-node runtime argument.
+    KernelSpec reader{
+        .unique_id = KernelSpecName{"reader"},
+        .source =
+            OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/dataflow/reader_mm_output_tiles_partitioned.cpp",
+        .dfb_bindings = {ProducerOf(DFBSpecName{"in0"}, "in0"), ProducerOf(DFBSpecName{"in1"}, "in1")},
+        .tensor_bindings =
+            {
+                {.tensor_parameter_name = TensorParamName{"a"}, .accessor_name = "a"},
+                {.tensor_parameter_name = TensorParamName{"b"}, .accessor_name = "b"},
+            },
+        .compile_time_args = {{"Kt", Kt}, {"Nt", Nt}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_tile_id", "num_output_tiles"}},
+        .hw_config = CreateReaderDataMovementConfig(),
+    };
+    KernelSpec writer{
+        .unique_id = KernelSpecName{"writer"},
+        .source =
+            OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/dataflow/writer_unary_interleaved_start_id.cpp",
+        .dfb_bindings = {ConsumerOf(DFBSpecName{"out"}, "out")},
+        .tensor_bindings = {{.tensor_parameter_name = TensorParamName{"c"}, .accessor_name = "c"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_tile_id", "num_output_tiles"}},
+        .hw_config = CreateWriterDataMovementConfig(),
+    };
+    KernelSpec compute{
+        .unique_id = KernelSpecName{"compute"},
+        .source = OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/compute/mm.cpp",
+        .dfb_bindings =
+            {
+                ConsumerOf(DFBSpecName{"in0"}, "in0"),
+                ConsumerOf(DFBSpecName{"in1"}, "in1"),
+                ProducerOf(DFBSpecName{"out"}, "out"),
+            },
+        .compile_time_args = {{"Kt", Kt}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_output_tiles"}},
+        .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4},  // High fidelity math
+    };
 
-    auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config_A, dram_config, mesh_device.get());
-    auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config_B, dram_config, mesh_device.get());
-    auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config_C, dram_config, mesh_device.get());
-    // Each handle is a mesh-wide replicated allocation; on a unit mesh this is a single device buffer
+    ProgramSpec spec{
+        .name = "matmul_multi_core",
+        .kernels = {reader, writer, compute},
+        .dataflow_buffers = {make_dfb("in0"), make_dfb("in1"), make_dfb("out")},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = TensorParamName{"a"}, .spec = a_spec},
+                TensorParameter{.unique_id = TensorParamName{"b"}, .spec = b_spec},
+                TensorParameter{.unique_id = TensorParamName{"c"}, .spec = c_spec},
+            },
+        .work_units = {WorkUnitSpec{
+            .name = "all_cores",
+            .kernels = {KernelSpecName{"reader"}, KernelSpecName{"writer"}, KernelSpecName{"compute"}},
+            .target_nodes = all_cores,
+        }},
+    };
+    Program program(*mesh_device, spec);
 
-    // Configure Circular Buffers
-    // Circular buffers act as staging areas for data movement between DRAM and compute units.
-    // Using 2 tiles per circular buffer to allow for double buffering (data movement can be reading from one tile while
-    // the compute kernel is using the other tile). This number can be adjusted based on the use case, but generally
-    // diminishing returns are observed after several tiles.
-    // input tiles count is = 2 so one tile can be read while the other is being processed
-    const auto cb_data_format = tt::DataFormat::Float16_b;
-    uint32_t num_input_tiles = 2;
-    tt_metal::CreateCircularBuffer(
-        program,
-        all_cores,  // create on all cores
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{CBIndex::c_0, cb_data_format}})
-            .set_page_size(CBIndex::c_0, single_tile_size));
-
-    tt_metal::CreateCircularBuffer(
-        program,
-        all_cores,  // create on all cores
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{CBIndex::c_1, cb_data_format}})
-            .set_page_size(CBIndex::c_1, single_tile_size));
-
-    tt_metal::CreateCircularBuffer(
-        program,
-        all_cores,  // create on all cores
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{CBIndex::c_16, cb_data_format}})
-            .set_page_size(CBIndex::c_16, single_tile_size));
-
-    // Create Kernels (Reader, Writer, Compute)
-    // - Reader kernel: Handles reading input data from DRAM into circular buffers
-    // - Writer kernel: Handles writing output data from circular buffers back to DRAM
-    // - Compute kernel: Performs the actual matrix multiplication computation
-    // All kernels run across all cores to enable parallel execution
-    tt::tt_metal::MathFidelity math_fidelity =
-        tt::tt_metal::MathFidelity::HiFi4;  // High fidelity math for accurate results
-    std::vector<uint32_t> reader_compile_time_args;
-    TensorAccessorArgs(*src0_dram_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(*src1_dram_buffer).append_to(reader_compile_time_args);
-    auto reader_id = tt_metal::CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/dataflow/reader_mm_output_tiles_partitioned.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = reader_compile_time_args});
-
-    std::vector<uint32_t> writer_compile_time_args;
-    TensorAccessorArgs(*dst_dram_buffer).append_to(writer_compile_time_args);
-    auto writer_id = tt_metal::CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/dataflow/writer_unary_interleaved_start_id.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = writer_compile_time_args});
-
-    auto compute_kernel_id = tt_metal::CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "matmul/matmul_multi_core/kernels/compute/mm.cpp",
-        all_cores,
-        tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = {}});
-
-    // Set Runtime Arguments for Kernels
-    // Each core needs to know which portion of the work it's responsible for. We are parallelizing across output
-    // tiles - each core computes different output tiles. Runtime arguments can be changed between program executions
-    // without recompilation.
+    // Give every node its share of the output tiles.
+    KernelRunArgs reader_args{.kernel = KernelSpecName{"reader"}};
+    KernelRunArgs writer_args{.kernel = KernelSpecName{"writer"}};
+    KernelRunArgs compute_args{.kernel = KernelSpecName{"compute"}};
     uint32_t work_offset = 0;
     auto work_groups = {std::make_pair(core_group_1, work_per_core1), std::make_pair(core_group_2, work_per_core2)};
-
-    // Iterate through each work group and assign work to cores
     for (const auto& [ranges, work_per_core] : work_groups) {
         for (const auto& range : ranges.ranges()) {
             for (const auto& core : range) {
-                // Set arguments for the reader kernel (data input)
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    reader_id,
+                AddRuntimeArgsForNode(
+                    reader_args.runtime_arg_values,
                     core,
-                    {src0_dram_buffer->address(),  // Address of matrix A in DRAM
-                     src1_dram_buffer->address(),  // Address of matrix B in DRAM
-                     Mt,                           // Number of tiles in M dimension
-                     Kt,                           // Number of tiles in K dimension
-                     Nt,                           // Number of tiles in N dimension
-                     work_offset,                  // Starting offset for this core's work
-                     work_per_core});              // Amount of work for this core
-
-                // Set arguments for the writer kernel (data output)
-                tt_metal::SetRuntimeArgs(
-                    program, writer_id, core, {dst_dram_buffer->address(), work_per_core, work_offset});
-
-                // Set arguments for the compute kernel
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    compute_kernel_id,
+                    {{"start_tile_id", work_offset}, {"num_output_tiles", work_per_core}});
+                AddRuntimeArgsForNode(
+                    writer_args.runtime_arg_values,
                     core,
-                    {work_per_core,            // Amount of work for this core
-                     Kt});                     // Number of tiles in K dimension for dot product
-                work_offset += work_per_core;  // Update offset for next core
+                    {{"start_tile_id", work_offset}, {"num_output_tiles", work_per_core}});
+                AddRuntimeArgsForNode(compute_args.runtime_arg_values, core, {{"num_output_tiles", work_per_core}});
+                work_offset += work_per_core;  // Update offset for next node
             }
         }
     }
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {reader_args, writer_args, compute_args};
+    run_args.tensor_args = {
+        {TensorParamName{"a"}, TensorArgument{a_tensor}},
+        {TensorParamName{"b"}, TensorArgument{b_tensor}},
+        {TensorParamName{"c"}, TensorArgument{c_tensor}},
+    };
+    program.set_program_run_args(run_args);
 
-    // Launch program & read in output buffer result into the host vector
-    // 1. Upload input data to DRAM buffers
-    // 2. Execute the program (all kernels run in parallel across cores)
-    // 3. Read back the result from DRAM to host memory
-    // The 'true' parameter in EnqueueReadMeshBuffer ensures we wait for completion (so when the function
-    // returns, the output vector is fully populated).
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a, false);
-    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b, false);
-    workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    // Blocking read waits for completion before returning and resizes 'output' as needed
-    distributed::EnqueueReadMeshBuffer(cq, output, dst_dram_buffer, true);
+    // Launch program & read the output back into the host vector
+    // 1. Upload input data to the DRAM tensors (tilized on the way: the tensors are in TILE layout)
+    // 2. Execute the program (all kernels run in parallel across nodes)
+    // 3. Read back the result from DRAM to host memory (untilized back into row-major order)
+    // The read blocks by default, so when it returns, the output vector is fully populated.
+    cq.enqueue_write_tensor(HostTensor::from_vector(a, a_spec), a_tensor);
+    cq.enqueue_write_tensor(HostTensor::from_vector(b, b_spec), b_tensor);
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+    output = cq.enqueue_read_tensor(c_tensor).to_vector<bfloat16>();
 }
-
-///////////////////////////////////////
 
 int main() {
     bool pass = true;
@@ -284,21 +216,11 @@ int main() {
         static_assert(N % TILE_WIDTH == 0, "N must be divisible by TILE_WIDTH");
         static_assert(K % TILE_WIDTH == 0, "K must be divisible by TILE_WIDTH");
 
-        // Calculate matrix dimensions in tiles for the accelerator
-        uint32_t Mt = M / TILE_HEIGHT;
-        uint32_t Nt = N / TILE_WIDTH;
-
-        // Calculate buffer sizes needed for each matrix in bytes
-        constexpr uint32_t single_tile_size = sizeof(bfloat16) * TILE_HEIGHT * TILE_WIDTH;  // 2 * 32 * 32 = 2048 bytes
-        uint32_t dram_buffer_C_size = single_tile_size * Mt * Nt;                           // num_tiles of FP16_B
-
         // Create random input vectors for matrices A and B
         std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-
         std::vector<bfloat16> src0_vec(M * K, 0);  // Matrix A (MxK)
         std::vector<bfloat16> src1_vec(K * N, 0);  // Matrix B (KxN)
-        // // Fill with random bfloat16 values
         for (bfloat16& v : src0_vec) {
             v = bfloat16(dist(rng));
         }
@@ -308,31 +230,22 @@ int main() {
 
         // Golden Matmul running on CPU (Float) - reference implementation for verification
         std::vector<bfloat16> golden_vec(M * N, 0);
-        golden_matmul(src0_vec, src1_vec, golden_vec, M, N, K);
+        matmul_common::golden_matmul(src0_vec, src1_vec, golden_vec, M, N, K);
 
-        // Input vector tilizing to match device expected tiled layout
-        // The Tenstorrent hardware operates on data in 32x32 tiles rather than standard row-major format.
-        // tilize_nfaces() converts the input matrices from row-major layout to the tiled layout expected by the device.
-        // This transformation groups elements into 32x32 blocks and reorders them in memory so that each tile
-        // (32x32 elements) is stored contiguously. This matches the native data access patterns of the matrix engine
-        // and enables efficient operations on the accelerator.
-        src0_vec = tilize_nfaces(src0_vec, M, K);
-        src1_vec = tilize_nfaces(src1_vec, K, N);
-
-        /* Calling the MatMul host program. Read in result into a host vector */
-        std::vector<bfloat16> result_vec(dram_buffer_C_size / sizeof(bfloat16));
+        // Calling the MatMul host program. Read the result into a host vector.
+        std::vector<bfloat16> result_vec;
         matmul_multi_core(src0_vec, src1_vec, result_vec, M, N, K, mesh_device);
-        // Reverse the tilization to get the result in the row-major format that the CPU expects
-        result_vec = untilize_nfaces(result_vec, M, N);
 
         fmt::print("Output vector of size {}\n", result_vec.size());
 
-        // Calculate the Pearson correlation coefficient (PCC) between the golden vector and the result vector
-        // This is a measure of how similar the two vectors are.
+        // Calculate the Pearson correlation coefficient (PCC) between the golden vector and the result vector.
         // A PCC close to 1 indicates that the two vectors are very similar.
-        float pearson = check_bfloat16_vector_pcc(golden_vec, result_vec);
+        float pearson = matmul_common::check_bfloat16_vector_pcc(golden_vec, result_vec);
         fmt::print("Metalium vs Golden -- PCC = {}\n", pearson);
-        TT_FATAL(pearson > 0.97, "PCC not high enough. Result PCC: {}, Expected PCC: 0.97", pearson);
+        if (pearson <= 0.97) {
+            fmt::print(stderr, "PCC not high enough. Result PCC: {}, Expected PCC: 0.97\n", pearson);
+            pass = false;
+        }
 
         pass &= mesh_device->close();
 
@@ -345,11 +258,8 @@ int main() {
 
     if (pass) {
         fmt::print("Test Passed\n");
-    } else {
-        TT_THROW("Test Failed");
+        return 0;
     }
-
-    TT_ASSERT(pass);
-
-    return 0;
+    fmt::print(stderr, "Test Failed\n");
+    return 1;
 }

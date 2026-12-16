@@ -17,7 +17,7 @@ wrapper in [#49519](https://github.com/tenstorrent/tt-metal/issues/49519).
 
 Related:
 [`README_generate_rank_bindings_all_solutions.md`](README_generate_rank_bindings_all_solutions.md) ·
-[`../../ttnn/ttnn/distributed/README_ttrun.md`](../../ttnn/ttnn/distributed/README_ttrun.md).
+[`../tt_run/README.md`](../tt_run/README.md).
 
 The tt-blaze `tools/pipeline_sweep` wrapper drives this script for full-cluster passthrough sweeps
 (e.g. SC36); see its `README.md` for the end-to-end build + run recipe.
@@ -66,7 +66,7 @@ still satisfied without touching the cluster.
 
 Today there is no way to **exercise** them. The DC bring-up flow wants to: take a
 host list (or an existing solutions dir), and for **every** solution, launch a
-validation command (a PipelineBuilder passthrough test, a blitz-decode smoke test,
+validation command (a fabric unit test,
 `true`, or any app) with that solution's rank bindings, then report which
 placements pass. That is this script.
 
@@ -142,7 +142,7 @@ If none are present, the command is launched as-is under that solution's binding
 
 ## `ttrun` parts reused
 
-The script **imports** from `ttnn.ttnn.distributed.ttrun` rather than
+The script **imports** from `tools/tt_run/ttrun.py` (as the `ttrun` module) rather than
 reimplementing MPI launch (this is the "uses parts of tt-run" requirement). Key
 symbols (all present today):
 
@@ -261,13 +261,13 @@ the index) — the report already carries `host_set` per solution to support thi
 ## Example usage
 
 ```bash
-# A) Generate then sweep a passthrough test across every solution (mock cluster)
+# A) Generate then sweep a fabric unit test across every solution (mock cluster)
 python3 tools/scaleout/sweep_rank_binding_solutions.py \
   -m tt_metal/fabric/mesh_graph_descriptors/9_quad_bh_galaxy_9x32x4_torus_graph_descriptor.textproto \
   --mock-cluster-rank-binding .../SC36_..._mapping.yaml \
   --max-solutions 8 --output-dir generated/ttrun/sc36_sweep \
   --mpi-args "--allow-run-as-root --oversubscribe" \
-  -- ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="ControlPlaneFixture.*PipelineBuilder*"
+  -- ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="ControlPlaneFixture.*"
 
 # B) Sweep an existing solutions dir with a trivial command
 python3 tools/scaleout/sweep_rank_binding_solutions.py \

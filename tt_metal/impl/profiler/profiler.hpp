@@ -26,7 +26,7 @@
 #include "tracy/TracyTTDevice.hpp"
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class MetalContext;
 class MetalEnvImpl;
 class ThreadPool;
@@ -167,32 +167,32 @@ private:
     // Read all control buffers
     void readControlBuffers(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         const std::vector<CoreCoord>& virtual_cores,
         bool force_slow_dispatch);
 
     // Read control buffer for a single core
     void readControlBufferForCore(
-        distributed::MeshDevice* mesh_device, IDevice* device, const CoreCoord& virtual_core, bool force_slow_dispatch);
+        distributed::MeshDevice* mesh_device, Device* device, const CoreCoord& virtual_core, bool force_slow_dispatch);
 
     // Reset all control buffers
     void resetControlBuffers(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         const std::vector<CoreCoord>& virtual_cores,
         bool force_slow_dispatch);
 
     // Read all L1 data buffers
     void readL1DataBuffers(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         const std::vector<CoreCoord>& virtual_cores,
         bool force_slow_dispatch);
 
     // Read L1 data buffer for a single core
     void readL1DataBufferForCore(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         const CoreCoord& virtual_core,
         std::vector<uint32_t>& core_l1_data_buffer,
         bool force_slow_dispatch);
@@ -200,16 +200,16 @@ private:
     // Read device profiler buffer
     void readProfilerBuffer(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         uint8_t active_dram_buffer_index,
         bool force_slow_dispatch);
 
     // Read data from profiler buffer using fast dispatch
     void issueFastDispatchReadFromProfilerBuffer(
-        distributed::MeshDevice* mesh_device, IDevice* device, uint8_t active_dram_buffer_index = 0);
+        distributed::MeshDevice* mesh_device, Device* device, uint8_t active_dram_buffer_index = 0);
 
     // Read data from profiler buffer using slow dispatch
-    void issueSlowDispatchReadFromProfilerBuffer(IDevice* device, uint8_t active_dram_buffer_index = 0);
+    void issueSlowDispatchReadFromProfilerBuffer(Device* device, uint8_t active_dram_buffer_index = 0);
 
     // Read data from L1 data buffer using fast dispatch
     // NOLINTNEXTLINE(readability-make-member-function-const)
@@ -219,12 +219,12 @@ private:
     // Read data from L1 data buffer using slow dispatch
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void issueSlowDispatchReadFromL1DataBuffer(
-        IDevice* device, const CoreCoord& worker_core, std::vector<uint32_t>& core_l1_data_buffer);
+        Device* device, const CoreCoord& worker_core, std::vector<uint32_t>& core_l1_data_buffer);
 
     // Helper function for reading risc profile results. dram_parse_start optionally gives, per risc, the word index in
     // its DRAM buffer to start parsing at (riscs not listed start at 0).
     void readRiscProfilerResults(
-        IDevice* device,
+        Device* device,
         const CoreCoord& worker_core,
         ProfilerDataBufferSource data_source,
         const std::optional<ProfilerOptionalMetadata>& metadata,
@@ -288,7 +288,7 @@ private:
     std::pair<uint64_t, uint64_t> getTraceIdAndCount(uint32_t run_host_id, uint32_t device_trace_counter) const;
 
 public:
-    DeviceProfiler(const IDevice* device, bool new_logs);
+    DeviceProfiler(const Device* device, bool new_logs);
 
     DeviceProfiler() = delete;
 
@@ -335,7 +335,7 @@ public:
     // Traverse all cores on the device and read the device profile results
     void readResults(
         distributed::MeshDevice* mesh_device,
-        IDevice* device,
+        Device* device,
         const std::vector<CoreCoord>& virtual_cores,
         ProfilerReadState state = ProfilerReadState::NORMAL,
         ProfilerDataBufferSource data_source = ProfilerDataBufferSource::DRAM,
@@ -343,7 +343,7 @@ public:
 
     // Process the device profile results previously read
     void processResults(
-        IDevice* device,
+        Device* device,
         const std::vector<CoreCoord>& virtual_cores,
         ProfilerReadState state = ProfilerReadState::NORMAL,
         ProfilerDataBufferSource data_source = ProfilerDataBufferSource::DRAM,
@@ -397,15 +397,15 @@ public:
     // swap the active DRAM buffer to unblock the risc and then read out the buffer. A final poll also parses whatever
     // the riscs have published since the last poll. Never rewrites the device's end indices, so it is safe while
     // kernels are running. Returns true if it serviced a stall or parsed new data.
-    bool pollDebugDumpResults(IDevice* device, const std::vector<CoreCoord>& virtual_cores, bool is_final_poll);
+    bool pollDebugDumpResults(Device* device, const std::vector<CoreCoord>& virtual_cores, bool is_final_poll);
 };
 
-bool useFastDispatch(MetalContext& ctx, distributed::MeshDevice* mesh_device, IDevice* device);
+bool useFastDispatch(MetalContext& ctx, distributed::MeshDevice* mesh_device, Device* device);
 
 void writeToCoreControlBuffer(
     MetalContext& ctx,
     distributed::MeshDevice* mesh_device,
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const std::vector<uint32_t>& data,
     bool force_slow_dispatch);

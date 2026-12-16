@@ -198,10 +198,6 @@ def discover_kernels(repo_root):
         for p in (repo_root / "tt_metal/programming_examples").rglob(ext):
             if "/kernels/" in p.as_posix():
                 files.add(p)
-        for p in (repo_root / "ttnn/cpp/ttnn/operations").rglob(ext):
-            s = p.as_posix()
-            if "/kernels/" in s or "/kernels_ng/" in s or "/kernels_dfb/" in s:
-                files.add(p)
 
     compute, dataflow = [], []
     for p in sorted(files):
@@ -273,8 +269,6 @@ def main():
     k_base = riscv_base_flags(args.compiler, cfg, sfpi_dir, args.sfpi_gcc_version, kcfg["mcpu"])
     k_includes = [
         repo_root,
-        repo_root / "ttnn",
-        repo_root / "ttnn/cpp",
         repo_root / "tt_metal/hw/inc",
         repo_root / kcfg["hw_base"],
         repo_root / "tt_metal/hostdevcommon/api",

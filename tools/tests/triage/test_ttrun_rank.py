@@ -21,8 +21,8 @@ from utils import resolve_mpi_rank
 
 
 def _load_ttrun():
-    # Load by file path: importing ttnn.distributed.ttrun would drag in the ttnn C extension.
-    path = os.path.join(metal_home, "ttnn", "ttnn", "distributed", "ttrun.py")
+    # Load by file path: keeps this test independent of how tools/ is put on sys.path.
+    path = os.path.join(metal_home, "tools", "tt_run", "ttrun.py")
     spec = importlib.util.spec_from_file_location("ttrun_for_triage_rank_test", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module

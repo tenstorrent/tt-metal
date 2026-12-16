@@ -61,18 +61,19 @@ on:
         default: false
         description: "Use the SFPI toolchain already staged in the docker image instead of downloading it. Only safe for internal CI consumption: skips producing the tt-metalium-jit package, so leave false for release/publish builds whose packages need to be self-contained."
       build-ttnn-import-artifact:
+        # Deprecated no-op: ttnn was removed from the repo, so there is nothing to
+        # import in-place. Kept only so existing callers keep parsing.
         required: false
         type: boolean
         default: false
-        description: "Upload a lean artifact (build/lib *.so + runtime) so consumers can import ttnn in-place via TT_FROM_PRECOMPILED_DIR"
       build-inplace-wheel:
         required: false
         type: boolean
         default: false
         description: "Package the wheel from the compiled tree (no second compile) instead of the manylinux build-wheel job; in-family CI consumers only"
       skip-tt-train:
-        # FIXME: TT-Train needs to get fixed to not assume a specific toolchain.
-        #        Fow now enabling an opt-out. But this should get removed.
+        # Deprecated no-op: tt-train was removed from the repo. Kept only so existing
+        # callers that still pass it keep parsing; drop once no caller passes it.
         required: false
         type: boolean
         default: true
@@ -211,10 +212,8 @@ on:
               (jobs.download-artifacts.result == 'success' &&
                jobs.download-artifacts.outputs.wheel_artifact_name) || '' }}
       ttnn-import-artifact-id:
-        description: "ID of the lean artifact (build/lib *.so + runtime) for importing ttnn in-place without a wheel"
-        value: >-
-          ${{ jobs.build-artifact.result == 'success' &&
-              jobs.build-artifact.outputs.ttnn_import_artifact_id || '' }}
+        description: "Deprecated, always empty (ttnn was removed). Kept so existing callers keep parsing."
+        value: ""
   workflow_dispatch:
     inputs:
       tracy:
@@ -447,7 +446,6 @@ jobs:
     outputs:
       packages-artifact-name: ${{ steps.set-artifact-name.outputs.name }}
       build_artifact_name: ${{ steps.set_build_artifact_name.outputs.build_artifact_name }}
-      ttnn_import_artifact_id: ${{ steps.upload_ttnn_import.outputs.artifact-id }}
       inplace_wheel_artifact_name: ${{ steps.build_inplace_wheel.outputs.artifact_name }}
     env:
       # Platform values from parse-platform job (handles both workflow_dispatch and workflow_call)
@@ -616,7 +614,7 @@ jobs:
       - name: 📦 Compute CPM cache key
         id: cpm-key
         run: |
-          variant="tracy-${{ inputs.tracy && 'on' || 'off' }}-tttrain-${{ inputs.skip-tt-train && 'off' || 'on' }}"
+          variant="tracy-${{ inputs.tracy && 'on' || 'off' }}"
           echo "key=cpm-z9l-${variant}-${{ hashFiles(
             'cmake/CPM.cmake',
             'third_party/CMakeLists.txt',
@@ -625,9 +623,7 @@ jobs:
             'tt_metal/third_party/tracy/cmake/CPM.cmake',
             'tt_metal/third_party/tracy/cmake/vendor.cmake',
             'tt_metal/third_party/umd/cmake/CPM.cmake',
-            'tt_metal/third_party/umd/third_party/CMakeLists.txt',
-            'tt-train/cmake/CPM.cmake',
-            'tt-train/cmake/dependencies.cmake') }}" >> "$GITHUB_OUTPUT"
+            'tt_metal/third_party/umd/third_party/CMakeLists.txt') }}" >> "$GITHUB_OUTPUT"
 
       - name: 📦 Restore CPM source cache (Garage S3)
         id: cpm-cache
@@ -669,19 +665,13 @@ jobs:
         run: |
           set -eu # basic shell hygiene
 
-          if [ "${{ inputs.skip-tt-train }}" = "true" ]; then
-            args_fixme="--build-metal-tests --build-ttnn-tests --build-programming-examples"
-          else
-            args_fixme="--build-all"
-          fi
-          echo "Args: ${args_fixme}"
-
           build_args=(
             "./build_metal.sh"
             "--build-dir" "build"
             "--build-type" "${{ inputs.build-type }}"
             "--toolchain-path" "${{ env.TOOLCHAIN }}"
-            ${args_fixme}
+            "--build-metal-tests"
+            "--build-programming-examples"
             "--enable-ccache"
             "--configure-only"
           )
@@ -833,28 +823,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - name: Stage ttnn-import libs
-        if: ${{ inputs.build-ttnn-import-artifact }}
-        run: |
-          # Lean TT_FROM_PRECOMPILED_DIR tree (build/lib + runtime). strip --strip-unneeded
-          # drops the symbol table + debug, keeping the dynamic symbols needed to import ttnn.
-          mkdir -p /work/ttnn-import/build/lib
-          cp -a /work/build/lib/*.so* /work/ttnn-import/build/lib/
-          find /work/ttnn-import/build/lib -type f -name '*.so*' -exec strip --strip-unneeded {} +
-          cp -a /work/runtime /work/ttnn-import/runtime
-          echo "Lean ttnn-import tree size:"; du -sh /work/ttnn-import /work/ttnn-import/build/lib
-
-      - name: ☁️ Upload ttnn-import artifact
-        id: upload_ttnn_import
-        if: ${{ inputs.build-ttnn-import-artifact }}
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        timeout-minutes: 10
-        with:
-          name: ttnn-import-${{ inputs.build-type }}
-          path: /work/ttnn-import
-          compression-level: 1
-          if-no-files-found: error
-
       - name: 🐍 Package wheel
         id: build_inplace_wheel
         if: ${{ inputs.build-inplace-wheel }}
@@ -901,12 +869,8 @@ jobs:
         run: |
           WASM_ROOT="build/profiler/build_wasm"
           mkdir -p "${WASM_ROOT}/traces"
-          ARTIFACT_PATHS="ttnn/ttnn/*.so build/lib build/programming_examples"
+          ARTIFACT_PATHS="build/lib build/programming_examples"
           ARTIFACT_PATHS+=" build/test build/tools runtime tt_metal/pre-compiled ${WASM_ROOT}"
-
-          if [[ "${{ inputs.skip-tt-train }}" != "true" ]]; then
-            ARTIFACT_PATHS="$ARTIFACT_PATHS build/tt-train data"
-          fi
           tar -I 'zstd -T0 --long -9 -v' -cvhf /work/ttm_any.tar.zst $ARTIFACT_PATHS
 
       - name: Set build artifact name

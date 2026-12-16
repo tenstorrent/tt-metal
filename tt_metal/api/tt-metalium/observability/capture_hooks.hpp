@@ -24,7 +24,9 @@
 
 namespace tt::tt_metal {
 class Buffer;
-class IDevice;
+namespace distributed {
+class MeshDevice;
+}  // namespace distributed
 }  // namespace tt::tt_metal
 
 namespace tt::tt_metal {
@@ -59,12 +61,14 @@ public:
 
     virtual void track_deallocate(tt::tt_metal::Buffer* /*buffer*/) {};
 
+    // Program-scope L1 (circular buffers, dataflow buffers, scratchpads) is laid out identically on every device of
+    // the mesh it is allocated on, so it is reported once per MeshDevice.
     virtual void track_allocate_cb(
         const CoreRangeSet& /*core_range_set*/,
         uint64_t /*addr*/,
         uint64_t /*size*/,
         bool /*is_globally_allocated*/,
-        const IDevice* /*device*/) {};
+        const distributed::MeshDevice& /*mesh_device*/) {};
 
     // borrows_memory: a view onto a tensor's buffer, so counting its bytes again double-counts.
     virtual void track_allocate_dataflow_buffer(
@@ -72,15 +76,18 @@ public:
         uint64_t /*addr*/,
         uint64_t /*size*/,
         bool /*borrows_memory*/,
-        const IDevice* /*device*/) {};
+        const distributed::MeshDevice& /*mesh_device*/) {};
 
     virtual void track_allocate_scratchpad(
-        const CoreRangeSet& /*core_range_set*/, uint64_t /*addr*/, uint64_t /*size*/, const IDevice* /*device*/) {};
+        const CoreRangeSet& /*core_range_set*/,
+        uint64_t /*addr*/,
+        uint64_t /*size*/,
+        const distributed::MeshDevice& /*mesh_device*/) {};
 
     // Releases every kind of program-scope L1 above: they share one lifetime.
-    virtual void track_deallocate_cb(const IDevice* /*device*/) {};
+    virtual void track_deallocate_cb(const distributed::MeshDevice& /*mesh_device*/) {};
 
-    virtual void track_program(tt::tt_metal::Program* /*program*/, const IDevice* /*device*/) {};
+    virtual void track_program(tt::tt_metal::Program* /*program*/, const distributed::MeshDevice* /*mesh_device*/) {};
 
     virtual void track_function_start(
         std::string_view /*function_name*/, std::span<TrackedArgument> /*input_parameters*/){};
@@ -150,17 +157,21 @@ public:
         uint64_t addr,
         uint64_t size,
         bool is_globally_allocated,
-        const IDevice* device);
+        const distributed::MeshDevice& mesh_device);
 
     void track_allocate_dataflow_buffer(
-        const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, bool borrows_memory, const IDevice* device);
+        const CoreRangeSet& core_range_set,
+        uint64_t addr,
+        uint64_t size,
+        bool borrows_memory,
+        const distributed::MeshDevice& mesh_device);
 
     void track_allocate_scratchpad(
-        const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, const IDevice* device);
+        const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, const distributed::MeshDevice& mesh_device);
 
-    void track_deallocate_cb(const IDevice* device);
+    void track_deallocate_cb(const distributed::MeshDevice& mesh_device);
 
-    void track_program(Program* program, const IDevice* device);
+    void track_program(Program* program, const distributed::MeshDevice* mesh_device);
 
     // NOLINTBEGIN(cppcoreguidelines-missing-std-forward)
     template <class... Args>

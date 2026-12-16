@@ -7,7 +7,6 @@
 #include <fmt/base.h>
 #include <cstdint>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,7 +21,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "test_common.hpp"
 #include "impl/context/metal_context.hpp"

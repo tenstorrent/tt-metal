@@ -8,7 +8,6 @@
 #include <enchantum/enchantum.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -26,15 +25,13 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "debug_tools_fixture.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 // Do we really want to expose Hal like this?
 // This looks like an API level test
 #include "impl/context/metal_context.hpp"
-#include "tt_metal/tt_metal/eth/eth_test_common.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
@@ -42,6 +39,7 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // A test for checking watcher NOC sanitization.
@@ -81,17 +79,8 @@ tt::tt_metal::BufferType get_buffer_type_for_test(watcher_features_t feature) {
                                                                      : tt_metal::BufferType::L1;
 }
 
-uint32_t get_address_for_test(bool use_eth_core, tt::tt_metal::HalL1MemAddrType type, bool high_address = false) {
-    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
-    if (use_eth_core) {
-        const auto active_eth_addr = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, type);
-        const auto idle_eth_addr = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, type);
-        if (high_address) {
-            return std::max(active_eth_addr, idle_eth_addr);
-        }
-        return std::min(active_eth_addr, idle_eth_addr);
-    }
-    return hal.get_dev_addr(HalProgrammableCoreType::TENSIX, type);
+uint32_t get_address_for_test(tt::tt_metal::HalL1MemAddrType type) {
+    return tt::tt_metal::MetalContext::instance().hal().get_dev_addr(HalProgrammableCoreType::TENSIX, type);
 }
 
 CoreCoord get_core_coord_for_test(const std::shared_ptr<distributed::MeshBuffer>& buffer) {
@@ -107,10 +96,8 @@ void RunTestOnCore(
     MeshWatcherFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     CoreCoord& core,
-    bool is_eth_core,
     watcher_features_t feature,
     bool use_ncrisc = false,
-    bool is_idle_eth_core = false,
     bool multi_dm_race = false) {
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     bool is_quasar = hal.get_arch() == tt::ARCH::QUASAR;
@@ -127,11 +114,6 @@ void RunTestOnCore(
         GTEST_SKIP() << "Coordinates outside the ATT map trap in the address backend before the sanitizer runs";
     }
 
-    // Non-IDLE_ETH cores (TENSIX/ACTIVE_ETH, all archs) run under both fast and slow dispatch.
-    // IDLE_ETH cores only support slow dispatch (FD not yet implemented for them).
-    if (is_idle_eth_core && !fixture->IsSlowDispatch()) {
-        GTEST_SKIP() << "IDLE_ETH core tests only run under Slow Dispatch";
-    }
     if (multi_dm_race && !is_quasar) {
         GTEST_SKIP() << "Multi-DM race test only runs on Quasar";
     }
@@ -143,20 +125,14 @@ void RunTestOnCore(
     }
     // Both exercise Quasar's uncached L1 alias, which only exists on Quasar DM cores.
     if ((feature == SanitizeNOCMailboxWriteUncachedAlias || feature == SanitizeL1OverflowStraddle) &&
-        (!is_quasar || is_eth_core)) {
+        !is_quasar) {
         GTEST_SKIP() << "Uncached-alias tests only apply to Quasar DM cores";
     }
-    // Invalid txn-id sanitization is exercised via the Metal 2.0 Noc API on TENSIX only.
-    if (feature == SanitizeNOCInvalidTxnId && is_eth_core) {
-        GTEST_SKIP() << "Invalid txn-id sanitize test is TENSIX-only";
-    }
     // A read that lands in a local register is rejected on Quasar.
-    if (feature == SanitizeNOCReadToRegAddr && (!is_quasar || is_eth_core)) {
+    if (feature == SanitizeNOCReadToRegAddr && !is_quasar) {
         GTEST_SKIP() << "Read-into-register sanitize test is Quasar DM-only";
     }
 
-    // TENSIX cores use the Metal 2.0 variant; ETH cores stay on the legacy kernel/API.
-    const std::string kernel_legacy = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_to_noc_coord.cpp";
     const std::string kernel_metal2 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_to_noc_coord_2_0.cpp";
     // On Quasar, DM0/DM1 are reserved for internal use; map brisc/ncrisc onto the first two user DMs.
     uint32_t dm_id = 0;
@@ -170,21 +146,14 @@ void RunTestOnCore(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
     auto* device = mesh_device->impl().get_devices()[0];
     auto& cq = mesh_device->mesh_command_queue(0);
 
-    CoreCoord virtual_core;
-    if (is_eth_core) {
-        virtual_core = device->ethernet_core_from_logical_core(core);
-    } else {
-        virtual_core = device->worker_core_from_logical_core(core);
-    }
+    CoreCoord virtual_core = device->worker_core_from_logical_core(core);
     log_info(
         LogTest,
-        "Running test on device {} {} core {} (virtual core {})...",
+        "Running test on device {} worker core {} (virtual core {})...",
         device->id(),
-        (is_eth_core) ? "eth" : "worker",
         core.str(),
         virtual_core.str());
 
@@ -202,11 +171,6 @@ void RunTestOnCore(
     auto local_scratch_buffer =
         distributed::MeshBuffer::create(scratch_buffer_config, scratch_local_config, mesh_device.get());
     uint32_t buffer_addr = local_scratch_buffer->address();
-    // For ethernet core, need to have smaller buffer and force buffer to be at a different address
-    if (is_eth_core) {
-        buffer_size = 1024;
-        buffer_addr = get_address_for_test(true, HalL1MemAddrType::UNRESERVED, true);
-    }
 
     distributed::DeviceLocalBufferConfig local_config{.page_size = buffer_size, .buffer_type = config_buffer_type};
     distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
@@ -230,120 +194,108 @@ void RunTestOnCore(
     log_info(tt::LogTest, "Local scratch buffer addr: {:#x}", buffer_addr);
 
     // A copy kernel, we'll feed it incorrect inputs to test sanitization.
-    KernelHandle dram_copy_kernel = 0;
     int noc = 0;
     const KernelSpecName DRAM_COPY_KERNEL_NAME{"dram_copy"};
-    if (is_eth_core) {
-        // ETH cores: invoke the original (legacy) kernel via the legacy host API.
-        tt_metal::EthernetConfig config = {.noc = tt_metal::NOC::NOC_0};
-        if (is_idle_eth_core) {
-            config.eth_mode = Eth::IDLE;
-        }
-        eth_test_common::set_arch_specific_eth_config(config);
-        noc = static_cast<int>(config.noc);
-        dram_copy_kernel = tt_metal::CreateKernel(program, kernel_legacy, core, config);
+    // TENSIX kernel is launched via Metal 2.0 on both gen1 (WH/BH) and gen2 (Quasar).
+    // On Quasar, user DMs (DM2..DM7) run the kernel; multi_dm_race syncs them to race, else only dm_id executes.
+    // On WH/BH, BRISC or NCRISC (selected by use_ncrisc) runs the kernel.
+    KernelSpec::CompileTimeArgs cta_bindings;
+    KernelSpec::CompilerOptions::Defines defines;
+    if (is_quasar && multi_dm_race) {
+        constexpr uint32_t num_dms = 6;
+        constexpr uint32_t multi_dm_base_addr = 0xFFFF0000;
+        constexpr uint32_t multi_dm_base_size = 0x1000;
+        // Allocate dedicated L1 region for the DM barrier counter (avoid overlap with scratch buffer)
+        distributed::ReplicatedBufferConfig sync_cfg{.size = 32};
+        distributed::DeviceLocalBufferConfig sync_lcl{.page_size = 32, .buffer_type = tt::tt_metal::BufferType::L1};
+        auto sync_buf = distributed::MeshBuffer::create(sync_cfg, sync_lcl, mesh_device.get());
+        uint32_t l1_sync_addr = sync_buf->address();
+        std::vector<uint32_t> init{0, 0};  // 8 bytes: Quasar barrier uses 64-bit atomics
+        tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_sync_addr, init);
+        cta_bindings = {
+            {"num_dms", num_dms},
+            {"multi_dm_base_addr", multi_dm_base_addr},
+            {"multi_dm_base_size", multi_dm_base_size},
+            {"l1_sync_addr", l1_sync_addr},
+        };
+        defines = {{"TEST_MULTI_DM_SANITIZE_RACE", "1"}};
+    } else if (is_quasar) {
+        cta_bindings = {{"dm_id", dm_id}};
+    }
+    // (gen1 path: no CTA bindings needed; the kernel runs on exactly one DM processor.)
+
+    // Under SD the kernel signals completion via RUN_MSG_DONE, not the FD notify path (which wedges the NOC).
+    if (fixture->IsSlowDispatch()) {
+        defines["WATCHER_KERNEL_SLOW_DISPATCH"] = "1";
+    }
+
+    // Select the DM config variant matching the current architecture (Gen2 on Quasar, Gen1 otherwise).
+    auto gen1_processor =
+        use_ncrisc ? tt::tt_metal::DataMovementProcessor::RISCV_1 : tt::tt_metal::DataMovementProcessor::RISCV_0;
+    auto gen1_noc = use_ncrisc ? tt_metal::NOC::RISCV_1_default : tt_metal::NOC::RISCV_0_default;
+    DataMovementHardwareConfig dm_cfg;
+    if (is_quasar) {
+        dm_cfg = DataMovementHardwareConfig{};
     } else {
-        // TENSIX kernel is launched via Metal 2.0 on both gen1 (WH/BH) and gen2 (Quasar).
-        // On Quasar, user DMs (DM2..DM7) run the kernel; multi_dm_race syncs them to race, else only dm_id executes.
-        // On WH/BH, BRISC or NCRISC (selected by use_ncrisc) runs the kernel.
-        KernelSpec::CompileTimeArgs cta_bindings;
-        KernelSpec::CompilerOptions::Defines defines;
-        if (is_quasar && multi_dm_race) {
-            constexpr uint32_t num_dms = 6;
-            constexpr uint32_t multi_dm_base_addr = 0xFFFF0000;
-            constexpr uint32_t multi_dm_base_size = 0x1000;
-            // Allocate dedicated L1 region for the DM barrier counter (avoid overlap with scratch buffer)
-            distributed::ReplicatedBufferConfig sync_cfg{.size = 32};
-            distributed::DeviceLocalBufferConfig sync_lcl{.page_size = 32, .buffer_type = tt::tt_metal::BufferType::L1};
-            auto sync_buf = distributed::MeshBuffer::create(sync_cfg, sync_lcl, mesh_device.get());
-            uint32_t l1_sync_addr = sync_buf->address();
-            std::vector<uint32_t> init{0, 0};  // 8 bytes: Quasar barrier uses 64-bit atomics
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_sync_addr, init);
-            cta_bindings = {
-                {"num_dms", num_dms},
-                {"multi_dm_base_addr", multi_dm_base_addr},
-                {"multi_dm_base_size", multi_dm_base_size},
-                {"l1_sync_addr", l1_sync_addr},
-            };
-            defines = {{"TEST_MULTI_DM_SANITIZE_RACE", "1"}};
-        } else if (is_quasar) {
-            cta_bindings = {{"dm_id", dm_id}};
-        }
-        // (gen1 path: no CTA bindings needed; the kernel runs on exactly one DM processor.)
-
-        // Under SD the kernel signals completion via RUN_MSG_DONE, not the FD notify path (which wedges the NOC).
-        if (fixture->IsSlowDispatch()) {
-            defines["WATCHER_KERNEL_SLOW_DISPATCH"] = "1";
-        }
-
-        // Select the DM config variant matching the current architecture (Gen2 on Quasar, Gen1 otherwise).
-        auto gen1_processor =
-            use_ncrisc ? tt::tt_metal::DataMovementProcessor::RISCV_1 : tt::tt_metal::DataMovementProcessor::RISCV_0;
-        auto gen1_noc = use_ncrisc ? tt_metal::NOC::RISCV_1_default : tt_metal::NOC::RISCV_0_default;
-        DataMovementHardwareConfig dm_cfg;
-        if (is_quasar) {
-            dm_cfg = DataMovementHardwareConfig{};
-        } else {
-            dm_cfg = DataMovementHardwareConfig{
-                .config_1xx =
-                    DataMovementHardwareConfig::DataMovement1XXConfig{
-                        .processor = gen1_processor,
-                        .noc = gen1_noc,
-                    },
-            };
-        }
-        uint32_t num_threads = is_quasar ? 6u : 1u;
-        if (!is_quasar) {
-            noc = static_cast<int>(gen1_noc);
-        }
-        KernelSpec dm_spec{
-            .unique_id = DRAM_COPY_KERNEL_NAME,
-            .source = kernel_metal2,
-            .num_threads = num_threads,
-            .compiler_options = {.defines = defines},
-            .compile_time_args = cta_bindings,
-            .runtime_arg_schema =
-                {.runtime_arg_names =
-                     {"local_buffer_addr",
-                      "buffer_src_addr",
-                      "src_noc_x",
-                      "src_noc_y",
-                      "buffer_dst_addr",
-                      "dst_noc_x",
-                      "dst_noc_y",
-                      "buffer_size",
-                      "use_inline_dw_write",
-                      "bad_linked_transaction",
-                      "l1_overflow_addr",
-                      "eth_src_overflow_addr",
-                      "eth_dest_overflow_addr",
-                      "use_multicast_semaphore_inc",
-                      "mcast_dst_end_x",
-                      "mcast_dst_end_y",
-                      "use_write_with_state",
-                      "use_inline_dw_write_from_state",
-                      "use_inline_dw_write_with_state",
-                      "invalid_txn_id",
-                      "use_dram_bank_dst",
-                      "raw_local_noc_read"}},
-            .hw_config = dm_cfg,
+        dm_cfg = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = gen1_processor,
+                    .noc = gen1_noc,
+                },
         };
-        WorkUnitSpec wu{
-            .name = "main",
-            .kernels = {DRAM_COPY_KERNEL_NAME},
-            .target_nodes = NodeCoord{core},
-        };
-        ProgramSpec spec{
-            .name = "watcher_sanitize",
-            .kernels = {dm_spec},
-            .work_units = {wu},
-        };
-        program = tt_metal::Program(*mesh_device, spec);
-        if (is_quasar) {
-            // Quasar SD does not yet expose a NOC index in the same way as legacy DMs; the watcher
-            // log emits "noc0" for Metal 2.0 DM kernels. Match that so expected strings line up.
-            noc = 0;
-        }
+    }
+    uint32_t num_threads = is_quasar ? 6u : 1u;
+    if (!is_quasar) {
+        noc = static_cast<int>(gen1_noc);
+    }
+    KernelSpec dm_spec{
+        .unique_id = DRAM_COPY_KERNEL_NAME,
+        .source = kernel_metal2,
+        .num_threads = num_threads,
+        .compiler_options = {.defines = defines},
+        .compile_time_args = cta_bindings,
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"local_buffer_addr",
+                  "buffer_src_addr",
+                  "src_noc_x",
+                  "src_noc_y",
+                  "buffer_dst_addr",
+                  "dst_noc_x",
+                  "dst_noc_y",
+                  "buffer_size",
+                  "use_inline_dw_write",
+                  "bad_linked_transaction",
+                  "l1_overflow_addr",
+                  "eth_src_overflow_addr",
+                  "eth_dest_overflow_addr",
+                  "use_multicast_semaphore_inc",
+                  "mcast_dst_end_x",
+                  "mcast_dst_end_y",
+                  "use_write_with_state",
+                  "use_inline_dw_write_from_state",
+                  "use_inline_dw_write_with_state",
+                  "invalid_txn_id",
+                  "use_dram_bank_dst",
+                  "raw_local_noc_read"}},
+        .hw_config = dm_cfg,
+    };
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {DRAM_COPY_KERNEL_NAME},
+        .target_nodes = NodeCoord{core},
+    };
+    ProgramSpec spec{
+        .name = "watcher_sanitize",
+        .kernels = {dm_spec},
+        .work_units = {wu},
+    };
+    Program program(*mesh_device, spec);
+    if (is_quasar) {
+        // Quasar SD does not yet expose a NOC index in the same way as legacy DMs; the watcher
+        // log emits "noc0" for Metal 2.0 DM kernels. Match that so expected strings line up.
+        noc = 0;
     }
 
     // Write to the input buffer
@@ -389,13 +341,13 @@ void RunTestOnCore(
         case SanitizeNOCZeroL1Write: output_buffer_addr = 0; break;
         case SanitizeNOCMailboxWrite:
             // This is illegal because we'd be writing to the mailbox memory
-            buffer_addr = get_address_for_test(is_eth_core, HalL1MemAddrType::MAILBOX);
+            buffer_addr = get_address_for_test(HalL1MemAddrType::MAILBOX);
             break;
         case SanitizeNOCMailboxWriteUncachedAlias: {
             // The legacy read passes the local address to the NoC unchanged; Noc::async_read would map the
             // uncached alias (MEM_L1_UNCACHED_BASE) back to the cached view.
             constexpr uint32_t l1_uncached_base = 0x400000;
-            buffer_addr = get_address_for_test(is_eth_core, HalL1MemAddrType::MAILBOX) + l1_uncached_base;
+            buffer_addr = get_address_for_test(HalL1MemAddrType::MAILBOX) + l1_uncached_base;
             raw_local_noc_read = true;
             break;
         }
@@ -518,65 +470,36 @@ void RunTestOnCore(
             break;
     }
 
-    const std::vector<uint32_t> rta_values = {
-        buffer_addr,
-        input_buffer_addr,
-        input_buf_noc_xy.x,
-        input_buf_noc_xy.y,
-        output_buffer_addr,
-        output_buf_noc_xy.x,
-        output_buf_noc_xy.y,
-        buffer_size,
-        use_inline_dw_write,
-        bad_linked_transaction,
-        l1_overflow_addr,
-        eth_src_overflow_addr_words,
-        eth_dest_overflow_addr_words,
-        use_multicast_semaphore_inc,
-        mcast_dst_end_x,
-        mcast_dst_end_y,
-        use_write_with_state,
-        use_inline_dw_write_from_state,
-        use_inline_dw_write_with_state,
-        invalid_txn_id,
-        use_dram_bank_dst,
-        raw_local_noc_read};
-
-    if (is_eth_core) {
-        // ETH cores still go through the legacy API.
-        tt_metal::SetRuntimeArgs(program, dram_copy_kernel, core, rta_values);
-    } else {
-        const NodeCoord node{core};
-        ProgramRunArgs params;
-        params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
-            .kernel = DRAM_COPY_KERNEL_NAME,
-            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-                node,
-                {{"local_buffer_addr", buffer_addr},
-                 {"buffer_src_addr", input_buffer_addr},
-                 {"src_noc_x", input_buf_noc_xy.x},
-                 {"src_noc_y", input_buf_noc_xy.y},
-                 {"buffer_dst_addr", output_buffer_addr},
-                 {"dst_noc_x", output_buf_noc_xy.x},
-                 {"dst_noc_y", output_buf_noc_xy.y},
-                 {"buffer_size", buffer_size},
-                 {"use_inline_dw_write", use_inline_dw_write},
-                 {"bad_linked_transaction", bad_linked_transaction},
-                 {"l1_overflow_addr", l1_overflow_addr},
-                 {"eth_src_overflow_addr", eth_src_overflow_addr_words},
-                 {"eth_dest_overflow_addr", eth_dest_overflow_addr_words},
-                 {"use_multicast_semaphore_inc", use_multicast_semaphore_inc},
-                 {"mcast_dst_end_x", mcast_dst_end_x},
-                 {"mcast_dst_end_y", mcast_dst_end_y},
-                 {"use_write_with_state", use_write_with_state},
-                 {"use_inline_dw_write_from_state", use_inline_dw_write_from_state},
-                 {"use_inline_dw_write_with_state", use_inline_dw_write_with_state},
-                 {"invalid_txn_id", invalid_txn_id},
-                 {"use_dram_bank_dst", use_dram_bank_dst},
-                 {"raw_local_noc_read", raw_local_noc_read}}),
-        }};
-        program.set_program_run_args(params);
-    }
+    const NodeCoord node{core};
+    ProgramRunArgs params;
+    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = DRAM_COPY_KERNEL_NAME,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            node,
+            {{"local_buffer_addr", buffer_addr},
+             {"buffer_src_addr", input_buffer_addr},
+             {"src_noc_x", input_buf_noc_xy.x},
+             {"src_noc_y", input_buf_noc_xy.y},
+             {"buffer_dst_addr", output_buffer_addr},
+             {"dst_noc_x", output_buf_noc_xy.x},
+             {"dst_noc_y", output_buf_noc_xy.y},
+             {"buffer_size", buffer_size},
+             {"use_inline_dw_write", use_inline_dw_write},
+             {"bad_linked_transaction", bad_linked_transaction},
+             {"l1_overflow_addr", l1_overflow_addr},
+             {"eth_src_overflow_addr", eth_src_overflow_addr_words},
+             {"eth_dest_overflow_addr", eth_dest_overflow_addr_words},
+             {"use_multicast_semaphore_inc", use_multicast_semaphore_inc},
+             {"mcast_dst_end_x", mcast_dst_end_x},
+             {"mcast_dst_end_y", mcast_dst_end_y},
+             {"use_write_with_state", use_write_with_state},
+             {"use_inline_dw_write_from_state", use_inline_dw_write_from_state},
+             {"use_inline_dw_write_with_state", use_inline_dw_write_with_state},
+             {"invalid_txn_id", invalid_txn_id},
+             {"use_dram_bank_dst", use_dram_bank_dst},
+             {"raw_local_noc_read", raw_local_noc_read}}),
+    }};
+    program.set_program_run_args(params);
     workload.add_program(device_range, std::move(program));
 
     // Run the kernel; its illegal NoC transaction trips watcher test mode. The watcher-log check below
@@ -587,18 +510,8 @@ void RunTestOnCore(
     std::string expected;
     CoreCoord input_core_virtual_coords = device->virtual_noc0_coordinate(noc, input_buf_noc_xy);
     CoreCoord output_core_virtual_coords = device->virtual_noc0_coordinate(noc, output_buf_noc_xy);
-    // TODO: replace ierisc and erisc with hal.get_processor_class_name() after
-    // unifying all tests + watcher_device_reader::get_riscv_name() with same method
-    std::string risc_name;
-    if (is_eth_core) {
-        risc_name = is_idle_eth_core ? "ierisc" : "erisc";
-    } else {
-        risc_name = hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, dm_id, false);
-    }
+    const std::string risc_name = hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, dm_id, false);
     const char* core_name = "worker";
-    if (is_eth_core) {
-        core_name = is_idle_eth_core ? "idleth" : "acteth";
-    }
     // Note: for multi_dm_race, expected string is built but not used - verification uses regex instead
     switch (feature) {
         // Stateful write to a bad coordinate reports the same "did not map to any known core" error as a plain
@@ -925,20 +838,6 @@ void RunTestOnCore(
     }
 }
 
-void RunTestIEth(
-    MeshWatcherFixture* fixture,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    watcher_features_t feature) {
-    auto* device = mesh_device->impl().get_devices()[0];
-    // Run on the first ethernet core (if there are any).
-    if (device->get_inactive_ethernet_cores().empty()) {
-        log_info(LogTest, "Skipping this test since device has no active ethernet cores.");
-        GTEST_SKIP();
-    }
-    CoreCoord core = *(device->get_inactive_ethernet_cores().begin());
-    RunTestOnCore(fixture, mesh_device, core, true, feature, false /*use_ncrisc*/, true /*is_idle_eth_core*/);
-}
-
 // Run tests for host-side sanitization (uses functions that are from watcher_server.hpp).
 void CheckHostSanitization(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     // Try reading from a core that doesn't exist
@@ -963,7 +862,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitize) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCAddress);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCAddress);
         },
         this->devices_[0]);
 }
@@ -1000,7 +899,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCAlignmentL1Write) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCAlignmentL1Write);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCAlignmentL1Write);
         },
         this->devices_[0]);
 }
@@ -1009,7 +908,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCAlignmentL1Read) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCAlignmentL1Read);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCAlignmentL1Read);
         },
         this->devices_[0]);
 }
@@ -1018,7 +917,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCAlignmentL1ReadNCrisc) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCAlignmentL1Read, true);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCAlignmentL1Read, true);
         },
         this->devices_[0]);
 }
@@ -1044,7 +943,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCZeroL1Write) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCZeroL1Write);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCZeroL1Write);
         },
         this->devices_[0]);
 }
@@ -1053,7 +952,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCMailboxWrite) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCMailboxWrite);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCMailboxWrite);
         },
         this->devices_[0]);
 }
@@ -1062,7 +961,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCMailboxWriteUncachedAlias
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCMailboxWriteUncachedAlias);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCMailboxWriteUncachedAlias);
         },
         this->devices_[0]);
 }
@@ -1071,7 +970,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCInlineWriteDram) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCInlineWriteDram);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCInlineWriteDram);
         },
         this->devices_[0]);
 }
@@ -1080,31 +979,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCInvalidTxnId) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCInvalidTxnId);
-        },
-        this->devices_[0]);
-}
-
-TEST_F(MeshWatcherFixture, IdleEthTestWatcherSanitizeIEth) {
-    if (!this->IsSlowDispatch()) {
-        log_info(tt::LogTest, "FD-on-idle-eth not supported.");
-        GTEST_SKIP();
-    }
-    this->RunTestOnDevice(
-        [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-            RunTestIEth(fixture, mesh_device, SanitizeNOCAddress);
-        },
-        this->devices_[0]);
-}
-
-TEST_F(MeshWatcherFixture, IdleEthTestWatcherSanitizeNOCInlineWriteDram) {
-    if (!this->IsSlowDispatch()) {
-        log_info(tt::LogTest, "FD-on-idle-eth not supported.");
-        GTEST_SKIP();
-    }
-    this->RunTestOnDevice(
-        [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-            RunTestIEth(fixture, mesh_device, SanitizeNOCInlineWriteDram);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCInvalidTxnId);
         },
         this->devices_[0]);
 }
@@ -1113,7 +988,7 @@ TEST_F(MeshWatcherFixture, DISABLED_SanitizeNOCLinkedTransaction) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCLinkedTransaction);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCLinkedTransaction);
         },
         this->devices_[0]);
 }
@@ -1122,7 +997,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeL1Overflow) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeL1Overflow);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeL1Overflow);
         },
         this->devices_[0]);
 }
@@ -1131,7 +1006,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeL1OverflowStraddle) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeL1OverflowStraddle);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeL1OverflowStraddle);
         },
         this->devices_[0]);
 }
@@ -1140,7 +1015,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeMulticastSemaphoreInc) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCMulticastInvalidRange);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCMulticastInvalidRange);
         },
         this->devices_[0]);
 }
@@ -1153,7 +1028,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCWriteWithState) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCWriteWithStateBadCoord);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCWriteWithStateBadCoord);
         },
         this->devices_[0]);
 }
@@ -1165,7 +1040,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCWriteWithStateAnyLen) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCWriteWithStateAnyLenBadCoord);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCWriteWithStateAnyLenBadCoord);
         },
         this->devices_[0]);
 }
@@ -1177,7 +1052,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCInlineWriteFromState) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCInlineWriteFromState);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCInlineWriteFromState);
         },
         this->devices_[0]);
 }
@@ -1189,7 +1064,7 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCInlineWriteWithState) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCInlineWriteWithState);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCInlineWriteWithState);
         },
         this->devices_[0]);
 }
@@ -1204,10 +1079,8 @@ TEST_F(MeshWatcherFixture, QuasarTestWatcherSanitizeMultiDMRace) {
                 fixture,
                 mesh_device,
                 core,
-                false,
                 SanitizeNOCAddress,
-                false,
-                false /*is_idle_eth_core*/,
+                false /*use_ncrisc*/,
                 true /*multi_dm_race*/);
         },
         this->devices_[0]);
@@ -1218,7 +1091,7 @@ TEST_F(MeshWatcherFixture, QuasarTestWatcherSanitizeNOCReadToRegAddr) {
     this->RunTestOnDevice(
         [](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             CoreCoord core{0, 0};
-            RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCReadToRegAddr);
+            RunTestOnCore(fixture, mesh_device, core, SanitizeNOCReadToRegAddr);
         },
         this->devices_[0]);
 }

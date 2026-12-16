@@ -4,8 +4,8 @@
 
 #include <fmt/base.h>
 #include <cstdlib>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -29,7 +29,6 @@
 #include <tt-metalium/workload/specification/compute_hardware_config.hpp>
 #include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include "dispatch_test_utils.hpp"
 #include "common/env_lib.hpp"
 #include "gtest/gtest.h"
 #include "hostdevcommon/kernel_structs.h"
@@ -44,7 +43,6 @@
 // Access to internal API: ProgramImpl::get_id
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -649,24 +647,11 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueMultiProgramTraceBenchmark) {
     for (int i = 0; i < num_programs; i++) {
         interm_buffers.push_back(distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get()));
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device);
-        if (i == 0) {
-            program = create_simple_unary_program(
-                *mesh_device,
-                *input->get_device_buffer(zero_coord_),
-                *interm_buffers[i]->get_device_buffer(zero_coord_));
-        } else if (i == (num_programs - 1)) {
-            program = create_simple_unary_program(
-                *mesh_device,
-                *interm_buffers[i - 1]->get_device_buffer(zero_coord_),
-                *output->get_device_buffer(zero_coord_));
-        } else {
-            program = create_simple_unary_program(
-                *mesh_device,
-                *interm_buffers[i - 1]->get_device_buffer(zero_coord_),
-                *interm_buffers[i]->get_device_buffer(zero_coord_));
-        }
-        workload.add_program(device_range_, std::move(program));
+        auto src =
+            i == 0 ? input->get_device_buffer(zero_coord_) : interm_buffers[i - 1]->get_device_buffer(zero_coord_);
+        auto dst = (i != 0 && i == num_programs - 1) ? output->get_device_buffer(zero_coord_)
+                                                     : interm_buffers[i]->get_device_buffer(zero_coord_);
+        workload.add_program(device_range_, create_simple_unary_program(*mesh_device, *src, *dst));
         workloads.push_back(std::move(workload));
     }
 
@@ -728,68 +713,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestSimpleProgramsTrace) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER, true));
-        distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
-    }
-
-    const distributed::MeshTraceId trace_id = this->trace_programs();
-
-    distributed::Finish(mesh_command_queue);
-    this->device_->release_mesh_trace(trace_id);
-}
-
-TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestSimpleProgramsTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-        this->create_kernel(program, CoreType::ETH, true);
-        this->workloads[i].add_program(device_range_, std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
-    }
-
-    const distributed::MeshTraceId trace_id = this->trace_programs();
-
-    distributed::Finish(mesh_command_queue);
-    this->device_->release_mesh_trace(trace_id);
-}
-
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestSimpleProgramsTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-
-        bool eth_kernel_added_to_program = false;
-        if (rand() % 2 == 0) {
-            this->create_kernel(program, CoreType::ETH, true);
-            eth_kernel_added_to_program = true;
-        }
-        if (rand() % 2 == 0 || !eth_kernel_added_to_program) {
-            this->create_kernel(program, CoreType::WORKER, true);
-        }
-
-        this->workloads[i].add_program(device_range_, std::move(program));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(true));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
@@ -806,82 +730,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestProgramsTrace) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER));
-        distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
-    }
-
-    const distributed::MeshTraceId trace_id = this->trace_programs();
-
-    distributed::Finish(mesh_command_queue);
-    this->device_->release_mesh_trace(trace_id);
-}
-
-TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestProgramsTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-        // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
-        // and the max kernel size to ensure that the kernel can fit in the ring buffer
-        KernelProperties kernel_properties;
-        kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
-        kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
-        this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-        this->workloads[i].add_program(device_range_, std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
-    }
-
-    const distributed::MeshTraceId trace_id = this->trace_programs();
-
-    distributed::Finish(mesh_command_queue);
-    this->device_->release_mesh_trace(trace_id);
-}
-
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-
-        bool eth_kernel_added_to_program = false;
-        if (rand() % 2 == 0) {
-            // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
-            // and the max kernel size to ensure that the kernel can fit in the ring buffer
-            KernelProperties kernel_properties;
-            kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
-            kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
-            kernel_properties.max_num_sems = MAX_NUM_SEMS / 2;
-            this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-            eth_kernel_added_to_program = true;
-        }
-        if (rand() % 2 == 0 || !eth_kernel_added_to_program) {
-            KernelProperties kernel_properties;
-            kernel_properties.max_num_sems = MAX_NUM_SEMS / 2;
-            this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
-        }
-        program.set_runtime_id(i);
-
-        this->workloads[i].add_program(device_range_, std::move(program));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel());
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
@@ -905,8 +754,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestAlternatingLargeAndS
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->workloads[i].add_program(
-            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
@@ -930,8 +778,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestLargeProgramFollowed
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->workloads[i].add_program(
-            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
@@ -955,8 +802,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestLargeProgramInBetweenFiveSma
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->workloads[i].add_program(
-            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
@@ -976,7 +822,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestProgramsTraceAndNoTrace) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER));
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel());
         tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
         const bool use_trace = (rand() % 2) == 0;
         if (use_trace) {
@@ -1006,134 +852,6 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestProgramsTraceAndNoTrace) {
     }
 }
 
-TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestProgramsTraceAndNoTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    std::vector<distributed::MeshTraceId> trace_ids;
-    std::unordered_map<uint64_t, distributed::MeshTraceId> program_ids_to_trace_ids;
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-        // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
-        // and the max kernel size to ensure that the kernel can fit in the ring buffer
-        KernelProperties kernel_properties;
-        kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
-        kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
-        this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-        this->workloads[i].add_program(device_range_, std::move(program));
-        tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
-
-        const bool use_trace = (rand() % 2) == 0;
-        if (use_trace) {
-            ;
-            distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
-            distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
-            trace_ids.push_back(trace_id);
-            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].impl().get_id(), trace_id);
-        }
-    }
-    distributed::Finish(mesh_command_queue);
-
-    for (auto& workload : this->workloads) {
-        const uint64_t program_id = workload.get_programs()[device_range_].impl().get_id();
-        const bool use_trace = program_ids_to_trace_ids.contains(program_id);
-        if (use_trace) {
-            const distributed::MeshTraceId trace_id = program_ids_to_trace_ids[program_id];
-            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
-        }
-        distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    }
-
-    distributed::Finish(mesh_command_queue);
-    for (const distributed::MeshTraceId trace_id : trace_ids) {
-        this->device_->release_mesh_trace(trace_id);
-    }
-}
-
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTraceAndNoTrace) {
-    if (not this->slow_dispatch_) {
-        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
-    }
-    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
-    }
-
-    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
-
-    std::vector<distributed::MeshTraceId> trace_ids;
-    std::unordered_map<uint64_t, distributed::MeshTraceId> program_ids_to_trace_ids;
-
-    for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
-        if (i % 10 == 0) {
-            log_info(tt::LogTest, "Creating Program {}", i);
-        }
-        Program program = CreateProgram(*this->device_);
-
-        bool eth_kernel_added_to_program = false;
-        if (rand() % 2 == 0) {
-            // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
-            // and the max kernel size to ensure that the kernel can fit in the ring buffer
-            KernelProperties kernel_properties;
-            kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
-            kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
-            kernel_properties.max_num_sems = MAX_NUM_SEMS / 2;
-            this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-            eth_kernel_added_to_program = true;
-        }
-        if (rand() % 2 == 0 || !eth_kernel_added_to_program) {
-            KernelProperties kernel_properties;
-            kernel_properties.max_num_sems = MAX_NUM_SEMS / 2;
-            this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
-        }
-
-        this->workloads[i].add_program(device_range_, std::move(program));
-        tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
-
-        const bool use_trace = (rand() % 2) == 0;
-        if (use_trace) {
-            ;
-            distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
-            distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
-            trace_ids.push_back(trace_id);
-            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].impl().get_id(), trace_id);
-        }
-    }
-    distributed::Finish(mesh_command_queue);
-
-    for (auto& workload : this->workloads) {
-        const uint64_t program_id = workload.get_programs()[device_range_].impl().get_id();
-        const bool use_trace = program_ids_to_trace_ids.contains(program_id);
-        if (use_trace) {
-            const distributed::MeshTraceId trace_id = program_ids_to_trace_ids[program_id];
-            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
-        }
-        distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    }
-
-    distributed::Finish(mesh_command_queue);
-    for (const distributed::MeshTraceId trace_id : trace_ids) {
-        this->device_->release_mesh_trace(trace_id);
-    }
-}
-
-// Enqueues the same DFB program twice inside a single trace with different DFB
-// configs between the two uses.  After replay, reads the config values each
-// execution wrote to L1 and verifies they match the configs that were active at
-// capture time.
 TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueDFBProgramTrace) {
     constexpr uint32_t entry_size_a = 1024;
     constexpr uint32_t num_entries_a = 16;

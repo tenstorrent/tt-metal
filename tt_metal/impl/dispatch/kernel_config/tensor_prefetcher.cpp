@@ -18,6 +18,8 @@
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal {
 

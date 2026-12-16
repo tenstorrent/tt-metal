@@ -5,10 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <tt-metalium/experimental/realtime_profiler.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "program/program_impl.hpp"
 #include "impl/context/context_types.hpp"
@@ -26,11 +26,30 @@ enum data_collector_t {
     DISPATCH_DATA_BINARY,
 };
 
-// Aliases to the public experimental types for internal use.
-using ProgramRealtimeRecord = tt::tt_metal::experimental::ProgramRealtimeRecord;
-using ProgramRealtimeRecordBatch = tt::tt_metal::experimental::ProgramRealtimeRecordBatch;
-using ProgramRealtimeProfilerCallback = tt::tt_metal::experimental::ProgramRealtimeProfilerCallback;
-using ProgramRealtimeProfilerCallbackHandle = tt::tt_metal::experimental::ProgramRealtimeProfilerCallbackHandle;
+// One program execution as reported by the real-time profiler.
+struct ProgramRealtimeRecord {
+    uint32_t runtime_id;                               // Runtime ID. Currently truncated to 16 bits;
+                                                       // widening tracked in #46103.
+    uint32_t chip_id;                                  // Device chip ID
+    uint64_t start_timestamp;                          // Device start timestamp (raw ticks)
+    uint64_t end_timestamp;                            // Device end timestamp (raw ticks)
+    double frequency;                                  // Device clock frequency (cycles per ns)
+    std::span<const std::string_view> kernel_sources;  // Kernel source paths; valid until
+                                                       // MetalContext teardown or reinitialization.
+};
+
+struct ProgramRealtimeRecordBatch {
+    std::span<const ProgramRealtimeRecord> records;  // Non-empty, oldest first; valid
+                                                     // until the callback returns.
+    uint64_t dropped;                                // Records lost since this callback last ran; nonzero if the
+                                                     // callback could not keep up with incoming profiler data.
+};
+
+// Invoked with a batch so a callback can amortize fixed costs across many records.
+using ProgramRealtimeProfilerCallback = std::function<void(const ProgramRealtimeRecordBatch& batch)>;
+
+// Opaque handle returned by RegisterProgramRealtimeProfilerCallback, used to unregister.
+using ProgramRealtimeProfilerCallbackHandle = uint64_t;
 
 /* Record a single dispatch write, to be dumped with stats on program exit. Should only be called once per transaction
  * per program (if a program is enqueued multiple times, don't call this multiple times).
@@ -107,16 +126,10 @@ public:
     virtual void on_callback_unregistered(ProgramRealtimeProfilerCallbackHandle handle) = 0;
 };
 
-// Returns true if the real-time profiler is currently active on at least one chip,
-// i.e. at least one MeshDevice finished the init+sync handshake and has a receiver
-// thread delivering records. Callers can use this to distinguish "RT profiler is
-// disabled on this configuration" (e.g. ETH dispatch) from "RT profiler is on but
-// has not produced records yet".
-bool IsProgramRealtimeProfilerActive();
-
-// As above, for the collector owning `context_id`. Activation state lives per MetalContext, so a
-// caller that knows which context its devices belong to reads it from there; the no-argument form
-// answers for the default context.
+// Returns true if the real-time profiler is currently active on at least one chip of the collector
+// owning `context_id`, i.e. at least one MeshDevice finished the init+sync handshake and has a
+// receiver thread delivering records. Distinguishes "RT profiler is disabled on this configuration"
+// (e.g. ETH dispatch) from "RT profiler is on but has not produced records yet".
 bool IsProgramRealtimeProfilerActive(tt::tt_metal::ContextId context_id);
 
 // Internal lifecycle hooks wired by MeshDevice (not for end-user calls). `context_id` is the owning

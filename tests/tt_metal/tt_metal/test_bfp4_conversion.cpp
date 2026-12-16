@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>

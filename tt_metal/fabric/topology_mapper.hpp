@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "tt_metal/fabric/physical_node_id.hpp"
 #include "tt_metal/fabric/routing_table_generator.hpp"

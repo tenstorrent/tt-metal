@@ -6,7 +6,6 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -40,7 +39,7 @@ TEST_F(DevicePrintDramFixture, DramPrintSkipsSysengEndpoints) {
     for (auto& mesh_device : this->devices_) {
         auto& context = mesh_device->impl().metal_context();
         const auto& cluster = mesh_device->impl().metal_env().get_cluster();
-        for (IDevice* device : mesh_device->get_devices()) {
+        for (Device* device : mesh_device->impl().get_devices()) {
             const auto& soc_desc = cluster.get_soc_desc(device->id());
             std::unordered_set<CoreCoord> noc0_endpoints;
             for (int dram_view = 0; dram_view < static_cast<int>(soc_desc.get_num_dram_views()); dram_view++) {

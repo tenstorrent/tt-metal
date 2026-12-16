@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-umd/types/core_coordinates.hpp>  // CoreType
 #include <tt-metalium/vocabulary/hal_types.hpp>
 
 namespace tt::tt_metal {
@@ -21,8 +21,11 @@ struct multicast_transfer_info {
     uint32_t num_dests;
 };
 
+// The NOC multicast destinations of `ranges`. `device` maps logical to virtual cores: a Device, or a
+// distributed::MeshDeviceImpl (instantiated for both in program_device_map.cpp).
+template <class DeviceT>
 std::vector<multicast_transfer_info> extract_dst_noc_multicast_info(
-    IDevice* device, const std::vector<CoreRange>& ranges, CoreType core_type);
+    const DeviceT& device, const std::vector<CoreRange>& ranges, CoreType core_type);
 struct transfer_info {
     std::uint32_t dst_base_addr;
     std::vector<std::pair<transfer_info_cores, std::uint32_t>> dst_noc_info;  // noc_encoding, num_mcast_dests

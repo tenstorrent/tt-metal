@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <optional>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
@@ -62,8 +62,6 @@ public:
 
     auto begin() const { return devices_.values().begin(); }
     auto end() const { return devices_.values().end(); }
-    // `IDevice*` copy of the devices, backing the deprecated public `MeshDeviceView::begin()`/`end()`.
-    const std::vector<MaybeRemote<IDevice*>>& idevices() const { return idevices_; }
 
     // Throws if no device corresponds to `device_id`.
     [[nodiscard]] MeshCoordinate find_device(ChipId device_id) const;
@@ -72,8 +70,6 @@ public:
     [[nodiscard]] bool is_mesh_2d() const;
     [[nodiscard]] size_t num_rows() const;
     [[nodiscard]] size_t num_cols() const;
-    [[nodiscard]] std::vector<IDevice*> get_devices_on_row(size_t row) const;
-    [[nodiscard]] std::vector<IDevice*> get_devices_on_column(size_t col) const;
     [[nodiscard]] std::vector<tt::tt_fabric::FabricNodeId> get_fabric_node_ids_on_row(size_t row) const;
     [[nodiscard]] std::vector<tt::tt_fabric::FabricNodeId> get_fabric_node_ids_on_column(size_t col) const;
 
@@ -93,8 +89,6 @@ public:
     [[nodiscard]] static std::vector<MeshCoordinate> get_ring_coordinates(
         const Shape2D& ring_shape, const Shape2D& mesh_shape);
     [[nodiscard]] std::vector<MeshCoordinate> get_ring_coordinates() const;
-    [[nodiscard]] std::vector<IDevice*> get_ring_devices() const;
-    [[nodiscard]] std::vector<IDevice*> get_line_devices() const;
     [[nodiscard]] std::vector<tt::tt_fabric::FabricNodeId> get_ring_fabric_node_ids() const;
     [[nodiscard]] std::vector<tt::tt_fabric::FabricNodeId> get_line_fabric_node_ids() const;
 
@@ -108,8 +102,6 @@ public:
 
 private:
     DistributedMeshContainer<Device*> devices_;
-    // TODO: Remove together with the deprecated `MeshDeviceView::begin()`/`end()` after 2026-11-16.
-    std::vector<MaybeRemote<IDevice*>> idevices_;
     MeshContainer<tt::tt_fabric::FabricNodeId> fabric_node_ids_;
     tt::tt_fabric::MeshId mesh_id_;
 

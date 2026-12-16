@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/streaming_profiler.hpp>
+#include "impl/streaming_profiler/api.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -152,8 +152,6 @@ TimestampedData& TimestampedData::operator=(TimestampedData other) noexcept {
 }
 
 TimestampedData::~TimestampedData() { delete[] values_; }
-
-bool IsActive() { return internal::service().is_active(); }
 
 constinit thread_local Record::TscToSteadyLine Record::tsc_to_steady_line_{};
 

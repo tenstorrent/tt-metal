@@ -8,9 +8,8 @@
 #include <cstring>
 #include <set>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -150,7 +149,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GlobalsAndTLS) {
 
         // 1. Each set runs the correct kernel by verifying the hard-coded kernel ID.
         // This check assumes that the threaded kernels are assigned sequentially to the DMs, which is how they
-        // are currently assigned by CreateKernel(). If this assumption is violated in the future, update this
+        // are currently assigned when the program is built. If this assumption is violated in the future, update this
         // check to find the shared kernel ID and just verify counts. Follow on checks will have to be updated
         // as well as this assumption was made for all the checks for simplicity.
         // Kernel ID: DM 2-4 → 1, DM 5-6 → 2, DM 7 → 3

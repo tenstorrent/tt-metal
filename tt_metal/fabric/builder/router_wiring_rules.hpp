@@ -13,8 +13,8 @@
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
+#include "tt_metal/fabric/fabric_edm_types.hpp"
 
 namespace tt::tt_fabric {
 

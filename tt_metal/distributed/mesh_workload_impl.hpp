@@ -10,7 +10,7 @@
 #include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "program/program_impl.hpp"
@@ -30,7 +30,7 @@ uint32_t program_base_addr_on_core(distributed::MeshWorkloadImpl&, distributed::
 
 namespace tt::tt_metal::distributed {
 
-// Per-device runtime args of one program of a MeshWorkload (see distributed::SetRuntimeArgsPerDevice):
+// Per-device runtime args of one program of a MeshWorkload (see MeshWorkload::update_program_run_args_for_device):
 // words [first_word, first_word + num_words) of one runtime-arg slot (a kernel's unique args on a core, or its
 // common args) whose value is set per device. Other words, and devices without a value, keep the program's own args.
 struct PerDeviceRuntimeArgsField {
@@ -211,13 +211,6 @@ private:
     // Every place that applies drops calls this, so a drop never removes the runtime args that differ per device.
     void apply_run_arg_drops(
         const MeshCoordinateRange& program_range, PerDeviceRuntimeArgs& per_device, Program& program);
-    PerDeviceRuntimeArgsField& per_device_runtime_args_field(
-        const MeshCoordinateRange& program_range,
-        KernelHandle kernel,
-        const std::optional<CoreCoord>& core,
-        uint32_t first_word,
-        uint32_t num_words,
-        bool metal2 = false);
     // The program at `program_range` (checked to allow per-device args) and its per-device entry, or null when it has
     // no fields yet. Creates nothing.
     std::pair<Program*, PerDeviceRuntimeArgs*> per_device_target(const MeshCoordinateRange& program_range, bool metal2);
@@ -257,30 +250,9 @@ public:
 
     uint64_t get_id() const { return id; }
 
-    // Per-device runtime args (see distributed::SetRuntimeArgsPerDevice).
-    void set_per_device_runtime_args(
-        const MeshCoordinateRange& program_range,
-        const MeshCoordinate& device,
-        KernelHandle kernel,
-        const std::optional<CoreCoord>& core,
-        uint32_t first_word,
-        ttsl::Span<const uint32_t> values);
-    void set_per_device_runtime_args(
-        const MeshCoordinateRange& program_range,
-        KernelHandle kernel,
-        const std::optional<CoreCoord>& core,
-        uint32_t first_word,
-        uint32_t num_words,
-        ttsl::Span<const uint32_t> values_in_range_order);
-    void clear_per_device_runtime_args(
-        const MeshCoordinateRange& program_range,
-        const MeshCoordinate& device,
-        KernelHandle kernel,
-        const std::optional<CoreCoord>& core,
-        uint32_t first_word);
     // Metal 2.0 (ProgramSpec) programs: one device's words of several named run args, resolved by
-    // MeshWorkload::update_program_run_args_for_device. Same semantics as the legacy setter, all or nothing: every arg
-    // is checked before any is set, and the program and its per-device entry are looked up once per call.
+    // MeshWorkload::update_program_run_args_for_device. All or nothing: every arg is checked before any is set, and the
+    // program and its per-device entry are looked up once per call.
     struct NamedArgWords {
         KernelHandle kernel = 0;
         std::optional<CoreCoord> core;  // nullopt: common run args

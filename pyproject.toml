@@ -36,7 +36,8 @@ Repository = "https://github.com/tenstorrent/tt-metal"
 Issues = "https://github.com/tenstorrent/tt-metal/issues"
 
 [project.scripts]
-tt-run = "ttnn.distributed.ttrun:main"
+# tools/tt_run/ttrun.py: resolves in an editable install (setup.py puts tools/ on the path); from a checkout use tools/tt-run.
+tt-run = "tt_run.ttrun:main"
 
 [tool.black]
 line-length = 120

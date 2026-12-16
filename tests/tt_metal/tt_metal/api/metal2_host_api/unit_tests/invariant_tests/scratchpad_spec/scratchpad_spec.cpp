@@ -19,6 +19,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -211,9 +212,9 @@ TEST_F(ProgramSpecTestGen1, CPU_SharedScratchpadAllocationAndReallocation) {
     ProgramRunArgs args;
     args.dfb_run_overrides.push_back({.dfb = DFBSpecName{"dfb_0"}, .num_entries = 8});
     program.set_program_run_args(args);
-    program.impl().prepare_ephemeral_allocation(mesh_device_.get());
-    program.impl().allocate_dataflow_buffers(mesh_device_.get());
-    program.impl().allocate_scratchpads(mesh_device_.get());
+    program.impl().prepare_ephemeral_allocation(&mesh_device_->impl());
+    program.impl().allocate_dataflow_buffers(&mesh_device_->impl());
+    program.impl().allocate_scratchpads(&mesh_device_->impl());
     EXPECT_GT(a.allocated_address, original_address);
     check_addresses();
     program.set_program_run_args(ProgramRunArgs{});
@@ -254,9 +255,9 @@ TEST_F(ProgramSpecTestBlackhole, CPU_SharedScratchpadAllocationAndReallocation) 
     ProgramRunArgs args;
     args.dfb_run_overrides.push_back({.dfb = DFBSpecName{"dfb_0"}, .num_entries = 8});
     program.set_program_run_args(args);
-    program.impl().prepare_ephemeral_allocation(mesh_device_.get());
-    program.impl().allocate_dataflow_buffers(mesh_device_.get());
-    program.impl().allocate_scratchpads(mesh_device_.get());
+    program.impl().prepare_ephemeral_allocation(&mesh_device_->impl());
+    program.impl().allocate_dataflow_buffers(&mesh_device_->impl());
+    program.impl().allocate_scratchpads(&mesh_device_->impl());
     EXPECT_GT(a.allocated_address, original_address);
     check_addresses();
     program.set_program_run_args(ProgramRunArgs{});
@@ -264,7 +265,7 @@ TEST_F(ProgramSpecTestBlackhole, CPU_SharedScratchpadAllocationAndReallocation) 
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_SharedScratchpadReallocationWithUnequalPersistentBases) {
-    auto& arena = mesh_device_->allocator_impl()->persistent_l1();
+    auto& arena = mesh_device_->impl().allocator_impl()->persistent_l1();
     const auto alignment = mesh_device_->allocator()->get_alignment(BufferType::DRAM);
     const auto persistent = arena.allocate(CoreRangeSet(CoreRange({1, 0})), 4096, alignment);
     const auto lower_base = arena.high_water_mark(CoreRangeSet(CoreRange({0, 0})));
@@ -325,9 +326,9 @@ TEST_F(ProgramSpecTestGen1, CPU_SharedScratchpadReallocationWithUnequalPersisten
         ProgramRunArgs args;
         args.dfb_run_overrides.push_back({.dfb = DFBSpecName{"dfb_0"}, .num_entries = 8});
         program.set_program_run_args(args);
-        ASSERT_NO_THROW(program.impl().prepare_ephemeral_allocation(mesh_device_.get()));
-        ASSERT_NO_THROW(program.impl().allocate_dataflow_buffers(mesh_device_.get()));
-        ASSERT_NO_THROW(program.impl().allocate_scratchpads(mesh_device_.get()));
+        ASSERT_NO_THROW(program.impl().prepare_ephemeral_allocation(&mesh_device_->impl()));
+        ASSERT_NO_THROW(program.impl().allocate_dataflow_buffers(&mesh_device_->impl()));
+        ASSERT_NO_THROW(program.impl().allocate_scratchpads(&mesh_device_->impl()));
         check_addresses();
     }
     arena.deallocate(persistent.id);

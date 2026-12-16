@@ -82,13 +82,6 @@ public:
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
 
-    // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
-    // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
-    // (never creates a context). Only consulted when a caller omits the queue id; Metal-internal code and TTNN always
-    // pass one. Removed together with the public API.
-    // TODO: https://github.com/tenstorrent/tt-metal/issues/39819 (make this work for non-default contexts)
-    static uint8_t current_command_queue_id_for_thread();
-
     // Returns the id of this instance. The ID cannot be used to uniquely identify the context.
     // IDs are recycled after instances are destroyed.
     ContextId get_context_id() const { return context_id_; }
@@ -184,10 +177,6 @@ public:
         bool minimal = false);
     void teardown();
 
-    // Set fast dispatch mode and automatically reinitialize dispatch managers
-    // This ensures dispatch/compute core allocations stay in sync with the mode
-    void set_fast_dispatch_mode(bool enable);
-
     // Delegates to MetalEnv assigned to this context
     void initialize_control_plane();
     tt::tt_fabric::ControlPlane& get_control_plane();
@@ -225,11 +214,6 @@ public:
     tt_fabric::FabricUDMMode get_fabric_udm_mode() const;
 
     tt_fabric::FabricManagerMode get_fabric_manager() const;
-
-    // This is used to track the current thread's command queue id stack
-    using CommandQueueIdStack = std::vector<uint8_t>;
-    CommandQueueIdStack& get_command_queue_id_stack_for_thread();
-    const CommandQueueIdStack& get_command_queue_id_stack_for_thread() const;
 
     // Utilities
     bool is_coord_in_range(CoreCoord coord, CoreType core_type);
@@ -321,11 +305,6 @@ private:
     std::unordered_set<InitializerKey> risc_fw_init_done_;
 
     std::unique_ptr<DispatchMemMap> dispatch_mem_map_;
-
-    // We are using a thread_local to allow each thread to have its own command queue id stack.
-    // This not only allows consumers to set active command queue for a thread
-    // but to also easily push/pop ids to temporarily change the current cq id.
-    static thread_local CommandQueueIdStack command_queue_id_stack_for_thread_;
 };
 
 }  // namespace tt::tt_metal

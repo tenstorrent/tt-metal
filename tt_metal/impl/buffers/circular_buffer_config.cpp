@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include "impl/buffers/circular_buffer_config.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -62,21 +62,6 @@ bool cb_buffer_is_unbound(const CircularBufferConfig& config) {
     return config.dynamic_cb() && !config.globally_allocated_address().has_value();
 }
 
-bool cb_descriptor_is_backed(const CBDescriptor& descriptor) {
-    return descriptor.buffer != nullptr || descriptor.tensor != nullptr ||
-           descriptor.global_circular_buffer != nullptr ||
-           descriptor.experimental_options.globally_allocated_bound_later;
-}
-
-void validate_cb_descriptor_backing(const CBDescriptor& descriptor) {
-    TT_FATAL(
-        !(descriptor.buffer && descriptor.tensor),
-        "CBDescriptor cannot specify both buffer and tensor as the globally-allocated backing storage");
-    TT_FATAL(
-        !(descriptor.experimental_options.globally_allocated_bound_later && descriptor.global_circular_buffer),
-        "CBDescriptor cannot set globally_allocated_bound_later with a global_circular_buffer");
-}
-
 // User is expected to use the builder here.
 CircularBufferConfig::CircularBufferConfig(uint32_t total_size) :
     total_size_(total_size), globally_allocated_address_(std::nullopt) {}
@@ -87,89 +72,6 @@ CircularBufferConfig::CircularBufferConfig(
     total_size_(total_size) {
     this->set_globally_allocated_address(buffer);
     this->set_config(data_format_spec);
-}
-
-CircularBufferConfig::CircularBufferConfig(const CBDescriptor& descriptor) : total_size_(descriptor.total_size) {
-    validate_cb_descriptor_backing(descriptor);
-
-    const Buffer* backing_buffer = descriptor.buffer;
-    if (!backing_buffer && descriptor.tensor) {
-        backing_buffer = descriptor.tensor->mesh_buffer().get_reference_buffer();
-    }
-    if (backing_buffer) {
-        this->set_globally_allocated_address_and_total_size(
-            *backing_buffer, descriptor.total_size, descriptor.address_offset);
-    } else if (descriptor.experimental_options.globally_allocated_bound_later) {
-        this->dynamic_cb_ = true;
-        this->address_offset_ = descriptor.address_offset;
-    }
-
-    auto process_format_descriptor = [this](const CBFormatDescriptor& format_descriptor) {
-        validate_buffer_index_capacity(format_descriptor.buffer_index, this->data_formats_.size());
-        this->data_formats_[format_descriptor.buffer_index] = format_descriptor.data_format;
-        if (this->total_size_ % format_descriptor.page_size != 0) {
-            TT_THROW(
-                "Total circular buffer size {} B must be divisible by page size {} B",
-                this->total_size_,
-                format_descriptor.page_size);
-        }
-        this->page_sizes_[format_descriptor.buffer_index] = format_descriptor.page_size;
-        if (format_descriptor.tile) {
-            this->tiles_[format_descriptor.buffer_index] = Tile(
-                {format_descriptor.tile->height, format_descriptor.tile->width}, format_descriptor.tile->transpose);
-        }
-        if (format_descriptor.face_geometry) {
-            const auto& [face_r_dim, num_faces] = *format_descriptor.face_geometry;
-            validate_unpack_face_geometry(face_r_dim, num_faces);
-            this->unpack_face_geometry_[format_descriptor.buffer_index] = format_descriptor.face_geometry;
-        }
-    };
-    this->buffer_indices_.reserve(descriptor.format_descriptors.size() + descriptor.remote_format_descriptors.size());
-    this->local_buffer_indices_.reserve(descriptor.format_descriptors.size());
-    this->remote_buffer_indices_.reserve(descriptor.remote_format_descriptors.size());
-    for (const auto& format_descriptor : descriptor.format_descriptors) {
-        process_format_descriptor(format_descriptor);
-        this->buffer_indices_.insert(format_descriptor.buffer_index);
-        this->local_buffer_indices_.insert(format_descriptor.buffer_index);
-    }
-    for (const auto& format_descriptor : descriptor.remote_format_descriptors) {
-        process_format_descriptor(format_descriptor);
-        this->buffer_indices_.insert(format_descriptor.buffer_index);
-        this->remote_buffer_indices_.insert(format_descriptor.buffer_index);
-    }
-}
-
-// For flatbuffer deserialization, set all private members.
-CircularBufferConfig::CircularBufferConfig(
-    uint32_t total_size,
-    std::optional<uint32_t> globally_allocated_address,
-    const std::array<std::optional<tt::DataFormat>, NUM_CIRCULAR_BUFFERS>& data_formats,
-    const std::array<std::optional<uint32_t>, NUM_CIRCULAR_BUFFERS>& page_sizes,
-    const std::array<std::optional<Tile>, NUM_CIRCULAR_BUFFERS>& tiles,
-    const std::array<std::optional<FaceGeometry>, NUM_CIRCULAR_BUFFERS>& unpack_face_geometry,
-    const std::unordered_set<uint8_t>& buffer_indices,
-    const std::unordered_set<uint8_t>& local_buffer_indices,
-    const std::unordered_set<uint8_t>& remote_buffer_indices,
-    bool dynamic_cb,
-    uint32_t max_size,
-    uint32_t buffer_size) :
-    total_size_(total_size),
-    globally_allocated_address_(globally_allocated_address),
-    data_formats_(data_formats),
-    page_sizes_(page_sizes),
-    tiles_(tiles),
-    unpack_face_geometry_(unpack_face_geometry),
-    buffer_indices_(buffer_indices),
-    local_buffer_indices_(local_buffer_indices),
-    remote_buffer_indices_(remote_buffer_indices),
-    dynamic_cb_(dynamic_cb),
-    max_size_(max_size),
-    buffer_size_(buffer_size) {
-    for (const auto& geom : unpack_face_geometry) {
-        if (geom.has_value()) {
-            validate_unpack_face_geometry(geom->face_r_dim, geom->num_faces);
-        }
-    }
 }
 
 CircularBufferConfig& CircularBufferConfig::set_page_size(uint8_t buffer_index, uint32_t page_size) {

@@ -4,17 +4,17 @@
 
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include "impl/per_core_allocation/memory_config.hpp"
+#include "impl/range_lockstep_allocation/memory_config.hpp"
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
-#include <tt-metalium/experimental/tensor_serialization_support.hpp>
+#include "impl/tensor/tensor_serialization_support.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
 #include "layout/page_config_impl.hpp"
 #include "layout/tensor_layout_impl.hpp"
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 
 namespace tt::tt_metal {
 

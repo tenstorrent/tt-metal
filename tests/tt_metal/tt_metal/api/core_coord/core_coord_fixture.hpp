@@ -5,7 +5,6 @@
 #pragma once
 
 #include "gtest/gtest.h"
-#include <tt-metalium/workload/legacy/host_api.hpp>
 
 class CoreCoordFixture : public ::testing::Test {
 protected:

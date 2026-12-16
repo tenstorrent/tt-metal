@@ -36,13 +36,6 @@ public:
     // Constructs a layout with alignment derived from the page config, data type, and memory config.
     TensorLayout(DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config);
 
-    // Constructs a layout with caller-supplied alignment.
-    [[deprecated(
-        "Use experimental::tensor_layout_with_custom_alignment instead. "
-        "This API will be removed after 2026-12-01.")]]
-    TensorLayout(
-        DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config, const Alignment& alignment);
-
     // Wraps an already-built TensorLayoutImpl. Used by experimental custom-alignment factories
     // that construct TensorLayoutImpl with a caller-supplied Alignment.
     explicit TensorLayout(std::unique_ptr<TensorLayoutImpl> impl);
@@ -59,16 +52,6 @@ public:
     DataType get_data_type() const;
     const MemoryConfig& get_memory_config() const;
     const Alignment& get_alignment() const;
-
-    // Computes the padded shape on the fly from the shape and the alignment.
-    [[deprecated(
-        "Use padded_shape() of TensorSpec(shape, layout) instead, or its physical_shape() or compute_strides().")]] tt::
-        tt_metal::Shape
-        compute_padded_shape(const tt::tt_metal::Shape& shape) const;
-
-    [[deprecated(
-        "Construct a new TensorLayout with the memory config instead. This API will be removed after 2027-02-17.")]]
-    TensorLayout with_memory_config(MemoryConfig memory_config) const;
 
     bool operator==(const TensorLayout& other) const;
     bool operator!=(const TensorLayout& other) const;

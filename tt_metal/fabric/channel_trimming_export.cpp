@@ -46,7 +46,7 @@
 
 #include "context/metal_env_impl.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"

@@ -245,7 +245,7 @@ void DeviceErrorWatch::check_now() {
     }
     if (mesh_device_ != nullptr) {
         std::vector<ChipId> device_ids;
-        for (IDevice* device : mesh_device_->get_devices()) {
+        for (Device* device : mesh_device_->impl().get_devices()) {
             device_ids.push_back(device->id());
         }
         check_chips(*ctx_, device_ids);

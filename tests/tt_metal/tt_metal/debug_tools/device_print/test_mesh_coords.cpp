@@ -11,13 +11,11 @@
 #include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"

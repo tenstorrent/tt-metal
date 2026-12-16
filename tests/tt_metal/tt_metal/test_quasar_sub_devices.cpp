@@ -12,7 +12,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include "impl/sub_device/sub_device_impl.hpp"
@@ -122,7 +121,7 @@ SyncWorkloads create_sync_workloads(
     const auto all_nodes = CoreRangeSet(CoreRange(waiter_node, waiter_node))
                                .merge(incrementer_nodes)
                                .merge(CoreRangeSet(CoreRange(syncer_node, syncer_node)));
-    auto semaphore = CreateGlobalSemaphore(*mesh_device, all_nodes, 0);
+    GlobalSemaphore semaphore(*mesh_device, all_nodes, 0);
 
     const KernelSpecName waiter_kernel{"quasar_sub_device_waiter"};
     ProgramSpec waiter_spec{

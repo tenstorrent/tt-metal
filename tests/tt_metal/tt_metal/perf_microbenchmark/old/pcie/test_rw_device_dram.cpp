@@ -27,10 +27,6 @@
 #include "test_common.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
-
 using namespace tt;
 using namespace tt::tt_metal;
 using std::chrono::duration_cast;

@@ -10,6 +10,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <unistd.h>
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -28,15 +29,15 @@ static ShmBufferType to_shm_buffer_type(BufferType type) {
 ShmTrackingProcessor::ShmTrackingProcessor(bool verbose) : verbose_enabled_(verbose) {}
 
 void ShmTrackingProcessor::track_allocate(const Buffer* buffer) {
-    if (!buffer || !buffer->device()) {
+    if (!buffer) {
         if (verbose_enabled_) {
-            log_warning(tt::LogMetal, "ShmTrackingProcessor::track_allocate: buffer or buffer->device() is nullptr");
+            log_warning(tt::LogMetal, "ShmTrackingProcessor::track_allocate: buffer is nullptr");
         }
         return;
     }
 
-    // Check if this is a MeshDevice (backing buffer)
-    const auto* mesh_device = dynamic_cast<const distributed::MeshDevice*>(buffer->device());
+    // Check if this is a mesh (a MeshBuffer's backing buffer)
+    const auto* mesh_device = buffer->impl().mesh_device();
     if (mesh_device != nullptr) {
         // MeshBuffer::create() allocates a backing buffer on the MeshDevice with
         // device_local_size (the per-device portion for sharded, or full size for
@@ -46,37 +47,34 @@ void ShmTrackingProcessor::track_allocate(const Buffer* buffer) {
         // buffer->size() is already the correct per-device size in both layouts.
         std::lock_guard<std::mutex> tracking_lock(tracking_mutex_);
 
-        auto underlying_devices = mesh_device->impl().get_devices();
+        auto underlying_devices = mesh_device->get_devices();
         size_t num_tracked = 0;
         uint64_t size_per_device = buffer->size();
         // getpid() is a syscall; take it once per buffer, not once per device of the mesh.
         const pid_t pid = getpid();
 
         // Track on all underlying Devices that have SHM provider
-        for (auto* underlying_device : underlying_devices) {
-            const auto* device = dynamic_cast<const Device*>(underlying_device);
-            if (device) {
-                auto* shm_provider = device->get_shm_stats_provider();
-                if (shm_provider) {
-                    // Track allocation on this underlying device
-                    if (verbose_enabled_) {
-                        log_debug(
-                            tt::LogMetal,
-                            "ShmTrackingProcessor::track_allocate: Tracking MeshDevice backing buffer on underlying "
-                            "device {} (mesh_device_id={}, type={}, size={} B, pid={})",
-                            device->id(),
-                            buffer->device()->id(),
-                            static_cast<unsigned>(buffer->buffer_type()),
-                            size_per_device,
-                            pid);
-                    }
-                    shm_provider->record_allocation(
-                        pid,
+        for (const auto* device : underlying_devices) {
+            auto* shm_provider = device->get_shm_stats_provider();
+            if (shm_provider) {
+                // Track allocation on this underlying device
+                if (verbose_enabled_) {
+                    log_debug(
+                        tt::LogMetal,
+                        "ShmTrackingProcessor::track_allocate: Tracking MeshDevice backing buffer on underlying "
+                        "device {} (mesh_device_id={}, type={}, size={} B, pid={})",
+                        device->id(),
+                        mesh_device->id(),
+                        static_cast<unsigned>(buffer->buffer_type()),
                         size_per_device,
-                        to_shm_buffer_type(buffer->buffer_type()),
-                        static_cast<uint32_t>(device->id()));
-                    num_tracked++;
+                        pid);
                 }
+                shm_provider->record_allocation(
+                    pid,
+                    size_per_device,
+                    to_shm_buffer_type(buffer->buffer_type()),
+                    static_cast<uint32_t>(device->id()));
+                num_tracked++;
             }
         }
 
@@ -86,7 +84,7 @@ void ShmTrackingProcessor::track_allocate(const Buffer* buffer) {
                     tt::LogMetal,
                     "ShmTrackingProcessor::track_allocate: MeshDevice backing buffer could not be tracked on any "
                     "underlying device (mesh_device_id={}, num_devices={}, type={}, size={} B)",
-                    buffer->device()->id(),
+                    mesh_device->id(),
                     underlying_devices.size(),
                     static_cast<unsigned>(buffer->buffer_type()),
                     buffer->size());
@@ -96,7 +94,7 @@ void ShmTrackingProcessor::track_allocate(const Buffer* buffer) {
                     "ShmTrackingProcessor::track_allocate: Tracked MeshDevice backing buffer on {} underlying "
                     "device(s) (mesh_device_id={}, total_devices={})",
                     num_tracked,
-                    buffer->device()->id(),
+                    mesh_device->id(),
                     underlying_devices.size());
             }
         }
@@ -106,100 +104,71 @@ void ShmTrackingProcessor::track_allocate(const Buffer* buffer) {
     // Regular Device (non-MeshDevice) tracking
     std::lock_guard<std::mutex> tracking_lock(tracking_mutex_);
 
-    const auto* device = dynamic_cast<const Device*>(buffer->device());
-    if (device) {
-        auto* shm_provider = device->get_shm_stats_provider();
-        if (shm_provider) {
-            if (verbose_enabled_) {
-                log_debug(
-                    tt::LogMetal,
-                    "ShmTrackingProcessor::track_allocate: Calling SHM record_allocation (device_id={}, type={}, "
-                    "size={} B, pid={})",
-                    buffer->device()->id(),
-                    static_cast<unsigned>(buffer->buffer_type()),
-                    buffer->size(),
-                    getpid());
-            }
-            shm_provider->record_allocation(
-                getpid(),
+    const auto* device = buffer->impl().device();
+    auto* shm_provider = device->get_shm_stats_provider();
+    if (shm_provider) {
+        if (verbose_enabled_) {
+            log_debug(
+                tt::LogMetal,
+                "ShmTrackingProcessor::track_allocate: Calling SHM record_allocation (device_id={}, type={}, "
+                "size={} B, pid={})",
+                device->id(),
+                static_cast<unsigned>(buffer->buffer_type()),
                 buffer->size(),
-                to_shm_buffer_type(buffer->buffer_type()),
-                static_cast<uint32_t>(buffer->device()->id()));
-        } else {
-            // SHM provider not available (might be disabled or not initialized)
-            if (verbose_enabled_) {
-                log_warning(
-                    tt::LogMetal,
-                    "ShmTrackingProcessor::track_allocate: SHM provider is NULL for device {} (buffer type: {}, "
-                    "size: {} B)",
-                    buffer->device()->id(),
-                    static_cast<unsigned>(buffer->buffer_type()),
-                    buffer->size());
-            } else {
-                static bool warned = false;
-                if (!warned) {
-                    log_warning(
-                        tt::LogMetal,
-                        "SHM provider not available for device {} (buffer type: {})",
-                        buffer->device()->id(),
-                        static_cast<unsigned>(buffer->buffer_type()));
-                    warned = true;  // Only warn once to avoid spam
-                }
-            }
+                getpid());
         }
+        shm_provider->record_allocation(
+            getpid(),
+            buffer->size(),
+            to_shm_buffer_type(buffer->buffer_type()),
+            static_cast<uint32_t>(device->id()));
     } else {
-        // Failed to cast buffer->device() to Device*
+        // SHM provider not available (might be disabled or not initialized)
         if (verbose_enabled_) {
             log_warning(
                 tt::LogMetal,
-                "ShmTrackingProcessor::track_allocate: dynamic_cast<Device*> failed (device_id={}, buffer_type={}, "
-                "size={} B, device_ptr={})",
-                buffer->device()->id(),
+                "ShmTrackingProcessor::track_allocate: SHM provider is NULL for device {} (buffer type: {}, "
+                "size: {} B)",
+                device->id(),
                 static_cast<unsigned>(buffer->buffer_type()),
-                buffer->size(),
-                static_cast<const void*>(buffer->device()));
+                buffer->size());
         } else {
-            static bool warned_cast = false;
-            if (!warned_cast) {
+            static bool warned = false;
+            if (!warned) {
                 log_warning(
                     tt::LogMetal,
-                    "Failed to cast buffer->device() to Device* for buffer type {}",
+                    "SHM provider not available for device {} (buffer type: {})",
+                    device->id(),
                     static_cast<unsigned>(buffer->buffer_type()));
-                warned_cast = true;
+                warned = true;  // Only warn once to avoid spam
             }
         }
     }
 }
 
 void ShmTrackingProcessor::track_deallocate(Buffer* buffer) {
-    if (!buffer || !buffer->device()) {
+    if (!buffer) {
         return;
     }
 
-    // Check if this is a MeshDevice (backing buffer)
-    const auto* mesh_device = dynamic_cast<const distributed::MeshDevice*>(buffer->device());
+    // Check if this is a mesh (a MeshBuffer's backing buffer)
+    const auto* mesh_device = buffer->impl().mesh_device();
     if (mesh_device != nullptr) {
         // Mirror track_allocate: buffer->size() is device_local_size (correct for both
         // sharded and replicated). No double-counting — see track_allocate comment.
         std::lock_guard<std::mutex> tracking_lock(tracking_mutex_);
 
-        auto underlying_devices = mesh_device->impl().get_devices();
+        auto underlying_devices = mesh_device->get_devices();
         uint64_t size_per_device = buffer->size();
         const pid_t pid = getpid();
 
         // Track deallocation on all underlying Devices that have SHM provider
-        for (auto* underlying_device : underlying_devices) {
-            auto* device = dynamic_cast<Device*>(underlying_device);
-            if (device) {
-                auto* shm_provider = device->get_shm_stats_provider();
-                if (shm_provider) {
-                    // Track deallocation on this underlying device
-                    shm_provider->record_deallocation(
-                        pid,
-                        size_per_device,
-                        to_shm_buffer_type(buffer->buffer_type()),
-                        static_cast<uint32_t>(device->id()));
-                }
+        for (const auto* device : underlying_devices) {
+            auto* shm_provider = device->get_shm_stats_provider();
+            if (shm_provider) {
+                // Track deallocation on this underlying device
+                shm_provider->record_deallocation(
+                    pid, size_per_device, to_shm_buffer_type(buffer->buffer_type()), static_cast<uint32_t>(device->id()));
             }
         }
         return;
@@ -208,16 +177,10 @@ void ShmTrackingProcessor::track_deallocate(Buffer* buffer) {
     // Regular Device (non-MeshDevice) tracking
     std::lock_guard<std::mutex> tracking_lock(tracking_mutex_);
 
-    auto* device = dynamic_cast<Device*>(buffer->device());
-    if (device) {
-        auto* shm_provider = device->get_shm_stats_provider();
-        if (shm_provider) {
-            shm_provider->record_deallocation(
-                getpid(),
-                buffer->size(),
-                to_shm_buffer_type(buffer->buffer_type()),
-                static_cast<uint32_t>(buffer->device()->id()));
-        }
+    const auto* device = buffer->impl().device();
+    if (auto* shm_provider = device->get_shm_stats_provider()) {
+        shm_provider->record_deallocation(
+            getpid(), buffer->size(), to_shm_buffer_type(buffer->buffer_type()), static_cast<uint32_t>(device->id()));
     }
 }
 

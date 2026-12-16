@@ -6,7 +6,7 @@
 #include "experimental/kernel_args.h"
 #include "matmul_2_0.hpp"
 
-// Metal 2.0 version of in1_kernel_2d.cpp (named args, bound semaphores).
+// in1 kernel of the 2D matmul (rotating sender row; named args, bound semaphores).
 void kernel_main() {
     constexpr uint32_t test_id = get_arg(args::test_id);
     constexpr uint32_t physical_start_x = get_arg(args::physical_start_x);

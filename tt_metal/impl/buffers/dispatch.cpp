@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/span.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
@@ -20,6 +19,7 @@
 #include "dispatch.hpp"
 #include "device/device_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/device/device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "dispatch/kernels/cq_commands.hpp"
@@ -38,11 +38,19 @@
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 #include <tt_stl/overloaded.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 
 namespace tt::tt_metal::buffer_dispatch {
+
+namespace {
+// A buffer dispatched through a hardware CQ lives on a single chip; a mesh-wide buffer has none (nullptr).
+Device& chip_of(Device* device) {
+    TT_FATAL(device != nullptr, "Buffer dispatch needs a buffer on a single device, not a mesh");
+    return *device;
+}
+}  // namespace
 
 using experimental::per_core_allocation::get_shard_base_address;
 
@@ -66,7 +74,7 @@ struct BufferWriteDispatchParams {
     uint32_t total_pages_written = 0;
     uint32_t pages_per_txn = 0;
     bool issue_wait = false;
-    IDevice* device = nullptr;
+    Device* device = nullptr;
     uint32_t cq_id = 0;
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
@@ -106,18 +114,18 @@ public:
         bool src_pinned,
         bool remote_chip) :
         BufferWriteDispatchParams(src_noc_xy, src_addr, src_pinned, remote_chip), dst_page_index(dst_page_index) {
-        this->num_banks = buffer.device()->allocator()->get_num_banks(buffer.buffer_type());
+        this->num_banks = buffer.impl().device()->allocator()->get_num_banks(buffer.buffer_type());
         this->address = buffer.address();
 
         this->page_size_to_write = buffer.aligned_page_size();
         this->data_size_to_copy = buffer.page_size();
         this->total_pages_to_write = total_pages_to_write;
-        this->device = buffer.device();
+        this->device = buffer.impl().device();
         this->cq_id = cq_id;
         this->expected_num_workers_completed = expected_num_workers_completed;
         if (src_pinned) {
             const uint64_t relay_alignment =
-                MetalContext::instance(extract_context_id(buffer.device())).hal().get_alignment(HalMemType::HOST);
+                MetalContext::instance(extract_context_id(buffer.impl().device())).hal().get_alignment(HalMemType::HOST);
             const uint64_t alignment_offset = src_addr % relay_alignment;
             if (alignment_offset != 0) {
                 this->alignment_prefix_bytes = relay_alignment - alignment_offset;
@@ -327,7 +335,7 @@ public:
             this->use_pinned_transfer ? false
                                       : are_pages_larger_than_max_prefetch_cmd_size(*buffer, sub_device_ids.size())) {
         this->cq_id = cq_id;
-        this->device = buffer->device();
+        this->device = buffer->impl().device();
         this->expected_num_workers_completed = expected_num_workers_completed;
 
         this->total_pages_written = 0;
@@ -356,8 +364,8 @@ public:
         this->address = get_shard_base_address(*this->buffer, core) +
                         core_page_mapping.device_start_page * this->buffer->aligned_page_size();
         if (this->buffer->is_dram()) {
-            this->address += this->buffer->device()->allocator()->get_bank_offset(
-                BufferType::DRAM, this->buffer->device()->dram_channel_from_logical_core(core));
+            this->address += this->buffer->impl().device()->allocator()->get_bank_offset(
+                BufferType::DRAM, this->buffer->impl().device()->dram_channel_from_logical_core(core));
         }
         if (this->are_pages_large) {
             this->core_num_pages_remaining_to_write =
@@ -435,7 +443,7 @@ int32_t calculate_num_pages_available_in_cq(
     uint32_t byte_offset_in_cq) {
     uint32_t space_availableB = std::min(
         dispatch_constants.issue_queue_cmd_limit -
-            host_cq(*dispatch_params.device, dispatch_params.cq_id).issue_queue_write_ptr(),
+            host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id).issue_queue_write_ptr(),
         dispatch_constants.max_prefetch_cmd_size);
     int32_t num_pages_available =
         (int32_t(space_availableB) - int32_t(byte_offset_in_cq)) / int32_t(dispatch_params.page_size_to_write);
@@ -443,7 +451,7 @@ int32_t calculate_num_pages_available_in_cq(
 }
 
 bool are_pages_larger_than_max_prefetch_cmd_size(const Buffer& buffer, uint32_t num_subdevices) {
-    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.device()));
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.impl().device()));
     const CoreType dispatch_core_type = metal_ctx.get_dispatch_core_manager().get_dispatch_core_type();
     const uint32_t max_data_size =
         calculate_max_prefetch_data_size_bytes(metal_ctx, dispatch_core_type, num_subdevices);
@@ -454,7 +462,7 @@ uint32_t calculate_partial_page_size(const Buffer& buffer) {
     const HalMemType buffer_mem_type = buffer.impl().memory_type();
     const uint32_t partial_page_size = tt::align(
         DispatchSettings::BASE_PARTIAL_PAGE_SIZE_DISPATCH,
-        MetalContext::instance(extract_context_id(buffer.device()))
+        MetalContext::instance(extract_context_id(buffer.impl().device()))
             .hal()
             .get_common_alignment_with_pcie(buffer_mem_type));
     return partial_page_size;
@@ -631,10 +639,10 @@ void populate_sharded_buffer_write_dispatch_cmds(
     ShardedBufferWriteDispatchParams& dispatch_params) {
     const uint32_t data_size_bytes = dispatch_params.pages_per_txn * dispatch_params.page_size_to_write;
     const CoreCoord virtual_core =
-        buffer.device()->virtual_core_from_logical_core(dispatch_params.core, buffer.core_type());
+        buffer.impl().device()->virtual_core_from_logical_core(dispatch_params.core, buffer.core_type());
     command_sequence.add_dispatch_write_linear(
         0,
-        buffer.device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core),
+        buffer.impl().device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core),
         dispatch_params.address,
         data_size_bytes);
 
@@ -700,13 +708,13 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
     const CoreCoord& core,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
     TTZoneScopedD(DISPATCH);
-    ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
+    ContextId context_id = tt::tt_metal::extract_context_id(buffer.impl().device());
     MetalContext& metal_ctx = tt::tt_metal::MetalContext::instance(context_id);
     const auto& hal = metal_ctx.hal();
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
 
-    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
+    HostCq& cq = host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id);
     uint32_t num_worker_counters = sub_device_ids.size();
 
     const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
@@ -720,15 +728,15 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
     relay_sub_cmds.reserve(CQ_PREFETCH_CMD_RELAY_LINEAR_PACKED_MAX_SUB_CMDS);
     uint32_t relay_stream_offset = 0;
 
-    const CoreCoord virtual_core = buffer.device()->virtual_core_from_logical_core(core, buffer.core_type());
-    const uint32_t noc_xy_addr = buffer.device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core);
+    const CoreCoord virtual_core = buffer.impl().device()->virtual_core_from_logical_core(core, buffer.core_type());
+    const uint32_t noc_xy_addr = buffer.impl().device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core);
 
     // Calculate base destination address for this core
     uint32_t dst_base_address =
         get_shard_base_address(buffer, core) + (core_page_mapping.device_start_page * buffer.aligned_page_size());
     if (buffer.is_dram()) {
-        dst_base_address += buffer.device()->allocator()->get_bank_offset(
-            BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(core));
+        dst_base_address += buffer.impl().device()->allocator()->get_bank_offset(
+            BufferType::DRAM, buffer.impl().device()->dram_channel_from_logical_core(core));
     }
 
     // Issue wait commands once at the beginning if needed
@@ -978,7 +986,7 @@ void issue_buffer_dispatch_command_sequence(
     }
 
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
+    HostCq& cq = host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id);
     void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
 
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
@@ -1077,7 +1085,7 @@ void write_interleaved_buffer_to_device(
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, byte_offset_in_cq);
             if (num_pages_available_in_cq <= 0) {
-                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
+                host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1120,7 +1128,7 @@ void write_sharded_buffer_to_core(
         issue_sharded_buffer_pinned_dispatch_command_sequence(
             src, buffer, dispatch_params, core_page_mapping, core, sub_device_ids);
     } else {
-        MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.device()));
+        MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.impl().device()));
         DeviceCommandCalculator calculator(metal_ctx);
         calculator.add_dispatch_write_linear<true, false>(0);
         uint32_t data_offset_bytes = calculator.write_offset_bytes();
@@ -1131,7 +1139,7 @@ void write_sharded_buffer_to_core(
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, data_offset_bytes);
             if (num_pages_available_in_cq <= 0) {
-                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
+                host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1156,7 +1164,7 @@ bool write_to_device_buffer(
     const CoreRangeSet* logical_core_filter,
     uint64_t src_page_stride) {
     TTZoneScopedD(DISPATCH);
-    ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
+    ContextId context_id = tt::tt_metal::extract_context_id(buffer.impl().device());
     const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
 
     if (tt::tt_metal::GraphTracker::instance().hook_write_to_device(&buffer)) {
@@ -1164,7 +1172,7 @@ bool write_to_device_buffer(
     }
 
     const BufferDispatchConstants buf_dispatch_constants =
-        generate_buffer_dispatch_constants(host_cq(*buffer.device(), cq_id));
+        generate_buffer_dispatch_constants(host_cq(chip_of(buffer.impl().device()), cq_id));
 
     // TODO: When writing to L1, modify this function to use enqueue_write_to_core
     // Determine whether pinned direct read is feasible, and derive src noc params
@@ -1181,7 +1189,7 @@ bool write_to_device_buffer(
     bool use_pinned_transfer = false;
     bool remote_chip = false;
     if (has_pinned_inputs && is_unpadded && fits_in_one_paged_write && !is_sharded(buffer.buffer_layout())) {
-        auto device_id = buffer.device()->id();
+        auto device_id = buffer.impl().device()->id();
         auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
         if (noc_addr_pair_opt.has_value()) {
             remote_chip = noc_addr_pair_opt->device_id != device_id;
@@ -1248,7 +1256,7 @@ bool write_to_device_buffer(
                     pinned_min_batch_size * total_host_range_count;
 
             if (batch_large_enough) {
-                auto device_id = buffer.device()->id();
+                auto device_id = buffer.impl().device()->id();
                 auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
                 if (noc_addr_pair_opt.has_value()) {
                     remote_chip = noc_addr_pair_opt->device_id != device_id;
@@ -1271,8 +1279,8 @@ bool write_to_device_buffer(
                             uint32_t dst_address = get_shard_base_address(buffer, cores[core_id]) +
                                                    (core_page_mapping.device_start_page * buffer.aligned_page_size());
                             if (buffer.is_dram()) {
-                                dst_address += buffer.device()->allocator()->get_bank_offset(
-                                    BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(cores[core_id]));
+                                dst_address += buffer.impl().device()->allocator()->get_bank_offset(
+                                    BufferType::DRAM, buffer.impl().device()->dram_channel_from_logical_core(cores[core_id]));
                             }
                             if (dst_address % l1_alignment != 0) {
                                 all_aligned = false;
@@ -1405,7 +1413,7 @@ ShardedBufferReadDispatchParams initialize_sharded_buf_read_dispatch_params(
     ShardedBufferReadDispatchParams dispatch_params;
 
     dispatch_params.cq_id = cq_id;
-    dispatch_params.device = buffer.device();
+    dispatch_params.device = buffer.impl().device();
     dispatch_params.padded_page_size = buffer.aligned_page_size();
     dispatch_params.src_page_index = 0;
     dispatch_params.unpadded_dst_offset = 0;
@@ -1421,7 +1429,7 @@ BufferReadDispatchParams initialize_interleaved_buf_read_dispatch_params(
     Buffer& buffer, uint32_t cq_id, ttsl::Span<const uint32_t> expected_num_workers_completed) {
     auto root_buffer = buffer.impl().root_buffer(buffer);
     const BufferRegion region = buffer.impl().root_buffer_region();
-    IDevice* device = root_buffer->device();
+    Device* device = root_buffer->impl().device();
 
     BufferReadDispatchParams dispatch_params;
     dispatch_params.total_pages_to_read = region.size / root_buffer->page_size();
@@ -1446,11 +1454,11 @@ void issue_read_buffer_dispatch_command_sequence(
         return;
     }
 
-    ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
+    ContextId context_id = tt::tt_metal::extract_context_id(buffer.impl().device());
     MetalContext& metal_ctx = tt::tt_metal::MetalContext::instance(context_id);
     const auto& hal = metal_ctx.hal();
 
-    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
+    HostCq& cq = host_cq(chip_of(dispatch_params.device), dispatch_params.cq_id);
 
     // Devices without dispatch firmware have no completion queue to read from
     if (!cq.backing().env().get_cluster().runs_dispatch_firmware()) {
@@ -1543,7 +1551,7 @@ void issue_read_buffer_dispatch_command_sequence(
     // Buffer layout specific logic
     if constexpr (std::is_same_v<T, ShardedBufferReadDispatchParams>) {
         const CoreCoord virtual_core =
-            buffer.device()->virtual_core_from_logical_core(dispatch_params.core, buffer.core_type());
+            buffer.impl().device()->virtual_core_from_logical_core(dispatch_params.core, buffer.core_type());
         command_sequence.add_prefetch_relay_linear(
             dispatch_params.device->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core),
             xfer_bytes,
@@ -1575,8 +1583,8 @@ void copy_sharded_buffer_from_core_to_completion_queue(
     auto address = get_shard_base_address(buffer, core);
 
     if (buffer.is_dram()) {
-        address += buffer.device()->allocator()->get_bank_offset(
-            BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(core));
+        address += buffer.impl().device()->allocator()->get_bank_offset(
+            BufferType::DRAM, buffer.impl().device()->dram_channel_from_logical_core(core));
     }
     address += core_page_mapping.device_start_page * buffer.aligned_page_size();
 
@@ -1827,7 +1835,8 @@ void copy_completion_queue_data_into_user_space(
     }
 }
 
-ttsl::Span<const SubDeviceId> select_sub_device_ids(IDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids) {
+ttsl::Span<const SubDeviceId> select_sub_device_ids(
+    distributed::MeshDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids) {
     if (sub_device_ids.empty()) {
         return device->get_sub_device_stall_group();
     }

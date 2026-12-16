@@ -6,9 +6,9 @@
 
 #include <cstdint>
 
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt_metal/fabric/erisc_datamover_builder.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 
 namespace tt::tt_fabric {

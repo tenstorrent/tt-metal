@@ -14,7 +14,7 @@
 #include <fstream>
 #include <random>
 #include "gmock/gmock.h"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "impl/context/metal_context.hpp"
@@ -22,8 +22,8 @@
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "tt_metal/distributed/mesh_socket_serialization.hpp"
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include "tt_metal/distributed/h2d_socket.hpp"
+#include "tt_metal/distributed/d2h_socket.hpp"
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <cstring>
 #include <tt-metalium/utils/math.hpp>

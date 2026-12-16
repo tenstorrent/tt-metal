@@ -6,11 +6,10 @@
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include <cstdint>
 #include <memory>

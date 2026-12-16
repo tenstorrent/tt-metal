@@ -14,6 +14,7 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "impl/kernels/kernel.hpp"
+#include "impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.hpp"
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
@@ -145,7 +146,7 @@ TEST_F(ProgramSpecTestGen1, CPU_RelaxTensorLayoutAlignment_InterleavedKernelHash
         ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
         auto memory_config =
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
-        auto tensor_layout = tt::tt_metal::TensorLayout(
+        auto tensor_layout = tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             tt::tt_metal::DataType::BFLOAT16,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
             memory_config,
@@ -180,7 +181,7 @@ TEST_F(ProgramSpecTestGen1, CPU_RelaxTensorLayoutAlignment_PaddedShapeOnlySharde
         const tt::tt_metal::CoreRangeSet grid({tt::tt_metal::CoreRange({0, 0}, {1, 1})});
         tt::tt_metal::MemoryConfig memory_config{
             tt::tt_metal::BufferType::L1, tt::tt_metal::NdShardSpec{tt::tt_metal::Shape{1, 64, 64}, grid}};
-        auto tensor_layout = tt::tt_metal::TensorLayout(
+        auto tensor_layout = tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             tt::tt_metal::DataType::BFLOAT16,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
             memory_config,

@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <algorithm>
 #include <array>
@@ -13,7 +12,6 @@
 #include <exception>
 #include <memory>
 #include <optional>
-#include <thread>
 #include <variant>
 #include <vector>
 
@@ -22,7 +20,7 @@
 #include "command_queue_fixture.hpp"
 #include "gtest/gtest.h"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "llrt.hpp"
 #include <tt_stl/span.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
@@ -31,7 +29,6 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "tt_metal/distributed/mesh_device_impl.hpp"
-#include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include "sub_device_test_utils.hpp"
@@ -270,306 +267,4 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceBankIds) {
     }
 }
 
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerCoversSubDeviceAllocators) {
-    if (!trace_allocation_tracking_enabled()) {
-        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 at startup";
-    }
-
-    constexpr uint32_t page_size = 32;
-    constexpr uint32_t local_l1_size = 3200;
-    auto mesh_device = devices_[0];
-    CoreRangeSet shard_cores = CoreRange({0, 0}, {0, 0});
-    SubDevice sub_device(std::array{shard_cores});
-    auto manager = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-    mesh_device->load_sub_device_manager(manager);
-
-    distributed::ReplicatedBufferConfig replicated_config = {.size = page_size};
-    ShardSpecBuffer shard_spec(shard_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {shard_cores.num_cores(), 1});
-    distributed::DeviceLocalBufferConfig local_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-        .sub_device_id = SubDeviceId{0}};
-
-    constexpr distributed::MeshTraceId trace_id{0x1234};
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), trace_id);
-
-    auto tracked = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    auto tracked_id = tracked->unique_id().value();
-    EXPECT_TRUE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-                    .contains(tracked_id));
-    EXPECT_TRUE(distributed::trace_allocation_tracker::get_all_unsafe_tracked_ids().contains(tracked_id));
-
-    distributed::trace_allocation_tracker::push_corruptible_allocation_scope(mesh_device.get());
-    auto acknowledged = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    distributed::trace_allocation_tracker::pop_corruptible_allocation_scope(mesh_device.get());
-    EXPECT_FALSE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-                     .contains(acknowledged->unique_id().value()));
-
-    std::shared_ptr<distributed::MeshBuffer> program_cache_allocation;
-    {
-        AllocationContextGuard guard("program_cache:test");
-        program_cache_allocation = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    }
-    auto program_cache_allocation_id = program_cache_allocation->unique_id().value();
-    EXPECT_EQ(
-        distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-            .contains(program_cache_allocation_id),
-        !trace_allocation_skip_program_cache_enabled());
-
-    tracked->deallocate();
-    // Aggregate accounting is not allowed to rely on a per-trace query to
-    // discover and lazily retire the deallocated buffer.
-    if (trace_allocation_diagnostics_enabled()) {
-        EXPECT_FALSE(distributed::trace_allocation_tracker::get_all_unsafe_tracked_ids().contains(tracked_id));
-    }
-    EXPECT_FALSE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-                     .contains(tracked_id));
-    if (trace_allocation_diagnostics_enabled()) {
-        const auto pending_ids = distributed::trace_allocation_tracker::drain_pending_traceback_ids();
-        EXPECT_EQ(std::ranges::find(pending_ids, tracked_id), pending_ids.end());
-    }
-
-    auto cross_thread = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    const auto cross_thread_id = cross_thread->unique_id().value();
-    std::thread deallocator([cross_thread]() { cross_thread->deallocate(); });
-    deallocator.join();
-    if (trace_allocation_diagnostics_enabled()) {
-        EXPECT_FALSE(distributed::trace_allocation_tracker::get_all_unsafe_tracked_ids().contains(cross_thread_id));
-        // Deallocation from another thread is allowed to leave this thread's
-        // pending ID for live-set reconciliation at its next drain.
-        distributed::trace_allocation_tracker::drain_pending_traceback_ids();
-    }
-
-    program_cache_allocation->deallocate();
-    EXPECT_FALSE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-                     .contains(program_cache_allocation_id));
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
-}
-
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerRegistrationIsIdempotent) {
-    if (!trace_allocation_tracking_enabled()) {
-        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 at startup";
-    }
-
-    constexpr uint32_t page_size = 32;
-    constexpr distributed::MeshTraceId trace_id{0x1236};
-    auto mesh_device = devices_[0];
-    distributed::ReplicatedBufferConfig replicated_config = {.size = page_size};
-    distributed::DeviceLocalBufferConfig global_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::DRAM,
-    };
-
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), trace_id);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), trace_id);
-
-    auto tracked = distributed::MeshBuffer::create(replicated_config, global_config, mesh_device.get());
-    const auto tracked_id = tracked->unique_id().value();
-    EXPECT_TRUE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id)
-                    .contains(tracked_id));
-
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
-    EXPECT_TRUE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id).empty());
-    EXPECT_FALSE(distributed::trace_allocation_tracker::get_all_unsafe_tracked_ids().contains(tracked_id));
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
-    tracked->deallocate();
-}
-
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerManagerRemovalClearsGlobalState) {
-    if (!trace_allocation_tracking_enabled()) {
-        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 at startup";
-    }
-
-    constexpr uint32_t page_size = 32;
-    constexpr uint32_t local_l1_size = 3200;
-    constexpr distributed::MeshTraceId trace_id{0x2347};
-    auto mesh_device = devices_[0];
-
-    CoreRangeSet shard_cores = CoreRange({0, 0}, {0, 0});
-    SubDevice sub_device(std::array{shard_cores});
-    auto manager = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-    mesh_device->load_sub_device_manager(manager);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), trace_id);
-    mesh_device->clear_loaded_sub_device_manager();
-
-    // Removing the manager destroys its local allocators first. The tracker
-    // must still retire that manager's traces from the surviving global allocator.
-    mesh_device->remove_sub_device_manager(manager);
-
-    distributed::ReplicatedBufferConfig replicated_config = {.size = page_size};
-    distributed::DeviceLocalBufferConfig global_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::DRAM,
-    };
-    auto global = distributed::MeshBuffer::create(replicated_config, global_config, mesh_device.get());
-    EXPECT_TRUE(mesh_device->impl().get_unsafe_tracked_ids(manager, trace_id).empty());
-    global->deallocate();
-}
-
-// Runs in both tracking modes: registration lifecycle bookkeeping must tolerate
-// unknown and repeated releases, while the same numeric trace id remains
-// independent across sub-device managers.
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerLifecycleToleratesImbalance) {
-    constexpr uint32_t page_size = 32;
-    constexpr uint32_t local_l1_size = 3200;
-    constexpr distributed::MeshTraceId never_registered{0x2345};
-    constexpr distributed::MeshTraceId shared_trace_id{0x2346};
-    auto mesh_device = devices_[0];
-
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), never_registered);
-
-    CoreRangeSet shard_cores = CoreRange({0, 0}, {0, 0});
-    SubDevice sub_device(std::array{shard_cores});
-    auto manager_a = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-    auto manager_b = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-
-    mesh_device->load_sub_device_manager(manager_a);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), shared_trace_id);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), shared_trace_id);
-    mesh_device->clear_loaded_sub_device_manager();
-
-    mesh_device->load_sub_device_manager(manager_b);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), shared_trace_id);
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    mesh_device->clear_loaded_sub_device_manager();
-
-    // Releasing manager B's trace must not release manager A's trace with the same numeric id.
-    mesh_device->load_sub_device_manager(manager_a);
-    distributed::ReplicatedBufferConfig replicated_config = {.size = page_size};
-    distributed::DeviceLocalBufferConfig global_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::DRAM,
-    };
-    auto tracked = distributed::MeshBuffer::create(replicated_config, global_config, mesh_device.get());
-    if (trace_allocation_tracking_enabled()) {
-        EXPECT_TRUE(mesh_device->impl()
-                        .get_unsafe_tracked_ids(manager_a, shared_trace_id)
-                        .contains(tracked->unique_id().value()));
-    }
-
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    tracked->deallocate();
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->remove_sub_device_manager(manager_a);
-    mesh_device->remove_sub_device_manager(manager_b);
-}
-
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerRoutesGlobalAndManagerLocalAllocations) {
-    if (!trace_allocation_tracking_enabled()) {
-        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 at startup";
-    }
-
-    constexpr uint32_t page_size = 32;
-    constexpr uint32_t local_l1_size = 3200;
-    constexpr distributed::MeshTraceId shared_trace_id{0x1237};
-    auto mesh_device = devices_[0];
-    CoreRangeSet shard_cores = CoreRange({0, 0}, {0, 0});
-    SubDevice sub_device(std::array{shard_cores});
-    auto manager_a = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-    auto manager_b = mesh_device->create_sub_device_manager({sub_device}, local_l1_size);
-
-    distributed::ReplicatedBufferConfig replicated_config = {.size = page_size};
-    ShardSpecBuffer shard_spec(shard_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
-    distributed::DeviceLocalBufferConfig local_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-        .sub_device_id = SubDeviceId{0}};
-    distributed::DeviceLocalBufferConfig global_config = {
-        .page_size = page_size,
-        .buffer_type = BufferType::DRAM,
-    };
-
-    mesh_device->load_sub_device_manager(manager_a);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), shared_trace_id);
-    mesh_device->clear_loaded_sub_device_manager();
-
-    mesh_device->load_sub_device_manager(manager_b);
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), shared_trace_id);
-    auto local_b = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    auto global = distributed::MeshBuffer::create(replicated_config, global_config, mesh_device.get());
-    const auto local_b_id = local_b->unique_id().value();
-    const auto global_id = global->unique_id().value();
-
-    auto unsafe_for_a = mesh_device->impl().get_unsafe_tracked_ids(manager_a, shared_trace_id);
-    auto unsafe_for_b = mesh_device->impl().get_unsafe_tracked_ids(manager_b, shared_trace_id);
-    EXPECT_FALSE(unsafe_for_a.contains(local_b_id));
-    EXPECT_TRUE(unsafe_for_a.contains(global_id));
-    EXPECT_TRUE(unsafe_for_b.contains(local_b_id));
-    EXPECT_TRUE(unsafe_for_b.contains(global_id));
-
-    local_b->deallocate();
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->load_sub_device_manager(manager_a);
-    auto local_a = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
-    const auto local_a_id = local_a->unique_id().value();
-
-    unsafe_for_a = mesh_device->impl().get_unsafe_tracked_ids(manager_a, shared_trace_id);
-    unsafe_for_b = mesh_device->impl().get_unsafe_tracked_ids(manager_b, shared_trace_id);
-    EXPECT_TRUE(unsafe_for_a.contains(local_a_id));
-    EXPECT_TRUE(unsafe_for_a.contains(global_id));
-    EXPECT_FALSE(unsafe_for_b.contains(local_a_id));
-    EXPECT_TRUE(unsafe_for_b.contains(global_id));
-
-    local_a->deallocate();
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    mesh_device->clear_loaded_sub_device_manager();
-    mesh_device->load_sub_device_manager(manager_b);
-    EXPECT_TRUE(distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), shared_trace_id)
-                    .contains(global_id));
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
-    global->deallocate();
-}
-
-TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerTagsLazyProgramBuffersAtAllocationSite) {
-    if (!trace_allocation_tracking_enabled()) {
-        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 at startup";
-    }
-
-    auto mesh_device = devices_[0];
-    auto buffers_before = mesh_device->allocator()->get_allocated_buffers();
-    constexpr distributed::MeshTraceId trace_id{0x1235};
-    distributed::trace_allocation_tracker::register_active_trace(mesh_device.get(), trace_id);
-
-    distributed::MeshWorkload workload;
-    Program program = make_single_kernel_program(
-        *mesh_device,
-        "blank",
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-        CoreRangeSet(CoreRange({0, 0})),
-        {HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, 0});
-    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, true);
-
-    auto unsafe = distributed::trace_allocation_tracker::get_unsafe_tracked_ids(mesh_device.get(), trace_id);
-    auto buffers_after = mesh_device->allocator()->get_allocated_buffers();
-    std::vector<Buffer*> ordered_buffers_after(buffers_after.begin(), buffers_after.end());
-    std::ranges::sort(ordered_buffers_after, {}, [](const Buffer* buffer) { return buffer->unique_id(); });
-    std::vector<size_t> new_buffer_ids;
-    for (auto* buffer : ordered_buffers_after) {
-        if (!buffers_before.contains(buffer)) {
-            new_buffer_ids.push_back(buffer->unique_id());
-        }
-    }
-
-    EXPECT_FALSE(new_buffer_ids.empty());
-    if (trace_allocation_skip_program_cache_enabled()) {
-        for (size_t buffer_id : new_buffer_ids) {
-            EXPECT_FALSE(unsafe.contains(buffer_id));
-        }
-    } else {
-        EXPECT_TRUE(std::any_of(new_buffer_ids.begin(), new_buffer_ids.end(), [&](size_t buffer_id) {
-            auto it = unsafe.find(buffer_id);
-            return it != unsafe.end() && it->second == "program_cache: kernel binaries";
-        }));
-    }
-
-    distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
-}
 }  // namespace tt::tt_metal

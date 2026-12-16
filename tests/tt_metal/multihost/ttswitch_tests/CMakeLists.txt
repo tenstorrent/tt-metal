@@ -22,7 +22,6 @@ target_link_libraries(
     ttswitch_tests
     PRIVATE
         test_metal_common_libs
-        TTNN::CPP
 )
 
 # Create the executable

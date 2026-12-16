@@ -19,11 +19,11 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
-#include <internal/fabric/inter_domain.hpp>
+#include "tt_metal/fabric/inter_domain.hpp"
 
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"

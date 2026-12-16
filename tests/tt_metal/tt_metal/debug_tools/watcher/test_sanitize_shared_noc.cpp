@@ -9,7 +9,6 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <cstdint>
 #include <memory>
@@ -21,7 +20,6 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/program.hpp>
@@ -30,6 +28,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "debug_tools_fixture.hpp"
 #include "impl/context/metal_context.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace {
 
@@ -60,7 +59,7 @@ void RunSharedNocCmdBufTest(
         GTEST_SKIP() << "Sharing a dedicated NOC is a TT-1.x.x data movement option";
     }
 
-    auto* device = mesh_device->get_devices()[0];
+    auto* device = mesh_device->impl().get_devices()[0];
     auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);

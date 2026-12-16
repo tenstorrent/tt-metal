@@ -38,7 +38,7 @@ Further, the following options disable parts of the SFPI enabled compiler:
 Example
 -------
 
-Before going into details, below is a simple example of SFPI code showcasing the main capabilities of SFPI kernels (please refer to :ref:`Writing Custom SFPU Operations<custom_sfpu>` for details on writing and invoking them). The example itself is not particularly useful, but it does show a number of features of SFPI:
+Before going into details, below is a simple example of SFPI code showcasing the main capabilities of SFPI kernels. The example itself is not particularly useful, but it does show a number of features of SFPI:
 
 .. code-block:: c++
 

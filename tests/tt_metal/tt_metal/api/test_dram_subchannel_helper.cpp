@@ -206,8 +206,8 @@ tt::umd::SocDescriptor with_dram_harvesting_mask(const metal_SocDescriptor& live
 
 TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignment) {
     auto mesh_device = devices_[0];
-    auto* device = mesh_device->get_devices()[0];
-    const auto& live = MetalContext::instance().get_cluster().get_soc_desc(device->id());
+    const auto device_id = mesh_device->get_device_ids()[0];
+    const auto& live = MetalContext::instance().get_cluster().get_soc_desc(device_id);
     // Every channel enabled, so view index is the physical channel.
     const tt::umd::SocDescriptor soc_desc = with_dram_harvesting_mask(live, 0);
 
@@ -333,7 +333,7 @@ uint32_t with_channel_harvested(uint32_t telemetry, size_t harvested_channel) {
 }  // namespace
 
 TEST_F(DramSubchannelHelperFixture, HarvestedCmfwTelemetryGivesSameEndpointsForEveryHarvestedChannel) {
-    const auto& live = MetalContext::instance().get_cluster().get_soc_desc(devices_[0]->get_devices()[0]->id());
+    const auto& live = MetalContext::instance().get_cluster().get_soc_desc(devices_[0]->get_device_ids()[0]);
 
     // CMFW's translated DRAM origin: the column with four live channels is x=17, the other x=18, and
     // each column's channels take three rows apiece from y=12. NOC0 is MRISC's row in each slot, NOC1

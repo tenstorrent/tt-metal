@@ -5,7 +5,7 @@
 #pragma once
 
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>

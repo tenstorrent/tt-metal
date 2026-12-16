@@ -69,7 +69,7 @@ public:
     void finish();
 
     // Forget every kernel this process has finished submitting, so its next submission owns it
-    // again. Kernels still in flight are kept. Part of experimental::ClearKernelCache().
+    // again. Kernels still in flight are kept.
     static void clear_dedup_cache();
 
 private:

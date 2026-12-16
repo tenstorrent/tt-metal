@@ -5,7 +5,6 @@
 #include <benchmark/benchmark.h>
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <iostream>
 #include <map>
@@ -25,6 +24,7 @@
 #include "host_utils.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "tt_metal/impl/dispatch/util/size_literals.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 #include "work_thread.hpp"
@@ -189,13 +189,14 @@ TestResult mem_bench_copy_with_active_kernel(benchmark::State& state) {
     auto hugepage_size = get_hugepage_size(device_id);
 
     for ([[maybe_unused]] auto _ : state) {
-        auto pgm = CreateProgram(*device);
+        ProgramSpec spec{.name = "mem_bench"};
         std::optional<CoreRange> configured_cores;
         if (ctx.number_reader_kernels) {
-            configured_cores = configure_kernels(device, pgm, ctx, 0, ctx.number_reader_kernels, false, hugepage_size);
+            configured_cores = configure_kernels(device, spec, ctx, 0, ctx.number_reader_kernels, false, hugepage_size);
         } else {
-            configured_cores = configure_kernels(device, pgm, ctx, 0, ctx.number_writer_kernels, true, hugepage_size);
+            configured_cores = configure_kernels(device, spec, ctx, 0, ctx.number_writer_kernels, true, hugepage_size);
         }
+        Program pgm(*device, spec);
         double host_copy_time = 1;  // Set to 1 so it doesn't divide by 0 if host copy is disabled
 
         double wait_for_kernel_time = execute_work_synced_start(
@@ -255,9 +256,10 @@ TestResult mem_bench_copy_active_kernel_different_page(benchmark::State& state) 
     auto host_hugepage_size = get_hugepage_size(device_id + 1);
 
     for ([[maybe_unused]] auto _ : state) {
-        auto pgm = CreateProgram(*device);
+        ProgramSpec spec{.name = "mem_bench"};
         auto configured_cores =
-            configure_kernels(device, pgm, ctx, 0, ctx.number_reader_kernels, false, device_hugepage_size).value();
+            configure_kernels(device, spec, ctx, 0, ctx.number_reader_kernels, false, device_hugepage_size).value();
+        Program pgm(*device, spec);
         double host_copy_time = 0;
 
         double wait_for_kernel_time = execute_work_synced_start(
@@ -298,13 +300,14 @@ TestResult mem_bench_multi_mmio_devices(
         std::map<int, Program> programs;                  // device : programs
         std::map<int, CoreRange> configured_core_ranges;  // device : cores
         for (const auto& [device_id, device] : devices) {
-            Program& pgm = programs.emplace(device_id, CreateProgram(*device)).first->second;
+            ProgramSpec spec{.name = "mem_bench"};
             auto device_hugepage_size = get_hugepage_size(device_id);
             const bool is_writer = ctx.number_writer_kernels > 0;
             const uint32_t num_kernels = is_writer ? ctx.number_writer_kernels : ctx.number_reader_kernels;
             configured_core_ranges.insert(
                 {device_id,
-                 configure_kernels(device.get(), pgm, ctx, 0, num_kernels, is_writer, device_hugepage_size).value()});
+                 configure_kernels(device.get(), spec, ctx, 0, num_kernels, is_writer, device_hugepage_size).value()});
+            programs.emplace(device_id, Program(*device, spec));
         }
 
         std::vector<distributed::MeshWorkload> workloads;
@@ -454,15 +457,16 @@ TestResult mem_bench_copy_with_read_and_write_kernel(benchmark::State& state) {
     TestResult results;
 
     for ([[maybe_unused]] auto _ : state) {
-        auto pgm = CreateProgram(*device);
+        ProgramSpec spec{.name = "mem_bench"};
         auto configured_read_cores =
-            configure_kernels(device, pgm, ctx, 0, ctx.number_reader_kernels, false, hugepage_size / 2).value();
+            configure_kernels(device, spec, ctx, 0, ctx.number_reader_kernels, false, hugepage_size / 2).value();
         // Offset write cores to second half of PCIe
         // Use second row
         auto configured_write_cores =
             configure_kernels(
-                device, pgm, ctx, 1, ctx.number_writer_kernels, true, hugepage_size / 2, hugepage_size / 2)
+                device, spec, ctx, 1, ctx.number_writer_kernels, true, hugepage_size / 2, hugepage_size / 2)
                 .value();
+        Program pgm(*device, spec);
         double host_copy_time = 0;
 
         double wait_for_kernel_time = execute_work_synced_start(

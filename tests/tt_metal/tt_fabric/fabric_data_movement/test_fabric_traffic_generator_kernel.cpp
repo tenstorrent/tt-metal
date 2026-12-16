@@ -13,13 +13,11 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/fabric_telemetry.hpp"
 #include "tt_metal/fabric/fabric_telemetry_reader.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "fabric_fixture.hpp"

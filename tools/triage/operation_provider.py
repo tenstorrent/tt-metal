@@ -12,16 +12,14 @@ Options:
                      By default, DONE cores are filtered out.
 
 Description:
-    Data provider for the running-ops view chain. Builds two things:
+    Data provider for the running-ops view chain. Builds a per-`host_assigned_id`
+    aggregation: scans every dispatcher core, filters DONE/idle cores (unless
+    --include-done), and accumulates per-op device/core/kernel sets. The mailbox
+    holds the raw runtime_id for both fast and slow dispatch.
 
-      1. An `OperationRuntimeMap` - Inspector runtime_id → OperationInfo
-         (name, parameters, trace_id). The mailbox holds the raw runtime_id
-         for both fast and slow dispatch (see tt_metal/impl/program/dispatch.cpp
-         and tt_metal/impl/host_api/tt_metal.cpp).
-      2. A per-`host_assigned_id` aggregation: scans every dispatcher core,
-         filters DONE/idle cores (unless --include-done), looks each running
-         host_assigned_id up in the runtime map, and accumulates per-op
-         device/core sets.
+    Operation name, parameters and trace id used to come from Inspector's mesh
+    workload runtime entries. The runtime no longer records them, so they are
+    reported as "<removed>".
 
     Cached with @triage_singleton so dump_running_operations, dump_op_window,
     and dump_op_mesh share a single iteration over the dispatcher cores.
@@ -35,7 +33,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from dispatcher_data import run as get_dispatcher_data, DispatcherData, DispatcherCoreData
-from inspector_data import run as get_inspector_data, InspectorData
 from run_checks import (
     run as get_run_checks,
     RunChecks,
@@ -53,11 +50,12 @@ from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.hardware.risc_debug import RiscLocation
 from ttexalens.umd_device import TimeoutDeviceRegisterError
+from utils import REMOVED_FIELD
 
 
 script_config = ScriptConfig(
     data_provider=True,
-    depends=["run_checks", "dispatcher_data", "inspector_data"],
+    depends=["run_checks", "dispatcher_data"],
     priority=ScriptPriority.HIGH,
 )
 
@@ -65,36 +63,19 @@ script_config = ScriptConfig(
 # Core filtering - matches the historical block list from dump_running_operations.
 BLOCK_TYPES_TO_CHECK = ["tensix", "idle_eth", "active_eth", "dram"]
 
-# Matches the sentinel in rpc.capnp (kNoTraceId). Capnp has no null for primitives.
-_NO_TRACE_ID = 0xFFFFFFFF
-
-
 @dataclass
 class OperationInfo:
     name: str
     parameters: str
-    trace_id: int | None
 
     @staticmethod
     def empty() -> "OperationInfo":
-        return OperationInfo(name="", parameters="", trace_id=None)
+        return OperationInfo(name="", parameters="")
 
-
-class OperationRuntimeMap:
-    """Resolves dispatcher `host_assigned_id` values to Inspector-recorded op info."""
-
-    def __init__(self, runtime_id_map: dict[int, OperationInfo]):
-        self._map = runtime_id_map
-
-    def __len__(self) -> int:
-        return len(self._map)
-
-    def items(self):
-        return self._map.items()
-
-    def lookup(self, host_assigned_id: int) -> OperationInfo | None:
-        """Resolve host_assigned_id to its Inspector entry, or None if not found."""
-        return self._map.get(host_assigned_id)
+    @staticmethod
+    def removed() -> "OperationInfo":
+        """Op info of a dispatched op: the runtime no longer records op names/parameters."""
+        return OperationInfo(name=REMOVED_FIELD, parameters=REMOVED_FIELD)
 
 
 def _format_core_location(device_label: str | None, location: OnChipCoordinate | None) -> str:
@@ -120,7 +101,6 @@ class RunningOperationAggregation:
         host_assigned_id: int,
         operation_name: str = "",
         operation_parameters: str = "",
-        trace_id: int | None = None,
         previous_host_assigned_id: int | None = None,
         previous_operation_name: str = "",
         previous_operation_parameters: str = "",
@@ -128,7 +108,6 @@ class RunningOperationAggregation:
         self.host_assigned_id = host_assigned_id
         self.operation_name = operation_name
         self.operation_parameters = operation_parameters
-        self.trace_id = trace_id
         self.previous_host_assigned_id = previous_host_assigned_id
         self.previous_operation_name = previous_operation_name
         self.previous_operation_parameters = previous_operation_parameters
@@ -145,29 +124,9 @@ class RunningOperationAggregation:
 
 @dataclass
 class RunningOpsAggregation:
-    """Bundle of aggregations + runtime map shared by all running-ops consumers."""
+    """Bundle of aggregations shared by all running-ops consumers."""
 
     aggregations: dict[int, "RunningOperationAggregation"]
-    runtime_id_to_operation: OperationRuntimeMap
-
-
-def _build_runtime_id_map(inspector_data: InspectorData) -> OperationRuntimeMap:
-    runtime_id_map: dict[int, OperationInfo] = {}
-    try:
-        runtime_entries_result = inspector_data.getMeshWorkloadRuntimeEntries()
-        for entry in runtime_entries_result.runtimeEntries:
-            raw_trace_id = int(entry.traceId)
-            trace_id = None if raw_trace_id == _NO_TRACE_ID else raw_trace_id
-            runtime_id_map[int(entry.runtimeId)] = OperationInfo(
-                name=entry.operationName,
-                parameters=entry.operationParameters,
-                trace_id=trace_id,
-            )
-        log_check(True, f"Built runtime_id map with {len(runtime_id_map)} operation(s)")
-    except Exception as e:
-        log_check(False, f"Failed to build runtime_id to operation map: {e}")
-        log_check(False, "Operation names and parameters will not be available")
-    return OperationRuntimeMap(runtime_id_map)
 
 
 def _collect_dispatcher_data(
@@ -204,14 +163,11 @@ def _collect_dispatcher_data(
 
 @triage_singleton
 def run(args, context: Context) -> RunningOpsAggregation:
-    """Build the running-ops aggregation + the runtime map. Cached per (args, context)."""
+    """Build the running-ops aggregation. Cached per (args, context)."""
     show_all_cores: bool = args["--include-done"]
 
-    inspector_data = get_inspector_data(args, context)
     dispatcher_data = get_dispatcher_data(args, context)
     run_checks: RunChecks = get_run_checks(args, context)
-
-    runtime_id_to_operation = _build_runtime_id_map(inspector_data)
 
     collected_results = run_checks.run_per_core_check(
         lambda risc_debug: _collect_dispatcher_data(dispatcher_data, risc_debug.risc_location, show_all_cores),
@@ -221,7 +177,7 @@ def run(args, context: Context) -> RunningOpsAggregation:
     aggregations: dict[int, RunningOperationAggregation] = {}
 
     if not collected_results:
-        return RunningOpsAggregation(aggregations, runtime_id_to_operation)
+        return RunningOpsAggregation(aggregations)
 
     # Per-iteration error isolation: a single bad row should not drop the whole table.
     for check_result in collected_results:
@@ -238,7 +194,7 @@ def run(args, context: Context) -> RunningOpsAggregation:
 
             dispatch_mode = dispatcher_core_data.dispatch_mode
 
-            op_info = runtime_id_to_operation.lookup(host_assigned_id) or OperationInfo.empty()
+            op_info = OperationInfo.removed()
 
             # Slow dispatch (HOST) overwrites a single launch slot in the mailbox, so the
             # "previous" entry is stale/invalid there.
@@ -248,7 +204,7 @@ def run(args, context: Context) -> RunningOpsAggregation:
             else:
                 prev_runtime_id = dispatcher_core_data.previous_host_assigned_id
                 if prev_runtime_id is not None and prev_runtime_id != 0:
-                    prev_op_info = runtime_id_to_operation.lookup(prev_runtime_id) or OperationInfo.empty()
+                    prev_op_info = OperationInfo.removed()
                 else:
                     prev_op_info = OperationInfo.empty()
 
@@ -258,7 +214,6 @@ def run(args, context: Context) -> RunningOpsAggregation:
                     host_assigned_id,
                     op_info.name,
                     op_info.parameters,
-                    op_info.trace_id,
                     prev_runtime_id if prev_runtime_id and prev_runtime_id > 0 else None,
                     prev_op_info.name,
                     prev_op_info.parameters,
@@ -274,7 +229,7 @@ def run(args, context: Context) -> RunningOpsAggregation:
             log_check(False, f"Failed to aggregate one core's running-op data: {e}")
             continue
 
-    return RunningOpsAggregation(aggregations, runtime_id_to_operation)
+    return RunningOpsAggregation(aggregations)
 
 
 if __name__ == "__main__":

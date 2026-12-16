@@ -75,7 +75,7 @@ Column 0, Row R-1 <-- in0 row R-1 data (all K subblocks for row R-1)
 
 Columns 1 through C-1 receive no `in0` data from the host — they get it via multicast.
 
-### On-device multicast (in0_kernel.cpp)
+### On-device multicast (in0_kernel_2_0.cpp)
 
 Each core determines if it is the sender by checking whether its physical X coordinate matches the first column:
 
@@ -125,7 +125,7 @@ Concretely, for row `r`, column `c` receives the following K subblocks in its L1
 K subblocks at indices: c, c+C, c+2C, ...  (while index < K)
 ```
 
-### On-device K-loop (in0_kernel_v2.cpp)
+### On-device K-loop (in0_kernel_v2_2_0.cpp)
 
 The kernel iterates through all K subblocks. At each iteration `k`, the sender is column `k % C`:
 
@@ -247,7 +247,7 @@ DRAM:  [ column 0 slice | column 1 slice | ... | column C-1 slice ]
 
 Each column slice has size `in1_pages_bytes / C` bytes.
 
-### On-device DRAM read (in1_kernel.cpp)
+### On-device DRAM read (in1_kernel_2_0.cpp)
 
 Each core reads from a DRAM address determined by its column index:
 
@@ -270,7 +270,7 @@ The in0 data movement is identical to 1D v2: K subblocks are distributed round-r
 The in1 data movement mirrors the in0 rotating sender pattern, but operates along columns instead of rows:
 
 - **Host-side placement**: For each column, the host distributes K subblocks round-robin across rows. Row `r` receives K subblocks at indices `{r, r+R, r+2R, ...}` for each column.
-- **On-device K-loop** (`in1_kernel_2d.cpp`): At each iteration `k`, the sender is row `k % R`. The sender multicasts its K subblock to all cores in its column. After all K iterations, every core in the same column has the complete, correctly-ordered in1 data.
+- **On-device K-loop** (`in1_kernel_2d_2_0.cpp`): At each iteration `k`, the sender is row `k % R`. The sender multicasts its K subblock to all cores in its column. After all K iterations, every core in the same column has the complete, correctly-ordered in1 data.
 
 ```cpp
 for (k = 0; k < K; k++) {
@@ -524,6 +524,6 @@ In the 2D variant, both in0 and in1 have separate source and multicast output re
 - All test cases use bfloat16 data format and architecture-specific page sizes (32B for Wormhole, 64B for Blackhole).
 - For single-column grids (C = 1), the in0 kernel uses a unicast self-write instead of multicast loopback due to a known hardware limitation. Similarly, for single-row grids (R = 1) in 2D, the in1 kernel uses a unicast self-write.
 - Tests that request a grid exceeding the device's compute grid are skipped (`GTEST_SKIP`). On Quasar (7x4 compute grid with Tensix dispatch) these are IDs 1007, 1008, 1009, 1011 and 1031.
-- Quasar has no legacy kernels, so there the same kernels run as a Metal 2.0 program (`kernels/*_2_0.cpp`, shared steps in `kernels/matmul_2_0.hpp`) with named arguments and bound semaphores. Quasar has one NOC, so both kernels use it.
-- Barrier synchronization uses a coordinator-based polling pattern from `barrier_sync.hpp`, shared with other data movement test suites.
+- The kernels run as a Metal 2.0 program (`kernels/*_2_0.cpp`, shared steps in `kernels/matmul_2_0.hpp`) with named arguments and bound semaphores. On Wormhole/Blackhole in0 runs on RISCV_0 / NOC_0 and in1 on RISCV_1 / NOC_1; Quasar has one NOC, so both kernels use it.
+- Barrier synchronization uses the coordinator-based pattern `barrier_sync()` in `kernels/matmul_2_0.hpp`.
 - This test suite uses the TT-Metal Mesh Device API with `UnitMeshFastDispatchFixture`, running on single-device unit meshes. The Mesh Device API only supports fast dispatch mode.

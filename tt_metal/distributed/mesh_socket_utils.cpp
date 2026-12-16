@@ -10,16 +10,16 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "distributed/mesh_device_view_impl.hpp"
 #include "impl/context/metal_context.hpp"
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include "tt_metal/distributed/mesh_socket_serialization.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include "impl/per_core_allocation/buffer.hpp"
+#include "impl/per_core_allocation/mesh_buffer.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 
 using namespace tt::tt_metal::distributed::multihost;
 
@@ -27,7 +27,7 @@ namespace tt::tt_metal::distributed {
 
 bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
     uint32_t local_service_core = 0;
-    if (mesh_device.is_local(endpoint.device_coord)) {
+    if (mesh_device.impl().is_local(endpoint.device_coord)) {
         auto* device = internal::get_device(mesh_device, endpoint.device_coord);
         auto& service = mesh_device.impl().metal_context().get_service_core_manager();
         local_service_core = service.claimed_cores(device->id()).contains(endpoint.core_coord) ? 1 : 0;
@@ -56,7 +56,7 @@ void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoor
 }
 
 bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCoreCoord& endpoint) {
-    return !mesh_device || mesh_device->is_local(endpoint.device_coord);
+    return !mesh_device || mesh_device->impl().is_local(endpoint.device_coord);
 }
 
 void validate_host_socket_access(bool rank_owns_endpoint, const MeshCoreCoord& endpoint) {
@@ -97,7 +97,7 @@ DeviceAddr host_socket_l1_region_address(
         shard_size);
     // A per-core buffer places each chip's shard on its own and leaves the mesh-wide address at zero, so read a chip's
     // shard: the endpoint chip's where this rank drives it, else the reference (first local) chip's.
-    const bool owner = mesh_device.is_local(endpoint.device_coord);
+    const bool owner = mesh_device.impl().is_local(endpoint.device_coord);
     const Buffer& device_buffer =
         owner ? *buffer.get_device_buffer(endpoint.device_coord) : *buffer.get_reference_buffer();
     const DeviceAddr address =
@@ -352,7 +352,7 @@ std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
     MeshDevice& mesh_device,
     const MeshCoordinate& device_coord) {
     TT_FATAL(
-        mesh_device.is_local(device_coord),
+        mesh_device.impl().is_local(device_coord),
         "A per-core socket buffer lives only on its endpoint device {}, which this rank does not drive. Create the "
         "socket on the rank that drives that device (a rank-scoped socket), or set per_core_allocation to false.",
         device_coord);
@@ -573,7 +573,7 @@ void write_socket_configs(
             // submesh-local coordinates used by rank-scoped stage sockets. The previous
             // get_coord_range(mesh_id, LOCAL).contains(device_coord) check only matched
             // full-mesh coords and silently skipped submesh-local ones (writing zeros).
-            if (!mesh_device->is_local(device_coord)) {
+            if (!mesh_device->impl().is_local(device_coord)) {
                 continue;
             }
             const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
@@ -636,7 +636,7 @@ void write_socket_configs(
             // See the sender branch: use MeshDevice::is_local so submesh-local rank-scoped
             // socket coords are programmed (get_coord_range(..., LOCAL) only matches full-mesh
             // coords and skipped them, leaving the receiver config zeroed).
-            if (!mesh_device->is_local(device_coord)) {
+            if (!mesh_device->impl().is_local(device_coord)) {
                 continue;
             }
             const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);

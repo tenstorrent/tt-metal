@@ -13,7 +13,7 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"

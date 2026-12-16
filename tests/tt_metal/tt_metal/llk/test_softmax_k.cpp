@@ -12,11 +12,9 @@
 
 #include <gtest/gtest.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "llk_device_fixture.hpp"
+#include "single_node_dfb_program.hpp"
 
 namespace tt::tt_metal::unit_tests::compute::softmax_k {
 namespace {
@@ -36,9 +34,7 @@ std::vector<float> run_softmax_k(
     std::uint32_t k,
     bool fp32_dest,
     const std::vector<float>& input_row_major) {
-    const CoreCoord core{0, 0};
     const auto data_fmt = fp32_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const std::uint32_t tile_bytes = tile_elements * (fp32_dest ? sizeof(float) : sizeof(bfloat16));
 
     std::vector<float> tilized(tile_elements);
     for (std::uint32_t r = 0; r < tile_dim; ++r) {
@@ -60,65 +56,20 @@ std::vector<float> run_softmax_k(
         encoded = pack_bfloat16_vec_into_uint32_vec(bf16);
     }
 
-    Program program = CreateProgram(mesh);
-    auto& cq = mesh.mesh_command_queue(0);
-    auto make_buffer = [&](std::uint32_t bytes) {
-        return distributed::MeshBuffer::create(
-            distributed::ReplicatedBufferConfig{.size = bytes},
-            {.page_size = bytes, .buffer_type = BufferType::DRAM},
-            &mesh);
-    };
-
-    CreateCircularBuffer(
-        program,
-        core,
-        CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_0, data_fmt}}).set_page_size(tt::CBIndex::c_0, tile_bytes));
-    CreateCircularBuffer(
-        program,
-        core,
-        CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_16, data_fmt}}).set_page_size(tt::CBIndex::c_16, tile_bytes));
-
-    auto input_buf = make_buffer(tile_bytes);
-    auto output_buf = make_buffer(tile_bytes);
-    distributed::EnqueueWriteMeshBuffer(cq, input_buf, encoded, true);
-
-    const auto reader = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-    SetRuntimeArgs(program, reader, core, {input_buf->address(), 0, 1});
-
-    const auto writer = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    SetRuntimeArgs(program, writer, core, {output_buf->address(), 0, 1});
-
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    namespace sn = unit_tests::llk::single_node_dfb;
+    ComputeHardwareConfig hw_config{.enable_32_bit_dest = fp32_dest};
     if (fp32_dest) {
-        unpack_to_dest_mode[tt::CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
+        hw_config.unpack_modes = {{sn::input_dfb_name(0), UnpackMode::UnpackToDest}};
     }
+    const std::vector<std::uint32_t> packed = sn::run(
+        mesh,
+        {.name = "softmax_k",
+         .inputs = {{.data = encoded, .format = data_fmt, .num_tiles = 1, .accessor = "in", .num_entries = 1}},
+         .output = {.format = data_fmt, .num_tiles = 1, .accessor = "out", .num_entries = 1},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/softmax_k.cpp",
+         .compile_time_args = {{"num_rows", num_rows}, {"k", k}},
+         .hw_config = hw_config});
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/softmax_k.cpp",
-        core,
-        ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest,
-            .unpack_to_dest_mode = unpack_to_dest_mode,
-            .math_approx_mode = false,
-            .compile_args = {num_rows, k}});
-
-    distributed::MeshWorkload workload;
-    const distributed::MeshCoordinate zero(0, 0);
-    workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    std::vector<std::uint32_t> packed;
-    distributed::EnqueueReadMeshBuffer(cq, packed, output_buf, true);
     std::vector<float> out_tilized;
     out_tilized.reserve(tile_elements);
     for (const auto word : packed) {

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "mock_device_util.hpp"
+#include "impl/device/mock_device.hpp"
 
 #include <tt_stl/assert.hpp>
 

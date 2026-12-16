@@ -13,7 +13,7 @@
 #include "impl/profiler/profiler_types.hpp"
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class MetalContext;
 
 namespace distributed {
@@ -22,17 +22,17 @@ class MeshDevice;
 
 namespace detail {
 
-void ClearProfilerControlBuffer(IDevice* device);
+void ClearProfilerControlBuffer(Device* device);
 
 // Sync the devices of the given context with the host.
 void ProfilerSync(MetalContext& ctx, ProfilerSyncState state);
 
 // Initialize the profiler of the given device, which belongs to the given context.
-void InitDeviceProfiler(MetalContext& ctx, IDevice* device);
+void InitDeviceProfiler(MetalContext& ctx, Device* device);
 
 // Read device side profiler data for the given device. Only works in PROFILER builds.
 void ReadDeviceProfilerResults(
-    IDevice* device,
+    Device* device,
     ProfilerReadState state = ProfilerReadState::NORMAL,
     const std::optional<ProfilerOptionalMetadata>& metadata = {});
 

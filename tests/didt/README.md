@@ -2,6 +2,11 @@
 
 This directory contains DIDT tests for validating the behavior, performance, and power consumption characteristics of TT-Metal operations across various hardware configurations.
 
+> **Status after the ttnn removal:** the op tests below (and `op_test_base.py`) drive their workloads through the ttnn
+> Python API and the `models/` helpers, both removed from this tree, so they do not collect until they are ported. The
+> runner's own unit tests (`tests/didt/runner/`) are plain Python and still run (with `--noconftest`, as below). Steps
+> whose workload is gone are marked `<removed>` below.
+
 ## Available Tests
 
 - **`test_binary_mul.py`**: Binary element-wise multiplication for power consumption analysis
@@ -53,7 +58,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
 | `weekly` | every step | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (`<removed>`) |
 
 ### Results
 
@@ -154,7 +159,8 @@ Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offse
 `result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
 after a galaxy reset; every swept chip of the step reads its own points from that run's summary.
 
-`maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
+`maxutil:all-devices` runs `unit_tests_didt_max_util` (`<removed>`: the gtest is no longer built, so this step has no
+binary to run): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it
 has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTILIZATION_PCT=50` after a FAIL or HANG.
 It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
@@ -395,12 +401,6 @@ Available method overrides: `run_device_operation()`, `generate_torch_activation
 ## Legacy Commands
 
 ```bash
-# Legacy FF1 without GELU
-pytest models/experimental/falcon_7b/tests/test_reproduce_hang_matmul.py -k "test_reproduce_matmul_2d_hang and ff1-hang and 8chips"
-
 # Legacy FF1 with GELU
 pytest tests/didt/test_sharded_ff1.py -k "test_reproduce_matmul_2d_hang and 8chips"
-
-# Legacy LM head
-pytest models/demos/falcon7b/tests/test_falcon_hang.py -k "test_reproduce_lm_head_nd_32 and 8chips"
 ```

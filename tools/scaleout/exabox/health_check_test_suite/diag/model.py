@@ -10,6 +10,11 @@ from typing import Any
 
 PASS, WARN, FAIL, SKIP = "PASS", "WARN", "FAIL", "SKIP"
 
+# The literal a check reports, as a SKIP, when the test it would run has been removed from tt-metal (the
+# unit_tests_deployment gtests, tests/dram, ...). The check, its fields and its place in the report stay; the values
+# that would come from the run read REMOVED.
+REMOVED = "<removed>"
+
 # Check.ip groups, in the order the console summary prints them.
 IP_ORDER = ("board", "pcie", "gddr", "eth", "asic", "fw", "thermal", "other")
 

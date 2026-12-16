@@ -16,6 +16,7 @@
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::experimental {
 namespace {
@@ -61,7 +62,7 @@ static_assert(scratch::get_token_if_present<"not_a_scratch">() == nullptr);
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // Compute-kernel counterpart. A scratchpad binding works on a compute kernel: scratchpad.h only
@@ -91,7 +92,7 @@ static_assert(scratch::get_token_if_present<"not_a_scratch">() == nullptr);
         .scratchpad_spec_name = ScratchpadSpecName{"scratch"}, .accessor_name = "scratch"});
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_SharedScratchpadBindingJITSmokeDMAndComputeKernels) {
@@ -119,7 +120,7 @@ void kernel_main() {
     }
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 TEST_F(ProgramSpecTestGen1, ScratchpadComputeBindWithoutFormatSucceeds) {
@@ -139,7 +140,7 @@ void kernel_main() {
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 // Compile-only: a range-based for loop over a Scratchpad must compile. Exercises begin()/end() and the
@@ -175,7 +176,7 @@ static_assert(scratch::get_token_if_present<"not_a_scratch">() == nullptr);
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
     Program program(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    EXPECT_NO_THROW(program.impl().compile(&mesh_device_->impl()));
 }
 
 }  // namespace

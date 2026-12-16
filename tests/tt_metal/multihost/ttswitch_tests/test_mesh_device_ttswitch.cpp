@@ -13,7 +13,7 @@
 #include "impl/context/metal_context.hpp"
 #include <llrt/tt_cluster.hpp>
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 
 namespace tt::tt_metal {
 

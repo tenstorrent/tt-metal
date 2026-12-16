@@ -35,7 +35,7 @@ struct CoreWriteDispatchParams : public CoreDispatchParams {
 };
 
 void validate_core_read_write_bounds(
-    IDevice* device, const CoreCoord& virtual_core, DeviceAddr address, uint32_t size_bytes) {
+    Device* device, const CoreCoord& virtual_core, DeviceAddr address, uint32_t size_bytes) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
     const HalMemType mem_type = device->get_mem_type_of_core(virtual_core);
     if (mem_type == HalMemType::L1) {
@@ -60,7 +60,7 @@ void validate_core_read_write_bounds(
     }
 }
 
-DeviceAddr add_bank_offset_to_address(IDevice* device, const CoreCoord& virtual_core, DeviceAddr address) {
+DeviceAddr add_bank_offset_to_address(Device* device, const CoreCoord& virtual_core, DeviceAddr address) {
     const HalMemType mem_type = device->get_mem_type_of_core(virtual_core);
     if (mem_type == HalMemType::DRAM) {
         const auto& soc_desc =
@@ -111,7 +111,7 @@ namespace {
 // prefetch payload size and issue a command sequence per chunk. `address` is used verbatim
 // as the full device destination (no bank/channel translation).
 void write_to_core_impl(
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const void* src,
     DeviceAddr address,
@@ -145,7 +145,7 @@ void write_to_core_impl(
 }  // namespace
 
 void write_to_core(
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const void* src,
     DeviceAddr address,
@@ -159,7 +159,7 @@ void write_to_core(
 }
 
 void write_to_core_unchecked(
-    IDevice* device,
+    Device* device,
     const CoreCoord& virtual_core,
     const void* src,
     DeviceAddr address,

@@ -19,12 +19,12 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "tt_metal/impl/device/mock_device.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
@@ -201,7 +201,7 @@ inline std::vector<uint32_t> LegacyConnectionArgsForTest(
     const tt_fabric::FabricNodeId& dst,
     const distributed::MeshCoordinate& src = distributed::MeshCoordinate(0, 0),
     uint32_t link = 0) {
-    Program legacy_program = CreateProgram();
+    Program legacy_program;
     std::vector<uint32_t> args;
     tt_fabric::append_fabric_connection_rt_args(
         mesh_device, mesh_device.get_fabric_node_id(src), dst, link, legacy_program, {0, 0}, args);
@@ -216,7 +216,7 @@ inline std::vector<uint32_t> KernelRuntimeArgsOnDeviceForTest(
     const distributed::MeshCoordinate& device,
     const NodeCoord& node) {
     auto& [range, program] = *workload.get_programs().begin();
-    const KernelHandle kernel = program.impl().get_kernel_handle(kernel_name);
+    const auto kernel = program.impl().get_kernel_handle(kernel_name);
     std::vector<uint32_t> args = program.impl().get_kernel(kernel)->runtime_args(node);
     const distributed::PerDeviceRuntimeArgs* per_device = workload.impl().per_device_runtime_args(range);
     if (per_device == nullptr) {

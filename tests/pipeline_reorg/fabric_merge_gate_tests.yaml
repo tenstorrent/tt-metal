@@ -12,10 +12,9 @@
 #   * fabric_unit_tests --gtest_filter="Fabric1D*Fixture.*"             (1D fabric fast dispatch)
 #   * fabric_unit_tests --gtest_filter="*FabricMuxV2Smoke*Fixture.*"    (mux v2 smoke)
 #   * fabric_unit_tests --gtest_filter="FabricTrafficGeneratorKernelIntegrationTest.*"
-#   * test_tt_fabric --test_config test_fabric_sanity_common.yaml       (YAML-driven fabric sanity)
 # This is the correct minimum smoke bar for merge-gate: it catches regressions
-# in the host control-plane, both fabric axes, mux v2, traffic-gen kernels, and
-# the YAML-driven sanity harness in <10 min on N300. Heavier / long-running
+# in the host control-plane, both fabric axes, mux v2 and traffic-gen kernels
+# in <10 min on N300. Heavier / long-running
 # suites run under tm-fabric-tests.
 
 - name: scaleout unit tests

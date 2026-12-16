@@ -37,8 +37,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 import click
 import yaml
 
-# Reuse tt-run internals rather than reimplementing MPI/mock launch.
-from ttnn.distributed.ttrun import (
+# Reuse tt-run internals (tools/tt_run/ttrun.py) rather than reimplementing MPI/mock launch.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tt_run"))
+from ttrun import (  # noqa: E402
     build_generate_rank_bindings_mpi_cmd,
     find_generate_rank_bindings_executable,
     get_generate_rank_bindings_output_paths,
@@ -170,16 +171,17 @@ def _repo_root() -> Path:
 
 
 def _find_tt_run() -> str:
-    """Locate the tt-run entrypoint (installed console script, or run the module directly)."""
+    """Locate the tt-run entrypoint: on PATH, next to the Python interpreter, else the in-tree tools/tt-run."""
     exe = shutil.which("tt-run")
     if exe:
         return exe
-    # Fall back to `python -m ttnn.distributed.ttrun` semantics is not available (no __main__),
-    # so use the venv-adjacent script if present.
     candidate = Path(sys.executable).parent / "tt-run"
     if candidate.exists():
         return str(candidate)
-    raise click.ClickException("Could not find the `tt-run` executable on PATH or next to the Python interpreter.")
+    in_tree = Path(__file__).resolve().parents[1] / "tt-run"
+    if in_tree.exists():
+        return str(in_tree)
+    raise click.ClickException("Could not find `tt-run` on PATH, next to the Python interpreter, or in tools/.")
 
 
 def _inject_solution_flags(cmd: List[str], extra: List[str]) -> List[str]:

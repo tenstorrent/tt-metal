@@ -26,7 +26,6 @@ CHECKS = (
             {
                 RUNNER,
                 "scripts/test_run_checker_tests.py",
-                "scripts/validate_no_global_torch_imports.py",
                 ".pre-commit-config.yaml",
             }
         ),
@@ -66,78 +65,6 @@ CHECKS = (
         ),
     ),
     (
-        "scripts/test_python_imports.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/test_python_imports.py",
-                "scripts/check_unit_tests_do_not_import_models.py",
-                "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
-            }
-        ),
-    ),
-    (
-        "scripts/test_validate_no_global_torch_imports.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/validate_no_global_torch_imports.py",
-                "scripts/test_validate_no_global_torch_imports.py",
-            }
-        ),
-    ),
-    (
-        "scripts/test_check_ttnn_test_imports.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/check_ttnn_test_imports.py",
-                "scripts/test_check_ttnn_test_imports.py",
-                "scripts/check_unit_tests_do_not_import_models.py",
-                "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
-            }
-        ),
-    ),
-    (
-        "scripts/test_check_import_layering.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/check_import_layering.py",
-                "scripts/test_check_import_layering.py",
-                "scripts/test_run_checker_tests.py",
-                "ttnn/tutorials/ttnn_tracer_model.ipynb",
-                ".pre-commit-config.yaml",
-            }
-        ),
-    ),
-    (
-        "scripts/test_check_unit_tests_do_not_import_models.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/check_unit_tests_do_not_import_models.py",
-                "scripts/test_check_unit_tests_do_not_import_models.py",
-            }
-        ),
-    ),
-    (
-        "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
-        frozenset(
-            {
-                RUNNER,
-                "scripts/python_imports.py",
-                "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
-                "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
-            }
-        ),
-    ),
-    (
         "tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait.py",
         frozenset(
             {
@@ -151,8 +78,6 @@ CHECKS = (
 )
 
 PYTEST_ARGS = ("-q", "-p", "no:cacheprovider", "--noconftest")
-_LAYERING_TEST = "scripts/test_check_import_layering.py"
-_LAYERING_TREES = ("ttnn/", "models/")
 
 
 def _rel(path):
@@ -163,29 +88,16 @@ def _rel(path):
     return os.path.normpath(path).replace("\\", "/")
 
 
-def _in_scope_symlink(path):
-    """True for a ttnn/ or models/ symlink the import-layering hook can receive."""
-    if not path.startswith(_LAYERING_TREES) or not path.endswith((".py", ".ipynb")):
-        return False
-    candidate = path if os.path.isabs(path) else os.path.join(REPO_ROOT, path)
-    return os.path.islink(candidate)
-
-
 def tests_for(paths):
     """Test modules to run for these changed paths, in a stable order.
 
     No paths means every suite, which is a manual run of this script. pre-commit always passes
-    the paths that matched the hook. A ttnn/ or models/ symlink also runs the import-layering suite.
+    the paths that matched the hook.
     """
     rels = {_rel(path) for path in paths}
     if not rels:
         return [test for test, _triggers in CHECKS]
-    symlink = any(_in_scope_symlink(path) for path in rels)
-    selected = []
-    for test, triggers in CHECKS:
-        if rels & triggers or (symlink and test == _LAYERING_TEST):
-            selected.append(test)
-    return selected
+    return [test for test, triggers in CHECKS if rels & triggers]
 
 
 def main(argv=None):

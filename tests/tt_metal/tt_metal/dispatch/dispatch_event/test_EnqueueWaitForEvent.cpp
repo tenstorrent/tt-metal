@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include <tt-metalium/execution/distributed.hpp>
 #include "tt_metal/distributed/mesh_event_impl.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <functional>
 #include <memory>

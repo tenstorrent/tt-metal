@@ -3,20 +3,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/execution/distributed.hpp>
+#include <utility>
+#include <vector>
 
-using namespace tt;
+#include <fmt/base.h>
+
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
 using namespace tt::tt_metal;
+
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
 #endif
+
 int main() {
     // Ensure printing from kernel is enabled (so we can see the output of the Data Movement kernels).
-    char* env_var = std::getenv("TT_METAL_DPRINT_CORES");
-    if (env_var == nullptr) {
+    if (std::getenv("TT_METAL_DPRINT_CORES") == nullptr) {
         fmt::print(
             "WARNING: Please set the environment variable TT_METAL_DPRINT_CORES to 0,0 to see the output of the Data "
             "Movement kernels.\n");
@@ -24,112 +35,118 @@ int main() {
     }
 
     // A MeshDevice is a software concept that allows developers to virtualize a cluster of connected devices as a
-    // single object, maintaining uniform memory and runtime state across all physical devices. A UnitMesh is a 1x1
+    // single object, maintaining uniform memory and runtime state across all physical devices. A unit mesh is a 1x1
     // MeshDevice that allows users to interface with a single physical device.
     std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 
     // In Metalium, submitting operations to the device is done through a command queue. This includes
     // uploading/downloading data to/from the device, and executing programs.
-    // A MeshCommandQueue is a software concept that allows developers to submit operations to a MeshDevice.
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-    // A MeshWorkload is a collection of programs that are executed on a MeshDevice.
-    // The specific physical devices that the workload is executed on are determined by the MeshCoordinateRange.
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    // A Program contains kernels that perform computations or data movement.
-    Program program = CreateProgram(*mesh_device);
-    // We will only be using one Tensix core for this particular example. As Tenstorrent processors are a 2D grid of
-    // cores we can specify the core coordinates as (0, 0).
-    constexpr CoreCoord core = {0, 0};
 
-    // Adding 2 integers in RISC-V thus a buffer size of 4 bytes.
-    constexpr uint32_t buffer_size = sizeof(uint32_t);
+    // We will only be using one Tensix node (core) for this example. As Tenstorrent processors are a 2D grid of
+    // nodes, we can specify the node coordinates as (0, 0).
+    constexpr NodeCoord node = {0, 0};
 
-    // There are many modes of buffer allocation, here we use interleaved buffers. Interleaved buffers are the most
-    // flexible and generally recommended buffer type for most applications. As the Tensix core does not have direct
-    // access to DRAM, an extra buffer on L1 (SRAM) is required to read/write data from/to DRAM.
-    // page_size is the size of each page in the buffer. In most applications this will be set to the size of a tile.
-    // But for this example we set it to the size of a single integer as that is what we are adding.
-    distributed::DeviceLocalBufferConfig dram_config{
-        .page_size = buffer_size,
-        .buffer_type = BufferType::DRAM};
-    distributed::DeviceLocalBufferConfig l1_config{
-        .page_size = buffer_size,
-        .buffer_type = BufferType::L1};
-    distributed::ReplicatedBufferConfig buffer_config{
-        .size = buffer_size,
+    // Device memory holding user data is described by tensors. Each of our tensors holds a single uint32 in DRAM.
+    // The TensorSpec describes the shape, the data type, the layout (ROW_MAJOR: one row per page) and the memory
+    // (interleaved across the DRAM banks).
+    const TensorSpec int_spec(
+        Shape{1, 1},
+        TensorLayout(
+            DataType::UINT32,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    MeshTensor src0_tensor = MeshTensor::allocate_on_device(*mesh_device, int_spec);
+    MeshTensor src1_tensor = MeshTensor::allocate_on_device(*mesh_device, int_spec);
+    MeshTensor dst_tensor = MeshTensor::allocate_on_device(*mesh_device, int_spec);
+
+    // Upload the inputs. enqueue_write_tensor is non-blocking: commands on the queue execute in FIFO order, so the
+    // data lands before the program below runs.
+    const std::vector<uint32_t> src0_vec = {14};
+    const std::vector<uint32_t> src1_vec = {7};
+    cq.enqueue_write_tensor(HostTensor::from_vector(src0_vec, int_spec), src0_tensor);
+    cq.enqueue_write_tensor(HostTensor::from_vector(src1_vec, int_spec), src1_tensor);
+
+    // As the Tensix node does not compute on DRAM directly, the kernel copies the inputs into its SRAM (L1) first,
+    // and stages the result there before writing it back. Scratchpads are Program-scope L1 allocations, private to the
+    // kernel that binds them; the runtime allocates them for every run of the program.
+    auto make_scratchpad = [](const char* name) {
+        return ScratchpadSpec{.unique_id = ScratchpadSpecName{name}, .size_per_node = sizeof(uint32_t)};
     };
 
-    // Create the DRAM and SRAM buffers:
-    // MeshBuffer objects are allocated per device according to the DeviceLocalBufferConfig (location, page size)
-    // and sized by the ReplicatedBufferConfig. Here we create three DRAM buffers for inputs/outputs and three L1
-    // buffers used as on-core scratch space for the Data Movement kernels.
-    auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-    auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-    auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-    auto src0_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
-    auto src1_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
-    auto dst_l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
+    // The kernel (code that runs on the Tensix node) performs the addition of the 2 integers.
+    // The Data Movement cores are the cores that read/write data from/to DRAM, so we use one of them here. In
+    // practice, you would perform the addition in a compute kernel, which has access to much more powerful vector and
+    // matrix engines. But the Data Movement cores are still fully capable of simple arithmetic like addition. Just
+    // slower.
+    //
+    // Bindings give the kernel access to the program's resources and parameters. Each accessor name becomes a
+    // token in the kernel source: scratch::src0, tensor::src0, ...
+    KernelSpec kernel{
+        .unique_id = KernelSpecName{"add_in_riscv"},
+        .source = OVERRIDE_KERNEL_PREFIX "add_2_integers_in_riscv/kernels/reader_writer_add_in_riscv.cpp",
+        .scratchpad_bindings =
+            {
+                {.scratchpad_spec_name = ScratchpadSpecName{"src0_l1"}, .accessor_name = "src0"},
+                {.scratchpad_spec_name = ScratchpadSpecName{"src1_l1"}, .accessor_name = "src1"},
+                {.scratchpad_spec_name = ScratchpadSpecName{"dst_l1"}, .accessor_name = "dst"},
+            },
+        .tensor_bindings =
+            {
+                {.tensor_parameter_name = TensorParamName{"src0"}, .accessor_name = "src0"},
+                {.tensor_parameter_name = TensorParamName{"src1"}, .accessor_name = "src1"},
+                {.tensor_parameter_name = TensorParamName{"dst"}, .accessor_name = "dst"},
+            },
+        .hw_config = CreateWriterDataMovementConfig(),  // data movement core 0 (RISCV_0)
+    };
 
-    // Create source data and write to DRAM
-    std::vector<uint32_t> src0_vec = {14};
-    std::vector<uint32_t> src1_vec = {7};
+    // The ProgramSpec puts it all together. Tensor parameters declare what kind of tensors the program operates on;
+    // the actual tensors are passed with each run (see ProgramRunArgs below), so the same program can be re-run on
+    // different data.
+    ProgramSpec spec{
+        .name = "add_2_integers_in_riscv",
+        .kernels = {kernel},
+        .scratchpads = {make_scratchpad("src0_l1"), make_scratchpad("src1_l1"), make_scratchpad("dst_l1")},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = TensorParamName{"src0"}, .spec = int_spec},
+                TensorParameter{.unique_id = TensorParamName{"src1"}, .spec = int_spec},
+                TensorParameter{.unique_id = TensorParamName{"dst"}, .spec = int_spec},
+            },
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {KernelSpecName{"add_in_riscv"}}, .target_nodes = node}},
+    };
+    Program program(*mesh_device, spec);
 
-    // Enqueue write operations to copy data from host vectors to DRAM buffers. The last argument specifies whether the
-    // write operation should block until the data is written to the device. In this case, we set it to false for
-    // asynchronous writes, allowing the program to continue executing while the data is being written. This is
-    // recommended for most writes to device in applications to improve performance.
-    EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/false);
-    EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, /*blocking=*/false);
+    ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {TensorParamName{"src0"}, TensorArgument{src0_tensor}},
+        {TensorParamName{"src1"}, TensorArgument{src1_tensor}},
+        {TensorParamName{"dst"}, TensorArgument{dst_tensor}},
+    };
+    program.set_program_run_args(run_args);
 
-    // Create the kernel (code that runs on the Tensix core) that will perform the addition of the 2 integers.
-    // The Data Movement cores are the only cores that can read/write data from/to DRAM. Thus we use them for
-    // demonstration purposes here. In practice, you would perform addition using the compute kernel which have access
-    // to much more powerful vector and matrix engines. The Data Movement cores are used for data movement tasks such as
-    // reading/writing data from/to DRAM. But they are still fully capable of performing simple arithmetic operations
-    // like addition. Just slower.
-    KernelHandle kernel_id = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "add_2_integers_in_riscv/kernels/reader_writer_add_in_riscv.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-    // Set the arguments for the kernel. The arguments are set in the order they are defined in the kernel source code.
-    SetRuntimeArgs(
-        program,
-        kernel_id,
-        core,
-        {
-            static_cast<uint32_t>(src0_dram_buffer->address()),
-            static_cast<uint32_t>(src1_dram_buffer->address()),
-            static_cast<uint32_t>(dst_dram_buffer->address()),
-            static_cast<uint32_t>(src0_l1_buffer->address()),
-            static_cast<uint32_t>(src1_l1_buffer->address()),
-            static_cast<uint32_t>(dst_l1_buffer->address()),
-        });
-
-    // Add the program to the workload and enqueue it for execution on the MeshDevice.
+    // A MeshWorkload is a collection of programs that are executed on a MeshDevice. The devices a program runs on
+    // are given by a MeshCoordinateRange: here, the whole (1x1) mesh.
     // Setting blocking=false returns immediately; commands on the queue execute in FIFO order.
-    workload.add_program(device_range, std::move(program));
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
 
-    // Read a shard of the destination MeshBuffer back to host.
-    // ReadShard reads from a specific device identified by MeshCoordinate; the last argument controls blocking.
-    // This time we set blocking=true since we must have the data before comparing.
-    // NOTE: Everything on the command queue executes in order; a read will not run before the prior kernel finishes.
-    std::vector<uint32_t> result_vec;
-    distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking=*/true);
+    // Read the result back to host. The read blocks by default, and as the queue executes in order, it will not run
+    // before the kernel finishes.
+    std::vector<uint32_t> result_vec = cq.enqueue_read_tensor(dst_tensor).to_vector<uint32_t>();
     if (result_vec.size() != 1) {
-        std::cout << "Error: Expected result vector size of 1, got " << result_vec.size() << std::endl;
+        fmt::print(stderr, "Error: Expected result vector size of 1, got {}\n", result_vec.size());
         mesh_device->close();
         return -1;
     }
     if (result_vec[0] != 21) {
-        std::cout << "Error: Expected result of 21, got " << result_vec[0] << std::endl;
+        fmt::print(stderr, "Error: Expected result of 21, got {}\n", result_vec[0]);
         mesh_device->close();
         return -1;
     }
 
-    std::cout << "Success: Result is " << result_vec[0] << std::endl;
+    fmt::print("Success: Result is {}\n", result_vec[0]);
     mesh_device->close();
+    return 0;
 }

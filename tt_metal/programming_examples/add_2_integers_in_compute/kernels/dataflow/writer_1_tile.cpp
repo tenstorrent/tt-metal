@@ -4,30 +4,28 @@
 
 #include <cstdint>
 
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
+    // The dataflow buffer to read the result from, and the output tensor in DRAM to write it to
+    DataflowBuffer dfb_out(dfb::out);
+    TensorAccessor dst(tensor::dst);
+    const uint32_t tile_size_bytes = dfb_out.get_entry_size();
 
-    // The circular buffer that we are going to read from and write to DRAM
-    constexpr uint32_t cb_out0 = tt::CBIndex::c_16;
-    const uint32_t tile_size_bytes = get_tile_size(cb_out0);
+    Noc noc;
 
-    // Address of the output buffer
-    const InterleavedAddrGenFast<true> dst = {
-        .bank_base_address = dst_addr,
-        .page_size = tile_size_bytes,
-        .data_format = DataFormat::Float16_b,
-    };
-
-    // Make sure there is a tile in the circular buffer
-    cb_wait_front(cb_out0, 1);
-    uint32_t cb_out0_addr = get_read_ptr(cb_out0);
+    // Make sure there is a tile in the DFB
+    dfb_out.wait_front(1);
     // write the tile to DRAM
-    noc_async_write_page(0, dst, cb_out0_addr);
-    noc_async_write_barrier();  // This will wait until the write is done. As an alternative,
-                                // noc_async_write_flushed() can be faster because it waits
+    noc.async_write(dfb_out, dst, tile_size_bytes, {}, {.page_id = 0});
+    noc.async_write_barrier();  // This will wait until the write is done. As an alternative,
+                                // async_writes_flushed() can be faster because it waits
                                 // until the write request is sent. In that case, you have to
-                                // use noc_async_write_barrier() at least once at the end of
+                                // use async_write_barrier() at least once at the end of
                                 // data movement kernel to make sure all writes are done.
     // Mark the tile as consumed
-    cb_pop_front(cb_out0, 1);
+    dfb_out.pop_front(1);
 }

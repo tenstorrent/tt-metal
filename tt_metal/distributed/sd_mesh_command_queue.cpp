@@ -18,8 +18,6 @@
 #include "mesh_workload_impl.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
-#include <tt-metalium/experimental/core_subset_write/buffer_write.hpp>
-#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #ifdef TT_METAL_USE_EMULE
@@ -41,30 +39,6 @@ namespace {
 // Slow dispatch DMAs each device's shards straight out of the pinned buffer, so its pin pays off per device rather than
 // per upload. Below this many bytes for one device, the bounce-buffer copy was as fast or faster on Blackhole.
 constexpr size_t k_pin_write_min_bytes_per_device = 8 * 1024 * 1024;  // 8 MB
-
-bool logical_cores_intersect(
-    const std::vector<std::vector<tt::tt_metal::CoreCoord>>& previous_cores,
-    const std::vector<std::vector<tt::tt_metal::CoreCoord>>& current_cores) {
-    // The outer index is the programmable_core_type (TENSIX, DRAM, ETH, ...). Two CoreCoords
-    // with the same (x, y) but different programmable core types refer to physically distinct
-    // cores (e.g., DRAM (0,0) is bank 0; WORKER (0,0) is the bottom-left compute core), so we
-    // must only consider intersection WITHIN the same programmable core type.
-    const size_t shared = std::min(previous_cores.size(), current_cores.size());
-    for (size_t pct = 0; pct < shared; ++pct) {
-        const auto& prev_group = previous_cores[pct];
-        const auto& curr_group = current_cores[pct];
-        if (prev_group.empty() || curr_group.empty()) {
-            continue;
-        }
-        std::unordered_set<tt::tt_metal::CoreCoord> previous_cores_set(prev_group.begin(), prev_group.end());
-        for (const auto& core : curr_group) {
-            if (previous_cores_set.contains(core)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
 #ifdef TT_METAL_USE_EMULE
 // Drive this mesh's parked run to completion. FENCE POINTS ONLY: draining a FEED path wedges it.
@@ -177,9 +151,9 @@ bool SDMeshCommandQueue::write_shard_to_device(
         host_transfer_stats_,
         HostTransferCategory::BufferWriteSlowDispatch,
         host_transfer_stats_->enabled() ? host_bytes_written(*shard_view, region_value.size, logical_core_filter) : 0);
-    const ChipId chip_id = device_buffer->device()->id();
+    const ChipId chip_id = device_buffer->impl().device()->id();
     if (logical_core_filter != nullptr) {
-        tt::tt_metal::experimental::core_subset_write::WriteToBuffer(*shard_view, payload, *logical_core_filter);
+        tt::tt_metal::slow_dispatch::WriteToBuffer(*shard_view, payload, *logical_core_filter);
     } else if (pinned_memory != nullptr && pinned_memory->has_device(chip_id)) {
         tt::tt_metal::slow_dispatch::WriteToBuffer(*shard_view, payload, pinned_memory->get_buffer(chip_id));
     } else {
@@ -196,7 +170,7 @@ void SDMeshCommandQueue::read_shard_from_device(
     void* dst,
     std::shared_ptr<experimental::PinnedMemory> /* pinned_memory */,
     const std::optional<BufferRegion>& region,
-    std::unordered_map<IDevice*, uint32_t>&,
+    std::unordered_map<Device*, uint32_t>&,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
     if (!mesh_device_->impl().is_local(device_coord)) {
         return;
@@ -228,7 +202,7 @@ void SDMeshCommandQueue::prepare_shard_reads() {
 }
 
 void SDMeshCommandQueue::submit_memcpy_request(
-    std::unordered_map<IDevice*, uint32_t>& /*num_txns_per_device*/,
+    std::unordered_map<Device*, uint32_t>& /*num_txns_per_device*/,
     bool /*blocking*/,
     std::vector<MemoryPin> /*memory_pins*/) {}
 
@@ -259,13 +233,12 @@ void SDMeshCommandQueue::dispatch_program(
     const MeshCoordinateRange& coord_range,
     Program& program,
     bool blocking,
-    const PerDeviceRuntimeArgs* per_device_runtime_args,
-    const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    const PerDeviceRuntimeArgs* per_device_runtime_args) {
     auto& context = mesh_device_->impl().metal_context();
     const auto& program_cores = program.impl().logical_cores();
 
-    // Collect local devices for this program, handling async idle checks
-    std::vector<IDevice*> local_devices;
+    // Collect local devices for this program
+    std::vector<Device*> local_devices;
     std::vector<uint32_t> local_coord_indices;  // coordinate index in coord_range, per local device
     local_devices.reserve(coord_range.shape().mesh_size());
     for (const auto& coord : coord_range) {
@@ -273,34 +246,7 @@ void SDMeshCommandQueue::dispatch_program(
             continue;
         }
         local_coord_indices.push_back(coordinate_index_in_range(coord_range, coord));
-        auto* device = mesh_device_->impl().get_device(coord);
-        bool need_wait = false;
-        std::vector<std::vector<CoreCoord>> cores_to_wait;
-        ChipId device_id = 0;
-        {
-            std::lock_guard<std::mutex> guard(logical_cores_mutex_);
-            if (asynchronous_slow_dispatch_enabled_) {
-                auto it = logical_cores_for_previous_workload_.find(device->id());
-                if (it != logical_cores_for_previous_workload_.end()) {
-                    const auto& previous_cores = it->second;
-                    if (logical_cores_intersect(previous_cores, program_cores)) {
-                        // Store the data so the thread does waiting after exiting
-                        // the critical section
-                        need_wait = true;
-                        cores_to_wait = previous_cores;
-                        device_id = device->id();
-                        logical_cores_for_previous_workload_.erase(device_id);
-                    }
-                }
-            }
-        }
-
-        if (need_wait) {
-            tt::llrt::internal_::wait_for_idle(context, device_id, cores_to_wait);
-            tt::tt_metal::host_capture::end_pending(context, device_id);
-        }
-
-        local_devices.push_back(device);
+        local_devices.push_back(mesh_device_->impl().get_device(coord));
     }
 
     if (local_devices.empty()) {
@@ -346,19 +292,8 @@ void SDMeshCommandQueue::dispatch_program(
 
     // Emule note: the register/run split is bracketed by enqueue_mesh_workload around the whole
     // workload, not here per-program, so cross-chip sender/receiver programs co-run in one scheduler
-    // generation. LaunchProgram / DispatchCompiledProgramToDevice below only register (defer flag set
+    // generation. LaunchProgram / DispatchCompiledProgram below only register (defer flag set
     // by the outer begin_mesh_dispatch).
-
-    if (configure_only_) {
-        log_warning(tt::LogMetal, "DISPATCH_PROGRAM cfg_only={}", configure_only_);
-        // Configure every device and stop: no go signal, nothing runs, nothing to wait for. These
-        // cores are not registered as busy, so a later dispatch does not wait on them.
-        for (size_t i = 0; i < local_devices.size(); i++) {
-            apply_per_device_args(i);
-            tt_metal::slow_dispatch::ConfigureProgramWithoutLaunch(local_devices[i], program, kernel_config_buffer);
-        }
-        return;
-    }
 
     if (tt_metal::host_capture::enabled(context.rtoptions())) {
         // A host capture opens its window of every device between the writes that prepare the devices and the go
@@ -368,20 +303,18 @@ void SDMeshCommandQueue::dispatch_program(
         std::vector<bool> staged;
         for (size_t i = 0; i < local_devices.size(); i++) {
             apply_per_device_args(i);
-            staged.push_back(
-                tt_metal::slow_dispatch::StageCompiledProgram(local_devices[i], program, kernel_config_buffer));
+            staged.push_back(tt_metal::slow_dispatch::StageCompiledProgram(local_devices[i], program));
         }
         tt_metal::host_capture::begin_programs(context, local_devices, program);
         for (size_t i = 0; i < local_devices.size(); i++) {
             if (staged[i]) {
-                tt_metal::slow_dispatch::SendCompiledProgramGo(local_devices[i], program, kernel_config_buffer);
+                tt_metal::slow_dispatch::SendCompiledProgramGo(local_devices[i], program);
             }
         }
     } else {
         // First device: full launch (compiles, finalizes, allocates CBs, dispatches)
         apply_per_device_args(0);
-        tt_metal::slow_dispatch::LaunchProgramAsync(
-            *local_devices[0], program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+        tt_metal::slow_dispatch::LaunchProgramAsync(*local_devices[0], program, /*force_slow_dispatch=*/false);
 
         // Remaining devices: dispatch pre-compiled binary only.
         // TODO: This loop can be parallelized with a inner thread loop
@@ -389,7 +322,7 @@ void SDMeshCommandQueue::dispatch_program(
         // For 1:1 program-to-device mapping, this loop is empty.
         for (size_t i = 1; i < local_devices.size(); i++) {
             apply_per_device_args(i);
-            tt_metal::slow_dispatch::DispatchCompiledProgram(local_devices[i], program, kernel_config_buffer);
+            tt_metal::slow_dispatch::DispatchCompiledProgram(local_devices[i], program);
         }
     }
 
@@ -403,50 +336,21 @@ void SDMeshCommandQueue::dispatch_program(
             tt_metal::detail::ReadDeviceProfilerResults(device);
         }
     } else {
-        {
-            std::lock_guard<std::mutex> guard(logical_cores_mutex_);
-            for (auto* device : local_devices) {
-                if (!asynchronous_slow_dispatch_enabled_ ||
-                    !logical_cores_for_previous_workload_.contains(device->id())) {
-                    logical_cores_for_previous_workload_[device->id()] = program_cores;
-                } else {
-                    // Device had active cores before this program was launched
-                    // Merge the active cores from the previous program with the active cores from the current
-                    // program
-                    const auto& hal = mesh_device_->impl().metal_env().get_hal();
-                    auto program_cores = program.impl().logical_cores();
-                    for (uint32_t core_type_index = 0; core_type_index < hal.get_programmable_core_type_count();
-                         core_type_index++) {
-                        auto& active_cores = logical_cores_for_previous_workload_[device->id()][core_type_index];
-                        auto curr_active_cores = program_cores[core_type_index];
-                        active_cores.insert(active_cores.end(), curr_active_cores.begin(), curr_active_cores.end());
-                    }
-                }
-            }
+        std::lock_guard<std::mutex> guard(logical_cores_mutex_);
+        for (auto* device : local_devices) {
+            logical_cores_for_previous_workload_[device->id()] = program_cores;
         }
     }
 }
 
 void SDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
-    enqueue_mesh_workload_impl(mesh_workload, blocking, /*kernel_config_buffer=*/nullptr);
-}
-
-void SDMeshCommandQueue::enqueue_mesh_workload(
-    MeshWorkload& mesh_workload, const experimental::KernelConfigBufferImpl& kernel_config_buffer, bool blocking) {
-    enqueue_mesh_workload_impl(mesh_workload, blocking, &kernel_config_buffer);
-}
-
-void SDMeshCommandQueue::enqueue_mesh_workload_impl(
-    MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
         return;  // Skip workload execution for mock devices
     }
 
     auto lock = lock_api_function_();
 
-    if (!asynchronous_slow_dispatch_enabled_) {
-        wait_for_cores_idle();
-    }
+    wait_for_cores_idle();
     num_workloads_enqueued_++;
 
     auto& range_program_map = mesh_workload.get_programs();
@@ -458,7 +362,6 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
 
 #ifdef TT_METAL_USE_EMULE
     if (this->get_target_device_type() == tt::TargetDevice::Emule) {
-        TT_FATAL(kernel_config_buffer == nullptr, "A kernel config buffer is not supported on emulated devices");
         // Co-schedule every program in this workload in one fiber run so cross-chip sender/receiver
         // programs co-run in one scheduler generation and the teleport's fiber wake reaches the
         // parked receiver. Register all (deferred) sequentially (not the thread pool, to avoid a
@@ -506,7 +409,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         // Dispatch programs in parallel
         for (auto& [coord_range, program] : range_program_map) {
             // Find first local device for thread binding
-            IDevice* device = nullptr;
+            Device* device = nullptr;
             for (const auto& coord : coord_range) {
                 if (mesh_device_->impl().is_local(coord)) {
                     device = mesh_device_->impl().get_device(coord);
@@ -519,8 +422,8 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
             auto* program_ptr = &program;
             const auto* per_device = per_device_runtime_args_of(coord_range);
             launch_thread_pool_->enqueue(
-                [this, coord_range, program_ptr, blocking, per_device, kernel_config_buffer]() {
-                    dispatch_program(coord_range, *program_ptr, blocking, per_device, kernel_config_buffer);
+                [this, coord_range, program_ptr, blocking, per_device]() {
+                    dispatch_program(coord_range, *program_ptr, blocking, per_device);
                 },
                 device->id());
         }
@@ -528,8 +431,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
     } else {
         // Single device: sequential launch
         for (auto& [coord_range, program] : range_program_map) {
-            dispatch_program(
-                coord_range, program, blocking, per_device_runtime_args_of(coord_range), kernel_config_buffer);
+            dispatch_program(coord_range, program, blocking, per_device_runtime_args_of(coord_range));
         }
     }
 }
@@ -555,14 +457,12 @@ MeshEvent SDMeshCommandQueue::enqueue_record_event_to_host(
 void SDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     auto lock = lock_api_function_();
     drain_emule_run(mesh_device_, get_target_device_type(), this);
-    // Slow dispatch records no event. Without asynchronous dispatch a queue's next workload waits for its previous one,
-    // so the work the event follows has finished if the recording queue has enqueued anything since; otherwise it has
-    // finished once that queue's cores are idle. With asynchronous dispatch the queue only tracks the cores of all its
-    // outstanding workloads, so the wait also covers workloads enqueued after the event: a later workload on the
-    // recording queue must not depend on the waiter.
+    // Slow dispatch records no event. A queue's next workload waits for its previous one, so the work the event follows
+    // has finished if the recording queue has enqueued anything since; otherwise it has finished once that queue's
+    // cores are idle.
     auto& event_cq =
         dynamic_cast<SDMeshCommandQueue&>(mesh_device_->mesh_command_queue(sync_event.impl().mesh_cq_id()));
-    if (event_cq.asynchronous_slow_dispatch_enabled_ || (event_cq.num_workloads_enqueued_ == sync_event.impl().id())) {
+    if (event_cq.num_workloads_enqueued_ == sync_event.impl().id()) {
         event_cq.wait_for_cores_idle();
     }
     if (&event_cq != this) {
@@ -592,7 +492,7 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
         if (!mesh_device_->impl().is_local(target.device_coord)) {
             continue;
         }
-        IDevice* device = mesh_device_->impl().get_device(target.device_coord);
+        Device* device = mesh_device_->impl().get_device(target.device_coord);
         // target.address is the full device destination (caller pre-applies the
         // DRAM L1 NOC offset). write_core is synchronous, so `blocking` is moot.
         mesh_device_->impl().metal_env().get_cluster().write_core(
@@ -629,13 +529,5 @@ void SDMeshCommandQueue::record_begin(const MeshTraceId&, const std::shared_ptr<
 void SDMeshCommandQueue::record_end() { TT_THROW("Not supported for slow dispatch"); }
 
 void SDMeshCommandQueue::enqueue_trace(const MeshTraceId&, bool) { TT_THROW("Not supported for slow dispatch"); }
-
-void SDMeshCommandQueue::enable_asynchronous_slow_dispatch() { asynchronous_slow_dispatch_enabled_ = true; }
-
-void SDMeshCommandQueue::disable_asynchronous_slow_dispatch() {
-    auto lock = lock_api_function_();
-    wait_for_cores_idle();
-    asynchronous_slow_dispatch_enabled_ = false;
-}
 
 }  // namespace tt::tt_metal::distributed

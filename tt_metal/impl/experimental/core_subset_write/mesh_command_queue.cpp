@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp>
+#include "impl/experimental/core_subset_write/mesh_command_queue.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "distributed/mesh_command_queue_base.hpp"

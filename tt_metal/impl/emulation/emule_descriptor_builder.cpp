@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Marshaller: flatten a tt-metal Program/IDevice into the public POD. This is the ONLY
+// Marshaller: flatten a tt-metal Program/Device into the public POD. This is the ONLY
 // place that reads private tt-metal types (ProgramImpl, Kernel, CircularBufferImpl, DFB,
 // metal_SocDescriptor, HAL); the interpretation modules consume the POD alone. Reads mirror
 // silicon's extraction 1:1 so the POD carries exactly what silicon feeds. Every consumer
@@ -30,7 +30,7 @@
 #include "emule_tile_geometry.hpp"           // resolve_tile_geometry, ResolvedTileGeometry
 #include "host_sanitizers.hpp"               // emule_asan_enabled (host ASAN master switch)
 #include "jit_build/build_env_manager.hpp"   // BuildEnvManager (kernel build-env defines)
-#include "jit_build/jit_build_settings.hpp"  // NamedCTArgNamespaces, NamedRuntimeArgNamespaces
+#include "jit_build/jit_build_settings.hpp"
 #include "jit_build/genfiles.hpp"            // jit_build_genfiles_descriptors
 #include "jit_build/jit_build_options.hpp"   // JitBuildOptions
 #include <cerrno>
@@ -38,17 +38,17 @@
 #include <cstring>
 #include <fstream>
 #include <unistd.h>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>  // DataMovementConfig/ComputeConfig, DataMovementProcessor
+#include "impl/kernels/kernel_types.hpp"  // DataMovementConfig/ComputeConfig, DataMovementProcessor
 
 #include <tt-metalium/mesh/allocator.hpp>  // Allocator: device->allocator() bank queries below
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/device/device_impl.hpp"
 #include <tt-metalium/data_formats/face_geometry.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>         // is_2d_fabric_config
+#include "tt_metal/fabric/fabric.hpp"  // is_2d_fabric_config
 #include "tt_metal/fabric/control_plane.hpp"  // get_fabric_node_id_from_physical_chip_id
 
 namespace tt_emule {
@@ -96,10 +96,10 @@ ProcIdList compute_proc_ids_and_thread_count(
 
 // The kernel's chlkc_descriptors.h as a silicon build generates it (Program::compile's prep_kernel), from its DFBs.
 // prep_kernel also applies set_cb_data_fmt_and_tile; a Quasar compute kernel has no legacy CBs, so that adds nothing.
-std::string generate_chlkc_descriptors(detail::ProgramImpl& impl, IDevice& device, Kernel& kernel) {
+std::string generate_chlkc_descriptors(detail::ProgramImpl& impl, const Device& device, Kernel& kernel) {
     const auto& env = MetalContext::instance(impl.get_context_id())
                           .build_env_manager()
-                          .get_device_build_env(device.build_id())
+                          .get_device_build_env(device.id())
                           .build_env;
     JitBuildOptions options(env);
     kernel.set_build_options(options);
@@ -134,7 +134,7 @@ std::string generate_chlkc_descriptors(detail::ProgramImpl& impl, IDevice& devic
 }  // namespace
 
 // ── SocView: SoC geometry, bank maps, and the HAL/arch reads the interpretation modules need.
-SocView build_soc_view(IDevice* device, Program& program) {
+SocView build_soc_view(Device* device, Program& program) {
     auto& ctx = MetalContext::instance();
     // Fabric routing identity (mesh/chip id + ROUTING_TABLE addr) is per program-context; the rest
     // of the SoC view is program-invariant.
@@ -315,7 +315,7 @@ static void fill_core_state(Program& program, EmuleProgramDescriptor& pd) {
     }
 }
 
-EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device) {
+EmuleProgramDescriptor build_emule_descriptor(Program& program, Device* device) {
     auto& impl = program.impl();  // non-const: get_kernels/get_kernel_groups/get_program_config_sizes
     auto& metal_context = MetalContext::instance(impl.get_context_id());
     const auto& hw = metal_context.hal();
@@ -339,7 +339,7 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
     pd.config.context_id = static_cast<uint32_t>(impl.get_context_id().get());
     pd.config.asan_enabled = tt::tt_metal::emule::emule_asan_enabled();
     pd.config.build_env_defines =
-        metal_context.build_env_manager().get_device_build_env(device->build_id()).build_env.get_defines();
+        metal_context.build_env_manager().get_device_build_env(device->id()).build_env.get_defines();
 
     // Per (programmable core type, logical core) -> the kernels placed there with resolved launch
     // offsets + unique RTA; stitched into each CoreDescriptor below. pct is part of the key because a
@@ -369,26 +369,13 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
             kd.source.path = ksrc.path_;
             kd.source.inline_src = ksrc.source_;
             k.process_include_paths([&kd](const std::string& p) { kd.include_paths.push_back(p); });
-            k.process_named_ct_arg_namespaces([&kd](const NamedCTArgNamespaces& ns) {
-                for (const auto& [name, entries] : ns) {
-                    kd.named_ct_arg_namespaces[name] = entries;
-                }
-            });
-            k.process_named_runtime_args([&kd](const NamedRuntimeArgNamespaces& ns) {
-                for (const auto& [name, entries] : ns) {
-                    auto& out = kd.named_runtime_arg_namespaces[name];
-                    for (const auto& e : entries) {
-                        out.push_back(NamedRtEntry{e.field, e.index, e.length, static_cast<uint32_t>(e.dispatch)});
-                    }
-                }
-            });
             k.process_defines([&kd](const std::string& dk, const std::string& dv) { kd.defines[dk] = dv; });
             // The defines jit_build adds to every kernel build from its build state. They are the same for every
             // build state, so tt-emule gets them once and picks what it implements.
             auto build_state_recipe = [&]() {
                 return metal_context.build_env_manager()
                     .get_kernel_build_state(
-                        device->build_id(),
+                        device->id(),
                         hw.get_programmable_core_type_index(k.get_kernel_programmable_core_type()),
                         enchantum::to_underlying(k.get_kernel_processor_class()),
                         k.get_kernel_processor_type(0))
@@ -416,7 +403,7 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                 kd.elf_paths = k.elf_paths_by_processor_index(
                     *device,
                     metal_context.build_env_manager()
-                        .get_device_build_env(device->build_id())
+                        .get_device_build_env(device->id())
                         .build_env.get_out_kernel_root_path());
             }
             if (!quasar_arch_include.empty()) {

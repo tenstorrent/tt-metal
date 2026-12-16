@@ -2,57 +2,78 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// KernelSpec::compiler_options.include_paths end to end through the JIT build (mock Blackhole, compile only):
+// the paths reach gcc as -I, relative paths resolve against the CWD, unresolvable ones fail at Program
+// construction, the path list keys the kernel hash, and header edits under an include path trigger a rebuild.
+
 #include <gtest/gtest.h>
 #include <enchantum/enchantum.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
-#include <type_traits>
+#include <utility>
 #include <vector>
 
-#include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
-#include "distributed/mesh_device_impl.hpp"
-#include "impl/context/metal_context.hpp"
 #include "jit_build/build.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include "device_fixture.hpp"
+#include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
-using CompilerIncludePathsTest = UnitMeshAnyDispatchFixture;
+// Named namespace (not anonymous): gtest's generated test classes derive from the fixture with external linkage.
+class CompilerIncludePathsTest : public test_helpers::MockMeshDeviceFixture<tt::ARCH::BLACKHOLE> {
+protected:
+    static constexpr const char* kKernelName = "dm_kernel";
 
-// Verifies that DataMovementConfig::compiler_include_paths is honored by the JIT build:
-// the user-supplied directory is added as an `-I` flag, so a header placed there is
-// resolvable from the kernel source.
-TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsAreHonoredByJitBuild) {
-    namespace fs = std::filesystem;
-
-    // Stage a unique temp dir with a header that defines a sentinel macro.
-    const fs::path include_dir =
-        fs::temp_directory_path() / fs::path(
-                                        "tt_metal_compiler_include_paths_test_" +
-                                        std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
-    fs::create_directories(include_dir);
-    const fs::path header_path = include_dir / "user_header.h";
-    {
-        std::ofstream header(header_path);
-        header << "#pragma once\n#define USER_HEADER_SENTINEL 0xC0DEu\n";
+    static KernelSpec MakeKernel(std::string source, std::vector<std::filesystem::path> include_paths) {
+        KernelSpec kernel{
+            .unique_id = KernelSpecName{kKernelName},
+            .source = KernelSpec::SourceCode{std::move(source)},
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+        };
+        kernel.compiler_options.include_paths = std::move(include_paths);
+        return kernel;
     }
 
-    // Inline kernel source that only compiles if user_header.h is found via -I.
-    // Read the sentinel into L1 to give the optimizer a reason to keep it.
-    const std::string kernel_src = R"(
-#include "api/dataflow/dataflow_api.h"
+    Program MakeProgram(KernelSpec kernel) {
+        ProgramSpec spec{
+            .name = "compiler_include_paths",
+            .kernels = {std::move(kernel)},
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {KernelSpecName{kKernelName}}, .target_nodes = CoreCoord{0, 0}}},
+        };
+        return Program(*mesh_device_, spec);
+    }
+
+    // A fresh temp dir holding user_header.h, which defines USER_HEADER_SENTINEL.
+    static std::filesystem::path StageIncludeDir(const std::string& tag) {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("tt_metal_compiler_include_paths_" + tag + "_" +
+             std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+        std::filesystem::create_directories(dir);
+        WriteHeader(dir, 0xC0DE);
+        return dir;
+    }
+
+    static void WriteHeader(const std::filesystem::path& dir, uint32_t sentinel) {
+        std::ofstream header(dir / "user_header.h");
+        header << "#pragma once\n#define USER_HEADER_SENTINEL 0x" << std::hex << sentinel << "u\n";
+    }
+
+    // Only compiles if user_header.h is found via -I. The volatile L1 store keeps the constant in the binary.
+    static constexpr const char* kSentinelKernel = R"(
 #include "user_header.h"
 
 void kernel_main() {
@@ -60,208 +81,86 @@ void kernel_main() {
     *l1_ptr = USER_HEADER_SENTINEL;
 }
 )";
+};
 
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {include_dir},
-    };
-
+TEST_F(CompilerIncludePathsTest, CompilerIncludePathsAreHonoredByJitBuild) {
+    const auto include_dir = StageIncludeDir("honored");
     EXPECT_NO_THROW({
-        CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
-        program.impl().compile(&this->device());
+        Program program = MakeProgram(MakeKernel(kSentinelKernel, {include_dir}));
+        program.impl().compile(&mesh_device_->impl());
     });
-
-    fs::remove_all(include_dir);
+    std::filesystem::remove_all(include_dir);
 }
 
-// Relative paths must be resolved against the current working directory. Construct a
-// path that exists relative to CWD and pass it through, verifying that the build
-// succeeds because the resolver normalizes it against CWD.
-TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsResolveRelativeViaCwd) {
-    namespace fs = std::filesystem;
-
-    const fs::path absolute_include_dir =
-        fs::temp_directory_path() / fs::path(
-                                        "tt_metal_compiler_include_paths_relative_test_" +
-                                        std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
-    fs::create_directories(absolute_include_dir);
-    {
-        std::ofstream header(absolute_include_dir / "user_header.h");
-        header << "#pragma once\n#define USER_HEADER_SENTINEL 0xC0DEu\n";
-    }
-
-    // Express the same directory as a relative path from CWD. The resolver should
-    // normalize this against CWD and accept it.
-    const fs::path relative_include_dir = fs::relative(absolute_include_dir, fs::current_path());
+// Relative paths are resolved against the current working directory.
+TEST_F(CompilerIncludePathsTest, CompilerIncludePathsResolveRelativeViaCwd) {
+    const auto absolute_include_dir = StageIncludeDir("relative");
+    const auto relative_include_dir = std::filesystem::relative(absolute_include_dir, std::filesystem::current_path());
     ASSERT_TRUE(relative_include_dir.is_relative()) << "Test setup error: expected a relative path";
-
-    const std::string kernel_src = R"(
-#include "api/dataflow/dataflow_api.h"
-#include "user_header.h"
-
-void kernel_main() {
-    volatile uint32_t tt_l1_ptr* l1_ptr = (volatile uint32_t tt_l1_ptr*)0x100000;
-    *l1_ptr = USER_HEADER_SENTINEL;
-}
-)";
-
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {relative_include_dir},
-    };
-
     EXPECT_NO_THROW({
-        CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
-        program.impl().compile(&this->device());
+        Program program = MakeProgram(MakeKernel(kSentinelKernel, {relative_include_dir}));
+        program.impl().compile(&mesh_device_->impl());
     });
-
-    fs::remove_all(absolute_include_dir);
+    std::filesystem::remove_all(absolute_include_dir);
 }
 
-// Relative paths that don't resolve to an existing directory must fail-fast at kernel
-// construction (rather than silently degrading at compile time).
-TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsUnresolvedRelativePathThrows) {
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"this_directory_does_not_exist_anywhere_xyz123"},
-    };
-
+// A relative path that doesn't resolve to an existing directory fails fast at kernel construction
+// (rather than silently degrading at compile time).
+TEST_F(CompilerIncludePathsTest, CompilerIncludePathsUnresolvedRelativePathThrows) {
     EXPECT_THROW(
-        { CreateKernelFromString(program, "void kernel_main() {}", CoreCoord{0, 0}, config); }, std::exception);
+        MakeProgram(MakeKernel("void kernel_main() {}", {"this_directory_does_not_exist_anywhere_xyz123"})),
+        std::exception);
 }
 
-// Two kernels identical in every respect except their compiler_include_paths must
-// produce different compute_hash() values. This ensures they don't collide on the
-// same kernel-binary cache slot — different `-I` lists can resolve different headers
-// at the same `#include` line, so the resulting binaries can semantically differ.
-TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsAffectKernelHash) {
-    // Absolute paths that don't need to exist (resolver passes them through unmodified).
-    Program program_a = CreateProgram(this->device());
-    DataMovementConfig config_a{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"/tmp/compiler_include_paths_test_path_a"},
-    };
-    auto handle_a = CreateKernelFromString(program_a, "void kernel_main() {}", CoreCoord{0, 0}, config_a);
-
-    Program program_b = CreateProgram(this->device());
-    DataMovementConfig config_b{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"/tmp/compiler_include_paths_test_path_b"},
-    };
-    auto handle_b = CreateKernelFromString(program_b, "void kernel_main() {}", CoreCoord{0, 0}, config_b);
-
-    auto kernel_a = program_a.impl().get_kernel(handle_a);
-    auto kernel_b = program_b.impl().get_kernel(handle_b);
-
-    EXPECT_NE(kernel_a->compute_hash(), kernel_b->compute_hash())
-        << "Kernels with different compiler_include_paths must produce different compute_hash() values";
+// Kernels differing only in include paths must not collide on the same kernel-binary cache slot: different
+// -I lists can resolve different headers at the same #include line.
+TEST_F(CompilerIncludePathsTest, CompilerIncludePathsAffectKernelHash) {
+    // Absolute paths need not exist (the resolver passes them through unmodified).
+    Program program_a = MakeProgram(MakeKernel("void kernel_main() {}", {"/tmp/compiler_include_paths_test_path_a"}));
+    Program program_b = MakeProgram(MakeKernel("void kernel_main() {}", {"/tmp/compiler_include_paths_test_path_b"}));
+    EXPECT_NE(
+        program_a.impl().get_kernel_by_spec_name(kKernelName)->compute_hash(),
+        program_b.impl().get_kernel_by_spec_name(kKernelName)->compute_hash())
+        << "Kernels with different include paths must produce different compute_hash() values";
 }
 
-// Editing a header that's reachable via compiler_include_paths must trigger a rebuild
-// on the next compile, even though the kernel source and the include-path list are
-// unchanged. This proves the two cache layers cooperate correctly:
-//   - compute_hash() depends on the path *list*, not header contents — so the same
-//     source + same path list maps to the same kernel cache slot
-//   - the .dephash mechanism (gcc -MF) records every header gcc opened with content
-//     hashes, so editing a header invalidates the slot and triggers a rebuild
-// If either layer were broken, this test would fail in a specific, diagnostic way.
-TEST_F(CompilerIncludePathsTest, TensixHeaderEditTriggersRebuild) {
-    namespace fs = std::filesystem;
-
-    const fs::path include_dir =
-        fs::temp_directory_path() / fs::path(
-                                        "tt_metal_compiler_include_paths_rebuild_test_" +
-                                        std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
-    fs::create_directories(include_dir);
-    const fs::path header_path = include_dir / "user_header.h";
-
-    auto write_header = [&](uint32_t value) {
-        std::ofstream header(header_path);
-        header << "#pragma once\n#define USER_HEADER_SENTINEL 0x" << std::hex << value << "u\n";
-    };
-
-    auto read_file_bytes = [](const fs::path& p) {
+// Editing a header reachable via an include path must trigger a rebuild even though the kernel source and the
+// path list are unchanged: compute_hash() depends on the path list only (same cache slot), and the .dephash
+// mechanism (gcc -MF) must notice the header's content changed.
+TEST_F(CompilerIncludePathsTest, HeaderEditTriggersRebuild) {
+    const auto include_dir = StageIncludeDir("rebuild");
+    auto read_file_bytes = [](const std::filesystem::path& p) {
         std::ifstream f(p, std::ios::binary);
         return std::vector<char>{std::istreambuf_iterator<char>(f), {}};
     };
-
-    // Volatile L1 store keeps the constant materialized in the binary, so different
-    // sentinel values produce different compiled output.
-    const std::string kernel_src = R"(
-#include "api/dataflow/dataflow_api.h"
-#include "user_header.h"
-
-void kernel_main() {
-    volatile uint32_t tt_l1_ptr* l1_ptr = (volatile uint32_t tt_l1_ptr*)0x100000;
-    *l1_ptr = USER_HEADER_SENTINEL;
-}
-)";
-
-    auto compile_and_get_elf_path = [&]() -> fs::path {
-        Program program = CreateProgram(this->device());
-        DataMovementConfig config{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compiler_include_paths = {include_dir},
-        };
-        auto kernel_handle = CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
-        program.impl().compile(&this->device());
-
-        const uint32_t tensix_core_type =
-            MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
-        const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-        const int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(DataMovementProcessor::RISCV_0);
-        const JitBuildState& build_state =
-            this->device().impl().metal_context().build_env_manager().get_kernel_build_state(
-                this->device().build_id(), tensix_core_type, dm_class_idx, riscv_id);
-        const auto& kernels = program.impl().get_kernels(static_cast<uint32_t>(HalProgrammableCoreType::TENSIX));
-        const std::string full_kernel_name = kernels.at(kernel_handle)->get_full_kernel_name();
-        return build_state.get_target_out_path(full_kernel_name);
+    auto compile_and_get_elf_path = [&]() -> std::filesystem::path {
+        Program program = MakeProgram(MakeKernel(kSentinelKernel, {include_dir}));
+        program.impl().compile(&mesh_device_->impl());
+        const auto kernel = program.impl().get_kernel_by_spec_name(kKernelName);
+        auto& context = MetalContext::instance(kernel->get_context_id());
+        const uint32_t core_idx =
+            context.hal().get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
+        const uint32_t class_idx = enchantum::to_underlying(kernel->get_kernel_processor_class());
+        const JitBuildState& build_state = context.build_env_manager().get_kernel_build_state(
+            mesh_device_->build_id(), core_idx, class_idx, kernel->get_kernel_processor_type(0));
+        return build_state.get_target_out_path(kernel->get_full_kernel_name());
     };
 
-    // First compile: header has sentinel 0xC0DE.
-    write_header(0xC0DE);
-    fs::path elf_path_v1 = compile_and_get_elf_path();
-    ASSERT_TRUE(fs::exists(elf_path_v1));
-    auto bytes_v1 = read_file_bytes(elf_path_v1);
+    const auto elf_path_v1 = compile_and_get_elf_path();
+    ASSERT_TRUE(std::filesystem::exists(elf_path_v1));
+    const auto bytes_v1 = read_file_bytes(elf_path_v1);
     ASSERT_FALSE(bytes_v1.empty());
 
-    // Edit the header to use a different sentinel value.
-    write_header(0xBEEF);
-
-    // Clear the per-process dedup cache (JitBuildCache) before recompiling. That
-    // cache is keyed on compute_hash and short-circuits the build path entirely
-    // when a kernel with the same hash has already been built in this process.
-    // We want to exercise the *disk-level* dephash machinery (which detects header
-    // content changes), so we have to bypass the in-process layer first. In real
-    // workflows this isn't an issue: header edits happen between process runs,
-    // and a fresh process starts with an empty in-process cache.
+    WriteHeader(include_dir, 0xBEEF);
+    // The in-process JitBuildCache is keyed on compute_hash and would skip the build entirely; clear it so the
+    // disk-level dephash check is what decides. (Real header edits happen between processes.)
     jit_build_cache_clear();
 
-    // Second compile. Same source + same include-path list, so we map to the same
-    // cache slot — but the dephash mechanism should detect the header content change
-    // and rebuild.
-    fs::path elf_path_v2 = compile_and_get_elf_path();
-
-    EXPECT_EQ(elf_path_v1, elf_path_v2)
-        << "Same source + same include-path list should map to the same kernel cache slot";
-
-    auto bytes_v2 = read_file_bytes(elf_path_v2);
-    EXPECT_NE(bytes_v1, bytes_v2) << "Editing a header in compiler_include_paths should trigger a rebuild "
-                                     "(if this fails, the .dephash mechanism is not catching the header edit)";
-
-    fs::remove_all(include_dir);
+    const auto elf_path_v2 = compile_and_get_elf_path();
+    EXPECT_EQ(elf_path_v1, elf_path_v2) << "Same source + same include-path list should map to the same cache slot";
+    EXPECT_NE(bytes_v1, read_file_bytes(elf_path_v2))
+        << "Editing a header under an include path should trigger a rebuild (.dephash missed the edit)";
+    std::filesystem::remove_all(include_dir);
 }
 
 }  // namespace tt::tt_metal

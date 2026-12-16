@@ -5,7 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "tt_metal/fabric/builder/connection_registry.hpp"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 using namespace tt::tt_fabric;
 

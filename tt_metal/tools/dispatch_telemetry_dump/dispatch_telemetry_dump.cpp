@@ -15,7 +15,7 @@
 
 #include <fmt/core.h>
 
-#include <tt-metalium/experimental/dispatch_telemetry.hpp>
+#include "impl/dispatch/dispatch_telemetry.hpp"
 #include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 

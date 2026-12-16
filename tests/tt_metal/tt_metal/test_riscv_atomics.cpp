@@ -13,10 +13,8 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "common/device_fixture.hpp"
@@ -61,7 +59,6 @@ protected:
 
     void run_riscv_atomics_test(const std::map<std::string, std::string>& dm_defines) {
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(this->device());
         distributed::MeshCoordinate zero_coord{0, 0};
         distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
 
@@ -127,7 +124,7 @@ protected:
             .kernels = kernel_specs,
             .work_units = {main_wu},
         };
-        program = Program(this->device(), spec);
+        Program program(this->device(), spec);
         program.set_program_run_args(params);
 
         workload.add_program(device_range, std::move(program));

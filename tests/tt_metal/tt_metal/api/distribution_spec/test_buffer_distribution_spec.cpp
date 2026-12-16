@@ -15,6 +15,8 @@
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
+#include "impl/buffers/buffer_impl.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace distribution_spec_tests {
 using tt::tt_metal::BufferDistributionSpec;  // NOLINT(misc-unused-using-decls)
@@ -263,7 +265,7 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
     // Extract local single-device buffer (ie. shard_view) concepts for testing
     const tt::tt_metal::distributed::MeshCoordinate mesh_coordinate{0, 0};
     auto* const shard_view = mesh_buffer->get_device_buffer(mesh_coordinate);
-    auto* const local_device = shard_view->device();
+    auto* const local_device = mesh_device_->impl().get_device(mesh_coordinate);
     const auto host_size_in_bytes = mesh_buffer->device_local_size();
     const auto bank_base_address = mesh_buffer->address();
     const auto page_size = mesh_buffer->page_size();

@@ -4,25 +4,6 @@ if(TT_UMD_BUILD_SIMULATION)
     list(APPEND IMPL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/buffers/simulator_direct_write.cpp)
 endif()
 
-# Include helper functions and generate headers from flatbuffer schemas
-include(flatbuffers)
-
-set(FLATBUFFER_SCHEMAS
-    ${CMAKE_CURRENT_SOURCE_DIR}/flatbuffer/light_metal_binary.fbs
-    ${CMAKE_CURRENT_SOURCE_DIR}/flatbuffer/command.fbs
-    ${CMAKE_CURRENT_SOURCE_DIR}/flatbuffer/base_types.fbs
-    ${CMAKE_CURRENT_SOURCE_DIR}/flatbuffer/buffer_types.fbs
-    ${CMAKE_CURRENT_SOURCE_DIR}/flatbuffer/program_types.fbs
-)
-
-set(GENERATED_HEADERS)
-foreach(FBS_FILE ${FLATBUFFER_SCHEMAS})
-    GENERATE_FBS_HEADER(${FBS_FILE})
-    list(APPEND GENERATED_HEADERS ${FBS_GENERATED_HEADER_FILE})
-endforeach()
-
-list(APPEND IMPL_SRC ${GENERATED_HEADERS})
-
 # Generate Inspector Cap'n Proto headers and RPC server implementation
 set(INSPECTOR_RPC_CAPNP ${CMAKE_CURRENT_SOURCE_DIR}/debug/inspector/rpc.capnp)
 set(JIT_COMPILE_RPC_CAPNP ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/rpc.capnp)
@@ -74,19 +55,6 @@ if(TARGET all_generated_files)
     add_dependencies(all_generated_files capnp_generated_files)
 endif()
 
-# Generate protobuf files for KvChunkAddressTable serialization
-include(protobuf)
-GENERATE_PROTO_FILES(
-    ${CMAKE_CURRENT_SOURCE_DIR}/internal/disaggregation/protobuf/kv_chunk_address_table.proto
-    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/internal/disaggregation
-)
-list(APPEND IMPL_SRC ${PROTO_SRCS})
-
-# Serializer free-functions (export_to_protobuf_file / import_from_protobuf_file).
-# protobuf::libprotobuf is already linked below and the generated pb.h include
-# dir is already on this target, so this is the natural home for it.
-list(APPEND IMPL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/internal/disaggregation/kv_chunk_address_table_protobuf.cpp)
-
 add_library(impl OBJECT ${IMPL_SRC})
 add_library(Metalium::Metal::Impl ALIAS impl)
 
@@ -96,9 +64,7 @@ add_library(Metalium::Metal::Impl ALIAS impl)
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/reload_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/simulator_termination.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/drisc_service/drisc_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/drisc_service/seat_lock.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/drisc_service/service.cpp
     PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION
             TRUE
@@ -121,7 +87,6 @@ target_link_libraries(
         Metalium::Metal::LLRT
         capnp
         capnp-rpc
-        protobuf::libprotobuf
         ttexalens::elf
         Taskflow::Taskflow
 )
@@ -137,7 +102,6 @@ target_include_directories(
         ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_include_directories(impl SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/flatbuffers)
-target_include_directories(impl SYSTEM PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/internal/disaggregation)
 
 # Set KJ_NO_EXCEPTIONS=0 to enable exceptions in Cap'n Proto code due to a detection bug with g++-12.
 target_compile_options(impl PUBLIC -Wno-int-to-pointer-cast PRIVATE -DKJ_NO_EXCEPTIONS=0)

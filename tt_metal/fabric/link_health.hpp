@@ -14,7 +14,7 @@
 #include <hostdevcommon/fabric_common.h>
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "tt_metal/fabric/physical_node_id.hpp"
 
 namespace tt::tt_metal {

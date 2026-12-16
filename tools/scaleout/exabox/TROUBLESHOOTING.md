@@ -205,7 +205,7 @@ For detailed SSH setup instructions, see the [SSH Setup section in the README](.
 
 ### MPI Interface Validation Fails ("cannot be used for MPI communication")
 
-**Symptom**: `run_validation.sh` (or `run_fabric_tests.sh`) rejects a network interface that is clearly up:
+**Symptom**: `run_validation.sh` rejects a network interface that is clearly up:
 
 ```text
 Error: Specified MPI interface 'ens5f0np0' exists but cannot be used for MPI communication
@@ -310,7 +310,7 @@ Node: bh-glx-d01u08
 while attempting to start process rank 0.
 ```
 
-**Cause**: The `recover_*.sh` scripts run binaries directly on the host (not via Docker), so a local tt-metal build has to exist. This error means you ran from a checkout that hasn't been built. Unlike the Docker-based scripts (`run_validation.sh`, `run_fabric_tests.sh`), they don't use containers.
+**Cause**: The `recover_*.sh` scripts run binaries directly on the host (not via Docker), so a local tt-metal build has to exist. This error means you ran from a checkout that hasn't been built. Unlike the Docker-based scripts (`run_validation.sh`), they don't use containers.
 
 **Solution** (simplest first):
 

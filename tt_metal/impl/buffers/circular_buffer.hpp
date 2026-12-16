@@ -5,8 +5,7 @@
 #pragma once
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include "impl/buffers/circular_buffer_config.hpp"
 #include <cstdint>
 
 namespace tt::tt_metal {
@@ -14,22 +13,12 @@ namespace tt::tt_metal {
 class CircularBufferImpl {
 public:
     CircularBufferImpl(const CoreRangeSet& core_range_set, const CircularBufferConfig& config);
-    CircularBufferImpl(
-        const CoreRangeSet& core_ranges,
-        const CircularBufferConfig& config,
-        const experimental::GlobalCircularBuffer& global_circular_buffer);
-    CircularBufferImpl(const CBDescriptor& descriptor);
 
     CBHandle id() const { return id_; }
 
     const CoreRangeSet& core_ranges() const { return core_ranges_; }
 
     const CircularBufferConfig& config() const { return config_; }
-
-    // Keep config mutation and dispatch-cache invalidation together.
-    void set_total_size(uint32_t total_size);
-    void set_page_size(uint8_t buffer_index, uint32_t page_size);
-    void set_global_buffer(const Buffer& buffer, uint32_t total_size, uint32_t address_offset);
 
     const std::unordered_set<uint8_t>& buffer_indices() const { return config_.buffer_indices(); }
     const std::unordered_set<uint8_t>& local_buffer_indices() const { return config_.local_buffer_indices(); }
@@ -38,7 +27,6 @@ public:
     uint32_t page_size(uint32_t buffer_index) const;
 
     bool globally_allocated() const { return this->config_.dynamic_cb(); }
-    bool is_global_circular_buffer() const { return this->shadow_global_circular_buffer_ != nullptr; }
 
     uint32_t size() const { return this->config_.total_size(); }
 
@@ -68,8 +56,7 @@ public:
 
     uint64_t config_generation() const { return config_generation_; }
 
-    void set_global_circular_buffer(const experimental::GlobalCircularBuffer& global_circular_buffer);
-
+    // Remote-CB config address. Only a GlobalCircularBuffer (removed) set it, so it is always 0 now.
     DeviceAddr config_address() const;
 
 private:
@@ -90,15 +77,10 @@ private:
     uint32_t globally_allocated_address_{};
     uint64_t config_generation_ = 0;
     DeviceAddr global_circular_buffer_config_address_{};
-    const experimental::GlobalCircularBuffer* shadow_global_circular_buffer_ = nullptr;
     // add a callback to invalidate circular buffer allocation
 };
 
 // A CB bound later (globally_allocated_bound_later) whose buffer is not bound yet.
 bool cb_buffer_is_unbound(const CircularBufferConfig& config);
-
-bool cb_descriptor_is_backed(const CBDescriptor& descriptor);
-
-void validate_cb_descriptor_backing(const CBDescriptor& descriptor);
 
 }  // namespace tt::tt_metal

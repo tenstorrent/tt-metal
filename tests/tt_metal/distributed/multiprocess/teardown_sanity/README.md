@@ -9,6 +9,11 @@ A row that passes today is a **gate**: the behavior already holds and the row gu
 **strict xfail** naming what fixes it (most: the rank side, #64546): the lane stays green, and the row turns red
 (XPASS) the day the fix makes it pass, so the marker is dropped in that PR.
 
+> **Layout after the ttnn removal:** tt-run itself is `tools/tt_run/ttrun.py` (wrapper `tools/tt-run`) and its unit
+> tests are `tools/tests/tt_run/test_ttrun.py`. The tt-metal rank suite `test_teardown_sanity.py` (rows below that name
+> it) drove its ranks through the ttnn Python API and is `<removed>`: the `teardown-sanity-ttmetal` group of
+> `run_fabric_cpu_only_unit_tests.sh` reports it as skipped until its probe is ported to C++.
+
 ## How tt-run stops a job
 
 What tt-run does for every way a job ends. A stop is SIGTERM to every rank on every host through PRRTE job control

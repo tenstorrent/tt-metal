@@ -7,7 +7,7 @@
 #include <optional>
 #include <vector>
 
-#include <internal/l1_ecc_halt.hpp>
+#include "impl/debug/device_error_watch.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 

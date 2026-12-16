@@ -199,11 +199,6 @@ void Service::detach_receiver(Receiver& receiver) {
     }
 }
 
-bool Service::is_active() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return !receivers_.empty();
-}
-
 void Service::register_builtin_consumers(const tt::llrt::RunTimeOptions& rtoptions) {
     std::call_once(builtins_once_, [&] {
         auto add_sink = [&]<typename Sink>(const char* name, const std::shared_ptr<Sink>& sink) {

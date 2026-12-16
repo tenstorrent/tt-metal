@@ -11,10 +11,10 @@
 #include "tt_metal/fabric/fabric_router_builder.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 #include "hostdevcommon/fabric_common.h"
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 
 namespace tt::tt_metal {
-class IDevice;
+class Device;
 class Program;
 }  // namespace tt::tt_metal
 
@@ -40,7 +40,7 @@ class FabricBuilderContext;
 class FabricBuilder {
 public:
     FabricBuilder(
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         FabricContext& fabric_context,
         CoreType dispatch_core_type);
@@ -134,7 +134,7 @@ protected:
      */
     void compile_kernels_for_missing_directions();
 
-    tt::tt_metal::IDevice* device_;
+    tt::tt_metal::Device* device_;
     tt::tt_metal::Program& program_;
     FabricContext& fabric_context_;
     FabricBuilderContext& builder_context_;
@@ -183,7 +183,7 @@ public:
     virtual ~FabricBuildSession() = default;
 
     virtual std::unique_ptr<FabricBuilder> make_device_builder(
-        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Device* device,
         tt::tt_metal::Program& program,
         FabricContext& fabric_context,
         CoreType dispatch_core_type) const;

@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/mesh_graph.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt-metalium/discovery/cluster.hpp"

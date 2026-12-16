@@ -85,7 +85,6 @@ void ValidateScratchpadBindings(const KernelSpec& kernel);
 void ValidateScratchpadsUsed(const ValidationContext& ctx);
 
 // semaphore.cpp
-void ValidateSemaphoreSpec(const SemaphoreSpec& sem, tt::ARCH arch);
 void ValidateSemaphoreBindings(const KernelSpec& kernel, tt::ARCH arch);
 void ValidateComputeSemaphores(const ValidationContext& ctx);
 // no all-used requirement for semaphore

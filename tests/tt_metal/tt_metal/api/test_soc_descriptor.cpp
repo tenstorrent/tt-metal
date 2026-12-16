@@ -6,12 +6,11 @@
 #include <gtest/gtest.h>
 #include <cstddef>
 #include <cstdint>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <string>
 #include <unordered_set>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "device_fixture.hpp"
 #include "llrt/metal_soc_descriptor.hpp"

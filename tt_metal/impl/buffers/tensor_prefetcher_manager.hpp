@@ -23,7 +23,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
+#include "tt_metal/distributed/h2d_socket.hpp"
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 
@@ -34,7 +34,7 @@
 namespace tt::tt_metal {
 
 class DriscL1Allocation;
-class IDevice;
+class Device;
 class MeshTensor;
 class Program;
 
@@ -53,7 +53,7 @@ class MeshDevice;
 // Single-prefetcher-at-a-time invariant: start() asserts is_active() is false.
 //
 // Lifecycle:
-//   * start(config) builds one Program per IDevice in the mesh, with a DRISC
+//   * start(config) builds one Program per local Device of the mesh, with a DRISC
 //     kernel on every DRAM sender core. Allocates one H2D socket per (device,
 //     sender). Launches the programs (non-blocking — kernels park on
 //     socket_wait_for_pages) and spawns the host worker thread.
@@ -363,9 +363,9 @@ private:
     uint32_t num_senders_ = 0;
     uint32_t num_banks_ = 0;
 
-    // One program per IDevice in the mesh; programs_[d].
+    // One program per local Device of the mesh; programs_[d].
     std::vector<std::unique_ptr<Program>> programs_;
-    std::vector<IDevice*> devices_;
+    std::vector<Device*> devices_;
 
     // sockets_[d * num_senders_ + s] = socket for (device d, sender s).
     std::vector<std::unique_ptr<H2DSocket>> sockets_;

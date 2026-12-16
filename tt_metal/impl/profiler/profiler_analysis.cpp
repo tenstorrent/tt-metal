@@ -11,7 +11,6 @@
 #include <tt-logger/tt-logger.hpp>
 #include <nlohmann/json.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/profiler.hpp>
 #include "llrt/core_descriptor.hpp"
 #include "impl/profiler/tt_metal_profiler.hpp"
 #include <fstream>
@@ -28,8 +27,8 @@
 #include <llrt/tt_cluster.hpp>
 
 namespace std {
-std::size_t hash<tt::tt_metal::experimental::ProgramExecutionUID>::operator()(
-    const tt::tt_metal::experimental::ProgramExecutionUID& id) const {
+std::size_t hash<tt::tt_metal::ProgramExecutionUID>::operator()(
+    const tt::tt_metal::ProgramExecutionUID& id) const {
     std::hash<uint64_t> hasher;
     std::size_t hash_value = 0;
     constexpr std::size_t hash_combine_prime = 0x9e3779b9;
@@ -134,9 +133,9 @@ static uint64_t choose_quantized_bucket_size(uint64_t min_ns, uint64_t max_ns, u
     return std::max<uint64_t>(1, bucket_size);
 }
 
-experimental::DurationHistogram make_quantized_histogram_ns(
+DurationHistogram make_quantized_histogram_ns(
     const std::vector<uint64_t>& samples_ns, uint64_t min_ns, uint64_t max_ns, uint32_t buckets, uint64_t quantum_ns) {
-    experimental::DurationHistogram hist;
+    DurationHistogram hist;
     hist.num_buckets = buckets;
 
     if (buckets == 0) {
@@ -188,13 +187,13 @@ experimental::DurationHistogram make_quantized_histogram_ns(
 // INVALID_NUM_PROGRAM_EXECUTION_UID and INVALID_NUM must be equal to ensure proper translation between TTDeviceMarker
 // IDs and ProgramExecutionUID. INVALID_NUM cannot be used directly because ProgramExecutionUID is exposed in the public
 // API, and INVALID_NUM is declared in the Tracy submodule which should not be exposed.
-static_assert(tt::tt_metal::experimental::INVALID_NUM_PROGRAM_EXECUTION_UID == tracy::TTDeviceMarker::INVALID_NUM);
+static_assert(tt::tt_metal::INVALID_NUM_PROGRAM_EXECUTION_UID == tracy::TTDeviceMarker::INVALID_NUM);
 
-static inline const experimental::ProgramSingleAnalysisResult PROGRAM_INVALID_SINGLE_ANALYSIS_RESULT = {
+static inline const ProgramSingleAnalysisResult PROGRAM_INVALID_SINGLE_ANALYSIS_RESULT = {
     .start_timestamp = UINT64_MAX, .end_timestamp = 0, .duration = 0};
 
-bool experimental::ProgramSingleAnalysisResult::operator<(
-    const experimental::ProgramSingleAnalysisResult& other) const {
+bool ProgramSingleAnalysisResult::operator<(
+    const ProgramSingleAnalysisResult& other) const {
     if (start_timestamp != other.start_timestamp) {
         return start_timestamp < other.start_timestamp;
     }
@@ -204,22 +203,22 @@ bool experimental::ProgramSingleAnalysisResult::operator<(
     return duration < other.duration;
 }
 
-bool experimental::ProgramSingleAnalysisResult::operator==(
-    const experimental::ProgramSingleAnalysisResult& other) const {
+bool ProgramSingleAnalysisResult::operator==(
+    const ProgramSingleAnalysisResult& other) const {
     return start_timestamp == other.start_timestamp && end_timestamp == other.end_timestamp &&
            duration == other.duration;
 }
 
-bool experimental::ProgramSingleAnalysisResult::operator!=(
-    const experimental::ProgramSingleAnalysisResult& other) const {
+bool ProgramSingleAnalysisResult::operator!=(
+    const ProgramSingleAnalysisResult& other) const {
     return !(*this == other);
 }
 
-bool experimental::ProgramExecutionUID::operator==(const experimental::ProgramExecutionUID& other) const {
+bool ProgramExecutionUID::operator==(const ProgramExecutionUID& other) const {
     return runtime_id == other.runtime_id && trace_id == other.trace_id && trace_id_counter == other.trace_id_counter;
 }
 
-bool experimental::ProgramExecutionUID::operator<(const experimental::ProgramExecutionUID& other) const {
+bool ProgramExecutionUID::operator<(const ProgramExecutionUID& other) const {
     if (runtime_id != other.runtime_id) {
         return runtime_id < other.runtime_id;
     }
@@ -227,25 +226,6 @@ bool experimental::ProgramExecutionUID::operator<(const experimental::ProgramExe
         return trace_id < other.trace_id;
     }
     return trace_id_counter < other.trace_id_counter;
-}
-
-bool experimental::ProgramAnalysisData::operator==(const experimental::ProgramAnalysisData& other) const {
-    return this->program_execution_uid == other.program_execution_uid &&
-           this->program_analyses_results == other.program_analyses_results &&
-           this->core_count == other.core_count &&
-           this->num_available_cores == other.num_available_cores;
-}
-
-bool experimental::ProgramAnalysisData::operator<(const experimental::ProgramAnalysisData& other) const {
-    TT_ASSERT(this->program_analyses_results.contains("DEVICE FW DURATION [ns]"));
-    TT_ASSERT(other.program_analyses_results.contains("DEVICE FW DURATION [ns]"));
-
-    const experimental::ProgramSingleAnalysisResult& this_fw_duration_analysis =
-        this->program_analyses_results.at("DEVICE FW DURATION [ns]");
-    const ProgramSingleAnalysisResult& other_fw_duration_analysis =
-        other.program_analyses_results.at("DEVICE FW DURATION [ns]");
-
-    return this_fw_duration_analysis < other_fw_duration_analysis;
 }
 
 bool matches_start_end_risc(tracy::RiscType risc_type, const AnalysisRiscTypes& config_risc_types) {
@@ -311,7 +291,7 @@ AnalysisResults parse_duration(
     TT_FATAL(analysis_config.type == AnalysisType::PROGRAM_FIRST_TO_LAST_MARKER, "Unsupported analysis type");
 
     AnalysisResults analysis_results;
-    std::unordered_map<experimental::ProgramExecutionUID, experimental::ProgramSingleAnalysisResult>&
+    std::unordered_map<ProgramExecutionUID, ProgramSingleAnalysisResult>&
         results_per_program_execution_uid = analysis_results.results_per_program_execution_uid;
     ChipId device_id = -1;
     tracy::RiscType zone_start_risc = tracy::RiscType::NONE;
@@ -319,11 +299,11 @@ AnalysisResults parse_duration(
     for (uint32_t i = 0; i < markers.size(); ++i) {
         const auto& marker_ref = markers[i];
         const tracy::TTDeviceMarker& marker = marker_ref.get();
-        const experimental::ProgramExecutionUID program_execution_uid = {
+        const ProgramExecutionUID program_execution_uid = {
             marker.runtime_host_id, marker.trace_id, marker.trace_id_counter};
         auto [program_execution_uid_results_it, _] = results_per_program_execution_uid.try_emplace(
             program_execution_uid, PROGRAM_INVALID_SINGLE_ANALYSIS_RESULT);
-        experimental::ProgramSingleAnalysisResult& program_results = program_execution_uid_results_it->second;
+        ProgramSingleAnalysisResult& program_results = program_execution_uid_results_it->second;
 
         if (matches_start_end_config(marker, analysis_config.start_config)) {
             if (program_results == PROGRAM_INVALID_SINGLE_ANALYSIS_RESULT) {
@@ -361,23 +341,23 @@ AnalysisResults parse_duration(
     return analysis_results;
 }
 
-std::map<experimental::ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
+std::map<ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
 getMetaDataForPrograms(
     MetalContext& ctx, const std::vector<std::reference_wrapper<const tracy::TTDeviceMarker>>& markers) {
     ZoneScoped;
 
-    std::map<experimental::ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
+    std::map<ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
         program_execution_uid_to_meta_data;
 
     const Cluster& cluster = MetalEnvAccessor(ctx.get_env()).impl().get_cluster();
     const uint8_t num_hw_cqs = ctx.get_dispatch_core_manager().get_num_hw_cqs();
     const DispatchCoreConfig& dispatch_core_config = ctx.get_dispatch_core_manager().get_dispatch_core_config();
 
-    std::unordered_map<experimental::ProgramExecutionUID, std::unordered_set<CoreCoord>>
+    std::unordered_map<ProgramExecutionUID, std::unordered_set<CoreCoord>>
         fw_cores_per_program_execution_uid;
     for (const auto& marker_ref : markers) {
         const tracy::TTDeviceMarker& marker = marker_ref.get();
-        const experimental::ProgramExecutionUID program_execution_uid = {
+        const ProgramExecutionUID program_execution_uid = {
             marker.runtime_host_id, marker.trace_id, marker.trace_id_counter};
         if (!program_execution_uid_to_meta_data.contains(program_execution_uid)) {
             const umd::ClusterDescriptor* cluster_desc = cluster.get_cluster_desc();
@@ -442,7 +422,7 @@ ProgramsPerfResults generatePerfResultsForPrograms(
     const Cluster& cluster = MetalEnvAccessor(ctx.get_env()).impl().get_cluster();
 
     ProgramsPerfResults programs_perf_results;
-    std::map<experimental::ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults>&
+    std::map<ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults>&
         program_execution_uid_to_perf_results = programs_perf_results.program_execution_uid_to_perf_results;
     std::vector<AnalysisResultsConfig>& analysis_results_configs = programs_perf_results.analysis_results_configs;
 
@@ -458,7 +438,7 @@ ProgramsPerfResults generatePerfResultsForPrograms(
         i++;
     }
 
-    std::map<experimental::ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
+    std::map<ProgramExecutionUID, ProgramsPerfResults::SingleProgramPerfResults::ProgramMetaData>
         programs_meta_data = getMetaDataForPrograms(ctx, device_markers);
 
     thread_pool.wait();
@@ -470,7 +450,7 @@ ProgramsPerfResults generatePerfResultsForPrograms(
 
         for (const AnalysisResults& analysis_result : analysis_results) {
             TT_ASSERT(analysis_result.results_per_program_execution_uid.contains(program_execution_uid));
-            const experimental::ProgramSingleAnalysisResult& single_result =
+            const ProgramSingleAnalysisResult& single_result =
                 analysis_result.results_per_program_execution_uid.at(program_execution_uid);
             program_perf_results.analysis_results.push_back(single_result);
         }
@@ -500,8 +480,8 @@ void writeProgramsPerfResultsToCSV(
         std::string dm_latency_ns;
     };
 
-    std::map<experimental::ProgramExecutionUID, CsvRowData> rows_per_uid;
-    std::map<ChipId, std::vector<experimental::ProgramExecutionUID>> device_to_programs;
+    std::map<ProgramExecutionUID, CsvRowData> rows_per_uid;
+    std::map<ChipId, std::vector<ProgramExecutionUID>> device_to_programs;
     std::map<ChipId, std::vector<uint64_t>> kernel_durations_ns_by_device;
 
     const auto get_analysis_index = [&](const std::string& analysis_name) -> std::optional<size_t> {
@@ -542,7 +522,7 @@ void writeProgramsPerfResultsToCSV(
                    << std::to_string(program_perf_results.program_meta_data.num_available_worker_cores);
 
         for (size_t i = 0; i < program_perf_results.analysis_results.size(); ++i) {
-            const experimental::ProgramSingleAnalysisResult& analysis_result = program_perf_results.analysis_results[i];
+            const ProgramSingleAnalysisResult& analysis_result = program_perf_results.analysis_results[i];
             const AnalysisResultsConfig& analysis_config = programs_perf_results.analysis_results_configs[i];
             row_stream << ",";
             if (analysis_result != PROGRAM_INVALID_SINGLE_ANALYSIS_RESULT) {
@@ -728,7 +708,7 @@ void writeProgramsPerfResultsToCSV(
             avg_ns,
             max_ns);
 
-        const experimental::DurationHistogram hist =
+        const DurationHistogram hist =
             detail::make_quantized_histogram_ns(samples, min_ns, max_ns, HIST_BUCKETS);
         const std::vector<uint64_t>& edges = hist.bucket_edges_ns;
         const std::vector<uint64_t>& counts = hist.bucket_counts;

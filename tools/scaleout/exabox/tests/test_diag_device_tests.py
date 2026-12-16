@@ -36,7 +36,7 @@ from diag.device_tests import (  # noqa: E402
     TESTS,
     run_tests,
 )
-from diag.model import FAIL, PASS, SKIP, Phase  # noqa: E402
+from diag.model import FAIL, PASS, REMOVED, SKIP, Phase  # noqa: E402
 
 # gtest's output for a test that calls GTEST_SKIP(), including the summary that
 # lists the skipped test a second time.
@@ -110,6 +110,9 @@ class TestPytestResult(unittest.TestCase):
             pytest_bin.parent.mkdir(parents=True)
             pytest_bin.write_text(FAKE_PYTEST)
             pytest_bin.chmod(0o755)
+            target = tt_metal / PYTESTS["gddr_act_c3"]["target"].split("::")[0]
+            target.parent.mkdir(parents=True)
+            target.touch()
             logs = tt_metal / "logs"
             phase = Phase(name="tests")
             with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -152,6 +155,7 @@ class TestPytestEntries(unittest.TestCase):
             pytest_bin.parent.mkdir(parents=True)
             pytest_bin.write_text(FAKE_PYTEST_ENV)
             pytest_bin.chmod(0o755)
+            (tt_metal / "fake.py").touch()
             logs_dir = tt_metal / "logs"
             spec = {"target": "fake.py::test_fake", "args": [], "env": {"RETENTION_OUT_DIR": "{logs_dir}"}}
             phase = Phase(name="tests")
@@ -163,10 +167,48 @@ class TestPytestEntries(unittest.TestCase):
             self.assertEqual(check.data["env_overrides"], {"RETENTION_OUT_DIR": str(logs_dir)})
             self.assertIn(f"RETENTION_OUT_DIR={logs_dir}", (logs_dir / "fake.log").read_text())
 
-    def test_targets_exist(self):
+    def test_targets_exist_or_report_removed(self):
+        # tests/dram was removed from tt-metal: a target that is gone is a SKIP reading <removed>, never a FAIL.
         for name, spec in PYTESTS.items():
             with self.subTest(name):
-                self.assertTrue((REPO_ROOT / spec["target"].split("::")[0]).is_file(), spec["target"])
+                if (REPO_ROOT / spec["target"].split("::")[0]).is_file():
+                    continue
+                phase = Phase(name="tests")
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    run_tests(REPO_ROOT, [name], phase, dry_run=False, logs_dir=Path(tempfile.mkdtemp()))
+                (check,) = phase.checks
+                self.assertEqual(check.status, SKIP)
+                self.assertTrue(check.details.startswith(REMOVED), check.details)
+                self.assertEqual(check.data["target"], REMOVED)
+                self.assertEqual(check.data["testcases"], REMOVED)
+
+
+class TestRemovedSteps(unittest.TestCase):
+    def test_no_deployment_binary_reports_removed_and_keeps_going(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                run_tests(tt_metal, ["gddr_fast", "eth_link_up", "gddr_act_c3"], phase, False, tt_metal / "logs")
+            checks = {c.name: c for c in phase.checks}
+        self.assertEqual(list(checks), ["gddr_fast", "eth_link_up", "gddr_act_c3"])
+        for name, check in checks.items():
+            with self.subTest(name):
+                self.assertEqual(check.status, SKIP)
+                self.assertTrue(check.details.startswith(REMOVED), check.details)
+                self.assertEqual(check.data["command"], REMOVED)
+        self.assertEqual(checks["gddr_fast"].data["filter"], REMOVED)
+
+    def test_missing_didt_runner_reports_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                run_tests(tt_metal, ["didt_runner_daily"], phase, False, tt_metal / "logs")
+            (check,) = phase.checks
+        self.assertEqual(check.status, SKIP)
+        self.assertTrue(check.details.startswith(REMOVED), check.details)
+        self.assertEqual(check.data["status_json"], REMOVED)
 
 
 # Stands in for tests/didt/didt_runner.py: FAKE_RUNNER picks what it does. It prints the run dir line and writes

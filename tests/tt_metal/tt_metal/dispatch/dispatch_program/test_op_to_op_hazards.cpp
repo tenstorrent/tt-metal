@@ -19,7 +19,9 @@
 // observe the wrong pattern -> deterministic corruption (never a hang: the sole inter-op sync is the
 // op-boundary barrier; reader on NOC0 / writer on NOC1).
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <set>
 #include <string>
 #include <string_view>
@@ -27,16 +29,18 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/experimental/byte_based_tensor_transfers.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
@@ -103,14 +107,18 @@ MeshTensor alloc(distributed::MeshDevice& md, BufferType bt) {
 void dope(MeshTensor& t, uint32_t pattern) {
     std::vector<uint32_t> v(kWords, pattern);
     auto& cq = t.mutable_device().mesh_command_queue(0);
-    enqueue_write_tensor(cq, reinterpret_cast<const std::byte*>(v.data()), t);
-    distributed::Finish(cq);  // the write is non-blocking and `v` goes out of scope here
+    cq.enqueue_write_tensor(HostTensor::from_buffer(HostBuffer(std::move(v)), t.tensor_spec()), t);
+    distributed::Finish(cq);
 }
 
 std::vector<uint32_t> readback(distributed::MeshCommandQueue& cq, const MeshTensor& t) {
     std::vector<uint32_t> v(kWords);
     distributed::Finish(cq);
-    enqueue_read_tensor(cq, t, reinterpret_cast<std::byte*>(v.data()));
+    const HostTensor host = cq.enqueue_read_tensor(t, /*blocking=*/true);
+    const auto shard = host.buffer().get_shard(distributed::MeshCoordinate(0, 0));
+    TT_FATAL(shard.has_value(), "readback: no host shard at (0, 0)");
+    const auto bytes = shard->view_bytes();
+    std::memcpy(v.data(), bytes.data(), std::min<size_t>(bytes.size(), kBufBytes));
     return v;
 }
 

@@ -115,42 +115,14 @@ fresh_clean() {
   rm -rf build build_Release build_Debug || true
 }
 
-# After building, verify we import from the workspace
-verify_import_path() {
-  # Prefer the venv python if it exists so imports reflect the built workspace
-  PY_BIN="python"
-  if [ -x "./python_env/bin/python" ]; then
-    PY_BIN="./python_env/bin/python"
+# After building, verify the runtime library was produced in the workspace
+verify_build_outputs() {
+  echo "DEBUG: Looking for libtt_metal.so in build libs"
+  if ls -la ./build/lib/libtt_metal.so 2>/dev/null || ls -la ./build_Release/lib/libtt_metal.so 2>/dev/null; then
+    return 0
   fi
-
-  echo "DEBUG: Checking ttnn installation..."
-  echo "DEBUG: PYTHONPATH=$PYTHONPATH"
-  echo "DEBUG: Looking for ttnn at /work/ttnn/ttnn/__init__.py"
-  ls -la /work/ttnn/ttnn/__init__.py || echo "WARNING: ttnn __init__.py not found!"
-  echo "DEBUG: Looking for _ttnn.so"
-  find /work/ttnn/ttnn -name "_ttnn*.so" -ls || echo "WARNING: _ttnn.so not found!"
-  echo "DEBUG: Looking for built libraries in build_Release"
-  ls -la /work/build_Release/lib/_ttnn*.so || ls -la /work/build/lib/_ttnn*.so || echo "WARNING: _ttnn.so not in build libs!"
-
-  "$PY_BIN" - <<'PY'
-import sys
-print("DEBUG: Python sys.path:", sys.path)
-try:
-    import ttnn
-    print("✓ ttnn imported from:", ttnn.__file__)
-    print("DEBUG: ttnn module attributes:", dir(ttnn))
-    if hasattr(ttnn, 'get_arch_name'):
-        print("✓ Arch:", ttnn.get_arch_name())
-    else:
-        print("ERROR: get_arch_name not found in ttnn")
-        print("DEBUG: Available functions starting with 'get':", [x for x in dir(ttnn) if x.startswith('get')])
-        sys.exit(1)
-except Exception as e:
-    print(f"ERROR during ttnn import/test: {e}")
-    import traceback
-    traceback.print_exc()
-    sys.exit(1)
-PY
+  echo "ERROR: libtt_metal.so not found in build/lib or build_Release/lib"
+  return 1
 }
 
 # Check if current commit should be auto-skipped
@@ -250,9 +222,9 @@ while [[ "$found" == "false" ]]; do
     continue
   fi
 
-  echo "::group::Import sanity ($rev)"
-  if ! verify_import_path 2>&1; then
-    echo "Import path check failed; skipping this commit"
+  echo "::group::Build output sanity ($rev)"
+  if ! verify_build_outputs 2>&1; then
+    echo "Build output check failed; skipping this commit"
     git bisect skip
     echo "::endgroup::"
     continue

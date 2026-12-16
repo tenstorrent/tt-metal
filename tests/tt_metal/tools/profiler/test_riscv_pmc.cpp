@@ -9,13 +9,14 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <map>
+#include <utility>
 #include <string>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -29,29 +30,37 @@ int main() {
     bool pass = true;
     try {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
-        const CoreCoord core = {0, 0};
-        distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device);
-        const std::map<std::string, std::string> defines = {{"NOP_COUNT", std::string("\"") + NOP_COUNT + "\""}};
+        const KernelSpec::CompilerOptions::Defines defines = {{"NOP_COUNT", std::string("\"") + NOP_COUNT + "\""}};
         const char* dm_kernel = "tests/tt_metal/tools/profiler/kernels/riscv_pmc_count_dm.cpp";
-        CreateKernel(
-            program,
-            dm_kernel,
-            core,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .defines = defines});
-        CreateKernel(
-            program,
-            dm_kernel,
-            core,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .defines = defines});
-        CreateKernel(
-            program,
-            "tests/tt_metal/tools/profiler/kernels/riscv_pmc_count_compute.cpp",
-            core,
-            ComputeConfig{.defines = defines});
-        workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+        auto make_kernel = [&](const char* name, const char* source, decltype(KernelSpec::hw_config) hw) {
+            return KernelSpec{
+                .unique_id = KernelSpecName{name},
+                .source = source,
+                .num_threads = 1,
+                .compiler_options = {.defines = defines},
+                .hw_config = std::move(hw),
+            };
+        };
+        auto gen1_dm = [](DataMovementProcessor processor, NOC noc) {
+            return DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc}};
+        };
+        const ProgramSpec spec{
+            .name = "riscv_pmc",
+            .kernels =
+                {make_kernel("brisc", dm_kernel, gen1_dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default)),
+                 make_kernel("ncrisc", dm_kernel, gen1_dm(DataMovementProcessor::RISCV_1, NOC::RISCV_1_default)),
+                 make_kernel(
+                     "compute",
+                     "tests/tt_metal/tools/profiler/kernels/riscv_pmc_count_compute.cpp",
+                     ComputeHardwareConfig{})},
+            .work_units = {WorkUnitSpec{
+                .name = "riscv_pmc",
+                .kernels = {KernelSpecName{"brisc"}, KernelSpecName{"ncrisc"}, KernelSpecName{"compute"}},
+                .target_nodes = NodeCoord{0, 0},
+            }},
+        };
+        distributed::MeshWorkload workload(*mesh_device, spec);
         for (int i = 0; i < LAUNCHES; i++) {
             distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
         }

@@ -193,10 +193,8 @@ RUN for bin in \
         build/tools/scaleout/run_regen_descriptors \
         build/tools/scaleout/run_mpi_stress_test \
         build/tools/scaleout/kmd_triage \
-        build/test/tt_metal/unit_tests_deployment \
         build/test/tt_metal/unit_tests_dispatch \
-        build/test/tt_metal/tt_fabric/test_physical_discovery \
-        build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric; do \
+        build/test/tt_metal/tt_fabric/test_physical_discovery; do \
         ldd "$bin" > /tmp/ldd.txt || { echo "ERROR: ldd failed on $bin" >&2; exit 1; }; \
         if grep "not found" /tmp/ldd.txt; then echo "ERROR: $bin has unresolved libraries" >&2; exit 1; fi; \
     done \
@@ -225,7 +223,7 @@ RUN for bin in \
     && python3 tools/scaleout/exabox/health_check_test_suite/diag_runner.py --help > /dev/null \
     && python3 tests/tt_metal/tt_fabric/utils/generate_rank_bindings.py --help > /dev/null \
     && TRACY_NO_INVARIANT_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
-        python3 -c 'import ttnn, pytest_timeout, conftest, tests.didt.op_test_base, tests.dram.test_dram_act_patterns, tests.dram.test_dram_retention' \
+        python3 -c 'import ttnn, pytest_timeout, conftest, tests.didt.op_test_base' \
     && python3 -c 'import psutil, torchvision.transforms; from transformers import AutoConfig, AutoTokenizer; from transformers.cache_utils import DynamicCache' \
     && python3 -c 'import ttexalens, capnp, docopt, rich' \
     && python3 -m venv --system-site-packages /tmp/venv-smoke \

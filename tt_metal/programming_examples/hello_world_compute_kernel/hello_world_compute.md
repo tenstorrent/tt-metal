@@ -1,8 +1,9 @@
 # Basic Compute Kernel
 
-We will build a simple program in TT-Metal that will set up a void compute kernel and place it on a given device, core, and RISC-V processor. In this example, there will be nothing for the kernel to compute; the focus will be on the general setup for a compute kernel.
+We will build a simple program in TT-Metalium that places a void compute kernel on a node (Tensix core) of a
+device. There is nothing for the kernel to compute; the focus is on the general setup of a program.
 
-We'll go through this code section by section. The full example program is at [hello_world_compute_kernel.cpp](../../../tt_metal/programming_examples/hello_world_compute_kernel/hello_world_compute_kernel.cpp)
+The full example program is at [hello_world_compute_kernel.cpp](hello_world_compute_kernel.cpp).
 
 To build and execute, you may use the following commands:
 ```bash
@@ -14,45 +15,60 @@ Before running, set `TT_METAL_DPRINT_CORES=0,0` to see the kernel prints.
 
 ## Mesh setup
 
-Create a 1x1 mesh device, get the mesh command queue, construct a workload and device range, and create a program.
+Open device 0 as a 1x1 mesh and get its command queue. Everything sent to the device goes through the queue.
 
 ```cpp
-constexpr CoreCoord core = {0, 0};
-int device_id = 0;
-auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
+auto mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
-distributed::MeshWorkload workload;
-distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram(*mesh_device);
+constexpr NodeCoord node = {0, 0};
 ```
 
-## Create the compute kernel
+## Describe the program
 
-We create a simple compute kernel which prints from the three compute RISC-V cores (UNPACK, MATH, PACK).
+A `ProgramSpec` lists the kernels of the program and where they run. A `KernelSpec` names a kernel source; a
+`ComputeHardwareConfig` makes it a compute kernel, which runs on the three compute RISC-V cores of the node
+(UNPACK, MATH, PACK). A `WorkUnitSpec` places kernels on nodes.
 
 ```cpp
-KernelHandle void_compute_kernel_id = CreateKernel(
-    program,
-    "tt_metal/programming_examples/hello_world_compute_kernel/kernels/compute/void_compute_kernel.cpp",
-    core,
-    ComputeConfig{});
+KernelSpec compute_kernel{
+    .unique_id = KernelSpecName{"void_compute"},
+    .source = "tt_metal/programming_examples/hello_world_compute_kernel/kernels/compute/void_compute_kernel.cpp",
+    .hw_config = ComputeHardwareConfig{},
+};
+ProgramSpec spec{
+    .name = "hello_world_compute",
+    .kernels = {compute_kernel},
+    .work_units = {WorkUnitSpec{.name = "hello_world", .kernels = {KernelSpecName{"void_compute"}}, .target_nodes = node}},
+};
+Program program(*mesh_device, spec);  // compiles the kernel
 ```
 
 ## Launch and wait
 
-Set runtime args, enqueue the program in a mesh workload (non-blocking), print a host message, then wait for completion and close the device.
+Add the program to a mesh workload covering the whole mesh, enqueue it (non-blocking), then wait for completion
+and close the device.
 
 ```cpp
-SetRuntimeArgs(program, void_compute_kernel_id, core, {});
-workload.add_program(device_range, std::move(program));
-distributed::EnqueueMeshWorkload(cq, workload, false);
-fmt::print("Hello, Core (0, 0) on Device 0, I am sending you a compute kernel. Standby awaiting communication.\n");
-
+distributed::MeshWorkload workload;
+workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
 distributed::Finish(cq);
-printf("Thank you, Core {0, 0} on Device 0, for the completed task.\n");
 mesh_device->close();
+```
+
+## The kernel
+
+The kernel only prints, once from each compute core:
+
+```cpp
+void kernel_main() {
+    DPRINT_MATH("Hello, I am the MATH core running the compute kernel.\n");
+    DPRINT_UNPACK("Hello, I am the UNPACK core running the compute kernel.\n");
+    DPRINT_PACK("Hello, I am the PACK core running the compute kernel.\n");
+}
 ```
 
 ## Expected output
 
-With `TT_METAL_DPRINT_CORES=0,0`, the compute kernel prints from the UNPACK, MATH, and PACK cores on core `{0,0}`. The host prints the greeting and closing messages shown above.
+With `TT_METAL_DPRINT_CORES=0,0`, the compute kernel prints from the UNPACK (`TR0`), MATH (`TR1`) and PACK
+(`TR2`) cores of node `{0,0}`. The host prints a greeting and a closing message.

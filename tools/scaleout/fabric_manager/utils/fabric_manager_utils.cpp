@@ -15,9 +15,9 @@
 #include "tt_metal/impl/context/metal_context.hpp"
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "tt_metal/fabric/fabric.hpp"
 #include <enchantum/enchantum.hpp>
 #include <llrt/tt_cluster.hpp>
 

@@ -22,7 +22,7 @@ sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(SUITE_DIR / "test_infrastructure"))
 
 from diag import retest  # noqa: E402
-from diag.model import FAIL, PASS, SKIP, Check, Phase  # noqa: E402
+from diag.model import FAIL, PASS, REMOVED, SKIP, Check, Phase  # noqa: E402
 from tiers import TIERS  # noqa: E402
 from analyze_health_check_results import category_for  # noqa: E402
 from utils.report import has_actionable_failure, normalize_health_report  # noqa: E402
@@ -116,6 +116,24 @@ class TestRetest(unittest.TestCase):
         self.assertEqual(snaps, [])
         self.assertEqual([(c.name, c.status) for c in phase.checks], [("retest", SKIP)])
         self.assertIn("gddr_act_all", phase.checks[0].details)
+
+    def test_removed_tests_are_not_rerun(self):
+        first = first_run(gddr_act_all=PASS)
+        first.add(Check(name="gddr_act_c3", status=SKIP, details=f"{REMOVED} (tests/dram/... is not in this tt-metal)"))
+        phase, snaps, reset, tests = self._run(first)
+        self.assertEqual(tests.call_args.args[1], ("gddr_act_all",))
+        removed = next(c for c in phase.checks if c.name == f"gddr_act_c3{retest.RETEST_SUFFIX}")
+        self.assertEqual((removed.status, removed.details), (SKIP, f"{REMOVED} (not rerun)"))
+
+    def test_all_removed_spends_no_reset(self):
+        first = Phase(name="tests")
+        for name in ("gddr_act_c3", "gddr_act_all"):
+            first.add(Check(name=name, status=SKIP, details=f"{REMOVED} (gone)"))
+        phase, snaps, reset, tests = self._run(first)
+        reset.assert_not_called()
+        tests.assert_not_called()
+        self.assertEqual(snaps, [])
+        self.assertTrue(all(c.status == SKIP and c.details.startswith(REMOVED) for c in phase.checks))
 
     def test_skipped_when_a_retest_test_did_not_run(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS))

@@ -14,6 +14,7 @@
 #include "impl/program/dispatch.hpp"
 #include "impl/program/program_impl.hpp"
 #include "hostdev/remote_dfb_config_layout.h"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::prefetcher_pipe_test {
 
@@ -91,7 +92,7 @@ inline uint32_t sender_l1_staging_address(const experimental::PrefetcherPipe& pi
     // programs place no program-local L1. An Allocator space's ring and config
     // pages sit at the top of L1, clear of it.
     return static_cast<uint32_t>(
-        pipe.get_device()->allocator_impl()->persistent_l1().high_water_mark(pipe.sender_cores()));
+        pipe.get_device()->impl().allocator_impl()->persistent_l1().high_water_mark(pipe.sender_cores()));
 }
 
 inline void write_sender_l1_staging(

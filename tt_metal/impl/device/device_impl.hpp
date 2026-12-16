@@ -9,11 +9,10 @@
 #include <optional>
 #include <unordered_set>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include <hostdevcommon/dispatch_telemetry_types.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/dispatch/hardware_command_queue.hpp"
@@ -23,7 +22,6 @@
 #include "impl/trace/trace_buffer.hpp"
 #include <tt_stl/span.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
-#include <tt-metalium/experimental/device.hpp>
 
 namespace tt::tt_metal {
 class CqBacking;
@@ -36,12 +34,8 @@ namespace detail {
 class ProgramImpl;
 }
 
-namespace experimental {
-class DispatchContext;
-}  // namespace experimental
-
 // A physical PCIexpress Tenstorrent device
-class Device final : public IDevice {
+class Device final {
 public:
     Device() = delete;
     Device(
@@ -57,7 +51,7 @@ public:
         uint32_t completion_queue_reader_core = 0,
         std::size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE);
 
-    ~Device() override;
+    ~Device();
 
     // TODO: Add copy/move semantics
     Device(const Device& other) = delete;
@@ -69,75 +63,70 @@ public:
 
     ContextId get_context_id() const { return context_->get_context_id(); }
 
-    tt::ARCH arch() const override;
+    tt::ARCH arch() const;
 
-    ChipId id() const override { return id_; }
+    ChipId id() const { return id_; }
     // For a single device, build id is the same as device id
-    ChipId build_id() const override { return id_; }
+    ChipId build_id() const { return id_; }
 
-    uint8_t num_hw_cqs() const override { return num_hw_cqs_; }
+    uint8_t num_hw_cqs() const { return num_hw_cqs_; }
 
-    bool is_initialized() const override { return this->initialized_; }
+    bool is_initialized() const { return this->initialized_; }
 
-    int num_dram_channels() const override;
-    uint32_t l1_size_per_core() const override;
-    uint32_t dram_size_per_channel() const override;
-    int get_clock_rate_mhz() const override;
-    CoreCoord grid_size() const override;
-    CoreCoord logical_grid_size() const override;
-    CoreCoord dram_grid_size() const override;
+    int num_dram_channels() const;
+    uint32_t l1_size_per_core() const;
+    uint32_t dram_size_per_channel() const;
+    int get_clock_rate_mhz() const;
+    CoreCoord grid_size() const;
+    CoreCoord logical_grid_size() const;
+    CoreCoord dram_grid_size() const;
 
     // Given a coordinate in Virtual NOC0 Space, get the equivalent coordinate in Virtual noc_index space
-    CoreCoord virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const override;
+    CoreCoord virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const;
 
-    std::vector<CoreCoord> worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const override;
+    std::vector<CoreCoord> worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const;
     std::vector<CoreCoord> ethernet_cores_from_logical_cores(
-        const std::vector<CoreCoord>& logical_cores) const override;
-    std::vector<CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const override;
+        const std::vector<CoreCoord>& logical_cores) const;
+    std::vector<CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const;
 
-    CoreCoord virtual_core_from_logical_core(const CoreCoord& logical_coord, const CoreType& core_type) const override;
-    CoreCoord worker_core_from_logical_core(const CoreCoord& logical_core) const override;
-    CoreCoord logical_core_from_worker_core(const CoreCoord& virtual_coord) const override;
+    CoreCoord virtual_core_from_logical_core(const CoreCoord& logical_coord, const CoreType& core_type) const;
+    CoreCoord worker_core_from_logical_core(const CoreCoord& logical_core) const;
+    CoreCoord logical_core_from_worker_core(const CoreCoord& virtual_coord) const;
 
     // Ethernet API
-    CoreCoord ethernet_core_from_logical_core(const CoreCoord& logical_core) const override;
-    CoreCoord logical_core_from_ethernet_core(const CoreCoord& ethernet_core) const override;
+    CoreCoord ethernet_core_from_logical_core(const CoreCoord& logical_core) const;
+    CoreCoord logical_core_from_ethernet_core(const CoreCoord& ethernet_core) const;
     // `skip_reserved_tunnel_cores` is ignored on BH because there are no ethernet cores used for Fast Dispatch
     // tunneling
-    std::unordered_set<CoreCoord> get_active_ethernet_cores(bool skip_reserved_tunnel_cores = false) const override;
-    std::unordered_set<CoreCoord> get_inactive_ethernet_cores() const override;
+    std::unordered_set<CoreCoord> get_active_ethernet_cores(bool skip_reserved_tunnel_cores = false) const;
+    std::unordered_set<CoreCoord> get_inactive_ethernet_cores() const;
     // `skip_reserved_tunnel_cores` is ignored on BH because there are no ethernet cores used for Fast Dispatch
     // tunneling
-    bool is_active_ethernet_core(CoreCoord logical_core, bool skip_reserved_tunnel_cores = false) const override;
-    std::tuple<ChipId, CoreCoord> get_connected_ethernet_core(CoreCoord eth_core) const override;
-    std::vector<CoreCoord> get_ethernet_sockets(ChipId connected_chip_id) const override;
-    bool is_inactive_ethernet_core(CoreCoord logical_core) const override;
+    bool is_active_ethernet_core(CoreCoord logical_core, bool skip_reserved_tunnel_cores = false) const;
+    std::tuple<ChipId, CoreCoord> get_connected_ethernet_core(CoreCoord eth_core) const;
+    std::vector<CoreCoord> get_ethernet_sockets(ChipId connected_chip_id) const;
+    bool is_inactive_ethernet_core(CoreCoord logical_core) const;
 
-    CoreCoord compute_with_storage_grid_size() const override;
+    CoreCoord compute_with_storage_grid_size() const;
 
-    const std::unique_ptr<Allocator>& allocator() const override;
-    const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const override;
+    const std::unique_ptr<Allocator>& allocator() const;
+    const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const;
 
-    CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const override;
-    uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const override;
-    uint32_t dram_channel_from_virtual_core(const CoreCoord& virtual_core) const override;
+    CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const;
+    uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const;
+    uint32_t dram_channel_from_virtual_core(const CoreCoord& virtual_core) const;
 
     // Set of logical ethernet core coordinates
     // core.x represents connectivity to one other chip, i.e. cores with <x> all connect to same chip
     // core.y represents different channels along one <x>
-    const std::set<CoreCoord>& ethernet_cores() const override { return this->ethernet_cores_; }
+    const std::set<CoreCoord>& ethernet_cores() const { return this->ethernet_cores_; }
 
-    uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const override;
-    uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const override;
+    uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const;
+    uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const;
 
-    SystemMemoryManager& sysmem_manager() override;
     HostCq& host_cq(uint8_t cq_id);
     CqBacking& cq_backing();
     HWCommandQueue& command_queue(uint8_t cq_id);
-
-    // Metal trace device capture mode
-    uint32_t get_trace_buffers_size() const override { return trace_buffers_size_; }
-    void set_trace_buffers_size(uint32_t size) override { trace_buffers_size_ = size; }
 
     // Checks that the given arch is on the given pci_slot and that it's responding
     // Puts device into reset
@@ -147,7 +136,7 @@ public:
         size_t trace_region_size,
         size_t worker_l1_size,
         ttsl::Span<const std::uint32_t> l1_bank_remap = {},
-        bool minimal = false) override;
+        bool minimal = false);
     void init_command_queue_host();
     void init_command_queue_device();
 
@@ -164,24 +153,25 @@ public:
         uint8_t cq_id, const dispatch_telemetry_types::SMCDispatchCoreCoords& coords);
     void set_smc_dispatch_telemetry_slow_dispatch_enabled(bool enabled);
     // Puts device into reset
-    bool close() override;
+    bool close();
 
     // Program cache interface. Synchronize with worker threads before querying or
     // modifying this structure, since worker threads use this for compiling ops
-    void enable_program_cache() override;
-    void clear_program_cache() override;
-    void disable_and_clear_program_cache() override;
-    program_cache::detail::ProgramCache& get_program_cache() override { return program_cache_; }
-    std::size_t num_program_cache_entries() override;
+    void enable_program_cache();
+    void clear_program_cache();
+    void disable_and_clear_program_cache();
+    void set_program_cache_misses_allowed(bool allowed) { program_cache_.set_cache_misses_allowed(allowed); }
+    program_cache::detail::ProgramCache& get_program_cache() { return program_cache_; }
+    std::size_t num_program_cache_entries();
 
-    HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
-    HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;
+    HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const;
+    HalMemType get_mem_type_of_core(CoreCoord virtual_core) const;
 
-    CoreCoord virtual_program_dispatch_core(uint8_t cq_id) const override;
+    CoreCoord virtual_program_dispatch_core(uint8_t cq_id) const;
 
-    bool is_mmio_capable() const override;
+    bool is_mmio_capable() const;
     // TODO #20966: Remove these APIs
-    std::shared_ptr<distributed::MeshDevice> get_mesh_device() override;
+    std::shared_ptr<distributed::MeshDevice> get_mesh_device();
     void set_mesh_device(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
         this->mesh_device = mesh_device;
     };
@@ -194,28 +184,28 @@ public:
     void unregister_program(detail::ProgramImpl* program);
     uint64_t get_total_cb_allocated() const;
 
-    // Deprecated overrides for sub_device_manager_tracker
-    CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
-    uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
-    const std::unique_ptr<AllocatorImpl>& allocator_impl() const override;
-    const std::unique_ptr<AllocatorImpl>& allocator_impl(SubDeviceId sub_device_id) const override;
-    uint32_t num_sub_devices() const override;
-    std::optional<DeviceAddr> lowest_occupied_compute_l1_address() const override;
+    // Sub-device queries (used by sub_device_manager_tracker)
+    CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const;
+    uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const;
+    const std::unique_ptr<AllocatorImpl>& allocator_impl() const;
+    const std::unique_ptr<AllocatorImpl>& allocator_impl(SubDeviceId sub_device_id) const;
+    uint32_t num_sub_devices() const;
+    std::optional<DeviceAddr> lowest_occupied_compute_l1_address() const;
     std::optional<DeviceAddr> lowest_occupied_compute_l1_address(
-        ttsl::Span<const SubDeviceId> sub_device_ids) const override;
-    SubDeviceManagerId get_active_sub_device_manager_id() const override;
-    SubDeviceManagerId get_default_sub_device_manager_id() const override;
+        ttsl::Span<const SubDeviceId> sub_device_ids) const;
+    SubDeviceManagerId get_active_sub_device_manager_id() const;
+    SubDeviceManagerId get_default_sub_device_manager_id() const;
     SubDeviceManagerId create_sub_device_manager(
-        std::initializer_list<SubDevice> sub_devices, DeviceAddr local_l1_size) override;
+        std::initializer_list<SubDevice> sub_devices, DeviceAddr local_l1_size);
     SubDeviceManagerId create_sub_device_manager(
-        ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size) override;
-    void remove_sub_device_manager(SubDeviceManagerId sub_device_manager_id) override;
-    void load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) override;
-    void clear_loaded_sub_device_manager() override;
-    const std::vector<SubDeviceId>& get_sub_device_ids() const override;
-    const std::vector<SubDeviceId>& get_sub_device_stall_group() const override;
-    void set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids) override;
-    void reset_sub_device_stall_group() override;
+        ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size);
+    void remove_sub_device_manager(SubDeviceManagerId sub_device_manager_id);
+    void load_sub_device_manager(SubDeviceManagerId sub_device_manager_id);
+    void clear_loaded_sub_device_manager();
+    const std::vector<SubDeviceId>& get_sub_device_ids() const;
+    const std::vector<SubDeviceId>& get_sub_device_stall_group() const;
+    void set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids);
+    void reset_sub_device_stall_group();
 
 private:
     static constexpr uint32_t DEFAULT_NUM_SUB_DEVICES = 1;
@@ -278,7 +268,6 @@ private:
 
     program_cache::detail::ProgramCache program_cache_;
 
-    uint32_t trace_buffers_size_ = 0;
 
     std::unique_ptr<AllocatorImpl> default_allocator_;
 
@@ -288,15 +277,6 @@ private:
     // Program tracking for CB memory reporting
     std::unordered_set<detail::ProgramImpl*> active_programs_;
     mutable std::mutex active_programs_mutex_;
-
-    // Friend declaration for experimental API
-    friend uint32_t experimental::Device::get_worker_noc_hop_distance(
-        IDevice* device, const CoreCoord& logical_src, const CoreCoord& logical_dst, NOC noc);
-
-    friend experimental::Device::CoreAtNocHops experimental::Device::get_closest_worker_to_eth_core(
-        const IDevice& device, const CoreCoord& logical_eth_core, NOC noc);
-
-    friend class experimental::DispatchContext;
 };
 
 }  // namespace tt::tt_metal

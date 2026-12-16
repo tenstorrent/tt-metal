@@ -6,10 +6,10 @@
 #include <gtest/gtest.h>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <cstdint>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_impl.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include <llrt/tt_cluster.hpp>
 
@@ -33,6 +33,9 @@ struct CoreCoordsL1 {
 
 static_assert(sizeof(CoreCoordsL1) == 24);  // Must match kernel
 
+// Per-kernel runtime-arg budget the randomized dispatch tests stay within (the dispatcher's per-core cap).
+inline constexpr uint32_t kMaxTestRuntimeArgs = 341;
+
 inline std::vector<uint32_t> generate_arange_vector(uint32_t size_bytes, uint32_t start = 0) {
     TT_FATAL(size_bytes % sizeof(uint32_t) == 0, "Error");
     std::vector<uint32_t> src(size_bytes / sizeof(uint32_t), 0);
@@ -43,11 +46,11 @@ inline std::vector<uint32_t> generate_arange_vector(uint32_t size_bytes, uint32_
     return src;
 }
 
-inline bool does_device_have_active_eth_cores(const IDevice* device) {
+inline bool does_device_have_active_eth_cores(const Device* device) {
     return !(device->get_active_ethernet_cores(true).empty());
 }
 
-inline bool does_device_have_idle_eth_cores(const IDevice* device) {
+inline bool does_device_have_idle_eth_cores(const Device* device) {
     return !(device->get_inactive_ethernet_cores().empty());
 }
 
@@ -57,9 +60,9 @@ inline std::pair<std::vector<uint32_t>, std::vector<uint32_t>> create_runtime_ar
     const uint32_t unique_base,
     const uint32_t common_base) {
     TT_FATAL(
-        num_unique_rt_args + num_common_rt_args <= tt::tt_metal::max_runtime_args,
+        num_unique_rt_args + num_common_rt_args <= kMaxTestRuntimeArgs,
         "Number of unique runtime args and common runtime args exceeds the maximum limit of {} runtime args",
-        tt::tt_metal::max_runtime_args);
+        kMaxTestRuntimeArgs);
 
     std::vector<uint32_t> common_rt_args;
     common_rt_args.reserve(num_common_rt_args);
@@ -80,17 +83,17 @@ inline std::pair<std::vector<uint32_t>, std::vector<uint32_t>> create_runtime_ar
 // Optionally force the max size for one of the vectors.
 inline std::pair<std::vector<uint32_t>, std::vector<uint32_t>> create_runtime_args(
     const bool force_max_size = false, const uint32_t unique_base = 0, const uint32_t common_base = 100) {
-    uint32_t num_rt_args_unique = rand() % (tt::tt_metal::max_runtime_args + 1);
-    uint32_t num_rt_args_common = num_rt_args_unique < tt::tt_metal::max_runtime_args
-                                      ? rand() % (tt::tt_metal::max_runtime_args - num_rt_args_unique + 1)
+    uint32_t num_rt_args_unique = rand() % (kMaxTestRuntimeArgs + 1);
+    uint32_t num_rt_args_common = num_rt_args_unique < kMaxTestRuntimeArgs
+                                      ? rand() % (kMaxTestRuntimeArgs - num_rt_args_unique + 1)
                                       : 0;
 
     if (force_max_size) {
         if (rand() % 2) {
-            num_rt_args_unique = tt::tt_metal::max_runtime_args;
+            num_rt_args_unique = kMaxTestRuntimeArgs;
             num_rt_args_common = 0;
         } else {
-            num_rt_args_common = tt::tt_metal::max_runtime_args;
+            num_rt_args_common = kMaxTestRuntimeArgs;
             num_rt_args_unique = 0;
         }
     }

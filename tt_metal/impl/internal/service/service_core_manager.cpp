@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <internal/service/service_core_manager.hpp>
+#include "impl/internal/service/service_core_manager.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
 
 #include <algorithm>
@@ -18,7 +18,6 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include "distributed/mesh_device_impl.hpp"
 
@@ -46,7 +45,7 @@ std::pair<DeviceAddr, DeviceAddr> l1_service_range(const Hal& hal) {
 
 ServiceCoreManagerImpl::ServiceCoreManagerImpl(MetalEnvImpl& env, MetalContext& ctx) : env_(env), ctx_(ctx) {}
 
-void ServiceCoreManagerImpl::claim(IDevice* device, const std::vector<CoreCoord>& cores) {
+void ServiceCoreManagerImpl::claim(Device* device, const std::vector<CoreCoord>& cores) {
     const auto& cluster = env_.get_cluster();
     TT_FATAL(
         cluster.is_ubb_galaxy() || cluster.arch() == tt::ARCH::BLACKHOLE,
@@ -78,7 +77,7 @@ void ServiceCoreManagerImpl::claim(IDevice* device, const std::vector<CoreCoord>
     }
 }
 
-void ServiceCoreManagerImpl::release(IDevice* device, const std::vector<CoreCoord>& cores) {
+void ServiceCoreManagerImpl::release(Device* device, const std::vector<CoreCoord>& cores) {
     auto it = devices_.find(device->id());
     if (it == devices_.end()) {
         log_warning(
@@ -130,7 +129,7 @@ void ServiceCoreManagerImpl::track_capped_mesh(const std::shared_ptr<distributed
     }
 }
 
-void ServiceCoreManagerImpl::wait_done(IDevice* device, CoreCoord core) const {
+void ServiceCoreManagerImpl::wait_done(Device* device, CoreCoord core) const {
     const auto physical_core = device->virtual_core_from_logical_core(core, CoreType::WORKER);
     std::unordered_set<CoreCoord> not_done{physical_core};
     auto& context = MetalContext::instance(extract_context_id(device));
@@ -156,7 +155,7 @@ std::optional<CoreCoord> ServiceCoreManagerImpl::get_safe_compute_grid(ChipId de
     return it->second.fd_compute_grid;
 }
 
-std::vector<CoreCoord> ServiceCoreManagerImpl::get_claimable_cores(IDevice* device) const {
+std::vector<CoreCoord> ServiceCoreManagerImpl::get_claimable_cores(Device* device) const {
     TT_FATAL(
         env_.get_rtoptions().get_fast_dispatch(),
         "get_claimable_cores() requires Fast Dispatch to be active. "
@@ -210,7 +209,7 @@ bool ServiceCoreManagerImpl::is_service_core(ChipId device_id, CoreCoord core) c
     return it != devices_.end() && it->second.cores.contains(core);
 }
 
-DeviceAddr ServiceCoreManagerImpl::allocate_l1(IDevice* device, CoreCoord core, size_t size) {
+DeviceAddr ServiceCoreManagerImpl::allocate_l1(Device* device, CoreCoord core, size_t size) {
     auto dit = devices_.find(device->id());
     TT_FATAL(
         dit != devices_.end() && dit->second.cores.contains(core),
@@ -221,7 +220,7 @@ DeviceAddr ServiceCoreManagerImpl::allocate_l1(IDevice* device, CoreCoord core, 
     return *addr;
 }
 
-void ServiceCoreManagerImpl::reserve_l1_to_top(IDevice* device, CoreCoord core, DeviceAddr addr) {
+void ServiceCoreManagerImpl::reserve_l1_to_top(Device* device, CoreCoord core, DeviceAddr addr) {
     auto dit = devices_.find(device->id());
     TT_FATAL(
         dit != devices_.end() && dit->second.cores.contains(core),
@@ -255,7 +254,7 @@ void ServiceCoreManagerImpl::reserve_l1_to_top(IDevice* device, CoreCoord core, 
         core);
 }
 
-void ServiceCoreManagerImpl::deallocate_l1(IDevice* device, CoreCoord core, DeviceAddr addr) {
+void ServiceCoreManagerImpl::deallocate_l1(Device* device, CoreCoord core, DeviceAddr addr) {
     auto dit = devices_.find(device->id());
     TT_FATAL(
         dit != devices_.end() && dit->second.cores.contains(core),
@@ -264,7 +263,7 @@ void ServiceCoreManagerImpl::deallocate_l1(IDevice* device, CoreCoord core, Devi
     dit->second.cores.at(core).alloc->deallocate(addr);
 }
 
-size_t ServiceCoreManagerImpl::bytes_available(IDevice* device, CoreCoord core) const {
+size_t ServiceCoreManagerImpl::bytes_available(Device* device, CoreCoord core) const {
     auto dit = devices_.find(device->id());
     TT_FATAL(
         dit != devices_.end() && dit->second.cores.contains(core),
@@ -297,30 +296,30 @@ ServiceCoreManager::ServiceCoreManager(MetalEnvImpl& env, MetalContext& ctx) :
     pimpl_(std::make_unique<ServiceCoreManagerImpl>(env, ctx)) {}
 ServiceCoreManager::~ServiceCoreManager() = default;
 
-std::vector<CoreCoord> ServiceCoreManager::get_claimable_cores(IDevice* device) const {
+std::vector<CoreCoord> ServiceCoreManager::get_claimable_cores(Device* device) const {
     return pimpl_->get_claimable_cores(device);
 }
-void ServiceCoreManager::claim(IDevice* device, const std::vector<CoreCoord>& cores) { pimpl_->claim(device, cores); }
-void ServiceCoreManager::release(IDevice* device, const std::vector<CoreCoord>& cores) {
+void ServiceCoreManager::claim(Device* device, const std::vector<CoreCoord>& cores) { pimpl_->claim(device, cores); }
+void ServiceCoreManager::release(Device* device, const std::vector<CoreCoord>& cores) {
     pimpl_->release(device, cores);
 }
 std::unordered_set<CoreCoord> ServiceCoreManager::claimed_cores(ChipId device_id) const {
     return pimpl_->claimed_cores(device_id);
 }
-DeviceAddr ServiceCoreManager::allocate_l1(IDevice* device, CoreCoord core, size_t size) {
+DeviceAddr ServiceCoreManager::allocate_l1(Device* device, CoreCoord core, size_t size) {
     return pimpl_->allocate_l1(device, core, size);
 }
-void ServiceCoreManager::deallocate_l1(IDevice* device, CoreCoord core, DeviceAddr addr) {
+void ServiceCoreManager::deallocate_l1(Device* device, CoreCoord core, DeviceAddr addr) {
     pimpl_->deallocate_l1(device, core, addr);
 }
-size_t ServiceCoreManager::bytes_available(IDevice* device, CoreCoord core) const {
+size_t ServiceCoreManager::bytes_available(Device* device, CoreCoord core) const {
     return pimpl_->bytes_available(device, core);
 }
-void ServiceCoreManager::reserve_l1_to_top(IDevice* device, CoreCoord core, DeviceAddr addr) {
+void ServiceCoreManager::reserve_l1_to_top(Device* device, CoreCoord core, DeviceAddr addr) {
     pimpl_->reserve_l1_to_top(device, core, addr);
 }
 
-void ServiceCoreManager::wait_done(IDevice* device, CoreCoord core) const { pimpl_->wait_done(device, core); }
+void ServiceCoreManager::wait_done(Device* device, CoreCoord core) const { pimpl_->wait_done(device, core); }
 
 ServiceCoreManagerImpl& ServiceCoreManager::impl() { return *pimpl_; }
 const ServiceCoreManagerImpl& ServiceCoreManager::impl() const { return *pimpl_; }

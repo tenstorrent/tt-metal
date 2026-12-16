@@ -2,30 +2,43 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <fmt/ostream.h>
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <random>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <utility>
+#include <vector>
 
-// This example demonstrates a simple data copy from DRAM into L1(SRAM) and to another place in DRAM.
+#include <fmt/base.h>
+
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+// This example demonstrates a simple data copy from DRAM into L1 (SRAM) and to another place in DRAM.
 // The general flow is as follows:
 // 1. Initialize the device
-// 2. Create the data movement kernel (fancy word of specialized subroutines) on core {0, 0}
-//    that will perform the copy
-// 3. Create the buffer (both on DRAM And L1) and fill DRAM with data. Point the kernel to the buffers.
-// 4. Execute the kernel
-// 5. Read the data back from the buffer
+// 2. Create the input and output tensors in DRAM and fill the input with data
+// 3. Describe the program: a data movement kernel (fancy word for a specialized subroutine) on node {0, 0} that
+//    performs the copy, staging each tile in an L1 scratchpad
+// 4. Execute the program
+// 5. Read the data back from the output tensor
 // 6. Validate the data
 // 7. Clean up the device. Exit
 
 using namespace tt::tt_metal;
+
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
 #endif
+
 int main() {
     bool pass = true;
 
@@ -42,55 +55,68 @@ int main() {
         constexpr uint32_t num_tiles = 50;
         constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
         constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
-        constexpr uint32_t dram_buffer_size = tile_size_bytes * num_tiles;
 
-        // Configure mesh buffers. Use single-tile page size so transfers operate tile-by-tile.
-        distributed::DeviceLocalBufferConfig dram_config{
-            .page_size = tile_size_bytes,  // Number of bytes when round-robin between banks. Usually this is the same
-                                           // as the tile size for efficiency.
-            .buffer_type = tt::tt_metal::BufferType::DRAM};  // Type of buffer (DRAM or L1(SRAM))
-        distributed::DeviceLocalBufferConfig l1_config{
-            .page_size = tile_size_bytes, .buffer_type = tt::tt_metal::BufferType::L1};  // This time we allocate on L1
+        // Input and output tensors: 50 tiles in DRAM, in TILE layout (one tile per page), interleaved across the DRAM
+        // banks page by page.
+        const TensorSpec tensor_spec(
+            Shape{tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH * num_tiles},
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+        MeshTensor input_tensor = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
+        MeshTensor output_tensor = MeshTensor::allocate_on_device(*mesh_device, tensor_spec);
 
-        distributed::ReplicatedBufferConfig dram_buffer_config{
-            .size = dram_buffer_size};  // Size per device (replicated across mesh). Since we are operating on a unit
-                                        // mesh this is the total size.
-        distributed::ReplicatedBufferConfig l1_buffer_config{.size = tile_size_bytes};
+        // This example program will only use 1 Tensix node. So we pick {0, 0} (the most top-left node).
+        constexpr NodeCoord node = {0, 0};
 
-        // Allocate the buffers (replicated across mesh; on unit mesh ⇒ single device allocation)
-        auto l1_buffer = distributed::MeshBuffer::create(l1_buffer_config, l1_config, mesh_device.get());
-        auto input_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
-        auto output_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
+        // The data movement kernel copies data from DRAM to DRAM through a one-tile scratchpad in L1 (see
+        // `loopback_dram_copy.cpp` for the actual implementation).
+        // The tensor bindings give the kernel access to the tensors passed at run time, the scratchpad binding gives it
+        // access to its L1 staging area. The number of tiles to copy is a runtime argument: its value is set per run
+        // (ProgramRunArgs) and read in the kernel as get_arg(args::num_tiles).
+        KernelSpec copy_kernel{
+            .unique_id = KernelSpecName{"dram_copy"},
+            .source = OVERRIDE_KERNEL_PREFIX "loopback/kernels/loopback_dram_copy.cpp",
+            .scratchpad_bindings =
+                {{.scratchpad_spec_name = ScratchpadSpecName{"staging"}, .accessor_name = "staging"}},
+            .tensor_bindings =
+                {
+                    {.tensor_parameter_name = TensorParamName{"input"}, .accessor_name = "input"},
+                    {.tensor_parameter_name = TensorParamName{"output"}, .accessor_name = "output"},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+            .hw_config = CreateWriterDataMovementConfig(),  // data movement core 0 (RISCV_0) on NoC 1
+        };
 
-        // A program is a collection of kernels. Note that unlike OpenCL/CUDA where every core must run the
-        // same kernel at a given time. Metalium allows you to run different kernels on different cores
-        // simultaneously.
-        Program program = CreateProgram(*mesh_device);
+        ProgramSpec spec{
+            .name = "loopback",
+            .kernels = {copy_kernel},
+            .scratchpads = {ScratchpadSpec{
+                .unique_id = ScratchpadSpecName{"staging"}, .size_per_node = tile_size_bytes}},
+            .tensor_parameters =
+                {
+                    TensorParameter{.unique_id = TensorParamName{"input"}, .spec = tensor_spec},
+                    TensorParameter{.unique_id = TensorParamName{"output"}, .spec = tensor_spec},
+                },
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {KernelSpecName{"dram_copy"}}, .target_nodes = node}},
+        };
+        Program program(*mesh_device, spec);
 
-        // A MeshWorkload is a collection of programs that will be executed on the mesh. Each workload is
-        // local to a single device. Here we create a workload for our single-device mesh.
-        distributed::MeshWorkload workload;
-        distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
+        // Set the per-run arguments: the tensors to operate on and the kernel's runtime arguments (per node).
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {KernelRunArgs{
+            .kernel = KernelSpecName{"dram_copy"},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles}}),
+        }};
+        run_args.tensor_args = {
+            {TensorParamName{"input"}, TensorArgument{input_tensor}},
+            {TensorParamName{"output"}, TensorArgument{output_tensor}},
+        };
+        program.set_program_run_args(run_args);
 
-        // This example program will only use 1 Tensix core. So we set the core to {0, 0} (the most top-left core).
-        constexpr CoreCoord core = {0, 0};
-
-        // Create the data movement kernel. This kernel will be used to copy data from DRAM to DRAM (see the
-        // `loopback_dram_copy.cpp` file for the actual implementation). The kernel is created on the Tensix core
-        // {0, 0} and uses the default NoC.
-        std::vector<uint32_t> dram_copy_compile_time_args;
-        TensorAccessorArgs(*input_dram_buffer).append_to(dram_copy_compile_time_args);
-        TensorAccessorArgs(*output_dram_buffer).append_to(dram_copy_compile_time_args);
-        KernelHandle dram_copy_kernel_id = CreateKernel(
-            program,
-            OVERRIDE_KERNEL_PREFIX "loopback/kernels/loopback_dram_copy.cpp",
-            core,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .compile_args = dram_copy_compile_time_args});
-
-        // Initialize the input buffer with random data.
+        // Initialize the input tensor with random data.
         std::vector<bfloat16> input_vec(elements_per_tile * num_tiles);
         std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> distribution(0.0f, 100.0f);
@@ -98,41 +124,32 @@ int main() {
             val = bfloat16(distribution(rng));
         }
 
-        // Upload the data from host to the device. The final argument is set to false. This indicates to Metalium that
-        // the upload is non-blocking, an upload will be launched, but the function will return immediately, before the
-        // upload is complete. This is useful for performance reasons, as it allows the host to continue while the
-        // upload is in progress. Note that the host is responsible for ensuring that the upload is complete before the
-        // memory holding the data is freed.
-        distributed::EnqueueWriteMeshBuffer(cq, input_dram_buffer, input_vec, /*blocking=*/false);
+        // Upload the data from host to the device. The write is queued and the function returns before it completes.
+        // This is useful for performance reasons, as it allows the host to continue while the upload is in progress.
+        cq.enqueue_write_tensor(HostTensor::from_vector(input_vec, tensor_spec), input_tensor);
 
-        // Set runtime arguments for the kernel.
-        const std::vector<uint32_t> runtime_args = {
-            l1_buffer->address(), input_dram_buffer->address(), output_dram_buffer->address(), num_tiles};
-
-        SetRuntimeArgs(program, dram_copy_kernel_id, core, runtime_args);
-
-        // Add the program to the workload for the mesh.
-        workload.add_program(device_range, std::move(program));
-        // Enqueue the workload for execution on the mesh (non-blocking) and wait for completion before reading back.
+        // Add the program to a workload for the whole mesh, enqueue it (non-blocking) and wait for completion.
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
         distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
         distributed::Finish(cq);
         // NOTE: The above is equivalent to a blocking enqueue of the workload.
 
-        // Read the result back from the shard at mesh coordinate {0,0}. Use blocking=true to wait for completion.
-        // The vector is automatically resized to fit the data.
-        std::vector<bfloat16> result_vec;
-        distributed::EnqueueReadMeshBuffer(cq, result_vec, output_dram_buffer, /*blocking*/ true);
+        // Read the result back (blocking by default).
+        std::vector<bfloat16> result_vec = cq.enqueue_read_tensor(output_tensor).to_vector<bfloat16>();
 
         // Compare the result with the input. The result should be the same as the input.
-        TT_FATAL(
-            result_vec.size() == input_vec.size(),
-            "Result vector size {} does not match input vector size {}",
-            result_vec.size(),
-            input_vec.size());
-        for (int i = 0; i < input_vec.size(); i++) {
+        if (result_vec.size() != input_vec.size()) {
+            fmt::print(
+                stderr,
+                "Result vector size {} does not match input vector size {}\n",
+                result_vec.size(),
+                input_vec.size());
+            pass = false;
+        }
+        for (size_t i = 0; pass && i < input_vec.size(); i++) {
             if (input_vec[i] != result_vec[i]) {
                 pass = false;
-                break;
             }
         }
 
@@ -148,9 +165,8 @@ int main() {
 
     if (pass) {
         fmt::print("Test Passed\n");
-    } else {
-        TT_THROW("Test Failed");
+        return 0;
     }
-
-    return 0;
+    fmt::print(stderr, "Test Failed\n");
+    return 1;
 }

@@ -23,19 +23,18 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include "impl/program/legacy_host_api.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "impl/kernels/kernel_types.hpp"
 
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include "tt_metal/distributed/d2h_socket.hpp"
+#include "tt_metal/distributed/mesh_socket.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
-#include <internal/mesh_device.hpp>
+#include "tt_metal/distributed/mesh_device_internal.hpp"
 
 #include "context/metal_context.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
@@ -121,7 +120,7 @@ KernelHandle create_idle_eth_kernel(
             .named_compile_args = std::move(named_args)});
 }
 
-void compile_resident(IDevice* device, Program& program) {
+void compile_resident(Device* device, Program& program) {
     program.impl().compile(device, /*force_slow_dispatch=*/true);
     slow_dispatch::WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/true);
 }
@@ -157,7 +156,7 @@ void zero_profiler_control(tt::Cluster& cluster, uint32_t chip, const CoreCoord&
     zero_l1(cluster, chip, virt, addr, kernel_profiler::PROFILER_L1_CONTROL_BUFFER_SIZE);
 }
 
-void launch_resident(IDevice* device, Program& program) {
+void launch_resident(Device* device, Program& program) {
     compile_resident(device, program);
     slow_dispatch::LaunchProgramAsync(*device, program, /*force_slow_dispatch=*/true);
 }
@@ -169,7 +168,7 @@ std::vector<CoreCoord> sorted_yx(const std::unordered_set<CoreCoord>& cores) {
 }
 
 DevicePrograms::DeviceCtx::DeviceCtx(distributed::MeshDevice& mesh, const distributed::MeshCoordinate& coord) :
-    mesh(&mesh), coord(coord), device(internal::get_device(mesh, coord)) {}
+    mesh(&mesh), coord(coord), device(mesh.impl().get_device(coord)) {}
 DevicePrograms::DeviceCtx::~DeviceCtx() = default;
 DevicePrograms::DeviceCtx::DeviceCtx(DeviceCtx&&) noexcept = default;
 
@@ -244,7 +243,7 @@ bool DevicePrograms::boot(const std::shared_ptr<distributed::MeshDevice>& mesh_d
     const uint32_t sync_fifo_bytes = std::max(relay_fifo_bytes, kSyncMinFifoBytes);
 
     for (const auto& coord : distributed::MeshCoordinateRange(mesh_device->shape())) {
-        if (!mesh_device->is_local(coord)) {
+        if (!mesh_device->impl().is_local(coord)) {
             continue;
         }
         DeviceCtx& ctx = devices_.emplace_back(*mesh_device, coord);

@@ -6,7 +6,7 @@
 
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>  // Topology
+#include "tt_metal/fabric/fabric_edm_types.hpp"  // Topology
 
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"

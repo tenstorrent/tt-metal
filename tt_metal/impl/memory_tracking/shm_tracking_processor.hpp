@@ -36,9 +36,9 @@ public:
         uint64_t /*addr*/,
         uint64_t /*size*/,
         bool /*is_globally_allocated*/,
-        const IDevice* /*device*/) override {}
+        const distributed::MeshDevice& /*mesh_device*/) override {}
 
-    void track_deallocate_cb(const IDevice* /*device*/) override {}
+    void track_deallocate_cb(const distributed::MeshDevice& /*mesh_device*/) override {}
 
 private:
     // Global mutex to serialize all buffer tracking calls
