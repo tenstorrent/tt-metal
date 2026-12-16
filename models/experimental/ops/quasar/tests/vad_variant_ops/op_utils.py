@@ -342,9 +342,6 @@ def run_binary(
     random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
     runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
-    # An MX operand moved from DRAM to interleaved L1 goes through ttnn.copy, which refuses MX (#69695).
-    if any(is_mx_stand_in(dt) and mem == "l1" for dt, mem in ((a_dt, a_mem), (b_dt, b_mem))):
-        xfail_on_quasar("ttnn.copy (the DRAM -> L1 move) refuses MX (#69695); run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
