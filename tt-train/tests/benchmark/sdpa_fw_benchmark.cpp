@@ -49,6 +49,16 @@
 // qwen3_8_tp4_s8192 6181.7, qwen38_h6kv1d256_s16k 26565.0, gemma7b_h16d256_s8k 17535.2 (this PR 17516.1).
 // These are single-chip attention timings, not distributed training.
 //
+// One training run the cut pays in: DeepSeek-V2-Lite 16B at deepseek_16B_8chip_ep.yaml's per-chip shapes
+// (TP8: batch 2, 2 heads of qk 192 / v 128, S = 4k, 8 experts per chip, 28 blocks, recompute). Per call,
+// deepseek16b_tp8_h2d192v128_s4k takes 1415.2 us on main's build (q=64, pairs) and 787.7 us here
+// (52S/52M), 1.80x. Per step, on a QuietBox 2 (4 x p300c) with the model shrunk to the same per-chip
+// shapes on a 1x4 mesh (8 heads, 32 experts, 3 routed per token, vocab 51200, dense and shared-expert
+// widths halved), median of steps 3-10, five cooled runs alternating builds: main 1693 / 1710 / 1685 ms,
+// this PR 1647 / 1663 ms, 2.4% (about 40 ms; 28 blocks x 2 calls x 0.63 ms = 35 ms of it is the
+// forward), identical losses. The box throttles after about ten steps under load, so the runs stop at
+// ten and cool for five minutes between.
+//
 // The training run below was measured before this branch was rebased onto the chunk-only branch's merge
 // of main (a20a84e0ebc).
 //
@@ -99,6 +109,7 @@ struct Scenario {
     uint32_t head_dim;
     ttml::metal::AttentionMaskType mask_type;
     bool gate = false;
+    uint32_t value_dim = 0U;  // 0 = head_dim
 };
 
 // TinyLlama 1.1B (32/4 heads, D=64), Llama-3-8B style (32/8, D=128), then the other modes of the shared
@@ -124,6 +135,9 @@ const std::vector<Scenario> kScenarios = {
     {"llama8b_tp8_s8192_causal", 1U, 4U, 1U, 8192U, 128U, ttml::metal::AttentionMaskType::Causal},
     {"tinyllama_tp8_s4096_causal", 1U, 4U, 1U, 4096U, 64U, ttml::metal::AttentionMaskType::Causal},
     {"fewhead_2h_s2048_causal", 1U, 2U, 2U, 2048U, 64U, ttml::metal::AttentionMaskType::Causal},
+    // DeepSeek-V2-Lite 16B (deepseek_16B_8chip_ep.yaml) per chip at TP8: batch 2, 16 heads over 8 chips, MLA in
+    // naive mode (qk 128 + 64 rope, v 128), S = 4k.
+    {"deepseek16b_tp8_h2d192v128_s4k", 2U, 2U, 2U, 4096U, 192U, ttml::metal::AttentionMaskType::Causal, false, 128U},
     // 192 four-row items on 120 to 130 cores: one to two items per core, where cutting the heavy ones
     // puts the mergers on cores the whole items already fill and the scheduler must keep the uncut
     // schedule (it did not, once).
@@ -239,10 +253,13 @@ void run_scenario(
 
     const std::array<std::size_t, 4> q_shape{sc.batch, sc.q_heads, sc.seq_len, sc.head_dim};
     const std::array<std::size_t, 4> kv_shape{sc.batch, sc.kv_heads, sc.seq_len, sc.head_dim};
+    const uint32_t value_dim = sc.value_dim != 0U ? sc.value_dim : sc.head_dim;
+    const std::array<std::size_t, 4> v_shape{sc.batch, sc.kv_heads, sc.seq_len, value_dim};
+    const std::array<std::size_t, 4> gate_shape{sc.batch, sc.q_heads, sc.seq_len, value_dim};
     const uint32_t seed = benchmark_utils::seed_from_name(sc.name);
     auto query = core::from_xtensor(test_utils::make_uniform_xarray<float>(q_shape, -1.0F, 1.0F, seed), &device);
     auto key = core::from_xtensor(test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed + 1U), &device);
-    auto value = core::from_xtensor(test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed + 2U), &device);
+    auto value = core::from_xtensor(test_utils::make_uniform_xarray<float>(v_shape, -1.0F, 1.0F, seed + 2U), &device);
 
     std::optional<ttnn::Tensor> mask;
     if (sc.mask_type == metal::AttentionMaskType::Arbitrary) {
@@ -252,7 +269,7 @@ void run_scenario(
     }
     std::optional<ttnn::Tensor> gate;
     if (sc.gate) {
-        gate = core::from_xtensor(test_utils::make_uniform_xarray<float>(q_shape, -4.0F, 4.0F, seed + 3U), &device);
+        gate = core::from_xtensor(test_utils::make_uniform_xarray<float>(gate_shape, -4.0F, 4.0F, seed + 3U), &device);
     }
     auto run = [&](const metal::SDPAForwardProgramConfig& cfg) {
         return metal::sdpa_fw(query, key, value, sc.mask_type, mask, 0.0F, /*return_intermediates=*/true, gate, cfg)[0]
@@ -307,13 +324,14 @@ void run_scenario(
     }
 
     fmt::print(
-        "\n== {}: B={} Hq={} Hkv={} S={} D={} mask={} ==\n",
+        "\n== {}: B={} Hq={} Hkv={} S={} D={} Dv={} mask={} ==\n",
         sc.name,
         sc.batch,
         sc.q_heads,
         sc.kv_heads,
         sc.seq_len,
         sc.head_dim,
+        value_dim,
         sc.mask_type == metal::AttentionMaskType::Causal      ? (sc.gate ? "causal+gate" : "causal")
         : sc.mask_type == metal::AttentionMaskType::Arbitrary ? "arbitrary"
                                                               : "none");
