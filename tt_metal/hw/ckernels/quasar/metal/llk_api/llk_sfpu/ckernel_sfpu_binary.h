@@ -93,7 +93,8 @@ inline void calculate_sfpu_binary_two_row(
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
  * @tparam BINOP: selects which binary op to compute
  * @tparam ITERATIONS: number of sfpi rows to process (one call per face)
- * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB)
+ * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB). NEXTAFTER
+ *         requires it: a 16-bit Dest keeps only the high half of its fp32 step (NEXTAFTER_BF16 is that op).
  * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
  *         DIV ignores this and always rounds RNE, to match BH semantics.
  * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
@@ -116,6 +117,9 @@ inline void calculate_sfpu_binary(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
+    static_assert(
+        BINOP != BinaryOp::NEXTAFTER || is_fp32_dest_acc_en,
+        "NEXTAFTER needs a 32-bit Dest (fp32_dest_acc_en); use NEXTAFTER_BF16 on a 16-bit Dest");
     // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does
     // (no narrowing), DIV always does on a 16-bit Dest and is excluded by use_two_row_binary.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
@@ -173,18 +177,12 @@ inline void calculate_sfpu_binary(
         } else if constexpr (BINOP == BinaryOp::XLOGY) {
             // ln(in1) on the register rather than through Dest, with the log op's body. Its 32-bit Dest
             // polynomial in both Dest modes: sfpu_binary_init does not know the Dest mode, and log_init
-            // programs that polynomial's constants. Zero and denormal in1 give -inf.
-            sfpi::vFloat log_in1 = calculate_log_body<
-                false /*FAST_APPROX*/,
-                false /*HAS_BASE_SCALING*/,
-                true /*is_fp32_dest_acc_en*/>(in1, 0 /*log_base_scale_factor*/);
-            if constexpr (!is_fp32_dest_acc_en) {
-                // Narrow the log to the 16-bit Dest's bfloat16 (SFPSTORE keeps the high half) before the
-                // product, as Blackhole does. A shift pair rather than a materialised 0xFFFF0000 mask.
-                constexpr std::uint32_t kBf16DroppedBits = 16;
-                log_in1 = sfpi::as<sfpi::vFloat>(
-                    (sfpi::as<sfpi::vUInt>(log_in1) >> kBf16DroppedBits) << kBf16DroppedBits);
-            }
+            // programs that polynomial's constants. Zero and denormal in1 give -inf. The log stays fp32
+            // into the product on a 16-bit Dest too: Blackhole narrows it to bf16 only to match its old
+            // log-through-Dest path, which this log does not share, so only the store truncates here.
+            sfpi::vFloat log_in1 =
+                calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, true /*is_fp32_dest_acc_en*/>(
+                    in1, 0 /*log_base_scale_factor*/);
             result = log_in1 * in0;
             // NaN for a negative in1 and for a NaN in1, as on Blackhole. The log body already returns NaN
             // there, but it flushes a negative denormal to +0 (-inf); this guard reads in1's own sign. The
@@ -207,9 +205,10 @@ inline void calculate_sfpu_binary(
             v_endif;
             v_if(in0 < in1 && in0 < 0.0f) { step = -kUlpStep; }
             v_endif;
-            v_if(in0 > in1 && in0 > 0.0f) { step = -kUlpStep; }
+            // in1 < in0 rather than in0 > in1: the < form is the one known false for two equal infinities.
+            v_if(in1 < in0 && in0 > 0.0f) { step = -kUlpStep; }
             v_endif;
-            v_if(in0 > in1 && in0 <= 0.0f) { step = kUlpStep; }
+            v_if(in1 < in0 && in0 <= 0.0f) { step = kUlpStep; }
             v_endif;
             result = sfpi::as<sfpi::vFloat>(bits + step);
             // Zeros: neither zero reaches its neighbour by stepping its own pattern, and the answer's sign
@@ -224,11 +223,11 @@ inline void calculate_sfpu_binary(
             // Equal zeros return in1's zero: nextafter(+0, -0) is -0.
             v_if(mag_a == 0.0f && mag_b == 0.0f) { result = in1; }
             v_endif;
-            // A NaN operand propagates; classified on the integer pattern (exponent all ones, non-zero
-            // mantissa), last so it wins over the direction and zero arms.
-            v_if((bits & kAbsMask) > kInfBits) { result = nan; }
+            // A NaN operand propagates; classified on the magnitude's integer pattern (exponent all ones,
+            // non-zero mantissa), last so it wins over the direction and zero arms.
+            v_if(sfpi::as<sfpi::vInt>(mag_a) > kInfBits) { result = nan; }
             v_endif;
-            v_if((sfpi::as<sfpi::vInt>(in1) & kAbsMask) > kInfBits) { result = nan; }
+            v_if(sfpi::as<sfpi::vInt>(mag_b) > kInfBits) { result = nan; }
             v_endif;
         }
 
