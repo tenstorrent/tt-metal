@@ -222,3 +222,21 @@ Device jobs: 2 of the 4 planned (135 s + 263 s) on yyz2-c21u08; my folder there 
   Why not here: my kit ran on yyz2-c21u08's ErosMax staging, removed at 04:45 PST; a blx04 kit, its A/B,
   the landing and the waits between them need about $20 of the $28 left, and B is larger than that.
 - Hand-off: result.json `done`, `no_push` (the code reached ltx-rt through my own `ttp push`).
+
+# Task 1962: the request's start noise on a host thread beside the prompt encode (cut G)
+
+State 05:25 PST 12-16 (run 7878).
+- Code + CPU test: f3703d11dd08 on this branch; the same commit on the land branch `ttp/t1962-land` (from origin/ltx-rt
+  30858a50f7c5) is **4e23ad954c4d** (worktree tt-project/worktrees/t1962-land). Build key of the land head:
+  91b739f8f40b (built; the head changes only models/). This branch's own head has key eead2da1685c, no build: use the land head.
+- Base proof: the new test against origin/ltx-rt's pipeline file: "2 failed, 192 deselected", `assert [False] == [True]`.
+  Head: 439 passed, 2 skipped over test_lowres_steps, test_decode_order, test_conditioning, test_policy, test_prompt_reuse.
+- Kit (tt-project/t1962/, staged in /home/smarton/fasth3/data/t1962/job/): drive1962.py (A/B in one process: arm `main`
+  = the draw and the low-res cut in line on the main thread through an executor stand-in, arm `thread` = the tree),
+  run1962.sh (job body, tree /home/smarton/fasth3/data/t1962/tree-4e23ad954c4d, T1962_TREE picks another),
+  env1962.yaml, blx04-submit.sh (template copy + reason), chain1962.sh (`bash chain1962.sh <name> <label>:<tries>`).
+  Rows: /home/smarton/fasth3/data/t1962/out/<label>-<try>/rows.jsonl; table: `python3 tt-project/t1962/fasth3_ab.py table <rows.jsonl>`.
+- Next: send the one blx04 job (`ttp detach t1962-g1 --idle-ok "waits on the blx04 broker" -- bash
+  /home/smarton/fasth3/data/t1962/job/chain1962.sh g1 g1:3`), judge (pass line 0.05 s a clip, byte-identical pairs),
+  then `ttp checks --target origin/ltx-rt` on the land head, ponytail lane, `ttp push --detach`, landed note, gap row,
+  note to sulphur, result.json.
