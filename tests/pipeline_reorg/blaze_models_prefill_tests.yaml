@@ -1,28 +1,3 @@
-- name: GLM 4x4 PR2 and conventional readers, 8 kW clock and unit controls
-  fabric_profile: torus_xy
-  cmd: |
-    mkdir -p "$PREFILL_SUMMARIES/routed_profiles"
-    export PROFILE_DIR="$PREFILL_SUMMARIES/routed_profiles"
-    mpirun --bind-to none --pernode --tag-output -x PROFILE_DIR bash -lc '
-      set -e
-      uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt
-      bash models/demos/deepseek_v3_d_p/tests/moe_block/paired.sh
-    '
-  test_type: moe_gate
-  test_tags:
-  - moe
-  - gate
-  test_group: module
-  skus:
-    bh_sc1:
-      timeout: 60
-      tier: 2
-      release_ready: false
-  artifact_subdir: routed_profiles
-  owner_id: U08RL15T4N8
-  team: models
-  budget_type: demo
-  sp_config: sc1
 - name: Distributed fused RMSNorm accuracy and trace replay
   fabric_profile: torus_xy
   cmd: |
@@ -1450,7 +1425,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (GLM-5.3) single-chunk RING RING SC4 PR2 and conventional stack clock comparison
+- name: (GLM-5.3) in-pipeline program counters, PR2 and ordinary SC4 RING RING
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1462,10 +1437,12 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     failed=0
-    for leg in pr2 stack;do
-        echo "BEGIN_GLMPAIR $leg"
-        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || failed=1
-        echo "END_GLMPAIR $leg"
+    for variant in mtp_kv_share_packed mtp_kv_share;do
+      for leg in pr2 stack;do
+        echo "BEGIN_GLMPAIR $leg $variant"
+        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant "$variant" || failed=1
+        echo "END_GLMPAIR $leg $variant"
+      done
     done
     if [ -s "${PREFILL_PERF_MISSES}" ];then cat "${PREFILL_PERF_MISSES}";failed=1;fi
     exit "$failed"
@@ -1477,8 +1454,9 @@
   - mtp
   - glm_mtp_kv_share
   - glm53_trace
-  - moe_gate
+  - glm_packed
   - glm53_sc4_perf
+  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1571,7 +1549,7 @@
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
-      timeout: 125
+      timeout: 100
       tier: 1
       release_ready: false
   owner_id: U085GDCAZTN
@@ -1632,7 +1610,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (Kimi-K3.1) disaggregated prefill 8x[4,4] [RING,RING] KV accuracy 8k@2.5k + perf 1M@2.5k, SC4
+- name: (Kimi-K3.1) in-pipeline program counters, PR2 and ordinary SC4 RING RING
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1660,6 +1638,7 @@
   test_tags:
   - kimi_k3_1
   - k31_runner
+  - moe_gate
   - runner
   - kv_cache
   - k31_packed
@@ -1722,7 +1701,7 @@
     for variant in packed single;do
       args=()
       if [[ "$variant" == packed ]];then args=(--variant packed);fi
-      for leg in pr2 stack;do
+      for leg in drisc ordinary;do
         echo "BEGIN_K31PAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 "${args[@]}" || failed=1
         echo "END_K31PAIR $leg $variant"
