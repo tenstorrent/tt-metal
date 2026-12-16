@@ -306,6 +306,7 @@ class Magi2Pipeline:
                     self.timings["preview_first_step_s"] = time.time() - t0
                 logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
             model.release_trace()
+            ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
         model.release_run_buffers()
         release_pool(self.layout.ccl_manager)
         self.timings["preview_denoise_s"] = time.time() - t0
@@ -370,6 +371,7 @@ class Magi2Pipeline:
                 if i == 0:
                     self.timings["refiner_first_step_s"] = time.time() - t0
                 logger.info(f"refiner step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
         release_pool(self.layout.ccl_manager)
         self.timings["refiner_denoise_s"] = time.time() - t0
         self.timings["refiner_s_per_step"] = self.timings["refiner_denoise_s"] / steps
