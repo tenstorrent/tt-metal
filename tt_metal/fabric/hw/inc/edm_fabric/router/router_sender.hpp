@@ -264,15 +264,15 @@ struct SenderChannelState {
     [[no_unique_address]] Present<SenderChannel<CH>::worker, uint32_t, 0> connection_state =
         present<SenderChannel<CH>::worker, 0>(tt::tt_fabric::connection_interface::unused_connection_value);
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
-    // packets split off to the aux router (is_inter_domain_split): credited when they leave, apart from completions
-    [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
+    // Worker credits outside the session's link counters: earlier sessions, DRAIN drops and split packets.
+    [[no_unique_address]] Present<is_inter_domain_router && SenderChannel<CH>::worker, uint32_t, 3> credit_offset{};
 };
 
-// Slots credited for split packets so far (0 where nothing splits).
+// Added to the session's returned count for the worker's absolute 32-bit credit count. Zero on other channels.
 template <size_t CH>
-FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
-    if constexpr (is_inter_domain_split) {
-        return state.split;
+FORCE_INLINE uint32_t credit_offset_of(const SenderChannelState<CH>& state) {
+    if constexpr (is_inter_domain_router && SenderChannel<CH>::worker) {
+        return state.credit_offset;
     } else {
         return 0;
     }
@@ -387,11 +387,6 @@ struct WorkerChannel {
     static constexpr uint32_t read_counter_addr = SenderChannelInterfaces::read_counter_addr(CH);
     static constexpr uint8_t credit_cmd_buf = CommandBuffers::worker_credits[CH];
 
-    // An inter-domain router's slots credited between its sessions: the packets it dropped in DRAIN and, at each link
-    // reset, the slots a session sent that its completions had not credited. A session's counters start at 0 but the
-    // worker's credit count is absolute, so every credit adds them.
-    static inline uint32_t credited_between_sessions = 0;
-
     static FORCE_INLINE bool connected(const SenderChannelState<CH>& state) {
         return state.connection_state != tt::tt_fabric::connection_interface::unused_connection_value;
     }
@@ -402,20 +397,18 @@ struct WorkerChannel {
         if (semaphore != state.connection_state) {
             const uint32_t returned =
                 (SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed) +
-                split_of(state);
+                credit_offset_of(state);
             state.connection_state = connection_event(semaphore, state.connection_state, returned);
             return true;
         }
         return false;
     }
 
-    // `returned` slots in all, with `credited_between_sessions`: into the read counter and, while a worker is
-    // connected, from there into the worker's L1.
+    // `returned` slots in all: into the read counter and, while a worker is connected, from there into the worker's L1.
     // With presets the command is all preset (preset_credit): the credit waits for the buffer and sends it.
     __attribute__((noinline)) static void credit(uint32_t returned, bool worker_connected) {
         constexpr uint32_t source = read_counter_addr;
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(source) =
-            returned + (is_inter_domain_router ? credited_between_sessions : 0);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(source) = returned;
         if (worker_connected) {
             if constexpr (CommandBuffers::presets) {
                 noc_wwrite_with_state<
@@ -478,8 +471,7 @@ private:
     // returned so far sent. Its own function, so the pass calls one function per channel.
     __attribute__((noinline)) static uint32_t connection_event(
         uint32_t semaphore, uint32_t expected, uint32_t returned) {
-        const uint32_t state = open_or_close_worker_connection(
-            interface(), semaphore, expected, returned + (is_inter_domain_router ? credited_between_sessions : 0));
+        const uint32_t state = open_or_close_worker_connection(interface(), semaphore, expected, returned);
         if (expected == tt::tt_fabric::connection_interface::unused_connection_value &&
             state != tt::tt_fabric::connection_interface::unused_connection_value) {
             preset_credit();
@@ -659,7 +651,7 @@ FORCE_INLINE bool send(
 template <size_t CH>
 FORCE_INLINE void credit_slots(const SenderChannelState<CH>& state, uint32_t n, uint32_t returned) {
     if constexpr (SenderChannel<CH>::worker) {
-        WorkerChannel<CH>::credit(returned + split_of(state), WorkerChannel<CH>::connected(state));
+        WorkerChannel<CH>::credit(returned + credit_offset_of(state), WorkerChannel<CH>::connected(state));
     } else {
         ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, n);
     }
@@ -699,20 +691,24 @@ __attribute__((noinline)) Split split_relay(uint32_t slot) {
 // path its VC takes.
 template <size_t CH>
 FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
-    if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
+    if constexpr (is_inter_domain_router && SenderChannel<CH>::worker && SenderChannel<CH>::vc != 2) {
+        const uint32_t slot = state.progress.next_slot_addr;
+        const Split split = split_relay(slot);
+        if (split == Split::RELAYED) {
+            state.progress.next_slot_addr = slot == SenderChannel<CH>::last_slot_addr
+                                                ? SenderChannel<CH>::first_slot_addr
+                                                : slot + channel_buffer_size;
+            increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+            ++state.credit_offset;
+            credit_slots<CH>(
+                state,
+                1,
+                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+        }
+        return split != Split::NO;
+    } else {
         return false;
     }
-    const uint32_t slot = state.progress.next_slot_addr;
-    const Split split = split_relay(slot);
-    if (split == Split::RELAYED) {
-        state.progress.next_slot_addr =
-            slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
-        increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
-        state.split = state.split + 1;
-        credit_slots<CH>(
-            state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
-    }
-    return split != Split::NO;
 }
 
 // The loop-local VC's worker channel, on the loop's copy of its state (visited every pass): send if it has a packet and

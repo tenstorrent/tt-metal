@@ -128,12 +128,12 @@ __attribute__((noinline, cold)) void drop_worker_packets() {
         state.progress,
         0);
     if (n != 0) {
-        WorkerChannel<CH>::credited_between_sessions += n;
+        state.credit_offset += n;
         const bool connected = WorkerChannel<CH>::connected(state);
         if (connected) {
             WorkerChannel<CH>::preset_credit();  // the base firmware may have used the command buffer
         }
-        WorkerChannel<CH>::credit(0, connected);
+        WorkerChannel<CH>::credit(state.credit_offset, connected);
     }
     WorkerChannel<CH>::check_connection(
         state, *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(WorkerChannel<CH>::connection_semaphore_addr));
@@ -150,7 +150,7 @@ FORCE_INLINE void drop_sender_packets() {
                 SenderChannel<CH>::last_slot_addr,
                 carried_forwarding.template get<CH>().progress,
                 ForwardingChannel<CH>::upstream_free_slots_addr());
-        } else if constexpr (((SenderChannels::worker_channels >> CH) & 1u) != 0) {
+        } else if constexpr (is_inter_domain_router && ((SenderChannels::worker_channels >> CH) & 1u) != 0) {
             drop_worker_packets<CH>();
         }
     });
@@ -370,18 +370,15 @@ __attribute__((noinline, cold)) void return_worker_slots() {
     auto& state = carried_workers.template get<CH>();
     auto& progress = state.progress;
     const uint32_t returned = SenderChannel<CH>::first_level_ack ? progress.first_level_acked : progress.completed;
-    WorkerChannel<CH>::credited_between_sessions += progress.sent + split_of(state);
+    state.credit_offset += progress.sent;
     if (progress.sent != returned) {
         const bool connected = WorkerChannel<CH>::connected(state);
         if (connected) {
             WorkerChannel<CH>::preset_credit();  // the base firmware may have used the command buffer
         }
-        WorkerChannel<CH>::credit(0, connected);
+        WorkerChannel<CH>::credit(state.credit_offset, connected);
     }
     progress.sent = progress.completed = progress.first_level_acked = 0;
-    if constexpr (is_inter_domain_split) {
-        state.split = 0;
-    }
 }
 
 // The link's end for the sender channels: the peer-fed counters zeroed, and every channel's slots sent and not
@@ -394,7 +391,7 @@ __attribute__((noinline, cold)) void reset_link() {
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
             auto& state = carried_forwarding.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
-        } else if constexpr (((SenderChannels::worker_channels >> CH) & 1u) != 0) {
+        } else if constexpr (is_inter_domain_router && ((SenderChannels::worker_channels >> CH) & 1u) != 0) {
             return_worker_slots<CH>();
         }
     });
