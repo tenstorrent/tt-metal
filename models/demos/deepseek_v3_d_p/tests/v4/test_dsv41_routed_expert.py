@@ -35,7 +35,10 @@ def test_routed_clamps_and_weighting(device) -> None:
     routes = torch.tensor([[1.0], [0.333984375], [0.0]])
     actual = _run(device, x, routes, w1, w2, w3, 10.0)
     # The positive gate saturates, the negative gate stays below -10.
-    torch.testing.assert_close(actual[:, :2], routes * torch.tensor([100.0, -100.0]), atol=0.25, rtol=0)
+    saturated = (routes * torch.tensor([100.0, -100.0])).bfloat16().float()
+    torch.testing.assert_close(actual[:, :2], saturated, atol=0, rtol=0)
+    # A symmetric gate clamp would produce SiLU(-10) * 10 = -0.00454 instead of -0.000018.
+    print("negative gate", actual[:, 2])
     assert actual[:, 2].abs().max() < 0.001
     # BF16 rounds the two weighted channels to 3.34375 and 10. Weighting after
     # w2 would give zero because the unweighted channels cancel exactly.
@@ -58,8 +61,10 @@ def test_routed_checkpoint(device) -> None:
     h = F.silu(F.linear(x, w1).clamp_max(limit)) * F.linear(x, w3).clamp(-limit, limit)
     expected = F.linear(routes * h, w2)
     actual = _run(device, x, routes, w1, w2, w3, limit)
+    # Blackhole c8d025e895c device.j2UB9A, s56320_c5120 chunk_10, 33 selected rows.
+    # Worst per-row PCC 0.999986, NRMSE 0.005863 and relative Linf 0.02816.
     result = measure_accuracy(
-        expected, actual, name="routed", pcc_threshold=0.999, nrmse_threshold=0.03, linf_threshold=0.2, slice_dim=0
+        expected, actual, name="routed", pcc_threshold=0.99995, nrmse_threshold=0.01, linf_threshold=0.05, slice_dim=0
     )
     print(result)
     assert result.ok, result.failures
