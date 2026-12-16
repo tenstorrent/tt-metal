@@ -10,8 +10,10 @@ import threading
 
 from ttml.distributed_checkpointing._coordinator import Group
 
+__all__ = ["FakeTransport", "run_ranks"]
 
-class _Fake:
+
+class FakeTransport:
     """An in-process transport: ``size`` threads share a barrier for allgathers and queues for point-to-point."""
 
     def __init__(self, size: int) -> None:
@@ -58,8 +60,8 @@ class _Fake:
         return T()
 
 
-def _run_ranks(size: int, body):
-    fake = _Fake(size)
+def run_ranks(size: int, body):
+    fake = FakeTransport(size)
     results, errors = {}, {}
 
     def run(rank: int) -> None:

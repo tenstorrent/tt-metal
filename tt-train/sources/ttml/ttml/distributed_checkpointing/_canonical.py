@@ -81,7 +81,7 @@ from ._topology import Chunk, chunk_boxes
 
 _BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
 _BF16_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
-_F16_FINITE_BLOCK = 1024 * 1024  # 1M elements (2 MiB uint16 mask temporary)
+_CHUNK_BLOCK_ELEMS = 1024 * 1024  # 1M elements (bounded temporary for F16 scan & non-contiguous CRC)
 _FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
@@ -166,10 +166,13 @@ def _group_for_ranks(ranks: Sequence[int] | None, *, wrap_errors: bool = True) -
     so callers can enforce whole-mesh ownership before any FSDP reshard or device write.
     """
     base = current_group()
+    if broken := getattr(base.transport, "broken", None):
+        raise CheckpointFatalError(
+            f"rank {base.rank}: an exchange between the ranks already failed in this process ({broken}); "
+            "no further exchange is attempted"
+        )
     if ranks is None:
         return base, None
-    if getattr(base.transport, "broken", None):
-        raise CheckpointFatalError(base.transport.broken)
     try:
         members = _validate_ranks(ranks, base.rank, base.size)
         if len(members) == 1:
@@ -480,7 +483,6 @@ def _iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarr
         for idx in range(dim):
             yield from _iter_bounded_chunks(arr[prefix + (slice(idx, idx + 1),)], block_elems)
         return
-    yield arr
 
 
 def _has_nonfinite_f16(arr: np.ndarray) -> bool:
@@ -494,11 +496,11 @@ def _has_nonfinite_f16(arr: np.ndarray) -> bool:
     mask = np.uint16(0x7C00)
     if raw.flags.c_contiguous or raw.flags.f_contiguous:
         flat = raw.ravel(order="K")
-        for s in range(0, raw.size, _F16_FINITE_BLOCK):
-            if np.any((flat[s : s + _F16_FINITE_BLOCK] & mask) == mask):
+        for s in range(0, raw.size, _CHUNK_BLOCK_ELEMS):
+            if np.any((flat[s : s + _CHUNK_BLOCK_ELEMS] & mask) == mask):
                 return True
         return False
-    for chunk in _iter_bounded_chunks(raw, _F16_FINITE_BLOCK):
+    for chunk in _iter_bounded_chunks(raw, _CHUNK_BLOCK_ELEMS):
         if np.any((chunk & mask) == mask):
             return True
     return False
@@ -584,11 +586,15 @@ def _check_canonical_shape_compat(
     canonical_shape: tuple[int, ...],
     *,
     allow_row_padding: bool = False,
-) -> None:
-    """Validate *shape* against *canonical_shape* without inspecting or copying array data."""
+) -> bool:
+    """Validate *shape* against *canonical_shape* without inspecting or copying array data.
+
+    Returns ``False`` when *shape* reshapes directly into *canonical_shape* (omitted leading unit dims or 3-D stacked
+    interior unit dims), and ``True`` when trailing rows must be zero-padded up to *canonical_shape*.
+    """
     ndim = len(shape)
     if ndim <= len(canonical_shape) and (1,) * (len(canonical_shape) - ndim) + shape == canonical_shape:
-        return
+        return False
     if (
         ndim == 3
         and len(canonical_shape) >= 3
@@ -596,11 +602,11 @@ def _check_canonical_shape_compat(
         and all(d == 1 for d in canonical_shape[1:-2])
         and shape[1:] == canonical_shape[-2:]
     ):
-        return
+        return False
     if allow_row_padding and len(canonical_shape) >= 2 and all(d == 1 for d in canonical_shape[:-2]):
         if 2 <= ndim <= len(canonical_shape) and all(d == 1 for d in shape[:-2]):
-            if shape[-2] < canonical_shape[-2] and shape[-1] == canonical_shape[-1]:
-                return
+            if 0 < shape[-2] < canonical_shape[-2] and shape[-1] == canonical_shape[-1]:
+                return True
     raise ShapeMismatchError(f"{name}: a {list(shape)} array for a canonical {list(canonical_shape)}")
 
 
@@ -611,20 +617,13 @@ def _reshape_canonical_array(
     *,
     allow_row_padding: bool = False,
     dtype: Any = None,
+    needs_pad: bool | None = None,
 ) -> np.ndarray:
     """Validate *arr* against *canonical_shape* (supporting omitted leading unit dims, 3-D stacked interior unit dims,
     and optional zero row-padding) and return an array of exact shape *canonical_shape* (and *dtype* when given)."""
-    _check_canonical_shape_compat(name, arr.shape, canonical_shape, allow_row_padding=allow_row_padding)
-    if arr.ndim <= len(canonical_shape) and (1,) * (len(canonical_shape) - arr.ndim) + arr.shape == canonical_shape:
-        typed = arr.astype(dtype, copy=False) if dtype is not None else arr
-        return typed.reshape(canonical_shape)
-    if (
-        arr.ndim == 3
-        and len(canonical_shape) >= 3
-        and arr.shape[0] == canonical_shape[0]
-        and all(d == 1 for d in canonical_shape[1:-2])
-        and arr.shape[1:] == canonical_shape[-2:]
-    ):
+    if needs_pad is None:
+        needs_pad = _check_canonical_shape_compat(name, arr.shape, canonical_shape, allow_row_padding=allow_row_padding)
+    if not needs_pad:
         typed = arr.astype(dtype, copy=False) if dtype is not None else arr
         return typed.reshape(canonical_shape)
     # Preallocate the padded target directly so dtype conversion + zero-padding allocate one target-sized buffer.
@@ -641,7 +640,7 @@ def _array_bytes_crc(arr: np.ndarray, crc: int = 0) -> int:
         return crc
     if arr.flags.c_contiguous:
         return zlib.crc32(arr.reshape(-1).view(np.uint8), crc)
-    for chunk in _iter_bounded_chunks(arr, _F16_FINITE_BLOCK):
+    for chunk in _iter_bounded_chunks(arr, _CHUNK_BLOCK_ELEMS):
         crc = zlib.crc32(np.ascontiguousarray(chunk).reshape(-1).view(np.uint8), crc)
     return crc
 
@@ -653,9 +652,16 @@ def _update_array_crc(crc: int, name: str, arr: np.ndarray) -> int:
     return _array_bytes_crc(arr, crc)
 
 
-def _run_phase(group, name: str, fn: Callable[[], Any], note: Callable[[], str | None] | None = None) -> Any:
-    """Coordinate *fn* across ranks under ``tt-run`` while preserving single-process exception types."""
-    return fn() if group.size == 1 else group.phase(name, fn, note=note)
+def _run_phase(
+    group,
+    name: str,
+    fn: Callable[[], Any],
+    note: Callable[[], str | None] | None = None,
+    *,
+    preserve_single_errors: bool = True,
+) -> Any:
+    """Coordinate *fn* across ranks under ``tt-run``; optionally preserve single-process exception types at size 1."""
+    return fn() if (preserve_single_errors and group.size == 1) else group.phase(name, fn, note=note)
 
 
 def _place_canonical_entries(
@@ -727,10 +733,7 @@ def _place_canonical_entries(
                 wording=partial_wording,
             )
 
-    if preserve_single_errors:
-        _run_phase(group, phase_name, place, note=placed_note)
-    else:
-        group.phase(phase_name, place, note=placed_note)
+    _run_phase(group, phase_name, place, note=placed_note, preserve_single_errors=preserve_single_errors)
     return placed
 
 
@@ -838,7 +841,6 @@ def _assign_canonical_stream(
     *,
     roles: Iterable[str] | None,
     wording: AssignWording | None,
-    op_name: str | None,
     ranks: Sequence[int] | None,
     preserve_single_errors: bool,
     prevalidated: bool,
@@ -853,24 +855,15 @@ def _assign_canonical_stream(
         resolved_group, resolved_subset = _group_for_ranks(ranks, wrap_errors=not preserve_single_errors)
     else:
         resolved_group, resolved_subset = group, subset_members
-    run_phase = _run_phase if preserve_single_errors else lambda g, name, fn, note=None: g.phase(name, fn, note=note)
-    initial_op = (
-        wording.op
-        if isinstance(wording, AssignWording)
-        else (op_name if isinstance(op_name, str) and op_name.strip() else "assign_canonical")
-    )
+    initial_op = wording.op if isinstance(wording, AssignWording) else "assign_canonical"
 
     with ExitStack() as stack:
 
         def prepare_and_check():
-            if wording is not None and op_name is not None:
-                raise ValueError("pass either op_name or wording, not both")
             if wording is not None:
                 if not isinstance(wording, AssignWording):
                     raise TypeError(f"wording must be an AssignWording or None, got {type(wording).__name__}")
                 resolved_wording = wording
-            elif op_name is not None:
-                resolved_wording = AssignWording(op=op_name)
             else:
                 resolved_wording = _DEFAULT_ASSIGN_WORDING
             allowed_roles = _validate_model_roles(roles)
@@ -880,8 +873,11 @@ def _assign_canonical_stream(
             agree_hash = state_hash(plan.agreement.state) if plan.agreement is not None else None
             return resolved_wording, allowed_roles, plan, agree_hash
 
-        resolved_wording, allowed_roles, plan, agree_hash = run_phase(
-            resolved_group, prepare_phase_name or f"preparing {initial_op}", prepare_and_check
+        resolved_wording, allowed_roles, plan, agree_hash = _run_phase(
+            resolved_group,
+            prepare_phase_name or f"preparing {initial_op}",
+            prepare_and_check,
+            preserve_single_errors=preserve_single_errors,
         )
         val_phase = validate_phase_name or f"validating the model for {resolved_wording.op}"
         plc_phase = place_phase_name or f"placing weights for {resolved_wording.op}"
@@ -951,8 +947,8 @@ def _assign_canonical_stream(
             )
             return fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes
 
-        fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes = run_phase(
-            resolved_group, val_phase, collect_and_validate
+        fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes = _run_phase(
+            resolved_group, val_phase, collect_and_validate, preserve_single_errors=preserve_single_errors
         )
 
         if resolved_group.size > 1:
@@ -986,7 +982,12 @@ def _assign_canonical_stream(
             raise ValueError(f"allow_row_padding names parameters the model does not have: {unknown_pad}")
 
         if plan.validate_model is not None:
-            run_phase(resolved_group, val_phase, lambda: plan.validate_model(infos))
+            _run_phase(
+                resolved_group,
+                val_phase,
+                lambda: plan.validate_model(infos),
+                preserve_single_errors=preserve_single_errors,
+            )
 
         declared_targets = frozenset(plan.target_names)
         seen_placed: set[str] = set()
@@ -1023,10 +1024,10 @@ def _assign_canonical_stream(
             info = lt.info
             arr = np.asarray(raw_array)
             pad = primary in pad_primaries
-            _check_canonical_shape_compat(primary, arr.shape, info.canonical_shape, allow_row_padding=pad)
+            needs_pad = _check_canonical_shape_compat(primary, arr.shape, info.canonical_shape, allow_row_padding=pad)
             _check_assign_dtype(primary, arr, info.dtype, op_name=resolved_wording.op)
             return _reshape_canonical_array(
-                primary, arr, info.canonical_shape, allow_row_padding=pad, dtype=LOGICAL_DTYPES[info.dtype]
+                primary, arr, info.canonical_shape, dtype=LOGICAL_DTYPES[info.dtype], needs_pad=needs_pad
             )
 
         def check_complete(placed_names: list[str]) -> None:
@@ -1060,7 +1061,6 @@ def assign_canonical_stream(
     prepare: Callable[[ExitStack], CanonicalAssignPlan],
     *,
     roles: Iterable[str] | None = ("param",),
-    op_name: str | None = None,
     wording: AssignWording | None = None,
     ranks: Sequence[int] | None = None,
 ) -> tuple[str, ...]:
@@ -1069,23 +1069,23 @@ def assign_canonical_stream(
 
     *prepare* receives an :class:`ExitStack` (closed on return or error) and runs **before** any FSDP reshard so
     format-level validation (file existence, headers, shapes, tied weights) leaves the live model untouched on failure.
-    ``roles`` selects which model tensor roles are matched (``"param"``, ``"buffer"``, or ``None`` for both). Pass at
-    most one of *op_name* or *wording* to customize user-facing phase names and partial-failure advice.
+    ``roles`` selects which model tensor roles are matched (``"param"``, ``"buffer"``, or ``None`` for both). Pass
+    *wording* (:class:`AssignWording`) to customize user-facing phase names and partial-failure advice.
 
     Collective under ``tt-run``: every rank in the context must call ``assign_canonical_stream`` unless *ranks* scopes
     the call (e.g. ``ranks=[0]`` when only rank 0 owns a whole mesh). When running with more than one rank, streamed
     tensor contents are verified across ranks via a running CRC32 after placement, and any non-``CheckpointError``
     exception raised in *prepare*, *validate_model*, or placement (such as ``TypeError``, ``ValueError``,
     ``FileNotFoundError``, ``RuntimeError``, or ``OSError``) is wrapped in ``CheckpointError`` on every rank (preserving
-    the original exception as ``__cause__`` on failing ranks); on a single process (or single-rank ``ranks=[r]``), those
-    exceptions propagate directly.
+    the original exception as ``__cause__`` on failing ranks). On a single process (or single-rank ``ranks=[r]``),
+    exceptions raised before any parameter is placed propagate directly, while failures after at least one parameter has
+    been placed wrap into ``CheckpointError`` to carry partial-update advice.
     """
     return _assign_canonical_stream(
         model,
         prepare,
         roles=roles,
         wording=wording,
-        op_name=op_name,
         ranks=ranks,
         preserve_single_errors=True,
         prevalidated=False,
@@ -1160,7 +1160,6 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence
         prepare,
         roles=("param",),
         wording=_DEFAULT_ASSIGN_WORDING,
-        op_name=None,
         ranks=None,
         preserve_single_errors=False,
         prevalidated=True,

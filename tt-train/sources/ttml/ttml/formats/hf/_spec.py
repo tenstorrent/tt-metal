@@ -68,21 +68,11 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
 _NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
-def _validate_param_name_collection(names: Any, *, source: str) -> tuple[str, ...]:
-    """Validate *names* as a non-mapping iterable of non-empty ``str`` parameter names."""
-    if isinstance(names, _NON_SEQ_ITERABLES):
-        raise TypeError(f"{source} must be an iterable of parameter names, not {type(names).__name__}")
-    return validate_str_iterable(names, source=source, item_desc="parameter names")
-
-
-def validate_allow_row_padding(names: Any, *, source: str) -> tuple[str, ...]:
-    """Validate *names* as an iterable of non-empty ``str`` parameter names (rejecting bare ``str``/``bytes``/``Mapping``)."""
-    return _validate_param_name_collection(names, source=source)
-
-
-def validate_slice_rows(names: Any, *, source: str) -> tuple[str, ...]:
-    """Validate *names* as an iterable of non-empty ``str`` parameter names to slice to their spec tensor's rows."""
-    return _validate_param_name_collection(names, source=source)
+def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
+    """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
+    if isinstance(values, _NON_SEQ_ITERABLES):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
+    return validate_str_iterable(values, source=source, item_desc=item_desc)
 
 
 @dataclass(frozen=True)
@@ -103,12 +93,12 @@ class HfLoadPlan:
         object.__setattr__(
             self,
             "allow_row_padding",
-            validate_allow_row_padding(self.allow_row_padding, source="HfLoadPlan.allow_row_padding"),
+            validate_str_collection(self.allow_row_padding, source="HfLoadPlan.allow_row_padding"),
         )
         object.__setattr__(
             self,
             "slice_rows",
-            validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows"),
+            validate_str_collection(self.slice_rows, source="HfLoadPlan.slice_rows"),
         )
 
     def __hash__(self) -> int:
@@ -145,15 +135,10 @@ class HfSpec(FormatSpec):
         if self.canonical_name is not None and not callable(self.canonical_name):
             raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
         object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
-        if isinstance(self.ignored_key_suffixes, _NON_SEQ_ITERABLES):
-            raise TypeError(
-                f"HfSpec.ignored_key_suffixes must be an iterable of suffix strings, not "
-                f"{type(self.ignored_key_suffixes).__name__}"
-            )
         object.__setattr__(
             self,
             "ignored_key_suffixes",
-            validate_str_iterable(
+            validate_str_collection(
                 self.ignored_key_suffixes, source="HfSpec.ignored_key_suffixes", item_desc="suffix strings"
             ),
         )
@@ -416,6 +401,9 @@ def normalize_rules_to_primaries(
     resolve_rule_primaries(rules, name_to_primary, require_known=require_known, missing_msg=missing_msg)
     normalized: list[WeightRule] = []
     for rule in rules:
+        if all(name_to_primary.get(ref.name, ref.name) == ref.name for ref in rule.ttml.tensors):
+            normalized.append(rule)
+            continue
         ttml_refs = tuple(replace(ref, name=name_to_primary.get(ref.name, ref.name)) for ref in rule.ttml.tensors)
         normalized.append(WeightRule(ttml=GroupLayout(ttml_refs, rule.ttml.combine), target=rule.target))
     return tuple(normalized)

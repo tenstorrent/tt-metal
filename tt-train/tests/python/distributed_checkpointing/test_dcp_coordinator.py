@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import ttnn
 from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
-from thread_ranks import _Fake, _run_ranks
+from thread_ranks import FakeTransport as _Fake, run_ranks as _run_ranks
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
