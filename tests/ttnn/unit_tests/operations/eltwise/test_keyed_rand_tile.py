@@ -181,6 +181,16 @@ def test_rand_keyed_tile_indices_past_counter_range(device, tile_offset):
 
 
 @counter_hash_only
+def test_rand_keyed_high_tile_does_not_repeat_tile_zero(device):
+    # Tile 862 << 22 repeats tile 0's counters; for this seed an XOR-based key for its high bits equalled tile 0's key.
+    seed = 1962647
+    high_tile = run_keyed(device, 1, 1, seed, f2u(0.0), f2u(1.0), tile_offset=862 << 22)
+    tile_zero = run_keyed(device, 1, 1, seed, f2u(0.0), f2u(1.0))
+    assert torch.equal(high_tile, torch.from_numpy(reference_uniform(seed, [862 << 22])))
+    assert not torch.equal(high_tile, tile_zero)
+
+
+@counter_hash_only
 def test_rand_keyed_seeds_and_tiles_are_independent(device):
     num_tiles = 64
     a = run_keyed(device, num_tiles, 4, 1, f2u(0.0), f2u(1.0)).flatten()
