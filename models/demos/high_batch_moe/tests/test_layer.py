@@ -94,12 +94,12 @@ def inputs(plan, seed):
     return x
 
 
-def reference(plan, x, pools, shared):
+def reference(plan, x, pools, shared, logits=None):
     def expert(w):
         g, u, d = w
         return (torch.nn.functional.silu(x @ g.float()) * (x @ u.float())) @ d.float()
 
-    logits, ids = x[:640].topk(12)
+    logits, ids = (x[:640] if logits is None else logits).topk(12)
     y = expert(shared)
     for p, e in zip(logits.softmax(0), ids.tolist()):
         chip, idx = next((i, group.index(e)) for i, group in enumerate(plan.owners) if e in group)

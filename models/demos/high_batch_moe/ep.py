@@ -386,7 +386,13 @@ def build_combine(mesh, lc: EPConfig, res, louts, O, P, cnt_t, fence, sides, ove
     assert width * (groups - 1) < lc.T
     ready = sharded_l1(mesh, hc, [-(-width // (fan * 4)), 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     overlap_io.append(ready)
-    cache = min(lc.T, 3400 if (lc.C == 8) else 3000)
+    # Run tables grow with the sequence. Reserve space for the port rings
+    # and the home workers before caching three partial rows per token.
+    if lc.C == 8:
+        budget = 3200 if lc.T <= 2400 else 3400 if lc.T <= 9500 else 1200
+    else:
+        budget = 3500 if lc.T < 10000 else 3000 if lc.T <= 15000 else 1200
+    cache = min(lc.T, budget)
     assert cache >= 0 and lc.H == 3840
     base = 0
     if cache:
