@@ -7794,6 +7794,19 @@ reader-writer, to be listed when it is written.
   down bf4 DRAM WS and an il pair, each with an untransposed twin for NWT-2). Landing rule (coordinator): all 7 PCC
   cases pass with no regression and every transposed-tile cell is <= tt-metal's best on the same operands.
 
+- **Device results (exabox 285806, QB2 qb2-120-p03t06 die 0, tree 7ffeb5d792d; sustained us, ABBA a / b):**
+  test_io_transpose_tile 7 / 7 passed; regressions clean (raw 132, 1d 82, epi 118, forced paths + ROWS 9 passed).
+  Against tt-metal's best config on the same transposed-tile operands (`cmp4t.py`): gpt-oss-20b gate_up (bf4 DRAM WS, M
+  32, K 2880, N 23552) 79.20 / 79.19 vs 92.35 / 92.50 (ds r3): 0.857; il M 128 (K 2880, N 5760 bf8) 46.91 vs 61.23
+  (1d_in0): 0.766; il M 1024 222.16 / 222.06 vs 266.47 / 266.45 (2d): 0.834. R2 landed (coordinator's rule: all PCC
+  cases pass, every cell <= tt-metal). gpt-oss down: no data (the case's model weight shard 2880 / 8 was not
+  tile-aligned; re-run as N 3072, logical 2880).
+- **NWT-2 measured** (the untransposed twins, same die): DRAM-bound gate_up +0.4 % (79.20 vs 78.90, same plan);
+  compute-bound il M 1024 +5.6 to +11 % (222.1 vs 210.3 / 200.2, same 2D plan, subblock 1 x 3): matmul_block vs the
+  row loop, priced +3.2 %: matmul_block's per-call term is underpriced at prefill (§4 NWT-2). Side finding: at il
+  M 128 the untransposed weight's own pick (1D ibw 15) ran 52.16 us while the transposed one's pick (1D ibw 6, amm
+  in0 sender) ran 46.91 on matmul_block: the plain il pick at M 128 is ~11 % off on this die (il pricing, PRV).
+
 #### R1: sparse_matmul (design; planner and reader header landed offline)
 
 **tt-metal's semantics, to match** (`sparse/sparse_matmul_device_operation.cpp`, main 2e81da46e58 / 21a3626):
@@ -9755,7 +9768,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
-- **NWT-2 (2026-12-16, §2.43): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
+- **NWT-2 (2026-12-16, §2.43): matmul_block's per-call cost at prefill.** Measured (285806): +5.6-11 % over the row
+  loop on a compute-bound 2D plan (subblock 1 x 3) where the model prices +3.2 %; +0.4 % when DRAM-bound. Earlier note: 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
   them (transposed vs plain tiles, same shapes).
 
 ## 5. Contradictions between sources (latest state)
