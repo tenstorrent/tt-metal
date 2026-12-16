@@ -362,6 +362,10 @@ inline void _llk_math_matmul_init_no_mop_(
     // after restoring the addrmod/counter contract.
     matmul_load_replay_no_mop<math_fidelity>(ct_dim, rt_dim);
     math::reset_counters(p_setrwc::SET_ABD_F);
+
+    // A preceding datacopy, transpose_dest or reduce may leave the Src zero flag set (keep), and a same-format
+    // reconfig doesn't clear it. Reset it so MVMUL reads exponent-0 Src data as zero.
+    math::_configure_default_zero_flag_state_<math::ZeroFlagAt::init_holds>();
 }
 
 inline void _llk_math_matmul_uninit_no_mop_()
