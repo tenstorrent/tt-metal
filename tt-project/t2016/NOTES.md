@@ -39,3 +39,14 @@ Rows per arm: side against mid (whole band and voice band), LUFS, peak dBFS, cli
 - Next step: `ttp detach t2016-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2016/job/chain2016.sh`
   (one job M1, TIMEOUT 560, plan my:momo.default.42,momo.off.42). When /home/smarton/fasth3/data/t2016/chain.done is
   there: `bash tt-project/t2016/read2016.sh words`, judge against the pass rule, write the ROWS note below, hand off.
+- 14:38 PST: launched `ttp detach t2016-chain` (pid 1940228) = bash /home/smarton/fasth3/data/t2016/job/chain2016.sh. Log
+  tt-project/state/runs/8111/t2016-chain.log, rc file t2016-chain.rc beside it. It waits at the occupancy gate (a live
+  realtime stream of sulphur holds blx04; f201's table unread counts as live) and starts by itself when the gate opens;
+  then one broker job M1 (TIMEOUT 560). The chain's own steps: /home/smarton/fasth3/data/t2016/chain-steps.log, chain.log;
+  job id in /home/smarton/fasth3/data/t2016/M1.state; done marker /home/smarton/fasth3/data/t2016/chain.done.
+- Wait probe: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/8111/t2016-chain.rc`.
+- Next wake: (1) job id and exit from chain-steps.log; a failed job: its last 20 log lines and first error line before
+  any cause. (2) `bash tt-project/t2016/read2016.sh words` (proof lines, cross-arm checks, video md5, sound rows; words on
+  yyz2-c31u02 if its route is back, else carried over from read t1990-rh only where the audio npy is byte-identical to
+  job H's -mb- / -md- files). (3) Judge against the pass rule above, write the ROWS note here, check the box hours row
+  (`bin/fasth3-box-hours`), `tp-commit --check`, result.json with cells default and off, conclusion, message, no_push.
