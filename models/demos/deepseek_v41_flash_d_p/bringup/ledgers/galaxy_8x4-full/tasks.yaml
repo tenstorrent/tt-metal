@@ -4336,3 +4336,45 @@ tasks:
       err_lf_seg*_layer_L*: <= limit
       top5_overlap_lf_seg*: '>= limit'
       lc_*_paths_on: == 1
+- id: GL.1
+  title: 'OWNER 2026-12-16: prepare CPU goldens at 512k for layers 0-2 (rung, long text, concurrent native + official commands, smoke, device test); the
+    long CPU passes run in the next task'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - IX.7
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh
+  - models/demos/common/bringup/reference
+  brief:
+    details: 'OWNER 2026-12-16: CPU goldens at 512k history for layers 0, 1 and 2 only (then 1M once 512k is verified), to check the long-history paths
+      against the truth: layer 2 is an index / KV source, so at 512k its block top-k, the history transfers (gather engine) and sparse attention over a
+      real 512k history are compared with the full-precision reference. This task prepares; it does NOT run the long CPU passes (the next task''s gate does,
+      so they are not cut by agent stall detection). Do: (1) a new ladder rung in the spec (owner-approved spec change), e.g. `s524288_l02`: seq 524288,
+      layers 0-2 (the spec''s layer-subset form, as the `seed` rung), the chunk the device runs (8192 if the golden tool and the drift / e2e limits support
+      it; else 5120, say why), step dumps only where the device test needs them (keep the disk use in check: say the expected size), and a text long enough
+      for 512k real tokens: the canonical text (A Tale of Two Cities) is far shorter, so use the agentic_cc traces the ladder uses (BRINGUP_POS_TOKENS=agentic_cc)
+      or another real long text; never a repeated text. Validate the spec (core.spec.Spec.validate) and run ledger_gen only if it is needed. (2) the exact
+      commands that make the golden: both passes, native (the target) and official (the margin source, F128 / F134), runnable CONCURRENTLY, each pinned
+      to 16 physical cores and their SMT siblings (taskset -c 0-15,32-47 and 16-31,48-63; BRINGUP_CPU_THREADS=16) at nice 19, then the --set / drift step;
+      write them as results/GL.1_golden.sh (one script: start both, wait, then set). (3) a smoke run of that script on the first 2 chunks only (or a 16k-token
+      rung of the same form) proving it runs end to end and writes what the device test reads; report its per-chunk CPU seconds and extrapolate the full
+      512k time (native and official, concurrent). (4) the device test tests/packed/test_long_golden_l02.py: the model held at layers 0-2 (or the executed-layers
+      load with the comparison at 0-2), the history built to 512k with the golden''s tokens, then the chunks the golden dumps compared per layer (err_layer_L00..L02
+      <= limit from the golden''s drift, the e2e-limit method; the long-history paths asserted to have run: block top-k decisions, the gather engine), runnable
+      on one load on the resident runner. Do not run it on the device now beyond an import / collect check (the golden does not exist yet). Report results/GL.1_report.md:
+      the rung, the text, the commands, the smoke timings and the extrapolated 512k / 1M CPU times, the disk size, the device test. NON-MODEL CHANGES: none
+      expected beyond the framework''s golden tooling if it must accept a long text (say so). Never tt-smi -r. Wait on rc files or pids (rule 25).'
+    prior_work: the s56320 golden (manifest chunk_times_s ~1700 s a 5120 chunk for 40 layers on 16 cores), the seed rung (layer subset), LF.1 (long-history
+      tests), reference/generate_golden.py, reference/drift.py.
+  gate:
+    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh && python -m pytest --collect-only -q models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py
+    metrics: {}
