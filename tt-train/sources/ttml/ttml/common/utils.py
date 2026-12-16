@@ -184,20 +184,33 @@ def _proj_rows_per_head(w: np.ndarray, n_heads: int, *, require_even: bool = Tru
     return per_head
 
 
-def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, fn) -> np.ndarray:
-    """Apply per-head RoPE permutation *fn* to all rows (when *rotary_dim* is None) or the first *rotary_dim* rows."""
+def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, *, to_interleaved: bool) -> np.ndarray:
+    """Reorder axis 0 between HF's ``[first_half, second_half]`` and TTML's interleaved RoPE pairs."""
     per_head = _proj_rows_per_head(w, n_heads, require_even=rotary_dim is None)
     if rotary_dim is not None and rotary_dim != per_head:
         if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
             raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
+        half = rotary_dim // 2
         tail = w.shape[1:]
         heads = w.reshape(n_heads, per_head, *tail)
-        rotated = fn(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads, rotary_dim)
-        out = np.concatenate([rotated.reshape(n_heads, rotary_dim, *tail), heads[:, rotary_dim:]], axis=1)
-        return out.reshape(w.shape)
+        out = np.empty(heads.shape, dtype=w.dtype)
+        if to_interleaved:
+            out[:, 0:rotary_dim:2] = heads[:, :half]
+            out[:, 1:rotary_dim:2] = heads[:, half:rotary_dim]
+        else:
+            out[:, :half] = heads[:, 0:rotary_dim:2]
+            out[:, half:rotary_dim] = heads[:, 1:rotary_dim:2]
+        out[:, rotary_dim:] = heads[:, rotary_dim:]
+        out.shape = w.shape
+        return out
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
-    return fn(w, n_heads, per_head)
+    shape_2d = (
+        (n_heads, 2, per_head // 2, *w.shape[1:]) if to_interleaved else (n_heads, per_head // 2, 2, *w.shape[1:])
+    )
+    out = np.ascontiguousarray(w.reshape(shape_2d).swapaxes(1, 2))
+    out.shape = w.shape
+    return out
 
 
 def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
@@ -206,23 +219,13 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = No
 
     With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
     and the other rows keep their place, for models whose RoPE turns only part of each head."""
-    return _apply_rotary_slice(
-        w,
-        n_heads,
-        rotary_dim,
-        lambda arr, heads, dim: arr.reshape(heads, 2, dim // 2, *arr.shape[1:]).swapaxes(1, 2).reshape(arr.shape),
-    )
+    return _apply_rotary_slice(w, n_heads, rotary_dim, to_interleaved=True)
 
 
 def permute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
     """Reorder axis 0 from TTML's interleaved RoPE pairs back to HF's per-head ``[first_half, second_half]``:
     the inverse of :func:`unpermute_proj_rows`. Other axes are unchanged."""
-    return _apply_rotary_slice(
-        w,
-        n_heads,
-        rotary_dim,
-        lambda arr, heads, dim: arr.reshape(heads, dim // 2, 2, *arr.shape[1:]).swapaxes(1, 2).reshape(arr.shape),
-    )
+    return _apply_rotary_slice(w, n_heads, rotary_dim, to_interleaved=False)
 
 
 def initialize_device(yaml_config: dict):
@@ -461,7 +464,7 @@ def summary(model) -> None:
     sep = "=" * total_w
     thin_sep = "-" * total_w
 
-    header = f" {col_name:<{name_w}} | {col_shape:<{shape_w}} " f"| {col_nparams:>{nparams_w}} | {col_train}"
+    header = f" {col_name:<{name_w}} | {col_shape:<{shape_w}} | {col_nparams:>{nparams_w}} | {col_train}"
 
     lines = [sep, header, sep]
 
@@ -471,7 +474,7 @@ def summary(model) -> None:
             lines.append(thin_sep)
         prev_trainable = is_train
         mark = "Yes" if is_train else "No"
-        lines.append(f" {name:<{name_w}} | {str(shape):<{shape_w}} " f"| {n:>{nparams_w},} | {mark}")
+        lines.append(f" {name:<{name_w}} | {str(shape):<{shape_w}} | {n:>{nparams_w},} | {mark}")
 
     total = sum(e[2] for e in entries)
     total_train = sum(e[2] for e in trainable)

@@ -15,7 +15,7 @@ import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats._spec import FormatSpec, WeightRule
+from ttml.formats._spec import AddOffset, FormatSpec, Transpose, WeightRule
 
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 
@@ -59,8 +59,7 @@ class HfSpec(FormatSpec):
 
 class HfSpecProvider(Protocol):
     @classmethod
-    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec:
-        ...
+    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
 
 
 HfSpecLike = HfSpec | tuple[type[HfSpecProvider], Any] | Callable[[tuple[str, ...]], HfSpec]
@@ -277,12 +276,27 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
 
     block_shapes = [ref.block_shape(direction="forward") for ref in rule.target.tensors]
     if combine == "concat_cols":
-        dim = ndim - 1
         sizes = tuple(int(s[0] if len(s) == 1 else s[1]) for s in block_shapes)
+    else:
+        sizes = tuple(int(s[0]) for s in block_shapes)
+
+    # Map the intermediate combine axis into the TTML tensor's own axis space using an allowlist.
+    ttml_combine = combine
+    for tr in ttml_ref.transforms:
+        if isinstance(tr, Transpose):
+            ttml_combine = "concat_rows" if ttml_combine == "concat_cols" else "concat_cols"
+        elif isinstance(tr, AddOffset):
+            continue
+        else:
+            raise ValueError(
+                f"{name}: cannot verify fused_segments layout through {type(tr).__name__} on the TTML tensor"
+            )
+
+    if ttml_combine == "concat_cols":
+        dim = ndim - 1
         axis_label = "columns"
     else:
         dim = ndim - 2
-        sizes = tuple(int(s[0]) for s in block_shapes)
         axis_label = "rows"
 
     shards = int(tp_split[dim])

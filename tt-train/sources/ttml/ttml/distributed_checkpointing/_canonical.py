@@ -289,7 +289,8 @@ def canonical_parameters(
     preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
     """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order (or
-    ``names`` order when ``preserve_order=True``).
+    ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied parameter are requested, they
+    are yielded together at the first requested alias's position so the weight is read once).
 
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
     recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
@@ -618,7 +619,9 @@ def iter_canonical(
     index: Index | None = None,
 ) -> Iterator[tuple[str, np.ndarray]]:
     """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
-    in sorted key order (or ``names`` order when ``preserve_order=True``), read on the host with no device. When
+    in sorted key order (or ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied
+    parameter are requested, they are yielded together at the first requested alias's position so the entry is read
+    once), read on the host with no device. When
     ``role`` is omitted, it defaults to ``"param"`` for ``model/`` prefixes (skipping buffers and optimizer state) and
     ``None`` for other prefixes (such as ``"optimizer/"``), except when ``names`` is given, in which case named keys
     are looked up across every role. Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``,
