@@ -103,12 +103,10 @@ inline constexpr bool use_two_row_binary =
     (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL) &&
     !software_rounding && ITERATIONS % 2 == 0;
 
-// ADD/SUB/RSUB/MUL rows that take no software rounding are load, load, op, store. Blackhole issues
-// the op and its dependent store back to back (no SFPNOP), but the SFPU still stalls on that
-// dependency on every row. Two rows per iteration, the pattern ckernel_sfpu_addcmul.h uses, let the
-// second row's op fill the stall: SFPLOAD x4, op x2, SFPSTORE x2 and one TTINCRWC per two rows.
-// Identical instructions on identical operands, only the issue order changes, so the results are
-// bit-identical to the one-row body.
+// ADD/SUB/RSUB/MUL rows that take no software rounding are load, load, op, store, and the store
+// depends on the op. Two rows per iteration let the second row's op fill that dependency:
+// SFPLOAD x4, op x2, SFPSTORE x2 and one TTINCRWC per two rows. Same instructions on the same
+// operands, only the issue order changes; the results matched the one-row body on the tested inputs.
 template <BinaryOp BINOP, int ITERATIONS>
 inline void calculate_sfpu_binary_two_row(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
