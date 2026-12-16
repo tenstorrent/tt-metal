@@ -9,6 +9,9 @@
 // The output owner reads the down matrix in panels, one per source rank
 // and group. Keep K in checkpoint order so accumulation is unchanged.
 namespace moe_head_owner {
+// The owner schedule releases two equal prefixes before the tail.
+constexpr uint32_t logits_prefix_parts(bool owner_down) { return owner_down ? 2 : 1; }
+
 constexpr uint32_t ranks = 4, banks = 8, columns = 11, rows = 10;
 constexpr uint32_t output_tiles = 56, input_tiles = 48, k_step = 8;
 constexpr uint32_t groups = input_tiles / k_step, visits = groups * ranks;

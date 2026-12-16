@@ -379,7 +379,8 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     // Stage one group per release while the engine loads X. For a split whole shard,
     // overlap these extra DRAM reads only when every column has router work.
     const uint32_t releases = model.x_segment_steps / model.x_gather_steps();
-    const bool overlap_router = sizing.row_chunks == 1 && releases > 1 && model.expert_tiles >= sizing.engine_columns;
+    const bool full_router = model.expert_tiles >= sizing.engine_columns;
+    const bool overlap_router = sizing.row_chunks == 1 && releases > 1 && full_router;
     const uint32_t direct_packets = model.x_segments_per_shard > 1 || overlap_router ? model.group * releases : 0;
     named_arg(reader, names::kXDirectPackets, direct_packets);
     auto sender = kernel(
@@ -387,8 +388,15 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         port_core_set,
         data_movement(DataMovementProcessor::RISCV_1, NOC::RISCV_0_default));
     set_port_named_args(sender);
-    named_arg(sender, names::kTpRing, model.ring);
-    named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
+    // Repeated chunks and iterations need early sends to free the router slots.
+    // On a single chunk, polling between packet groups can delay a TP line's relays.
+    // On a ring, a full router with only one gate/up pass has little compute to hide scoring.
+    const bool logits_first = model.logits_first();
+    const bool overlap_scoring = full_router && sizing.gate_up_passes == 1;
+    const bool interleave = model.router_iterations > 1 || sizing.row_chunks > 1 ||
+                            (model.ring && (model.x_segments_per_shard == 1 || overlap_scoring));
+    named_arg(sender, names::kInterleaveLogits, logits_first && interleave);
+    named_arg(sender, names::kPollBeforeRelay, model.paired_down || !logits_first);
     named_arg(sender, names::kRouterIterations, model.router_iterations);
     named_arg(sender, names::kLogitsPrefixTiles, model.logits_prefix_tiles());
     named_arg(sender, names::kBufferedLogits, model.buffered_logits);

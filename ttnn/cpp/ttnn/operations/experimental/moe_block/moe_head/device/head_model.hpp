@@ -251,34 +251,29 @@ public:
     RouterLogitsLayout logits_layout(uint32_t destinations) const {
         return {router_row_tiles_per_iteration, gather_links, destinations};
     }
-    // Deliver half of every router row first, so scoring overlaps the remaining transfers.
-    // Keep rows whole if the extra boundary would cost a packet.
+    // Start scoring the largest prefix up to half a row that costs no extra packets.
+    // The output-owner schedule sends the prefix in two equal, independently framed parts.
     uint32_t logits_prefix_tiles() const {
-        if (tp_size < 2 || expert_tiles < 2 || !max_payload_bytes) {
+        if (tp_size < 2 || !max_payload_bytes) {
             return 0;
         }
         const auto packets = [&](uint32_t tiles) {
             return head_math::ceil_div(int64_t(tiles) * kFp32TileBytes, max_payload_bytes);
         };
-        const uint32_t prefix = expert_tiles / 2;
-        return packets(prefix) + packets(expert_tiles - prefix) == packets(expert_tiles) ? prefix : 0;
+        const uint32_t parts = owner::logits_prefix_parts(config.layout.owner_down);
+        const auto whole = packets(expert_tiles);
+        for (uint32_t tiles = expert_tiles / 2 / parts; tiles > 0; --tiles) {
+            const uint32_t prefix = tiles * parts;
+            if (parts * packets(tiles) + packets(expert_tiles - prefix) == whole) {
+                return prefix;
+            }
+        }
+        return 0;
     }
     bool sends_logits(uint32_t link) const { return link < router_row_tiles_per_iteration; }
-    // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
-    // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the
-    // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs
-    // 1050 us, M3 2560 (2) 623 vs 527, GLM-5.3 5120 (4) 1075 vs 1047. Latent on a ring the same - logits first only
-    // with several iterations: K3 carve packed 5120 (2) 862 vs 778 us, 10240 1790 vs 1562; with one, x first stays
-    // ahead: K3.1 2560 395 vs 404)
-    bool logits_first() const {
-        if (mesh_rows * mesh_columns <= 8) {
-            return router_iterations > 1;
-        }
-        if (config.shape.latent && ring) {
-            return router_iterations > 1;
-        }
-        return true;
-    }
+    // Small meshes and latent rings favor the first activation shard unless
+    // a second router iteration needs the current iteration's slots.
+    bool logits_first() const { return router_iterations > 1 || (num_chips > 8 && !(config.shape.latent && ring)); }
     XDirection direction_toward(uint32_t from, uint32_t to) const {
         return ring ? ring_direction(from, to) : (to > from ? XDirection::Forward : XDirection::Backward);
     }

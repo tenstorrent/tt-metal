@@ -199,12 +199,23 @@ five router cores, two destinations and two links, each link sends five partials
 and four on the other. The stripe uses at most one link per router core so each destination uses the
 same links for data and credits. The port reads the destination and remote core from one word per slot.
 
-When splitting a partial in half preserves the packet count, a port sends the first expert tiles of
-every slot before sending the rest. Each part ends with a fused arrival increment. Once the first
-part from every source has landed, the router starts scoring those tiles in the usual FP32 order.
-The feeder clears each source counter only after both parts arrive. A second ready page releases
-the remaining tiles. Padded rows consume both pages even when they skip scoring. Each iteration
-keeps its slots until the whole scoring pass finishes.
+A port can send ready logits between activation packet groups. This frees router slots when the
+head needs several chunks or router iterations. For a single chunk and iteration, ports on a TP
+line prioritize relays. On a TP ring, a port with logits priority can interleave even a segmented
+gather when every column has router work and gate/up takes one pass. In that case there is little
+shared-expert compute left to hide scoring after the gather.
+
+The host picks the largest prefix up to half a partial that keeps the packet count unchanged.
+For example, 12 FP32 tiles of 4,096 bytes need five packets with a 10,304-byte payload. Splitting
+6 + 6 would take six packets. Sending 5 + 7 takes five and lets scoring start after the first five
+tiles arrive. The output-owner schedule divides the prefix into two equal parts, so the host counts
+packets for each part separately. If no split fits, the port sends the whole partial.
+
+Within a bank, the port sends each part across all slots before moving to the next part. Each part
+ends with a fused arrival increment. The feeder releases one ready page per part once every source
+has delivered it, and clears the source counters after the last part. Scoring keeps the original
+FP32 order. Padded rows consume every ready page even when they skip scoring. Each iteration keeps
+its slots until scoring finishes.
 
 On a balanced ring the last activation shard comes from the opposite chip. With row reduce-scatter,
 that same chip needs the first output rows sent over two hops. The gather can finish those rows first

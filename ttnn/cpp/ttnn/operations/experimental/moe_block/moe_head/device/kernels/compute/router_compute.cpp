@@ -301,7 +301,7 @@ void process_row_block(const RouterComputeArgs& args) {
             // the picks' weights exactly; the key's low bits are the id)
             for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
                 // Padded rows consume every notification even when they skip the math.
-                constexpr uint32_t prefix_parts = owner_down ? 2 : 1;
+                constexpr uint32_t prefix_parts = moe_head_owner::logits_prefix_parts(owner_down);
                 for (uint32_t part = 1; logits_prefix_tiles && part <= prefix_parts; ++part) {
                     if (live && tile != part * (logits_prefix_tiles / prefix_parts)) {
                         continue;

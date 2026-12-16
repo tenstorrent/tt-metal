@@ -35,13 +35,8 @@ namespace names = moe_head_named_args;
 constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr bool iterating = router_logits_iterations > 1;
 constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits) != 0;
-constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
-constexpr bool tp_ring = get_named_compile_time_arg_val(names::kTpRing) != 0;
-// Sending logits between packet groups delays X relays on a TP line.
-// Keep early sends for repeated iterations and chunks to free router slots
-// and let the previous reduction finish.
-constexpr bool interleave_logits =
-    router_logits_first && (iterating || row_chunks > 1 || (tp_ring && x_segments_per_shard == 1));
+constexpr bool interleave_logits = get_named_compile_time_arg_val(names::kInterleaveLogits) != 0;
+constexpr bool poll_before_relay = get_named_compile_time_arg_val(names::kPollBeforeRelay) != 0;
 
 // The logits' end-to-end fence (head_gather_program.cpp ChipProgram::logits_block): my fence word, the "started"s my
 // logits need (one an owner chip I send to), then the chips whose logits come to me through this port's direction and
@@ -198,7 +193,10 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                router_done_gates_latent = reduce_scatter.router_done_gates_latent();
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
-    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles), paired_down, owner_down ? 2 : 1>
+    RouterLogitsStream<
+        get_named_compile_time_arg_val(names::kLogitsPrefixTiles),
+        paired_down,
+        moe_head_owner::logits_prefix_parts(owner_down)>
         logits_stream{args.logits};
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
     // the chips I tell "started" - their latent ports toward me)
@@ -351,7 +349,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
         uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks sent)
         for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
-                if constexpr (paired_down || !router_logits_first) {
+                if constexpr (poll_before_relay) {
                     // The local shard has gone out. Send ready logits before the
                     // final relay so the router can score during the gather.
                     if (entry != 0 && entry + 1 == args.num_entries) {

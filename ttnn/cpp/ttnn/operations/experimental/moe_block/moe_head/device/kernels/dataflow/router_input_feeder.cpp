@@ -24,7 +24,8 @@ namespace names = moe_head_named_args;
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);  // (score tiles a token column)
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
-constexpr uint32_t logits_parts = get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? (owner_down ? 3 : 2) : 1;
+constexpr uint32_t logits_parts =
+    get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? moe_head_owner::logits_prefix_parts(owner_down) + 1 : 1;
 constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
 // (router iterations: my row tile of each; 1: one)
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);

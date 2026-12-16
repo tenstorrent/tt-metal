@@ -87,6 +87,7 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 // All phases use the original slot addresses and finish with a fused increment.
 template <uint32_t prefix_tiles, bool yield_after_prefix = false, uint32_t prefix_parts = 1>
 struct RouterLogitsStream {
+    static_assert(prefix_tiles % prefix_parts == 0);
     const RouterLogitsStreamArgs& args;
     uint32_t begin = 0, slot = 0, end = args.first_bank_slots;
     uint32_t part = 0;
