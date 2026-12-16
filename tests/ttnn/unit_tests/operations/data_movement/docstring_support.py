@@ -115,26 +115,34 @@ def docstring_dtype_layout_params(op, caption="Supported dtypes and layouts"):
         return _unreadable_params(op, "dtype/layout table", error, arity=2)
 
 
-def docstring_blackhole_dtype_layout_params(op):
-    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for Blackhole only, in a sentence of the
-    form "On Blackhole, ... ``<DTYPE>`` tensor(s) in <LAYOUT> layout". A test that uses them must skip on other
-    architectures.
+def docstring_chip_dtype_layout_params(op, chip):
+    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for one chip only, in a sentence of the
+    form "On <chip>, ... ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor(s) in <LAYOUT> layout", such as
+    ``chip="Blackhole"`` or ``chip="Quasar"``. A test that uses them must skip on other chips.
 
-    The dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
+    Each dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
     """
     try:
         text = " ".join(op.__doc__.split())
-        found = re.findall(r"On Blackhole, [^.]*?``(\w+)`` tensors? in (\w+) layout", text)
-        assert found, "no 'On Blackhole, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
+        names = r"``\w+``(?:(?:, | or )``\w+``)*"
+        found = re.findall(rf"On {re.escape(chip)}, [^.]*?({names}) tensors? in (\w+) layout", text)
+        assert found, f"no 'On {chip}, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
         params = []
-        for dtype_name, layout_name in found:
-            dtype, layout = getattr(ttnn.DataType, dtype_name, None), getattr(ttnn.Layout, layout_name, None)
-            assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+        for dtype_names, layout_name in found:
+            layout = getattr(ttnn.Layout, layout_name, None)
             assert isinstance(layout, ttnn.Layout), f"not a ttnn.Layout: {layout_name}"
-            params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
+            for dtype_name in re.findall(r"``(\w+)``", dtype_names):
+                dtype = getattr(ttnn.DataType, dtype_name, None)
+                assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+                params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
         return params
     except Exception as error:
-        return _unreadable_params(op, "Blackhole dtypes", error, arity=2)
+        return _unreadable_params(op, f"{chip} dtypes", error, arity=2)
+
+
+def docstring_blackhole_dtype_layout_params(op):
+    """The dtypes the docstring adds for Blackhole only; see ``docstring_chip_dtype_layout_params``."""
+    return docstring_chip_dtype_layout_params(op, "Blackhole")
 
 
 def docstring_dtype_conversion_params(op, source, target):

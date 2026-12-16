@@ -21,6 +21,8 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
+    api/tt-metalium/discovery/metal_device_properties.hpp
+    api/tt-metalium/discovery/metal_env.hpp
     api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
@@ -39,7 +41,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
-    api/tt-metalium/experimental/context/metal_env.hpp
     api/tt-metalium/experimental/core_subset_write/buffer_write.hpp
     api/tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp
     api/tt-metalium/experimental/core_subset_write/tensor.hpp
@@ -70,6 +71,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/blaze/named_kernel_args.hpp
     api/tt-metalium/experimental/metal2_host_api/advanced_options.hpp
     api/tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp
+    api/tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp
     api/tt-metalium/workload/utils/arg_value.hpp
     api/tt-metalium/workload/specification/compute_hardware_config.hpp
     api/tt-metalium/workload/specification/data_movement_hardware_config.hpp

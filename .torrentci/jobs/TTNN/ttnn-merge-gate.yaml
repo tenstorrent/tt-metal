@@ -135,7 +135,7 @@ jobs:
     description: "Run the Merge Gate ttnn moreh ops on one n150 against the Release wheel"
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 20m
+    timeout: 21m
     temporary-direct-egress: "#2835"
     needs: [release-build]
     compiler-cache: ccache
@@ -184,8 +184,8 @@ jobs:
             - uv pip install /tmp/wheelhouse/*.whl
       - id: test
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 10m
+        # Hang guard: 1.5x the cold-ccache run (measured 7.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 11m
         shell:
           run:
             - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh
@@ -194,7 +194,7 @@ jobs:
     description: "Run the Merge Gate ttnn moreh ops on one p150b against the Release wheel"
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 20m
+    timeout: 21m
     temporary-direct-egress: "#2835"
     needs: [release-build]
     compiler-cache: ccache
@@ -243,8 +243,8 @@ jobs:
             - uv pip install /tmp/wheelhouse/*.whl
       - id: test
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 10m
+        # Hang guard: 1.5x the cold-ccache run (measured 7.2 min on n150), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 11m
         shell:
           run:
             - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh

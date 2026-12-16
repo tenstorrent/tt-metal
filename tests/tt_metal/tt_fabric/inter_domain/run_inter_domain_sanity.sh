@@ -8,7 +8,7 @@
 #   2 chips:            run_inter_domain_sanity.sh 0 1
 #   4 chips, one mesh:  run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
 #   4 chips, 2 meshes:  run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
-#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2/3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto
 #   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
 #   relaying routers (routing plane mismatch): TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=2,3 TEST=RelayingPlanes
 #     (planes counted per end: both ends agree only on order-preserving wiring, not a cross-wired P300 QuietBox)
@@ -50,6 +50,7 @@ rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
+filter="InterDomain.$TEST"
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
@@ -153,7 +154,7 @@ cmd+=(
     --mpi-args "$mpi_args"
     "$BIN"
     --
-    "--gtest_filter=InterDomain.$TEST"
+    "--gtest_filter=$filter"
 )
 
 # tt-triage reads this host's devices only, so ranks placed elsewhere are left out.
@@ -232,17 +233,52 @@ match($0, /^\[[0-9]+,[0-9]+\]<std(out|err)>:/) {
 { print $0 }
 ' "$OUT/ttrun.log")
 
+declare -A seen_failed=()
+while IFS= read -r r; do
+    [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
+done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
+for r in "${!world_dom[@]}"; do
+    if ! cases=$(awk -v filter="$filter" '
+        { gsub(/\033\[[0-9;]*m/, "") }
+        /no disconnect from the peer, forcing/ {
+            print "Forced disconnect in " FILENAME > "/dev/stderr"
+            failed = 1
+        }
+        /\[ *FAILED *\]/ { failed = 1 }
+        /\[ *(RUN|OK|SKIPPED) *\] InterDomain/ {
+            sub(/^.*\[/, "")
+            split($0, fields, "] ")
+            result = fields[1]
+            gsub(/ /, "", result)
+            split(fields[2], name, " ")
+            if (result == "RUN") {
+                if (pending || (filter ~ /^[[:alnum:]_.]+$/ && name[1] != filter)) failed = 1
+                pending = name[1]
+            } else if (result == "SKIPPED" && filter == "InterDomain.*" && name[1] == "InterDomain.RelayingPlanes") {
+                if (pending == name[1]) pending = ""
+            } else if (result == "OK" && pending == name[1]) {
+                print pending
+                passed++
+                pending = ""
+            } else {
+                failed = 1
+            }
+        }
+        END { exit (failed || !passed || pending != "") }
+    ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
+        echo "rank $r failed verification for $filter" >&2
+        seen_failed[$r]=1
+        if (( rc == 0 )); then
+            rc=1
+        fi
+    fi
+    if (( r == 0 )); then
+        first_cases=$cases
+    fi
+done
+
 echo "domain 0 ($A), domain 1 ($B) rc=$rc, logs in $OUT"
 if (( rc != 0 )); then
-    declare -A seen_failed=()
-    while IFS= read -r r; do
-        [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
-    done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
-    for r in "${!world_dom[@]}"; do
-        if grep -q '\[  FAILED  \]' "$OUT/r$r.log" 2>/dev/null; then
-            seen_failed[$r]=1
-        fi
-    done
     for r in "${!world_dom[@]}"; do
         if [[ -n ${seen_failed[$r]:-} ]]; then
             echo "failed rank $r: domain ${world_dom[$r]} mesh ${world_mesh[$r]} (host rank ${world_hrank[$r]}, devices ${world_devs[$r]}${world_host[$r]:+, host ${world_host[$r]}})"
