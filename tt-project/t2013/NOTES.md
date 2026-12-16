@@ -62,3 +62,9 @@ checks of message id 5106. Nothing beyond the list. `no_push`: box clean-up, not
 
 ## 14:55 PST 12-16 (run 8130)
 - Coordinator's update said the route was back at 14:48; at 14:55 `ssh yyz2-c21u08` again says port 2244 refused (no listener on 127.0.0.1:2244; `ttp machines activity` says "route down"). Nothing read, changed or removed. Same next steps; wait on route2013.sh.
+
+## 15:02 PST 12-16 (run 8131) DONE
+- Route back. First check: all 8 folders ok (chk-first.txt). Kept small rows in /home/smarton/fasth3/data/c21u08-kept/.
+- df before 222536 MiB free (207.7 GiB at 14:58). Removed in order, df after each: t924 -> 228729, t1757 -> 233994, t1686 -> 237567, t1712 -> 241197, cpu1917 -> 244549 (symlinks to models/minimax-h3 unlinked by name, targets untouched), t1700 -> 246853, build-f1d42f712847 -> 248600, out/t1612-flash -> 249269, out/t1713-l2 -> 249623, out/t1713-l3 -> 249978 MiB = 244.1 GiB (df -h: 245G). Stopped.
+- Kept: build-a29b7b89691c (task 1895's env names it), rest of out, t924-a, t924-b, task 1895 folders.
+- Ledger: closed 8827 8861 9086 9699 9897 9936 10678 10727; 8987 edited (t924l/t924v/t924-a/-b remain); 9913, 9937, 10720 already closed.
