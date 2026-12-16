@@ -698,6 +698,7 @@ def test_a_voice_request_with_anchored_pictures_runs_the_recipes_first_pass_at_t
     _encoded, frame_stages, _draws = _frame_request(monkeypatch, asked, count == 2, forwards=2)
     lowres, full, refine = stages
 
+    assert hasattr(MiniMaxH3Pipeline._call_ref2va, "__wrapped__")  # torch.no_grad() is on it, not on a helper above it
     assert encoded == [[(1344, 768)] * count + [(896, 512)] * count]  # one encode: the canvas pictures, then the small
     assert [stage[2]["forwards"] for stage in stages] == [2, 0, 2] and lowres[2]["first_stage"] is True
     assert full[0] is refine[0] and full[1].shape[0] == (count + 72) * 24 * 42  # the request's layout from there on
