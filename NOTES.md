@@ -11,3 +11,7 @@ Next: read rows, fill buckets, decide Cut A / Cut B.
 - Chain detached: `ttp detach t1996-a` running `chain1996.sh ca a1:2:1600 a2:2:1600` (log tt-project/state/runs/8026/t1996-a.log, rc t1996-a.rc). It waits at `ttp occupancy` (sulphur serving) before submitting to the blx04 broker.
 - Next: when the rc exists, read /home/smarton/fasth3/data/t1996/out/a1/rows.jsonl and out/a2/rows.jsonl (clip rows: parts, sections_s, step_end_s, wall_s, upscale_s, host load). Build bucket table (first vs steady step per stage; LCM extra: draw/upload/ops/sync vs Euler; 0.08 s residue). Then decide Cut A (only if saving > ~0.05 s) and Cut B; each its own commit from origin/ltx-rt, not including 39a8aa5818e2.
 - Book box hours: bin/fasth3-box-hours add blx04 1996 <s> <what> if chainlib does not.
+
+## State 2026-12-16 12:00 PST
+- Chain (pid 702589) still retrying the blx04 submit (try 34 at 11:58 PST): one other owner's job waits there and another FastH3 job holds the one-job slot. No device seconds spent yet. Spec updates (c21u08 scoring note, 1995 goes first) change no plan: CPU scoring for quality rows if Cut B changes clips.
+- Next: when /home/smarton/fasth3/tt-metal/tt-project/state/runs/8026/t1996-a.rc exists, read out/a1/rows.jsonl and out/a2/rows.jsonl and decide Cut A / Cut B.
