@@ -260,3 +260,70 @@ def test_scale_mask_softmax_row_major_mask_over_the_padded_width(device):
         ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 64, 128]), scale=0.5, mask=rm(torch_mask))
     )
     assert_equal(expected, result)
+
+
+def _tile_mask_with_padding(device, torch_full_mask, logical_shape):
+    """A TILE mask whose padding holds the rest of `torch_full_mask`: uploaded at the full shape, then viewed with a
+    smaller logical shape."""
+    full = ttnn.from_torch(torch_full_mask, layout=ttnn.TILE_LAYOUT, device=device)
+    mask = ttnn.reshape(full, ttnn.Shape(logical_shape), ttnn.Shape(list(torch_full_mask.shape)))
+    assert list(mask.padded_shape) == list(torch_full_mask.shape)
+    return mask
+
+
+def test_scale_mask_softmax_causal_mask_rows_survive_input_rebuild(device):
+    """A causal mask uses every row of its tile, so the rows past its logical height keep their values when the input
+    drops a padding batch."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 32, 96]) < 0.3, -1e4, 0.0).bfloat16()
+
+    def tile(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = ttnn.to_torch(
+        ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=tile(torch_mask[:1]), is_causal_mask=True)
+    )
+    result = ttnn.to_torch(
+        ttnn.scale_mask_softmax(
+            _padded(device, torch_input, [2, 1, 32, 96]),
+            scale=0.5,
+            mask=_tile_mask_with_padding(device, torch_mask, [1, 1, 1, 96]),
+            is_causal_mask=True,
+        )
+    )
+    assert_equal(expected, result)
+
+
+def test_scale_mask_softmax_mask_batches_from_padding(device):
+    """A mask whose second batch is padding still masks the input's second batch once the input is rebuilt."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([2, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 32, 96]) < 0.3, -1e4, 0.0).bfloat16()
+
+    def tile(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=tile(torch_mask)))
+    result = ttnn.to_torch(
+        ttnn.scale_mask_softmax(
+            _padded(device, torch_input, [2, 1, 64, 96]),
+            scale=0.5,
+            mask=_tile_mask_with_padding(device, torch_mask, [1, 1, 1, 96]),
+        )
+    )
+    assert_equal(expected, result)
+
+
+@pytest.mark.parametrize("norm", [ttnn.layer_norm, ttnn.rms_norm], ids=["layer_norm", "rms_norm"])
+def test_norm_deallocated_affine_is_rejected(device, norm, expect_error):
+    """A deallocated weight reaches the norm's validation, which rejects it, instead of being regridded."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(torch.randn([96]).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    weight = ttnn.tilize_with_val_padding(
+        row_major, ttnn.Shape([32, 128]), _PAD_VALUE, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    ttnn.deallocate(weight)
+    with expect_error(RuntimeError, "allocated"):
+        norm(_padded(device, torch_input, [1, 1, 64, 128]), weight=weight)

@@ -10,6 +10,7 @@
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::normalization::detail {
 
@@ -33,8 +34,9 @@ Tensor on_default_tile_grid(const Tensor& tensor) {
 
 Tensor operand_on_input_grid(const Tensor& operand, const Tensor& input_arg, const Tensor& input) {
     const auto& shape = operand.logical_shape();
+    // An unallocated operand goes to the caller's validation unchanged, which rejects it.
     if (input.padded_shape() == input_arg.padded_shape() || operand.storage_type() != StorageType::DEVICE ||
-        shape.rank() < 1) {
+        !operand.is_allocated() || shape.rank() < 1) {
         return operand;
     }
     const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
@@ -85,7 +87,7 @@ Tensor same_shape_operand_on_input_grid(const Tensor& operand, const Tensor& inp
 
 Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Tensor& input) {
     if (input.padded_shape() == input_arg.padded_shape() || mask.storage_type() != StorageType::DEVICE ||
-        mask.is_sharded() || mask.logical_shape().rank() < 2) {
+        !mask.is_allocated() || mask.is_sharded() || mask.logical_shape().rank() < 2) {
         return mask;
     }
     const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
@@ -101,14 +103,26 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
     if (mask.layout() != tt::tt_metal::Layout::TILE) {
         return mask;
     }
-    // The columns past the mask's logical width still mask the input's columns, so they are exposed (a view, no copy)
-    // and keep their values; only the columns past the input's new padded width are dropped.
+    // The mask's padding still masks the input: its padded columns apply to the input's columns, the padded rows of
+    // its last tile row to the input's rows (a causal mask uses every row), and its padded leading dims to the input's
+    // batches. They are exposed (a view, no copy) and keep their values; only what lies past the rebuilt input's padded
+    // shape is dropped.
+    const auto& mask_padded = mask.padded_shape();
+    const auto& input_padded = input.padded_shape();
+    const size_t rank = mask_padded.rank();
     auto exposed_shape = mask.logical_shape();
-    exposed_shape[-1] = mask.padded_shape()[-1];
-    Tensor exposed = mask.reshape(exposed_shape, mask.padded_shape());
+    exposed_shape[-1] = mask_padded[-1];
+    exposed_shape[-2] =
+        std::min(mask_padded[-2], tt::round_up(exposed_shape[-2], mask.tensor_spec().tile().get_height()));
+    for (size_t i = 0; i + 2 < rank; ++i) {
+        if (i + input_padded.rank() >= rank) {
+            const uint32_t input_extent = input_padded[i + input_padded.rank() - rank];
+            exposed_shape[i] = std::max(exposed_shape[i], std::min(mask_padded[i], input_extent));
+        }
+    }
+    Tensor exposed = mask.reshape(exposed_shape, mask_padded);
     if (static_cast<int32_t>(exposed_shape[-1]) > width) {
-        ttsl::SmallVector<int32_t> begins(exposed_shape.rank(), 0), ends(exposed_shape.cbegin(), exposed_shape.cend()),
-            steps(exposed_shape.rank(), 1);
+        ttsl::SmallVector<int32_t> begins(rank, 0), ends(exposed_shape.cbegin(), exposed_shape.cend()), steps(rank, 1);
         ends.back() = width;
         exposed = ttnn::slice(exposed, begins, ends, steps);
     }
