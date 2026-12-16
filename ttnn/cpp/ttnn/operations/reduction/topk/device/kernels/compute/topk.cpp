@@ -111,8 +111,10 @@ FORCE_INLINE void read_cb_and_transpose(const uint32_t dfb, const uint32_t base_
 
 /**
  * Copy one tile from a dataflow buffer to the destination register
- * On Quasar an unpack-to-dest copy writes the destination register from the unpack thread, which needs a
- * loan of the section from the math thread (see tile_regs_borrow). The loan calls do nothing on other
+ * On Quasar, the unpack thread writes an unpack-to-dest copy to the destination register. Between
+ * tile_regs_acquire and tile_regs_commit the math thread holds the part of the destination register that
+ * the kernel works on, so the math thread must lend that part to the unpack thread for the copy.
+ * tile_regs_borrow starts the loan and tile_regs_return ends it. Both calls do nothing on other
  * architectures and in kernels without unpack-to-dest.
  *
  * @param dfb             Dataflow buffer id to read the tile from; copy_init must already target it
