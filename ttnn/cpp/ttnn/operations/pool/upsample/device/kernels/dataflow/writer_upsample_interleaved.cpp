@@ -18,8 +18,6 @@ void kernel_main() {
     */
     uint32_t num_blocks_to_read = get_arg(args::num_blocks_to_read);
     uint32_t start_block_id = get_arg(args::start_block_id);
-    // Output height and width are runtime args, so one binary serves every
-    // spatial size.
     const uint32_t height = get_arg(args::height);
     const uint32_t width = get_arg(args::width);
 
