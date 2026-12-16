@@ -93,8 +93,10 @@
 // the source), window row a's span at a * span_rows L1 rows of 32 values. The taps of a window row overlap from one
 // position to the next, so a span holds each stick once where the tap blocks hold it kW times: the entry is
 // kH * (32 + kW - 1) sticks instead of kH * kW * 32. The fused unit unpacks a span's K tiles at the stick's pitch, as
-// it unpacks a tap's block. Every other unit (a tile-row that crosses to the next output row, or holds the output's
-// last positions) is gathered as TAPS gathers it.
+// it unpacks a tap's block. In every other unit, a tile-row that crosses to the next output row, or holds the output's
+// last positions, is gathered as TAPS gathers it; a tile-row in one output row is gathered as shared runs: for each
+// window row, one run of sticks for the taps of even b and one for those of odd b, back to back up to the end of the
+// taps' blocks, which the fused unit unpacks each tap's K tiles from.
 //
 // A NEO with no unit in the last round recomputes the round's first unit; the writer stores it again (identical
 // bytes). Inside a unit, a tile-row past the last one (M_b > 1 only) repeats the last tile-row.
@@ -202,6 +204,10 @@ void kernel_main() {
         span_sticks * stick_bytes <= span_block_bytes && kernel_h * span_block_bytes <= taps * tap_block_bytes,
         "spans: an entry of tap blocks holds the window rows' spans");
     static_assert(span_sticks * stick_bytes <= NOC_MAX_BURST_SIZE, "spans: a span is one packet");
+    static_assert(
+        conv2d_spans::shared_run_sticks(kernel_w, 0) <= span_sticks &&
+            conv2d_spans::shared_row_sticks(kernel_w) <= kernel_w * TILE_ROWS,
+        "spans: a shared run is no longer than a span, and a window row's runs fit its taps' blocks");
 #endif
 #else
     // DENSE: one entry a tile-row, rows of entry_tiles*32 values (the host's Geometry::dense: C_in % 32 != 0).
@@ -1062,6 +1068,19 @@ void kernel_main() {
                 for (uint32_t a = 0; a < kernel_h; ++a) {
                     const uint32_t ii = oi0 * stride_h + a * dil_h;
                     read_run(a * span_block_bytes, (img0 * in_h + ii) * in_w_stride + oj0, span_sticks, 1, a);
+                }
+            } else if (conv2d_spans::tile_row_in_output_row(row, positions, out_w)) {
+                // --- shared runs: the sticks of window row a's taps of one parity, one run ---
+                for (uint32_t a = 0; a < kernel_h; ++a) {
+                    const uint32_t row_stick = (img0 * in_h + oi0 * stride_h + a * dil_h) * in_w_stride + oj0;
+                    for (uint32_t parity = 0; parity < conv2d_spans::shared_runs(kernel_w); ++parity) {
+                        read_run(
+                            conv2d_spans::shared_run_first_stick(kernel_h, kernel_w, a, parity) * stick_bytes,
+                            row_stick + parity,
+                            conv2d_spans::shared_run_sticks(kernel_w, parity),
+                            1,
+                            a);
+                    }
                 }
             } else
 #endif

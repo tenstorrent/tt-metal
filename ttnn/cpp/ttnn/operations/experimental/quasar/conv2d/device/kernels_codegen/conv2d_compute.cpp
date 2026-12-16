@@ -168,7 +168,9 @@ ALWI void tilize_entries(In& rows, Out& tiles, uint32_t count) {
 // (rows (a*kW + b) * C_in + c, unpadded: span_tiles tiles), then the padded taps. A unit as spans runs its products
 // over the dense K tiles, half as many where C_in is 16; any other unit over the padded taps, as TAPS does. Both read
 // their entries at the same pitch, and which a unit is follows from its tile-rows alone, by the rule the reader
-// gathers it by.
+// gathers it by. In a unit over the padded taps the reader gathers a tile-row that lies in one output row as shared
+// runs (the taps of a window row with b of one parity in one run of sticks): such a tile-row's K tiles start at the
+// tap's first stick in its run, the other tile-row's at the tap's block.
 #if defined(CONV2D_FUSED_TILIZE) || defined(CONV2D_MB2)
 // One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
 constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
@@ -499,7 +501,25 @@ void kernel_main() {
             get_arg(args::window_row_faces) * 16 == get_arg(args::in_c) && span_tiles < K_t &&
             entry_tiles * 32 >= get_arg(args::taps) / get_arg(args::kernel_w) * span_block_rows,
         "spans: window rows of whole K tiles read at the stick's pitch, their spans within an entry");
+    constexpr uint32_t spans_kernel_w = get_arg(args::kernel_w);
+    constexpr uint32_t spans_kernel_h = get_arg(args::taps) / spans_kernel_w;
+    static_assert(
+        get_arg(args::window_depth_blocks) % M_b == 0, "spans: a NEO's slots of the window ring are whole units");
     constexpr uint32_t spans_out_w = get_arg(args::out_w);
+    // Where each tap's 32 sticks start in an entry gathered as shared runs, in L1 rows of 32 values: worked out here
+    // once, not for every K tile of every unit.
+    struct SharedTapRows {
+        uint32_t of[get_arg(args::taps)];
+    };
+    static constexpr SharedTapRows shared_tap_rows = [] {
+        SharedTapRows rows{};
+        for (uint32_t tap = 0; tap < get_arg(args::taps); ++tap) {
+            rows.of[tap] = conv2d_spans::shared_tap_first_stick(
+                               spans_kernel_h, spans_kernel_w, tap / spans_kernel_w, tap % spans_kernel_w) *
+                           get_arg(args::in_c) / conv2d_spans::TILE;
+        }
+        return rows;
+    }();
     constexpr uint32_t spans_positions = get_arg(args::out_positions);
     constexpr uint32_t spans_m_tiles = get_arg(args::m_tiles);
     constexpr uint32_t spans_threads = get_arg(args::compute_threads);
@@ -668,7 +688,7 @@ void kernel_main() {
             row_column = conv2d_spans::column_after(row_column, spans_row_step, spans_out_w);
         }
         // The unit's K tiles: the dense ones where the reader gathered it as spans (every tile-row in one output
-        // row), else the padded taps.
+        // row), else the padded taps, which the reader gathered a tile-row in one output row as shared runs for.
         const bool unit_as_spans = row_in_output_row[0] && row_in_output_row[1];
         const uint32_t k_first = unit_as_spans ? 0 : span_tiles;
         const uint32_t k_end = unit_as_spans ? span_tiles : K_t;
@@ -704,10 +724,19 @@ void kernel_main() {
                     unpack_wait_front_stream(dfb::cb_weight, landed);
                 }
 #if defined(CONV2D_SPANS)
-                // K tile k: a dense tile of a window row's span, or a tile column of a tap's block
-                const uint32_t col = unit_as_spans
-                                         ? (k / span_row_tiles) * span_block_rows + k % span_row_tiles
-                                         : ((k - span_tiles) / tap_cols) * tap_block_rows + (k - span_tiles) % tap_cols;
+                // K tile k in tile-row i's entry (col[i]): a dense tile of a window row's span, or a tile column of a
+                // tap, from the tap's block or, in a tile-row gathered as shared runs, from the tap's first stick in
+                // its run
+                uint32_t col[M_b];
+                if (unit_as_spans) {
+                    col[0] = col[1] = (k / span_row_tiles) * span_block_rows + k % span_row_tiles;
+                } else {
+                    const uint32_t tap = (k - span_tiles) / tap_cols;
+                    const uint32_t tap_col = (k - span_tiles) % tap_cols;
+                    for (uint32_t i = 0; i < M_b; ++i) {
+                        col[i] = (row_in_output_row[i] ? shared_tap_rows.of[tap] : tap * tap_block_rows) + tap_col;
+                    }
+                }
 #elif defined(CONV2D_TAPS)
                 // K tile k: tile column k % tap_cols of tap k / tap_cols' block
                 const uint32_t col = (k / tap_cols) * tap_block_rows + k % tap_cols;
@@ -725,8 +754,13 @@ void kernel_main() {
                         pass_w0 + k * N_b * s_wt,
                         s_wt);
 #else
+#ifdef CONV2D_SPANS
+                    mb2::product_k<N_sub>(
+                        walk, unit_win0 + col[0], unit_win1 + col[1], dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
+#else
                     mb2::product_k<N_sub>(
                         walk, unit_win0 + col, unit_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
+#endif
                     walk ^= 1;
 #endif
                 }
@@ -790,8 +824,12 @@ void kernel_main() {
 #ifdef CONV2D_WINDOW_IN_PLACE
         unit_first += unit_rows;
 #else
+#ifdef CONV2D_SPANS
+        rows.pop_front(M_b);  // the unit's entries in one pop: this NEO's slots are whole units, so they never wrap
+#else
         rows.pop_front(1);  // one entry at a time: the pair may wrap around this NEO's slots
         rows.pop_front(1);
+#endif
 #endif
     }
 #ifdef CONV2D_WINDOW_IN_PLACE
