@@ -18,6 +18,7 @@ namespace ckernel::sfpu {
 // independent rows on its own, so the second chain fills the first chain's dependency stalls.
 template <int max_iter>
 sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFloat in0, sfpi::vFloat in1) {
+    static_assert(max_iter == 0 || max_iter == 2, "_softsign_x2_ implements only the 0- and 2-step reciprocals");
     sfpi::vFloat y0 = sfpi::approx_recip(in0);
     sfpi::vFloat y1 = sfpi::approx_recip(in1);
     if constexpr (max_iter > 0) {
@@ -51,9 +52,11 @@ inline void calculate_softsign() {
         sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
         sfpi::vFloat reciprocal0, reciprocal1;
         _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(reciprocal0, reciprocal1, denominator0, denominator1);
-        // Reload v: keeping both inputs live across the two interleaved chains exceeds the 8 LRegs.
-        v0 = sfpi::dst_reg[0];
-        v1 = sfpi::dst_reg[1];
+        if constexpr (!APPROXIMATION_MODE) {
+            // Reload v: keeping both inputs live across the two interleaved 2-step chains exceeds the 8 LRegs.
+            v0 = sfpi::dst_reg[0];
+            v1 = sfpi::dst_reg[1];
+        }
         sfpi::dst_reg[0] = v0 * reciprocal0;
         sfpi::dst_reg[1] = v1 * reciprocal1;
         sfpi::dst_reg += 2;

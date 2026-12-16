@@ -18,6 +18,8 @@ namespace ckernel {
 namespace sfpu {
 
 // Computes the reciprocal of a floating point value x.
+// _softsign_x2_ (ckernel_sfpu_softsign.h) interleaves two copies of the max_iter = 0 and 2 non-normalized
+// paths; keep the seed and the NaN check in sync.
 // normalized=true requires a finite input with magnitude in [1, 2).
 template <int max_iter = 2, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat x) {
