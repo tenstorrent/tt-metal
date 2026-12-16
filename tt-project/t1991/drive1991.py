@@ -113,10 +113,16 @@ def frames_for(seconds):
 assert [frames_for(s) for s in (5, 6, 10, 15)] == [124, 158, 243, 362]
 
 
-ABA = ("off", "on", "off2")  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
+ABA = (
+    "off",
+    "on",
+    "off2",
+)  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
 
 
-def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on"), seeds=None):
+def _cell(
+    name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on"), seeds=None
+):
     """pk: MINIMAX_H3_PROMPT_KEYFRAMES as serving's request_env sends it for mode h3-10eros-max (h3.py:949)."""
     return {
         "name": name,
@@ -139,6 +145,10 @@ JOBS = {
     "j1": [
         _cell("st5", 5, "l83", "st", "0", sides=Z3, seeds=(42,)),
         _cell("tx5", 5, "l83", "tx", "1", sides=Z3, seeds=(42,)),
+    ],
+    "j2": [
+        _cell("fl10p4", 10, "l43", "fl", "1", sides=Z3, seeds=(42,)),
+        _cell("st6", 6, "l83", "st", "0", sides=Z3, seeds=(42,)),
     ],
 }
 
