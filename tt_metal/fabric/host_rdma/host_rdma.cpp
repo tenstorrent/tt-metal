@@ -32,6 +32,7 @@
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
+#include <internal/fabric/inter_domain.hpp>
 
 namespace tt::tt_fabric::host_rdma {
 
@@ -111,9 +112,20 @@ void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const
     }
 }
 
-sabi::Channel inactive_channel_entry(const fabric_connection_info_t& router, uint32_t max_payload) {
+std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId chip) {
+    std::vector<tt_metal::CoreCoord> cores;
+    for (const tt::umd::CoreCoord& core :
+         cluster.get_soc_desc(chip).get_cores(CoreType::DRAM, tt::CoordSystem::TRANSLATED)) {
+        cores.emplace_back(core.x, core.y);
+    }
+    return cores;
+}
+
+// A packet's source is a multiple of max_payload past its request's, so this keeps an aligned DRAM source aligned.
+sabi::Channel inactive_channel_entry(
+    const fabric_connection_info_t& router, uint32_t max_payload, uint32_t dram_read_alignment) {
     sabi::Channel entry{};
-    entry.max_payload = tt::round_down(max_payload, sabi::NOC_ALIGNMENT);
+    entry.max_payload = tt::round_down(max_payload, std::max(sabi::NOC_ALIGNMENT, dram_read_alignment));
     entry.router_x = router.edm_noc_x;
     entry.router_y = router.edm_noc_y;
     entry.slots_base = router.edm_buffer_base_addr;
@@ -157,15 +169,17 @@ private:
 std::shared_ptr<HostRdmaService> HostRdmaService::create(
     std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
     tt_metal::CoreCoord logical_core,
-    ServiceCore core) {
+    ServiceCore core,
+    DomainId domain) {
     TT_FATAL(mesh_device != nullptr, "The host_rdma service needs a mesh device");
-    return std::shared_ptr<HostRdmaService>(new HostRdmaService(std::move(mesh_device), logical_core, core));
+    return std::shared_ptr<HostRdmaService>(new HostRdmaService(std::move(mesh_device), logical_core, core, domain));
 }
 
 HostRdmaService::HostRdmaService(
     std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
     tt_metal::CoreCoord logical_core,
-    ServiceCore core) :
+    ServiceCore core,
+    DomainId domain) :
     mesh_device_(std::move(mesh_device)),
     context_(mesh_device_->impl().metal_context()),
     cluster_(context_.get_cluster()),
@@ -214,16 +228,40 @@ HostRdmaService::HostRdmaService(
     layout_addr_ = tt::align(l1_base, sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
-    const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, sabi::LAYOUT_ALIGNMENT);
-    const uint32_t staging_stride =
-        tt::align(static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()), sabi::LAYOUT_ALIGNMENT);
+    const uint32_t dram_read_alignment = hal.get_read_alignment(tt::tt_metal::HalMemType::DRAM);
+    const uint32_t staging_alignment = std::max(sabi::LAYOUT_ALIGNMENT, dram_read_alignment);
+    const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, staging_alignment);
+    // The kernel pads each slot's header to put its payload at the DRAM read alignment.
+    const uint32_t staging_stride = tt::align(
+        static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()) + dram_read_alignment,
+        staging_alignment);
     TT_FATAL(
         staging_addr + sabi::WINDOW * staging_stride <= l1_end,
         "The host_rdma service core's L1 cannot hold {} staging slots of {} B",
         sabi::WINDOW,
         staging_stride);
 
+    const ServiceInfo info{
+        .node = node_,
+        .domain = domain,
+        .virtual_core = virtual_core_,
+        .on_dram = on_dram,
+        .l1_noc_offset = l1_noc_offset_,
+        .layout_addr = layout_addr_,
+        .channels_toward = {},
+        .dram_read_alignment = dram_read_alignment,
+        .dram_cores = dram_cores(cluster_, chip_),
+        .domains = {{domain, 0}},
+        .sources = {{domain, OWN_DOMAIN_SLOT}}};
+    domain_entries_.assign(sabi::MAX_DOMAINS, std::nullopt);
+    domain_entries_[0] = domain;
+
     auto layout = std::make_unique<sabi::Layout>();
+    const CompletionRegion completions = info.completions();
+    layout->domains[0] = sabi::Domain{
+        .completion_row_addr = completions.addr + OWN_DOMAIN_SLOT * static_cast<uint32_t>(sizeof(sabi::CompletionRow)),
+        .completion_x = static_cast<uint16_t>(completions.virtual_core.x),
+        .completion_y = static_cast<uint16_t>(completions.virtual_core.y)};
     layout->header.staging_addr = staging_addr;
     layout->header.staging_stride = staging_stride;
     if (on_dram) {
@@ -240,14 +278,7 @@ HostRdmaService::HostRdmaService(
 
     kernel_ = launch_service_kernel(*mesh_device_, logical_core, core_, dram_noc, layout_addr_);
     client_ = std::make_unique<HostRdmaClient>(
-        std::make_unique<OwnerServiceL1>(*writer_, cluster_, chip_, virtual_core_, l1_noc_offset_),
-        ServiceInfo{
-            .node = node_,
-            .virtual_core = virtual_core_,
-            .on_dram = on_dram,
-            .l1_noc_offset = l1_noc_offset_,
-            .layout_addr = layout_addr_,
-            .channels_toward = {}});
+        std::make_unique<OwnerServiceL1>(*writer_, cluster_, chip_, virtual_core_, l1_noc_offset_), info);
 }
 
 void HostRdmaService::barrier_service_core() const {
@@ -272,6 +303,92 @@ HostRdmaService::~HostRdmaService() noexcept {
 
 uint32_t HostRdmaService::channel_addr(uint32_t entry) const {
     return layout_addr_ + offsetof(sabi::Layout, channels) + entry * static_cast<uint32_t>(sizeof(sabi::Channel));
+}
+
+uint32_t HostRdmaService::domain_addr(uint32_t entry) const {
+    return layout_addr_ + offsetof(sabi::Layout, domains) + entry * static_cast<uint32_t>(sizeof(sabi::Domain));
+}
+
+void HostRdmaService::write_domain_entry(uint32_t entry, const sabi::Domain& d) {
+    tt_driver_atomics::sfence();
+    writer_->write(&d, sizeof(d), domain_addr(entry));
+    tt_driver_atomics::sfence();
+    barrier_service_core();
+}
+
+void HostRdmaService::add_domain(DomainId domain, const DomainCompletions& completions) {
+    TT_FATAL(
+        domain != client_->info().domain,
+        "The host_rdma service on {} counts writes into its own domain {} already",
+        node_,
+        domain);
+    TT_FATAL(
+        !client_->info().domains.contains(domain),
+        "The host_rdma service on {} writes into domain {} already: remove it first",
+        node_,
+        domain);
+    TT_FATAL(
+        completions.slot < sabi::MAX_DOMAINS,
+        "Completion slot {} is past the {} a domain hands out",
+        completions.slot,
+        sabi::MAX_DOMAINS);
+    const auto it = std::find(domain_entries_.begin(), domain_entries_.end(), std::nullopt);
+    TT_FATAL(
+        it != domain_entries_.end(),
+        "The host_rdma service on {} writes into at most {} domains",
+        node_,
+        sabi::MAX_DOMAINS);
+    const auto entry = static_cast<uint32_t>(it - domain_entries_.begin());
+    write_domain_entry(
+        entry,
+        sabi::Domain{
+            .completion_row_addr =
+                completions.region.addr + completions.slot * static_cast<uint32_t>(sizeof(sabi::CompletionRow)),
+            .completion_x = static_cast<uint16_t>(completions.region.virtual_core.x),
+            .completion_y = static_cast<uint16_t>(completions.region.virtual_core.y)});
+    *it = domain;
+    client_->add_domain(domain, entry);
+}
+
+void HostRdmaService::remove_domain(DomainId domain) {
+    TT_FATAL(domain != client_->info().domain, "The host_rdma service on {} can't leave its own domain", node_);
+    const auto it = std::find(domain_entries_.begin(), domain_entries_.end(), std::optional<DomainId>(domain));
+    if (it == domain_entries_.end()) {
+        return;
+    }
+    write_domain_entry(static_cast<uint32_t>(it - domain_entries_.begin()), sabi::Domain{});
+    *it = std::nullopt;
+    client_->remove_domain(domain);
+}
+
+void HostRdmaService::add_source(DomainId source, uint32_t slot) {
+    TT_FATAL(slot < sabi::MAX_DOMAINS, "Completion slot {} is past the {} a domain hands out", slot, sabi::MAX_DOMAINS);
+    const auto& sources = client_->info().sources;
+    TT_FATAL(!sources.contains(source), "The chip of {} counts writes from domain {} already", node_, source);
+    for (const auto& [other, taken] : sources) {
+        TT_FATAL(taken != slot, "Completion slot {} on {} belongs to domain {}", slot, node_, other);
+    }
+    clear_completions(slot);
+    client_->add_source(source, slot);
+}
+
+void HostRdmaService::remove_source(DomainId source) {
+    TT_FATAL(source != client_->info().domain, "The host_rdma service on {} always counts its own domain", node_);
+    const auto& sources = client_->info().sources;
+    const auto it = sources.find(source);
+    if (it == sources.end()) {
+        return;
+    }
+    clear_completions(it->second);
+    client_->remove_source(source);
+}
+
+void HostRdmaService::clear_completions(uint32_t slot) {
+    const sabi::CompletionRow zeros{};
+    tt_driver_atomics::sfence();
+    writer_->write(zeros, sizeof(zeros), completion_region().addr + slot * static_cast<uint32_t>(sizeof(zeros)));
+    tt_driver_atomics::sfence();
+    barrier_service_core();
 }
 
 uint32_t HostRdmaService::read_word(uint32_t addr) const {
@@ -326,7 +443,8 @@ uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
         fabric_context.get_fabric_max_payload_size_bytes(),
         router.buffer_size_bytes - fabric_context.get_fabric_packet_header_size_bytes()));
 
-    const sabi::Channel entry = inactive_channel_entry(router, max_payload);
+    const sabi::Channel entry =
+        inactive_channel_entry(router, max_payload, context_.hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM));
     cluster_.write_core(
         &entry,
         offsetof(sabi::Channel, queue),
@@ -351,7 +469,10 @@ void HostRdmaService::write(const WriteRequest& request) { write_batch(std::span
 
 void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     for (const auto& request : requests) {
-        channel_toward(request.dst);
+        // A peer domain's fabric nodes can reuse this domain's numbers: only the service's own domain checks them.
+        if (request.dst_domain.value_or(client_->info().domain) == client_->info().domain) {
+            channel_toward(request.dst);
+        }
     }
     client_->write_batch(requests);
 }
@@ -380,6 +501,34 @@ std::string HostRdmaService::describe() const {
             entry.num_slots);
     }
     return out;
+}
+
+void add_completions_to_metadata(
+    internal::InterDomainMetadata& metadata, const HostRdmaService& service, DomainId peer) {
+    const auto& sources = service.info().sources;
+    const auto slot = sources.find(peer);
+    TT_FATAL(slot != sources.end(), "Domain {} has no completion slot here: add_source first", peer);
+    const CompletionRegion region = service.completion_region();
+    metadata.completion_region_base = region.addr;
+    metadata.assigned_domain_credit_slot = slot->second;
+    metadata.flows_per_domain = sabi::FLOWS_PER_DOMAIN;
+    metadata.completion_core_x = static_cast<uint32_t>(region.virtual_core.x);
+    metadata.completion_core_y = static_cast<uint32_t>(region.virtual_core.y);
+}
+
+DomainCompletions completions_from_metadata(const internal::InterDomainMetadata& peer) {
+    TT_FATAL(
+        peer.flows_per_domain == sabi::FLOWS_PER_DOMAIN,
+        "Domain {} counts {} flows per source domain, this build {}",
+        peer.domain_id,
+        peer.flows_per_domain,
+        sabi::FLOWS_PER_DOMAIN);
+    return DomainCompletions{
+        .region =
+            CompletionRegion{
+                .virtual_core = tt_metal::CoreCoord(peer.completion_core_x, peer.completion_core_y),
+                .addr = peer.completion_region_base},
+        .slot = peer.assigned_domain_credit_slot};
 }
 
 }  // namespace tt::tt_fabric::host_rdma

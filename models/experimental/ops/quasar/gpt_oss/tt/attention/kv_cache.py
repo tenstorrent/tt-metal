@@ -4,9 +4,10 @@
 import torch
 
 import ttnn
-from models.common.utility_functions import nearest_y
+from models.common.utility_functions import is_quasar, nearest_y
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name, get_compute_grid_size
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_activation_dtype
 
 from .config import AttentionConfig
 
@@ -51,6 +52,11 @@ def init_kv_cache(
             config.max_seq_len,
             config.head_dim,
         ]
+
+    # On Quasar, SDPA does not accept MXFP8 KV caches; keep block-float KV requests in bfloat16
+    # even when BF8_AS_MXFP8P / BF8_AS_MXFP8R is enabled for weights.
+    if is_quasar():
+        cache_dtype = resolve_quasar_activation_dtype(cache_dtype)
 
     # Create K cache
     mesh_mapper = (
