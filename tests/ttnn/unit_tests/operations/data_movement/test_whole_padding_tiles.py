@@ -289,3 +289,28 @@ def test_whole_padding_tiles_to_sharded(device, op, strategy, shard_shape, core_
         result = ttnn.interleaved_to_sharded(padded, memory_config)
     assert result.memory_config() == memory_config
     assert_equal(torch_input, ttnn.to_torch(result))
+
+
+@pytest.mark.parametrize("op", list(_RESHAPES))
+def test_reshape_whole_padding_tiles_uint8(device, op):
+    """tilize_with_val_padding takes no uint8, so the rebuild widens to uint32 and narrows back."""
+    torch_input = (torch.arange(64 * 96, dtype=torch.int32) % 256).reshape([1, 1, 64, 96])
+    row_major = ttnn.from_torch(torch_input, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.typecast(ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), 7), ttnn.uint8)
+    assert padded.dtype == ttnn.uint8 and list(padded.padded_shape) == [1, 1, 64, 128]
+
+    result = _RESHAPES[op](padded)
+    assert result.dtype == ttnn.uint8
+    assert_equal(torch_input.reshape(list(result.shape)), ttnn.to_torch(result).to(torch.int32))
+
+
+def test_interleaved_to_sharded_grid_sized_after_normalizing(device):
+    """The CoreCoord overload sizes its grid for the normalized tensor: [64, 96] in [64, 32] width shards needs 3 cores,
+    though the input's padded width of 128 would need 4."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    padded = _whole_padding_tiles(device, torch_input, [1, 1, 64, 128])
+    result = ttnn.interleaved_to_sharded(
+        padded, ttnn.CoreCoord(3, 1), [64, 32], ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.ShardOrientation.ROW_MAJOR
+    )
+    assert_equal(torch_input, ttnn.to_torch(result))

@@ -41,7 +41,7 @@ ttnn::Tensor interleaved_to_sharded(
 }
 
 ttnn::Tensor interleaved_to_sharded(
-    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& input_tensor_arg,
     const std::variant<CoreCoord, CoreRangeSet>& grid,
     const std::array<uint32_t, 2> shard_shape,
     const TensorMemoryLayout shard_scheme,
@@ -49,6 +49,9 @@ ttnn::Tensor interleaved_to_sharded(
     const std::optional<DataType>& data_type_arg,
     const std::optional<bool>& keep_l1_aligned) {
     validate_shard_shape(shard_shape);
+    // The grid is sized for the tensor the primitive receives, so normalize first.
+    const ttnn::Tensor normalized_input = operations::data_movement::with_default_tile_padding(input_tensor_arg);
+    const ttnn::Tensor& input_tensor = normalized_input;
     TT_FATAL(
         input_tensor.padded_shape()[-1] > 0,
         "Input tensor width must be greater than 0, got shape {}",
@@ -86,7 +89,7 @@ ttnn::Tensor interleaved_to_sharded(
     MemoryConfig sharded_mem_config = MemoryConfig{shard_scheme, BufferType::L1, shard_spec};
 
     return ttnn::prim::interleaved_to_sharded(
-        operations::data_movement::with_default_tile_padding(input_tensor),
+        input_tensor,
         sharded_mem_config,
         data_type_arg.value_or(input_tensor.dtype()),
         keep_l1_aligned.value_or(false));
