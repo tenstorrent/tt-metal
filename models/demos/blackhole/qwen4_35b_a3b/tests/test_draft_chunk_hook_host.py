@@ -100,4 +100,41 @@ def test_a_mid_prompt_record_restore_continues_from_the_snapshot():
 
 def test_off_path_the_base_hook_is_untouched():
     assert dh.DraftPrefillHook.end_chunk is not DraftChunkHook.end_chunk
-    assert DraftChunkHook.begin is dh.DraftPrefillHook.begin and DraftChunkHook.a is dh.DraftPrefillHook.a
+    assert not hasattr(dh.DraftPrefillHook, "set_targets")  # tail-only lives in the chunk subclass only
+
+
+@pytest.mark.parametrize("w", [128, 512, 4096])
+def test_tail_only_ring_equals_full_fill_at_every_target(w, monkeypatch):
+    """QWEN4_DRAFT_HOOK_TAIL_ONLY=1 + targets (record positions + n): at each target the visible window [t - 2048, t) and DLEN equal the true rows (the every-chunk fill's content, tests above); skipped chunks do no tap read."""
+    monkeypatch.setenv("QWEN4_DRAFT_HOOK_TAIL_ONLY", "1")
+    n, targets = 20000, [4096, 12288, 20000]
+    rows = torch.randn(5, n, H).to(torch.bfloat16)
+    tail = t.FakeDrafter()
+    tail.start_lane(0, 0)
+    hk = mk(tail)
+    hk.set_targets(0, targets)
+    reads = []
+    orig = hk.read_all
+    hk.read_all = lambda x: (reads.append(1), orig(x))[1]
+    seen = {}
+    b = Binding("r", 0, 0, 0)
+    for ch in t._chunks(n, w):
+        hk.begin(ChunkInputs(ch, np.zeros(ch.n_pad, np.int64), None), b)
+        for k, li in enumerate((20, 24, 28, 32, 36)):
+            blk = torch.zeros(1, 1, ch.n_pad, H, dtype=torch.bfloat16)
+            blk[0, 0, : ch.n_real] = rows[k, ch.start : ch.end]
+            hk.a(li, blk)
+        hk.end_chunk()
+        if ch.end in targets:
+            seen[ch.end] = (
+                int(tail.dlen[0]),
+                all(torch.equal(tail.ring[0][p], rows[:, p]) for p in range(max(0, ch.end - 2048), ch.end)),
+            )
+    assert set(seen) == set(targets)
+    for e in targets:
+        assert seen[e] == (
+            e,
+            True,
+        )  # DLEN == target, window rows == the true tap rows (= what the every-chunk fill leaves, test above)
+    nchunks = len(list(t._chunks(n, w)))
+    assert len(reads) < 5 * nchunks  # something was skipped

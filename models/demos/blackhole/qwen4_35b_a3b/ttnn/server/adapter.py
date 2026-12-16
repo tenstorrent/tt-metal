@@ -1091,6 +1091,15 @@ class Qwen4MTPForCausalLM:
         except Exception as e:  # diagnostic only
             logger.warning("[qwen4] L1 note failed: %s", e)
 
+    def _draft_hook_targets(self, lane, h):
+        """QWEN4_DRAFT_HOOK_TAIL_ONLY=1: tell the draft hook where this request needs a valid ring (its record positions + n); no handle = every chunk."""
+        try:
+            hook = self.driver.backend.views[0].g0_tap
+            hook.set_targets
+        except AttributeError:
+            return
+        hook.set_targets(lane, None if h is None else list(h.positions) + [h.n])
+
     def _bind_prepare(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
         """The front half of the bind (pages, slab, the driver keywords) -> (tag, kw).  ``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails.  ``reserve`` =
         rows of an admission hold (ADM-2); None: the adapter does not know max_tokens at prefill, a lane gets the static slab's capacity (the whole context).
@@ -1106,6 +1115,7 @@ class Qwen4MTPForCausalLM:
                 lane
             )  # a prefill the cache did not open rewrites the lane's index slab (a no-op unless the lane-bound guard is on)
         kw = {} if vision is None else {"vision": vision}
+        self._draft_hook_targets(lane, h)
         if h is not None:
             kw = dict(
                 start=h.start,
