@@ -182,7 +182,10 @@ forward came from to_qkv and ff1 going from M block 2 to 4. That the on process 
 load row (`floor_rows [9728, 9984]` from the built pipeline) and the code path, not from a device-side program dump.
 
 Left on yyz2-c21u08 by this task (not removed): `/mnt/raid/smarton/fasth3-c21u08/t1951/` (job.env, job/,
-cache/jit-91b739f8f40b 748 MB, home, tmp, cwd, jobs/, out/, job.lock, job.sh, rc/). /mnt/raid 170 G free after t1.
+cache/jit-91b739f8f40b 748 MB at the copy, 3.6 G after the two jobs, home, tmp, cwd, jobs/, out/, job.lock, job.sh, rc/):
+3.8 G in all, /mnt/raid 164 G free at 02:31 PST. Left in place, in the box's change ledger as entry 10952 (undo:
+`ssh yyz2-c21u08 rm -rf --one-file-system /mnt/raid/smarton/fasth3-c21u08/t1951`; ends 2026-12-19 02:31 PST).
+Next step: none but the hand-off (result.json in the run folder); nothing is running.
 
 Next step: none for the measurement. Hand-off: done, no_push.
 
