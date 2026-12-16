@@ -79,6 +79,7 @@
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include "hostdev/rta_constants.h"
 #include "hostdev/remote_dfb_constants.h"
+#include "impl/emulation/emule_hooks.hpp"  // emule::kernel_text_slot
 
 namespace tt::tt_metal {
 enum NOC : uint8_t;
@@ -620,18 +621,17 @@ uint32_t finalize_kernel_bins(
     uint32_t& kernel_text_offset,
     uint32_t& kernel_text_size) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
-    // On emule, a core type with no kernel groups has no text. Its base_offset can still be nonzero (ETH semaphores
-    // are laid out for both ETH core types), so return it here; the slot loop below would wrap kernel_text_size.
+    // On emule, a core type with no kernel groups has no text and, as on silicon, an empty config block: its
+    // base_offset can still count semaphores laid out for it (Quasar's DRAM cores have no config buffer to hold them).
     const auto target = metal_ctx.get_cluster().get_target_device_type();
     if (target == tt::TargetDevice::Emule && kernel_groups.empty()) {
         kernel_text_offset = base_offset;
         kernel_text_size = 0;
-        return base_offset;
+        return 0;
     }
     // Emule runs host code, not RISC-V binaries. Each binary still gets a text slot, which tt-emule fills with
     // the kernel's identity, so a kernel-config block names its kernels wherever it is copied, as silicon's does.
     const bool is_emule = target == tt::TargetDevice::Emule;
-    constexpr uint32_t emule_kernel_text_size = 16;
 
     const auto& hal = metal_ctx.hal();
     uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
@@ -656,14 +656,15 @@ uint32_t finalize_kernel_bins(
             const bool stored_in_config_buffer = hal.get_core_kernel_stored_in_config_buffer(programmable_core_type);
             if (is_emule) {
                 for (uint32_t i = 0; i < num_binaries; i++) {
-                    // Emule has no fixed text address to fall back on, so text outside the config buffer is empty.
-                    const uint32_t kernel_text_offset = stored_in_config_buffer ? offset : 0;
-                    const uint32_t text_size = stored_in_config_buffer ? emule_kernel_text_size : 0;
-                    offset = tt::align(offset + text_size, l1_alignment);
+                    const auto slot = emule::kernel_text_slot(
+                        programmable_core_type,
+                        kernel->get_kernel_processor_class(),
+                        kernel->get_kernel_processor_type(static_cast<int>(i)),
+                        offset);
                     for (uint32_t processor_index : kernel->get_processor_indices_for_binary(static_cast<int>(i))) {
-                        kg->kernel_text_offsets[processor_index] = kernel_text_offset;
-                        kernel_config.kernel_text_offset()[processor_index] = kernel_text_offset;
-                        kernel_config.kernel_text_size()[processor_index] = text_size;
+                        kg->kernel_text_offsets[processor_index] = slot.offset;
+                        kernel_config.kernel_text_offset()[processor_index] = slot.offset;
+                        kernel_config.kernel_text_size()[processor_index] = slot.size;
                     }
                 }
                 continue;

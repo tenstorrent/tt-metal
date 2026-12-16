@@ -82,14 +82,14 @@ _TARGETS_MS = {
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
-        "glm_5_3": (2.01, 1.71, 3.75, 3.43),
+        "glm_5_3": (1.65, 1.55, 3.32, 3.43),
         "glm_5_3-no_indexer": (1.23, 0.99, 1.25, 1.02),
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
-        "kimi_k3_1": (1.83, 1.71, 3.23, 3.13),
-        "glm_5_3": (1.68, 1.48, 3.02, 2.84),
-        "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
+        "kimi_k3_1": (1.65, 1.60, 2.96, 2.89),
+        "glm_5_3": (1.37, 1.31, 2.64, 2.57),
+        "glm_5_3-no_indexer": (1.18, 1.13, 2.16, 2.05),
     },
 }
 # Subtorus cases with host or run variation above the default margin, keyed by
@@ -308,8 +308,8 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     )
     cutoff = case.mla._full_layers_from
     if cutoff is not None:
-        # The model's path: a forward with a chunk at or past the cutoff runs the gated path, whose gather, plan and
-        # dispatch read the chunk start on device (metadata); it must match the host-decided path.
+        # The model's path: a forward with a chunk at or past the cutoff dispatches every chunk, its plan and dispatch
+        # reading the chunk start on device (metadata); it must match the host-decided path.
         reference = case.forward(cache)  # (no metadata: gather before the cutoff, top-k then dispatch from it)
         reference_out = _device_tensors(reference)
         ttnn.deallocate(reference)

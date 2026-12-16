@@ -4,39 +4,32 @@
 
 // Two-input non-width reader: alternates blocks of sticks from each input in output order.
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/codegen/sequencers.h"
 
 void kernel_main() {
-    uint32_t num_sticks = get_arg_val<uint32_t>(0);
-    const uint32_t start_tensor = get_arg_val<uint32_t>(1);
-    const uint32_t start_tensor_id = get_arg_val<uint32_t>(2);
+    uint32_t num_sticks = get_arg(args::num_sticks);
+    const uint32_t start_tensor = get_arg(args::start_tensor);
+    const uint32_t start_tensor_id = get_arg(args::start_tensor_id);
 
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(1);
-    constexpr uint32_t ppb_0 = get_compile_time_arg_val(2);
-    constexpr uint32_t ppb_1 = get_compile_time_arg_val(3);
-    constexpr uint32_t CB_PAGE_SIZE = get_compile_time_arg_val(4);
-    constexpr uint32_t IN0_PAGE_SIZE = get_compile_time_arg_val(5);
-    constexpr uint32_t IN1_PAGE_SIZE = get_compile_time_arg_val(6);
-
-    constexpr uint32_t ta_base = 7;
-    constexpr auto ta0_args = TensorAccessorArgs<ta_base>();
-    constexpr auto ta1_args = TensorAccessorArgs<ta0_args.next_compile_time_args_offset()>();
-
-    const uint32_t src_addr_0 = get_common_arg_val<uint32_t>(0);
-    const uint32_t src_addr_1 = get_common_arg_val<uint32_t>(1);
+    constexpr uint32_t BATCH = get_arg(args::batch);
+    constexpr uint32_t ppb_0 = get_arg(args::ppb_0);
+    constexpr uint32_t ppb_1 = get_arg(args::ppb_1);
+    constexpr uint32_t CB_PAGE_SIZE = get_arg(args::out_page_size);
+    // DRAM and L1 pages have different alignment, so each accessor keeps its own buffer's pitch.
+    constexpr uint32_t IN0_PAGE_SIZE = decltype(tensor::in0)::args_t::AlignedPageSize;
+    constexpr uint32_t IN1_PAGE_SIZE = decltype(tensor::in1)::args_t::AlignedPageSize;
 
     SeqConcatState seq = seq_concat_init(
-        start_tensor, start_tensor_id, get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4), ppb_0, ppb_1);
+        start_tensor, start_tensor_id, get_arg(args::page_id_0), get_arg(args::page_id_1), ppb_0, ppb_1);
 
-    // DRAM and L1 pages have different alignment, so each accessor needs its own buffer's pitch.
-    const auto s0 = TensorAccessor(ta0_args, src_addr_0, IN0_PAGE_SIZE);
-    const auto s1 = TensorAccessor(ta1_args, src_addr_1, IN1_PAGE_SIZE);
+    const auto s0 = TensorAccessor(tensor::in0);
+    const auto s1 = TensorAccessor(tensor::in1);
 
     Noc noc;
-    CircularBuffer input_cb(cb_in);
+    DataflowBuffer input_cb(dfb::out);
 
     uint32_t sticks_left = num_sticks;
 

@@ -1474,6 +1474,8 @@ class MatmulGolden(FidelityMasking):
             tilize,
             input_A_format,
             input_B_format,
+            math_format,
+            dest_acc,
         )
 
     # Integer matmul is LoFi-only on Quasar.
@@ -1519,8 +1521,12 @@ class MatmulGolden(FidelityMasking):
         tilize: bool,
         input_A_format: DataFormat,
         input_B_format: DataFormat,
+        math_format: Optional[DataFormat],
+        dest_acc: Optional[DestAccumulation],
     ):
         torch_format = format_dict[data_format]
+        math_format = math_format or data_format
+        math_torch_format = format_dict[math_format]
 
         operand1, operand2 = self._convert_block_float_inputs(
             operand1,
@@ -1547,11 +1553,31 @@ class MatmulGolden(FidelityMasking):
                 operand1, operand2, data_format, fidelity_iter
             )
             t1, t2 = t1.view(M, K1), t2.view(K2, N)
-            partial = (
-                torch.matmul(t1, t2)
-                .view(output_dimensions[0] * output_dimensions[1])
-                .to(torch_format)
-            )
+            if dest_acc == DestAccumulation.No and math_format in (
+                DataFormat.Float16,
+                DataFormat.Float16_b,
+            ):
+                # Quasar stores the accumulator at Dest width between K tiles.
+                # Model that boundary explicitly; one fp32 torch.matmul over a
+                # deep K otherwise hides the rounding exercised by the kernel.
+                # The product and the add stay wide and round once, as the
+                # heavyweight Dest model does.
+                partial = torch.zeros((M, N), dtype=math_torch_format)
+                for k0 in range(0, K1, TILE_DIM):
+                    product = torch.matmul(
+                        t1[:, k0 : k0 + TILE_DIM].to(torch.float64),
+                        t2[k0 : k0 + TILE_DIM, :].to(torch.float64),
+                    )
+                    partial = (partial.to(torch.float64) + product).to(
+                        math_torch_format
+                    )
+                partial = partial.flatten().to(torch_format)
+            else:
+                partial = (
+                    torch.matmul(t1, t2)
+                    .view(output_dimensions[0] * output_dimensions[1])
+                    .to(torch_format)
+                )
             if res is None:
                 res = partial
             else:
@@ -4386,7 +4412,17 @@ class EltwiseBinaryGolden(FidelityMasking):
         # Compute in float32 to match the SFPU divide path, with the final cast modelling the
         # rounding on store to Dest. IEEE 754 division already produces the special-case
         # results the SFPU helper branches on (0/0 -> NaN, x/0 -> +/-inf, x/x -> 1.0).
-        return (t1.to(torch.float32) / t2.to(torch.float32)).to(t1.dtype)
+        # The SFPU divides through a multiply that reads a subnormal as zero, so flush
+        # subnormal operands to a signed zero: a subnormal over a zero divisor gives NaN.
+        tiny = torch.finfo(torch.float32).tiny
+
+        def flush(t):
+            f = t.to(torch.float32)
+            return torch.where(
+                f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f
+            )
+
+        return (flush(t1) / flush(t2)).to(t1.dtype)
 
     def _gt_int(self, t1, t2):
         return (t1 > t2).to(torch.int32)

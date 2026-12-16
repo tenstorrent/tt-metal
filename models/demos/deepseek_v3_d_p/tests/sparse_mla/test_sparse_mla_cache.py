@@ -610,7 +610,7 @@ def test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources(monke
     mla.sp_factor = 2
     mla.tp_factor = 2
     mla.ccl_num_links = 2
-    mla._sparse_kv_gather_buffer = "persistent_output"
+    monkeypatch.setattr(ttMLA, "_sparse_kv_gather_buffer", "persistent_output")
     geometry = MlaKvCacheGeometry(latent_dim=512, rope_dim=64)
     storage = SimpleNamespace(shape=(1, 1, 64, 576), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     gathered_storage = SimpleNamespace(shape=(1, 1, 256, 576), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -1187,3 +1187,48 @@ def test_sparse_cache_only_without_cache_warns_stays_sparse(mesh_device, device_
     assert any(
         "indexer has neither host weights nor a complete cache" in m for m in warnings
     ), f"expected a loud warning about the missing indexer weights/cache; got: {warnings}"
+
+
+def test_sparse_kv_gather_rows_bound_the_buffer():
+    """The gather buffer rows a layer reserves, in whole one-chunk slabs: the whole cache when it gathers whole
+    prefixes, else its compact buffer, and for a full layer with the cutoff the prefixes below it too."""
+    mla = object.__new__(ttMLA)
+    mla.max_seq_len, mla.active_seq_len = 1064960, 5120
+    mla._dispatch = None
+    assert mla._sparse_kv_gather_rows() == 1064960
+    mla._dispatch, mla._dispatch_geometry = object(), {"distinct_rows": 160 * 2048}
+    mla._dispatch_own_layer = True  # a shared layer
+    assert mla._sparse_kv_gather_rows() == 327680
+    mla._dispatch_own_layer, mla._full_layers_from = False, None  # a full layer before a shared one, no cutoff
+    assert mla._sparse_kv_gather_rows() == 1064960
+    mla._full_layers_from = 168960  # GLM-5.3: the compact buffer bounds it
+    assert mla._sparse_kv_gather_rows() == 327680
+    mla._full_layers_from = 512000  # a chunk starting below the cutoff gathers up to its end
+    assert mla._sparse_kv_gather_rows() == 517120
+    mla._full_layers_from = 1062400  # past the last whole chunk: every row
+    assert mla._sparse_kv_gather_rows() == 1064960
+
+
+def test_sparse_kv_gather_reservations_take_the_most_rows(monkeypatch):
+    """TT_CCL allocates the gather buffer at the most rows any layer reserved; a larger reservation after the allocation
+    makes the next get allocate a larger buffer and keeps the outgrown one allocated (a trace may hold its address)."""
+    ccl = object.__new__(TT_CCL)
+    ccl.mesh_device = "mesh"
+    ccl.mla_sparse_kv_gather_buffers, ccl.mla_sparse_kv_gather_rows = {}, {}
+    ccl.mla_sparse_kv_gather_outgrown = []
+    allocated = []
+
+    def from_torch(host, **_):
+        allocated.append(host.shape[2])
+        return f"rows {host.shape[2]}"
+
+    monkeypatch.setattr(ttnn, "from_torch", from_torch)
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh_device: None)
+    spec = dict(seq_len=1024, row_width=8, dtype="dtype", layout="layout")
+    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=256)
+    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=128)
+    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 256"
+    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 256" and allocated == [256]
+    ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=1024)
+    assert ccl.mla_sparse_kv_gather_outgrown == ["rows 256"]
+    assert ccl.get_mla_sparse_kv_gather_buffer(**spec) == "rows 1024"
