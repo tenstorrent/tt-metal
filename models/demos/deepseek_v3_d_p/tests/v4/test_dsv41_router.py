@@ -43,10 +43,15 @@ def _check(device, x, weight, bias, golden=None):
         hits = golden.gather(1, ids).count_nonzero().item()
         regret = (ranked.topk(6).values[:, -1] - ranked.gather(1, ids).amin(1)).max().item()
         print(f"Frozen hits={hits}/{ids.numel()} {regret=:.7g}")
-        assert hits >= 0.99 * ids.numel()
-        assert regret < 0.01
-    assert weight_error < 0.005
-    assert sum_error < 0.01
+        # Proposed Blackhole bars, f5aa8d8b4b0, s56320_c5120 chunk_10, 512 rows per layer.
+        # L0/L14 hit 3067/3072 and 3071/3072, matching the BF16-input Torch replay.
+        # No lost score on replay (smallest cut gap 3.24e-5). BF16 bias loses up to 0.053.
+        assert hits >= 0.997 * ids.numel()
+        assert regret <= 2e-5
+    # Same run including 32 tie rows, worst absolute weight/sum errors 0.003139/0.004883.
+    # Including bias in the weights gives >0.5 maximum error on both checkpoint layers.
+    assert weight_error <= 0.005
+    assert sum_error <= 0.008
 
 
 def test_router_ties(device):
