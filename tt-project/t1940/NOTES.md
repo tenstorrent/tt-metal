@@ -138,3 +138,39 @@ Exact next step:
 4. cond on c31u02 (cores 21-31,0,3; restartable 17:40-18:25 PST), stage venv + ComfyUI + VAEs + upscaler on c21u08
    (ledger entry), `scale:` note, then start the recipe detached once pid 2093622 has ended.
 5. Free c31u02's disk (v1t 40 G and, after cond, the text encoder) to over 150 G; say the G in a ROWS note.
+
+## State 17:32 PST 12-15 (run 7728, after its 4th compaction)
+
+Run 7728 began 17:09 PST (limit 120 min: hand off by 18:55 PST at the latest).
+
+Done since the 17:26 block:
+- Served recipe pinned from tree ba296b215de6 and the device job record (`steps: 4`, LOWRES_STEPS 3, REFINE_STEPS 1,
+  euler, learned upscale). The served low-step file v1t has NO PDD contract in its metadata, so the non-PDD branch runs:
+  p1 video sigmas = shift_12(linspace(1,0,4)) = [1.0, 0.96, 0.857143, 0.0]; audio = shift_3 of the same base.
+  p2 = linear_quadratic 1 step at denoise 0.3 (start sigma 0.719), audio by shift 3/12 (= ComfyUI MiniMaxH3SigmaShift 12/3).
+  ComfyUI `simple` with 3 steps is a table look-up and not exactly these: ref1940 passes the p1 sigmas itself.
+  `sig1940.py` as committed assumes a PDD contract and fails on v1t: values above replace it.
+- Re-noise for the refine pass is sigma*noise + (1-sigma)*latent on both sides. Device then puts colour back
+  (`keep_color`), the authors' code has no such step: say so with the rows.
+- Layouts: p1 video [1,24,72,32,56], p2 video [1,24,72,48,84], audio [1,32,2,405]. Device rows (N,96) ->
+  `rows.reshape(1,F,H//2,W//2,24,1,2,2).permute(0,4,1,5,2,6,3,7).reshape(1,24,F,H,W)`; audio rows (810,32) ->
+  `rows.reshape(2,405,32).permute(2,0,1)[None]`.
+- Device noise files (blx04 `/home/smarton/fasth3/data/t1940/c21/out/s42a/lat/base-s42-f243-ja1-c1/`):
+  p1 video `06-02lowres_noise_rows.o.npy`, p1 audio `03-*o.2.npy`, p2 video `05-02draw_request_latents.o.1.npy`,
+  p2 audio `07-*o.2.npy`.
+- c31u02: my 40 G copy of the low-step file removed (both hard links), /mnt/raid 143 G free. The one copy left is
+  `/mnt/raid/smarton/fasth3-t1936/v1t.safetensors` on c21u08.
+- Notes sent: update ack, ROWS note with times and disk (recipe at 10 s on c21u08 from about 18:40 PST; end-pose row of
+  the reference decode about 18:15 PST, full about 21:00 PST; recipe small-pass row 23:00 PST, end-pose 05:30 PST 12-16,
+  full clip 07:30 PST), tt-buddy reply, o948 progress.
+
+Exact next step:
+1. `noise1940.py` (blx04, fasth3-cpu): device noise rows -> `p1/p2-noise-video/audio.npy`, `noise.json`, `noise-device.json`.
+2. `bean/ref1940.py` from `tt-project/t1495/ref1495.py`: conditioning through `MiniMaxH3ImageToVideo` (same picture
+   first and last; p1 cond = same rows with keyframes encoded at 896x512), euler, p1 sigmas explicit, p2
+   linear_quadratic 1 at 0.3, split attention on the full forward, deadline pieces (exit 8 -> rerun), no colour put-back.
+3. `bean/rig1940.sh`: `cond` (c31u02) and `rec` (c21u08) with settable T / CPUS / THREADS.
+4. `scale:` note, cond on c31u02 (restartable), carry cond files through blx04 to c21u08; remove the 48 G text
+   encoder on c31u02 after; stage venv + ComfyUI + upscaler on c21u08 (ledger entry); start the recipe detached once
+   pid 2093622 (task 1895's render) has ended; watcher on blx04 pulls saves.
+5. Tail decode row when `/home/smarton/fasth3/data/t1940/c31/exp/dev-s42-tail22/shim-k25.txt` exists.
