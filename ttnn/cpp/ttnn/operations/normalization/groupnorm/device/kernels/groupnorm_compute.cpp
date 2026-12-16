@@ -1396,6 +1396,7 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
     cb_wait_front(cb_chan_scale, W);
     cb_wait_front(cb_bprime, W);
     normalize_untilize_rows<cb_output_rm>(x_cb, 0, rows_valid, centred);
+    push_pad(cb_output_rm, T - rows_valid * W);  // a short core's last chunk: the writer drains whole chunks
     cb_pop_front(x_cb, T);
 }
 
