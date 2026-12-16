@@ -764,10 +764,10 @@ def _row_independent_matmul_config(
     some sizes. This config is fixed per shape and pins the grid orientation, so
     it compiles one program. It comes from the table of measured configs. A
     shape, grid or mesh that the table has no entry for gets an untuned config
-    instead, with one warning per shape, grid and mesh. The untuned config uses the default
-    blocks, 8x8x8 with 2x2 subblocks, which do not depend on M and which
-    `minimal_matmul` runs at any row count. Only the N block shrinks to the
-    subblock width when N has fewer than 8 tiles, as in the default config.
+    instead, with one warning per shape, grid and mesh. The untuned config uses
+    the default blocks, 8x8x8 with 2x2 subblocks, which do not depend on M and
+    which `minimal_matmul` runs at any row count. Only the N block shrinks to
+    the subblock width when N has fewer than 8 tiles, as in the default config.
     """
     mesh_shape = None if mesh_shape is None else tuple(mesh_shape)
     key = (K, N, core_grid.x, core_grid.y, mesh_shape)
