@@ -92,3 +92,5 @@ This task gives rows and pairs only: no verdict here lands anything.
   No planned arm is dense, sparse, dense on the full forwards: the Sol arms are dense for forwards 1-8 and sparse for 9-11,
   with no dense end. No arm is added for message id 6773's schedule (ltx-rt-mac designs it and sends its jobs).
 - Next: unchanged (the 'Next (at the wake, when t1998-seq.rc exists)' line above), plus the forwards label on every arm line.
+- 13:02 PST: correction of the stamp above: the line marked 13:05 PST was written at 13:01 PST (the chain's try 92 was at
+  13:01:08 PST). Hand-off of run 8073: waiting on t1998-seq.rc, as before.
