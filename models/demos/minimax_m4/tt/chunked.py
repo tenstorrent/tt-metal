@@ -30,8 +30,9 @@ old slot slice + all_gather (one program per slot: ttnn.slice hashes its starts)
 
 Per-chunk context (overheads #2/#3): positions, RoPE tables and the device row tensors are built once per chunk and
 shared by the stage's layers; with M4_DEVICE_INDEXER=1 (default) the causal block mask and the block -> token expansion
-run on device (tt/expand.py), so the chunk forward has no host round trip. BRINGUP limits: chunk-aligned starts only
-(start % C == 0); the RoPE tables are still built on host (once per chunk).
+run on device (tt/expand.py), so the chunk forward has no host round trip. Both are driven by the per-row positions
+(chunk_positions), so rotated (128-aligned) starts need nothing extra. BRINGUP limit: the RoPE tables are still built on
+host (once per chunk).
 """
 
 from __future__ import annotations

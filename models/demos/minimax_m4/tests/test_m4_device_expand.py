@@ -9,6 +9,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
 from models.demos.minimax_m4.reference.golden import load_config
 from models.demos.minimax_m4.tt.expand import expand_blocks, row_positions, token_offsets
@@ -57,8 +58,8 @@ def test_m4_device_expand(mesh_device, device_params, chunk):
     gen = torch.Generator().manual_seed(5)
     offs = token_offsets(mesh_device, k, b)
     progs = None
-    for start in (0, 4 * chunk, 25 * chunk):
-        pos = start + torch.arange(sp)[:, None] * cl + torch.arange(cl)[None, :]
+    for start in (0, 4 * chunk, 25 * chunk, 4 * chunk + 7 * 128):  # the last: a rotated (128-aligned) start
+        pos = torch.tensor(rotated_chunk_positions(start, sp, cl), dtype=torch.long)
         ids = _draw_ids(pos, k, b, gen)
         # int64 -> int32 wraps 0xFFFFFFFF to -1: the same bits as the uint32 sentinel (as chunked._expand_chunk does)
         dev_ids = ttnn.from_torch(
