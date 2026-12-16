@@ -104,7 +104,7 @@ Next wake, in this order:
 4. Held-out seeds only for at most 2 passing arms: chain2011.sh held D:51,52 <arm>:51,52. Then the second ROWS note, INDEX.txt,
    the terminal reply on thread 301cc257529f9b3f, `ttp obligation receipt o1081`, result.json with message, cells, no_push.
 
-## State at 15:12 PST, run 8129: still in line on blx04, analysis written
+## State at 15:08 PST, run 8129: still in line on blx04, analysis written
 - 14:50 PST update (move the pilot to yyz2-c21u08 if feasible): route refused at 14:54 and 14:55 PST, answered at 14:58 PST.
   Read only there: broker idle, READY, no HOLD, device recovered 13:45 PST. NOT feasible for this clip: the lane's
   models/flash holds only fl2va_bf16, the cache only transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9, no voice
@@ -132,3 +132,6 @@ Next wake, in this order:
      M234:42 N:42 NE:42`; if the route is down: 'unknown'.
   6. VBench only through harness/bin/fasth3-score (list file, detached).
   Held-out seeds: masks are frozen per seed from that seed's dense clip (`masks 51 ...`, `masks 52 ...`) before its arms.
+- Wait probe changed at 15:09 PST: passes on D and M234 rendered, the chain ended, the chain's process (pid 1639413,
+  child of the detach wrapper 1639410) gone, or 16:30 PST (re-estimate; `ttp eta 2003` said 16:08 PST for the task ahead).
+  At 15:06 PST the refusal read "1 job(s) of another owner wait in its queue".
