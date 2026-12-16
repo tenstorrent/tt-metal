@@ -17,7 +17,6 @@ import ttnn
 from ....models.transformers.transformer_flux2 import Flux2Transformer
 from ....parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ....parallel.manager import CCLManager
-from ....pipelines.flux2.pipeline_flux2 import _ROW_INDEPENDENT_MATMUL_WIDTHS
 from ....utils import cache, tensor
 from ....utils.check import assert_quality
 from ....utils.padding import PaddingConfig
@@ -67,11 +66,13 @@ class ModelLocationGenerator(Protocol):
         (1, 1024, 1024, 512),
     ],
 )
-# single_blocks keeps one dual-stream block and one single block.
-@pytest.mark.parametrize("single_blocks", [False, True], ids=["all_blocks", "single_blocks"])
-# pinned_rows builds the programs for twice the rows the input has, which
-# take the row count at run time.
-@pytest.mark.parametrize("pinned_rows", [False, True], ids=["input_rows", "pinned_rows"])
+@pytest.mark.parametrize(
+    ("skip_layers", "skip_single_layers"),
+    [
+        pytest.param(0, 0, id="all_blocks"),
+        pytest.param(7, 47, id="single_blocks"),
+    ],
+)
 def test_transformer(
     mesh_device: ttnn.MeshDevice,
     sp_axis: int,
@@ -84,40 +85,26 @@ def test_transformer(
     height: int,
     width: int,
     prompt_seq_len: int,
-    single_blocks: bool,
-    pinned_rows: bool,
+    skip_layers: int,
+    skip_single_layers: int,
     model_location_generator: ModelLocationGenerator,
 ) -> None:
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     tp_factor = tuple(mesh_device.shape)[tp_axis]
-
-    spatial_seq_len = height * width // 16**2
-
-    # The single blocks' rows per device, the most any stream has.
-    rows = spatial_seq_len // sp_factor + (prompt_seq_len // sp_factor if shard_prompt else prompt_seq_len)
-    row_capacity = -(-2 * rows // 32) * 32 if pinned_rows else None
 
     logger.info(
         f"test_transformer: mesh={tuple(mesh_device.shape)}, sp={sp_factor}, tp={tp_factor}, "
         f"topology={topology}, num_links={num_links}, fsdp={fsdp}"
     )
 
-    # The check that a second image size adds no program runs on FLUX.2 klein
-    # 4B. Its linear layers have one measured matmul config for every row
-    # count, and the test sets the matmul flag as the pipeline does. FLUX.2-dev
-    # has no such configs, so its matmuls compile a program per row count. The
-    # other cases run FLUX.2-dev. All of klein's blocks together stay below the
-    # PCC threshold of this test, also without row capacity and matmul flag,
-    # so the all_blocks case keeps FLUX.2-dev. On a Ring topology the single
-    # block's proj_mlp runs an all-gather matmul, which picks its config per
-    # row count and ignores the flag, so the check does not run there.
-    second_size = pinned_rows and single_blocks and topology != ttnn.Topology.Ring
-    checkpoint = "black-forest-labs/FLUX.2-klein-4B" if second_size else "black-forest-labs/FLUX.2-dev"
-    model_name = model_location_generator(checkpoint, model_subdir="transformer")
+    model_name = model_location_generator("black-forest-labs/FLUX.2-dev", model_subdir="transformer")
     config = diffusers.Flux2Transformer2DModel.load_config(model_name, subfolder="transformer")
 
-    num_layers = 1 if single_blocks else config["num_layers"]
-    num_single_layers = 1 if single_blocks else config["num_single_layers"]
+    assert 0 <= skip_layers < config["num_layers"]
+    assert 0 <= skip_single_layers < config["num_single_layers"]
+
+    num_layers = config["num_layers"] - skip_layers
+    num_single_layers = config["num_single_layers"] - skip_single_layers
 
     # Load the reference in the checkpoint's own dtype and only the blocks under test to save on memory.
     torch_model = diffusers.Flux2Transformer2DModel.from_pretrained(
@@ -144,7 +131,6 @@ def test_transformer(
     num_heads = torch_model.config.num_attention_heads
     in_channels = torch_model.in_channels
     joint_attention_dim = torch_model.config.joint_attention_dim
-    guidance_embeds = torch_model.config.guidance_embeds
 
     ccl_manager = CCLManager(
         mesh_device=mesh_device,
@@ -164,10 +150,9 @@ def test_transformer(
 
     # HACK: The cache subfolder name modification is to ensure the cache contains all tensors for both the
     # all_blocks and single_blocks test variants. Without this, we would get invalid caches for one or the other.
-    # The pipeline's subfolder name changes with the weight layout, so a cache of an older layout is rebuilt.
-    cache_subfolder = Flux2Transformer.WEIGHT_CACHE_SUBFOLDER
-    if single_blocks:
-        cache_subfolder += f"_L{num_layers}_S{num_single_layers}"
+    cache_subfolder = (
+        "transformer" if skip_layers == skip_single_layers == 0 else f"transformer_L{num_layers}_S{num_single_layers}"
+    )
 
     tt_model = Flux2Transformer(
         in_channels=in_channels,
@@ -183,15 +168,12 @@ def test_transformer(
         padding_config=padding_config,
         is_fsdp=fsdp,
         shard_prompt=shard_prompt,
-        guidance_embeds=guidance_embeds,
-        row_capacity=row_capacity,
-        row_independent_matmul_config=num_heads * head_dim in _ROW_INDEPENDENT_MATMUL_WIDTHS,
     )
 
     cache.load_model(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
-        model_name=os.path.basename(checkpoint),
+        model_name="FLUX.2-dev",
         subfolder=cache_subfolder,
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
@@ -199,99 +181,74 @@ def test_transformer(
         is_fsdp=fsdp,
     )
 
-    def run(height: int, width: int) -> int:
-        """Run the model at an image size, check it against torch, and return
-        the program cache entries the run added."""
-        spatial_seq_len = height * width // 16**2
-        torch.manual_seed(0)
-        spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
-        prompt = torch.randn([batch_size, prompt_seq_len, joint_attention_dim])
-        timestep = torch.full([batch_size], fill_value=500)
-        guidance = torch.full([batch_size], fill_value=3) if guidance_embeds else None
+    spatial_seq_len = height * width // 16**2
 
-        # prepare for ROPE
-        text_ids = _prepare_ids(text_sequence_length=prompt_seq_len)
-        image_ids = _prepare_ids(height=height // 16, width=width // 16)
-        prompt_rope_cos, prompt_rope_sin = torch_model.pos_embed.forward(text_ids)
-        spatial_rope_cos, spatial_rope_sin = torch_model.pos_embed.forward(image_ids)
+    torch.manual_seed(0)
+    spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
+    prompt = torch.randn([batch_size, prompt_seq_len, joint_attention_dim])
+    timestep = torch.full([batch_size], fill_value=500)
+    guidance = torch.full([batch_size], fill_value=3)
 
-        tt_spatial = tensor.from_torch(spatial, device=mesh_device, mesh_axes=[None, sp_axis, None])
-        # The prompt and its RoPE follow shard_prompt, the same pairing test_transformer_profile uses.
-        prompt_mesh_axes = [None, sp_axis, None] if shard_prompt else None
-        prompt_rope_mesh_axes = [None, None, sp_axis, None] if shard_prompt else None
-        tt_prompt = tensor.from_torch(prompt, device=mesh_device, mesh_axes=prompt_mesh_axes)
-        tt_embedded_prompt = tt_model.context_embedder(tt_prompt)
-        tt_timestep = tensor.from_torch(timestep.unsqueeze(-1), dtype=ttnn.float32, device=mesh_device)
-        tt_guidance = None if guidance is None else tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
+    # prepare for ROPE
+    text_ids = _prepare_ids(text_sequence_length=prompt_seq_len)
+    image_ids = _prepare_ids(height=height // 16, width=width // 16)
+    prompt_rope_cos, prompt_rope_sin = torch_model.pos_embed.forward(text_ids)
+    spatial_rope_cos, spatial_rope_sin = torch_model.pos_embed.forward(image_ids)
 
-        tt_spatial_rope_cos = tensor.from_torch(
-            spatial_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
-        )
-        tt_spatial_rope_sin = tensor.from_torch(
-            spatial_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
-        )
-        tt_prompt_rope_cos = tensor.from_torch(
-            prompt_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
-        )
-        tt_prompt_rope_sin = tensor.from_torch(
-            prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
-        )
-        tt_combined_rope = (
-            ttnn.concat(
-                [tt_prompt_rope_cos, tt_spatial_rope_cos]
-                if tt_model.prompt_first
-                else [tt_spatial_rope_cos, tt_prompt_rope_cos],
-                dim=2,
-            ),
-            ttnn.concat(
-                [tt_prompt_rope_sin, tt_spatial_rope_sin]
-                if tt_model.prompt_first
-                else [tt_spatial_rope_sin, tt_prompt_rope_sin],
-                dim=2,
-            ),
-        )
+    tt_spatial = tensor.from_torch(spatial, device=mesh_device, mesh_axes=[None, sp_axis, None])
+    # The prompt and its RoPE follow shard_prompt, the same pairing test_transformer_profile uses.
+    prompt_mesh_axes = [None, sp_axis, None] if shard_prompt else None
+    prompt_rope_mesh_axes = [None, None, sp_axis, None] if shard_prompt else None
+    tt_prompt = tensor.from_torch(prompt, device=mesh_device, mesh_axes=prompt_mesh_axes)
+    tt_embedded_prompt = tt_model.context_embedder(tt_prompt)
+    tt_timestep = tensor.from_torch(timestep.unsqueeze(-1), dtype=ttnn.float32, device=mesh_device)
+    tt_guidance = tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
 
-        logger.info("running Torch model...")
-        with torch.no_grad():
-            torch_output = torch_model.forward(
-                hidden_states=spatial.to(torch.bfloat16),
-                encoder_hidden_states=prompt.to(torch.bfloat16),
-                timestep=timestep / 1000,
-                guidance=guidance,
-                img_ids=image_ids,
-                txt_ids=text_ids,
-            ).sample.float()
+    tt_spatial_rope_cos = tensor.from_torch(
+        spatial_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
+    )
+    tt_spatial_rope_sin = tensor.from_torch(
+        spatial_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
+    )
+    tt_prompt_rope_cos = tensor.from_torch(
+        prompt_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
+    )
+    tt_prompt_rope_sin = tensor.from_torch(
+        prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
+    )
+    tt_combined_rope = (
+        ttnn.concat([tt_spatial_rope_cos, tt_prompt_rope_cos], dim=2),
+        ttnn.concat([tt_spatial_rope_sin, tt_prompt_rope_sin], dim=2),
+    )
 
-        logger.info("running TT model...")
-        entries_before = mesh_device.num_program_cache_entries()
+    logger.info("running Torch model...")
+    with torch.no_grad():
+        torch_output = torch_model.forward(
+            hidden_states=spatial.to(torch.bfloat16),
+            encoder_hidden_states=prompt.to(torch.bfloat16),
+            timestep=timestep / 1000,
+            guidance=guidance,
+            img_ids=image_ids,
+            txt_ids=text_ids,
+        ).sample.float()
 
-        signpost("t_start")
-        tt_output = tt_model.forward(
-            spatial=tt_spatial,
-            embedded_prompt=tt_embedded_prompt,
-            timestep=tt_timestep,
-            guidance=tt_guidance,
-            spatial_rope=(tt_spatial_rope_cos, tt_spatial_rope_sin),
-            prompt_rope=(tt_prompt_rope_cos, tt_prompt_rope_sin),
-            combined_rope=tt_combined_rope,
-            spatial_sequence_length=spatial_seq_len,
-            prompt_sequence_length=prompt_seq_len,
-        )
-        signpost("t_end")
-        tt_output_torch = tensor.to_torch(tt_output, mesh_axes=[None, sp_axis, None])
-        assert_quality(torch_output, tt_output_torch, pcc=0.996, relative_rmse=0.09)
-        return mesh_device.num_program_cache_entries() - entries_before
+    logger.info("running TT model...")
 
-    run(height, width)
-    if second_size:
-        # The programs take the row count at run time, so a smaller image adds
-        # none, except that without a sharded prompt the ring attention builds
-        # its program per size, one for the dual-stream block and one for the
-        # single block. Only the single_blocks case runs it, to keep the
-        # all_blocks run within its timeout.
-        added = run(height * 3 // 4, width)
-        allowed = 0 if shard_prompt else 2
-        assert added == allowed, f"a second image size added {added} program cache entries, expected {allowed}"
+    signpost("t_start")
+    tt_output = tt_model.forward(
+        spatial=tt_spatial,
+        embedded_prompt=tt_embedded_prompt,
+        timestep=tt_timestep,
+        guidance=tt_guidance,
+        spatial_rope=(tt_spatial_rope_cos, tt_spatial_rope_sin),
+        prompt_rope=(tt_prompt_rope_cos, tt_prompt_rope_sin),
+        combined_rope=tt_combined_rope,
+        spatial_sequence_length=spatial_seq_len,
+        prompt_sequence_length=prompt_seq_len,
+    )
+    signpost("t_end")
+    tt_output_torch = tensor.to_torch(tt_output, mesh_axes=[None, sp_axis, None])
+    assert_quality(torch_output, tt_output_torch, pcc=0.996, relative_rmse=0.09)
 
 
 @pytest.mark.parametrize(
@@ -407,7 +364,7 @@ def test_transformer_profile(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
         model_name=os.path.basename(model_name),
-        subfolder=Flux2Transformer.WEIGHT_CACHE_SUBFOLDER,
+        subfolder="transformer",
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
         is_fsdp=fsdp,
@@ -449,18 +406,8 @@ def test_transformer_profile(
         prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
     )
     tt_combined_rope = (
-        ttnn.concat(
-            [tt_prompt_rope_cos, tt_spatial_rope_cos]
-            if tt_model.prompt_first
-            else [tt_spatial_rope_cos, tt_prompt_rope_cos],
-            dim=2,
-        ),
-        ttnn.concat(
-            [tt_prompt_rope_sin, tt_spatial_rope_sin]
-            if tt_model.prompt_first
-            else [tt_spatial_rope_sin, tt_prompt_rope_sin],
-            dim=2,
-        ),
+        ttnn.concat([tt_spatial_rope_cos, tt_prompt_rope_cos], dim=2),
+        ttnn.concat([tt_spatial_rope_sin, tt_prompt_rope_sin], dim=2),
     )
 
     # warmup

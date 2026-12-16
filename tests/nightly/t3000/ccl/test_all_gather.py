@@ -1792,37 +1792,3 @@ def test_all_gather_async_broadcast(
         allowed_pcc=pcc_threshold,
         use_broadcast=True,
     )
-
-
-@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-@pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
-@pytest.mark.parametrize("runtime_rows", [True, False], ids=["runtime_rows", "per_row_count"])
-def test_all_gather_rows_not_whole_tiles_one_program(mesh_device, runtime_rows):
-    """A tiled gather on dim -2 whose rows aren't whole tiles goes through the
-    composite all-gather. With runtime_rows, its broadcast and row-shift concat
-    take the rows at run time: the gather is exact, and new row counts add no
-    program. Without it, each new row count compiles its own programs."""
-    torch.manual_seed(0)
-    ring_size = mesh_device.shape[1]
-    added = []
-    for rows in [37, 45, 100, 37]:
-        chunks = [torch.randn(1, 1, rows, 256).bfloat16() for _ in range(ring_size)]
-        x = ttnn.from_torch(
-            torch.cat(chunks, dim=2),
-            device=mesh_device,
-            layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(None, 2)),
-        )
-        before = mesh_device.num_program_cache_entries()
-        out = ttnn.all_gather(x, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear, runtime_rows=runtime_rows)
-        ttnn.synchronize_device(mesh_device)
-        added.append(mesh_device.num_program_cache_entries() - before)
-        for t in ttnn.get_device_tensors(out):
-            assert torch.equal(ttnn.to_torch(t), torch.cat(chunks, dim=2)), f"rows {rows}"
-    # The fourth row count repeats the first, so it adds nothing either way.
-    if runtime_rows:
-        assert added[0] > 0 and added[1:] == [0, 0, 0], f"program cache entries added per row count: {added}"
-    else:
-        assert all(a > 0 for a in added[:3]) and added[3] == 0, f"program cache entries added per row count: {added}"

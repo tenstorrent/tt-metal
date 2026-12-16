@@ -7,7 +7,7 @@
 // the last of them migrates and the original is retired, changes here likely belong there too.
 //
 // The binding names below (dfb::src, dfb::out) and named args are this fork's interface — shared with
-// the sibling untilize_wh_metal2.cpp so a factory can bind either compute kernel with one vocabulary.
+// the sibling untilize_metal2.cpp fork so a factory can bind either compute kernel with one vocabulary.
 
 #include <cstdint>
 

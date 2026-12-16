@@ -134,8 +134,7 @@ ttnn::Tensor all_gather(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    bool use_l1_small_for_semaphores,
-    bool runtime_rows) {
+    bool use_l1_small_for_semaphores) {
     // Validate the gather dim before anything indexes the shape with it
     const int32_t input_rank = static_cast<int32_t>(input_tensor.logical_shape().rank());
     TT_FATAL(dim >= -input_rank && dim < input_rank, "Invalid gather dim {} for {}D input tensor", dim, input_rank);
@@ -155,15 +154,7 @@ ttnn::Tensor all_gather(
         // NOTE: persistent_output_tensor and sub_core_grid have no equivalent in the composite
         // path and are ignored here for now.
         return composite_common::composite_all_gather(
-            input_tensor,
-            dim,
-            std::nullopt,
-            std::nullopt,
-            memory_config,
-            subdevice_id,
-            cluster_axis,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            input_tensor, dim, std::nullopt, std::nullopt, memory_config, subdevice_id, cluster_axis);
     }
 
     return ttnn::prim::all_gather(

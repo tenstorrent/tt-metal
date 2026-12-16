@@ -202,10 +202,6 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
 
     // Device/storage checks, repeated on every cache hit.
     validate_operands_on_device(tensor_args);
-    TT_FATAL(
-        !(attributes.config.has_value() && attributes.config->transpose_core_grid.has_value()),
-        "all_gather_minimal_matmul_async takes its own transpose_core_grid argument, so the config must not set "
-        "MinimalMatmulConfig::transpose_core_grid");
 
     if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()))) {
         TT_FATAL(

@@ -10,7 +10,7 @@
 namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
-    const uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
+    constexpr uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
     constexpr uint32_t per_core_block_dim = get_arg(args::per_core_block_dim);
     // Passed explicitly rather than read off the buffers since an Int8 tensor is carried in a UInt8
     // buffer.

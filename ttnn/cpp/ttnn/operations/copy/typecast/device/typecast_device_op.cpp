@@ -3,10 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "typecast_device_op.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include "ttnn/operation.hpp"
 
 #include <tt-metalium/discovery/hal.hpp>
 
@@ -198,28 +196,6 @@ Tensor TypecastDeviceOperation::create_output_tensors(const TypecastParams& args
     return ttnn::create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.input.device());
 }
 
-ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input = tensor_args.input;
-    if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
-        // The flag stays out of the full hash. Where it has no effect, the
-        // program is the same either way.
-        TypecastParams without_flag = args;
-        without_flag.runtime_rows = false;
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
-    }
-    TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
-    // The kernels take the row counts at run time. The row width sets the page
-    // sizes, and with fewer rows than cores the core set follows the row count,
-    // so those stay in the key.
-    const auto grid = input.device()->compute_with_storage_grid_size();
-    const uint32_t num_rows = ttnn::operations::common::folded_rows(input);
-    const uint32_t rows_key = num_rows >= grid.x * grid.y ? 0 : num_rows;
-    return tt::tt_metal::operation::hash_operation<TypecastDeviceOperation>(
-        args, ttnn::operations::common::hash_spec_row_width(input), rows_key);
-}
-
 bool TypecastDeviceOperation::skip_launch(
     const operation_attributes_t& /*attributes*/,
     const tensor_args_t& /*tensor_args*/,
@@ -238,8 +214,7 @@ Tensor typecast(
     bool preserve_fp32_precision,
     bool bfp8_pack_precise,
     const std::optional<Tensor>& preallocated_output,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<TypecastDeviceOperation>(
         TypecastParams{
             .input_dtype = input.dtype(),
@@ -249,7 +224,6 @@ Tensor typecast(
             .preserve_fp32_precision = preserve_fp32_precision,
             .bfp8_pack_precise = bfp8_pack_precise,
             .sub_core_grids = sub_core_grids,
-            .runtime_rows = runtime_rows,
         },
         TypecastInputs{.input = input, .preallocated_output = preallocated_output});
 }

@@ -26,8 +26,7 @@ struct SliceWriteDeviceOperation {
     using program_factory_t = std::variant<
         SliceWriteRMShardedInputProgramFactory,
         SliceWriteTiledShardedInputProgramFactory,
-        SliceWriteRMInterleavedProgramFactory,
-        SliceWriteTiledShardedInputRuntimeShapesProgramFactory>;
+        SliceWriteRMInterleavedProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
@@ -50,7 +49,6 @@ Tensor slice_write(
     Tensor& output_tensor,
     const ttnn::Shape& slice_start,
     const ttnn::Shape& slice_end,
-    const ttnn::Shape& step,
-    bool runtime_shape = false);
+    const ttnn::Shape& step);
 
 }  // namespace ttnn::prim

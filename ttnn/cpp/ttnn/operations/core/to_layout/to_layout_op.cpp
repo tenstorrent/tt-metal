@@ -61,8 +61,7 @@ Tensor to_layout_impl(
     const std::optional<ttnn::DataType>& dtype,
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const float pad_value,
-    const bool runtime_rows) {
+    const float pad_value) {
     if (tensor_arg.layout() == layout) {
         if (dtype.has_value() and dtype.value() != tensor_arg.dtype()) {
             log_warning(
@@ -130,19 +129,7 @@ Tensor to_layout_impl(
         bool use_multicore_untilize = true;
         bool use_multicore_tilize = true;
 
-        // With runtime_rows, whole-tile shapes also take the padding ops'
-        // shape-free programs. The output must be in DRAM, since for L1 the
-        // padding ops pick their factory from the free L1. The tiles must be
-        // 32x32, the only tile size the padding ops count in.
-        const bool float_dtype =
-            tensor.dtype() == ttnn::DataType::BFLOAT16 || tensor.dtype() == ttnn::DataType::FLOAT32;
-        const auto rank = tensor.logical_shape().rank();
-        const bool shape_free = runtime_rows && float_dtype && !tensor.is_sharded() &&
-                                !output_memory_config.is_sharded() &&
-                                output_memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
-                                tensor.tensor_spec().tile() == tt::tt_metal::Tile() && rank >= 2 && rank <= 4;
-
-        if (!shape_free && not requires_padding_change(tensor, layout)) {
+        if (not requires_padding_change(tensor, layout)) {
             if (layout == ttnn::ROW_MAJOR_LAYOUT) {
                 TT_FATAL(is_allowed_row_major_dtype(tensor_arg.dtype(), dtype), "{}", kRowMajorDtypeErrorMessage);
                 return ttnn::untilize(tensor, output_memory_config, use_multicore_untilize, sub_core_grids);
@@ -195,7 +182,7 @@ Tensor to_layout_impl(
                 output_tensor_end[index] = tensor.logical_shape()[index] - 1;
             }
             return ttnn::untilize_with_unpadding(
-                tensor, output_tensor_end, output_memory_config, use_multicore_untilize, sub_core_grids, shape_free);
+                tensor, output_tensor_end, output_memory_config, use_multicore_untilize, sub_core_grids);
         }
         if (layout == ttnn::TILE_LAYOUT) {
             if (tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -242,8 +229,7 @@ Tensor to_layout_impl(
                     output_memory_config,
                     dtype,
                     use_multicore_tilize,
-                    sub_core_grids,
-                    shape_free);
+                    sub_core_grids);
             }
             if (original_rank < 2) {
                 return ttnn::reshape(
@@ -296,10 +282,9 @@ Tensor to_layout(
     const std::optional<DataType>& dtype,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const float pad_value,
-    const bool runtime_rows) {
+    const float pad_value) {
     return operations::core::CMAKE_UNIQUE_NAMESPACE::to_layout_impl(
-        tensor_arg, layout, dtype, memory_config, sub_core_grids, pad_value, runtime_rows);
+        tensor_arg, layout, dtype, memory_config, sub_core_grids, pad_value);
 }
 
 }  // namespace ttnn

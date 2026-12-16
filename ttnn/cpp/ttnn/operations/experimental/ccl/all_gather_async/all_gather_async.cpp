@@ -27,8 +27,7 @@ ttnn::Tensor all_gather_async(
     bool reverse_order,
     const std::optional<CoreRangeSet>& sub_core_grid,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "Mesh device is required for all_gather_async operation");
     uint32_t resolved_num_links =
@@ -49,9 +48,7 @@ ttnn::Tensor all_gather_async(
             ttnn::ccl::Topology::Linear,
             memory_config,
             subdevice_id,
-            /*cluster_axis*/ std::nullopt,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            /*cluster_axis*/ std::nullopt);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(
@@ -94,8 +91,7 @@ ttnn::Tensor all_gather_async(
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
     bool reverse_order,
-    const std::optional<CoreRangeSet>& sub_core_grid,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grid) {
     auto* mesh_device_ptr = input_tensor.device();
     TT_FATAL(mesh_device_ptr != nullptr, "Mesh device is required for all_gather_async operation");
     uint32_t resolved_num_links = num_links.has_value()
@@ -116,9 +112,7 @@ ttnn::Tensor all_gather_async(
             ttnn::ccl::Topology::Linear,
             memory_config,
             subdevice_id,
-            cluster_axis,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            cluster_axis);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(
@@ -161,8 +155,7 @@ ttnn::Tensor all_gather_async(
     bool reverse_order,
     const std::optional<CoreRangeSet>& sub_core_grid,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     uint32_t resolved_links = num_preferred_links.has_value()
                                   ? *num_preferred_links
                                   : ttnn::operations::ccl::common::get_num_links(mesh_device, cluster_axis);
@@ -175,15 +168,7 @@ ttnn::Tensor all_gather_async(
         log_debug(tt::LogOp, "Using composite_all_gather");
         TT_FATAL(!sub_core_grid.has_value(), "Composite All Gather OP does not currently support sub core grid");
         return composite_common::composite_all_gather(
-            input_tensor,
-            dim,
-            resolved_links,
-            ttnn::ccl::Topology::Linear,
-            memory_config,
-            subdevice_id,
-            cluster_axis,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            input_tensor, dim, resolved_links, ttnn::ccl::Topology::Linear, memory_config, subdevice_id, cluster_axis);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(
@@ -222,8 +207,7 @@ ttnn::Tensor all_gather_async_reversed(
     bool /*reverse_order*/,
     const std::optional<CoreRangeSet>& sub_core_grid,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "Mesh device is required for all_gather_async_reversed operation");
     uint32_t resolved_num_links =
@@ -243,9 +227,7 @@ ttnn::Tensor all_gather_async_reversed(
             ttnn::ccl::Topology::Linear,
             memory_config,
             subdevice_id,
-            /*cluster_axis*/ std::nullopt,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            /*cluster_axis*/ std::nullopt);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(
@@ -288,8 +270,7 @@ ttnn::Tensor all_gather_async_reversed(
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
     bool /*reverse_order*/,
-    const std::optional<CoreRangeSet>& sub_core_grid,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grid) {
     auto* mesh_device_ptr = input_tensor.device();
     TT_FATAL(mesh_device_ptr != nullptr, "Mesh device is required for all_gather_async_reversed operation");
     uint32_t resolved_num_links = num_links.has_value()
@@ -309,9 +290,7 @@ ttnn::Tensor all_gather_async_reversed(
             ttnn::ccl::Topology::Linear,
             memory_config,
             subdevice_id,
-            cluster_axis,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            cluster_axis);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(
@@ -354,8 +333,7 @@ ttnn::Tensor all_gather_async_reversed(
     bool /*reverse_order*/,
     const std::optional<CoreRangeSet>& sub_core_grid,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     uint32_t resolved_links = num_preferred_links.has_value()
                                   ? *num_preferred_links
                                   : ttnn::operations::ccl::common::get_num_links(mesh_device, cluster_axis);
@@ -367,15 +345,7 @@ ttnn::Tensor all_gather_async_reversed(
         log_debug(tt::LogOp, "Using composite_all_gather");
         TT_FATAL(!sub_core_grid.has_value(), "Composite All Gather OP does not currently support sub core grid");
         return composite_common::composite_all_gather(
-            input_tensor,
-            dim,
-            resolved_links,
-            ttnn::ccl::Topology::Linear,
-            memory_config,
-            subdevice_id,
-            cluster_axis,
-            /*use_l1_small_for_semaphores=*/false,
-            runtime_rows);
+            input_tensor, dim, resolved_links, ttnn::ccl::Topology::Linear, memory_config, subdevice_id, cluster_axis);
     }
     log_debug(tt::LogOp, "Using minimal_all_gather_async");
     return ttnn::prim::all_gather_async(

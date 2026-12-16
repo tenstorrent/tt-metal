@@ -31,8 +31,7 @@ ttnn::Tensor slice_small_vector_wrapper(
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>&& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>&& sub_core_grids) {
     const auto step_value = step.value_or(ttsl::SmallVector<int>(slice_end.size(), 1));
     return ttnn::slice(
         input_tensor,
@@ -42,8 +41,7 @@ ttnn::Tensor slice_small_vector_wrapper(
         memory_config,
         optional_output_tensor,
         pad_value,
-        sub_core_grids,
-        runtime_rows);
+        sub_core_grids);
 }
 
 }  // namespace
@@ -66,7 +64,6 @@ void bind_slice(nb::module_& mod) {
             output_tensor (ttnn.Tensor, optional): Pre-allocated output tensor. Its shape must match the slice output. Defaults to `None`.
             pad_value (float, optional): Fill value for the implicit tile padding of a TILE output. It is applied when a unit-step slice, with start indices in the last two dims that are multiples of 32, changes the size of one of the last two dims to a size that is not a multiple of 32. Defaults to `None`, which leaves the padding undefined.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
-            runtime_rows (bool, optional): For an interleaved TILE slice with unit steps and list bounds, one program serves every row count of the input. It also serves every row count of the slice whose output has at least as many tiles as the grid has cores; a smaller output gets one program per tile count. Each core's share is set on every call. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -119,8 +116,7 @@ void bind_slice(nb::module_& mod) {
                 const std::optional<float>&,
                 const std::optional<uint32_t>&,
                 const std::optional<uint32_t>&,
-                const std::optional<CoreRangeSet>&,
-                bool>(&ttnn::slice<uint32_t>),
+                const std::optional<CoreRangeSet>&>(&ttnn::slice<uint32_t>),
             nb::arg("input_tensor"),
             nb::arg("starts"),
             nb::arg("ends"),
@@ -131,8 +127,7 @@ void bind_slice(nb::module_& mod) {
             nb::arg("pad_value") = nb::none(),
             nb::arg("slice_dim") = nb::none(),
             nb::arg("num_devices") = nb::none(),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("runtime_rows") = false),
+            nb::arg("sub_core_grids") = nb::none()),
         // Overload 2: std::array version (uint32_t template parameter, size 4)
         ttnn::overload_t(
             nb::overload_cast<
@@ -143,8 +138,7 @@ void bind_slice(nb::module_& mod) {
                 const std::optional<MemoryConfig>&,
                 const std::optional<Tensor>&,
                 const std::optional<float>&,
-                const std::optional<CoreRangeSet>&,
-                bool>(&ttnn::slice<uint32_t, 4>),
+                const std::optional<CoreRangeSet>&>(&ttnn::slice<uint32_t, 4>),
             nb::arg("input_tensor"),
             nb::arg("starts"),
             nb::arg("ends"),
@@ -153,8 +147,7 @@ void bind_slice(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("pad_value") = nb::none(),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("runtime_rows") = false),
+            nb::arg("sub_core_grids") = nb::none()),
         // Overload 3: ttsl::SmallVector<int> version (int32_t template parameter)
         ttnn::overload_t(
             &slice_small_vector_wrapper,
@@ -166,8 +159,7 @@ void bind_slice(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("pad_value") = nb::none(),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("runtime_rows") = false));
+            nb::arg("sub_core_grids") = nb::none()));
 }
 void bind_slice_descriptor(nb::module_& mod) {
     nb::class_<ttnn::prim::SliceParams>(mod, "SliceParams")
@@ -182,8 +174,7 @@ void bind_slice_descriptor(nb::module_& mod) {
             &ttnn::prim::SliceParams::output_mem_config_inherited,
             "True if output_mem_config was implicitly inherited from the input tensor (no memory_config or "
             "output_tensor given by the caller) rather than explicitly requested. When set, the device operation "
-            "may adjust an inherited sharded spec to fit the sliced output shape.")
-        .def_rw("runtime_rows", &ttnn::prim::SliceParams::runtime_rows);
+            "may adjust an inherited sharded spec to fit the sliced output shape.");
 
     nb::class_<ttnn::prim::SliceInputs>(mod, "SliceInputs")
         .def(

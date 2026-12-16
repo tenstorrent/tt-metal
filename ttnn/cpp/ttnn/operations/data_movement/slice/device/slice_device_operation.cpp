@@ -7,7 +7,6 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_sharded.hpp"
@@ -462,33 +461,6 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
     // specs and slice params so any two invocations with different core-grid sizes get distinct
     // keys. Same pattern as concat fix in PR #45144 (issue #47602).
     auto factory = select_program_factory(operation_attributes, tensor_args);
-    if (std::holds_alternative<SliceTileProgramFactory>(factory) &&
-        slice_tile_program_is_row_free(operation_attributes, tensor_args)) {
-        // Input rows, output rows and the slice's start/end rows are runtime
-        // arguments, so they stay out of the key. The core set is compiled
-        // into the program: the whole grid when the output has at least one
-        // tile per core, otherwise one core per output tile. So the key holds
-        // the number of cores.
-        auto start = operation_attributes.slice_start;
-        auto end = operation_attributes.slice_end;
-        start[-2] = 0;
-        end[-2] = 0;
-        using ttnn::operations::common::hash_spec_without_rows;
-        const auto output_spec = compute_output_specs(operation_attributes, tensor_args);
-        const CoreCoord grid = tensor_args.input.device()->compute_with_storage_grid_size();
-        const uint64_t num_cores = std::min<uint64_t>(
-            output_spec.padded_shape().volume() / tt::constants::TILE_HW, static_cast<uint64_t>(grid.x) * grid.y);
-        return tt::tt_metal::operation::hash_operation<SliceDeviceOperation>(
-            start,
-            end,
-            operation_attributes.step,
-            operation_attributes.output_mem_config,
-            operation_attributes.output_mem_config_inherited,
-            factory.index(),
-            num_cores,
-            hash_spec_without_rows(tensor_args.input),
-            hash_spec_without_rows(output_spec));
-    }
     auto hash = tt::tt_metal::operation::hash_operation<SliceDeviceOperation>(
         operation_attributes.slice_start,
         operation_attributes.slice_end,
@@ -602,8 +574,7 @@ SliceDeviceOperation::tensor_return_value_t slice(
     const std::optional<uint32_t>& num_devices,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<Tensor>& preallocated_output,
-    bool output_mem_config_inherited,
-    bool runtime_rows) {
+    bool output_mem_config_inherited) {
     using OperationType = ttnn::prim::SliceDeviceOperation;
     const auto attributes = [&](const tt::tt_metal::MemoryConfig& mem_config, bool inherited) {
         return OperationType::operation_attributes_t{
@@ -615,8 +586,7 @@ SliceDeviceOperation::tensor_return_value_t slice(
             slice_dim,
             num_devices,
             sub_core_grids,
-            inherited,
-            runtime_rows};
+            inherited};
     };
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
         input,

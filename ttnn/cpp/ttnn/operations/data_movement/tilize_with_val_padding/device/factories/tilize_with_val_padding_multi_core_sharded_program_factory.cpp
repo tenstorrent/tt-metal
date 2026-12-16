@@ -197,8 +197,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreShardedFac
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args = {{"per_core_block_tile_cnt", static_cast<uint32_t>(ntiles_per_block)}},
-        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .compile_time_args =
+            {{"per_core_block_cnt", static_cast<uint32_t>(nblocks_per_core)},
+             {"per_core_block_tile_cnt", static_cast<uint32_t>(ntiles_per_block)}},
         .hw_config = compute_hw,
     });
 
@@ -212,10 +213,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreShardedFac
     ProgramRunArgs run_args;
     KernelRunArgs reader_ra{.kernel = READER};
     KernelRunArgs writer_ra{.kernel = WRITER};
-    KernelRunArgs compute_ra{.kernel = COMPUTE};
     for (const auto& core : corerange_to_cores(all_cores)) {
-        AddRuntimeArgsForNode(
-            compute_ra.runtime_arg_values, core, {{"per_core_block_cnt", static_cast<uint32_t>(nblocks_per_core)}});
         AddRuntimeArgsForNode(
             reader_ra.runtime_arg_values,
             core,
@@ -230,7 +228,6 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreShardedFac
 
     run_args.kernel_run_args.push_back(std::move(reader_ra));
     run_args.kernel_run_args.push_back(std::move(writer_ra));
-    run_args.kernel_run_args.push_back(std::move(compute_ra));
 
     if (src_sharded) {
         run_args.tensor_args.emplace(INPUT, TensorArgument{a.mesh_tensor()});

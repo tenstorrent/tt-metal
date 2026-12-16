@@ -178,11 +178,6 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_miss(
         attributes.topology == ttnn::ccl::Topology::Ring,
         "MinimalMatmulStridedReduceScatterAsync only supports Ring topology.");
     validate_operands_on_device(tensor_args);
-    TT_FATAL(
-        !(attributes.matmul_struct.config.has_value() &&
-          attributes.matmul_struct.config->transpose_core_grid.has_value()),
-        "MinimalMatmulStridedReduceScatterAsync chooses its own grid orientation, so the config must not set "
-        "transpose_core_grid");
 
     // Delegate matmul validation (dtype, layout, shape, tile alignment, config/subblock
     // constraints, etc.) — but NOT the ternary checks, because the ternary inputs belong to
