@@ -6,6 +6,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <cstddef>
@@ -129,6 +130,18 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> a_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
     std::vector<uint32_t> b_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
 
+    // The device works on 32x32 tiles, each stored as four 16x16 faces. a_data and b_data pack two bfloat16 values into
+    // each uint32_t, so view them as bfloat16 and treat each input as a row-major matrix that is one tile wide and
+    // n_tiles tiles high. Convert both to the tiled layout before the upload.
+    const uint32_t n_rows = n_tiles * TILE_HEIGHT;
+    const uint32_t n_cols = TILE_WIDTH;
+    auto as_bfloat16 = [](const std::vector<uint32_t>& packed) {
+        const auto* first = reinterpret_cast<const bfloat16*>(packed.data());
+        return std::vector<bfloat16>(first, first + (packed.size() * 2));
+    };
+    std::vector<bfloat16> a_tiled = tilize_nfaces(as_bfloat16(a_data), n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(as_bfloat16(b_data), n_rows, n_cols);
+
     const uint32_t tiles_per_cb = 4;
     // Create 3 circular buffers. These will be used by the data movement kernels to stream data into the compute cores
     // and for the compute cores to stream data out.
@@ -139,8 +152,8 @@ int main(int argc, char** argv) {
     // We're writing to a shard allocated on MeshCoordinate 0, 0, since this is a 1x1 MeshDevice
     //  When the MeshDevice is 2 dimensional, this API can be used to target specific physical devices
     // The last argument indicates if the operation is blocking or not.
-    distributed::WriteShard(cq, a, a_data, device_coord, false);
-    distributed::WriteShard(cq, b, b_data, device_coord, false);
+    distributed::WriteShard(cq, a, a_tiled, device_coord, false);
+    distributed::WriteShard(cq, b, b_tiled, device_coord, false);
 
     // A Tensix core is made up with 5 processors. 2 data movement processors, and 3 compute processors. The 2 data
     // movement processors act independent to other cores. And the 3 compute processors act together (hence 1 kernel for
@@ -199,18 +212,20 @@ int main(int argc, char** argv) {
     std::cout << "Kernel execution finished" << std::endl;
 
     // Read the output buffer.
-    std::vector<uint32_t> c_data;
+    std::vector<bfloat16> c_data;
 
     // We're reading from a shard allocated on Device Coordinate 0, 0, since this is a 1x1
     //  When the MeshDevice is 2 dimensional, this API can be used to target specific physical devices
     distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
+    // The result comes back in the tiled layout. Convert it back to row-major to line it up with a_data and b_data.
+    c_data = untilize_nfaces(c_data, n_rows, n_cols);
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
     size_t n = std::min((size_t)10, (size_t)tile_size * n_tiles);
     bfloat16* a_bf16 = reinterpret_cast<bfloat16*>(a_data.data());
     bfloat16* b_bf16 = reinterpret_cast<bfloat16*>(b_data.data());
-    bfloat16* c_bf16 = reinterpret_cast<bfloat16*>(c_data.data());
+    bfloat16* c_bf16 = c_data.data();
     for (int i = 0; i < n; i++) {
         std::cout << "  " << static_cast<float>(a_bf16[i]) << " + " << static_cast<float>(b_bf16[i]) << " = "
                   << static_cast<float>(c_bf16[i]) << "\n";
