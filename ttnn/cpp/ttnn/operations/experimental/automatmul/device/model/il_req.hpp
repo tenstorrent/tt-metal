@@ -23,7 +23,7 @@
 // Status: out of the default planning path. Since ILCF2 (DESIGN §2.33 round 13) the il price is cost1d's closed form;
 // Sim runs only under 1D_ILCF=0 with 1D_ILR on (cost1d il_req_refine, estimate_req / req_bound). It is a per-request,
 // cycle-stepped simulation (step = HOP cycles), kept for A / B only: planning prices are closed forms (DESIGN §2.38).
-// What the default path still takes from this file: nothing since PRV-10 (DESIGN §2.42; it took DELIVER before).
+// What the default path still takes from this file: HOP and DELIVER (cost1d's door_lat; 1D_ILDOOR=1: neither).
 // Units: AICLK cycles; door_gbps in GB/s (a read's channel time w_tb / (door_gbps / f) is fixed in ns).
 // Parameters (Params): door_gbps = noc::CH_GBPS; rt = IL_RT 437 (DRM 263451); iss0 / iss = IL_ISS0 108 / IL_ISS 40.5
 // (HRV job G); door_rd = noc::DOOR_RD 8 (NTP 266622); buf = IL_BUF 16; nph = IL_NPH 4 (cost1d.cpp gives their sources).
@@ -54,9 +54,9 @@ inline constexpr int EPY[8] = {11, 2, 9, 5, 11, 3, 8, 6};
 // ttsim-perf's BH NOC_DELIVER (a head flit at the NIU to its first beat in L1) + NOC_COUNT (to the status counter),
 // noc_perf.h. ttsim itself counts a data response done at tail_in + NOC_DELIVER - 2 + NOC_COUNT = head + FL + 11, i.e.
 // 11 here.
-// Spec-level (ttsim is fitted to the BH RTL, not silicon). Read only here (A / B): since PRV-10 (DESIGN §2.42) the
-// default price takes neither DELIVER nor DOOR_LAT = IL_RT - 29 HOP - DELIVER (162; IL_RT's probe crossed 17 hops, not
-// 29): the door is measured (noc::DOOR_LAT_CYC 144, noc::door_read_floor).
+// Spec-level (ttsim is fitted to the BH RTL, not silicon). The default price takes it through cost1d's DOOR_LAT =
+// IL_RT - 29 HOP - DELIVER (162; IL_RT's probe crossed 17 hops, not 29), held only until PRV-1's closed form lands;
+// debug hook 1D_ILDOOR=1 prices the measured door instead (noc::DOOR_LAT_CYC 144, noc::door_read_floor; DESIGN §2.42).
 inline constexpr int HOP = 9, NIU_Q = 20, DELIVER = 14;
 
 struct Params {

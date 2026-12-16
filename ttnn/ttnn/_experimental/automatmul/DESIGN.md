@@ -7811,7 +7811,11 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
     256 / 576 / 1088 B (4.06 / 15.51 / 31.94 / 46.84 B/clk; 576 B reproduces IBW 269155's 18.0; 1088 B is the
     channel). The unloaded slot loop (DOOR_RD 8 slots each held DOOR_LAT + FL) would cap 64 B reads at
     (144 + 2) / 8 = 18.3 cycles: refuted (a door holds >= 10 reads, or holds them shorter than DOOR_LAT + FL).
-  - The price: ILCF2's third read bound is now the busiest door's reads x the measured per-read time at saturation
+  - **Status: behind debug hook 1D_ILDOOR, default off** (merge-ready head). One of its 3 pick moves measured slower
+    (Galaxy q27_inproj, 285764, below), so the default price stays the unloaded slot loop at DOOR_LAT 162, which is
+    held only until PRV-1's closed form lands (§4 PRV-1) and must not be kept because it fits better; then 162 goes,
+    the measured door is priced, and the 3 moves are re-checked. The rest of this bullet describes 1D_ILDOOR=1.
+  - The price: ILCF2's third read bound is the busiest door's reads x the measured per-read time at saturation
     (noc::door_read_floor, linear between the 64 / 256 / 576 B points, 18.04 above, where the channel binds); the
     unloaded slot term and DELIVER leave the default price. 3 release picks move, the same 3 as PRV-4's 134: glx
     il_head 27/1 1x3 pad -> 18/1 1x2 (-2.7 % priced), glx q27_inproj_p128 2/20 -> 2/32 (-3.3 %), qb2 q27_inproj_p128
@@ -7845,8 +7849,14 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
   | NWT-1 glx trb_m1024 4/4/16 1x4 -> 3/5/16 1x1 tr (forced) | 177.60 / 177.60 | 168.46 / 168.48 | 0.9486 | - | passes |
 
   Controls (same config both trees): q27_down prep 0.9984, q27_gateup inplace 1.0004. PRV-10 does not land while the
-  Galaxy q27_inproj move is slower: by the landing rule the next step is PRV-1's closed form (§4), then a re-check,
-  not 162.
+  Galaxy q27_inproj move is slower: it sits behind 1D_ILDOOR (default off); by the landing rule the next step is
+  PRV-1's closed form (§4), then a re-check. NWT-1 is evidenced (0.949) but lands with nwt's branch and a derived
+  matmul_block cost (§4 PRV-4), not here.
+- **Merge-ready head against e2994e5a05e** (the model is 0a122751070's there): 332 runs, 2 picks move, PRV-6's two
+  Galaxy near-ties (q27_down_p4k inplace, q27_gateup_p4k prep), both measured not slower; bias_m1024's PRV-2 move is
+  undone by PRV-6 (net: the measured 3/13/15); 120 prices move (max 1.2 %: reload, PRV-3's solve floor). Per-die 498
+  runs: no pick moves, 252 prices (max 1.2 %). Accuracy (547): stamped -0.0108 / 0.0671 -> -0.0103 / 0.0671, solved
+  +0.0016 / 0.0566 -> +0.0020 / 0.0567. Planning time: median 5.5 ms, max 76 ms (parallel runs).
 - **PRV-5, the BANDS bias read (cost_bands_sim.cpp closed chains).** astream_out reads an output core's w bias tiles
   from DRAM and waits on their barrier before its activation stream (NAT). The closed form now starts the sender's
   first issue after w page issues + PAGE_NOC's loaded first response + (w - 1) landings (DRAM input; L1 input stays

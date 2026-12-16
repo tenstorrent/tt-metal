@@ -1384,6 +1384,11 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
 // Debug hook 1D_ILTAIL (_debug.py): "0" leaves the barrier tail out of the il price (= il0's / 82382fe08e4's picks);
 // default on
 bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
+// PRV-10 (DESIGN §2.42): ILCF2's third read bound from the measured door (noc::door_read_floor) instead of the
+// unloaded slot loop at DOOR_LAT 162. Off by default until PRV-1's closed form lands (one of its 3 pick moves measured
+// slower, 285764): 162 is held only until then, never for fit.
+// Debug hook 1D_ILDOOR (_debug.py): "1" prices the measured door floor; default "0" (the slot loop at 162)
+bool il_door_measured() { return debug::get_or("1D_ILDOOR", "0") == "1"; }
 thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
 
 // one request stream on a link into a door: its length and each reader's last request index
@@ -2308,13 +2313,16 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
-        // door's reads x its channel time; the busiest door's reads x the door's measured per-read time at
-        // saturation (noc::door_read_floor). PRV-10 (DESIGN §2.42): the third was the unloaded slot loop, DOOR_RD 8
-        // slots each held DOOR_LAT + FL with DOOR_LAT = IL_RT - 29 HOP - DELIVER = 162. 285773 measured DOOR_LAT =
-        // 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows: the unloaded loop
-        // is no bound. What 162 stood in for is a door's slots held longer while its responses wait on a shared link
-        // (round 12): open (§4 PRV-1).
-        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * noc::door_read_floor(double(w_tb))});
+        // door's reads x its channel time; the door slot loop: DOOR_RD slots, each held from accept until the response
+        // tail leaves (door_lat + FL), so at most DOOR_RD reads per (door_lat + FL) (DESIGN §2.33 round 12 / 13).
+        // door_lat = IL_RT - 29 HOP - DELIVER = 162: FITTED in effect. PRV-10 (DESIGN §2.42): 285773 measured DOOR_LAT
+        // = 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows, so the unloaded
+        // loop is no bound; 162 stands in for a door's slots held longer while its responses wait on a shared link
+        // (§4 PRV-1) and is held only until that closed form lands. 1D_ILDOOR=1: the measured door floor instead.
+        const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
+        const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
+                                                : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
+        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
