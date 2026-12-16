@@ -679,7 +679,12 @@ REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
 #: `(low-res forwards, whole request's forwards, refine forwards, sampler)` of a t2va job. Judged by the side
 #: against the mid of the sound before and after on the same noise (whole, 1-2 kHz, 2-4 kHz), loudness, clipping,
 #: noise and speech, with the picture the same bytes.
-REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {}
+REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
+    # ErosMax fast, 3 + 1 forwards with Euler (blx04 job 137, Momo seed 42, same noise): side against mid -13.22 /
+    # -11.28 / -9.96 dB before and -15.51 / -14.21 / -11.11 after, the authors' final sound -16.95 / -14.92 / -13.78
+    # (3.7 dB off before, 2.7 after); loudness, clipping, noise and words not worse, the picture the same bytes.
+    EROS_MAX_V1_TURBO: ((3, 3, 1, "euler"),),
+}
 
 
 def refine_sound(env: Mapping[str, str]) -> bool:
