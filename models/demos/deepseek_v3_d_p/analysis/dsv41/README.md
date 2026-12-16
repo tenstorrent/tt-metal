@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash prefill on one Blackhole Galaxy
 
+See the [GLM-5.3 probe comparison](probes.md) for 100K and 1M estimates across all layouts.
+
 **Replicated KV reads can reverse the baseline ranking.** The
 [implementation sensitivities](scaling.md) put TP1 ahead for 5,120 tokens
 if TP2 adds over 87.6 µs per sparse attention call. The figures below use
