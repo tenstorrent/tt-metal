@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_ops.h"
+#include "rwc/types.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
@@ -72,9 +73,6 @@
  */
 namespace hal::tensix_registers
 {
-
-/** @brief Number of ADDR_MOD registers selectable by row/face ZEROACC (`0..7`). */
-inline constexpr std::uint32_t ZEROACC_ADDR_MOD_COUNT = 8u;
 
 /** @brief Total Dest rows in 16-bit mode (`0..1023`). */
 inline constexpr std::uint32_t ZEROACC_ROWS_16B = 1024u;
@@ -253,14 +251,14 @@ constexpr std::uint32_t max_zeroacc_faces(const DestMode mode)
     return mode == DestMode::Bit32 ? ZEROACC_FACES_32B : ZEROACC_FACES_16B;
 }
 
-template <ZeroAccMode ClearMode, DestMode Mode, std::uint8_t AddrMod, ZeroFlagAction Action>
+template <ZeroAccMode ClearMode, DestMode Mode, hal::rwc::AddrModId AddrMod, ZeroFlagAction Action>
 constexpr __attribute__((always_inline)) hal::Operation encode_zeroacc(const std::uint32_t where)
 {
     static_assert(is_valid(Mode), "ZEROACC DestMode must be Bit16 or Bit32");
-    static_assert(AddrMod < ZEROACC_ADDR_MOD_COUNT, "ZEROACC AddrMod must be in [0, 7]");
+    static_assert(hal::rwc::detail::is_valid(AddrMod), "ZEROACC AddrMod must be in [0, 7]");
     static_assert(is_valid(Action), "ZEROACC ZeroFlagAction must be SetZero or ClearZero");
-    return hal::detail::make_operation(
-        TT_OP_ZEROACC(hal::to_underlying(ClearMode), hal::to_underlying(Mode), hal::to_underlying(Action), static_cast<std::uint32_t>(AddrMod), where));
+    return hal::detail::make_operation(TT_OP_ZEROACC(
+        hal::to_underlying(ClearMode), hal::to_underlying(Mode), hal::to_underlying(Action), static_cast<std::uint32_t>(hal::to_underlying(AddrMod)), where));
 }
 } // namespace detail
 
@@ -479,7 +477,7 @@ public:
          * @param row_offset: Row offset added onto the issuing thread's Dest base + RWC counter
          *                    (`0..1023` for @ref DestMode::Bit16, `0..511` for @ref DestMode::Bit32).
          */
-        template <DestMode Mode, std::uint8_t AddrMod = 0u, ZeroFlagAction Action = ZeroFlagAction::SetZero>
+        template <DestMode Mode, hal::rwc::AddrModId AddrMod, ZeroFlagAction Action = ZeroFlagAction::SetZero>
         constexpr __attribute__((always_inline)) hal::Operation zero_row(const std::uint32_t row_offset) const
         {
             static_assert(detail::is_valid(Mode), "ZEROACC DestMode must be Bit16 or Bit32");
@@ -492,7 +490,7 @@ public:
          *
          * @param face_index: Face index within Dest (`0..63` for @ref DestMode::Bit16, `0..31` for @ref DestMode::Bit32).
          */
-        template <DestMode Mode, std::uint8_t AddrMod = 0u, ZeroFlagAction Action = ZeroFlagAction::SetZero>
+        template <DestMode Mode, hal::rwc::AddrModId AddrMod, ZeroFlagAction Action = ZeroFlagAction::SetZero>
         constexpr __attribute__((always_inline)) hal::Operation zero_face(const std::uint32_t face_index) const
         {
             static_assert(detail::is_valid(Mode), "ZEROACC DestMode must be Bit16 or Bit32");
@@ -505,14 +503,14 @@ public:
         constexpr __attribute__((always_inline)) hal::Operation zero_half(const DestHalf half) const
         {
             hal::detail::require(detail::is_valid(half), "ZEROACC DestHalf must be Lower (0) or Upper (1)");
-            return detail::encode_zeroacc<detail::ZeroAccMode::Half, DestMode::Bit16, 0u, Action>(hal::to_underlying(half));
+            return detail::encode_zeroacc<detail::ZeroAccMode::Half, DestMode::Bit16, hal::rwc::AddrModId {0u}, Action>(hal::to_underlying(half));
         }
 
         /** @brief Encode ZEROACC for all of Dest (ignores AddrMod and DestMode). */
         template <ZeroFlagAction Action = ZeroFlagAction::SetZero>
         constexpr __attribute__((always_inline)) hal::Operation zero_all() const
         {
-            return detail::encode_zeroacc<detail::ZeroAccMode::All, DestMode::Bit16, 0u, Action>(0u);
+            return detail::encode_zeroacc<detail::ZeroAccMode::All, DestMode::Bit16, hal::rwc::AddrModId {0u}, Action>(0u);
         }
 
         /**
@@ -551,14 +549,14 @@ public:
     }
 
     /** @brief Issue ZEROACC for one Dest row (`current_dest_rwc + row_offset`) applying @p AddrMod. */
-    template <DestMode Mode, std::uint8_t AddrMod = 0u, ZeroFlagAction Action = ZeroFlagAction::SetZero>
+    template <DestMode Mode, hal::rwc::AddrModId AddrMod, ZeroFlagAction Action = ZeroFlagAction::SetZero>
     inline __attribute__((always_inline)) void zero_row(const std::uint32_t row_offset) const
     {
         hal::run(Operations {}.template zero_row<Mode, AddrMod, Action>(row_offset));
     }
 
     /** @brief Issue ZEROACC for one 16-row Dest face (`16 * face_index`) applying @p AddrMod. */
-    template <DestMode Mode, std::uint8_t AddrMod = 0u, ZeroFlagAction Action = ZeroFlagAction::SetZero>
+    template <DestMode Mode, hal::rwc::AddrModId AddrMod, ZeroFlagAction Action = ZeroFlagAction::SetZero>
     inline __attribute__((always_inline)) void zero_face(const std::uint32_t face_index) const
     {
         hal::run(Operations {}.template zero_face<Mode, AddrMod, Action>(face_index));

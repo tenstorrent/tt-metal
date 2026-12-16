@@ -137,12 +137,13 @@ constexpr std::uint32_t expected_zeroacc(
     return (0x10u << 24u) | (mode << 19u) | (is_32b << 18u) | (clr_zf << 17u) | (addr_mod << 14u) | where;
 }
 
-constexpr std::uint32_t z_row_16b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit16, 5u>(1023u));
-constexpr std::uint32_t z_row_32b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit32, 2u>(511u));
-constexpr std::uint32_t z_face_16b = static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, 3u>(63u));
-constexpr std::uint32_t z_face_32b = static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit32, 7u, tr::ZeroFlagAction::ClearZero>(31u));
-constexpr std::uint32_t z_half     = static_cast<std::uint32_t>(tr::Dest.operation().zero_half(tr::DestHalf::Upper));
-constexpr std::uint32_t z_all      = static_cast<std::uint32_t>(tr::Dest.operation().zero_all<tr::ZeroFlagAction::ClearZero>());
+constexpr std::uint32_t z_row_16b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit16, hal::rwc::AddrModId {5u}>(1023u));
+constexpr std::uint32_t z_row_32b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit32, hal::rwc::AddrModId {2u}>(511u));
+constexpr std::uint32_t z_face_16b = static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::AddrModId {3u}>(63u));
+constexpr std::uint32_t z_face_32b =
+    static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit32, hal::rwc::AddrModId {7u}, tr::ZeroFlagAction::ClearZero>(31u));
+constexpr std::uint32_t z_half = static_cast<std::uint32_t>(tr::Dest.operation().zero_half(tr::DestHalf::Upper));
+constexpr std::uint32_t z_all  = static_cast<std::uint32_t>(tr::Dest.operation().zero_all<tr::ZeroFlagAction::ClearZero>());
 
 static_assert(z_row_16b == expected_zeroacc(0u, 0u, 0u, 5u, 1023u));
 static_assert(z_row_32b == expected_zeroacc(0u, 1u, 0u, 2u, 511u));
@@ -274,7 +275,7 @@ void probe()
 
 void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, 8u>(0u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, static_cast<hal::rwc::AddrModId>(8u)>(0u);
 }
 
 //--- zeroacc-forged-mode.cpp
@@ -282,7 +283,7 @@ void probe()
 
 void probe()
 {
-    hal::tensix_registers::Dest.zero_row<static_cast<hal::tensix_registers::DestMode>(2u)>(0u);
+    hal::tensix_registers::Dest.zero_row<static_cast<hal::tensix_registers::DestMode>(2u), hal::rwc::AddrModId {0u}>(0u);
 }
 
 //--- zeroacc-forged-action.cpp
@@ -298,7 +299,7 @@ void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16>(1024u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}>(1024u);
 }
 
 //--- zeroacc-row-32b-oob.cpp
@@ -306,7 +307,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit32>(512u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}>(512u);
 }
 
 //--- zeroacc-face-16b-oob.cpp
@@ -314,7 +315,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit16>(64u);
+    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}>(64u);
 }
 
 //--- zeroacc-face-32b-oob.cpp
@@ -322,7 +323,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit32>(32u);
+    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}>(32u);
 }
 
 //--- zeroacc-half-enum-oob.cpp
