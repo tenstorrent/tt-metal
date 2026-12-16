@@ -110,7 +110,6 @@ void kernel_main() {
     }
     uint32_t t_read_wait = 0, t_space_wait = 0, t_flag_wait = 0;
     uint32_t issued = 0, landed = 0;  // tokens whose reads were issued / have landed
-#define FOLD_ABL 0
 #ifndef FOLD_PW
 #define FOLD_PW 0  // (routed-row pages in flight, over the tokens' transaction ids; 0: unbounded - a token's K at once)
 #endif
@@ -144,14 +143,10 @@ void kernel_main() {
                 dst = rows_base + buf * tok_bytes;
             }
             noc_async_read_set_trid(1 + buf);
-            if constexpr (!(FOLD_ABL & 1)) {  // (scratch ablation WS_FABL: 1 no routed-row reads, timing only)
-                while (ip < K && (FOLD_PW == 0 || inflight() < FOLD_PW)) {
-                    ws_rvc::before(t * K + ip);
-                    noc_async_read_page(t * K + ip, routed_rows, dst + ip * TPR * tile_bytes);
-                    ++ip;
-                }
-            } else {
-                ip = K;
+            while (ip < K && (FOLD_PW == 0 || inflight() < FOLD_PW)) {
+                ws_rvc::before(t * K + ip);
+                noc_async_read_page(t * K + ip, routed_rows, dst + ip * TPR * tile_bytes);
+                ++ip;
             }
             if (ip < K) {
                 noc_async_read_set_trid(0);

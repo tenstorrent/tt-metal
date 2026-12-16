@@ -19,10 +19,6 @@ class LayerConfig:
     K: int = 12  # routed experts a token
     IS: int = 2944  # shared expert inner dim
     G: int = 4  # expert groups a chip (= lanes of the stream)
-    score: str = "softmax"  # or "sigmoid"
-    w_dt: object = ttnn.bfloat4_b  # the routed experts' weights: bfp4, or bfp8 (with bfp8_stream's stream)
-    fidelity: object = None  # the stream's math fidelity (None: GroupConfig.math_fidelity's default)
-    side_rows: bool = False  # the head puts each expert's result rows on DRAM banks of the chip half its lane runs on
 
     TX = property(lambda s: -(-(s.T + 1) // 32) * 32)  # x rows: the tokens, then zero rows (row T: the lists' pad)
     RS = property(lambda s: -(-s.T // 32) * 32)  # an expert's token-list width (GroupConfig.RMAX row tiles)
@@ -31,12 +27,9 @@ class LayerConfig:
 
 PAYLOAD = 15232
 
-FENCE_ROWS = 16
-
 
 NR, NCOL = 5, 5  # rows, columns of a group
 OWN_ROWS = 4  # the rows that own a pair
-NW = 8  # partial tiles a core and row (its column's 4 pairs x gate / up)
 FK_BK = 24
 FK_DC_OWN, FK_DC_ROW4 = 3, 15  # (row 4: columns 0-3; core 24, the x hub, runs no downs)
 
@@ -53,20 +46,17 @@ class GroupConfig:
     GC: int = NR * NCOL
     MMAX: int = 31250
     T: int = 31250
-    XRM: int = 2  # row-major x staging (rows of the gather)
     dn_lag: int = 3  # the down of row q runs once row q + dn_lag is folded
     NS: int = 5  # h ring slots
     x_dt: object = ttnn.bfloat8_b
     w_dt: object = ttnn.bfloat4_b
     h_dt: object = ttnn.bfloat8_b
     out_dt: object = ttnn.bfloat16
-    fidelity: object = None  # the stream's matmuls (None: LoFi for bfp4 weights, HiFi2 for bfp8 - the weights are
-    fk: bool = True  # full K (FK_*): no partials / fold; x blocks multicast to the group
+    fidelity: object = None  # None selects LoFi for BFP4 and HiFi2 for BFP8
 
     KT = property(lambda s: s.H // 32)
     PAIRS = property(lambda s: s.I // 32)
     HT = property(lambda s: s.H // 32)
-    DCOLS = property(lambda s: s.HT // s.GC)  # an owner's down columns (row 4: twice as many)
     RMAX = property(lambda s: (s.MMAX + 31) // 32)
 
     @property
@@ -110,15 +100,7 @@ class StreamConfig:
     sched_c: int = 7  # the schedule model's compute time per expert (packet times) the static order is planned with
     oneway: bool = False
     own_reads: int = 4  # own-expert chunk reads in flight (DRAM -> weight slot)
-    x_reads: int = 0
-    x_ring: int = 6  # x ring rows (each row's K slice goes to the row's 5 cores)
-    land_slots: int = 3  # landing slots an owner (rows of the column's 5 partials)
-    part_ring: int = 2  # partial ring rows (CB 18)
-    fold_lag: int = 2  # rows a fold runs behind its gate/up
-    tilize_ahead: int = 9  # x rows tilized ahead (a core's own rows are 1 in 5)
     y_ring: int = 1  # result-row ring (CB 17) in down row tiles of 8 tiles (owners hold 2 a ring row, row 4 one)
-    matmul: int = 0
-    overlap: bool = False
     place: bool = True
     fk_x_ring: int = 2
     fk_tl: int = 3
@@ -167,7 +149,6 @@ def chip_stream(**kw):
     and keep 0 lets all K slots read ahead."""
     kw.setdefault("slots", "any,any,any,any")
     kw.setdefault("keep", 0)
-    kw.setdefault("x_reads", 3)
     kw.setdefault("own_reads", 2)
     kw.setdefault("y_ring", 3)
     return StreamConfig(cycles=[[(0, 0)]], oneway=True, place=False, **kw)

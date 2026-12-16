@@ -93,7 +93,7 @@ def head_outputs(mesh, lc):
 
 def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     """The head's mesh program; returns (mesh program, io tensors, stamps). x_rm: [TX, H] bf16 row-major (rows >= T
-    zero); outs: head_outputs; east (lc.side_rows): chip (r, c) -> its stream's east-half lanes (stream.east_lanes),
+    zero); outs: head_outputs; east: chip (r, c) -> its stream's east-half lanes (stream.east_lanes),
     each expert's result rows then on its lane's half's DRAM banks."""
     K, NE, S, T, H = lc.K, lc.nexp, lc.S, lc.T, lc.H
     NET, KT = NE // 32, H // 32

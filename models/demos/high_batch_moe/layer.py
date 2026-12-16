@@ -35,7 +35,9 @@ class MoE:
         eight = bits == 8
         dt = ttnn.bfloat16 if eight else ttnn.bfloat8_b
         wd = ttnn.bfloat8_b if eight else ttnn.bfloat4_b
-        self.lc = lc = config.LayerConfig(T=n, side_rows=True) if c == 1 else ep.EPConfig(T=n, C=c)
+        self.lc = lc = config.LayerConfig(T=n) if c == 1 else ep.EPConfig(T=n, C=c)
+        if c == 32 and n in (1216, 2400):
+            lc.SP = 1248  # Keep each dispatch piece within one or two calls.
         hybrid = c in (4, 8)
         if hybrid and lc.TX * c > 1 << 17:
             raise ValueError("EP group exceeds the 17-bit token index")
@@ -43,7 +45,10 @@ class MoE:
         self.cfg = cfg = config.GroupConfig(
             nexp=640 // c, T=rows, MMAX=3072 if c == 32 else rows, x_dt=dt, h_dt=dt, NS=4 if eight else 5, w_dt=wd
         )
-        kw = dict(overlap=True, fk_tl=8, fk_x_ring=2 if eight else 3, fk_xst=4 if eight else 8)
+        kw = dict(fk_tl=8, fk_x_ring=2 if eight else 3, fk_xst=4 if eight else 8)
+        if c == 4 and eight and n == 31250:
+            # At 1M the hub reads three K blocks and a spare worker reads two.
+            kw.update(hub_x=True, fk_feed=True, fk_t4_reads=16, fk_feed_reads=12)
         if c == 32:
             sc = config.stationary_stream(
                 (8, 4),
@@ -82,11 +87,11 @@ class MoE:
             self.hout = head.head_outputs(mesh, lc)
         if hybrid:
             self.table, pos = ep.lane_tables(mesh, cfg, sc)
-            self.scfg = shared.SharedConfig(T=n, S=c + 1, KSH=c, layout="rows", avoid=tuple(ep.port_cores_xy(self.res)))
+            self.scfg = shared.SharedConfig(T=n, S=c + 1, KSH=c, avoid=tuple(ep.port_cores_xy(self.res)))
             self._init_hybrid(pos)
         else:
             self.table = schedule.make_tables((8, 4), cfg, sc)
-            self.scfg = shared.SharedConfig(T=n, S=lc.K, KSH=lc.K, layout="rows", row0=2)
+            self.scfg = shared.SharedConfig(T=n, S=lc.K, KSH=lc.K, row0=2)
             self.result = ttnn.zeros(
                 [n * lc.K + 16, lc.H],
                 dtype=ttnn.bfloat16,

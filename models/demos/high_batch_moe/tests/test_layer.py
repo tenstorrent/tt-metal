@@ -151,3 +151,36 @@ def test_layer(mesh_device, method, bits, expect_error):
                 plan.check_capacity()
     finally:
         plan.release()
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [device_params()], indirect=True)
+def test_packed_weights(mesh_device):
+    """Exercise the complete 640-expert packing path independently of the tile pools."""
+    torch.set_num_threads(8)
+    plan = MoE(mesh_device, 160, "EP32", 4)
+    gen = torch.Generator().manual_seed(5)
+    h, i = plan.lc.H, plan.lc.I
+    gate = exact_weights(h, i, gen=gen)
+    up = exact_weights(h, i, gen=gen)
+    down = exact_weights(i, h, gen=gen)
+    # The same expert at every index makes the expected weighted sum
+    # independent of the routing order. The replay test checks ownership.
+    packed = plan.pack(*(w.expand(640, -1, -1) for w in (gate, up, down)))
+    router = torch.eye(h, 640, dtype=torch.bfloat16)
+    zeros = torch.zeros(h, plan.lc.IS, dtype=torch.bfloat16)
+    plan.bind(router, zeros, zeros, zeros.T.contiguous(), packed)
+    x = inputs(plan, 98)
+    device = ttnn.from_torch(
+        x.flatten(0, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+    )
+    y = plan.forward(device)
+    plan.check_capacity()
+    tokens = x[17, :8].float()
+    expected = (torch.nn.functional.silu(tokens @ gate.float()) * (tokens @ up.float())) @ down.float()
+    actual = ttnn.to_torch(ttnn.get_device_tensors(y)[17])[:8].float()
+    assert (actual - expected).norm() < 0.08 * expected.norm()

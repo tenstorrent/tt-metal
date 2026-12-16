@@ -7,18 +7,7 @@ import torch
 
 import ttnn
 
-from .common import (
-    TILE_BYTES,
-    activation_named_args,
-    cb,
-    crs,
-    interleave_gu,
-    kernel,
-    noc,
-    noc_rects,
-    sharded_l1,
-    stamps_tensor,
-)
+from .common import TILE_BYTES, activation_named_args, cb, crs, interleave_gu, kernel, noc, sharded_l1, stamps_tensor
 
 
 @dataclass
@@ -43,7 +32,6 @@ class SharedConfig:
     h_dt: object = ttnn.bfloat8_b  # (bf16: twice the h multicast bytes, about 1.2x the time)
     out_dt: object = ttnn.bfloat16
     fidelity: object = ttnn.MathFidelity.LoFi
-    layout: str = "cols"  # "cols": rectangles of whole logical columns; "rows": of whole rows (4 a cluster, from row0)
     row0: int = 0
     avoid: tuple = ()  # logical cores the clusters leave out (another program's, running at the same time)
 
@@ -58,52 +46,30 @@ class SharedConfig:
 
 TPR = 4
 CB_ROWS, CB_W, CB_OUT = 20, 21, 22
-GAPMC = True
-HHUB = False
-
-
-def hhub_of(mesh, rect):
-    return min(rect, key=lambda c: noc(mesh, *c))
 
 
 def clusters(mesh, cfg: SharedConfig):
-    """NCL rectangles of whole logical columns, contiguous in NoC coordinates, each with more than GC cores: (rectangle
-    cores, the GC active ones in column-major order, the x feeders: the hub (the rectangle's NOC1 multicast start
-    corner) then the rest of the rectangle's cores)."""
+    """Two bands of workers, reserving one multicast hub per band."""
     g = mesh.compute_with_storage_grid_size()
-    if cfg.layout == "rows":
-        # (a rectangle of whole rows may span NoC sub-rectangles - Blackhole's Tensix columns jump over the DRAM
-        # columns: the hub, the core with the largest NoC (x, y), starts its own; the others lie at smaller x, so
-        # its NOC1 multicasts reach them without wrapping)
-        h = -(-(cfg.GC + 1 + HHUB) // g.x)
-        bad = {yy for _, yy in cfg.avoid}  # (bands of whole rows: a row with an avoided core is skipped)
-        starts, y0 = [], cfg.row0
-        while y0 + h <= g.y and len(starts) < cfg.NCL:
-            if any(yy in bad for yy in range(y0, y0 + h)):
-                y0 += 1
-                continue
-            starts.append(y0)
-            y0 += h
-        assert len(starts) == cfg.NCL, f"{len(starts)} bands of {h} rows clear of {sorted(cfg.avoid)}"
-        out = []
-        for ys in starts:
-            rect = [(x, y) for y in range(ys, ys + h) for x in range(g.x)]
-            hub = max(rect, key=lambda cc: noc(mesh, *cc))
-            act = [cc for cc in rect if cc != hub and not (HHUB and cc == hhub_of(mesh, rect))][: cfg.GC]
-            out.append((rect, act, ([hub] + [cc for cc in rect if cc != hub and cc not in act])[: cfg.NF]))
-        return out
-    w = -(-(cfg.GC + 1 + HHUB) // g.y)
-    out, x = [], 0
-    while x + w <= g.x and len(out) < cfg.NCL:
-        rect = [(xx, y) for xx in range(x, x + w) for y in range(g.y)]
-        if (GAPMC or len(noc_rects(mesh, rect)) == 1) and not set(rect) & set(cfg.avoid):
-            hub = max(rect, key=lambda c: noc(mesh, *c))
-            act = [c for c in rect if c != hub and not (HHUB and c == hhub_of(mesh, rect))][: cfg.GC]
-            out.append((rect, act, ([hub] + [c for c in rect if c != hub and c not in act])[: cfg.NF]))
-            x += w
-        else:
-            x += 1
-    assert len(out) == cfg.NCL, f"{len(out)} clusters of {w} columns fit the {g.x} x {g.y} grid"
+    # (a rectangle of whole rows may span NoC sub-rectangles - Blackhole's Tensix columns jump over the DRAM
+    # columns: the hub, the core with the largest NoC (x, y), starts its own; the others lie at smaller x, so
+    # its NOC1 multicasts reach them without wrapping)
+    h = -(-(cfg.GC + 1) // g.x)
+    bad = {yy for _, yy in cfg.avoid}  # (bands of whole rows: a row with an avoided core is skipped)
+    starts, y0 = [], cfg.row0
+    while y0 + h <= g.y and len(starts) < cfg.NCL:
+        if any(yy in bad for yy in range(y0, y0 + h)):
+            y0 += 1
+            continue
+        starts.append(y0)
+        y0 += h
+    assert len(starts) == cfg.NCL, f"{len(starts)} bands of {h} rows clear of {sorted(cfg.avoid)}"
+    out = []
+    for ys in starts:
+        rect = [(x, y) for y in range(ys, ys + h) for x in range(g.x)]
+        hub = max(rect, key=lambda cc: noc(mesh, *cc))
+        act = [cc for cc in rect if cc != hub][: cfg.GC]
+        out.append((rect, act, ([hub] + [cc for cc in rect if cc != hub and cc not in act])[: cfg.NF]))
     return out
 
 
@@ -139,9 +105,6 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     every = [c for rect, _, _ in cl for c in rect]
     active = [c for _, act, _ in cl for c in act]
     feeders = [f for _, _, fs in cl for f in fs]
-    assert not HHUB or (GAPMC and cfg.NF == 1), "the h hub: one multicast rectangle, one x feeder"
-    hh = [hhub_of(mesh, rect) for rect, _, _ in cl] if HHUB else []
-    hhst = stamps_tensor(mesh, hh) if HHUB else None
     xtile, htile = TILE_BYTES[cfg.x_dt], TILE_BYTES[cfg.h_dt]
     w16 = lambda n: sharded_l1(mesh, every, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     xring = sharded_l1(mesh, every, [NX * BK * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
@@ -165,11 +128,9 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     for c, (rect, act, fs) in enumerate(cl):
         rows = len(range(c, cfg.R, cfg.NCL))
         hx, hy = noc(mesh, *fs[0])
-        rs = sorted(noc_rects(mesh, rect), key=lambda r: not (r[0] <= hx <= r[2] and r[1] <= hy <= r[3]))
-        if GAPMC:  # one multicast over the bounding box: the non-Tensix columns inside it are skipped
-            ns = [noc(mesh, *cc) for cc in rect]
-            rs = [(min(n[0] for n in ns), min(n[1] for n in ns), hx, hy, len(rect))]
-        assert (rs[0][2], rs[0][3]) == (hx, hy) and all(r[2] < hx for r in rs[1:]), "the hub starts its sub-rectangle"
+        # One multicast spans the gaps between worker columns.
+        ns = [noc(mesh, *cc) for cc in rect]
+        rs = [(min(n[0] for n in ns), min(n[1] for n in ns), hx, hy, len(rect))]
         sub = [[r[2], r[3], r[0], r[1], r[4]] for r in rs]
         fxy = [noc(mesh, *f)[0] | noc(mesh, *f)[1] << 8 for f in fs]
         geo.append((rows, rows * cfg.NB, sub, len(rect), fxy))
@@ -177,7 +138,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     # (the start barrier: the cluster cores and the hubs count in at the master - the first hub; the fold's end core 0)
     xy = lambda c: noc(mesh, *c)[0] | noc(mesh, *c)[1] << 8
     master = fold["master"] if fold else xy(feeders[0])
-    members = [xy(c) for c in active + feeders + hh]
+    members = [xy(c) for c in active + feeders]
     # the x feeders: gather (BRISC, NOC0), tilize (compute), multicasts (NCRISC, NOC1; the hub also the h rows)
     h_rt = [ttnn.RuntimeArgs() for _ in range(3)]
     for c, (_, _, fs) in enumerate(cl):
@@ -191,7 +152,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
             h_rt[2][x][y] = (
                 [f, NF, rows]
                 + r1[0]
-                + [hst.buffer_address(), int(f == 0 and not HHUB), len(r1)]
+                + [hst.buffer_address(), int(f == 0), len(r1)]
                 + sum(r1[1:], [])
                 + [
                     master,
@@ -228,24 +189,6 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
             config=dm(1),
         ),
     ]
-    if HHUB:  # the h hubs (BRISC, NOC0 multicasts from the rectangle's smallest corner)
-        hh_rt = ttnn.RuntimeArgs()
-        for c, (rect, _, _) in enumerate(cl):
-            ns = [noc(mesh, *cc) for cc in rect]
-            x, y = hh[c]
-            lo, hi = [min(n[i] for n in ns) for i in (0, 1)], [max(n[i] for n in ns) for i in (0, 1)]
-            hh_rt[x][y] = [geo[c][0]] + lo + hi + [len(rect) - 1, hhst.buffer_address(), master]
-        kernels.append(
-            ttnn.KernelDescriptor(
-                kernel_source=kernel("wsh_hub.cpp"),
-                core_ranges=crs(hh),
-                compile_time_args=[KTD, NS, GC, hring.buffer_address(), hflags.buffer_address(), hcnt.buffer_address()]
-                + [htile],
-                defines=[("WSH_ROLE", "3")],
-                runtime_args=hh_rt,
-                config=dm(0),
-            )
-        )
     # the cluster cores, one kernel set per down width
     for DC in sorted({dc_of(j) for j in range(GC)}):
         wr_rt, rd_rt, cp_rt, cores = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), []
@@ -261,7 +204,6 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
                     + fxy
                     + ([xy(e) for e in fold["ends"][c]] if fold else [])
                     + [master]
-                    + ([xy(hh[c])] if HHUB else [])
                 )
                 cp_rt[x][y] = [st.buffer_address(), rows]
         cs = crs(cores)
@@ -288,7 +230,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
                     if fold
                     else []
                 ),
-                defines=([("WSH_FOLD", "1")] if fold else []) + ([("WSH_HHUB", "1")] if HHUB else []),
+                defines=([("WSH_FOLD", "1")] if fold else []),
                 runtime_args=rd_rt,
                 config=dm(1),
             ),
@@ -315,12 +257,11 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     ]
     # (2, 3: the start barrier; the fold puts them on its end cores too)
     sems = [
-        ttnn.SemaphoreDescriptor(id=s, core_ranges=crs(active + feeders + hh), initial_value=0)
+        ttnn.SemaphoreDescriptor(id=s, core_ranges=crs(active + feeders), initial_value=0)
         for s in (range(2) if fold else range(4))
     ]
     io = [x_t, w13_t, w2_t, xring, hring, xflags, xprog, hflags, hcnt, ysh, st, hst]
     io += [fold["fcred"], fold["fscr"]] if fold else []
-    io += [hhst] if HHUB else []
     return dict(
         kernels=kernels,
         cbs=cbs,

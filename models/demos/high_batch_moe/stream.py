@@ -116,7 +116,7 @@ def fit_mux_rows(mesh, sc: StreamConfig):
         return sc
     msg = f"DRAM NOC1 endpoint rows {sorted(bad)}: muxes (rectangle, direction) {hits} on them, mux_rows {sc.mux_rows}"
     if sc.mux_rows_fit == "warn":
-        logger.warning(f"WSY {msg} (mux_rows_fit warn: kept)")
+        logger.warning(f"MoE {msg} (mux_rows_fit warn: kept)")
         return sc
     assert sc.mux_rows_fit == "move", sc.mux_rows_fit
     taken = {(sc.mux_cols[q], rows[q][d]) for q, d in used}
@@ -129,7 +129,7 @@ def fit_mux_rows(mesh, sc: StreamConfig):
         taken = (taken - {(col, old)}) | {(col, new)}
         rows[q][d] = new
     out = tuple(tuple(r) for r in rows)
-    logger.info(f"WSY {msg} -> moved to {out}")
+    logger.info(f"MoE {msg} -> moved to {out}")
     return dataclasses.replace(sc, mux_rows=out)
 
 
@@ -157,7 +157,7 @@ def lane_neighbours(ln, g, rc):
 
 def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
     """Chip rc -> perm: lane g's cores on rc are rectangle perm[g] (group_cores(sc, perm[g])); place_lanes, or the
-    identity without sc.place. The head (head.py side_rows) places result rows by it too."""
+    identity without sc.place. The head (head.py) places result rows by it too."""
     R, Cn = tuple(mesh.shape)
     G, nmux = cfg.G, 1 if sc.oneway else 2
     ln = lanes((R, Cn), sc)
@@ -193,7 +193,7 @@ def east_lanes(sc: StreamConfig, perm):
 def build_stream_fk(
     mesh, cfg: GroupConfig, sc: StreamConfig, x_t, idx_t, counts_t, ws_t, out_t, tab_t, T, dest_t, fence_row
 ):
-    """build_stream for full-K groups (GroupConfig.fk; kernels fk_writer.cpp, fk_reader.cpp, fk_compute.cpp): owner
+    """build_stream for full-K groups (kernels fk_writer.cpp, fk_reader.cpp, fk_compute.cpp): owner
     (c, r < 4) computes pair 4 c + r over the whole K and applies SwiGLU itself, row 4 runs only downs. Core (c, r)
     Core (c, r) gathers and tilizes K block r (FK_BK tiles) of the rows q with q % 5 == c (the K split's gather) and
     sends it into the hub's x ring. The NoC layout is WS_NOCSWAP's: every DRAM read and every send to the hub (core 24,

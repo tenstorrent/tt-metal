@@ -5,6 +5,8 @@ import os
 import random
 import struct
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -87,8 +89,6 @@ def noc_rects(device, cores):
 # Temporary state uses uniform addresses across workers and chips. Programs
 # built in allocations() queue their uint32 shards for device zeroing. Other
 # programs initialize their own state at the beginning of every invocation.
-from contextlib import contextmanager
-from contextvars import ContextVar
 
 _state = ContextVar("moe_l1_state", default=None)
 

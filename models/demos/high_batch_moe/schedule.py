@@ -261,10 +261,8 @@ def local_weights(ln):
 
 
 def slot_packets(cfg: GroupConfig, sc: StreamConfig):
-    """(gate / up packets, packets) a slot as the schedule model times it: 2 KT gate/up tiles and an owner's PAIRS x
-    DCOLS down tiles (5 x 5 groups: 12 / 16 packets; the cores' slices are 10 + 4 (owners) and 8 + 8 (row 4) packets,
-    the model's 16 is the larger one's)."""
-    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * (cfg.row_geom(0)[2] if cfg.fk else cfg.DCOLS)  # (full K: an owner's 12 + 3)
+    """Packets per gate/up slice and per full weight slot."""
+    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * cfg.row_geom(0)[2]
     assert WGU % sc.CHT == 0 and WDN % sc.CHT == 0
     return WGU // sc.CHT, (WGU + WDN) // sc.CHT
 
@@ -274,7 +272,7 @@ def overlap_plan(N, E, sch, seeds=8, **kw):
     while the last downs of this one are still to run, so this one's slot frees only once the next has started).
     Candidates: the next expert in another slot. Kept only if the deterministic model and `seeds` random replays all
     complete with them; else the stricter rule (the next expert's gate / up already in, in the model, when this one's
-    compute ended), else none. WS_XOVL=0: none."""
+    compute ended), else none."""
     where = {(x, i): s for (x, s), lst in sch["held"].items() for i in lst}
     order = sch["order"]
     cand = {(x, k) for x in range(N) for k in range(E - 1) if where[(x, order[x][k + 1])] != where[(x, order[x][k])]}
