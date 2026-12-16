@@ -40,10 +40,11 @@ inline std::uint32_t keyed_rand_key(std::uint32_t seed) {
 // The counter is unique for 2^22 tiles. A tile index past that folds its high bits into the key, so every 32-bit
 // tile index draws its own values; below 2^22 the key is keyed_rand_key(seed).
 inline std::uint32_t keyed_rand_tile_key(std::uint32_t seed, std::uint32_t tile_index) {
-    const std::uint32_t key = keyed_rand_key(seed);
     const std::uint32_t high = tile_index >> 22;
-    // Adding fmix32(high), a bijection with fmix32(0) = 0, gives each high a distinct key for one seed.
-    return key + keyed_rand_key(high);
+    // fmix32(seed + fmix32(high)): fmix32(0) = 0 keeps keyed_rand_key(seed) below 2^22, fmix32 is a bijection so each
+    // high gets its own key for one seed, and the seed and high enter in different roles, so seed 1 at tile 0 and
+    // seed 0 at tile 2^22 (whose counters coincide) differ.
+    return keyed_rand_key(seed + keyed_rand_key(high));
 }
 
 sfpi_inline sfpi::vUInt wang_hash32(sfpi::vUInt x) {
