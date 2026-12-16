@@ -230,6 +230,10 @@
     tests/ttnn/unit_tests/kernel_lib/test_mcast_device_api.py
     tests/ttnn/unit_tests/kernel_lib/test_mcast_groups.py
     --timeout=600
+  # The Mcast* gtest negative tests log unmarked TT_FATALs, and a JIT compile-contract failure logs its TT_THROW
+  # as '<risc> build failed', so the log can't decide pass or fail here either.
+  ai_summary:
+    authoritative_job_status: true
   skus:
     wh_n150_civ2:
       timeout: 10
