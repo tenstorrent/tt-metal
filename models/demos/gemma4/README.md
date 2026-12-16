@@ -85,8 +85,8 @@ The ordinary `Gemma4ForCausalLM` adapter used to reduce larger and unrestricted 
 
 | Server setting and layout | Where vLLM samples |
 |---|---|
-| `sample_on_device_mode="decode_only"`, one model, 1 to 32 users, supported 32-slot sampler layout | CPU for prefill. `FullVocabSampler` handles decode, including `top_k=64`, larger values and unrestricted draws. |
-| `sample_on_device_mode="all"`, multiple model instances, more users than sampler slots or an unsupported full-vocabulary layout | The device sampler accepts greedy rows and stochastic rows with `top_k` from 1 to 32. One stochastic row outside that range moves sampling for the entire forward to the CPU. |
+| `sample_on_device_mode="decode_only"`, one model, 1 to 32 users, supported 32-slot sampler layout | The CPU samples during prefill. `FullVocabSampler` handles decode with the checkpoint default `top_k=64`, larger values and unrestricted draws. The updated plugin can supply a separate `min_p` for each request. |
+| `sample_on_device_mode="all"`, multiple model instances, more users than sampler slots or an unsupported full-vocabulary layout | The device sampler accepts greedy rows and stochastic rows with `top_k` from 1 to 32. A positive `min_p` or one stochastic row outside that range moves sampling for the entire forward to the CPU. |
 | Fractured weights with top-k sampling disabled | The device supports greedy sampling only. |
 | No device sampler or no device sampling mode | CPU for both phases. |
 
