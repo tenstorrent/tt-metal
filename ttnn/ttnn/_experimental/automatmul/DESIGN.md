@@ -8252,6 +8252,23 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   and measured slower (round 17), so a design must beat order 0 on both platforms. prva's q27_inproj zone stamps come
   to KRN.
 - **Stale-object hazard in the offline audit build (DET, 2026-12-16).** krn/build.sh reused objects by .cpp mtime only, so after cost2d::Io's reorder krn_audit_m3 linked a stale 24-byte-Io cost2d.o: `posted` came from padding and glx notra_m128_k4096 inplace flipped 2D / BANDS run to run (ODR mismatch, no source bug). build.sh now rebuilds on header (-MMD depfile), SRC or flag change; regenerated from a FORCE=1 build, `out/m3_rel` and `m3_cov` change in 5 files (notra_m128_k4096 inplace glx and QB2 d1-d3 2D -> BANDS, glx q27_qkvg_p2k prep chunks 2 -> 1), agree with pharn on all 830 modes, and are identical over 10 runs (pbuild.sh always rebuilds, so pharn and pdiff_m3 are unchanged).
+- **Job B, the release-baseline A/B (QB2 285961, Galaxy 285960; old cd20e9280f3 vs new 269f, plus tt; `krn/jobb/jobb_an.py`).**
+  QB2 204 cells, new/old median 1.0057 max 1.033; Galaxy 168 cells, median 1.0065 max 1.035; tag noise median 0.04 %,
+  p90 0.32 / 0.23 %. PCC: no regression, none < 0.98; 0 errors; every reset rc=0 (QB2 d2's tt arm hung once, killed by
+  the guard, reset served; its tt tag a is missing for il_head_m32, il_q27_inproj_m1024, tra_m128_k4096, which use tag b
+  only, flagged TT_PARTIAL). Fence cost: 10 QB2 and 11 Galaxy small d0 cells with unchanged picks at new/old 1.020-1.035
+  (l70_qkv / wo / ff1, th16_*, wl1*, sub84 / sub86o_m32 prep, tra_m32 prep, dt_dn_m1024 prep), all <= tt. Changed picks
+  at new/old 1.005-1.020 (QB2 tra_m128_k4096 prep d0-d3 2D sub (1,3) -> (1,1); Galaxy q27_down_p256 inplace,
+  dt_up_bf16_bf4_m32 inplace, il_q27_inproj_m128 prep, tra_m32 prep) compare new tree against old, so each includes the
+  fence; judged a pass (coordinator, 2026-12-16): inside the fence-cost band and all <= tt. Over tt, pre-existing (old over
+  too): QB2 d0 trb_n2k_m32 inplace 1.072 (old 1.067), trb_m32 inplace 1.050 (1.043), w32_m1024 inplace 1.009 / prep
+  1.006, l70_ff2_p4k prep a tie; Galaxy d0 trb_m32 inplace 1.019 (1.013). New over tt: QB2 d0 sub84_m32 inplace 1.0087
+  (old 0.994), the fence's 1.5 % on an unchanged pick: a tracked release blocker (blk agent), not a merge stop for the
+  hang fix. Next KRN item: the fence's cost (the read-back without the full posted-flush wait; overlap with the tail).
+- **Collectives JIT fix (9f049fb6525).** The CCL checks on 5cc6d3d802d (QB2 285969: 28 failed / 21 passed, race 0 records;
+  Galaxy 285976 glxmesh 70 failed / 84 passed, stopped by the stop file) failed to JIT xfu_in0_sender without XRS:
+  amm_dram_read came only through xrs_resid.h under #ifdef XRS. xfu_in0_sender.cpp now includes amm_rd1.h always.
+  Resubmitted as QB2 286844 / Galaxy 286845.
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
