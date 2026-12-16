@@ -916,6 +916,11 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             DH);
         TT_FATAL(has_input_v && has_gathered_v && !has_latent_v, "Chunked sliding attention requires separate K and V");
         TT_FATAL(
+            gathered_input_tensor_k.mesh_buffer().page_size() == tensor_args.gathered_v->mesh_buffer().page_size(),
+            "Chunked sliding attention exchanges the K/V halo at one page size, got K {} and V {}",
+            gathered_input_tensor_k.mesh_buffer().page_size(),
+            tensor_args.gathered_v->mesh_buffer().page_size());
+        TT_FATAL(
             input_tensor_q.dtype() == DataType::BFLOAT16 && tensor_args.input_k.dtype() == DataType::BFLOAT8_B &&
                 tensor_args.input_v->dtype() == DataType::BFLOAT8_B &&
                 gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B &&

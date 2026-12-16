@@ -340,13 +340,6 @@ void ring_attention_neighbor_halo_exchange_helper(
     using tt::tt_metal::WriterConfigDescriptor;
 
     TT_FATAL(!input_tensors.empty() && input_tensors.size() == output_tensors.size(), "Invalid halo tensor list");
-    for (const auto& input : input_tensors) {
-        TT_FATAL(
-            input.buffer()->page_size() == input_tensors.front().buffer()->page_size(),
-            "Neighbor halo requires every input to share one page size, got {} and {}",
-            input_tensors.front().buffer()->page_size(),
-            input.buffer()->page_size());
-    }
     TT_FATAL(
         semaphores.size() >= 3,
         "Neighbor halo requires three global semaphores: backward all-gather, forward all-gather, and dedicated halo. "
