@@ -6,6 +6,7 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 
 // Every data packet a malformed one the peer's inter-domain router drops: 1, a send type past every defined one; 2, a
 // scatter write whose first chunk is longer than its payload. 0: well formed.
@@ -133,9 +134,7 @@ void kernel_main() {
                 1,
                 /*flush=*/true},
             kMarkerBytes);
-        sender.wait_for_empty_write_slot();
-        sender.send_payload_without_header_non_blocking_from_address(src_addr, kMarkerBytes);
-        sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
+        tt::tt_fabric::fabric_async_write<0>(sender, header, src_addr, kMarkerBytes);
     }
     if (hold != nullptr) {
         hold[0] = ++holds;
