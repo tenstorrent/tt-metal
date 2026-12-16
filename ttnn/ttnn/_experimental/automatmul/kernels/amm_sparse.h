@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// NWT R1 (DESIGN.md §2.42 R1): sparse_matmul's item list, built on a data-movement RISC of every core of the sparse
+// NWT R1 (DESIGN.md §2.43 R1): sparse_matmul's item list, built on a data-movement RISC of every core of the sparse
 // batched program. Both readers of a core (the in0 sender and the in1 reader-writer) build the same list from the same
 // bytes, so no core-to-core or RISC-to-RISC exchange is needed; the in1 reader-writer (RISCV_0) tells the compute
 // threads the count through their BRISC mailboxes (mailbox_write), as tt-metal's sparse factory's in0 sender on RISCV_0.

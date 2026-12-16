@@ -7713,7 +7713,7 @@ Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DR
     reserve) and use at most 7.4 KB (ccl matmul_reduce_scatter_multichunk); 0 growth chunks, 0 N13 refusals, 0 full.
     With the earlier multi-shape measurements (§2.16 store sizing: 6-10 KB for a process with several large shapes),
     16 KB holds a model's tables without growth.
-### 2.42 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
+### 2.43 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
 
 Goal (user, standing): every operand configuration tt-metal's ttnn.matmul / ttnn.linear accepts runs natively, with no
 prepare step and no conversion, never slower than tt-metal. This entry covers the second operand (in1) and the calls
@@ -7762,7 +7762,11 @@ batched modes read the weight tiles on the in1 reader's NoC0 (any size) and the 
 (split to 1 KiB under KRN's scheme constant, which moves from "no split" to "NoC1 <= 1 KiB" when it lands); batched
 weights in L1 are no DRAM reads; an ND weight (R6) is read by the same NoC0 in1 readers or, on a NoC1 reader (the 1D il
 path's ILNOC1), under the same constant. Small control reads (a sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets an entry
-in KRN's `amm_dram_audit.hpp` table and must audit clean.
+in KRN's `amm_dram_audit.hpp` table and must audit clean. The batched 2D builder (`build_batched_program`) writes its
+DRAM output acked today; KRN is moving it to posted writes with the fence (KRN job A refused it on device), and R1 /
+R3 take KRN's version when it merges. For KRN's audit: R3's batched weights in L1 make the in1 reader's accessor an L1
+one (no DRAM read from it); R1's sparse program adds the mask / index reads (<= 1024 B on NoC1) and the new in1
+reader-writer, to be listed when it is written.
 
 #### R2: transposed-tile weights (done offline)
 
@@ -9748,10 +9752,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **USE-3 (§2.40): in0_column_offset read in place** (today one ttnn.slice): the in0 readers' column offset (kernels).
 - **USE-4 (audit items 3, 6): an on-disk plan cache / plan export-import** (pinned plans across processes and hosts)
   was not done.
-- **NWT-1 (2026-12-16, §2.42): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
+- **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
-- **NWT-2 (2026-12-16, §2.42): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
+- **NWT-2 (2026-12-16, §2.43): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
   them (transposed vs plain tiles, same shapes).
 
 ## 5. Contradictions between sources (latest state)

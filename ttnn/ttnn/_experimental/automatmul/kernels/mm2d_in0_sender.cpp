@@ -51,7 +51,7 @@ void kernel_main() {
     const auto s0 = TensorAccessor(in0_acc_args, in0_addr);
 #endif
 #ifdef AMM_SPARSE
-    // NWT R1 (sparse_matmul, DESIGN 2.42 R1): this core's items from the mask (or the index row), built here and, from
+    // NWT R1 (sparse_matmul, DESIGN 2.43 R1): this core's items from the mask (or the index row), built here and, from
     // the same bytes, by the core's in1 reader-writer. Block j's activation rows start at the item's in0 batch (bh rows
     // per batch). The core's in1 reader-writer (RISCV_0, BRISC: the compute threads read the BRISC mailbox, as in
     // tt-metal's sparse factory) sends the same count to the compute threads. Mask / index
