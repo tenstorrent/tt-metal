@@ -11,10 +11,18 @@ from __future__ import annotations
 
 import bisect
 import os
+import time
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.draft_hook import DraftPrefillHook
 
 TAIL_ONLY_ENV = "QWEN4_DRAFT_HOOK_TAIL_ONLY"  # '1' = skip the tap read + ring fill of chunks no snapshot / final ring window needs (needs ``set_targets``); default OFF
+
+
+TRACE_ENV = "QWEN4_PREFILL_TRACE"  # '1' = one 'prefill trace' log line per chunk (phase seconds); default OFF
+
+
+def trace() -> bool:
+    return os.environ.get(TRACE_ENV, "0") == "1"
 
 
 def tail_only() -> bool:
@@ -46,21 +54,47 @@ class DraftChunkHook(DraftPrefillHook):
     def begin(self, ci, binding) -> None:
         super().begin(ci, binding)
         self._skip = not self._needed(binding.user, ci)
+        self._tr = dict(sync=0.0, read=0.0, acc=0.0, flush=0.0, t0=time.perf_counter()) if trace() else None
 
     def a(self, li: int, block) -> None:
-        if not self._skip:
-            super().a(li, block)
+        if self._skip:
+            return
+        tr = self._tr
+        if tr is None:
+            return super().a(li, block)
+        sync = getattr(self, "sync", None)
+        t0 = time.perf_counter()
+        if sync is not None:
+            sync()  # trace only: drain the device queue so the read below is the pure device-to-host transfer
+        t1 = time.perf_counter()
+        super().a(li, block)
+        tr["sync"] += t1 - t0
+        tr["read"] += time.perf_counter() - t1
 
     def end_chunk(self) -> None:
-        ci, user = self._ci, self._binding.user
+        ci, user, tr = self._ci, self._binding.user, self._tr
         if self._skip:
             r = self._reqs[user]
             r["n"] += ci.chunk.n_real
             r["rows"], r["first"] = None, r["n"]
+            self._emit(ci, tr, skipped=True)
             return
+        t0 = time.perf_counter()
         super().end_chunk()  # accumulates the rolling window; flushes and forgets the request at the last chunk
+        t1 = time.perf_counter()
         if not ci.chunk.last:
             self._flush(user, self._reqs[user])
+        if tr is not None:
+            tr["acc"], tr["flush"] = t1 - t0, time.perf_counter() - t1
+            tr["last_flush"] = ci.chunk.last
+        self._emit(ci, tr)
+
+    def _emit(self, ci, tr, skipped=False) -> None:
+        if tr is not None:
+            self.log(
+                f"  prefill trace hook chunk={ci.chunk.index} [{ci.chunk.start},{ci.chunk.end}) skipped={int(skipped)} "
+                f"sync={tr['sync']:.3f} read={tr['read']:.3f} acc={tr['acc']:.3f} flush={tr['flush']:.3f} in_body={time.perf_counter() - tr['t0']:.3f} (flush incl. in acc on the last chunk)"
+            )
 
     def _flush(self, user: int, r: dict) -> None:
         n, first = r["n"], r["first"]

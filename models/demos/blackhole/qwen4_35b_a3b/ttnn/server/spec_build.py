@@ -105,6 +105,9 @@ def arm_prefill_hook(driver, drafter, mesh) -> None:
         read_all=lambda t: torch.cat([io.read(t, d) for d in range(io.k)], dim=2),
         to_device=lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG),
     )  # fmt: skip
+    ops.g0_tap.sync = (
+        io.sync
+    )  # QWEN4_PREFILL_TRACE=1 only: drain the queue before a tap read to time the transfer alone
 
 
 def attach(model, mesh, driver, B: int, K: int, env=None):

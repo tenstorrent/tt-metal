@@ -593,6 +593,7 @@ class PrefillJob:
                 if self.request_id in d._cancel:
                     raise Cancelled(self.request_id)
                 rows = None
+                tp = time.perf_counter()
                 if d.ple:
                     rows, self.tail = self.nxt.result()
                     if (
@@ -602,10 +603,19 @@ class PrefillJob:
                         self.nxt = d.ple.submit(self.prompt[n.start : n.end], self.tail)
                 t0 = time.perf_counter()
                 d.backend.run_chunk(self.binding, d._inputs(c, self.prompt, rows, self.vision))
+                t1 = time.perf_counter()
                 d.hooks.sync()
-                self.timings[f"chunk{c.index}_s"] = time.perf_counter() - t0
+                t2 = time.perf_counter()
+                self.timings[f"chunk{c.index}_s"] = t2 - t0
                 if self.on_chunk is not None:
                     self.on_chunk(self.binding, c.end)
+                if (
+                    os.environ.get("QWEN4_PREFILL_TRACE", "0") == "1"
+                ):  # per-chunk phase line: run_chunk (dispatch + hook reads/flush) | final sync | on_chunk (record snapshot)
+                    print(
+                        f"  prefill trace chunk={c.index} [{c.start},{c.end}) run_chunk={t1 - t0:.3f} final_sync={t2 - t1:.3f} chunk_total={t2 - t0:.3f} on_chunk={time.perf_counter() - t2:.3f} ple_wait={t0 - tp:.3f}",
+                        flush=True,
+                    )
                 self.i += 1
         except Cancelled:
             self._close(State.CANCELLED)
