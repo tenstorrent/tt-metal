@@ -8,6 +8,7 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
@@ -92,26 +93,69 @@ bool run_atomic_semaphore_test(distributed::MeshDevice& mesh_device, const Atomi
 
     // Kernels
     std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/atomics/kernels/";
-    std::string sender_kernel_path = kernels_dir + "atomic_semaphore_sender.cpp";
-    std::string receiver_kernel_path = kernels_dir + "atomic_semaphore_receiver.cpp";
 
-    CreateKernel(
-        program,
-        receiver_kernel_path,
-        test_config.receiver_core_coord,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = test_config.noc_id,
-            .compile_args = receiver_compile_args});
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        // Quasar has no legacy kernels: the same kernels as a Metal 2.0 program, with named compile-time args.
+        KernelSpec receiver_spec{
+            .unique_id = KernelSpecName{"receiver"},
+            .source = kernels_dir + "atomic_semaphore_receiver_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"l1_local_addr", l1_base_address},
+                 {"num_of_transactions", test_config.num_of_transactions},
+                 {"expected_atomic_inc_value", test_config.atomic_inc_value},
+                 {"test_id", test_config.test_id},
+                 {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        KernelSpec sender_spec{
+            .unique_id = KernelSpecName{"sender"},
+            .source = kernels_dir + "atomic_semaphore_sender_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"l1_local_addr", l1_base_address},
+                 {"num_of_transactions", test_config.num_of_transactions},
+                 {"atomic_inc_value", test_config.atomic_inc_value},
+                 {"test_id", test_config.test_id},
+                 {"packed_subordinate_core_coordinates", packed_receiver_core_coordinates},
+                 {"semaphore_addr_offset", test_config.semaphore_addr_offset}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        ProgramSpec spec{
+            .name = "atomic_semaphore_test",
+            .kernels = {receiver_spec, sender_spec},
+            .work_units =
+                {WorkUnitSpec{
+                     .name = "receiver_wu",
+                     .kernels = {receiver_spec.unique_id},
+                     .target_nodes = test_config.receiver_core_coord,
+                 },
+                 WorkUnitSpec{
+                     .name = "sender_wu",
+                     .kernels = {sender_spec.unique_id},
+                     .target_nodes = test_config.sender_core_coord,
+                 }},
+        };
+        program = Program(mesh_device, spec);
+    } else {
+        CreateKernel(
+            program,
+            kernels_dir + "atomic_semaphore_receiver.cpp",
+            test_config.receiver_core_coord,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = test_config.noc_id,
+                .compile_args = receiver_compile_args});
 
-    CreateKernel(
-        program,
-        sender_kernel_path,
-        test_config.sender_core_coord,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = test_config.noc_id,
-            .compile_args = sender_compile_args});
+        CreateKernel(
+            program,
+            kernels_dir + "atomic_semaphore_sender.cpp",
+            test_config.sender_core_coord,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = test_config.noc_id,
+                .compile_args = sender_compile_args});
+    }
 
     // Assign unique runtime ID
     log_info(

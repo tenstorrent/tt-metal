@@ -431,6 +431,8 @@ inline void _llk_unpack_AB_face_compressed_mm_(const std::uint32_t base_address_
 
     if constexpr (ct_dim == 1 && finalize)
     {
+        // Stall_Clr_Cntrl=1 waits on the bank each publish clears and travels with
+        // the instruction, so SET_DVALID cannot make the wait target stale.
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
         TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, 1, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
         TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, p_unpacr_nop::SET_DVALID, 0, 1, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -446,6 +448,7 @@ inline void _llk_unpack_AB_face_compressed_mm_(const std::uint32_t base_address_
     t6_mutex_acquire(mutex::THREAD2_ADC);
     TTI_SETADCXY_THREAD_OVERRIDE(p_setadc::UNP_AB, p_setadc::THREAD_OVRD_MATH, 0, 0, 0, 0, SETADC_CH01(p_setadc::Y));
     TTI_SETADCXY_THREAD_OVERRIDE(p_setadc::UNP_AB, p_setadc::THREAD_OVRD_PACK, 0, 0, 0, 0, SETADC_CH01(p_setadc::Y));
+    TTI_SETADCXY(p_setadc::UNP_AB, 0, 0, 0, 0, SETADC_CH01(p_setadc::Y));
     TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, SETADC_CH01(p_setadc::ZW));
     t6_mutex_release(mutex::THREAD2_ADC);
 }

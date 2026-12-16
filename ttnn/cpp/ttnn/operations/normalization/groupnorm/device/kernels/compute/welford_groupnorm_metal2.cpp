@@ -10,6 +10,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/layernorm.h"
@@ -192,6 +193,15 @@ void kernel_main() {
     static_assert(
         row_stats_normalize == (!fp32_sfpu_normalizer && (num_channels_per_group < tile_width)),
         "ROW_STATS_NORMALIZE must match groupnorm_uses_row_stats_cb in the program factory");
+#ifdef ROW_AFFINE_FP32
+    // FP32 per-channel scale (1/std * gamma) tiles, then beta tiles: the row-stats normalize packs each tile once.
+    constexpr uint32_t dfb_row_affine_id = dfb::row_affine;
+    constexpr uint32_t row_affine_tiles = (do_beta ? 2 : 1) * per_core_N;
+    constexpr bool row_affine_fp32 = true;
+#else
+    constexpr bool row_affine_fp32 = false;
+#endif
+    static_assert(!row_affine_fp32 || row_stats_normalize, "ROW_AFFINE_FP32 requires ROW_STATS_NORMALIZE");
 
     // interim dfbs reuse
     constexpr uint32_t dfb_reread_write_out_id = dfb::reread_write_out;
@@ -271,6 +281,9 @@ void kernel_main() {
                             : dfb_untilize_in_id == dfb_out_id ? dfb_out
                                                                : dfb_reread_write_out;
     DataflowBuffer dfb_untilize_out(dfb_untilize_out_id);
+#endif
+#ifdef ROW_AFFINE_FP32
+    DataflowBuffer dfb_row_affine(dfb_row_affine_id);
 #endif
 
 // tilize input from RM to tile layout
@@ -605,6 +618,46 @@ void kernel_main() {
                 }
             }
             dfb_row_stats.wait_front(2 * per_core_N);
+#ifdef ROW_AFFINE_FP32
+            // row_stats may be valid in row 0 only (synthesized mask), so row 0 is broadcast to full tiles.
+            pack_reconfig_data_format(dfb_row_affine_id);
+            for (uint32_t nt = 0; nt < per_core_N; ++nt) {
+                tile_regs_acquire();
+                reconfig_data_format(dfb_row_stats_id, dfb_row_stats_id);
+                unary_bcast_init<BroadcastType::ROW>(dfb_row_stats_id);
+                unary_bcast<BroadcastType::ROW>(dfb_row_stats_id, per_core_N + nt, dst0);
+#ifdef FUSE_GAMMA
+                constexpr uint32_t gamma_dst = 1;
+                reconfig_data_format(dfb_gamma_id, dfb_gamma_id);
+                unary_bcast_init<BroadcastType::ROW>(dfb_gamma_id);
+                unary_bcast<BroadcastType::ROW>(dfb_gamma_id, nt, gamma_dst);
+                mul_binary_tile_init();
+                mul_binary_tile(dst0, gamma_dst, dst0);
+#endif
+                tile_regs_commit();
+                dfb_row_affine.reserve_back(1);
+                tile_regs_wait();
+                pack_tile(dst0, dfb_row_affine_id);
+                tile_regs_release();
+                dfb_row_affine.push_back(1);
+            }
+#ifdef FUSE_BETA
+            reconfig_data_format(dfb_beta_id, dfb_beta_id);
+            unary_bcast_init<BroadcastType::ROW>(dfb_beta_id);
+            for (uint32_t nt = 0; nt < per_core_N; ++nt) {
+                tile_regs_acquire();
+                unary_bcast<BroadcastType::ROW>(dfb_beta_id, nt, dst0);
+                tile_regs_commit();
+                dfb_row_affine.reserve_back(1);
+                tile_regs_wait();
+                pack_tile(dst0, dfb_row_affine_id);
+                tile_regs_release();
+                dfb_row_affine.push_back(1);
+            }
+#endif
+            pack_reconfig_data_format(dfb_x_id);
+            dfb_row_affine.wait_front(row_affine_tiles);
+#endif
         }
 #endif
 
@@ -645,7 +698,42 @@ void kernel_main() {
                         dfb_in0_welford.wait_front(1);
                     }
 
-#ifdef ROW_STATS_NORMALIZE
+#ifdef ROW_AFFINE_FP32
+                    {
+                        // (x - mean_row) * scale + beta normalizes every group in the tile, packed once. The
+                        // multiply and add move DEST into SrcA, so SrcA is FP32 to keep TF32 precision.
+                        reconfig_data_format(dfb_in0_id, dfb_row_stats_id);
+                        sub_bcast_rows_init(dfb_in0_id, dfb_row_stats_id);
+                        tile_regs_acquire();
+                        sub_tiles_bcast_rows(dfb_in0_id, dfb_row_stats_id, 0, nt, dst0);
+                        reconfig_data_format(dfb_in0_id, dfb_row_affine_id, dfb_row_stats_id, dfb_row_affine_id);
+                        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_row_affine_id);
+                        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_row_affine_id, nt, dst0);
+#ifdef FUSE_BETA
+                        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_row_affine_id);
+                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                            dfb_row_affine_id, per_core_N + nt, dst0);
+#endif
+#ifdef SFPU_OP_INIT_ACTIVATION
+                        SFPU_OP_INIT_ACTIVATION
+                        SFPU_OP_FUNC_ACTIVATION
+#endif
+                        tile_regs_commit();
+                        dfb_out.reserve_back(1);
+                        tile_regs_wait();
+                        // dfb_out may be FP32 while the packer is set for dfb_x.
+                        if constexpr (enable_fp32_reconfig) {
+                            pack_reconfig_data_format(dfb_out_id);
+                        }
+                        pack_tile(dst0, dfb_out_id);
+                        if constexpr (enable_fp32_reconfig) {
+                            pack_reconfig_data_format(dfb_x_id);
+                        }
+                        tile_regs_release();
+                        dfb_out.push_back(1);
+                        min_group = num_groups;  // Skip the per-group loop.
+                    }
+#elif defined(ROW_STATS_NORMALIZE)
                     {
                         // (x - mean_row) * inv_std_row normalizes every group in the tile at once.
                         reconfig_data_format(dfb_in0_id, dfb_row_stats_id);
@@ -826,7 +914,7 @@ void kernel_main() {
                     }
 
 #ifdef FUSE_GAMMA
-                    if constexpr (do_gamma) {
+                    if constexpr (do_gamma && !row_affine_fp32) {
                         if constexpr (fp32_sfpu_normalizer) {
                             // The SFPU normalizer's copy path changes both unpacker inputs. Configure
                             // the complete operand pair at the affine boundary instead of relying on
@@ -866,7 +954,7 @@ void kernel_main() {
 #endif
 
 #ifdef FUSE_BETA
-                    if constexpr (do_beta) {
+                    if constexpr (do_beta && !row_affine_fp32) {
                         if constexpr (fp32_sfpu_normalizer) {
                             reconfig_data_format(dfb_x_id, dfb_beta_id);
                         } else if constexpr (enable_fp32_reconfig) {
@@ -902,7 +990,7 @@ void kernel_main() {
                     }
 #endif
 
-                    if constexpr ((!do_gamma && !do_beta) || has_fused_activation) {
+                    if constexpr (((!do_gamma && !do_beta) || has_fused_activation) && !row_affine_fp32) {
                         // Without affine parameters, move the normalized tile to the output DFB.
                         // A fused activation also needs the affine result back in DEST before output.
                         if constexpr (enable_fp32_reconfig) {
@@ -954,12 +1042,19 @@ void kernel_main() {
                 dfb_untilize_in, dfb_untilize_out, per_core_M);
 #endif
         }
+#ifdef ROW_AFFINE_FP32
+        // The next batch's statistics intake expects SrcA on dfb_x.
+        reconfig_data_format_srca(dfb_x_id);
+#endif
         // End Final Normalization
 
         dfb_ex_global.pop_front(2 * num_groups);
         dfb_ex2pe.pop_front(num_groups);
 #ifdef ROW_STATS_NORMALIZE
         dfb_row_stats.pop_front(2 * per_core_N);
+#endif
+#ifdef ROW_AFFINE_FP32
+        dfb_row_affine.pop_front(row_affine_tiles);
 #endif
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.pop_front(2 * num_groups);
