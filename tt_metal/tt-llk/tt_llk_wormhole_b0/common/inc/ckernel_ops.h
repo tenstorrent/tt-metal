@@ -769,8 +769,8 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                  \
         TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16),                                         \
         TT_IP_FLAGS(0x71, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0x500)), \
-        0 /*DST_MASK*/,                                                                      \
-        0 /*SRC_MASK*/)
+        TT_IP_REGS_MAYBE((unsigned(lreg_ind) < 8) ? TT_IP_REG(lreg_ind) : 0u) /*DST_MASK*/, \
+        TT_IP_REGS_MAYBE((unsigned(lreg_ind) < 8) ? TT_IP_REG_IF(lreg_ind, instr_mod0, 0x500) : 0u) /*SRC_MASK*/)
 #define TT_SFPLOADI(lreg_ind, instr_mod0, imm16)        TT_IP_SFPLOADI(::ckernel::instrn_buffer, lreg_ind, instr_mod0, imm16)
 #define TTI_SFPLOADI(lreg_ind, instr_mod0, imm16)       TT_IP_SFPLOADI(nullptr, lreg_ind, instr_mod0, imm16)
 
