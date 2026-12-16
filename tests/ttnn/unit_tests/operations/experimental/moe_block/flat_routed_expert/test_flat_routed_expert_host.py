@@ -129,12 +129,21 @@ DOWN_PATTERNS = {
 
 @pytest.mark.parametrize("name", DOWN_PATTERNS)
 def test_down_weight_regions_match_the_reader(name):
+    nd, patterns = DOWN_PATTERNS[name]
+    _check_down_weight_regions(name, 256, 1024, nd, patterns)
+
+
+def test_kimi_down_weight_regions():
+    """Keep all 112 output columns. Use a short K to exercise both block sizes on a small tensor."""
+    _check_down_weight_regions("kimi-38", 3584, 512, 38)
+
+
+def _check_down_weight_regions(name, H, I, nd, patterns=None):
     """Every down core's blocks, read where down_weight_reader.cpp reads them, are its K-blocks of Wd in order
     (expert, K-block), and no region holds two cores' blocks. The reader: block k comes from the bank in pattern entry
     j = k % banks, (k / banks) x (the entries naming that bank) + (those entries before j) blocks past the core's
     region base there."""
-    E, H, I, banks = 3, 256, 1024, 8
-    nd, patterns = DOWN_PATTERNS[name]
+    E, banks = 3, 8
     lay = _layout(E, H, I, banks, nd=nd, np_=1, nu=0, patterns=patterns)
     W = [
         (_tagged(H, I, 1e6 * (3 * e + 1)), _tagged(H, I, 1e6 * (3 * e + 2)), _tagged(I, H, 1e6 * (3 * e + 3)))

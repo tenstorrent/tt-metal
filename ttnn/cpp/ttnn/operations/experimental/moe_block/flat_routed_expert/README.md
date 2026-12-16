@@ -72,7 +72,7 @@ layout options.
 |---|---|---|
 | x feeders: 4 symmetric direct feeders | the columns east of the bank anchors (1, E + 1), row offsets 6 and 5 preferred | `x_injector_reader.cpp`, `x_injector_tilize_compute.cpp`, `x_injector_writer.cpp` |
 | gate/up | two full rectangles (64 cores, 48 on DSv4.1-Flash) | `gate_up_core_reader.cpp`, `gate_up_x_forwarder.cpp` (+ `gate_up_weight_read.hpp`), `gate_up_compute.cpp` (+ `glu_faces.hpp`) |
-| down | <= 32 cores, 4 H chains by default, 8 for dense row passes | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
+| down | Up to 38 cores, 4 H chains by default, 8 for dense row passes | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
 
 `expert_schedule.hpp` pulls the token counts from DRAM once on feeder 0 (NOC 0), multicasts `SCHED_READY` to all other
 worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of one or two
@@ -85,8 +85,12 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 
 ## The plan (fixed)
 
-* The gate/up cores read their own weights; even splits (gate/up: the 2 It weight tiles of a K row over <= 64 cores, pairs where possible, else
-  16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
+* Each gate/up core reads its own weights. The 2 It weight tiles of each K row must split evenly over at most
+  64 cores in pairs or 16-column units.
+* Down cores split the H tile columns as evenly as possible. The default cap is 32. On a 12-column Galaxy
+  grid, K3 and K3.1 with BFP4 weights, 56 local experts and a 10,240-token capacity use 38 down cores.
+  The first 36 cores take three columns each and the last two take two each. This leaves 14 cores for
+  streaming combine with four X feeders. The weight loader and the device program use the same split.
 * x read once by the 4 symmetric direct feeders (round-robin super-blocks) and injected directly into both
   snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
 * Sub-blocks up to 128 rows, the arena under its L1 budget
@@ -98,7 +102,7 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 | | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
 |---|---|---|---|---|---|---|---|---|
 | gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units) | 64 x 5 (units) |
-| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 |
+| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 or 36 x 3 + 2 x 2 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 |
 
 ## FlatLayoutOptions
 
