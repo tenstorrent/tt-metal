@@ -45,6 +45,7 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
+#pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
         sfpi::vFloat v0 = sfpi::dst_reg[0];
         sfpi::vFloat v1 = sfpi::dst_reg[1];
