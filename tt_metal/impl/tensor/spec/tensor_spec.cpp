@@ -286,8 +286,7 @@ TensorSpec TensorSpec::sharded(NdShardSpec nd_shard_spec, ShardShapeAlignment sh
             shard_shape[-dim] = round_up(shard_shape[-dim], alignment[-dim]);
         }
     }
-    TensorLayout new_layout(
-        data_type(), page_config(), MemoryConfig(memory_config().buffer_type(), std::move(nd_shard_spec)));
+    TensorLayout new_layout(data_type(), page_config(), memory_config().with_nd_shard_spec(std::move(nd_shard_spec)));
     return TensorSpec(logical_shape(), std::move(new_layout));
 }
 

@@ -4,19 +4,23 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <random>
 #include <thread>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "fabric_fixture.hpp"
 #include "impl/context/metal_context.hpp"
@@ -25,16 +29,17 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
+#include <tt-umd-workload/cluster.hpp>
 
 namespace tt::tt_fabric::fabric_router_tests {
 
 namespace {
 
-using tt::tt_fabric::host_rdma::Completion;
 using tt::tt_fabric::host_rdma::WriteRequest;
+namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-constexpr uint32_t kCounterOffset = 0;
 constexpr uint32_t kDataOffset = 64;
 constexpr uint32_t kSrcOffset = 768 * 1024;
 
@@ -87,14 +92,28 @@ protected:
         tt::tt_metal::CoreCoord core;
     };
 
+    struct DeviceSource {
+        tt::tt_metal::CoreCoord core;
+        uint64_t view_addr;  // within the DRAM view, as Cluster::write_dram_vec takes it
+        uint32_t noc_addr;
+    };
+
+    // The NoC the fabric routers credit the service on, which the service also reads its sources on.
+    static uint32_t service_noc() {
+        const auto& router_config = tt::tt_metal::MetalContext::instance()
+                                        .get_control_plane()
+                                        .get_fabric_context()
+                                        .get_builder_context()
+                                        .get_fabric_router_config();
+        return router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
+    }
+
     // The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
     // service on. Under TT_METAL_DRAM_KERNEL_SEATS, metal takes only the seats that names.
     tt::tt_metal::CoreCoord service_core(const Chip& chip) {
         auto& context = tt::tt_metal::MetalContext::instance();
         const auto& soc_desc = context.get_cluster().get_soc_desc(chip.chip);
-        const auto& router_config =
-            context.get_control_plane().get_fabric_context().get_builder_context().get_fabric_router_config();
-        const uint32_t credit_noc = router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
+        const uint32_t credit_noc = service_noc();
         for (const tt::tt_metal::CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
             const uint8_t noc2axi_nius =
                 soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
@@ -133,11 +152,13 @@ protected:
         return words;
     }
 
-    void wait_for_counter(const Chip& chip, uint32_t expected) {
+    uint32_t counter(const Chip& chip, uint32_t flow = 0) { return service(chip).completions(/*source=*/0, flow); }
+
+    void wait_for_counter(const Chip& chip, uint32_t expected, uint32_t flow = 0) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         uint32_t value = 0;
         while (std::chrono::steady_clock::now() < deadline) {
-            value = read_l1(chip, l1_base_ + kCounterOffset, 1)[0];
+            value = counter(chip, flow);
             if (value == expected) {
                 return;
             }
@@ -147,12 +168,11 @@ protected:
         for (const auto& [service_chip, svc] : services_) {
             service_states += "\n  " + svc->describe();
         }
-        FAIL() << "Completion counter on chip " << chip.chip << " is " << value << ", expected " << expected
-               << service_states;
+        FAIL() << "Completion counter of flow " << flow << " on chip " << chip.chip << " is " << value << ", expected "
+               << expected << service_states;
     }
 
     void reset_destination(const Chip& chip, size_t data_words) {
-        write_l1(chip, l1_base_ + kCounterOffset, {0});
         write_l1(chip, l1_base_ + kDataOffset, std::vector<uint32_t>(data_words, 0xDEADBEEF));
     }
 
@@ -165,18 +185,20 @@ protected:
         return words;
     }
 
-    void write_and_check(Chip& src, const Chip& dst, size_t num_words, uint32_t seed) {
+    void write_and_check(
+        Chip& src, const Chip& dst, size_t num_words, uint32_t seed, uint32_t src_offset = kSrcOffset) {
         reset_destination(dst, num_words);
         const auto data = pattern(num_words, seed);
-        const Completion completion{.virtual_core = dst.core, .addr = l1_base_ + kCounterOffset, .increment = 1};
-        write_l1(src, l1_base_ + kSrcOffset, data);
+        const uint32_t flow = seed % tt::tt_fabric::host_rdma::FLOWS_PER_DOMAIN;
+        const uint32_t before = counter(dst, flow);
+        write_l1(src, l1_base_ + src_offset, data);
         service(src).write(WriteRequest{
-            .src = {src.core, l1_base_ + kSrcOffset},
+            .src = {src.core, l1_base_ + src_offset},
             .dst = dst.node,
             .dst_at = {dst.core, l1_base_ + kDataOffset},
             .size = static_cast<uint32_t>(num_words * sizeof(uint32_t)),
-            .completion = completion});
-        wait_for_counter(dst, 1);
+            .flow = flow});
+        wait_for_counter(dst, before + 1, flow);
         EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, num_words), data)
             << "chip " << src.chip << " -> chip " << dst.chip << ", " << num_words * 4 << " B";
     }
@@ -281,7 +303,9 @@ protected:
             for (size_t i = 0; i < n; ++i) {
                 shards.push_back(pattern(shard_words, 1000 * (round + 1) + static_cast<uint32_t>(i)));
             }
+            std::vector<uint32_t> before(n);
             for (size_t d = 0; d < n; ++d) {
+                before[d] = counter(*group[d]);
                 reset_destination(*group[d], n * shard_words);
                 write_l1(*group[d], l1_base_ + kDataOffset + d * shard_words * sizeof(uint32_t), shards[d]);
             }
@@ -293,19 +317,16 @@ protected:
                     }
                     const uint32_t slot =
                         l1_base_ + kDataOffset + static_cast<uint32_t>(s * shard_words * sizeof(uint32_t));
-                    const Completion completion{
-                        .virtual_core = group[d]->core, .addr = l1_base_ + kCounterOffset, .increment = 1};
                     batch.push_back(WriteRequest{
                         .src = {group[s]->core, slot},
                         .dst = group[d]->node,
                         .dst_at = {group[d]->core, slot},
-                        .size = static_cast<uint32_t>(shard_words * sizeof(uint32_t)),
-                        .completion = completion});
+                        .size = static_cast<uint32_t>(shard_words * sizeof(uint32_t))});
                 }
                 service(*group[s]).write_batch(batch);
             }
             for (size_t d = 0; d < n; ++d) {
-                wait_for_counter(*group[d], static_cast<uint32_t>(n - 1));
+                wait_for_counter(*group[d], before[d] + static_cast<uint32_t>(n - 1));
                 if (HasFatalFailure() || HasFailure()) {
                     return;
                 }
@@ -319,6 +340,140 @@ protected:
         }
     }
 
+    // A client attached over a UMD cluster of its own, as a process without a Metal device would, posts through
+    // every channel the owner opened toward every other chip while the owner's service keeps running.
+    void run_attached_client(size_t words) {
+        Chip& src = chips_.front();
+        std::vector<FabricNodeId> destinations;
+        destinations.reserve(chips_.size());
+        for (const auto& chip : chips_) {
+            destinations.push_back(chip.node);
+        }
+        auto& owner = service(src);
+        owner.open_channels_toward(destinations);
+        owner.drain();
+        const auto info = owner.info();
+        tt::umd::Cluster cluster(tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0});
+        const uint64_t asic = tt::tt_metal::MetalContext::instance().get_cluster().get_unique_chip_ids().at(src.chip);
+        const auto& ids = cluster.get_cluster_description()->get_chip_unique_ids();
+        const auto umd_chip = std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return id.second == asic; });
+        ASSERT_NE(umd_chip, ids.end()) << "chip " << src.chip << " is not in the client's cluster";
+        tt::tt_fabric::host_rdma::HostRdmaClient client(
+            std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(cluster, umd_chip->first, info), info);
+        uint32_t seed = 7;
+        size_t writes = 0;
+        for (const auto& dst : chips_) {
+            if (dst.chip == src.chip) {
+                continue;
+            }
+            const auto channels = info.channels_toward.find(dst.node);
+            ASSERT_NE(channels, info.channels_toward.end()) << "no channel toward chip " << dst.chip;
+            for (uint32_t flow = 0; flow < channels->second.size(); ++flow) {
+                reset_destination(dst, words);
+                const auto data = pattern(words, seed++);
+                const uint32_t before = counter(dst, flow);
+                write_l1(src, l1_base_ + kSrcOffset, data);
+                const WriteRequest request{
+                    .src = {src.core, l1_base_ + kSrcOffset},
+                    .dst = dst.node,
+                    .dst_at = {dst.core, l1_base_ + kDataOffset},
+                    .size = static_cast<uint32_t>(words * sizeof(uint32_t)),
+                    .flow = flow};
+                client.write_batch(std::span<const WriteRequest>(&request, 1));
+                wait_for_counter(dst, before + 1, flow);
+                if (HasFatalFailure() || HasFailure()) {
+                    return;
+                }
+                EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, words), data)
+                    << "chip " << src.chip << " -> chip " << dst.chip << " over channel " << channels->second[flow];
+                writes++;
+            }
+        }
+        client.drain();
+        log_info(tt::LogTest, "host_rdma attached client: {} writes", writes);
+        EXPECT_GT(writes, 0u);
+    }
+
+    // A DRAM source on `chip`: the endpoint of DRAM view 0 that the service reaches on its NoC, and an address in the
+    // unreserved DRAM at the DRAM read alignment.
+    DeviceSource dram_source(const Chip& chip) const {
+        auto& context = tt::tt_metal::MetalContext::instance();
+        const auto& soc_desc = context.get_cluster().get_soc_desc(chip.chip);
+        const uint64_t addr = tt::align(
+            context.hal().get_dev_addr(tt::tt_metal::HalDramMemAddrType::UNRESERVED),
+            context.hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM));
+        const uint64_t noc_addr = addr + soc_desc.get_address_offset(0);
+        TT_FATAL(noc_addr <= UINT32_MAX, "DRAM view 0's unreserved space is past a 32-bit address");
+        return DeviceSource{
+            .core = soc_desc.get_preferred_worker_core_for_dram_view(0, static_cast<uint8_t>(service_noc())),
+            .view_addr = addr,
+            .noc_addr = static_cast<uint32_t>(noc_addr)};
+    }
+
+    // Writes enough packets from DRAM to cycle the service's staging window several times, the last partial, and
+    // checks the destination byte for byte, including that nothing past the end was written.
+    void run_dram_source() {
+        auto& context = tt::tt_metal::MetalContext::instance();
+        const size_t max_payload_words =
+            context.get_control_plane().get_fabric_context().get_fabric_max_payload_size_bytes() / sizeof(uint32_t);
+        const size_t words = (3 * sabi::WINDOW + 1) * max_payload_words + 12;
+        constexpr size_t guard_words = 16;
+        Chip& src = chips_.front();
+        const DeviceSource dram = dram_source(src);
+        uint32_t seed = 21;
+        size_t writes = 0;
+        for (const auto& dst : chips_) {
+            if (dst.chip == src.chip) {
+                continue;
+            }
+            reset_destination(dst, words + guard_words);
+            const auto data = pattern(words, seed++);
+            context.get_cluster().write_dram_vec(
+                data.data(), static_cast<uint32_t>(data.size() * sizeof(uint32_t)), src.chip, 0, dram.view_addr);
+            context.get_cluster().dram_barrier(src.chip);
+            const uint32_t before = counter(dst);
+            service(src).write(WriteRequest{
+                .src = {dram.core, dram.noc_addr},
+                .dst = dst.node,
+                .dst_at = {dst.core, l1_base_ + kDataOffset},
+                .size = static_cast<uint32_t>(words * sizeof(uint32_t))});
+            wait_for_counter(dst, before + 1);
+            if (HasFatalFailure() || HasFailure()) {
+                return;
+            }
+            const auto landed = read_l1(dst, l1_base_ + kDataOffset, words + guard_words);
+            EXPECT_EQ(std::vector<uint32_t>(landed.begin(), landed.begin() + words), data)
+                << "DRAM core " << dram.core.str() << " on chip " << src.chip << " -> chip " << dst.chip << ", "
+                << words * sizeof(uint32_t) << " B";
+            EXPECT_EQ(
+                std::vector<uint32_t>(landed.begin() + words, landed.end()),
+                std::vector<uint32_t>(guard_words, 0xDEADBEEF))
+                << "chip " << dst.chip << " was written past the end of the transfer";
+            writes++;
+        }
+        log_info(tt::LogTest, "host_rdma DRAM source: {} writes of {} B", writes, words * sizeof(uint32_t));
+        EXPECT_GT(writes, 0u);
+    }
+
+    void run_misaligned_dram_source_rejected() {
+        const uint32_t dram_read_alignment =
+            tt::tt_metal::MetalContext::instance().hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM);
+        if (dram_read_alignment <= sabi::NOC_ALIGNMENT) {
+            GTEST_SKIP() << "Every 16 B aligned DRAM address is aligned for a read";
+        }
+        ASSERT_GE(chips_.size(), 2u);
+        Chip& src = chips_.front();
+        const Chip& dst = chips_.at(1);
+        const DeviceSource dram = dram_source(src);
+        EXPECT_ANY_THROW(service(src).write(WriteRequest{
+            .src = {dram.core, dram.noc_addr + sabi::NOC_ALIGNMENT},
+            .dst = dst.node,
+            .dst_at = {dst.core, l1_base_ + kDataOffset},
+            .size = 1024}));
+        // An L1 source keeps the 16 B rule, and the service still takes writes after the rejection.
+        write_and_check(src, dst, 256, 31, kSrcOffset + sabi::NOC_ALIGNMENT);
+    }
+
     std::vector<Chip> chips_;
     uint32_t l1_base_ = 0;
     std::map<ChipId, std::shared_ptr<tt::tt_fabric::host_rdma::HostRdmaService>> services_;
@@ -326,11 +481,74 @@ protected:
 
 using HostRdmaFabric2DFixture = HostRdmaFixture<tt_fabric::FabricConfig::FABRIC_2D>;
 
+// A service core's L1 in host memory, with every channel open and no kernel taking requests.
+class HostMemoryServiceL1 final : public tt::tt_fabric::host_rdma::ServiceL1 {
+public:
+    explicit HostMemoryServiceL1(uint32_t layout_addr) :
+        layout_addr_(layout_addr), layout_(std::make_unique<sabi::Layout>()) {
+        for (auto& ch : layout_->channels) {
+            ch.active = 1;
+        }
+    }
+    void write(uint32_t addr, const void* src, size_t bytes) override { std::memcpy(at(addr), src, bytes); }
+    void read(uint32_t addr, void* dst, size_t bytes) const override { std::memcpy(dst, at(addr), bytes); }
+    void fence() override {}
+
+private:
+    uint8_t* at(uint32_t addr) const { return reinterpret_cast<uint8_t*>(layout_.get()) + (addr - layout_addr_); }
+    uint32_t layout_addr_;
+    std::unique_ptr<sabi::Layout> layout_;
+};
+
 }  // namespace
+
+TEST(HostRdmaClient, DramSourceAlignment) {
+    using tt::tt_fabric::host_rdma::HostRdmaClient;
+    using tt::tt_fabric::host_rdma::ServiceInfo;
+    constexpr uint32_t layout_addr = 0x1000;
+    const FabricNodeId dst{MeshId{0}, 1};
+    const tt::tt_metal::CoreCoord dram_a{17, 12};
+    const tt::tt_metal::CoreCoord dram_b{18, 20};
+    const tt::tt_metal::CoreCoord worker{1, 2};
+    const ServiceInfo info{
+        .node = FabricNodeId{MeshId{0}, 0},
+        .layout_addr = layout_addr,
+        .channels_toward = {{dst, {0}}},
+        .dram_read_alignment = 64,
+        .dram_cores = {dram_a, dram_b}};
+    HostRdmaClient client(std::make_unique<HostMemoryServiceL1>(layout_addr), info);
+    const auto request = [&](tt::tt_metal::CoreCoord core, uint32_t addr) {
+        return WriteRequest{.src = {core, addr}, .dst = dst, .dst_at = {worker, 0x20000}, .size = 1024};
+    };
+    const auto post = [&](const WriteRequest& r) {
+        return client.try_write_batch(std::span<const WriteRequest>(&r, 1));
+    };
+
+    EXPECT_EQ(post(request(worker, 0x10010)), 1u);
+    EXPECT_EQ(post(request(dram_a, 0x10040)), 1u);
+    EXPECT_EQ(post(request(dram_b, 0x10000)), 1u);
+    EXPECT_ANY_THROW(post(request(dram_a, 0x10010)));
+    EXPECT_ANY_THROW(post(request(dram_b, 0x10020)));
+    EXPECT_ANY_THROW(post(request(dram_b, 0x10030)));
+    // A core outside the DRAM cores' bounding box, and one inside it, are not DRAM cores.
+    EXPECT_EQ(post(request({30, 30}, 0x10010)), 1u);
+    EXPECT_EQ(post(request({17, 20}, 0x10010)), 1u);
+
+    ServiceInfo no_alignment = info;
+    no_alignment.dram_read_alignment = 0;
+    EXPECT_ANY_THROW(HostRdmaClient(std::make_unique<HostMemoryServiceL1>(layout_addr), no_alignment));
+    ServiceInfo no_dram_cores = info;
+    no_dram_cores.dram_cores.clear();
+    EXPECT_ANY_THROW(HostRdmaClient(std::make_unique<HostMemoryServiceL1>(layout_addr), no_dram_cores));
+}
 
 TEST_F(HostRdmaFabric2DFixture, AToBNeighbours) { run_a_to_b(/*neighbours_only=*/true); }
 TEST_F(HostRdmaFabric2DFixture, AToBAllPairs) { run_a_to_b(/*neighbours_only=*/false); }
 TEST_F(HostRdmaFabric2DFixture, AllGather) { run_all_gather(/*shard_words=*/4096, /*rounds=*/3); }
+TEST_F(HostRdmaFabric2DFixture, AttachedClient) { run_attached_client(/*words=*/4096); }
+
+TEST_F(HostRdmaFabric2DFixture, DramSource) { run_dram_source(); }
+TEST_F(HostRdmaFabric2DFixture, MisalignedDramSourceRejected) { run_misaligned_dram_source_rejected(); }
 
 TEST_F(HostRdmaFabric2DFixture, OneWorkerChannelPerRoutingPlane) { check_one_worker_channel_per_routing_plane(); }
 
@@ -352,19 +570,17 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
         auto& svc = service(src);
         // Without a warm-up the first measurement reads about 40% low.
         reset_destination(*dst, 1);
+        uint32_t landed = counter(*dst);
         constexpr uint32_t warmup_requests = total_bytes / 1024;
         for (uint32_t i = 0; i < warmup_requests; ++i) {
-            const bool last = i + 1 == warmup_requests;
             svc.write(WriteRequest{
                 .src = {src.core, l1_base_ + kSrcOffset},
                 .dst = dst->node,
                 .dst_at = {dst->core, l1_base_ + kDataOffset},
-                .size = 1024,
-                .completion = last ? std::optional<Completion>(
-                                         Completion{.virtual_core = dst->core, .addr = l1_base_ + kCounterOffset})
-                                   : std::nullopt});
+                .size = 1024});
         }
-        wait_for_counter(*dst, 1);
+        landed += warmup_requests;
+        wait_for_counter(*dst, landed);
         for (const uint32_t request_bytes : {1024u, 4096u, 16384u, 65536u}) {
             for (const size_t batch_size : {size_t{1}, size_t{8}, size_t{32}}) {
                 reset_destination(*dst, 1);
@@ -382,10 +598,7 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
                         .src = {src.core, l1_base_ + kSrcOffset + offset},
                         .dst = dst->node,
                         .dst_at = {dst->core, l1_base_ + kDataOffset + offset},
-                        .size = request_bytes,
-                        .completion = last ? std::optional<Completion>(Completion{
-                                                 .virtual_core = dst->core, .addr = l1_base_ + kCounterOffset})
-                                           : std::nullopt});
+                        .size = request_bytes});
                     if (batch.size() == batch_size || last) {
                         svc.write_batch(batch);
                         batch.clear();
@@ -393,7 +606,8 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
                     offset += request_bytes;
                 }
                 const auto t_issued = std::chrono::steady_clock::now();
-                wait_for_counter(*dst, 1);
+                landed += static_cast<uint32_t>(num_requests);
+                wait_for_counter(*dst, landed);
                 const auto t1 = std::chrono::steady_clock::now();
                 ASSERT_FALSE(HasFailure());
                 const double secs = std::chrono::duration<double>(t1 - t0).count();

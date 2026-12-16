@@ -87,7 +87,7 @@ Required environment variables:
 
 With --ttsim, the only required variable is TT_METAL_SIMULATOR: the path to the
 Quasar ttsim library (libttsim_qsr.so, possibly renamed libttsim.so), with
-soc_descriptor.yaml (a copy of tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml)
+soc_descriptor.yaml (a copy of tt_metal/soc_descriptors/quasar_32_arch.yaml)
 in the same directory. The NNG variables are not used. ttsim has one grid, so
 every config entry runs on the same library; --config still filters entries.
 TT_METAL_SLOW_DISPATCH_MODE=1 is exported because ttsim has no fast dispatch.
@@ -209,15 +209,17 @@ if [[ "$SIM_KIND" == ttsim ]]; then
     # ttsim derives the SoC descriptor path from the library path.
     if [[ ! -f "$(dirname "$TT_METAL_SIMULATOR")/soc_descriptor.yaml" ]]; then
         echo "ERROR: soc_descriptor.yaml is missing next to $TT_METAL_SIMULATOR"
-        echo "       Copy tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml there as soc_descriptor.yaml."
+        echo "       Copy tt_metal/soc_descriptors/quasar_32_arch.yaml there as soc_descriptor.yaml."
         exit 1
     fi
     TT_METAL_SIMULATOR="$(cd "$(dirname "$TT_METAL_SIMULATOR")" && pwd)/$(basename "$TT_METAL_SIMULATOR")"
     export TT_METAL_SIMULATOR
     export TT_METAL_SLOW_DISPATCH_MODE=1
-    # ttsim does not implement SFPLOADMACRO or NOC API v2; keep a caller's override.
+    # ttsim does not implement SFPLOADMACRO. Both exports keep a caller's override.
     export TT_METAL_DISABLE_SFPLOADMACRO="${TT_METAL_DISABLE_SFPLOADMACRO:-1}"
-    export TT_METAL_QUASAR_NOC_API_VERSION="${TT_METAL_QUASAR_NOC_API_VERSION:-1}"
+    # DFB implicit sync needs NOC API v2. Under v1 the DM's NoC commands go through NIU MMIO, which the RoCC per-trid
+    # completion tracking does not see, so from ttsim v1.18.0 on every multi-tile DFB test hangs.
+    export TT_METAL_QUASAR_NOC_API_VERSION="${TT_METAL_QUASAR_NOC_API_VERSION:-2}"
     # The JIT kernel cache goes to temp space, not ~/.cache, unless the caller chose a place.
     export TT_METAL_CACHE="${TT_METAL_CACHE:-${TMPDIR:-/tmp}/tt-metal-cache-${USER:-$(id -un)}}"
     # ttsim runs in-process and writes no emu logs, so there is no hostname conflict to retry.

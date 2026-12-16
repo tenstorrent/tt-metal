@@ -87,7 +87,8 @@ std::tuple<Tensor, Tensor> fast_reduce_nc_split(
     int32_t dim,
     uint32_t split_output_width,
     const MemoryConfig& memory_config,
-    std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
+    std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Split reduction requires device input");
     auto config = init_device_compute_kernel_config(
         input.device()->arch(),
@@ -95,7 +96,8 @@ std::tuple<Tensor, Tensor> fast_reduce_nc_split(
         tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/true,
         /*default_fp32_acc=*/input.dtype() == tt::tt_metal::DataType::FLOAT32);
-    auto outputs = ttnn::prim::fast_reduce_nc_split(input, dim, split_output_width, memory_config, config);
+    auto outputs =
+        ttnn::prim::fast_reduce_nc_split(input, dim, split_output_width, memory_config, config, sub_core_grids);
     return {outputs.at(0), outputs.at(1)};
 }
 

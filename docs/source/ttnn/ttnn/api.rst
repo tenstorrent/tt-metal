@@ -103,6 +103,7 @@ Core
    ttnn.copy_device_to_host_tensor
    ttnn.copy_host_to_device_tensor
    ttnn.copy_host_to_device_tensor_partial
+   ttnn.copy_host_to_device_tensor_regions
    ttnn.cpu_shards
    ttnn.deallocate
    ttnn.dump_tensor

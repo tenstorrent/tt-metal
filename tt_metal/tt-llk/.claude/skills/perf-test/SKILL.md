@@ -355,6 +355,11 @@ relative to main. The hardware-free header gate fails on any drift. Bump only
 when the column set differs from main: if main already bumped the entry to
 the same columns, keep its version.
 
+A new column that sweeps more than one value changes every existing point's
+key. Declare the value the old rows ran in the entry's `column_defaults`
+(e.g. `{"vector_mode": "VectorMode.RC"}`): the perf gate fills it into a
+baseline that lacks the column, so the old points still match.
+
 To record a value the kernel does not read, use a `TemplateParameter` whose
 `convert_to_cpp` returns `""`. Never add it as a field of a runtime
 parameter: `write_runtimes_to_L1` serializes every runtime field, so the
@@ -417,6 +422,13 @@ paired-plus-phases example.
   when a new reader of the catalog is added.
 - Prove the rename changed nothing else: collected pytest ids per architecture
   before and after are identical except for the renamed token.
+- Merging one module into another (`perf_math_matmul` into `perf_matmul`): keep the
+  function names, delete the merged entry, map both old names to the survivor in
+  its `test_name_aliases`, and add the two split costs under the survivor. The
+  collected ids of each function must match apart from the module prefix.
+- A column that is a function of other key columns goes in the entry's
+  `derived_columns` and leaves the point key. Prove an older baseline still
+  matches: an old report against a new one has no new or missing points.
 
 ### Canonical axis names
 

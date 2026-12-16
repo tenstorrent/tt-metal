@@ -302,7 +302,7 @@ TEST_F(UnitMeshFixture, CoreRangeSet) {
     run_args.kernel_run_args = {reader_run_args, writer_run_args, ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE}};
     program.set_program_run_args(run_args);
 
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 
     check_semaphores_are_initialized(this->device(), program, core_ranges, golden_sem_values);
 

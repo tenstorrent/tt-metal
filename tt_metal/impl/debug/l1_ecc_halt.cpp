@@ -7,16 +7,20 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <exception>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -65,40 +69,50 @@ std::string last_error_location(uint32_t last_l1_error_banks_0_15, uint32_t last
     return fmt::format("bank {} row {} (L1 0x{:x})", bank, row, (row * l1_ecc_banks + bank) * l1_ecc_word_bytes);
 }
 
-std::string halt_cause(const auto& view) {
-    switch (view.reason()) {
+std::string halt_cause(uint32_t reason, uint32_t last_l1_error_banks_0_15, uint32_t last_l1_error_banks_16_31) {
+    switch (reason) {
         case L1_ECC_HALT_REASON_DBE:
             return "an L1 double-bit error at " +
-                   last_error_location(view.last_l1_error_banks_0_15(), view.last_l1_error_banks_16_31());
+                   last_error_location(last_l1_error_banks_0_15, last_l1_error_banks_16_31);
         default: return "an unexpected IRQ 3";
     }
 }
 
-void check_chips(MetalContext& ctx, const std::vector<ChipId>& device_ids) {
-    if (ctx.l1_ecc_halt_detected()) {
-        TT_THROW("A Tensix core halted on an ECC error (reported above). Reopening the device releases it.");
+std::string halt_cause(const auto& view) {
+    return halt_cause(view.reason(), view.last_l1_error_banks_0_15(), view.last_l1_error_banks_16_31());
+}
+
+// Reads the core's halt record. Returns the error message if it holds a halt.
+std::optional<std::string> read_halt_message(MetalContext& ctx, ChipId device_id, const CoreCoord& core) {
+    auto record = ctx.hal().get_dev_msgs_factory(HalProgrammableCoreType::TENSIX).create<dev_msgs::l1_ecc_halt_msg_t>();
+    ctx.get_cluster().read_core(
+        record.data(),
+        record.size(),
+        tt_cxy_pair(device_id, core),
+        halt_slot_field_addr(ctx, dev_msgs::l1_ecc_halt_slot_t::Field::record));
+    auto view = record.view();
+    if (!is_halt_reason(view.reason())) {
+        return std::nullopt;
     }
-    const auto& factory = ctx.hal().get_dev_msgs_factory(HalProgrammableCoreType::TENSIX);
-    auto record = factory.create<dev_msgs::l1_ecc_halt_msg_t>();
-    const uint64_t record_addr = halt_slot_field_addr(ctx, dev_msgs::l1_ecc_halt_slot_t::Field::record);
+    return fmt::format(
+        "Chip {} core {}: BRISC halted on {} (program {}, L1 DBE count {}, L1 SBE count {}, ECC_CTRL 0x{:x}). "
+        "Reopening the device releases it.",
+        device_id,
+        core.str(),
+        halt_cause(view),
+        view.program_id(),
+        view.l1_counts() & ECC_DBE_COUNT_MASK,
+        (view.l1_counts() & ECC_SBE_COUNT_MASK) >> ECC_SBE_COUNT_SHIFT,
+        view.ecc_ctrl());
+}
+
+void check_chips(MetalContext& ctx, const std::vector<ChipId>& device_ids) {
     for (ChipId device_id : device_ids) {
         for (const CoreCoord& core : ctx.get_cluster().get_virtual_worker_cores(device_id)) {
-            ctx.get_cluster().read_core(record.data(), record.size(), tt_cxy_pair(device_id, core), record_addr);
-            auto view = record.view();
-            if (!is_halt_reason(view.reason())) {
-                continue;
+            if (auto message = read_halt_message(ctx, device_id, core)) {
+                ctx.report_device_error(*message);
+                TT_THROW("{}", *message);
             }
-            ctx.set_l1_ecc_halt_detected(true);
-            TT_THROW(
-                "Chip {} core {}: BRISC halted on {} (program {}, L1 DBE count {}, L1 SBE count {}, ECC_CTRL 0x{:x}). "
-                "Reopening the device releases it.",
-                device_id,
-                core.str(),
-                halt_cause(view),
-                view.program_id(),
-                view.l1_counts() & ECC_DBE_COUNT_MASK,
-                (view.l1_counts() & ECC_SBE_COUNT_MASK) >> ECC_SBE_COUNT_SHIFT,
-                view.ecc_ctrl());
         }
     }
 }
@@ -209,18 +223,24 @@ void report_l1_ecc_at_close(MetalContext& ctx, ChipId device_id) {
     }
 }
 
-L1EccHaltWatch::L1EccHaltWatch(MetalContext& ctx, ChipId device_id) :
-    ctx_(l1_ecc_halt_enabled(ctx) ? &ctx : nullptr), device_id_(device_id) {}
+DeviceErrorWatch::DeviceErrorWatch(MetalContext& ctx, ChipId device_id) :
+    ctx_(&ctx), scan_(l1_ecc_halt_enabled(ctx)), device_id_(device_id) {}
 
-L1EccHaltWatch::L1EccHaltWatch(const distributed::MeshDevice* mesh_device) : mesh_device_(mesh_device) {
+DeviceErrorWatch::DeviceErrorWatch(const distributed::MeshDevice* mesh_device) : mesh_device_(mesh_device) {
     if (mesh_device != nullptr) {
-        MetalContext& ctx = mesh_device->impl().metal_context();
-        ctx_ = l1_ecc_halt_enabled(ctx) ? &ctx : nullptr;
+        ctx_ = &mesh_device->impl().metal_context();
+        scan_ = l1_ecc_halt_enabled(*ctx_);
     }
 }
 
-void L1EccHaltWatch::check_now() {
+void DeviceErrorWatch::check_now() {
     if (ctx_ == nullptr) {
+        return;
+    }
+    if (ctx_->device_error_detected()) {
+        TT_THROW("{}", ctx_->device_error_message());
+    }
+    if (!scan_) {
         return;
     }
     if (mesh_device_ != nullptr) {
@@ -234,9 +254,15 @@ void L1EccHaltWatch::check_now() {
     check_chips(*ctx_, {device_id_});
 }
 
-void L1EccHaltWatch::poll() {
+void DeviceErrorWatch::poll() {
+    if (ctx_ == nullptr) {
+        return;
+    }
+    if (ctx_->device_error_detected()) {
+        TT_THROW("{}", ctx_->device_error_message());
+    }
     // The wait loops poll back to back, so the clock is read only every few polls.
-    if (ctx_ == nullptr || (++polls_ & (l1_ecc_polls_per_clock_read - 1)) != 0) {
+    if (!scan_ || (++polls_ & (l1_ecc_polls_per_clock_read - 1)) != 0) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -244,12 +270,67 @@ void L1EccHaltWatch::poll() {
     if (next_check_ == std::chrono::steady_clock::time_point{}) {
         next_check_ = now + l1_ecc_check_interval;
     }
-    // Once one wait has reported a halt, every other wait stops at once instead of at its own next window.
-    if (now < next_check_ && !ctx_->l1_ecc_halt_detected()) {
+    if (now < next_check_) {
         return;
     }
     next_check_ = now + l1_ecc_check_interval;
     check_now();
+}
+
+std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
+    if (!l1_ecc_halt_enabled(ctx)) {
+        return std::nullopt;
+    }
+    return DeviceEventHandler{
+        .type = DEVICE_EVENT_L1_ECC_HALT,
+        .name = "l1_ecc_halt",
+        .on_event =
+            [&ctx](ChipId device_id, const umd::DeviceEvent& e) {
+                // Records sent by tests carry other causes.
+                if (e.source >> device_event_source_kind_shift != device_event_source_kind_tile ||
+                    !is_halt_reason(e.cause)) {
+                    log_debug(
+                        tt::LogMetal, "Chip {}: halt event, source 0x{:x}, cause 0x{:x}", device_id, e.source, e.cause);
+                    return;
+                }
+                const CoreCoord core(
+                    e.source & device_event_source_coord_mask,
+                    e.source >> device_event_source_y_shift & device_event_source_coord_mask);
+                // Only a Tensix BRISC halts on an L1 ECC error and has a halt record.
+                if (!ctx.get_cluster().get_virtual_worker_cores(device_id).contains(core)) {
+                    log_warning(
+                        tt::LogMetal, "Chip {}: halt event from {}, which is not a Tensix core", device_id, core.str());
+                    return;
+                }
+                std::optional<std::string> message;
+                try {
+                    message = read_halt_message(ctx, device_id, core);
+                } catch (const std::exception& error) {
+                    log_warning(
+                        tt::LogMetal, "Chip {} core {}: halt record not read: {}", device_id, core.str(), error.what());
+                    // The event carries ECC_CTRL, the L1 counts and the banks 0-15 last-error word, but not the banks
+                    // 16-31 one or the program.
+                    message = fmt::format(
+                        "Chip {} core {}: BRISC halted on {} (L1 DBE count {}, L1 SBE count {}, ECC_CTRL 0x{:x}). "
+                        "Reopening the device releases it.",
+                        device_id,
+                        core.str(),
+                        halt_cause(e.cause, e.data[2], 0),
+                        e.data[1] & ECC_DBE_COUNT_MASK,
+                        (e.data[1] & ECC_SBE_COUNT_MASK) >> ECC_SBE_COUNT_SHIFT,
+                        e.data[0]);
+                }
+                if (!message) {
+                    log_warning(
+                        tt::LogMetal,
+                        "Chip {} core {}: halt event, but the core has no halt record",
+                        device_id,
+                        core.str());
+                    return;
+                }
+                ctx.report_device_error(*message);
+            },
+    };
 }
 
 }  // namespace tt::tt_metal::internal

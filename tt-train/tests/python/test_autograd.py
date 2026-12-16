@@ -818,3 +818,13 @@ def test_to_numpy_reads_a_host_tensor_whose_shape_is_not_tile_aligned(dtype):
     expected = values.astype(ml_dtypes.bfloat16).astype(np.float32) if dtype == ttnn.DataType.BFLOAT16 else values
     assert array.dtype == np.float32 and array.shape == values.shape
     np.testing.assert_array_equal(array, expected)
+
+
+def test_backward_defaults_to_no_retained_graph():
+    tensor = ttml.autograd.Tensor.from_numpy(np.full((1, 1, 32, 32), 2.0, dtype=np.float32))
+
+    tensor.set_requires_grad(True)
+
+    (tensor * 3.0).backward()
+
+    torch.testing.assert_close(ttnn.to_torch(tensor.get_grad()).float(), torch.full((1, 1, 32, 32), 3.0))

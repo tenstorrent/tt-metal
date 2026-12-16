@@ -48,7 +48,7 @@ void loop_and_wait_with_timeout(
     std::chrono::milliseconds progress_update_interval,
     ChipId device_id,
     std::atomic<bool>* exit_condition = nullptr) {
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(ctx, device_id);
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(ctx, device_id);
     if (timeout_duration.count() > 0.0f) {
         auto last_progress_time = std::chrono::high_resolution_clock::now();
         uint32_t last_progress_value = 0;
@@ -78,17 +78,17 @@ void loop_and_wait_with_timeout(
             auto elapsed = std::chrono::duration<float>(current_time - last_progress_time).count();
 
             if (elapsed >= timeout_duration.count()) {
-                ecc_watch.check_now();
+                error_watch.check_now();
                 on_timeout();
                 break;
             }
-            ecc_watch.poll();
+            error_watch.poll();
 
             std::this_thread::yield();
         }
     } else {
         while (exit_condition == nullptr || !exit_condition->load(std::memory_order_acquire)) {
-            ecc_watch.poll();
+            error_watch.poll();
             if (!still_waiting()) {
                 break;
             }
@@ -605,7 +605,8 @@ void CqBacking::set_layout(Layout layout) {
 std::unique_ptr<CqBacking> CqBacking::create(
     MetalEnvImpl& env, MetalContext& ctx, ChipId device_id, uint8_t num_hw_cqs) {
     std::unique_ptr<CqBacking> backing;
-    if (env.get_cluster().is_mock_or_emulated()) {
+    // An emulated device runs metal's own dispatch firmware on emulated cores, so it needs real CQ memory.
+    if (!env.get_cluster().runs_dispatch_firmware()) {
         backing = std::make_unique<MockCqBacking>(env, ctx, device_id, num_hw_cqs);
     } else if (env.get_rtoptions().get_dram_backed_cq()) {
         backing = std::make_unique<DramCqBacking>(env, ctx, device_id, num_hw_cqs);

@@ -43,6 +43,9 @@ constexpr uint32_t down_passes = get_named_compile_time_arg_val(names::kDownPass
 // (a W slot: the tiles a step pops)
 constexpr uint32_t w_slot_tiles = get_named_compile_time_arg_val(names::kWSlotTiles);
 constexpr uint32_t k_shards = get_named_compile_time_arg_val(names::kKShards);  // (K shards: one a TP chip)
+// (x segments, at least one a TP shard and TP >= 2 (head_plan.cpp): the gate / up accumulates in cb_partial_sums and
+// pads each chunk to its region's end)
+static_assert(k_shards > 1, "the shared expert's gate / up accumulates over at least two K shards");
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 // the router's logits matmul (router_iterations of it, 1: one)
@@ -57,6 +60,11 @@ constexpr uint32_t router_w_cb = get_named_compile_time_arg_val(names::kRouterWC
 constexpr uint32_t router_out_cb = get_named_compile_time_arg_val(names::kRouterOutCb);
 // the shared expert's DEST tiles and the K shards' fp32 partials' pages
 constexpr uint32_t shared_expert_dest_tiles = get_named_compile_time_arg_val(names::kSharedExpertDestTiles);
+// gate / up holds a DEST window over a shard's K, else wide passes: each K step through every window, summed in L1
+constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
+constexpr uint32_t window_columns = shared_expert_dest_tiles / row_tiles_per_core;
+// (a wide pass's fp32 slot in cb_partial_sums)
+constexpr uint32_t down_scratch_tiles = 2 * shared_expert_dest_tiles;
 constexpr uint32_t shared_expert_accumulator_pages =
     get_named_compile_time_arg_val(names::kSharedExpertAccumulatorPages);
 // the reduce-scatter's CBs, zones and entries
@@ -103,7 +111,7 @@ constexpr uint32_t cb_x = 0;             // x steps (the row's x, gathered along
 constexpr uint32_t cb_w = 1;             // W steps (gate / up, then down; the column's W stream)
 constexpr uint32_t cb_h_local = 2;       // this core's h columns of the chunk
 constexpr uint32_t cb_h_gathered = 3;    // h of every column of the row (the down's input)
-constexpr uint32_t cb_partial_sums = 5;  // fp32 gate / up partials of the K shards (packer L1 accumulation)
+constexpr uint32_t cb_partial_sums = 5;  // fp32 partials (packer L1 accumulation): gate / up's, the down's scratch
 
 // The matmuls' fidelities, named at every call (shared_expert.hpp matmul_block_init_at / matmul_block_at): the
 // router's logits at HiFi3 (the routing picks need it); the shared expert's gate / up / down at the kernel's configured
@@ -229,6 +237,111 @@ void router_logits() {
     }
 }
 
+// One K step of a wide pass's window into DEST (in0_tiles: the step's in0 tiles), ready to pack
+FORCE_INLINE void matmul_window(
+    uint32_t in0_cb,
+    uint32_t in0_width,
+    const uint32_t* in0_tiles,
+    uint32_t k_tiles,
+    uint32_t pass_width,
+    uint32_t first_column,
+    uint32_t columns,
+    uint32_t& init_columns) {
+    if (columns != init_columns) {
+        matmul_block_init_at<shared_expert_fidelity>(in0_cb, cb_w, 0, columns, row_tiles_per_core, in0_width);
+        init_columns = columns;
+    }
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < k_tiles; ++k) {
+        matmul_block_at<shared_expert_fidelity>(
+            in0_cb,
+            cb_w,
+            in0_tiles[k],
+            k * pass_width + first_column,
+            0,
+            false,
+            columns,
+            row_tiles_per_core,
+            in0_width);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+}
+
+// A wide pass's window back into DEST from its fp32 slot in cb_partial_sums (skip_rows: rows the slot never took)
+FORCE_INLINE void reload_window(
+    uint32_t pass_width, uint32_t first_column, uint32_t columns, const bool* skip_rows = nullptr) {
+    tile_regs_acquire();
+    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+        if (skip_rows != nullptr && skip_rows[row]) {
+            continue;
+        }
+        for (uint32_t column = 0; column < columns; ++column) {
+            copy_tile(cb_partial_sums, row * pass_width + first_column + column, row * columns + column);
+        }
+    }
+    tile_regs_commit();
+}
+
+// A gate / up window's DEST out: its pairs' activation and h, its latent columns (past pair_width) bf16
+FORCE_INLINE void pack_gate_up_window(
+    uint32_t dest_row_tiles,
+    uint32_t first_column,
+    uint32_t columns,
+    uint32_t pair_width,
+    uint32_t h_offset,
+    uint32_t latent_offset) {
+    const uint32_t pair_columns = first_column < pair_width ? std::min(columns, pair_width - first_column) : 0;
+    if (pair_columns) {
+        pack_reconfig_data_format(cb_h_local);
+        expert_activation::tile_pairs_in_packer_half<activation>(row_tiles_per_core, dest_row_tiles, pair_columns);
+        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+            for (uint32_t column = 0; column < pair_columns; column += 2) {
+                pack_tile<true>(
+                    row * dest_row_tiles + column,
+                    cb_h_local,
+                    row * max_column_pairs + h_offset + (first_column + column) / 2);
+            }
+        }
+    }
+    if (pair_columns < columns) {
+        pack_reconfig_data_format(latent_cb);
+        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+            for (uint32_t column = pair_columns; column < columns; ++column) {
+                pack_tile<true>(
+                    row * dest_row_tiles + column,
+                    latent_cb,
+                    row * latent_max_column_tiles + latent_offset + first_column + column - pair_width);
+            }
+        }
+    }
+}
+
+// A wide gate / up pass whose sums are complete: finished a window at a time between the next pass's K steps
+struct PendingPass {
+    uint32_t pass_width, windows, pair_width, h_offset, latent_offset, next_window;
+    bool active() const { return next_window < windows; }
+};
+
+FORCE_INLINE void finish_pending_window(PendingPass& pending) {
+    const uint32_t pending_tiles = row_tiles_per_core * pending.pass_width;
+    if (pending.next_window == 0) {
+        cb_wait_front(cb_partial_sums, pending_tiles);
+    }
+    const uint32_t first_column = pending.next_window * window_columns;
+    const uint32_t columns = std::min(window_columns, pending.pass_width - first_column);
+    reconfig_data_format_srca(cb_w, cb_partial_sums);
+    copy_init(cb_partial_sums);
+    reload_window(pending.pass_width, first_column, columns);
+    reconfig_data_format_srca(cb_partial_sums, cb_w);
+    tile_regs_wait();
+    pack_gate_up_window(columns, first_column, columns, pending.pair_width, pending.h_offset, pending.latent_offset);
+    tile_regs_release();
+    if (++pending.next_window == pending.windows) {
+        cb_pop_front(cb_partial_sums, pending_tiles);
+    }
+}
+
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 // output_tiles_pushed: reduce_scatter_output_forward_cb tiles pushed over the whole call - its blocks end at multiples
 // of shared_expert_dest_tiles (the NCRISC reads it page by page, pack_tile does not wrap): a block's adds continue
@@ -236,6 +349,10 @@ void router_logits() {
 void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_tiles_pushed) {
     router_logits();
     expert_activation::init<activation>();
+    uint32_t x_tiles[k_step_tiles];  // (a gate / up step's x tiles: in order)
+    for (uint32_t k = 0; k < k_step_tiles; ++k) {
+        x_tiles[k] = k;
+    }
     uint32_t live_chunks = row_chunks;
     if constexpr (skip_padding_chunks) {
         // (a padded forward: the row chunks up to the last with a real row - the BRISC's word)
@@ -248,6 +365,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
     // Output finishes deferred: with several row chunks, a chunk's output entries finish (their held partial + the
     // arrivals, written to y) after the next chunk's gate / up, so the reduce-scatter's last hop runs under it and not
     // ahead of every row's next chunk (GLM-5.3 10k on the 4x4 carve: -27 us). Their syncs and arrival zones pop then.
+    // Deferred relay finishes (ReduceScatterPlan::defer_relay_finishes) go with them.
     constexpr bool defer_output_finishes = row_chunks > 1;
     uint32_t deferred_finishes[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
     uint32_t num_deferred_finishes = 0, deferred_passes = 0;
@@ -268,6 +386,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         const uint32_t first_arrival_slot = has_forward ? entry.forward_slot : entry.backward_slot;
         const uint32_t out_cb = is_output ? reduce_scatter_output_forward_cb : reduce_scatter_final_block_cb;
         pack_reconfig_data_format(out_cb);
+        const bool two_arrivals = has_forward && has_backward;
+        if (!two_arrivals) {
+            reconfig_data_format(reduce_scatter_hold_cb, first_arrival_cb);
+            add_init(reduce_scatter_hold_cb, first_arrival_cb);
+        }
         for (uint32_t first = 0, tiles = 0; first < entry.tiles; first += tiles) {
             const uint32_t limit = is_output ? shared_expert_dest_tiles - output_tiles_pushed % shared_expert_dest_tiles
                                              : shared_expert_dest_tiles;
@@ -276,8 +399,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 output_tiles_pushed += tiles;
             }
             tile_regs_acquire();
-            reconfig_data_format(reduce_scatter_hold_cb, first_arrival_cb);
-            add_init(reduce_scatter_hold_cb, first_arrival_cb);
+            if (two_arrivals) {
+                reconfig_data_format(reduce_scatter_hold_cb, first_arrival_cb);
+                add_init(reduce_scatter_hold_cb, first_arrival_cb);
+            }
             for (uint32_t j = 0; j < tiles; ++j) {
                 add_tiles(
                     reduce_scatter_hold_cb,
@@ -286,7 +411,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     first_arrival_slot + first + j,
                     j);
             }
-            if (has_forward && has_backward) {  // (the second arrival: DEST -> srcA at fp32 width, + bwd)
+            if (two_arrivals) {  // (the second arrival: DEST -> srcA at fp32 width, + bwd)
                 reconfig_data_format(reduce_scatter_hold_cb, reduce_scatter_arrival_backward_cb);
                 add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(reduce_scatter_arrival_backward_cb);
                 for (uint32_t j = 0; j < tiles; ++j) {
@@ -335,7 +460,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
     };
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
-        // gate / up: per pass all of K in DEST, the activation, h packed once
+        // gate / up: per pass its K (held in DEST, or wide: summed in L1), the activation, h packed once
         {
             DeviceZoneScopedN("SE-GU");
             if (row_chunks > 1 && chunk > 0) {
@@ -349,16 +474,76 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // activation and h. Shard k_shards - 2 pushes each pass's slot as it is done (the write pointer then sits
             // at the next pass's slot); the chunk's tail is pushed and popped as padding, so every chunk starts at the
             // region's start
-            if (k_shards > 1) {
-                cb_reserve_back(cb_partial_sums, shared_expert_accumulator_pages);
-            }
+            cb_reserve_back(cb_partial_sums, shared_expert_accumulator_pages);
             // (cb_partial_sums pages pushed this chunk - the pack offsets are relative to the write pointer)
             uint32_t partial_pages_pushed = 0;
+            PendingPass pending = {};
+            uint32_t h_column_offset = 0, latent_column_offset = 0;
             for (uint32_t shard = 0; shard < k_shards; ++shard) {
-                uint32_t h_column_offset = 0, latent_column_offset = 0, partial_offset = 0;
+                uint32_t partial_offset = 0;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
                     const uint32_t pass_width = args.gate_up_pass_width(pass);
                     const uint32_t pass_tiles = row_tiles_per_core * pass_width;
+                    if constexpr (!gate_up_holds_dest) {
+                        const uint32_t windows = (pass_width + window_columns - 1) / window_columns;
+                        const bool last_shard = shard + 1 == k_shards;
+                        uint32_t init_columns = 0;
+                        for (uint32_t step = 0; step < k_steps_per_shard; ++step) {
+                            cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
+                            cb_wait_front(cb_w, w_slot_tiles);
+                            pack_reconfig_data_format(cb_partial_sums);
+                            for (uint32_t window = 0; window < windows; ++window) {
+                                const uint32_t first_column = window * window_columns;
+                                const uint32_t columns = std::min(window_columns, pass_width - first_column);
+                                matmul_window(
+                                    cb_x,
+                                    k_step_tiles,
+                                    x_tiles,
+                                    k_step_tiles,
+                                    pass_width,
+                                    first_column,
+                                    columns,
+                                    init_columns);
+                                pack_reconfig_l1_acc(shard > 0 || step > 0);
+                                for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                                    for (uint32_t column = 0; column < columns; ++column) {
+                                        pack_tile<true>(
+                                            row * columns + column,
+                                            cb_partial_sums,
+                                            partial_offset + row * pass_width + first_column + column -
+                                                partial_pages_pushed);
+                                    }
+                                }
+                                tile_regs_release();
+                            }
+                            pack_reconfig_l1_acc(0);
+                            cb_pop_front(cb_x, row_tiles_per_core * k_step_tiles);
+                            cb_pop_front(cb_w, w_slot_tiles);
+                            if (last_shard && pending.active()) {  // (a window of the pending pass's final phase)
+                                finish_pending_window(pending);
+                                init_columns = 0;
+                            }
+                        }
+                        if (last_shard) {  // (this pass's sums complete: the pending pass, the last one finished first)
+                            while (pending.active()) {
+                                finish_pending_window(pending);
+                            }
+                            cb_push_back(cb_partial_sums, pass_tiles);
+                            partial_pages_pushed += pass_tiles;
+                            const uint32_t latent_width = latent_enabled ? args.gate_up_pass_latent(pass) : 0;
+                            pending = {
+                                pass_width,
+                                windows,
+                                pass_width - latent_width,
+                                h_column_offset,
+                                latent_column_offset,
+                                0};
+                            h_column_offset += (pass_width - latent_width) / 2;
+                            latent_column_offset += latent_width;
+                        }
+                        partial_offset += pass_tiles;
+                        continue;
+                    }
                     tile_regs_acquire();
                     if (shard + 1 == k_shards && shard > 0) {
                         cb_wait_front(cb_partial_sums, pass_tiles);
@@ -408,49 +593,20 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         continue;
                     }
                     tile_regs_wait();
-                    // (the pass's latent tiles: no activation, the chip's latent columns packed bf16 to latent_cb; then
-                    // its gate / up pairs: the activation, h)
                     const uint32_t latent_width = latent_enabled ? args.gate_up_pass_latent(pass) : 0;
-                    const uint32_t pair_width = pass_width - latent_width;
-                    if (latent_width) {
-                        pack_reconfig_data_format(latent_cb);
-                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                            for (uint32_t tile = 0; tile < latent_width; ++tile) {
-                                pack_tile<true>(
-                                    row * pass_width + pair_width + tile,
-                                    latent_cb,
-                                    row * latent_max_column_tiles + latent_column_offset + tile);
-                            }
-                        }
-                        latent_column_offset += latent_width;
-                    }
-                    if (pair_width) {
-                        pack_reconfig_data_format(cb_h_local);
-                        // the activation on the PACK thread's SFPU, (gate, up) tile pairs in place
-                        PACK(TT_SETC16(
-                            DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                            for (uint32_t tile = 0; tile < pair_width; tile += 2) {
-                                expert_activation::tile_pair<activation>(row * pass_width + tile);
-                            }
-                        }
-                        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                            for (uint32_t tile = 0; tile < pair_width; tile += 2) {
-                                pack_tile<true>(
-                                    row * pass_width + tile,
-                                    cb_h_local,
-                                    row * max_column_pairs + h_column_offset + tile / 2);
-                            }
-                        }
-                        h_column_offset += pair_width / 2;
-                    }
+                    pack_gate_up_window(
+                        pass_width, 0, pass_width, pass_width - latent_width, h_column_offset, latent_column_offset);
+                    h_column_offset += (pass_width - latent_width) / 2;
+                    latent_column_offset += latent_width;
                     tile_regs_release();
                 }
             }
+            while (pending.active()) {  // (the chunk's last wide pass: its final phase)
+                finish_pending_window(pending);
+            }
             cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
             // (the region's tail: padding, so the next chunk starts at its start)
-            if (k_shards > 1 && partial_pages_pushed < shared_expert_accumulator_pages) {
+            if (partial_pages_pushed < shared_expert_accumulator_pages) {
                 cb_push_back(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
                 cb_wait_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
                 cb_pop_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
@@ -472,7 +628,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
         {
             DeviceZoneScopedN("SE-DOWNRS");
-            // (down + reduce-scatter) the host's program of ops: a down pass - all of K in DEST over h-gathered and the
+            // (down + reduce-scatter) the host's program of ops: a down pass - wide, over h-gathered and the
             // streamed W_down; row r's tiles packed at its base: into reduce_scatter_hold_cb (fp32: an entry that adds
             // an arrival here) or reduce_scatter_final_block_cb (bf16: a start entry, exchanged as is); a hand-off -
             // entry e's start sub-block is complete (a reduce_scatter_final_counter_cb page: the BRISC's hand-off); a
@@ -486,21 +642,34 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 cb_wait_front(reduce_scatter_final_free_cb, 1);
                 cb_pop_front(reduce_scatter_final_free_cb, 1);
             }
+            uint32_t down_scratch_pushed = 0;  // (cb_partial_sums tiles the down passes' fp32 slots took)
             for (uint32_t operation_index = 0; operation_index < args.num_operations; ++operation_index) {
                 const uint32_t operation = args.operation(operation_index);
-                const OperationKind kind = static_cast<OperationKind>(operation & 0xFF);
-                const uint32_t index = operation >> 8;
+                const OperationKind kind =
+                    static_cast<OperationKind>(moe_head_reduce_scatter_words::kOperationKind.get(operation));
+                const uint32_t index = moe_head_reduce_scatter_words::kOperationIndex.get(operation);
                 if (kind == OperationKind::DownPass) {
+                    // (fp32 rows of the final block: in a scratch slot, packed bf16 after the last step)
                     const uint32_t down_pass = index;
                     const uint32_t pass_width = args.down_pass_width(down_pass);
+                    const uint32_t windows = (pass_width + window_columns - 1) / window_columns;
+                    bool to_hold[row_tiles_per_core], final_rows = false;
+                    uint32_t row_base[row_tiles_per_core];
+                    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                        const uint32_t base_word = args.down_pass_row_base(down_pass, row);
+                        to_hold[row] = base_word >> moe_head_down_pass_words::kHoldShift;
+                        row_base[row] = base_word & moe_head_down_pass_words::kBaseMask;
+                        final_rows |= !to_hold[row];
+                    }
+                    if (final_rows) {
+                        cb_reserve_back(cb_partial_sums, down_scratch_tiles);
+                    }
                     reconfig_data_format(cb_w, cb_h_gathered);
-                    matmul_block_init_at<shared_expert_fidelity>(
-                        cb_h_gathered, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, max_column_pairs);
-                    uint32_t h_column = 0;
-                    tile_regs_acquire();
+                    uint32_t init_columns = 0, h_column = 0;
+                    uint32_t h_tiles[down_k_step_tiles];
                     for (uint32_t step = 0; step < down_k_steps; ++step) {
                         cb_wait_front(cb_w, w_slot_tiles);
-                        for (uint32_t k = 0; k < down_k_step_tiles; ++k) {
+                        for (uint32_t k = 0; k < down_k_step_tiles; ++k) {  // (the step's h tiles, waited for)
                             const uint32_t k_tile = step * down_k_step_tiles + k;
                             while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
                                 ++h_column;
@@ -509,35 +678,64 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                 h_columns_waited = h_column + 1;
                                 cb_wait_front(cb_h_gathered, h_columns_waited * row_tiles_per_core * max_column_pairs);
                             }
-                            const uint32_t h_tile = h_column * row_tiles_per_core * max_column_pairs + k_tile -
-                                                    args.h_column_first_k_tile(h_column);
-                            matmul_block_at<shared_expert_fidelity>(
-                                cb_h_gathered,
-                                cb_w,
-                                h_tile,
-                                k * pass_width,
-                                0,
-                                /*transpose=*/false,
-                                pass_width,
-                                row_tiles_per_core,
-                                max_column_pairs);
+                            h_tiles[k] = h_column * row_tiles_per_core * max_column_pairs + k_tile -
+                                         args.h_column_first_k_tile(h_column);
                         }
+                        pack_reconfig_data_format(reduce_scatter_hold_cb);  // (fp32: the hold and the slots alike)
+                        for (uint32_t window = 0; window < windows; ++window) {
+                            const uint32_t first_column = window * window_columns;
+                            const uint32_t columns = std::min(window_columns, pass_width - first_column);
+                            matmul_window(
+                                cb_h_gathered,
+                                max_column_pairs,
+                                h_tiles,
+                                down_k_step_tiles,
+                                pass_width,
+                                first_column,
+                                columns,
+                                init_columns);
+                            pack_reconfig_l1_acc(step > 0);
+                            for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                                for (uint32_t column = 0; column < columns; ++column) {
+                                    pack_tile<true>(
+                                        row * columns + column,
+                                        to_hold[row] ? reduce_scatter_hold_cb : cb_partial_sums,
+                                        (to_hold[row] ? row_base[row] : row * pass_width) + first_column + column);
+                                }
+                            }
+                            tile_regs_release();
+                        }
+                        pack_reconfig_l1_acc(0);
                         cb_pop_front(cb_w, w_slot_tiles);
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                        const uint32_t base_word = args.down_pass_row_base(down_pass, row);
-                        const uint32_t out_cb = (base_word >> moe_head_down_pass_words::kHoldShift)
-                                                    ? reduce_scatter_hold_cb
-                                                    : reduce_scatter_final_block_cb;
-                        const uint32_t base = base_word & moe_head_down_pass_words::kBaseMask;
-                        pack_reconfig_data_format(out_cb);
-                        for (uint32_t tile = 0; tile < pass_width; ++tile) {
-                            pack_tile<true>(row * pass_width + tile, out_cb, base + tile);
+                    if (final_rows) {  // (the final-block rows: their fp32 sums reloaded, packed bf16)
+                        cb_push_back(cb_partial_sums, down_scratch_tiles);
+                        cb_wait_front(cb_partial_sums, down_scratch_tiles);
+                        reconfig_data_format_srca(cb_w, cb_partial_sums);
+                        copy_init(cb_partial_sums);
+                        pack_reconfig_data_format(reduce_scatter_final_block_cb);
+                        for (uint32_t window = 0; window < windows; ++window) {
+                            const uint32_t first_column = window * window_columns;
+                            const uint32_t columns = std::min(window_columns, pass_width - first_column);
+                            reload_window(pass_width, first_column, columns, to_hold);  // (hold rows: in the hold)
+                            tile_regs_wait();
+                            for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                                if (to_hold[row]) {
+                                    continue;
+                                }
+                                for (uint32_t column = 0; column < columns; ++column) {
+                                    pack_tile<true>(
+                                        row * columns + column,
+                                        reduce_scatter_final_block_cb,
+                                        row_base[row] + first_column + column);
+                                }
+                            }
+                            tile_regs_release();
                         }
+                        cb_pop_front(cb_partial_sums, down_scratch_tiles);
+                        reconfig_data_format_srca(cb_partial_sums, cb_w);
+                        down_scratch_pushed += down_scratch_tiles;
                     }
-                    tile_regs_release();
                     // (pass done: the UNPACK of a later finish may read its held tiles)
                     cb_reserve_back(reduce_scatter_pass_sync_cb, 1);
                     cb_push_back(reduce_scatter_pass_sync_cb, 1);
@@ -597,13 +795,24 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     }
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
                 } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)
-                    // (an output entry - this chip's final rows - but the last chunk's: after the next gate / up)
-                    if (defer_output_finishes && chunk + 1 < live_chunks && (args.entry(index).mode & 4)) {
+                    // (an output entry or a deferred relay, but the last chunk's: after the next gate / up)
+                    if (defer_output_finishes && chunk + 1 < live_chunks &&
+                        ((args.entry(index).mode & 4) ||
+                         moe_head_reduce_scatter_words::kOperationDeferred.get(operation))) {
                         deferred_finishes[num_deferred_finishes++] = index;
                         continue;
                     }
                     finish_entry(index, down_passes_done);
                 }
+            }
+            if (down_scratch_pushed % shared_expert_accumulator_pages) {  // (cb_partial_sums back to its start for the
+                // next chunk's gate / up)
+                const uint32_t pad =
+                    shared_expert_accumulator_pages - down_scratch_pushed % shared_expert_accumulator_pages;
+                cb_reserve_back(cb_partial_sums, pad);
+                cb_push_back(cb_partial_sums, pad);
+                cb_wait_front(cb_partial_sums, pad);
+                cb_pop_front(cb_partial_sums, pad);
             }
             cb_pop_front(cb_h_gathered, h_gathered_tiles);
             // (the chunk's syncs and arrival zones popped: the next chunk's - or the next row block's - from their

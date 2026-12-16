@@ -44,6 +44,9 @@ struct operation_attributes_t {
     // NoC the reader streams the input rows from DRAM on; the writer takes the other one. Resolved in invoke
     // (caller's choice, else the arch's preferred DRAM-read NoC) and included in the program hash.
     tt::tt_metal::NOC dram_read_noc{tt::tt_metal::NOC::NOC_0};
+    // Two-level programs (block_max_tensor) run two-level for a search length at least this large, single-level
+    // below it (runtime, not hashed). An empty search always runs two-level.
+    uint32_t two_level_cutover{0};
 };
 
 struct tensor_args_t {
@@ -58,6 +61,9 @@ struct tensor_args_t {
     // looser score with a tighter top-k drops real keys, the reverse ranks a stale tail.
     std::optional<Tensor> valid_end_tensor{std::nullopt};
     bool has_valid_end_metadata() const { return valid_end_tensor.has_value(); }
+    // The caller's [rows, ceil(n/32)] bf16 maxima of 32-key blocks: the program selects in two levels from them
+    // (hashed by presence).
+    std::optional<Tensor> block_max_tensor{std::nullopt};
 };
 
 using tensor_return_value_t = Tensor;

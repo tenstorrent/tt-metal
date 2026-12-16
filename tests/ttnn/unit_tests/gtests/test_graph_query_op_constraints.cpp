@@ -461,7 +461,8 @@ TEST_P(SoftmaxOpIfTest, Softmax) {
             dim_arg,
             output_spec.tensor_layout().get_memory_config(),
             std::nullopt,  // compute_kernel_config
-            true);         // numeric_stable
+            true,          // numeric_stable
+            false);        // fast_and_approximate_mode
 
         EXPECT_EQ(query.status, ttnn::graph::ExecutionStatus::Success);
         // Ensure some real usage is reported. Softmax is a Metal 2.0 op: its program-scope L1
@@ -1302,8 +1303,8 @@ TYPED_TEST(DistributedTensorOpIfTest, FusedRmsMinimalWithShardedTopology) {
     }
     const auto mesh_shape = this->device_->shape();
     if (mesh_shape[0] != 1 || mesh_shape[1] < 8) {
-        GTEST_SKIP() << "fused_rms_minimal test requires a 1x8 mesh (have "
-                     << mesh_shape[0] << "x" << mesh_shape[1] << ")";
+        GTEST_SKIP() << "fused_rms_minimal test requires a 1x8 mesh (have " << mesh_shape[0] << "x" << mesh_shape[1]
+                     << ")";
     }
 
     // fused_rms_minimal requirements (from validate_on_program_cache_miss):

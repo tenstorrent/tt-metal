@@ -52,10 +52,13 @@ def _assert_matches_scalar_rope(params, ids, starts, num_heads, seq_len, head_di
 
 
 @pytest.mark.requires_device
-@pytest.mark.parametrize("head_dim, seq_len", [(64, 1), (64, 32), (128, 1), (128, 5)])
-def test_rope_positions_matches_per_row_scalar_rope(head_dim, seq_len):
+@pytest.mark.parametrize(
+    "head_dim, seq_len, rotary_dim", [(64, 1, None), (64, 32, None), (128, 1, None), (128, 5, None), (128, 5, 64)]
+)
+def test_rope_positions_matches_per_row_scalar_rope(head_dim, seq_len, rotary_dim):
     rng = np.random.default_rng(0)
-    params = ttml.ops.rope.build_rope_params(MAX_SEQ_LEN, head_dim)
+    params = ttml.ops.rope.build_rope_params(MAX_SEQ_LEN, head_dim, rotary_dim=rotary_dim)
+    assert params.rotary_dim == (rotary_dim or head_dim)
     shifted = STARTS + 1
 
     ids_tensor = _ids(STARTS, seq_len)

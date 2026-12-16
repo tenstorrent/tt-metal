@@ -89,3 +89,48 @@ struct FabricTelemetry {
     uint32_t postcode;
     uint32_t scratch[7];
 };
+
+// An inter-domain router's control block (INTER_DOMAIN_CTRL_ADDR on its active ethernet core): the host commands the
+// router and reads its state here. The device names these tt::tt_fabric::InterDomain* (fabric_common.h); the host
+// reads and writes the block through the HAL's fabric_telemetry factory.
+
+enum class InterDomainCommand : uint32_t {
+    NONE = 0,
+    CONNECT = 1,
+    DISCONNECT = 2,
+    FORCE_DISCONNECT = 3,
+    ABORT = 4,
+};
+
+enum class InterDomainState : uint32_t {
+    RESET = 0,
+    LOCAL_HANDSHAKE = 1,
+    DRAIN = 2,
+    CONNECT = 3,
+    HANDLE_CONNECT_FAIL = 4,
+    SERVICE_TRAFFIC = 5,
+    DISCONNECT = 6,
+    WAIT_PEER_MARKER = 7,
+    // the link is down: the router relays all it sends through a same-side router on another plane, for its lifetime
+    RELAY = 8,
+};
+
+struct InterDomainRouterControl {
+    InterDomainCommand command;
+    InterDomainState state;
+    uint32_t local_domain_id;
+    uint32_t peer_domain_id;
+    uint32_t peer_vc2_receiver_addr;
+    uint32_t peer_vc2_receiver_slots;
+    uint32_t peer_max_packet_size_bytes;
+    uint32_t connect_failures;
+    uint32_t drained_packets;
+    uint32_t connects;
+    // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
+    // which the host sets when the aux router connects and clears before it disconnects
+    uint32_t split_enabled;
+    uint32_t padding0[1];
+    uint32_t peer_marker;
+    uint32_t padding1[3];
+    uint32_t marker[4];
+};

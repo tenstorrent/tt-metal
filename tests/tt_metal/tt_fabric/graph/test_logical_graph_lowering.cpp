@@ -1044,15 +1044,19 @@ TEST(FabricGraphPerimeter, NoLinksNoPorts) {
 const auto kP300 = tt::tt_metal::ClusterType::P300;
 
 // with_vc1: the fabric also carries VC1 (a domain of several meshes). domain_planes: the domain routes on its first
-// planes only (fewer routing planes than its chips have links)
+// planes only (fewer routing planes than its chips have links). down_past_chip_planes: keep down links on planes the
+// chip doesn't route on, as on a chip routing more planes than this model's two (relay chains need one)
 Lowered lower_with_perimeter(
     const std::vector<UnusedLink>& links,
     bool with_vc1 = false,
-    uint32_t domain_planes = std::numeric_limits<uint32_t>::max()) {
+    uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
+    bool down_past_chip_planes = false) {
     MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
     auto ports = ports_from_mesh_graph(mesh_graph, {});
     std::erase_if(ports, [&](const Port& p) { return p.plane >= domain_planes; });
-    const auto open = ports_from_perimeter(perimeter_ports(links, ports, mesh_graph, Topology::Mesh));
+    const auto open = ports_from_perimeter(
+        perimeter_ports(links, ports, mesh_graph, Topology::Mesh),
+        down_past_chip_planes ? std::vector<Port>{} : ports);
     ports.insert(ports.end(), open.begin(), open.end());
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
@@ -1217,7 +1221,9 @@ TEST(FabricGraphRelay, DownLinkRouterRelaysEverySender) {
 }
 
 TEST(FabricGraphRelay, ChainEndsAtTheLiveLink) {
-    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, false}));
+    const auto [ports, g, rules] = lower_with_perimeter(
+        chip0_north({true, false, false}), /*with_vc1=*/false, std::numeric_limits<uint32_t>::max(),
+        /*down_past_chip_planes=*/true);
     const auto p0 = *g.find_router("m0.c0.N.p0");
     const auto p1 = *g.find_router("m0.c0.N.p1");
     for (const auto& [from, to] : relays_from(g, "m0.c0.N.p2")) {
@@ -1504,7 +1510,9 @@ TEST(FabricGraphScatter, NoDownLinkNoScatter) {
 
 TEST(FabricGraphScatter, OnlyTheRouterRelayingDirectlyIsAPartner) {
     // p1 relays into p0, p2 into p1 (the domain has planes 0 and 1): p0 scatters onto plane 1 only, p2 lands nothing
-    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, false}));
+    const auto [ports, g, rules] = lower_with_perimeter(
+        chip0_north({true, false, false}), /*with_vc1=*/false, std::numeric_limits<uint32_t>::max(),
+        /*down_past_chip_planes=*/true);
     EXPECT_EQ(vc2_producers(g, "m0.c0.E.p1", "N"), (std::set<std::string>{"m0.c0.N.p0"}));
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 2u);
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p1"), 0u);
@@ -1513,18 +1521,15 @@ TEST(FabricGraphScatter, OnlyTheRouterRelayingDirectlyIsAPartner) {
 }
 
 // RP_MM_2, the side routing on as many planes as it has live links: the domain routes on plane 0 only and plane 1's
-// link is down. Its sender narrows like any (plane 1's router relays into plane 0's), and its receiver passes through:
-// plane 1 has no domain router here, so the live router lands only on its own plane and nothing splits.
+// link is down. Both directions pass through: the down link takes plane 1, which the chip doesn't route on, so it has
+// no router and relays nothing; the live router lands only on its own plane and nothing splits.
 TEST(FabricGraphScatter, DomainOnFewerPlanesPassesThrough) {
     const auto [ports, g, rules] =
         lower_with_perimeter({unused(0, 8, 7), down(0, 9, 7)}, /*with_vc1=*/false, /*domain_planes=*/1);
     EXPECT_FALSE(g.find_router("m0.c0.E.p1").has_value()) << "the domain routes on plane 0 only";
-    const auto relaying = g.find_router("m0.c0.N.p1");
-    ASSERT_TRUE(relaying.has_value());
-    EXPECT_EQ(g.routers[*relaying].port.relay_plane, std::optional<uint32_t>{0});
+    EXPECT_FALSE(g.find_router("m0.c0.N.p1").has_value()) << "the down link is past the chip's planes";
     EXPECT_EQ(vc2_producers(g, "m0.c0.E.p0", "N"), (std::set<std::string>{"m0.c0.N.p0"}));
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 1u) << "no partner plane to scatter onto";
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p1"), 0u);
     EXPECT_TRUE(relays_from(g, "m0.c0.N.p0").empty()) << "the live router neither relays nor splits";
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
@@ -1544,6 +1549,375 @@ TEST(FabricGraphScatter, ValidationRejectsLandingOffThePartnerPlane) {
     EXPECT_TRUE(std::any_of(problems.begin(), problems.end(), [](const std::string& p) {
         return p.find("leaves its chip or routing plane") != std::string::npos;
     }));
+}
+
+// ---------------------------------------------------------------- routing plane mismatch, scenarios 3 and 4
+
+// The NoC edges out of `router`'s VC2 receiver: (the channel each reaches, its router)
+std::vector<ChannelIndex> vc2_receiver_noc_edges(const LogicalGraph& g, RouterIndex router) {
+    std::vector<ChannelIndex> out;
+    const auto rx = g.receiver(router, 2);
+    for (const auto& e : g.edges) {
+        if (rx && e.from == *rx && e.transport == Transport::Noc) {
+            out.push_back(e.to);
+        }
+    }
+    return out;
+}
+
+TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxRelaysIntoTheOwner) {
+    // chip 0's N side has three live links; the domain routes on planes 0 and 1: plane 2's router is an aux router
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    const auto aux = *g.find_router("m0.c0.N.p2");
+    const auto owner = *g.find_router("m0.c0.N.p0");
+    size_t splits = 0;
+    for (const auto& e : g.edges) {
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender) {
+            EXPECT_EQ(g.channels[e.from].router, owner);
+            EXPECT_EQ(g.channels[e.to].router, aux);
+            EXPECT_TRUE(is_relay_sender(g, g.channels[e.to]));
+            ++splits;
+        }
+    }
+    // one per worker channel: forwarded traffic does not split (deferred)
+    size_t workers = 0;
+    for (ChannelIndex c : g.channels_of(owner, ChannelKind::Sender)) {
+        workers += g.channels[c].vc != 2 && !g.channels[c].from.has_value();
+    }
+    EXPECT_GT(workers, 0u);
+    EXPECT_EQ(splits, workers);
+    EXPECT_TRUE(sends_on_its_link(g, "m0.c0.N.p0")) << "the owner still sends over its own link";
+    // scenario 4: the aux router's VC2 receiver turns into no domain router; it hands everything to the owner's receive
+    // relay, which lands it on plane 0
+    const auto out = vc2_receiver_noc_edges(g, aux);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(g.channels[out[0]].router, owner);
+    EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// Whether some validation problem mentions `text`
+bool mentions(const std::vector<std::string>& problems, std::string_view text) {
+    return std::any_of(problems.begin(), problems.end(), [&](const std::string& p) {
+        return p.find(text) != std::string::npos;
+    });
+}
+
+// chip 0 with one link each to three peers (its N, S and W sides) and three links to chip 7, which take its Z side
+std::vector<UnusedLink> chip0_z_side_of_three() {
+    return {
+        unused(0, 2, 101),
+        unused(0, 3, 102),
+        unused(0, 4, 103),
+        unused(0, 8, 7),
+        unused(0, 9, 7),
+        unused(0, 10, 7)};
+}
+
+TEST(FabricGraphReceiveRelay, AuxOnAZSideRelaysIntoTheOwner) {
+    // a Z side routes only with VC1 (the stock Z boundary router); the domain routes on planes 0 and 1, so plane 2's
+    // router on Z is an aux router, and its VC2 receiver hands everything to plane 0's owner on Z
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_z_side_of_three(), /*with_vc1=*/true);
+    const auto aux = g.find_router("m0.c0.Z.p2");
+    const auto owner = g.find_router("m0.c0.Z.p0");
+    ASSERT_TRUE(aux.has_value() && owner.has_value());
+    const auto out = vc2_receiver_noc_edges(g, *aux);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(g.channels[out[0]].router, *owner);
+    EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphReceiveRelay, AuxOnACardinalSideRelaysIntoTheOwner) {
+    for (const bool with_vc1 : {false, true}) {
+        const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}), with_vc1);
+        const auto out = vc2_receiver_noc_edges(g, *g.find_router("m0.c0.N.p2"));
+        ASSERT_EQ(out.size(), 1u) << "with_vc1=" << with_vc1;
+        EXPECT_EQ(g.channels[out[0]].router, *g.find_router("m0.c0.N.p0"));
+        EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
+        EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty()) << "with_vc1=" << with_vc1;
+    }
+}
+
+TEST(FabricGraphReceiveRelay, NoAuxNoReceiveRelay) {
+    // as many live links as planes: no aux router, so no receive relay
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true}));
+    for (const auto& ch : g.channels) {
+        EXPECT_FALSE(is_receive_relay(g, ch));
+    }
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsAReceiveRelayFromAnOwner) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    // the relay edge's source moved from the aux router's VC2 receiver to plane 1's (an owner's)
+    for (auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to])) {
+            e.from = *g.receiver(*g.find_router("m0.c0.N.p1"), 2);
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes only"));
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsTwoFeedsIntoOneReceiveRelay) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    std::optional<LogicalEdge> relay;
+    for (const auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to])) {
+            relay = e;
+        }
+    }
+    ASSERT_TRUE(relay.has_value());
+    g.edges.push_back(*relay);
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes one aux router, found 2"));
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsAReceiveRelayAcrossSides) {
+    // an aux router on chip 0's Z side relaying into an owner on its N side
+    auto [ports, g, rules] = lower_with_perimeter(chip0_z_side_of_three(), /*with_vc1=*/true);
+    const auto n_owner = g.find_router("m0.c0.N.p0");
+    ASSERT_TRUE(n_owner.has_value());
+    const ChannelIndex n_relay = g.channels.size();
+    g.channels.push_back(LogicalChannel{.router = *n_owner, .vc = 0, .kind = ChannelKind::Receiver});
+    g.routers[*n_owner].channels.push_back(n_relay);
+    for (auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to]) && e.to != n_relay) {
+            e.to = n_relay;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes only"));
+}
+
+// With VC1, the owner splits its VC1 senders too, onto the aux router's relay sender (VC0)
+TEST(FabricGraphSplit, WithVc1OnlyTheWorkerChannelSplits) {
+    // with VC1 the owner has VC1 senders too, but only forwarding ones: only its worker channel (VC0) splits, as
+    // forwarded traffic does not split (deferred)
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}), /*with_vc1=*/true);
+    const auto aux = *g.find_router("m0.c0.N.p2");
+    const auto owner = *g.find_router("m0.c0.N.p0");
+    std::set<uint32_t> split_vcs;
+    for (const auto& e : g.edges) {
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender) {
+            EXPECT_EQ(g.channels[e.from].router, owner);
+            EXPECT_EQ(g.channels[e.to].router, aux);
+            EXPECT_TRUE(is_relay_sender(g, g.channels[e.to]));
+            split_vcs.insert(g.channels[e.from].vc);
+        }
+    }
+    EXPECT_EQ(split_vcs, (std::set<uint32_t>{0}));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// split edges: (owner router id, aux router id)
+std::set<std::pair<std::string, std::string>> splits_of(const LogicalGraph& g) {
+    std::set<std::pair<std::string, std::string>> out;
+    for (const auto& e : g.edges) {
+        const auto& up = g.routers[g.channels[e.from].router];
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender && !up.port.relay_plane) {
+            out.emplace(up.id, g.routers[g.channels[e.to].router].id);
+        }
+    }
+    return out;
+}
+
+TEST(FabricGraphSplit, TwoAuxRoutersPairWithTheOwnersInPlaneOrder) {
+    // a Galaxy half's chip with four links to one chip of the other half, the domain on planes 0 and 1
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    EXPECT_EQ(
+        splits_of(g),
+        (std::set<std::pair<std::string, std::string>>{{"m0.c0.N.p0", "m0.c0.N.p2"}, {"m0.c0.N.p1", "m0.c0.N.p3"}}));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphSplit, ADownLinkPastTheChipsPlanesHasNoRouter) {
+    // chans 8, 10, 11 live and 9 down, on a chip routing two planes: the live links take planes 0..2 and the down one
+    // plane 3, past the chip's planes, so it has no router and relays nothing; plane 2 is an aux router taking plane
+    // 0's split. (A side never has both a down link on a routed plane and an aux router.)
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, true, true}));
+    EXPECT_FALSE(g.find_router("m0.c0.N.p3").has_value());
+    ASSERT_TRUE(g.find_router("m0.c0.N.p2").has_value());
+    EXPECT_EQ(splits_of(g).size(), 1u);
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// The split edge of chip 0's N side (three live links on planes 0 and 1: plane 0 owns, plane 2 is the aux router)
+LogicalEdge& the_split(LogicalGraph& g) {
+    for (auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        if (e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
+            !g.routers[from.router].port.relay_plane) {
+            return e;
+        }
+    }
+    throw std::runtime_error("no split edge");
+}
+
+TEST(FabricGraphSplit, ValidationRejectsASplitFromAnAuxRouter) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    // planes 2 and 3 are aux routers: move a split's source to plane 3's worker channel (aux -> aux)
+    const auto aux3 = *g.find_router("m0.c0.N.p3");
+    for (ChannelIndex c : g.channels_of(aux3, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && !g.channels[c].from.has_value()) {
+            the_split(g).from = c;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a split runs only from"));
+}
+
+TEST(FabricGraphSplit, ValidationRejectsASplitFromAForwardingChannel) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    // the owner's forwarding traffic does not split (deferred): a split edge off a forwarding channel is refused
+    auto& split = the_split(g);
+    for (ChannelIndex c : g.channels_of(g.channels[split.from].router, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && g.channels[c].from.has_value()) {
+            split.from = c;
+            break;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a split runs only from"));
+}
+
+TEST(FabricGraphSplit, ValidationRejectsAnOwnerSplittingOntoTwoAuxRouters) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    // plane 0 splits onto plane 2; add a second split from plane 0 onto plane 3's relay sender
+    const auto owner = *g.find_router("m0.c0.N.p0");
+    const auto aux3 = *g.find_router("m0.c0.N.p3");
+    ChannelIndex relay_sender = 0;
+    for (ChannelIndex c : g.channels_of(aux3, ChannelKind::Sender)) {
+        if (is_relay_sender(g, g.channels[c])) {
+            relay_sender = c;
+        }
+    }
+    for (ChannelIndex c : g.channels_of(owner, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && !g.channels[c].from.has_value()) {
+            g.edges.push_back(LogicalEdge{.from = c, .to = relay_sender, .transport = Transport::Noc});
+        }
+    }
+    const auto problems = find_problems(g, *rules, ValidationLimits{});
+    EXPECT_TRUE(mentions(problems, "splits onto one aux router")) << (problems.empty() ? "" : problems.front());
+}
+
+TEST(FabricGraphSplit, AuxWithNoFreeOwnerTakesNoSplit) {
+    // chan 8 down, 9 and 10 live, on a chip routing two planes: the live links take planes 0 and 1, the down one
+    // plane 2, past the chip's planes. No aux router, so nothing splits.
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({false, true, true}));
+    EXPECT_TRUE(splits_of(g).empty());
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphReceiveRelay, MoreThanTwoLinksPerPlaneIsRefused) {
+    // four live links on a side of a chip routing one plane: one owner, three aux routers. Only one pairs; the other
+    // two would have no receive relay, and the peer sends on them anyway. Refused at build.
+    EXPECT_ANY_THROW(lower_with_perimeter(chip0_north({true, true, true, true}), /*with_vc1=*/false, /*domain_planes=*/1));
+    // two links per plane is the design's limit
+    EXPECT_NO_THROW(lower_with_perimeter(chip0_north({true, true}), /*with_vc1=*/false, /*domain_planes=*/1));
+}
+
+TEST(FabricGraphReceiveRelay, AChipWithNoDomainRouterLandsEverything) {
+    // no domain router on the chip (a domain of that one chip): every link is on no routing plane and there is no
+    // owner, which is fine, as all its traffic is for this chip. No receive relay, nothing refused.
+    const auto [ports, g, rules] =
+        lower_with_perimeter(chip0_north({true, true, true, true}), /*with_vc1=*/false, /*domain_planes=*/0);
+    for (const char* name : {"m0.c0.N.p0", "m0.c0.N.p1", "m0.c0.N.p2", "m0.c0.N.p3"}) {
+        const auto r = g.find_router(name);
+        ASSERT_TRUE(r.has_value()) << name;
+        EXPECT_TRUE(vc2_receiver_noc_edges(g, *r).empty()) << name << " relays nowhere";
+    }
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// ---------------------------------------------------------------- VC2 on the control plane's routing planes
+
+DomainLink link(uint32_t a, chan_id_t a_chan, uint32_t b, chan_id_t b_chan) {
+    return DomainLink{
+        .a = FabricNodeId(MeshId{0}, a), .a_chan = a_chan, .b = FabricNodeId(MeshId{0}, b), .b_chan = b_chan};
+}
+
+TEST(FabricGraphInterDomain, LinksOnPlanesKeepTheFirstPerPair) {
+    // chips 0-1 have four cables (one listed from chip 1's end), chips 1-2 two
+    const std::vector<DomainLink> links = {
+        link(0, 9, 1, 1), link(0, 8, 1, 2), link(1, 3, 0, 5), link(0, 4, 1, 4), link(1, 6, 2, 6), link(1, 7, 2, 7)};
+    const auto kept = links_on_planes(links, 2);
+    ASSERT_EQ(kept.size(), 4u);
+    std::set<chan_id_t> chip0;
+    for (const auto& l : kept) {
+        if (l.a.chip_id == 0 || l.b.chip_id == 0) {
+            chip0.insert(l.a.chip_id == 0 ? l.a_chan : l.b_chan);
+        }
+    }
+    EXPECT_EQ(chip0, (std::set<chan_id_t>{4, 5}));
+    EXPECT_ANY_THROW(links_on_planes(links, 3));
+}
+
+TEST(FabricGraphInterDomain, LinksBeyondThePlanesAreUnused) {
+    MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
+    const auto domain = make_inter_domain_mesh(mesh_graph);
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    const uint32_t n = planes(ports);
+    // two more cables between the chips, as on a Galaxy's 4-link A8-A8
+    auto extra = ports;
+    for (const auto& p : ports) {
+        if (p.plane == 0 && domain.direction(p.node, p.peer)) {
+            for (uint32_t plane = n; plane < n + 2; ++plane) {
+                auto copy = p;
+                copy.plane = plane;
+                extra.push_back(copy);
+            }
+        }
+    }
+    EXPECT_ANY_THROW(check_vc2_planes(extra, domain, n));
+    const auto kept = on_vc2_planes(extra, domain, n);
+    EXPECT_EQ(kept.size(), ports.size());
+    EXPECT_NO_THROW(check_vc2_planes(kept, domain, n));
+    EXPECT_ANY_THROW(check_vc2_planes(kept, domain, n + 1));
+
+    auto vc_config = vc2_only();
+    vc_config.vc2_forwards = true;
+    const WiringOptions options{
+        .topology = Topology::Mesh, .vc_config = vc_config, .vc2_directions = vc2_directions(kept, domain)};
+    std::shared_ptr<WiringRules> rules = stock_wiring_rules(kept, options);
+    const auto g = lower_to_logical(kept, *rules);
+    EXPECT_NO_THROW(validate(g, *rules, ValidationLimits{}));
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        EXPECT_LT(g.routers[r].port.plane, n) << g.routers[r].id;
+        EXPECT_TRUE(g.receiver(r, 2).has_value()) << g.routers[r].id;
+    }
+}
+
+TEST(FabricGraphInterDomain, WithoutAPlaneCountEachChipNeedsTheSameCountEachWay) {
+    MeshGraph mesh_graph(
+        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
+        metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto").string());
+    const auto domain = make_inter_domain_mesh(mesh_graph);
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    const uint32_t n = planes(ports);
+    // two more planes on every domain edge: still the same count each way
+    auto extra = ports;
+    for (const auto& p : ports) {
+        if (p.plane == 0 && domain.direction(p.node, p.peer)) {
+            for (uint32_t plane = n; plane < n + 2; ++plane) {
+                auto copy = p;
+                copy.plane = plane;
+                extra.push_back(copy);
+            }
+        }
+    }
+    EXPECT_EQ(on_vc2_planes(extra, domain, std::nullopt).size(), extra.size());
+    EXPECT_NO_THROW(check_vc2_planes(extra, domain, std::nullopt));
+    EXPECT_ANY_THROW(check_vc2_planes(extra, domain, n));
+
+    // one more plane toward a single neighbour of a chip with several
+    const auto many = std::find_if(ports.begin(), ports.end(), [&](const Port& p) {
+        return p.plane == 0 && domain.direction(p.node, p.peer) &&
+               std::count_if(ports.begin(), ports.end(), [&](const Port& q) {
+                   return q.node == p.node && q.plane == 0 && domain.direction(q.node, q.peer);
+               }) > 1;
+    });
+    ASSERT_NE(many, ports.end());
+    auto uneven = ports;
+    auto copy = *many;
+    copy.plane = n;
+    uneven.push_back(copy);
+    EXPECT_ANY_THROW(check_vc2_planes(uneven, domain, std::nullopt));
 }
 
 }  // namespace

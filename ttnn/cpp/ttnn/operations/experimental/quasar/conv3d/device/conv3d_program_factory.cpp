@@ -1214,7 +1214,9 @@ ttnn::device_operation::ProgramArtifacts Conv3dProgramFactory::create_program_ar
         weights_mcast.emplace(
             *device,
             mcast::McastConfig{
-                .noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch()),
+                .noc = device->arch() == tt::ARCH::QUASAR
+                           ? tt::tt_metal::NOC::NOC_0
+                           : tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch()),
                 .handshake_cores = place_in_rectangles ? std::make_optional(active_cores) : std::nullopt,
                 .irregular_receiver_set_mode = dataflow_kernel_lib::TransferMode::ChainUnicast},
             receivers,

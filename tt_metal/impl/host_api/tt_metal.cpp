@@ -20,7 +20,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/utils/runtime_config.hpp>
-#include <experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -34,20 +34,20 @@
 #include <type_traits>
 #include <variant>
 
-#include "tt-metalium/memory/buffer/buffer_types.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "llrt/tt_cluster.hpp"
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <filesystem>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "context/metal_context.hpp"
 #include "kernels/kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "device/device_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "lightmetal/host_api_capture_helpers.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include <tt-metalium/experimental/lightmetal/lightmetal_binary.hpp>
@@ -70,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
@@ -356,7 +356,8 @@ bool StageCompiledProgram(
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
 
 #ifdef TT_METAL_USE_EMULE
-    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
+    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule &&
+        !metal_ctx.get_cluster().runs_dispatch_firmware()) {
         // Emule lazily JIT-compiles inside execute_program_emulated, so is_finalized()/is_compiled()
         // are never set — skip both asserts (HW-only) and run synchronously, mirroring LaunchProgram.
         // Configure before writing runtime args: ConfigureDeviceWithProgram allocates the ephemeral
@@ -565,7 +566,7 @@ ClusterType GetClusterType() { return MetalContext::instance().get_cluster().get
 std::string SerializeClusterDescriptor() {
     // Serialize the descriptor the cluster already holds. The cluster makes the
     // mock-vs-real (emule) decision once when it builds the descriptor at init
-    // (see tt_cluster.cpp, gated on rtoptions.get_mock_enabled()), so this layer
+    // (see tt_cluster.cpp, gated on rtoptions.has_mock_cluster_desc()), so this layer
     // must not re-create it: a fresh real-UMD create here would open the physical
     // card and bypass the emulator. Assumes the cluster is initialized (this API's
     // only caller, ttnn serialize_cluster_descriptor, runs in an active session).

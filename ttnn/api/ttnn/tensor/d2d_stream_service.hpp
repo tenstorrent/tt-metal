@@ -52,6 +52,8 @@ struct D2DStageGateDescriptor {
     tt::tt_fabric::FabricNodeId fabric_node_id{tt::tt_fabric::MeshId{0}, 0};
     tt::tt_metal::CoreCoord service_core_noc;  // virtual NoC coords
     tt::tt_metal::DeviceAddr gate_base_addr = 0;
+    // Spacing between gates: the device's L1 alignment, so any NoC write can open one.
+    uint32_t gate_stride_bytes = 0;
 
     // L1 address of gate i's uint32.
     tt::tt_metal::DeviceAddr gate_addr(uint32_t gate) const;
