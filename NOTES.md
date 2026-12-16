@@ -49,3 +49,9 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - Open: is the float output before the final clamp over 1.0 (our vocoder), and does the voice reference raise the level? drive2003.py now reads the vocoder output with ttnn.clamp as identity (untraced, same rows) and writes dec-a-wave-noclamp plus row["noclamp"] (peak, n_over_1). Authors' CPU decode needs c31u02 (route down).
 - job2003.sh: the "syntax error near ROW" was the parenthesised grep pattern after the broker re-parsed the script; now plain -e patterns.
 - Next: chain t2003-arms2 (voice card nofloor lofi6 lowres0) on blx04; blx04 refuses while a live stream holds it, and other tasks' jobs (1998, 1971) queue there too. Other routes (c21u08, f201, f202, gbh01/02) are down at 13:45.
+
+## 15:05 PST 12-16 (run 8128) ROWS card, nofloor; routes
+- card arm (table floor off, dense Sol-Attn, low-res 0; blx04) and nofloor arm: decoded wave sha 236bb01eb9312565, the same bytes as default. So the text-form sound does not depend on the table floor, Sol-Attn or low-res. Rows = default rows (LUFS -16.5).
+- c21u08 broker read-only at 14:58 PST: RUNNING none, QUEUED none, hold ended 13:45, 32/32 chips after job 316. lofi6 sent there as tag lofi6b (job 316 was my mistake: staged run2003-box.sh was the old copy without lofi6, ended rc 2 in 1 s, health-gate clean, no reset). Baseline default is c21u08 job 304 (same box).
+- voice (re-render with noclamp read) stays on blx04: chain t2003-arms4 (voice only), blx04 refuses while another FastH3 job runs there.
+- Next: collect lofi6b (send.sh probe/collect), voice job rows, metrics on c31u02, ROWS.md + wav pairs + INDEX, fix or follow-up, receipt.
