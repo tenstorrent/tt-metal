@@ -1,6 +1,15 @@
 # Task 1998 box driver: ErosMax fast (v1t), 1344x768, serving's 2048-row ladder, the long prompt. One process runs
-# the cells of the job T1998_JOB names (j1..j8, JOBS below), in order; a cell whose done-<cell> file is in the output
-# root is skipped, so a job that was cut is sent again under the same job name.
+# the cells of the job T1998_JOB names (JOBS below) whose part is T1998_PART, in order; a cell whose done-<cell> file
+# is in the output root is skipped, so a job that was cut is sent again under the same job name.
+# Task 1998's arms, all on the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), each a
+# single block with the attention schedule sent per request as serving would send it:
+#   srv      as served: H3_SOL_ATTN=0 (dense ring), to_qkv hifi2
+#   sol3     H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0: Sol (the preset's tau 1.13) on the 3 full forwards; the small pass
+#            runs dense whatever the schedule says (pipeline _is_sol_dense_step, first_stage)
+#   qkv      as served with to_qkv lofi; sol3qkv: both
+# to_qkv's fidelity is read at the model's build (MINIMAX_H3_QKV_MM_FIDELITY), so a job with qkv arms runs two
+# processes: part h (hifi2, as served) and part l (lofi); run1998.sh sets the env of each. A change of attention
+# schedule releases the denoise traces, so the block's untimed clip carries the recompile.
 # A cell is one request serving sends: length, recipe (RECIPES: small forwards + learned upscale + full forwards),
 # pictures (req: fl first + last, st start only, tx none) and the request env serving sends for it (request_env).
 #   pair cell:   MINIMAX_H3_LCM_DEVICE_STEP=1 (side `on`) against the switch unset (side `off`), both in this process
@@ -54,6 +63,7 @@ DEADLINE = float(os.environ.get("T1998_DEADLINE") or 0)
 FIRST_S = float(os.environ.get("T1998_FIRST_S") or 60)
 EXPORT = os.environ.get("T1998_EXPORT", "1") == "1"
 WARM0 = int(os.environ.get("T1998_WARM0") or 2)
+PART = os.environ.get("T1998_PART", "h")
 SEEDS = (42, 43, 44)
 H, W = 768, 1344
 K = "MINIMAX_H3_"
@@ -68,12 +78,13 @@ RECIPES = {
     # update 09:04 PST 12-16 (web default forwards): fewer forwards beside 8 + 3, steps = small + 1 as for l83 and l43
     "l62": {"sampler": "lcm", "stages": [6, 2], "steps": 7, "clip_s": 11.0},
     "l42": {"sampler": "lcm", "stages": [4, 2], "steps": 5, "clip_s": 9.5},
-    # task 1998: 8 small + 2 full beside 8 + 3
+    # task 1994: 8 small + 2 full beside 8 + 3
     "l82": {"sampler": "lcm", "stages": [8, 2], "steps": 9, "clip_s": 12.0},
     # a stream's text clip today: one pass of 4 at full size, the worker's sampler (Euler); serving sends
     # LOWRES_STEPS=0 (LOWRES_OFF_CELLS, h3.py:367, 945) and steps = forwards + 1 (job_steps, h3.py:575)
     "p4": {"sampler": None, "stages": [0, 4], "steps": 5, "clip_s": 10.5},
 }
+PROC_S = 85  # a job's second process: pytest start, device open and the load
 LOAD_S, COLD_S, EXPORT_S = 60, 35, 2  # rough seconds: the load, a shape's first clip in a process, one export
 KEEP = (
     "packed sequence",
@@ -82,6 +93,7 @@ KEEP = (
     "refine pass",
     "denoise breakdown",
     "sampler:",
+    "attention:",
     "adaLN",
     "program cache misses",
     "text-only prompt",
@@ -114,11 +126,30 @@ def frames_for(seconds):
 assert [frames_for(s) for s in (5, 6, 10, 15)] == [124, 158, 243, 362]
 
 
-ABA = ("off", "on", "off2")  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
+ABA = (
+    "off",
+    "on",
+    "off2",
+)  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
 
 
-def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on"), seeds=None, on=False):
-    """on: a pair=False cell runs with MINIMAX_H3_LCM_DEVICE_STEP=1 (task 1998).
+def _cell(
+    name,
+    seconds,
+    recipe,
+    req,
+    pk,
+    pair=True,
+    rounds=1,
+    export=True,
+    extra=None,
+    sides=("off", "on"),
+    seeds=None,
+    on=False,
+    part="h",
+):
+    """on: a pair=False cell runs with MINIMAX_H3_LCM_DEVICE_STEP=1 (task 1994).
+    part: the process of the job that runs it: h (to_qkv hifi2, as served) or l (to_qkv lofi).
     pk: MINIMAX_H3_PROMPT_KEYFRAMES as serving's request_env sends it for mode h3-10eros-max (h3.py:949)."""
     return {
         "name": name,
@@ -134,16 +165,37 @@ def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extr
         "seeds": tuple(seeds or SEEDS),
         "extra": dict(extra or {}),
         "on": on,
+        "part": part,
     }
 
 
+DENSE = {"H3_SOL_ATTN": "0"}  # serving's worker env (tt-project/t1971/SERVED-RECIPES.md:7)
+SOL3 = {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "0"}
+PARTS = {"h": "hifi2", "l": "lofi"}  # MINIMAX_H3_QKV_MM_FIDELITY of each part's process
+
+
+def _web(name, extra, **kw):
+    return _cell(name, 10, "l83", "fl", "1", pair=False, on=True, extra=extra, **kw)
+
+
 JOBS = {
-    # task 1998: 8 + 3 then 8 + 2 (exported), then the other order (seconds only); device LCM step on in all four
+    # one load: as served then Sol on the full forwards (exported), then both again (seconds only, the other order)
     "j1": [
-        _cell("w83a", 10, "l83", "fl", "1", pair=False, on=True),
-        _cell("w82a", 10, "l82", "fl", "1", pair=False, on=True),
-        _cell("w82r", 10, "l82", "fl", "1", pair=False, on=True, export=False),
-        _cell("w83r", 10, "l83", "fl", "1", pair=False, on=True, export=False),
+        _web("srv", DENSE),
+        _web("sol3", SOL3),
+        _web("srv2", DENSE, export=False),
+        _web("sol3r", SOL3, export=False),
+    ],
+    # two loads in one job: as served (hifi2), then to_qkv lofi alone and with Sol
+    "j2": [
+        _web("srv", DENSE),
+        _web("qkv", DENSE, part="l"),
+        _web("sol3qkv", SOL3, part="l"),
+    ],
+    # not the card workflow's shape (0.3 MP at 1.83x, which one LOWRES_SCALE cannot give): half scale, 672x384, 2.0x
+    "j3": [
+        _web("srv", DENSE),
+        _web("small05", {**DENSE, K + "LOWRES_SCALE": "1/2"}),
     ],
 }
 
@@ -159,15 +211,48 @@ def request_env(cell):
         K + "LOWRES_UPSCALE": "learned",
         K + "LOWRES_STEPS": str(r["stages"][0]),
         K + "REFINE_STEPS": str(r["stages"][1]),
-        **cell["extra"],
+        **cell["extra"],  # after the defaults: an arm may send its own LOWRES_SCALE
     }
 
 
-REQUEST_KEYS = tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP,)  # every key a request sets: unset before each clip
+SOL_KEYS = (
+    "H3_SOL_ATTN",
+    "H3_SOL_DENSE_STEPS",
+    "H3_SOL_TAU",
+    "H3_SOL_DENSE_LAYERS",
+    "H3_SOL_POOLED",
+    "H3_SOL_COUNT_LOWRES",
+)
+REQUEST_KEYS = (
+    tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP,) + SOL_KEYS
+)  # every key a request sets: unset before each clip
 
 
 def shape_of(cell):
-    return (cell["frames"], cell["req"], cell["recipe"])
+    return (cell["frames"], cell["req"], cell["recipe"], tuple(sorted(cell["extra"].items())))
+
+
+def _enter(shapes, cell):
+    """A change of what the cell sends (the attention schedule releases the denoise traces) makes every shape cold."""
+    if any(s[3] != shape_of(cell)[3] for s in shapes):
+        shapes.clear()
+    shapes.add(shape_of(cell))
+
+
+def _opens(cells, i):
+    """Cell i is the first of its process."""
+    return i == 0 or cells[i - 1]["part"] != cells[i]["part"]
+
+
+def _same_part(cells, i):
+    return [c for c in cells[:i] if c["part"] == cells[i]["part"]]
+
+
+def _before(cells):
+    shapes = set()
+    for c in cells:
+        _enter(shapes, c)
+    return shapes
 
 
 def order(cell, first):
@@ -215,10 +300,19 @@ def tries(cells, budget):
     """[(cells, rough seconds)] a try: what the cut before a cell (cell_need) leaves each job of `budget` s."""
     out, todo = [], list(cells)
     while todo:
-        t, shapes, ran = LOAD_S, set(), []
-        while todo and not (ran and t + cell_need(todo[0], shapes) > budget - 30):
-            t += cell_s(todo[0], not ran, shapes)
-            shapes.add(shape_of(todo[0]))
+        t, shapes, ran, part = LOAD_S, set(), [], todo[0]["part"]
+        while todo:
+            new = todo[0]["part"] != part  # the job's next process: its start and load, and nothing compiled yet
+            if new:
+                shapes = set()
+            if (
+                ran
+                and t + (PROC_S + cell_s(todo[0], True, shapes) if new else cell_need(todo[0], shapes)) > budget - 30
+            ):
+                break
+            t += PROC_S * new + cell_s(todo[0], new or not ran, shapes)
+            _enter(shapes, todo[0])
+            part = todo[0]["part"]
             ran.append(todo.pop(0)["name"])
         out.append((ran, round(t)))
     return out
@@ -228,7 +322,7 @@ def plan_text(job, budget=570):
     cells = JOBS[job]
     lines, counts = [], {"warm": 0, "timed": 0, "export": 0}
     for i, cell in enumerate(cells):
-        clips, stages = order(cell, i == 0), RECIPES[cell["recipe"]]["stages"]
+        clips, stages = order(cell, _opens(cells, i)), RECIPES[cell["recipe"]]["stages"]
         blocks = {}
         for c in clips:
             blocks.setdefault(c["arm"], {"warm": 0, "timed": 0, "export": 0})
@@ -251,7 +345,7 @@ def plan_text(job, budget=570):
                 sum(stages),
                 9 * stages[0],
                 9 * stages[1],
-                cell_s(cell, i == 0, {shape_of(c) for c in cells[:i]}),
+                cell_s(cell, _opens(cells, i), _before(_same_part(cells, i))),
             )
         )
         for name, n in blocks.items():
@@ -261,9 +355,12 @@ def plan_text(job, budget=570):
     rows = {r: 9 * sum(RECIPES[r]["stages"]) for r in dict.fromkeys(c["recipe"] for c in cells)}
     most = sum(rows[r] for r, _ in {(c["recipe"], c["frames"]) for c in cells})
     got = tries(cells, budget)
-    total = LOAD_S + sum(cell_s(c, i == 0, {shape_of(x) for x in cells[:i]}) for i, c in enumerate(cells))
+    total = LOAD_S + sum(
+        PROC_S * (i > 0 and _opens(cells, i)) + cell_s(c, _opens(cells, i), _before(_same_part(cells, i)))
+        for i, c in enumerate(cells)
+    )
     head = (
-        "%s: %d cells, %d clips (%d untimed, %d timed, %d exported), about %d s in one process; %d job(s) of %d s"
+        "%s: %d cells, %d clips (%d untimed, %d timed, %d exported), about %d s in its processes; %d job(s) of %d s"
         % (
             job,
             len(cells),
@@ -450,6 +547,21 @@ def _pictures(picture, n):
     return ImageChops.offset(picture, 16 * n, 0), ImageChops.offset(picture, 16 * n + 8, 0)
 
 
+def _qkv_built(pipeline):
+    """The to_qkv matmul fidelity the built model holds (its first block's attentions), for the load row."""
+    try:
+        block = pipeline._transformer.transformer_blocks[0]
+        return sorted(
+            {
+                str(v.qkv_compute_kernel_config.math_fidelity)
+                for v in vars(block).values()
+                if hasattr(v, "qkv_compute_kernel_config")
+            }
+        )
+    except Exception as e:  # a record only: never fails the job
+        return f"unread: {e!r}"[:120]
+
+
 def _left():
     return DEADLINE - time.time() if DEADLINE else 1e9
 
@@ -481,7 +593,7 @@ def _run_cell(pipeline, prompt, picture, cell, first, n0, shapes):
         if clip["kind"] == "warm":
             _forget(pipeline)
         frames, audio, result, row = _clip(pipeline, prompt, _pictures(picture, clip["shift"]), cell, clip)
-        shapes.add(shape_of(cell))
+        _enter(shapes, cell)
         row["n"] = n
         if clip["export"]:
             t = time.perf_counter()
@@ -496,7 +608,8 @@ def _run(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     cells = JOBS[JOB]
-    todo = [c for c in cells if not (ROOT / f"done-{c['name']}").exists()]
+    todo = [c for c in cells if c["part"] == PART and not (ROOT / f"done-{c['name']}").exists()]
+    assert os.environ.get(K + "QKV_MM_FIDELITY") == PARTS[PART], (PART, os.environ.get(K + "QKV_MM_FIDELITY"))
     if todo:
         parts = ("transformer", "text_encoder", "vae", "audio_vae")
         pipeline = pme.MiniMaxH3Pipeline.create_pipeline(
@@ -516,6 +629,9 @@ def _run(mesh_device):
         _append(
             {
                 "row": "load",
+                "part": PART,
+                "qkv_env": os.environ.get(K + "QKV_MM_FIDELITY"),
+                "qkv_built": _qkv_built(pipeline),
                 "cells": [c["name"] for c in todo],
                 "skipped": [c["name"] for c in cells if c not in todo],
                 "ladder_near": [r for r in ladder if 75000 <= r <= 84000],
@@ -540,11 +656,16 @@ def _run(mesh_device):
             f.writelines(json.dumps(r) + "\n" for r in rows)
         (ROOT / f"done-{cell['name']}").touch()
         _append({"row": "cell", "cell": cell["name"], "clips": len(rows), "cell_s": round(time.perf_counter() - t, 2)})
-    (ROOT / "done").touch()
-    _append({"row": "done", "total_s": round(time.perf_counter() - t0, 2), **_host()})
+    if all((ROOT / f"done-{c['name']}").exists() for c in cells):
+        (ROOT / "done").touch()
+    _append({"row": "done", "part": PART, "total_s": round(time.perf_counter() - t0, 2), **_host()})
 
 
 if PLAN:
+    if sys.argv[1:2] == ["parts"] and sys.argv[2:3] and sys.argv[2] in JOBS:  # the parts with cells left, for run1998.sh
+        left = [c for c in JOBS[sys.argv[2]] if not (ROOT / f"done-{c['name']}").exists()]
+        print(" ".join(dict.fromkeys(c["part"] for c in left)))
+        sys.exit(0)
     if sys.argv[1:2] != ["plan"] or any(j not in JOBS for j in sys.argv[2:]):
         sys.exit("usage: python drive1998.py plan [%s ...]" % " | ".join(JOBS))
     print("\n".join(plan_text(j) for j in sys.argv[2:] or JOBS))

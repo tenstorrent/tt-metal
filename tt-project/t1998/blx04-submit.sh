@@ -22,8 +22,10 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # run1998.sh ends every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
+# Promised time (task #1977): FASTH3_BLX04_DUE=HH:MM (home zone), from the spec's `blx04 due:` line, passes to the last-resort check, which lets the chain promised earliest go first.
+export FASTH3_BLX04_DUE=${FASTH3_BLX04_DUE:-} FASTH3_BLX04_TASK=${FASTH3_BLX04_TASK:-$(sed -n 's#^ttp/t\([0-9]*\)-.*#\1#p' <<< "$TASK")}
+export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-the as-served twins, the ErosMax weights and the upscaler file are on blx04, and both sides of each A/B must come from the same box and job}"
 CAP=600
-export FASTH3_BLX04_REASON="task 1971 kit staged tree and the ErosMax weights are on blx04; another box would need copies of 40 GB a model for one short job"
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 # No task-holds-a-device check in this script: FastH3 device tasks hold no blx04 tag (coordinator's

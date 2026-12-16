@@ -60,3 +60,14 @@ This task gives rows and pairs only: no verdict here lands anything.
   (sol3qkv dropped if j1 rules Sol out on the background). j3 only if useful.
 - Kit copied from tt-project/t1994 (names changed only); next: edit drive1998.py / run1998.sh for these arms, stage in
   /home/smarton/fasth3/data/t1998/job, plan + collect check, scale note, chain c1 j1.
+- 12:10 PST: kit ready. drive1998.py: JOBS j1 (srv, sol3, srv2, sol3r; one load, part h), j2 (srv part h; qkv, sol3qkv part l =
+  a second process with MINIMAX_H3_QKV_MM_FIDELITY=lofi), j3 (srv, small05 = LOWRES_SCALE 1/2, a proxy, not the card's shape).
+  Sol per request: H3_SOL_ATTN=1 + H3_SOL_DENSE_STEPS=0 (3 full forwards sparse, tau 1.13 preset; small pass dense by code).
+  Plan: j1 about 450 s, j2 about 464 s, j3 about 268 s, one 570 s job each. run1998.sh runs one pytest per part (`drive1998.py
+  parts <job>`), echoes the chip clock at the start. blx04-submit.sh re-copied from the template (names + reason only).
+  Staged in /home/smarton/fasth3/data/t1998/job; `run1998.sh 570 j1-1 check` collects 1 test.
+  After a job check: sol3's untimed clip log has `attention: Sol-Attn (tau 1.13, dense steps 0`, the next dense block
+  `attention: dense ring`; timed clips 0 cache misses; small-pass step seconds equal srv's; j1 and j2 srv shas equal per seed;
+  load row qkv_built LoFi for part l.
+  next: device-lint, scale note, `ttp detach t1998-c1 --idle-ok ... -- bash /home/smarton/fasth3/data/t1998/job/chain1998.sh c1 j1:2`;
+  then adapt the readers (pairs, pic, flk, crop, judge, secs: arms still t1994's w83a / w82a) to srv / sol3 / qkv / sol3qkv.

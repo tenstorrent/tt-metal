@@ -10,7 +10,7 @@ NAME=${1:?name}; shift
 Q=/home/smarton/fasth3/data/t1998; D=$Q/job
 M=$Q/$NAME.done; rm -f "$M"
 CHAIN_STATE=$Q/$NAME.state; CHAIN_LOG=$Q/chain.log; CHAIN_SSH=
-CHAIN_BOX=blx04; CHAIN_TASK=1998
+CHAIN_BOX=blx04; CHAIN_TASK=1998; export FASTH3_BLX04_TASK=1998
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 R=0; trap 'echo $R > "$M"' EXIT
 for step in "$@"; do
@@ -22,7 +22,7 @@ for step in "$@"; do
     SPEC=$D/job-$L-$t.spec
     printf '%s\n' "ID=erosmax-t1998-$L-$t" TASK=t1998 "CONFIG=erosmax-t1998-$L-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env1998.yaml \
       "CMD=bash $D/run1998.sh 570 $L-$t" \
-      "# blx04 reason: task 1971 kit staged tree and the ErosMax weights are on blx04; another box would need copies of 40 GB a model for one short job." > $SPEC
+      "# blx04 reason: the as-served twins, the ErosMax weights and the upscaler file are on blx04, and both sides of each A/B must come from the same box and job." > $SPEC
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true
     echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L try $t: job ${CHAIN_JOB_ID:-none} exit ${CHAIN_JOB_EXIT:-none}" | tee -a $Q/chain-steps.log
     ok=${CHAIN_JOB_EXIT:-6}

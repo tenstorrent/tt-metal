@@ -1,12 +1,14 @@
 #!/bin/bash
 # Task 1998, body of one blx04 broker job: bash run1998.sh <budget s> <job>-<try> [check]
-# ErosMax fast (v1t), 1344x768, on the tree of $W/COMMIT (ltx-rt's tip, build 91b739f8f40b: the tip changes only
-# models/). One process runs the cells of drive1998.py's job <job> (j1..j5): each LCM cell as MINIMAX_H3_LCM_DEVICE_STEP
-# off then on, same pictures and noise. Rows go to out/<job>/rows.jsonl, the folder every try of the job shares: a
-# cell with a done-<cell> file there is skipped, so a job that ends with 7 is sent again as <job>-<next try>.
+# ErosMax fast (v1t), the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), 1344x768, on
+# the tree of $W/COMMIT (ltx-rt 02551066d492, build 91b739f8f40b). The env block below is serving's worker env (dense
+# attention, to_qkv hifi2, SDPA and FF-up lofi, balanced pins, tile overlap 32); drive1998.py's cells send the rest per
+# request. A job runs one process per part of its cells (drive1998.py JOBS): part h with to_qkv hifi2 as served,
+# part l with MINIMAX_H3_QKV_MM_FIDELITY=lofi (the fidelity is read when the model is built). Rows go to
+# out/<job>/rows.jsonl, the folder every try of the job shares: a cell with a done-<cell> file there is skipped, so a
+# job that ends with 7 is sent again as <job>-<next try>.
 # `check` only collects the test (imports the tree; opens no device). `python drive1998.py plan` prints the jobs.
-# The env block, weights, DiT cache and inputs are task 1998's run1998.sh (task 1946's).
-# To reuse for another cut: export its tree to data/t1998/tree-<sha> and pass it as T1998_TREE.
+# The weights, DiT cache and inputs are task 1994's run1994.sh (task 1946's).
 # Exit: 0 done, 7 stopped or out of time (send again), 6 failed, 3 a file is missing, 2 usage.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label <job>-<try>}; CHECK=${3:--}
@@ -43,14 +45,23 @@ trap 'STOP=1; touch $O/stop 2>/dev/null' TERM INT
 rm -f $O/stop $O/failed
 # this try's rows are the ones after the $N0 rows the earlier tries left
 N0=0; [ -e $O/rows.jsonl ] && N0=$(wc -l < $O/rows.jsonl)
-left=$((DL - $(date +%s)))
-echo "T1998 $L: tree $(cat $W/COMMIT), job $JOB, $left s, cells done $(ls $O | grep -c '^done-'), load1 $(cut -d' ' -f1 /proc/loadavg), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
-RUNLOG=$O/run-$L-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
-( cd $Q/cwd && timeout --foreground -k 10 $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &
-PID=$!; wait $PID; r=$?
-[ $STOP = 1 ] && { wait $PID; r=$?; }
 new() { tail -n +$((N0 + 1)) $O/rows.jsonl 2>/dev/null; }
-echo "T1998 $L: pytest rc $r, clip rows $(new | grep -c '"row": "clip"'), cells done $(ls $O | grep -c '^done-'), log $RUNLOG, $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
+PARTS=$(T1998_ROOT=$O python $DRV parts $J) || { echo "T1998 $L: the drive names no parts"; exit 3; }
+CLK=$(cat /sys/class/tenstorrent/*/tt_aiclk 2>/dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')
+echo "T1998 $L: tree $(cat $W/COMMIT), job $JOB, parts '$PARTS', $((DL - $(date +%s))) s, cells done $(ls $O | grep -c '^done-'), chip clock min max $CLK, load1 $(cut -d' ' -f1 /proc/loadavg), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
+r=0; RUNLOG=/dev/null
+for P in $PARTS; do
+  left=$((DL - $(date +%s)))
+  [ $left -ge 150 ] || { echo "T1998 $L: part $P not started with $left s left"; break; }
+  case $P in h) F=hifi2 ;; l) F=lofi ;; *) echo "T1998 $L: part $P?"; exit 2 ;; esac
+  RUNLOG=$O/run-$L-$P-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
+  ( cd $Q/cwd && MINIMAX_H3_QKV_MM_FIDELITY=$F T1998_PART=$P timeout --foreground -k 10 $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &
+  PID=$!; wait $PID; r=$?
+  [ $STOP = 1 ] && { wait $PID; r=$?; }
+  echo "T1998 $L: part $P (to_qkv $F) pytest rc $r, clip rows so far $(new | grep -c '"row": "clip"'), log $RUNLOG, $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
+  { [ $r = 0 ] && [ $STOP = 0 ] && [ "$(new | grep -c '"row": "cut"')" = 0 ] && [ ! -e $O/failed ]; } || break
+done
+echo "T1998 $L: clip rows $(new | grep -c '"row": "clip"'), cells done $(ls $O | grep -c '^done-'), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
 new | grep '"row": "\(load\|cell\|cut\|done\)"' | cut -c1-300
 CUT=$(new | grep -c '"row": "cut"')
 if [ -e $O/done ]; then exit 0; fi
