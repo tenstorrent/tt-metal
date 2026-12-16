@@ -68,6 +68,24 @@ def test_m4_bucket_topk_probe(mesh_device, device_params, m4_cfg, monkeypatch):
     same_scores = torch.equal(s4, s8[:, :nb4])
     pad_max = s8[:, nb4:].max().item() if s8.shape[1] > nb4 else float("-inf")
     logger.info(f"scores equal on the common {nb4} columns: {same_scores}; padding max {pad_max}")
+    d = (s4 - s8[:, :nb4]).abs()
+    fin = torch.isfinite(s4) & torch.isfinite(s8[:, :nb4])
+    inf_mismatch = (torch.isfinite(s4) != torch.isfinite(s8[:, :nb4])).sum().item()
+    df = d[fin]
+    rel = (df / s4[fin].abs().clamp_min(1e-6))
+    logger.info(f"SCORE_DIFF finite {fin.sum().item()} differ {(df > 0).sum().item()} max|d| {df.max().item():.4g} "
+                f"mean|d| {df.mean().item():.4g} max rel {rel.max().item():.4g} p99 rel {rel.quantile(0.99).item():.4g}; "
+                f"finite/-inf pattern mismatches {inf_mismatch}")
+    bpc = nb4 // (4 * 8)  # blocks per chip per slab at bucket 4 (natural order: slab-major, then chip, then block)
+    for slab in range(4):
+        cols = slice(slab * 8 * bpc, (slab + 1) * 8 * bpc)
+        ds, fs = d[:, cols], fin[:, cols]
+        logger.info(f"SCORE_DIFF slab {slab}: differ {(ds[fs] > 0).float().mean().item():.4f} max|d| "
+                    f"{ds[fs].max().item() if fs.any() else 0:.4g}")
+    out = os.getenv("M4_PROBE_DUMP")
+    if out:
+        torch.save({"s4": s4, "s8": s8, "i4": i4, "i8": i8}, out)
+        logger.info(f"dumped to {out}")
     k = i4.shape[1]
     rows, tie_rows, nontie_rows, examples = 0, 0, 0, []
     for r in range(s4.shape[0]):
