@@ -490,13 +490,6 @@ SHAPES = [
     (1152, 6144, 4608, 12, 7, True, "ff1_swiglu", "sagmm"),  # SNG proj_mlp / xc-merged
     (1024, 6144, 4608, 12, 7, True, "ff1_swiglu", "sagmm"),  # DBL ff spatial
     (128, 6144, 4608, 12, 7, True, "ff1_swiglu", "sagmm"),  # DBL ff_context (prompt)
-    # MAGI-2 refiner at 1080p, BH Galaxy TP=4 (axis 0) / SP=8: M = 65536 rows per device. qkv + gate (two output
-    # chunks, not approx: swept as "plain"), up_gate with the fused SwiGLU (gpt-oss clamp in the model: swept as
-    # Silu), proj and down as fused MM+RS on the 12x8 matmul grid.
-    (65536, 4096, 1568, 12, 9, True, "plain"),
-    (65536, 4096, 5504, 12, 9, True, "ff1_swiglu"),
-    (65536, 1024, 4096, 12, 8, False, "mmrs"),
-    (65536, 2752, 4096, 12, 8, False, "mmrs"),
 ]
 
 
