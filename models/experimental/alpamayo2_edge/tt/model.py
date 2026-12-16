@@ -31,6 +31,7 @@ from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
+from models.experimental.alpamayo2_edge.tt.frame_store import FrameKeys
 from models.experimental.alpamayo2_edge.tt.model_config import Precision, precision_from_env
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, prefill_rows
@@ -39,7 +40,7 @@ from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.trace import PendingToken
 from models.experimental.alpamayo2_edge.tt.traced_decode import TtTracedDecode
-from models.experimental.alpamayo2_edge.tt.traced_prefill import TtTracedPrefill, prompt_len
+from models.experimental.alpamayo2_edge.tt.traced_prefill import FramePlan, TtTracedPrefill, prompt_len
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 
 # The default cap on sampled CoT tokens; past it the device draws the anchor as the next token. It bounds the
@@ -71,9 +72,9 @@ class Alpamayo2EdgeTT:
     """The Alpamayo 2 Edge driving model on one device, one trajectory per prompt.
 
     Build it with `from_pretrained(device)` and call `infer` once per prepared sample (`common/inputs.py`
-    `load_inputs`). Calls reuse the KV cache and the traces; a prompt of other frame grids or prefill rows
-    reallocates the prefill's inputs, and every trace is captured again. Used as a context manager, it frees
-    its traces on exit.
+    `load_inputs`). Calls reuse the KV cache and the traces. A prompt of another prefill shape (`PrefillShape`:
+    prefill rows, grids of the frames it encodes, frame store) reallocates the prefill's inputs, and every trace
+    is captured again. Used as a context manager, it frees its traces on exit.
     """
 
     def __init__(
@@ -133,6 +134,7 @@ class Alpamayo2EdgeTT:
         seed: int = 0,
         max_new_tokens: int = COT_CAP,
         read_cot_logits: bool = False,
+        frame_keys: FrameKeys | None = None,
     ) -> TtRun:
         """The trajectory of one prompt, with its CoT and wall time.
 
@@ -144,12 +146,17 @@ class Alpamayo2EdgeTT:
             max_new_tokens: Caps a sampled CoT: one without the anchor after `max_new_tokens` tokens gets
                 the anchor as its next token, drawn on device. A forced CoT is not capped.
             read_cot_logits: Reads back the logits each forced token follows into `TtRun.cot_logits`.
+            frame_keys: One key per frame, in the prompt's order, equal only for equal frames (for example
+                camera and capture time). The image tokens of keyed frames stay on device while keyed prompts
+                list them and the store keeps its shape (`StoreShape`: frame count, largest frame in whole
+                tiles); a keyed prompt encodes only the frames the store does not hold. See `TtTracedPrefill`.
 
         Raises:
             ValueError: Arguments that do not fit the prompt or the cache, checked before any device work.
         """
         n = prompt_len(inp)
         self._check_args(n, forced_cot, noise, max_new_tokens, read_cot_logits)
+        plan = self.prefill_step.plan(inp, frame_keys)
         if noise is None:
             acfg = self.cfg.action
             noise = torch.randn(1, acfg.n_waypoints, acfg.action_dim, generator=torch.Generator().manual_seed(seed))
@@ -160,7 +167,7 @@ class Alpamayo2EdgeTT:
         cap = max_new_tokens if forced_cot is None else len(forced_cot)
 
         start = time.perf_counter()
-        if self.prefill_step.needs_new_inputs(inp):
+        if self.prefill_step.needs_new_inputs(plan):
             # Their replays would overwrite the prefill's new inputs.
             self.decode_step.release()
             self.flow.release()
@@ -171,9 +178,9 @@ class Alpamayo2EdgeTT:
         self.positions.write(n, int(inp.rope_deltas.reshape(-1)[0]), anchor_row=n + cap - 1)
         if forced_cot is not None:
             tokens = forced_cot.tolist()
-            cot_logits = self._decode_forced(inp, sampling_seed, tokens, read_cot_logits)
+            cot_logits = self._decode_forced(inp, plan, sampling_seed, tokens, read_cot_logits)
         else:
-            tokens, cot_logits = self._decode_sampled(inp, sampling_seed, max_new_tokens), None
+            tokens, cot_logits = self._decode_sampled(inp, plan, sampling_seed, max_new_tokens), None
         actions = self.flow()[None]
         xyz, rot = action_to_traj(actions, inp.ego_history_xyz, inp.ego_history_rot, self.cfg.action)
         return TtRun(
@@ -207,22 +214,24 @@ class Alpamayo2EdgeTT:
         if noise is not None and tuple(noise.shape) != noise_shape:
             raise ValueError(f"noise must be {list(noise_shape)}, got {list(noise.shape)}")
 
-    def _decode_forced(self, inp: ModelInputs, seed: int, tokens: list[int], read_logits: bool) -> torch.Tensor | None:
+    def _decode_forced(
+        self, inp: ModelInputs, plan: FramePlan, seed: int, tokens: list[int], read_logits: bool
+    ) -> torch.Tensor | None:
         """Prefills `inp` and decodes every forced token; with `read_logits`, returns the `[1, T, vocab]` logits
         each one follows, the prefill's first."""
         if not read_logits:
-            self.prefill_step.queue(inp, seed=seed)
+            self.prefill_step.queue(inp, plan, seed=seed)
             for token in tokens:
                 self.decode_step.queue(token)
             return None
-        logits = [self.prefill_step.read_logits(inp, seed=seed)]
+        logits = [self.prefill_step.read_logits(inp, plan, seed=seed)]
         for token in tokens[:-1]:
             logits.append(self.decode_step.read_logits(token))
         # The anchor's own row goes to the cache for the expert; nothing reads what follows it.
         self.decode_step.queue(tokens[-1])
         return torch.stack(logits)[None]
 
-    def _decode_sampled(self, inp: ModelInputs, seed: int, max_new_tokens: int) -> list[int]:
+    def _decode_sampled(self, inp: ModelInputs, plan: FramePlan, seed: int, max_new_tokens: int) -> list[int]:
         """Prefills `inp` and decodes the drawn tokens until the anchor, which is decoded too and which the
         device draws itself at the cap.
 
@@ -231,7 +240,7 @@ class Alpamayo2EdgeTT:
         step already queued is the one that decodes it.
         """
         anchor = self.cfg.tokens.future_start
-        first = self.prefill_step.launch(inp, seed=seed)
+        first = self.prefill_step.launch(inp, plan, seed=seed)
         # The draw of the step that decodes tokens[-1].
         pending: PendingToken = self.decode_step.launch()
         tokens = [first.result()]
@@ -249,7 +258,7 @@ class Alpamayo2EdgeTT:
         return self.run(inp, **kwargs).prediction
 
     def release(self):
-        """Frees every trace and the prefill inputs."""
+        """Frees every trace, the prefill inputs and the frame store."""
         self.prefill_step.release()
         self.decode_step.release()
         self.flow.release()

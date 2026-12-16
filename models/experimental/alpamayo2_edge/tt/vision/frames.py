@@ -10,6 +10,7 @@ order, into groups of at most ``GROUP_SEQ_LEN`` rows; each group is padded at th
 to exactly that length.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -24,6 +25,17 @@ def frame_patches(grid_thw: torch.Tensor) -> list[int]:
     # frames are packed as one window here.
     assert (grid_thw[:, 0] == 1).all(), "frames with more than one temporal slice are not supported"
     return grid_thw.prod(-1).tolist()
+
+
+def frame_tokens(grid_thw: torch.Tensor, patches_per_token: int) -> list[int]:
+    """Tokens of each frame once its patches are merged ``patches_per_token`` at a time."""
+    return [patches // patches_per_token for patches in frame_patches(grid_thw)]
+
+
+def select_frames(x: torch.Tensor, grid_thw: torch.Tensor, frames: Sequence[int]) -> torch.Tensor:
+    """The rows of packed ``[sum(patches), d]`` that belong to ``frames``, in that order."""
+    per_frame = x.split(frame_patches(grid_thw))
+    return torch.cat([per_frame[i] for i in frames]) if len(frames) else x[:0]
 
 
 def pad_frames(x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
@@ -50,9 +62,11 @@ class FrameGroup:
 
 
 def plan_groups(grid_thw: torch.Tensor) -> list[FrameGroup]:
-    """Split the frames, in order, into groups of at most ``GROUP_SEQ_LEN`` tile-padded rows."""
+    """Split the frames, in order, into groups of at most ``GROUP_SEQ_LEN`` tile-padded rows; no frames make
+    no groups."""
     patches = frame_patches(grid_thw)
-    assert patches, "no frames"
+    if not patches:
+        return []
     assert round_up_to_tile(max(patches)) <= GROUP_SEQ_LEN, "a frame is larger than a group"
     groups, frame_start, row_start, real, padded = [], 0, 0, 0, 0
     for frame, n in enumerate(patches):
@@ -78,4 +92,4 @@ def token_rows(grid_thw: torch.Tensor, patches_per_token: int) -> torch.Tensor:
             rows.append(torch.arange(row, row + patches // patches_per_token))
             row += round_up_to_tile(patches) // patches_per_token
         group_start += GROUP_SEQ_LEN // patches_per_token
-    return torch.cat(rows)
+    return torch.cat(rows) if rows else torch.zeros(0, dtype=torch.int64)
