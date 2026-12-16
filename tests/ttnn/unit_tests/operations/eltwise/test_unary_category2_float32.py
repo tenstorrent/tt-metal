@@ -66,7 +66,7 @@ Accuracy criteria (FTZ = flush-to-zero, SNB = smallest normal bfloat16)
 |              | -3 < x < -2.25         | abs ≤ 2^-22              | inherits hardsigmoid cancellation          |
 |              | elsewhere              | ULP ≤ 2                  |                                            |
 | silu, swish  | |x| < 2*SNB            | exactly 0                | x/2 underflow FTZ                          |
-|              | -88.5 <= x <= -87.5    | exactly 0                | device sigmoid FTZ before torch's          |
+|              | -88.5 <= x <= -87.5    | exactly 0 [not BH]       | device sigmoid FTZ before torch's          |
 |              | elsewhere              | ULP ≤ 3                  | fp32 sigmoid exp/reciprocal error          |
 | softsign     | |x| > 1/SNB - 1        | exactly 0                | reciprocal(1 + |x|) FTZ                    |
 |              | |x| == 1/SNB - 1       | 0 or golden ±1           | arch-dependent rounding                    |
@@ -289,9 +289,9 @@ def test_silu_swish_ops(device, ttnn_op):
     The -88.5..-87.5 boundaries come from a full-negative-domain hardware
     sweep, not the analytic exp-underflow limit (~-104).
 
-    BH does not flush -88.5 <= B <= -87.5 band. It computes x * sigmoid(x) in float64 and rounds it to float32 instead
-    of torch's float32 golden whichis 0 below x = -88.72 (exp(-x) overflows). x * sigmoid(x) is a normal
-    float until x = -91.9.
+    The -88.5 <= x <= -87.5 row applies to WH and Quasar. BH does not flush that band. It computes x * sigmoid(x)
+    in fp64 and rounds it to fp32 instead of torch's float32 golden which is 0 below x = -88.72 (exp(-x) overflows).
+    x * sigmoid(x) is a normal float until x = -91.9.
     """
     input_tensor = generate_float32_bits()
 

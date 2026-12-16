@@ -13,8 +13,10 @@ namespace ckernel::sfpu {
 // silu(x) = x * sigmoid(x). Below x = -87.34, sigmoid(x) is smaller than the smallest normal float, so the SFPU
 // flushes it to 0 and the plain product is 0. But x * sigmoid(x) is still a normal float until x = -91.9.
 // We scale by a power of two so that no intermediate value leaves the normal range.
-constexpr int SILU_FP32_SHIFT = 64;
-constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  // 2^-64
+// The fp32 arm scales by 2^49 and its clamp value is -122.
+constexpr int SILU_FP32_SHIFT = 49;
+constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  // 2^-49
+constexpr float SILU_FP32_CLAMP = -122.0f;
 constexpr int SILU_BF16_SHIFT = 32;
 constexpr float SILU_BF16_SCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  // 2^-32
 
@@ -37,7 +39,7 @@ sfpi_inline sfpi::vFloat _silu_exp2_(sfpi::vFloat xlog2, C0 c0, C1 c1f, C2 c2f) 
 //   sigmoid(x) = 1 / (1 + t)   for x >= 0
 //   sigmoid(x) = t / (1 + t)   for x < 0
 //   silu(x) is x / (1 + t) for x >= 0 and (x * t) / (1 + t) for x < 0.
-// tk = t * 2^32 is a normal float until |x| = 110. So x * t = (x * tk) * 2^-32 is a normal float
+// tk = t * 2^32 is a normal float until |x| = 109.5. So x * t = (x * tk) * 2^-32 is a normal float
 // wherever silu(x) is one and 0 elsewhere.
 template <typename C0, typename C1, typename C2>
 sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f) {
@@ -55,89 +57,87 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
     return (x * y) * nr;
 }
 
-// fp32 arm. Let t = e^-|x|. It is in (0, 1] and never overflows. Then
+// t = e^-|x| is in (0, 1] and does not overflow.
 //   silu(x) = x / (1 + t)         for x >= 0
 //   silu(x) = (x * t) / (1 + t)   for x < 0
 //
 // Below x = -87.34 the value t is smaller than the smallest normal float and the SFPU flushes it to 0. The product
-// x * t is still normal until x = -91.9. To keep it, the kernel holds tk = t * 2^64 and removes the 2^64 after
+// x * t is still normal until x = -91.9. To keep it, the kernel works with tk = t * 2^49 and removes the 2^49 after
 // the multiplication by x. The steps are:
-//   1. tk comes from the same Cody-Waite reduction and polynomial as _sfpu_exp_fp32_accurate_. The 2^64 is added
-//      to the exponent in the last step.
-//   2. tk is a normal float while |x| < 131.7. Beyond that, its exponent field would wrap around, for which the
-//      actual result is a subnormal. So tk is set to 0 and it also covers +/-inf.
-//   3. For x >= 0 the result is x * (1 / d). For x < 0 it is (x * tk) * (2^-64 / d). Both factors are normal
-//      floats. The factor 2^-64 is a power of two and scales exactly. A subnormal product is flushed to 0.
-template <typename H, typename L, typename P1, typename C2, typename C3, typename C4>
-sfpi_inline sfpi::vFloat _silu_exp_neg_scaled_fp32_(
-    sfpi::vFloat na, H neg_ln2_hi, L neg_ln2_lo, P1 p1, C2 c2, C3 c3, C4 c4) {
-    // j = round(na / ln2)
-    // f = na - j * ln2
-    sfpi::vFloat j = sfpi::vConstFloatPrgm1 * na;
+//   1. -|x| is clamped at -122. For |x| > 122, j = round(-122/ln2) = -176 (j is defined in step 2). Reduction stays
+//      valid (f is tiny).
+//   2. j = round(-|x|/ln2) and
+//      f = -|x| - j * ln2 (Cody-Waite)
+//      The polynomial r = exp(f) is the same as in _sfpu_exp_fp32_accurate_.
+//   3. tk = r * P where P = 2^(j + 49)
+//      P is built from its exponent field j + 176, which is 0 when j = -176. When |x| > 122, tk = 0.
+//      So -inf gives x * tk = -inf * 0 = NaN and +inf gives denominator d = 1 + t = 1.
+//      For x >= -91.9 (j >= -133) the field is at least 43 and P is a normal float.
+//   4. t = r * Q where Q = P * 2^-49 = 2^j.
+//      When 2^j is subnormal, Q flushes to 0 and d = 1 + t = 1.
+//   5. For x < 0, the numerator is (x * tk) * 2^-49.
+//      x * tk is 2^49 times larger than x * t, so it is a normal float. If x * tk is subnormal, the result flushes to
+//      0.
+//
+// The order of the statements is deliberate. The compiler emits instructions as in the order below.
+// A multiply-add does not have its result ready on the next cycle. If the next instruction uses that result,
+// the SFPU stalls for one cycle. Since the polynomial is a chain of multiply-adds, each uses the result of
+// the one before. Computing P and Q does not use those results. So they are placed between multiply-adds.
+// Moving them makes the kernel slower.
+template <typename H, typename L, typename P1>
+sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln2_lo, P1 p1) {
+    sfpi::vFloat na = sfpi::setsgn(x, 1);
+    sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
+    sfpi::vFloat j = sfpi::vConstFloatPrgm1 * nc;
     sfpi::vFloat r = EXP_FP32_P0;
     sfpi::vSMag16 sm = sfpi::convert<sfpi::vSMag16>(j, sfpi::RoundMode::Nearest);
     j = sfpi::convert<sfpi::vFloat>(sm, sfpi::RoundMode::Nearest);
-    sfpi::vFloat f = j * neg_ln2_hi + na;
-    f = j * neg_ln2_lo + f;
-
-    // exp(f) on [-ln2/2, ln2/2]
-    r = r * f + p1;
-    r = r * f + c2;
-    r = r * f + c3;
-    r = r * f + c4;
+    sfpi::vFloat f = j * neg_ln2_hi + nc;
+    // sm is sign-magnitude. abs and copysgn turn it into a two's complement integer.
     sfpi::vInt i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
-    sfpi::vFloat y = r * f + 1.0f;
+    f = j * neg_ln2_lo + f;
     i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
-    r = y * f + 1.0f;
+    sfpi::vInt e = i + (SILU_FP32_SHIFT + 127);
+    r = r * f + p1;
+    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
+    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
+    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    sfpi::vFloat p = sfpi::setexp(sfpi::vFloat(1.0f), e);
+    r = r * f + 1.0f;
+    sfpi::vFloat q = p * SILU_FP32_UNSCALE;
+    r = r * f + 1.0f;
+    sfpi::vFloat d = r * q + 1.0f;  // 1 + t
+    sfpi::vFloat tk = r * p;
 
-    // tk = 2^(j + 64) * exp(f)
-    sfpi::vInt e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i + SILU_FP32_SHIFT;
-    sfpi::vFloat tk = sfpi::setexp(r, e);
-    v_if(i < -160) { tk = 0.0f; }
-    v_endif;
-    return tk;
-}
-
-template <typename H, typename L, typename P1, typename C2, typename C3, typename C4>
-sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln2_lo, P1 p1, C2 c2, C3 c3, C4 c4) {
-    sfpi::vFloat tk = _silu_exp_neg_scaled_fp32_(sfpi::setsgn(x, 1), neg_ln2_hi, neg_ln2_lo, p1, c2, c3, c4);
-
-    sfpi::vFloat inv = SILU_FP32_UNSCALE;
-    sfpi::vFloat d = tk * inv + 1.0f;  // 1 + t, in [1, 2]
+    sfpi::vFloat n = x;
     sfpi::vFloat y = sfpi::approx_recip(d);
     sfpi::vFloat e1 = 1.0f - d * y;
+    v_if(n < 0.0f) {
+        n = n * tk;
+        n = n * SILU_FP32_UNSCALE;
+    }
+    v_endif;
     y = y * e1 + y;
     e1 = 1.0f - d * y;
     y = y * e1 + y;
-
-    // Read x again here. Keeping it alive in an LReg causes register spill.
-    x = sfpi::dst_reg[0];
-    v_if(x < 0.0f) {
-        x = x * tk;
-        y = y * inv;
-    }
-    v_endif;
-    return x * y;
+    return n * y;
 }
 
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_silu() {
-    // Each arm loads its constants once, before the loop, and keeps them in LRegs (see _sfpu_sigmoid_prgm_).
+    // Each arm loads its constants once, before the loop, and keeps them in LRegs.
     // 1/ln2 is Prgm1 from silu_init. The bf16 arm keeps its three polynomial coefficients. The fp32 arm keeps
     // three of its constants. sfpi has eight LRegs and does not spill. A fourth constant makes the compile fail.
     // Prgm2 is not an option: the MoE gate kernels rely on it surviving across silu calls.
     HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = SILU_C1F, c2 = SILU_C2F;
     HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = -1.42860677e-6f, p1 = EXP_FP32_P1;
-    constexpr float c2_fp32 = 4.16695364e-2f;  // 0x1.555b5ap-5
-    constexpr float c3_fp32 = 1.66664720e-1f;  // 0x1.555450p-3
-    constexpr float c4_fp32 = 4.99999851e-1f;  // 0x1.fffff6p-2
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
 
         sfpi::vFloat result;
         if constexpr (is_fp32_dest_acc_en) {
-            result = _sfpu_silu_fp32_(x, neg_ln2_hi, neg_ln2_lo, p1, c2_fp32, c3_fp32, c4_fp32);
+            result = _sfpu_silu_fp32_(x, neg_ln2_hi, neg_ln2_lo, p1);
         } else {
             // Round to bfloat16 if not in fp32 accumulation mode
             result = sfpi::convert<sfpi::vFloat16b>(_sfpu_silu_bf16_(x, c0, c1, c2), sfpi::RoundMode::Nearest);
@@ -151,8 +151,8 @@ inline void calculate_silu() {
 template <bool APPROXIMATION_MODE>
 inline void silu_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    // calculate_silu uses the non-approx sigmoid path, so we must use non-approx sigmoid_init: it programs
-    // Prgm0 = 2.0f for the reciprocal and Prgm1 = 1/ln2 for the exp.
+    // calculate_silu reads Prgm1 = 1/ln2 in both arms and Prgm0 = 2.0f in the bf16 arm, so we must use
+    // non-approx sigmoid_init.
     sigmoid_init<false>();
 }
 

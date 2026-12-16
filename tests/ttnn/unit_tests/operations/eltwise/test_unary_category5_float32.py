@@ -43,7 +43,7 @@ Accuracy criteria (FTZ = flush-to-zero, SNB = smallest normal bfloat16)
 |        | elsewhere           | ULP ≤ 2                    |
 | reglu  | all                 | exact                      |
 | swiglu | |B| < 2*SNB         | exactly 0                  |
-|        | -88.5 <= B <= -87.5 | exactly 0                  |
+|        | -88.5 <= B <= -87.5 | exactly 0 [not BH]         |
 |        | elsewhere           | ULP ≤ 3                    |
 | geglu  | all                 | bit-identical to ttnn.gelu |
 |        |                     | (sign of zero ignored)     |
@@ -119,9 +119,9 @@ def test_swiglu(device, dim):
     | elsewhere           | ULP ≤ 3   | fp32 sigmoid exp/reciprocal error (3 ULP at     |
     |                     |           | B = -11.5)                                      |
 
-    BH does not flush -88.5 <= B <= -87.5 band. It computes B * sigmoid(B) in float64 and rounds it to float32 instead
-    of torch's float32 golden whichis 0 below x = -88.72 (exp(-B) overflows). B * sigmoid(B) is a normal
-    float until x = -91.9.
+    The -88.5 <= B <= -87.5 row applies to WH and Quasar. BH does not flush that band. It computes B * sigmoid(B)
+    in fp64 and rounds it to fp32 instead of torch's float32 golden which is 0 below B = -88.72 (exp(-B) overflows).
+    B * sigmoid(B) is a normal float until B = -91.9.
     """
     B = generate_float32_bits()
     input_tensor = _gate_input(B)

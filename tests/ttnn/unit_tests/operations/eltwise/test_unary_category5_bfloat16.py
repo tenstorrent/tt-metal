@@ -104,7 +104,7 @@ def test_glu_family_rejects_non_last_dim(device, ttnn_op, dim, expect_error):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# swiglu — PCC (SFPU FTZ for large negative gate inputs)
+# swiglu — PCC (SFPU FTZ for large negative gate inputs on WH and Quasar)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -113,9 +113,9 @@ def test_swiglu_op(device, dim):
     """Exhaustive normal bfloat16 coverage for swiglu.
 
     PCC ≥ 0.999 is used because SFPU flushes sigmoid subnormals to zero for
-    large negative gate inputs, causing small legitimate differences from the
-    CPU reference.  A uses values in [-1, 1] to prevent A * silu(B) from
-    overflowing to inf for large-magnitude B.
+    large negative gate inputs on WH and Quasar, causing small legitimate
+    differences from the CPU reference. A uses values in [-1, 1] to prevent
+    A * silu(B) from overflowing to inf for large-magnitude B.
     """
     B = generate_bfloat16_bits(include_spl_values=False)  # (256, 256) — all normal bf16
     A_vals = generate_bfloat16_bits_in_range(-1.0, 1.0).flatten()

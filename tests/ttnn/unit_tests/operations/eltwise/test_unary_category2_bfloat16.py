@@ -40,7 +40,7 @@ Accuracy criteria
   hardmish       : exact  (fp32 result rounded to nearest-even, as torch does)
   hardswish      : ULP ≤ 2  (two known artifacts verified explicitly, see
                               test_hardswish)
-  silu, swish    : ULP ≤ 2  (near-zero and negative-sigmoid FTZ bands
+  silu, swish    : ULP ≤ 2  (near-zero and [not on BH] negative-sigmoid FTZ bands
                               verified explicitly; see test_silu_swish_ops)
   softsign       : ULP ≤ 2  (near-bf16_max FTZ band verified explicitly;
                               see test_softsign)
@@ -187,13 +187,13 @@ def test_hardswish(device):
 def test_silu_swish_ops(device, ttnn_op):
     """Exhaustive normal bfloat16 coverage for silu/swish = x * sigmoid(x).
 
-    One known FTZ artifact, verified explicitly (device returns exactly
-    0), then ULP ≤ 2 for everything else:
+    Two known FTZ artifacts (only one on BH), verified explicitly (device returns
+    exactly 0), then ULP ≤ 2 for everything else:
     1. near-zero output FTZ: silu(x) = x*sigmoid(x) ≈ x/2 for tiny x, whose
        subnormal result the device flushes to 0 for |x| <= 2*SNB. This is one
        bf16 step wider than hardswish's identical x/2 underflow (<, exclusive)
        because silu flushes the boundary value 2*SNB too.
-    2. [WH only] negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
+    2. [WH, Quasar] negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
        internal sigmoid(x) flushes to 0 at x <= -87.5, whereas torch's float32
        golden sigmoid = 1/(1+exp(-x)) only reaches exact 0 at x <= -89, where
        exp(-x) overflows float32 (near x=-88.7). The 3 bf16 values in between
