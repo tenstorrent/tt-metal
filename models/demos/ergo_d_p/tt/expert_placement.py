@@ -51,7 +51,8 @@ import ttnn
 # Swaps and copies per chip per boundary.
 MOVES_PER_CHIP = 4
 STEPS_PER_LAYER = 24
-MIN_GAIN_US = 20.0
+# Least modeled gain per chunk a move buys.
+MIN_GAIN_US = 500.0
 # Busiest chip's heaviest experts tried as replicas.
 REPLICA_CANDIDATES = 3
 # Mesh axes a partner may differ along; (0,) keeps columns.
