@@ -36,8 +36,10 @@ Tensor layer_norm(
     const std::optional<const DataType>& dtype) {
     using operations::normalization::detail::on_default_tile_grid;
     const Tensor input_tensor = on_default_tile_grid(input_tensor_arg);
-    const auto on_grid = [](const std::optional<const Tensor>& t) -> std::optional<const Tensor> {
-        return t.has_value() ? std::optional<const Tensor>(on_default_tile_grid(*t)) : std::nullopt;
+    // A sharded input keeps its padding, so the operands padded to match it keep theirs too.
+    const bool input_kept = input_tensor_arg.is_sharded();
+    const auto on_grid = [input_kept](const std::optional<const Tensor>& t) -> std::optional<const Tensor> {
+        return t.has_value() && !input_kept ? std::optional<const Tensor>(on_default_tile_grid(*t)) : t;
     };
     const auto weight = on_grid(weight_arg);
     const auto bias = on_grid(bias_arg);
