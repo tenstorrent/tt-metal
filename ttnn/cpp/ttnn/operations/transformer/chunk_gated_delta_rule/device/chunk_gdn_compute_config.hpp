@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -18,7 +19,7 @@ namespace ttnn::prim {
 // The one compute configuration for every chunk_gated_delta_rule program (mono, phased, fused). The
 // kernels keep the recurrent state and the WY inverse in fp32 DEST at HiFi4 and nothing else has been
 // validated, so other arithmetic is rejected; dst_full_sync_en passes through, other knobs are unused.
-inline tt::tt_metal::ComputeConfigDescriptor gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
+inline void validate_gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
     using tt::tt_metal::MathFidelity;
     TT_FATAL(
         cfg.math_fidelity == MathFidelity::HiFi4 && cfg.fp32_dest_acc_en && !cfg.math_approx_mode,
@@ -29,11 +30,22 @@ inline tt::tt_metal::ComputeConfigDescriptor gdn_compute_config(const DeviceComp
         static_cast<int>(MathFidelity::HiFi4),
         cfg.fp32_dest_acc_en,
         cfg.math_approx_mode);
+}
+
+inline tt::tt_metal::ComputeConfigDescriptor gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
+    validate_gdn_compute_config(cfg);
     return tt::tt_metal::ComputeConfigDescriptor{
         .math_fidelity = cfg.math_fidelity,
         .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
         .dst_full_sync_en = cfg.dst_full_sync_en,
         .math_approx_mode = cfg.math_approx_mode};
+}
+
+// The same configuration for a Metal 2.0 compute kernel. Its factory lists every fp32 DFB the kernel reads as
+// UnpackToSrc, the kernels' unpack route.
+inline tt::tt_metal::ComputeHardwareConfig gdn_compute_hw_config(const DeviceComputeKernelConfig& cfg) {
+    validate_gdn_compute_config(cfg);
+    return ttnn::to_compute_hardware_config(cfg);
 }
 
 // The chunk sizes every chunk_gated_delta_rule program (mono, phased, fused) accepts: one or two tile rows per

@@ -8,7 +8,6 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 
 // Token-major gates. g and beta arrive as the model produces them, [B, T, HV] TILE in fp32 or bf16: source tile
@@ -32,15 +31,15 @@ inline Source source(uint32_t T, uint32_t HV, uint32_t tile_bytes) {
     return {T, HV, (T + 31) / 32, (HV + 31) / 32, tile_bytes};
 }
 
-// Reserve Ct pages of `cb_id` (each page_bytes, the fp32 tile) and post the reads of head bh's chunk c: page r takes
+// Reserve Ct pages of `cb` (each page_bytes, the fp32 tile) and post the reads of head bh's chunk c: page r takes
 // source tile (b, c*Ct + r, hv/32), or nothing when that row tile lies past the source (settle writes zeros).
 // No barrier, no push. Out of line: the readers call it from two places and the prep program's binaries sit
 // close to the kernel-config budget.
-template <typename Acc>
+template <typename Acc, typename Buf>
 __attribute__((noinline)) static void issue(
     const Noc& noc,
     const Acc& acc,
-    uint32_t cb_id,
+    Buf& cb,
     uint32_t bh,
     uint32_t c,
     uint32_t Ct,
@@ -48,7 +47,6 @@ __attribute__((noinline)) static void issue(
     uint32_t page_bytes) {
     const uint32_t b = bh / s.HV;
     const uint32_t hv = bh % s.HV;
-    CircularBuffer cb(cb_id);
     cb.reserve_back(Ct);
     for (uint32_t r = 0; r < Ct; r++) {
         const uint32_t rt = c * Ct + r;
@@ -62,12 +60,13 @@ __attribute__((noinline)) static void issue(
 // After the read barrier, before the push: column hv%32 of each page -> column 0 as fp32, rows past T zero. A 32x32
 // tile is four 16x16 faces, (0) rows 0-15 cols 0-15, (1) rows 0-15 cols 16-31, (2) rows 16-31 cols 0-15, (3) the
 // rest: row i of column j is element (i >> 4) * 512 + (i & 15) * 16 + (j >> 4) * 256 + (j & 15).
+template <typename Buf>
 __attribute__((noinline)) static void settle(
-    uint32_t cb_id, uint32_t bh, uint32_t c, uint32_t Ct, const Source& s, uint32_t page_bytes) {
+    const Buf& cb, uint32_t bh, uint32_t c, uint32_t Ct, const Source& s, uint32_t page_bytes) {
     const uint32_t j = (bh % s.HV) % 32;
     const uint32_t col_j = (j >> 4) * 256 + (j & 15);
     const bool bf16 = s.tile_bytes < page_bytes;
-    const uint32_t base = CircularBuffer(cb_id).get_write_ptr();
+    const uint32_t base = cb.get_write_ptr();
     invalidate_l1_cache();
     for (uint32_t r = 0; r < Ct; r++) {
         const uint32_t tok0 = (c * Ct + r) * 32;

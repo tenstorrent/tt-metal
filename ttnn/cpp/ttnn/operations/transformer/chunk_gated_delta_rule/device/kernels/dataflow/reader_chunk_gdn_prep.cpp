@@ -119,6 +119,7 @@ void kernel_main() {
     constexpr uint32_t cv = Ct * Vt;
 
     Noc noc;
+    CircularBuffer g_cb(cb_g), beta_cb(cb_beta);
 
     // Reserve `n` tiles of a CB and post their reads; no barrier, no push. The caller ends a flight with
     // `noc.async_read_barrier()` and pushes every CB it reserved.
@@ -191,12 +192,12 @@ void kernel_main() {
         } else {
             issue(v_acc, cb_v, hc * cv, cv, tb_io);
         }
-        gdn_gate::issue(noc, g_acc, cb_g, hc / NC, hc % NC, Ct, g_src, tb_f);
-        gdn_gate::issue(noc, b_acc, cb_beta, hc / NC, hc % NC, Ct, b_src, tb_f);
+        gdn_gate::issue(noc, g_acc, g_cb, hc / NC, hc % NC, Ct, g_src, tb_f);
+        gdn_gate::issue(noc, b_acc, beta_cb, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto settle_item = [&](uint32_t hc) __attribute__((noinline)) {
-        gdn_gate::settle(cb_g, hc / NC, hc % NC, Ct, g_src, tb_f);
-        gdn_gate::settle(cb_beta, hc / NC, hc % NC, Ct, b_src, tb_f);
+        gdn_gate::settle(g_cb, hc / NC, hc % NC, Ct, g_src, tb_f);
+        gdn_gate::settle(beta_cb, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto publish_item = [&]() __attribute__((noinline)) {
         publish(cb_q, ck);

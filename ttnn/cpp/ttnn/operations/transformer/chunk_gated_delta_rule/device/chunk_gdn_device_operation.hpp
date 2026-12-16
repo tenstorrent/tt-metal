@@ -32,6 +32,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -134,7 +135,7 @@ struct ChunkGdnInputs {
 
 // One core per head, all chunks in sequence (chunk_gdn_mono_program_factory.cpp).
 struct ChunkGdnMonoProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const ChunkGdnParams&, const ChunkGdnInputs&, std::vector<Tensor>&);
 };
 

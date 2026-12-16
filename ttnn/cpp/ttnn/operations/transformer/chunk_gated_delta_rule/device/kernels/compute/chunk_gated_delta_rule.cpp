@@ -26,21 +26,21 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 namespace {
 
-constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
-constexpr uint32_t cb_eye = 5, cb_tril = 6, cb_ones = 7, cb_S = 8;
-constexpr uint32_t cb_decay = 9, cb_decay_exp = 10, cb_decayfac = 11;
-constexpr uint32_t cb_lmask = 12, cb_Tinv = 13, cb_vbeta = 14, cb_kbeta = 15;
-constexpr uint32_t cb_out = 16, cb_u = 17, cb_w = 18, cb_qdecay = 19;
-constexpr uint32_t cb_intra = 20, cb_s2 = 21, cb_vnew = 22, cb_ointer = 23;
-constexpr uint32_t cb_kdec_t = 24, cb_supd = 25, cb_stmp = 26, cb_final = 27;
-constexpr uint32_t cb_scr1 = 28, cb_scr2 = 29, cb_scr3 = 30, cb_s3 = 31;
-
-inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
-inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
+// Each helper takes the kernel's dataflow buffers by reference and does the output's reserve/push; its *_llk body gets
+// the buffers' ids, so they stay compile-time constants in kernel_main and the bodies inline and fold as before.
+template <typename Dfb>
+inline void WAIT(Dfb& cb, uint32_t n) {
+    cb.wait_front(n);
+}
+template <typename Dfb>
+inline void POP(Dfb& cb, uint32_t n) {
+    cb.pop_front(n);
+}
 
 // ceil(log2(x)); used to size the Neumann-doubling triangular solve.
 constexpr uint32_t clog2(uint32_t x) {
@@ -52,8 +52,7 @@ constexpr uint32_t clog2(uint32_t x) {
 }
 
 // out[Mt,Nt] = A[Mt,Kt] @ (tr ? B[Nt,Kt]^T : B[Kt,Nt]). Inputs must be available.
-void mm(uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+void mm_llk(uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr) {
     pack_reconfig_data_format(o);  // mixed bf16/fp32 CBs: set packer to this output's format
     // matmul_tiles(a,b): in0=a->srcB, in1=b->srcA. Reconfig unpack src formats to match (the op
     // init only asserts formats, it does not set them), else fp32/bf16 CBs are read at the wrong
@@ -73,12 +72,16 @@ void mm(uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t N
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+}
+template <typename Dfb>
+ALWI void mm(Dfb& a_dfb, Dfb& b_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr) {
+    o_dfb.reserve_back(Mt * Nt);
+    mm_llk(a_dfb.get_id(), b_dfb.get_id(), o_dfb.get_id(), Mt, Kt, Nt, tr);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // out = A (op) B elementwise, n tiles. op: 0 add, 1 sub, 2 mul.
-void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, int op) {
-    CircularBuffer(o).reserve_back(n);
+void ew_llk(uint32_t a, uint32_t b, uint32_t o, uint32_t n, int op) {
     pack_reconfig_data_format(o);
     reconfig_data_format(a, b);  // binary(a,b): a->srcA, b->srcB
     if (op == 0) {
@@ -102,12 +105,16 @@ void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, int op) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+}
+template <typename Dfb>
+ALWI void ew(Dfb& a_dfb, Dfb& b_dfb, Dfb& o_dfb, uint32_t n, int op) {
+    o_dfb.reserve_back(n);
+    ew_llk(a_dfb.get_id(), b_dfb.get_id(), o_dfb.get_id(), n, op);
+    o_dfb.push_back(n);
 }
 
 // out = copy(in), n tiles.
-void cpy(uint32_t in, uint32_t o, uint32_t n) {
-    CircularBuffer(o).reserve_back(n);
+void cpy_llk(uint32_t in, uint32_t o, uint32_t n) {
     pack_reconfig_data_format(o);
     reconfig_data_format_srca(in);  // unary: in->srcA
     copy_init(in);
@@ -119,11 +126,15 @@ void cpy(uint32_t in, uint32_t o, uint32_t n) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+}
+template <typename Dfb>
+ALWI void cpy(Dfb& in_dfb, Dfb& o_dfb, uint32_t n) {
+    o_dfb.reserve_back(n);
+    cpy_llk(in_dfb.get_id(), o_dfb.get_id(), n);
+    o_dfb.push_back(n);
 }
 
-void expc(uint32_t in, uint32_t o, uint32_t n) {
-    CircularBuffer(o).reserve_back(n);
+void expc_llk(uint32_t in, uint32_t o, uint32_t n) {
     pack_reconfig_data_format(o);
     reconfig_data_format_srca(in);  // unary: in->srcA
     copy_init(in);
@@ -137,12 +148,16 @@ void expc(uint32_t in, uint32_t o, uint32_t n) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+}
+template <typename Dfb>
+ALWI void expc(Dfb& in_dfb, Dfb& o_dfb, uint32_t n) {
+    o_dfb.reserve_back(n);
+    expc_llk(in_dfb.get_id(), o_dfb.get_id(), n);
+    o_dfb.push_back(n);
 }
 
 // out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
-void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+void bcast_cols_mul_llk(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
     pack_reconfig_data_format(o);
     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
     mul_bcast_cols_init(a, col);
@@ -156,12 +171,16 @@ void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t 
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+}
+template <typename Dfb>
+ALWI void bcast_cols_mul(Dfb& a_dfb, Dfb& col_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Nt) {
+    o_dfb.reserve_back(Mt * Nt);
+    bcast_cols_mul_llk(a_dfb.get_id(), col_dfb.get_id(), o_dfb.get_id(), Mt, Nt);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // out[Mt,Nt] = A[Mt,Nt] - row[1,Nt]  (broadcast the single row of `row` across M)
-void bcast_rows_sub(uint32_t a, uint32_t row, uint32_t o, uint32_t Mt, uint32_t Nt) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+void bcast_rows_sub_llk(uint32_t a, uint32_t row, uint32_t o, uint32_t Mt, uint32_t Nt) {
     pack_reconfig_data_format(o);
     reconfig_data_format(a, row);  // bcast(a,row): a->srcA, row->srcB
     sub_bcast_rows_init(a, row);
@@ -175,12 +194,16 @@ void bcast_rows_sub(uint32_t a, uint32_t row, uint32_t o, uint32_t Mt, uint32_t 
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+}
+template <typename Dfb>
+ALWI void bcast_rows_sub(Dfb& a_dfb, Dfb& row_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Nt) {
+    o_dfb.reserve_back(Mt * Nt);
+    bcast_rows_sub_llk(a_dfb.get_id(), row_dfb.get_id(), o_dfb.get_id(), Mt, Nt);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // out = S * scalar[0,0], n tiles.
-void bcast_scalar_mul(uint32_t a, uint32_t scal, uint32_t o, uint32_t n) {
-    CircularBuffer(o).reserve_back(n);
+void bcast_scalar_mul_llk(uint32_t a, uint32_t scal, uint32_t o, uint32_t n) {
     pack_reconfig_data_format(o);
     reconfig_data_format(a, scal);  // bcast(a,scal): a->srcA, scal->srcB
     mul_bcast_scalar_init(a, scal);
@@ -192,12 +215,16 @@ void bcast_scalar_mul(uint32_t a, uint32_t scal, uint32_t o, uint32_t n) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+}
+template <typename Dfb>
+ALWI void bcast_scalar_mul(Dfb& a_dfb, Dfb& scal_dfb, Dfb& o_dfb, uint32_t n) {
+    o_dfb.reserve_back(n);
+    bcast_scalar_mul_llk(a_dfb.get_id(), scal_dfb.get_id(), o_dfb.get_id(), n);
+    o_dfb.push_back(n);
 }
 
 // out[1,Ct] row-form = transpose of col[Ct,1]; produces Ct tiles (each row0 = a 32-chunk of col).
-void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
-    CircularBuffer(o).reserve_back(Ct);
+void transpose_col_llk(uint32_t in, uint32_t o, uint32_t Ct) {
     pack_reconfig_data_format(o);
     reconfig_data_format_srca(in);  // unary: in->srcA
     transpose_init(in);
@@ -209,16 +236,30 @@ void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(Ct);
+}
+template <typename Dfb>
+ALWI void transpose_col(Dfb& in_dfb, Dfb& o_dfb, uint32_t Ct) {
+    o_dfb.reserve_back(Ct);
+    transpose_col_llk(in_dfb.get_id(), o_dfb.get_id(), Ct);
+    o_dfb.push_back(Ct);
 }
 
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t Ct = get_compile_time_arg_val(0);
-    constexpr uint32_t Kt = get_compile_time_arg_val(1);
-    constexpr uint32_t Vt = get_compile_time_arg_val(2);
-    const uint32_t NC = get_arg_val<uint32_t>(0);
+    constexpr uint32_t Ct = get_arg(args::Ct);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    const uint32_t NC = get_arg(args::NC);
+
+    DataflowBuffer cb_q(dfb::q), cb_k(dfb::k), cb_v(dfb::v), cb_g(dfb::g), cb_beta(dfb::beta);
+    DataflowBuffer cb_eye(dfb::eye), cb_tril(dfb::tril), cb_ones(dfb::ones), cb_S(dfb::S);
+    DataflowBuffer cb_decay(dfb::decay), cb_decay_exp(dfb::decay_exp), cb_decayfac(dfb::decayfac);
+    DataflowBuffer cb_lmask(dfb::lmask), cb_Tinv(dfb::Tinv), cb_vbeta(dfb::vbeta), cb_kbeta(dfb::kbeta);
+    DataflowBuffer cb_out(dfb::out), cb_u(dfb::u), cb_w(dfb::w), cb_qdecay(dfb::qdecay);
+    DataflowBuffer cb_intra(dfb::intra), cb_s2(dfb::s2), cb_vnew(dfb::vnew), cb_ointer(dfb::ointer);
+    DataflowBuffer cb_kdec_t(dfb::kdec_t), cb_supd(dfb::supd), cb_stmp(dfb::stmp), cb_final(dfb::final_s);
+    DataflowBuffer cb_scr1(dfb::scr1), cb_scr2(dfb::scr2), cb_scr3(dfb::scr3), cb_s3(dfb::s3);
 
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
@@ -226,7 +267,7 @@ void kernel_main() {
     constexpr uint32_t kv = Kt * Vt;
     constexpr uint32_t C = Ct * 32;
 
-    compute_kernel_hw_startup(cb_q, cb_k, cb_out);
+    compute_kernel_hw_startup(cb_q.get_id(), cb_k.get_id(), cb_out.get_id());
 
     // Constants (loaded once by reader). Initial state is in cb_S (reader pushed it).
     WAIT(cb_eye, cc);
@@ -240,8 +281,8 @@ void kernel_main() {
         //   cb_S  : reader-produced initial state, consumed only by chunk 0.
         //   cb_s2 / cb_s3 : compute-only ping-pong for chunk outputs (compute->compute).
         // Chunk c reads cur_S, writes nxt_S (or cb_final on the last chunk).
-        const uint32_t cur_S = (c == 0) ? cb_S : ((c & 1u) ? cb_s2 : cb_s3);
-        const uint32_t nxt_S = (c & 1u) ? cb_s3 : cb_s2;
+        auto& cur_S = (c == 0) ? cb_S : ((c & 1u) ? cb_s2 : cb_s3);
+        auto& nxt_S = (c & 1u) ? cb_s3 : cb_s2;
         // NOTE: cur_S is WAIT'd later (just before the scan), not here — waiting on the
         // state at the chunk start blocks the unpacker before it consumes this chunk's
         // inputs, starving the reader (backpressure deadlock at NC>=3).
@@ -359,21 +400,21 @@ void kernel_main() {
         POP(cb_k, ck);
         // decayfac kept alive: reused at the scan to recompute dl = exp(g_sum).
         // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
-        CircularBuffer(cb_kdec_t).reserve_back(Kt * Ct);
-        pack_reconfig_data_format(cb_kdec_t);
-        reconfig_data_format_srca(cb_scr1);  // unary: in->srcA
-        transpose_init(cb_scr1);
+        cb_kdec_t.reserve_back(Kt * Ct);
+        pack_reconfig_data_format(cb_kdec_t.get_id());
+        reconfig_data_format_srca(cb_scr1.get_id());  // unary: in->srcA
+        transpose_init(cb_scr1.get_id());
         for (uint32_t ki = 0; ki < Kt; ki++) {
             for (uint32_t ci = 0; ci < Ct; ci++) {
                 tile_regs_acquire();
-                transpose_tile(cb_scr1, ci * Kt + ki, 0);
+                transpose_tile(cb_scr1.get_id(), ci * Kt + ki, 0);
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile(0, cb_kdec_t, ki * Ct + ci);
+                pack_tile(0, cb_kdec_t.get_id(), ki * Ct + ci);
                 tile_regs_release();
             }
         }
-        CircularBuffer(cb_kdec_t).push_back(Kt * Ct);
+        cb_kdec_t.push_back(Kt * Ct);
         WAIT(cb_kdec_t, Kt * Ct);
         POP(cb_scr1, ck);
 
@@ -413,7 +454,7 @@ void kernel_main() {
         WAIT(cb_stmp, kv);
         POP(cb_scr2, 1);
         POP(cur_S, kv);  // cur_S fully read -> drop it
-        const uint32_t dst = last ? cb_final : nxt_S;
+        auto& dst = last ? cb_final : nxt_S;
         ew(cb_stmp, cb_supd, dst, kv, 0);  // dst = stmp + s_upd
         POP(cb_stmp, kv);
         POP(cb_supd, kv);
