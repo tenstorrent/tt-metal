@@ -24,40 +24,38 @@
 //   tinyllama_s2048_causal_gate        1704.1                         1669.0          717.5
 //
 // The per-chip tensor-parallel scenarios at this head (after main's merge, f98720c4fcf), p150b with a
-// 110-core compute grid (warmup 3, measured 20). "main pairs" is the program main ran before the chunk
-// knobs; "default pairs" is the pick's chunking at main's placement, never cut, which is what main runs
-// since PR #61884; "picked" is this PR. "this PR" is default pairs over picked, the gain over main today:
+// 110-core compute grid (warmup 3, measured 20). "main" is main's own build (this branch's tt-train files
+// checked out at origin/main) with its default pick, the program main runs today; "picked" is this PR:
 //
-//   scenario                     main pairs   default pairs   picked   picked units   this PR
-//   qwen3_8_tp4_s1024_causal          399.3           397.9    244.9        60S/60M     1.62x
-//   qwen3_8_tp4_s8192_causal        17663.3          6131.5   6142.8          0S/0M     1.00x
-//   qwen38_h6kv1d256_s16k           69782.7         26561.4  26527.4          0S/0M     1.00x
-//   llama70b_tp8_s2048_causal         883.2           722.8    402.8        48S/48M     1.79x
-//   llama70b_tp8_s8192_causal       12168.8          4486.4   3690.6          0S/0M     1.22x
-//   llama8b_tp8_s4096_causal         1683.9          1417.6    684.8        52S/52M     2.07x
-//   llama8b_tp4_s2048_causal          885.4           722.3    402.2        48S/48M     1.80x
-//   llama8b_tp8_s8192_causal         6166.1          2978.1   1968.8          0S/0M     1.51x
-//   tinyllama_tp8_s4096_causal        919.0           912.9    429.0        56S/56M     2.13x
-//   llama3_8b_tp4_h8kv2d128_s8k     12179.9          4506.2   3713.8          0S/0M     1.21x
-//   llama3_8b_tp4_h8kv2d128_s16k    47389.7         15555.3  14745.2          0S/0M     1.05x
-//   llama70b_tp8_h8kv1d128_s16k     47382.5         15549.2  14764.6          0S/0M     1.05x
+//   scenario                          main     picked   picked units   this PR
+//   deepseek16b_tp8_h2d192v128_s4k  1415.3      787.7        52S/52M     1.80x
+//   qwen3_8_tp4_s1024_causal         397.7      244.9        60S/60M     1.62x
+//   qwen3_8_tp4_s8192_causal        6185.1     6142.8          0S/0M     1.01x
+//   qwen38_h6kv1d256_s16k          26722.5    26527.4          0S/0M     1.01x
+//   llama70b_tp8_s2048_causal        633.0      402.8        48S/48M     1.57x
+//   llama70b_tp8_s8192_causal       4505.3     3690.6          0S/0M     1.22x
+//   llama8b_tp8_s4096_causal        1172.2      684.8        52S/52M     1.71x
+//   llama8b_tp4_s2048_causal         637.3      402.2        48S/48M     1.58x
+//   llama8b_tp8_s8192_causal        2990.5     1968.8          0S/0M     1.52x
+//   tinyllama_tp8_s4096_causal       708.3      429.0        56S/56M     1.65x
+//   llama3_8b_tp4_h8kv2d128_s8k     4518.3     3713.8          0S/0M     1.22x
+//   llama3_8b_tp4_h8kv2d128_s16k   15629.0    14745.2          0S/0M     1.06x
+//   llama70b_tp8_h8kv1d128_s16k    15578.1    14764.6          0S/0M     1.06x
 //
-// Every row's output matches main's program's. The shapes that cut are the short ones, where the items
-// are too few to fill 110 cores; the long ones at D = 128 gain from longest-first placement alone. At
-// D = 256 an uncut schedule keeps main's pairs (kPairsFromQkTiles in sdpa_fw_config.cpp): placed longest
-// first, qwen3_8_tp4_s8192 ran 7.6% slower. main's own build, same device and settings, default pick:
-// qwen3_8_tp4_s8192 6181.7, qwen38_h6kv1d256_s16k 26565.0, gemma7b_h16d256_s8k 17535.2 (this PR 17516.1).
-// These are single-chip attention timings, not distributed training.
+// Every row's output matches the uncut run's. The shapes that cut are the short ones, where the items are
+// too few to fill 110 cores; the long ones at D = 128 gain from longest-first placement alone. At D = 256 an
+// uncut schedule keeps main's pairs (kPairsFromQkTiles in sdpa_fw_config.cpp): placed longest first,
+// qwen3_8_tp4_s8192 ran 7.6% slower. These are single-chip attention timings.
 //
 // One training run the cut pays in: DeepSeek-V2-Lite 16B at deepseek_16B_8chip_ep.yaml's per-chip shapes
-// (TP8: batch 2, 2 heads of qk 192 / v 128, S = 4k, 8 experts per chip, 28 blocks, recompute). Per call,
-// deepseek16b_tp8_h2d192v128_s4k takes 1415.2 us on main's build (q=64, pairs) and 787.7 us here
-// (52S/52M), 1.80x. Per step, on a QuietBox 2 (4 x p300c) with the model shrunk to the same per-chip
-// shapes on a 1x4 mesh (8 heads, 32 experts, 3 routed per token, vocab 51200, dense and shared-expert
-// widths halved), median of steps 3-10, five cooled runs alternating builds: main 1693 / 1710 / 1685 ms,
-// this PR 1647 / 1663 ms, 2.4% (about 40 ms; 28 blocks x 2 calls x 0.63 ms = 35 ms of it is the
-// forward), identical losses. The box throttles after about ten steps under load, so the runs stop at
-// ten and cool for five minutes between.
+// (TP8: batch 2, 2 heads of qk 192 / v 128, S = 4k, 8 experts per chip, 28 blocks, recompute). Per call it is
+// the first row above, 1.80x. Per step, on a QuietBox 2 (4 x p300c) with the model shrunk to the same
+// per-chip shapes on a 1x4 mesh (8 heads, 32 experts, 3 routed per token, vocab 51200, dense and
+// shared-expert widths halved), median of steps 3-10 over five runs from a cool start, alternating builds:
+// main 1693 / 1710 / 1685 ms, this PR 1647 / 1663 ms, so 2.4% or about 40 ms a step, of which 28 blocks x 2
+// calls x 0.63 ms = 35 ms is the forward. Losses are identical. The box throttles after about ten steps
+// under load, so the runs stop at ten and cool for five minutes between; a sixth run that started hot
+// (2.27 s a step) is left out.
 //
 // The training run below was measured before this branch was rebased onto the chunk-only branch's merge
 // of main (a20a84e0ebc).
