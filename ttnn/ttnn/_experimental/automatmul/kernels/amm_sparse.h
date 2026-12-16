@@ -4,7 +4,8 @@
 //
 // NWT R1 (DESIGN.md §2.41 R1): sparse_matmul's item list, built on a data-movement RISC of every core of the sparse
 // batched program. Both readers of a core (the in0 sender and the in1 reader-writer) build the same list from the same
-// bytes, so no core-to-core or RISC-to-RISC exchange is needed; the in0 sender tells the compute threads the count.
+// bytes, so no core-to-core or RISC-to-RISC exchange is needed; the in1 reader-writer (RISCV_0) tells the compute
+// threads the count through their BRISC mailboxes (mailbox_write), as tt-metal's sparse factory's in0 sender on RISCV_0.
 //
 // Item space (host side: cost2d::SparseShape): T items t = 0 .. T-1 over the flattened mask (ttnn's sparsity tensor,
 // ROW_MAJOR bfloat16, its pages are rows of E entries: b-sparse [A, B, 1, E] -> t = ab E + e; a-sparse [1, 1, A, E] ->
@@ -27,6 +28,8 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"  // mailbox_write (the item count to the compute threads)
+#include "ckernel_defs.h"
 
 #ifndef AMM_SP_RD_MAX
 #define AMM_SP_RD_MAX 16384  // one command per page up to the NoC burst (posted-write scheme: no read limit)

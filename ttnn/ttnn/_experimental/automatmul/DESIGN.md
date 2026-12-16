@@ -7701,8 +7701,12 @@ device A/B against tt-metal's sparse_matmul with its model program configs on re
 routing at the models' E and k (qwen36 E 64 / k 8 over B users as its union mask, gemma4 / Kolibri indexed top-8 / top-6
 ids, gpt-oss E 32 / 128, k 4), plus the measured SP_SCAN. Not all-ones masks.
 
-**Open / not done:** the in0 sender's AMM_SPARSE path, the compute's runtime phase count, the new in1 reader-writer
-(after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
+**Drafted, not yet compiled on a device (no builder sets AMM_SPARSE, so no program changes):** the in0 sender's
+AMM_SPARSE path (the item list, per-item row origin, runtime block count) and mm2d_compute's runtime phase count read
+from the BRISC mailbox. The count is sent by the in1 reader-writer on RISCV_0: the compute threads read
+`mailbox_read(BriscThreadId)`, and tt-metal's sparse factory puts its mailbox writer on RISCV_0 for that reason.
+
+**Open / not done:** the new in1 reader-writer (after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
 the planner's call (`Planner` on a sparse signature), the tests, the device job.
 
 ## 3. Rejected or removed: do not retry
