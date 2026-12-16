@@ -327,3 +327,22 @@ def test_norm_deallocated_affine_is_rejected(device, norm, expect_error):
     ttnn.deallocate(weight)
     with expect_error(RuntimeError, "allocated"):
         norm(_padded(device, torch_input, [1, 1, 64, 128]), weight=weight)
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["row_major", "tile"])
+def test_scale_mask_softmax_surplus_mask_batches_are_trimmed(device, layout):
+    """A two-batch mask for an input whose second batch is padding keeps only its first batch once the input is
+    rebuilt."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 1, 96]) < 0.3, -1e4, 0.0).bfloat16()
+
+    def make(t):
+        return ttnn.from_torch(t, layout=layout, device=device)
+
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(plain, scale=0.5, mask=make(torch_mask[:1])))
+    result = ttnn.to_torch(
+        ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 32, 96]), scale=0.5, mask=make(torch_mask))
+    )
+    assert_equal(expected, result)

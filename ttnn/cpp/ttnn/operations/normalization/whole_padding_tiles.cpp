@@ -5,6 +5,7 @@
 #include "whole_padding_tiles.hpp"
 
 #include <algorithm>
+#include <optional>
 
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -91,13 +92,26 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
         return mask;
     }
     const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
+    const auto& input_padded = input.padded_shape();
+    // The rebuilt input's padded extent of a mask's leading dim i, aligned from the last dim; none past its rank.
+    const auto input_extent = [&](size_t i, size_t mask_rank) -> std::optional<uint32_t> {
+        if (i + input_padded.rank() < mask_rank) {
+            return std::nullopt;
+        }
+        return input_padded[i + input_padded.rank() - mask_rank];
+    };
     if (mask.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
         const auto& shape = mask.logical_shape();
-        if (static_cast<int32_t>(shape[-1]) <= width) {
+        ttsl::SmallVector<int32_t> begins(shape.rank(), 0), ends(shape.cbegin(), shape.cend()), steps(shape.rank(), 1);
+        ends.back() = std::min(ends.back(), width);
+        for (size_t i = 0; i + 2 < shape.rank(); ++i) {
+            if (const auto extent = input_extent(i, shape.rank())) {
+                ends[i] = std::min(ends[i], static_cast<int32_t>(*extent));
+            }
+        }
+        if (std::equal(ends.begin(), ends.end(), shape.cbegin())) {
             return mask;
         }
-        ttsl::SmallVector<int32_t> begins(shape.rank(), 0), ends(shape.cbegin(), shape.cend()), steps(shape.rank(), 1);
-        ends.back() = width;
         return ttnn::slice(mask, begins, ends, steps);
     }
     if (mask.layout() != tt::tt_metal::Layout::TILE) {
@@ -106,18 +120,16 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
     // The mask's padding still masks the input: its padded columns apply to the input's columns, the padded rows of
     // its last tile row to the input's rows (a causal mask uses every row), and its padded leading dims to the input's
     // batches. They are exposed (a view, no copy) and keep their values; only what lies past the rebuilt input's padded
-    // shape is dropped.
+    // shape is dropped, logical batches included.
     const auto& mask_padded = mask.padded_shape();
-    const auto& input_padded = input.padded_shape();
     const size_t rank = mask_padded.rank();
     auto exposed_shape = mask.logical_shape();
     exposed_shape[-1] = mask_padded[-1];
     exposed_shape[-2] =
         std::min(mask_padded[-2], tt::round_up(exposed_shape[-2], mask.tensor_spec().tile().get_height()));
     for (size_t i = 0; i + 2 < rank; ++i) {
-        if (i + input_padded.rank() >= rank) {
-            const uint32_t input_extent = input_padded[i + input_padded.rank() - rank];
-            exposed_shape[i] = std::max(exposed_shape[i], std::min(mask_padded[i], input_extent));
+        if (const auto extent = input_extent(i, rank)) {
+            exposed_shape[i] = std::min(mask_padded[i], *extent);
         }
     }
     Tensor exposed = mask.reshape(exposed_shape, mask_padded);
