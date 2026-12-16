@@ -69,3 +69,52 @@ def test_refiner_profile(mesh_device):
             log_dram(mesh_device, f"after pass {p}")
         ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(1800)
+def test_refiner_host_split(mesh_device):
+    """Wall time of a full-size lossless forward split at device syncs: upload + pre-adapter, layers, post-adapter,
+    download; and the fabric links per mesh axis."""
+    logger.info(f"LINKS axis 0 {ttnn.get_num_links(mesh_device, 0)}, axis 1 {ttnn.get_num_links(mesh_device, 1)}")
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+    pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
+    model, cfg = pipe.refiner, pipe.config
+    (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    thw = pipe.refiner_latent_shape(t_len)
+    marks = {}
+
+    def mark(name):
+        ttnn.synchronize_device(mesh_device)
+        marks[name] = time.time()
+
+    first, post = model.layers[0], model.post_adapter
+    first_fwd, post_fwd = first.forward, post.forward
+
+    def first_marked(*args, **kwargs):
+        mark("pre")
+        return first_fwd(*args, **kwargs)
+
+    def post_marked(*args, **kwargs):
+        mark("layers")
+        out = post_fwd(*args, **kwargs)
+        mark("post")
+        return out
+
+    first.forward, post.forward = first_marked, post_marked
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(thw[0] * thw[1] * thw[2], cfg.z_dim, generator=gen)
+    with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+        seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+        rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+        for p in range(3):
+            for s, r in zip(seqs, rows):
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                model(s, r, tv)
+                t1 = time.time()
+                split = {"upload_pre": marks["pre"] - t0, "layers": marks["layers"] - marks["pre"],
+                         "post": marks["post"] - marks["layers"], "download": t1 - marks["post"], "total": t1 - t0}  # fmt: skip
+                logger.info(f"HOST SPLIT pass {p} n={s.n}: " + " ".join(f"{k} {v:.3f}" for k, v in split.items()))
+        ttnn.synchronize_device(mesh_device)

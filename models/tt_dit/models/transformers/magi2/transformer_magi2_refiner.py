@@ -53,6 +53,7 @@ from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_a
 HIDDEN, HEAD_DIM, Q_HEADS, KV_HEADS = 4096, 128, 32, 8
 INTERMEDIATE = int(HIDDEN * 4 * 2 / 3) // 4 * 4  # 10920
 MM_LAYERS = (0, 1, 28, 29)
+VIDEO, TEXT = 0, 2  # modality ids (no audio tokens in the refiner)
 NUM_LAYERS = 30
 # configs/magi2_refiner.json attn_config: 8x4x4 window blocks, grid mode, radius 2 on each axis.
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
@@ -125,18 +126,17 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
 
 def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int, int]]) -> ttnn.Tensor:
     """lin(x) bf16 for a multi-modality linear: x @ W_video on every row, and on the row ranges `text_rows` (every
-    non-video row) one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x] and the stacked weights
-    (each row's sum holds only its modality's products, the others exact zeros)."""
-    w, mk = lin.kcat_weight(), list(masks)[: lin.num_modality]
-    y = matmul(x, lin._video_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
+    non-video row) the rows' text-masked input @ W_text (rows of no modality give zeros)."""
+    w = lin.modality_weight(TEXT)
+    y = matmul(x, lin.modality_weight(VIDEO), compute=lin.compute, dtype=ttnn.bfloat16)
     r, n = x.shape[2], w.shape[-1]
     pieces, prev = [], 0
     for a, b in text_rows:
         xs = ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
-        ms = [ttnn.slice(m, [0, 0, a, 0], [1, 1, b, m.shape[-1]]) for m in mk]
-        xc = mask_kcat(xs, ms)
-        ys = matmul(xc, w, compute=lin.compute, dtype=ttnn.bfloat16)
-        for t in [xs, xc] + ms:
+        ms = ttnn.slice(masks[TEXT], [0, 0, a, 0], [1, 1, b, 1])
+        xt = mask_kcat(xs, [ms])
+        ys = matmul(xt, w, compute=lin.compute, dtype=ttnn.bfloat16)
+        for t in (xs, xt, ms):
             ttnn.deallocate(t)
         if a > prev:
             pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, a, n]))
@@ -147,25 +147,6 @@ def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int
     out = ttnn.concat(pieces, dim=2)
     for t in pieces + [y]:
         ttnn.deallocate(t)
-    return out
-
-
-def _gate(lin: MagiLinear, xn: ttnn.Tensor) -> ttnn.Tensor:
-    """The narrow column-parallel gate linear [1, 1, R, 32] bf16 (this device's heads) of xn [1, 1, R, 4096 / tp]
-    (this device's columns): this device's K rows of every TP rank's gate columns, then a reduce-scatter of the
-    partial sums along the columns."""
-    lay = lin.layout
-
-    def make(w):
-        g = lay.ccl_manager.all_gather(ttnn.reshape(w, [1, 1, w.shape[-2], w.shape[-1]]), dim=3, mesh_axis=lay.tp_axis,
-                                       use_hyperparams=False)  # fmt: skip
-        out = ttnn.mesh_partition(g, 2, cluster_axis=lay.tp_axis)  # [1, 1, K / tp, tp * 32]
-        ttnn.deallocate(g)
-        return out
-
-    part = matmul(xn, lin._derived_weight("_kpart", make), compute=lin.compute, dtype=ttnn.bfloat16)
-    out = reduce_scatter(lay.ccl_manager, part, dim=3, mesh_axis=lay.tp_axis)
-    ttnn.deallocate(part)
     return out
 
 
@@ -235,6 +216,12 @@ class RefinerAttention(Module):
             dev, q_chunk=BLOCK, k_chunk=K_CHUNK, reserve="column", worker=WORKER_GRID
         )
         self.kv8 = False  # K / V in bfloat8_b (low precision)
+
+    def qkv_gate_weight(self) -> ttnn.Tensor:
+        """Single-modality layers: this device's qkv and gate columns side by side, [4096, local qkv + 32], for one
+        all-gather matmul with two outputs."""
+        g = self.linear_g
+        return self.linear_qkv.derived_weight("qkv gate", lambda w: ttnn.concat([w, g.weight.data], dim=-1))
 
     def forward(self, q_h, k_h, v_h, seq: RefinerSequence) -> ttnn.Tensor:
         """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, this device's heads, its shard's rows)
@@ -313,14 +300,15 @@ class RefinerLayer(Module):
         for a, b, masks, trows in _row_chunks(seq, xn.shape[2], att.num_modality):
             if att.num_modality == 1:
                 xs = _rows(xn, a, b)
-                qkvs.append(lay.ag_matmul(xs, lq.weight.data, lq.compute, AG_MUX_BUFFERS))
+                qkv, g = lay.ag_matmul(xs, att.qkv_gate_weight(), lq.compute, AG_MUX_BUFFERS,
+                                       chunk_sizes=[lq.local_out, lg.local_out])  # fmt: skip
             else:
                 xs = _col_parallel_input(lay, xn, a, b)
-                gs.append(_mm_linear(lg, xs, masks, trows))
-                qkvs.append(_mm_linear(lq, xs, masks, trows))
+                qkv, g = _mm_linear(lq, xs, masks, trows), _mm_linear(lg, xs, masks, trows)
             ttnn.deallocate(xs)
-        g = _gate(lg, xn) if att.num_modality == 1 else _cat_rows(gs)
-        qkv = _cat_rows(qkvs)
+            qkvs.append(qkv)
+            gs.append(g)
+        g, qkv = _cat_rows(gs), _cat_rows(qkvs)
         ttnn.deallocate(xn)
         q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=att.hq, num_kv_heads=att.hkv,
                                                                transpose_k_heads=False)  # fmt: skip
@@ -493,13 +481,18 @@ class Magi2RefinerTransformer(Module):
         logger.info("refiner DiT: low-precision configuration (LoFi, bf8 weights, bf8 attention K / V)")
 
     def keep_forward_weights(self) -> None:
-        """The pipeline's resident weights (as Magi2PreviewTransformer.keep_forward_weights): the multi-modality
-        layers' K-concatenated and video-block weights made now, their loaded weights freed."""
+        """The pipeline's resident weights (as Magi2PreviewTransformer.keep_forward_weights), made now and the loaded
+        weights they replace freed: the multi-modality layers' video and text weight blocks, the single-modality
+        layers' qkv + gate weights."""
         for layer in self.layers:
             att, mlp = layer.attention, layer.mlp
             if att.num_modality > 1:
                 for lin in (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj):
-                    lin.keep_forward_layouts()
+                    lin.keep_modality_blocks((VIDEO, TEXT))
+            else:
+                att.qkv_gate_weight()
+                for lin in (att.linear_qkv, att.linear_g):
+                    ttnn.deallocate(lin.weight.data)
         ttnn.synchronize_device(self.layout.mesh_device)
 
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:

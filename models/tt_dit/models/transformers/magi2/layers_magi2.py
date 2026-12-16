@@ -297,9 +297,11 @@ class MeshLayout:
             s._gathered = (xc, o)
         return xc
 
-    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24) -> ttnn.Tensor:
+    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24,
+                  chunk_sizes: list[int] | None = None) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
-        all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it)."""
+        all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it).
+        `chunk_sizes`: the output's columns as separate tensors of these widths (a list)."""
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
@@ -307,13 +309,14 @@ class MeshLayout:
         _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
                                           cluster_size=self.tp, num_links=ccl.num_links, force_transpose=True)  # fmt: skip
         buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)
-        y = ttnn.experimental.all_gather_minimal_matmul_async(
+        outs = ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=compute,
             persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.tp_axis),
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
-            force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=mux_buffers, chunks=1,
-            dtype=ttnn.bfloat16)[0]  # fmt: skip
-        return y
+            force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=mux_buffers,
+            chunks=len(chunk_sizes) if chunk_sizes else 1, chunk_sizes=chunk_sizes or [],
+            dtype=ttnn.bfloat16)  # fmt: skip
+        return outs if chunk_sizes else outs[0]
 
     def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
         """Sum over TP of x @ w (x [1, 1, R, K_local], w this device's [K_local, N] rows of a row-parallel weight),
@@ -559,14 +562,14 @@ class MagiLinear(Module):
         )
         # bf16 weights at the linear fidelity (HiFi2); fp32 (the adapters) HiFi4
         self.compute = linear_compute(layout.mesh_device) if dtype == ttnn.bfloat16 else hifi4(layout.mesh_device)
+        self._derived: dict = {}  # name -> (weight tensor, tensor made from it), `derived_weight`
         self.register_eviction_hook(self._release_derived)
 
     def _release_derived(self) -> None:
-        """Frees the tensors made from the weight (`_derived_weight`, `MeshLayout.gathered_weight`)."""
-        for name in ("_kcat", "_w0", "_kpart"):
-            hit = self.__dict__.pop(name, None)
-            if hit is not None:
-                ttnn.deallocate(hit[1])
+        """Frees the tensors made from the weight (`derived_weight`, `MeshLayout.gathered_weight`)."""
+        for _, t in self._derived.values():
+            ttnn.deallocate(t)
+        self._derived.clear()
         self.layout.release_gathered(self.weight.data)
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
@@ -607,29 +610,39 @@ class MagiLinear(Module):
             ttnn.deallocate(b)
         return out
 
-    def _derived_weight(self, name: str, make) -> ttnn.Tensor:
+    def derived_weight(self, name: str, make) -> ttnn.Tensor:
+        """make(weight), made once per weight tensor and kept under `name`."""
         w = self.weight.data
-        hit = self.__dict__.get(name)
+        hit = self._derived.get(name)
         if hit is None or hit[0] is not w:
-            hit = (w, make(w))
-            self.__dict__[name] = hit
+            hit = self._derived[name] = (w, make(w))
         return hit[1]
 
     def kcat_weight(self) -> ttnn.Tensor:
-        return self._derived_weight("_kcat", lambda w: self.kcat_blocks(w, self.num_modality))
+        return self.derived_weight("kcat", lambda w: self.kcat_blocks(w, self.num_modality))
 
-    def _video_weight(self) -> ttnn.Tensor:
-        """The modality-0 (video) block of the weight, [in, n] per device."""
-        return self._derived_weight(
-            "_w0", lambda w: ttnn.slice(w, [0, 0], [w.shape[0], w.shape[-1] // self.num_modality])
-        )
+    def modality_weight(self, m: int) -> ttnn.Tensor:
+        """Modality m's block of the weight, [in, n] per device."""
+
+        def make(w):
+            n = w.shape[-1] // self.num_modality
+            return ttnn.slice(w, [0, m * n], [w.shape[0], (m + 1) * n])
+
+        return self.derived_weight(f"modality {m}", make)
 
     def keep_forward_layouts(self) -> None:
         """A multi-modality linear's resident form: the K-concatenated and video-block weights its forward reads, made
         now; the weight as loaded freed (no later saving, retyping or eviction)."""
         assert self.num_modality > 1 and self.bias is None
         self.kcat_weight()
-        self._video_weight()
+        self.modality_weight(0)
+        ttnn.deallocate(self.weight.data)
+
+    def keep_modality_blocks(self, modalities: tuple[int, ...]) -> None:
+        """keep_forward_layouts for a caller that reads only the blocks of `modalities` (`modality_weight`)."""
+        assert self.num_modality > 1 and self.bias is None
+        for m in modalities:
+            self.modality_weight(m)
         ttnn.deallocate(self.weight.data)
 
     def _modsplit(self, x: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
@@ -638,7 +651,7 @@ class MagiLinear(Module):
         over y's rows in place. Video rows: the same products, another K blocking."""
         tail = masks.tail
         assert 1 <= len(tail) <= 2, tail
-        y = matmul(x, self._video_weight(), compute=self.compute, dtype=dtype)
+        y = matmul(x, self.modality_weight(0), compute=self.compute, dtype=dtype)
         n0, d1 = tail[0][1] - tail[0][0], (tail[1][0] if len(tail) > 1 else 0)
         xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, tail[0][0], d1, sum(b - a for a, b in tail)))
         yt = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype)

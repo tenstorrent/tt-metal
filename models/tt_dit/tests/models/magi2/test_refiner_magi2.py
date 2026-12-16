@@ -20,7 +20,8 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
-from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, sdpa_setup
+from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
+from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, sdpa_setup
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
@@ -261,3 +262,32 @@ def test_add_sumsq(mesh_device):
     expected = want.double().pow(2).sum(-1)
     got = device0(ss).double()[..., 0]
     assert ((got - expected).abs() / expected).max() < 1e-4
+
+
+@GALAXY
+@pytest.mark.timeout(600)
+def test_text_block_matmul(mesh_device):
+    """The multi-modality linears' text rows by the text weight block (`_mm_linear`) vs the K-concatenated matmul over
+    the three modalities' masked inputs: bit-identical where the two take the same K blocks, else within bf16."""
+    layout = mesh_layout(mesh_device)
+    gen = torch.Generator().manual_seed(47)
+    layer = tr.RefinerLayer(layout, 0)
+    att, mlp = layer.attention, layer.mlp
+    text = torch.zeros(1, 1, tr.BLOCK, 1)
+    text[..., :100, :] = 1  # a text block: text rows, then rows of no modality
+    masks = [replicated(mesh_device, m, ttnn.float32) for m in (torch.zeros_like(text), torch.zeros_like(text), text)]
+    linears = {"qkv": att.linear_qkv, "g": att.linear_g, "proj": att.linear_proj, "up_gate": mlp.up_gate_proj,
+               "down": mlp.down_proj}  # fmt: skip
+    for name, lin in linears.items():
+        w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
+        lin.load_torch_state_dict({"weight": w})
+        k = lin.in_features if lin.mode == "col" else lin.local_in
+        x = replicated(mesh_device, torch.randn(1, 1, tr.BLOCK, k, generator=gen))
+        kcat = matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
+        block = matmul(mask_kcat(x, [masks[tr.TEXT]]), lin.modality_weight(tr.TEXT), compute=lin.compute,
+                       dtype=ttnn.bfloat16)  # fmt: skip
+        a = torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(kcat)])
+        b = torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(block)])
+        logger.info(f"text block {name}: bit-identical {torch.equal(a, b)}, max diff {(a - b).abs().max():.3e}")
+        assert not b[..., 100:, :].any() and not a[..., 100:, :].any(), "rows of no modality must give zeros"
+        check(f"text block {name}", b, a, pcc=0.99999, rmse=0.002)
