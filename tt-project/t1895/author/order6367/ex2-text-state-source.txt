@@ -1,0 +1,65 @@
+Task 1895: where the text conditioning of the ex2 author renders (seeds 45 and 46) comes from. Written 2026-12-16 12:10 PST by run 8036
+for ltx-rt-mac's note 189e4a84fa7a4d4e, from files kept on the project host. No prompt text is in this file. Log clocks are UTC
+(18:07 UTC 12-14 = 10:07 PST 12-14). Nothing was run for it but sha256sum, grep and one read on yyz2-c31u02.
+
+== 1. The step that made it: tt-project/state/runs/7447/text-ex2.remote.log (sha256 d68b4e399be2b0dce1239c289446262ff504b8dc24077563331e6b6a5db2f9c4), its progress-bar line left out
+[job1895a setup s45 2026-12-14T18:03:54Z] weights: the copies hash to the lists (21 + 9 files, read in place)
+[job1895a setup s45 2026-12-14T18:03:54Z] set-up: model=/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3 weights=/mnt/raid/smarton/fasth3-d30u08/models/flash/fl2va_bf16 venv=/mnt/raid/smarton/fasth3-t1841/venv src=/mnt/raid/smarton/fasth3-t1841/src-flash/repo/src
+[text1895a 2026-12-14T18:06:58Z] text encoder: hashes to our list (36 files, read in place)
+[18:07:01 +      0s] flash: diffusers 0.40.0, torch 2.14.0+cpu, 14 threads, prompt sha256 9add9ef79edb2e91 (1352 chars), seed 45, 1344x768, 243 frames, start frame /mnt/raid/smarton/fasth3-t1895/in/ex2-first.png, last frame /mnt/raid/smarton/fasth3-t1895/in/ex2-last.png
+[18:07:01 +      0s] conditioner blocks ['before_encode', 'text_encoder']; rest ['vae_encoder', 'denoise.prepare_layout', 'denoise.prepare_condition_latents', 'denoise.prepare_latents', 'denoise.prepare_latents_fl2va', 'denoise.set_timesteps', 'denoise.denoise', 'denoise.after_denoise', 'decode.vide
+[18:07:01 +      0s] start frame /mnt/raid/smarton/fasth3-t1895/in/ex2-first.png: (1344, 768), sha256 b4c94e901edf2b22
+[18:07:01 +      0s] last frame /mnt/raid/smarton/fasth3-t1895/in/ex2-last.png: (1344, 768), sha256 1fcb70131aafb5e7
+[18:07:13 +     12s] text encoder loaded in 12s
+[18:10:17 +    195s] conditioned in 183s; state keys ['height', 'image', 'keyframe_anchors', 'keyframes', 'last_image', 'prompt', 'prompt_embeds', 'text_token_tags', 'width']
+[18:10:26 +    205s] --text-only: /mnt/raid/smarton/fasth3-t1895/made/text-ex2/text-state.pt kept (sha256 9e7b1c56ad318661); stopping here
+[text1895a 2026-12-14T18:10:27Z] text state ex2: 9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268, in place for this box's renders
+
+== 2. The pull to the project host: tt-project/state/runs/7447/relay1895a.log lines 1-2 and 7
+pulled text-ex2 from yyz2-d30u08: 5 files, equal to the box
+[relay1895a 2026-12-14T18:11:11Z] text state ex2: 9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268
+[relay1895a 2026-12-14T18:16:13Z] RELAY-DONE (failures: 0)
+
+== 3. The files as staged for yyz2-d30u08 on the project host at 10:01 PST 12-14 (/home/smarton/fasth3/data/t1895-author/stage/yyz2-d30u08/fasth3-t1895)
+MANIFEST.sha256 (37 lines): 379a6f8f2207df6e3cfd9d072be775881f8f2a131a969073cf7982b3edebf396; sha256sum -c of it in that folder at 12:05 PST 12-16: passes
+2:5e574e9c2b4040f3dc42758dccf33aae06f520efc77dff993c52e0bbf8380440  ./bin/job1895a.sh
+3:a2b6a210e482ffb78e613b553f570c44e101afce6741bd4ed91429d0559af031  ./bin/modular_model_index.json
+5:ae6ea518f9d35ceeacbdabf10c88d16329fca980a2f8af56c4275bc5164fcfb4  ./bin/ref1517.py
+6:dc95e1a69145e4dc7e31e4e433d9072f286e91b093e492aefbf5fcdbb4b66f5f  ./bin/requirements-ref.txt
+7:ed08d6110c30d796d6684ce55f3fe043d4586fd695b9a9d800d247dc73de13a5  ./bin/SHA256SUMS.fl2va_bf16
+8:18cccfc37cbeb3b7318188f61b6a8751103dcbd130c1b1d8bb152366a2cb7dcb  ./bin/SHA256SUMS.h3-parts
+9:e3406ad5e004163c3b98109f2209047e966d1b788f551b94295774903e8eac36  ./bin/SHA256SUMS.h3-text
+10:c5325b51942d91b27d0fd50b649530336ca2b46a1dda5a69de61fdf57a379a87  ./bin/text1895a.sh
+12:b4c94e901edf2b22ccccb113e48fdb1161449e90775b38335cd4a34c92946df8  ./in/ex2-first.png
+13:1fcb70131aafb5e79cfd8ffc08d4050cb278d3ea5ac733c558bc001def9083a7  ./in/ex2-last.png
+14:9add9ef79edb2e915ef8bf5140776c030e84875ea4f8a1a877517afcf13c4364  ./in/ex2-prompt.txt
+bin/SHA256SUMS.h3-text: 36 lines ( 2 .; 7 ./processor; 23 ./text_encoder; 4 ./tokenizer;)
+box.env there: VENV=/mnt/raid/smarton/fasth3-t1841/venv SRC=/mnt/raid/smarton/fasth3-t1841/src-flash/repo/src SRCC=/mnt/raid/smarton/fasth3-t1841/src-flash.commit M=/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3 W=/mnt/raid/smarton/fasth3-d30u08/models/flash
+
+== 4. The text state on the project host (/home/smarton/fasth3/data/t1895-author/text-ex2), read 12:03 PST 12-16
+9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268  text-state.pt
+a8534f3b2279cb4cd243f299d40a5e413e5b79c92c6b254448e39079077be83f  text-state.json
+c7ceb5640163c639bba6b59b8fba63daf7655a491909571c079c900d67ffc9dc  run.log
+text-state.json:
+{
+ "prompt_sha256": "9add9ef79edb2e915ef8bf5140776c030e84875ea4f8a1a877517afcf13c4364",
+ "image_sha256": "b4c94e901edf2b22ccccb113e48fdb1161449e90775b38335cd4a34c92946df8",
+ "last_image_sha256": "1fcb70131aafb5e79cfd8ffc08d4050cb278d3ea5ac733c558bc001def9083a7",
+ "num_frames": 243,
+ "height": 768,
+ "width": 1344
+}
+author/order6367/SEED-ex2.sha256:
+9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268  seed/ex2/text-state.pt
+a8534f3b2279cb4cd243f299d40a5e413e5b79c92c6b254448e39079077be83f  seed/ex2/text-state.json
+
+== 5. The read-back by the two processes of the ex2-s45 render on yyz2-c31u02 (ref-ex2-s45/run.log, 371 lines, read 12:02 PST 12-16; lines cut at 230 characters)
+1:[00:45:15 +      0s] flash: diffusers 0.40.0, torch 2.14.0+cpu, 15 threads, prompt sha256 9add9ef79edb2e91 (1352 chars), seed 45, 1344x768, 243 frames, start frame /mnt/raid/smarton/fasth3-t1895/in/ex2-first.png, last frame /mnt
+5:[00:45:16 +      0s] conditioning read from text-state.pt; state keys ['height', 'image', 'keyframe_anchors', 'keyframes', 'last_image', 'prompt', 'prompt_embeds', 'text_token_tags', 'width']
+156:[07:54:59 +      0s] flash: diffusers 0.40.0, torch 2.14.0+cpu, 15 threads, prompt sha256 9add9ef79edb2e91 (1352 chars), seed 45, 1344x768, 243 frames, start frame /mnt/raid/smarton/fasth3-t1895/in/ex2-first.png, last frame /m
+160:[07:54:59 +      0s] conditioning read from text-state.pt; state keys ['height', 'image', 'keyframe_anchors', 'keyframes', 'last_image', 'prompt', 'prompt_embeds', 'text_token_tags', 'width']
+sha256sum -c SEED-ex2.sha256 in /mnt/raid/smarton/fasth3-t1895 on yyz2-c31u02 at 12:02 PST 12-16: seed/ex2/text-state.pt: OK, seed/ex2/text-state.json: OK
+
+== 6. The loader that made it against the loader of the restart
+stage ref1517.py ae6ea518f9d35ceeacbdabf10c88d16329fca980a2f8af56c4275bc5164fcfb4 against author/ref1517.py 48168ddb413863fc8aff85d14280a4af5d492157fbdd688709e62bf86c3e8692: diff has 116 added lines, 0 removed or changed lines; hunks: 95a96,100 107a113,118 479a491,518 504a544 507a548 508a550,551 520a564,568 552a601,628 560a637,676 
+The conditioner and the read-back of text-state.pt are lines 322-348 of author/ref1517.py: inside no hunk.
