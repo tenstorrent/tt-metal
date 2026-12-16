@@ -30,6 +30,13 @@ struct RouterShape {
     bool vc2_forwards;
     // UDM mode: the router has the relay block.
     bool udm_mode;
+    // An inter-domain router with a connection into a same-side router's relay sender, and so the inter-domain relay
+    // block: one whose link is down relays all it sends there (scenario 1), and one owning a plane splits part of what
+    // it sends there, onto an aux router's link (scenario 3).
+    bool inter_domain_relay;
+    // An inter-domain router in a receive relay (scenario 4), and so the inter-domain receive relay block: an aux router
+    // (a live link on no routing plane) hands what it receives to a same-side router owning a plane, which credits it.
+    bool inter_domain_receive_relay;
 };
 
 // The shape, read from the router's named compile-time args. `read(name)` returns an arg's value and `has(name)`
@@ -45,6 +52,12 @@ constexpr RouterShape read_router_shape(const ReadArg& read, const HasArg& has) 
     shape.vc2_forwards = has("VC2_DOWNSTREAM_EDM_SIZE");
     shape.downstreams_vc2 = shape.vc2_forwards ? read("NUM_DOWNSTREAM_SENDERS_VC2") : 0;
     shape.udm_mode = read("UDM_MODE") != 0;
+    // only a relaying router is given INTER_DOMAIN_RELAY, and only a splitting one INTER_DOMAIN_SPLIT
+    shape.inter_domain_relay = (has("INTER_DOMAIN_RELAY") && read("INTER_DOMAIN_RELAY") != 0) ||
+                               (has("INTER_DOMAIN_SPLIT") && read("INTER_DOMAIN_SPLIT") != 0);
+    // only an aux router is given INTER_DOMAIN_RX_RELAY, and only its owner INTER_DOMAIN_RX_RELAYED
+    shape.inter_domain_receive_relay = (has("INTER_DOMAIN_RX_RELAY") && read("INTER_DOMAIN_RX_RELAY") != 0) ||
+                                       (has("INTER_DOMAIN_RX_RELAYED") && read("INTER_DOMAIN_RX_RELAYED") != 0);
     return shape;
 }
 

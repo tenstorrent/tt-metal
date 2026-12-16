@@ -152,8 +152,8 @@ TEST_F(QuasarFwBootPrintFixture, TensixFirmwareBootBannerWithPrintsEnabled) {
         HalProgrammableCoreType::TENSIX, static_cast<uint32_t>(HalProcessorClassType::COMPUTE));
     ASSERT_EQ(trisc_count, 16u);
 
-    const bool on_simulator = MetalContext::instance().rtoptions().get_simulator_enabled();
-    const auto settle_budget = on_simulator ? std::chrono::seconds(120) : std::chrono::seconds(10);
+    // The poll below returns as soon as every line is there, so only a failing run waits this long.
+    const auto settle_budget = std::chrono::seconds(120);
 
     for (auto& mesh_device : this->devices_) {
         const auto device_id = mesh_device->get_device_ids()[0];

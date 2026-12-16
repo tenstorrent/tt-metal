@@ -73,6 +73,7 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
+#include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
@@ -1465,7 +1466,20 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::identity)
     {
+#ifdef ARCH_BLACKHOLE
+        // No runtime format dispatch: it costs ~3 cycles per call in the perf loop.
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+#else
+        // Integer Dest takes the bit-exact vUInt copy, as the compute API's identity_tile_uint32 does.
+        if (math_format == ckernel::to_underlying(DataFormat::Int32) || math_format == ckernel::to_underlying(DataFormat::UInt32))
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity_uint, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        }
+#endif
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
@@ -1743,7 +1757,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {
-        SFPU_BINARY_INIT_FN(power, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+        // The init power_binary_tile_init() runs: the log2/exp2 constants calculate_sfpu_binary_pow reads.
+        SFPU_BINARY_INIT_FN(power, sfpu_binary_pow_init, (APPROXIMATION_MODE));
     }
     else if constexpr (BINOP == BinaryOp::ADD_TOP_ROW)
     {
@@ -2014,7 +2029,7 @@ constexpr std::uint32_t ISCLOSE_ATOL_BITS = 0x322bcc77u; // 1e-8f
  * LLK_ASSERTs run against the kernel's actual sync/accumulation mode.
  *
  * DST_ROUNDING is forwarded only on the generic float arm (ADD, SUB, RSUB,
- * XLOGY, POW). The ckernel applies NearestEven only for ADD, SUB, and RSUB
+ * XLOGY). The ckernel applies NearestEven only for ADD, SUB, and RSUB
  * with a 16-bit Dest. DIV, MUL, the integer arms, and fp32 Dest drop it.
  * MUL uses calculate_sfpu_binary_mul, which applies its own RNE and then
  * stores +0 when either input is 0 on a 16-bit Dest.
@@ -2111,7 +2126,22 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
-    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::POW)
+    else if constexpr (BINOP == BinaryOp::POW)
+    {
+        // The kernel power_binary_tile() dispatches: _sfpu_binary_power_21f_ on a 16-bit Dest,
+        // _sfpu_binary_power_f32_ on fp32 Dest. The generic calculate_sfpu_binary POW arm has no
+        // production caller.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_binary_pow,
+            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, DST_ACCUM_MODE),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY)
     {
         if constexpr (BINOP == BinaryOp::ADD && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
         {
@@ -2691,6 +2721,18 @@ void call_ternary_sfpu_operation_init()
         // (BH: Prgm0; WH: Prgm0..2) and, on Blackhole, also programs Prgm1/2 = 1/pi, pi for the range reduction.
         SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX_MODE));
     }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init ignores its format argument (is_fp32_dest_acc_en alone picks the Dest layout), and
+        // the init helper has no MATH_FORMAT, so pass the format that Dest mode implies.
+        constexpr DataFormat MAC_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX_MODE, is_fp32_dest_acc_en, MAC_FORMAT));
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile_init: no per-op init beyond the shared init.
+        SFPU_TERNARY_INIT(lgamma);
+    }
     else
     {
         // Fail loudly on an unrecognized op instead of silently initializing it
@@ -2720,9 +2762,9 @@ void call_ternary_sfpu_operation(
     ckernel::VectorMode vector_mode   = ckernel::VectorMode::RC)
 {
 #if defined(ARCH_BLACKHOLE)
-    // Blackhole's where, addcmul, addcdiv and lerp entry points issue a full tile as one 32-row call.
-    constexpr bool one_call =
-        ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv || OPERATION == SfpuType::lerp);
+    // Blackhole's where, addcmul, addcdiv, lerp and mac entry points issue a full tile as one 32-row call.
+    constexpr bool one_call = ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv ||
+                                                  OPERATION == SfpuType::lerp || OPERATION == SfpuType::mac);
     if constexpr (one_call)
     {
         if (vector_mode == ckernel::VectorMode::RC)
@@ -2794,6 +2836,35 @@ void call_ternary_sfpu_operation(
             DST_ACCUM_MODE,
             calculate_snake_beta,
             (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_in2,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init bakes tiles (0, 1, 2) -> 0 into its replay body and calculate_mac ignores the
+        // indices, so pin them to the tiles the replay touches whatever the caller passes.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_mac,
+            (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            0 /* dst_index_in0 */,
+            1 /* dst_index_in1 */,
+            2 /* dst_index_in2 */,
+            0 /* dst_index_out */,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile: in0 = Stirling lgamma, in1 = log|sin(pi * x)|, in2 = x.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_lgamma_adjusted,
+            (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS),
             dst_index_in0,
             dst_index_in1,
             dst_index_in2,

@@ -2868,14 +2868,6 @@ def test_slice_rm_width_sharded_subaligned_input_into_preallocated(device):
     assert_equal(x[:, :, 16:48, :], ttnn.to_torch(out))
 
 
-def _contiguous_1d_l1_grid(shard_shape, grid_end):
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
-    nd_shard_spec = ttnn.NdShardSpec(
-        ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
-    )
-    return ttnn.MemoryConfig(ttnn.BufferType.L1, nd_shard_spec)
-
-
 # Quasar slice of an RM ND-sharded input read and wrote rows by the wrong page size, and an inherited
 # output config overwrote other L1 tensors. Shard [1, 1, 1, 8] and an 8-row slice squeeze the buffer distribution to
 # rank one, which hides how many pages a row spans; the nonzero width-begin takes the composite path.
@@ -2889,7 +2881,7 @@ def _contiguous_1d_l1_grid(shard_shape, grid_end):
 def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_memory_config):
     torch_input = ((torch.arange(64 * 64) % 29 + 1) / 8).reshape(1, 1, 64, 64).bfloat16()
     torch_live = (torch.arange(32 * 64) % 13).reshape(1, 1, 32, 64).bfloat16()
-    input_memory_config = _contiguous_1d_l1_grid(shard_shape, grid_end=(7, 1))
+    input_memory_config = contiguous_1d_shards(shard_shape, grid_end=(7, 1))
     tt_input = ttnn.from_torch(
         torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_memory_config
     )
@@ -2914,7 +2906,7 @@ def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_me
 def test_quasar_slice_nd_sharded_rank1_inherited(device):
     torch_input = torch.arange(256).bfloat16()
     tt_input = ttnn.from_torch(
-        torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=_contiguous_1d_l1([64], num_cores=4)
+        torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=contiguous_1d_shards([64], num_cores=4)
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, [0], [128], [1])
@@ -2930,7 +2922,7 @@ def test_quasar_slice_nd_sharded_tensor_args_inherited(device):
         torch_input,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 64, 64], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 64, 64], num_cores=4),
     )
     start = ttnn.from_torch(torch.tensor([0, 0, 0, 0]), device=device)
     end = ttnn.from_torch(torch.tensor([1, 1, 128, 64]), device=device)
@@ -2963,7 +2955,7 @@ def test_quasar_slice_nd_sharded_tile_through_rm_staging(device, dtype, begins, 
         dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 64, 64], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 64, 64], num_cores=4),
     )
     expected = ttnn.to_torch(tt_input)[tuple(slice(b, e, s) for b, e, s in zip(begins, ends, step))]
 
@@ -2981,14 +2973,14 @@ def test_quasar_slice_nd_sharded_width_padded_output(device):
         torch_input,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 8, 8], grid_end=(7, 1)),
+        memory_config=contiguous_1d_shards([1, 1, 8, 8], grid_end=(7, 1)),
     )
     output = ttnn.experimental.quasar.slice(
         tt_input,
         [0, 0, 32, 0],
         [1, 1, 64, 64],
         [1, 1, 1, 1],
-        memory_config=_contiguous_1d_l1([1, 1, 8, 24], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 8, 24], num_cores=4),
     )
     assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(output))
     assert_equal(torch_input, ttnn.to_torch(tt_input))
@@ -3010,7 +3002,7 @@ def test_quasar_slice_nd_sharded_tile_width_sharded_staging(device, dtype, begin
         dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 64, 32], grid_end=(7, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 64, 32], grid_end=(7, 0)),
     )
     expected = ttnn.to_torch(tt_input)[tuple(slice(b, e) for b, e in zip(begins, ends))]
 
@@ -3033,7 +3025,7 @@ def test_quasar_slice_nd_sharded_tile_width_offset_and_reduction(device, begins,
         torch_input,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 32, 32], grid_end=(3, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 32, 32], grid_end=(3, 0)),
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, begins, ends, [1, 1, 1, 1])
@@ -3050,7 +3042,7 @@ def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_outp
         torch_input,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 8, 8], grid_end=(7, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 8, 8], grid_end=(7, 0)),
     )
     with expect_error(RuntimeError, "is CONTIGUOUS_1D but splits the output shape"):
         ttnn.experimental.quasar.slice(
@@ -3058,7 +3050,7 @@ def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_outp
             [0, 0, 0, 0],
             [1, 1, 32, 64],
             [1, 1, 1, 1],
-            memory_config=_contiguous_1d_l1_grid([1, 1, 8, 24], grid_end=(7, 0)),
+            memory_config=contiguous_1d_shards([1, 1, 8, 24], grid_end=(7, 0)),
         )
 
 
@@ -3074,7 +3066,7 @@ def test_quasar_slice_nd_sharded_full_range_rejects_non_divisible_contiguous_out
             [0, 0, 0, 0],
             [1, 1, 32, 64],
             [1, 1, 1, 1],
-            memory_config=_contiguous_1d_l1_grid([1, 1, 8, 24], grid_end=(7, 0)),
+            memory_config=contiguous_1d_shards([1, 1, 8, 24], grid_end=(7, 0)),
         )
 
 
@@ -3087,7 +3079,7 @@ def test_quasar_slice_nd_sharded_full_range_small_tile(device):
         layout=ttnn.TILE_LAYOUT,
         tile=ttnn.Tile([16, 32]),
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 16, 32], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 16, 32], num_cores=4),
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, [0, 0, 0, 0], [1, 1, 64, 32], [1, 1, 1, 1])

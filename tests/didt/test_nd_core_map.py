@@ -308,6 +308,17 @@ def test_owner_sharded_block_col_major():
     assert core_of(owner, cores, 300, 700) == (2, 5)
 
 
+def test_owner_conv_slices_vae_upsample_256():
+    # recorded on bh-43: 256x256 output, 2 width slices of 128, each BLOCK [3296, 64] on (0,0)-(7,9) ROW_MAJOR
+    spec = ("BLOCK", (3296, 64), [((0, 0), (7, 9))], True)
+    slices = [(0, 1, 0, 256, 0, 128) + spec, (0, 1, 0, 256, 128, 256) + spec]
+    owner, cores = nd_core_map.owner_conv_slices((1, 1, 256 * 256, 512), 256, 256, slices)
+    # h=10, w=128 (slice 2, local row 10*128 + 0 = 1280 -> shard row 0), c=100 -> core (1, 0)
+    assert core_of(owner, cores, 10 * 256 + 128, 100) == (1, 0)
+    # h=200, w=5 (slice 1, local row 200*128 + 5 = 25605 -> shard row 7), c=500 -> core (7, 7)
+    assert core_of(owner, cores, 200 * 256 + 0, 500) == (7, 7)
+
+
 @pytest.mark.parametrize("shape", [(64, 96), (2, 3, 70, 33), (1, 1, 32 * 300, 64), (5000, 1000)])
 def test_tile_mismatches_matches_brute_force(shape):
     # Partial edge tiles, leading dims, and outputs large enough to split into several chunks
@@ -336,6 +347,71 @@ def test_owner_core_mismatches_counts_and_unowned():
     out[40, 40] = 1  # tile (1, 1) -> nobody
     cores, unowned = nd_core_map.owner_core_mismatches(ref, out, owner, [(3, 4), (5, 6)])
     assert cores == {(3, 4): 1, (5, 6): 1} and unowned == 1
+
+
+def test_conv_slices_from_graph_parses_capture():
+    # argument text exactly as graph capture recorded it on bh-43 (trimmed); note the range list is not valid JSON
+    mc = (
+        "MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,"
+        'shard_spec=ShardSpec{grid=[{"start":{"x":0,"y":0},"end":{"x":7,"y":9}], shape=[3296, 64], '
+        "orientation=ShardOrientation::ROW_MAJOR},nd_shard_spec=std::nullopt)"
+    )
+    graph = [
+        {"node_type": "function_start", "counter": 1, "params": {"name": "Conv2dDeviceOperation"}, "arguments": []},
+        {
+            "node_type": "function_start",
+            "counter": 2,
+            "params": {"name": "SliceWriteDeviceOperation"},
+            "arguments": [
+                "SliceWriteParams(Shape([0, 0, 128, 0]), Shape([1, 256, 256, 512]), Shape([1, 1, 1, 1]))",
+                "{Tensor(storage=DeviceStorage(),tensor_spec=TensorSpec(logical_shape=Shape([1, 1, 32768, 512]),"
+                f"tensor_layout=TensorLayout(memory_config={mc})))}}",
+            ],
+        },
+    ]
+    assert nd_core_map.conv_slices_from_graph(graph) == (
+        [(0, 1, 0, 256, 128, 256, "BLOCK", (3296, 64), [((0, 0), (7, 9))], True)],
+        None,
+    )
+    # a SliceWrite before the conv (weight preparation) is not one of its slices
+    assert nd_core_map.conv_slices_from_graph(graph[1:]) == ([], None)
+    # in one piece, moved to DRAM after the conv: the whole output's shard spec
+    s2i = {**graph[1], "params": {"name": "ShardedToInterleavedDeviceOperation"}}
+    assert nd_core_map.conv_slices_from_graph([graph[0], s2i]) == (
+        [],
+        ("BLOCK", (3296, 64), [((0, 0), (7, 9))], True),
+    )
+
+
+def test_owner_conv_slices_batch_two():
+    # two 32x32 images in one piece, HEIGHT sharded 1024 rows per core: image 1 lands on the second core
+    spec = ("HEIGHT", (1024, 64), [((0, 0), (1, 0))], True)
+    owner, cores = nd_core_map.owner_conv_slices((1, 1, 2 * 32 * 32, 64), 32, 32, [(0, 2, 0, 32, 0, 32) + spec])
+    assert core_of(owner, cores, 1024 + 5 * 32, 0) == (1, 0)
+
+
+def test_owner_conv_slices_unaligned_slice_leaves_straddling_tiles_unowned():
+    # 480x480 output in 4 width slices of 120 (not a multiple of 32), each BLOCK (96, 64) on (0,0)-(7,9): small shards
+    # so the two halves of a straddling tile come from different cores (only the first 960 local rows have a core)
+    spec = ("BLOCK", (96, 64), [((0, 0), (7, 9))], True)
+    slices = [(0, 1, 0, 480, w, w + 120) + spec for w in (0, 120, 240, 360)]
+    owner, cores = nd_core_map.owner_conv_slices((1, 1, 480 * 480, 512), 480, 480, slices)
+    assert core_of(owner, cores, 0, 0) == (0, 0)  # w 0-31: slice 0, local rows 0-31
+    # w 96-127: slice 0 local rows 96-119 (core (0, 1)) and slice 1 local rows 0-7 (core (0, 0))
+    assert core_of(owner, cores, 96, 0) is None
+    # w 128-159: slice 1, local rows 8-39 -> shard row 0 -> core (0, 0); c 64-127 -> core (1, 0)
+    assert core_of(owner, cores, 128, 64) == (1, 0)
+
+
+def test_owner_sharded_unaligned_shard_leaves_straddling_tiles_unowned():
+    # HEIGHT shards of 48 rows: tile rows 0-31 on core 0, 32-63 across cores 0 and 1, 64-95 on core 1
+    owner, cores = nd_core_map.owner_sharded((1, 1, 96, 32), "HEIGHT", (48, 32), [((0, 0), (1, 0))], True)
+    assert [core_of(owner, cores, r, 0) for r in (0, 32, 64)] == [(0, 0), None, (1, 0)]
+
+
+def test_tile_owner_refuses_leading_dims(expect_error):
+    with expect_error(ValueError, "tile_owner takes a"):
+        nd_core_map.tile_owner(lambda r, c: r, (2, 3, 64, 64))
 
 
 def test_matmul_fuse_batch_folds_rows():

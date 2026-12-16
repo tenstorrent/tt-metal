@@ -32,19 +32,14 @@ jobs:
     packages:
       distro: [zstd]
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Keeps cache keys path-independent.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # A downloaded source without its own .git must not find tt-metal's repo above it.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     # No keyed CPM cache yet: the VM path takes no cache block until tenstorrent/torrentci#5257 K7.
     artifacts:
       publish:

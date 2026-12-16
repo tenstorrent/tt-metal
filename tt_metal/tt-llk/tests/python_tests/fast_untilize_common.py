@@ -21,6 +21,25 @@ FAST_UNTILIZE_DIMS = [
     for ct_dim in FAST_UNTILIZE_CT_DIMS
 ]
 FAST_UNTILIZE_DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
+# The kernel runs its private fast region in half-sync mode whatever the ambient
+# dest_sync is (FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE), so Half and Full build the
+# same kernel. Only the original functional sweeps keep both; the wide and
+# skip-remap sweeps and every perf test use Half only.
+FAST_UNTILIZE_HALF_DEST_SYNC = [DestSync.Half]
+
+# Production full-row widths at rt=1 (ttnn untilize: the block is the whole row).
+# Each row is many 4-tile units. With Float16_b output, pack carries the output
+# Y offset across the whole 32-row chunk up to ct=132; from ct=133 it rebases the
+# L1 address once per 16-row phase (llk_pack_fast_untilize.h, carry_full_chunk).
+FAST_UNTILIZE_WIDE_CT_DIMS = [32, 64, 132, 133, 192]
+
+# Production skip-remap callers (conv3d) init fast untilize after an earlier op
+# configured the Dest remap. Only INIT differs, so a reduced slice is enough.
+FAST_UNTILIZE_SKIP_REMAP_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
+]
+FAST_UNTILIZE_SKIP_REMAP_CT_DIMS = [2, 4, 8]
 
 
 def fast_untilize_formats():
@@ -30,6 +49,17 @@ def fast_untilize_formats():
         InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float32),
         InputOutputFormat(DataFormat.Bfp4_b, DataFormat.Float16_b),
         InputOutputFormat(DataFormat.Bfp4_b, DataFormat.Float32),
+    ]
+
+
+def fast_untilize_wide_formats():
+    # Production wide untilize writes Float16_b. Float32 output is left out: no
+    # production caller selects it, and its doubled row stride splits phases
+    # into sub-runs, which the functional fp32 regression tests cover.
+    return [
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Bfp4_b, DataFormat.Float16_b),
     ]
 
 

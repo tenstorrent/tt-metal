@@ -11,7 +11,6 @@
 #include "concat_s2s_tiled_program_factory.hpp"
 #include "concat_s2s_rm_program_factory.hpp"
 #include "concat_s2s_multi_program_factory.hpp"
-#include "concat_s2i_program_factory.hpp"
 #include "concat_block_sharded_program_factory.hpp"
 #include "concat_tiled_unaligned_program_factory.hpp"
 
@@ -32,7 +31,6 @@ struct ConcatDeviceOperation {
         ConcatS2STiledProgramFactory,
         ConcatS2SRMProgramFactory,
         ConcatS2SMultiProgramFactory,
-        ConcatS2IProgramFactory,
         ConcatBlockShardedProgramFactory,
         ConcatTiledUnalignedProgramFactory>;
 

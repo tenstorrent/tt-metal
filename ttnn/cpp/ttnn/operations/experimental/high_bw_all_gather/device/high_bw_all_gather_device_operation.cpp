@@ -133,6 +133,7 @@ ttsl::hash::hash_t HighBwAllGatherDeviceOperation::compute_program_hash(
         // hashed -- it is structural (chunk_local * sp), identical for every chunk and layer.
         tensor_args.has_gathered_prefix_metadata(),
         args.gathered_slab_global,
+        args.gathered_active_below,
         tensor_args);
 }
 
@@ -183,6 +184,9 @@ void validate_gathered_prefix_metadata(const HighBwAllGatherParams& args, const 
         TT_FATAL(
             args.gathered_slab_global == 0,
             "high_bw_all_gather gathered_slab_global is only meaningful with gathered_prefix_tensor");
+        TT_FATAL(
+            args.gathered_active_below == 0,
+            "high_bw_all_gather gathered_active_below is only meaningful with gathered_prefix_tensor");
         return;
     }
     TT_FATAL(
@@ -202,6 +206,9 @@ void validate_gathered_prefix_metadata(const HighBwAllGatherParams& args, const 
     TT_FATAL(
         meta.storage_type() == StorageType::DEVICE,
         "high_bw_all_gather gathered_prefix_tensor must be on device (the reader NoC-reads it)");
+    TT_FATAL(
+        meta.device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
     TT_FATAL(
         meta.dtype() == DataType::UINT32,
         "high_bw_all_gather gathered_prefix_tensor must be UINT32, got {}",
@@ -418,6 +425,11 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
     const auto& output_tensor = tensor_args.output_tensor;
     TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
     validate_slot_extent_control_mix(args, tensor_args);
+    // (the program key holds the prefix tensor's shape, not its mesh: a sibling mesh's tensor would hit)
+    TT_FATAL(
+        !tensor_args.has_gathered_prefix_metadata() ||
+            tensor_args.gathered_prefix_tensor->device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
     if (args.input_batch_index.has_value()) {
         TT_FATAL(args.dim != 0, "high_bw_all_gather input_batch_index cannot be used when gathering dim 0");
         TT_FATAL(
@@ -492,6 +504,7 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     uint32_t batch_slot_layer_idx,
     const std::optional<Tensor>& gathered_prefix_tensor,
     uint32_t gathered_slab_global,
+    uint32_t gathered_active_below,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
     uint32_t full_mesh_outer_axis) {
@@ -600,7 +613,8 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
             .gathered_dim_size = gathered_dim_size,
             .batch_slot_num_layers = batch_slot_num_layers,
             .batch_slot_layer_idx = batch_slot_layer_idx,
-            .gathered_slab_global = gathered_slab_global},
+            .gathered_slab_global = gathered_slab_global,
+            .gathered_active_below = gathered_active_below},
         HighBwAllGatherInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
@@ -627,6 +641,7 @@ Tensor high_bw_all_gather(
     uint32_t batch_slot_layer_idx,
     const std::optional<Tensor>& gathered_prefix_tensor,
     uint32_t gathered_slab_global,
+    uint32_t gathered_active_below,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
     uint32_t full_mesh_outer_axis) {
@@ -645,6 +660,7 @@ Tensor high_bw_all_gather(
         batch_slot_layer_idx,
         gathered_prefix_tensor,
         gathered_slab_global,
+        gathered_active_below,
         ready_semaphore,
         data_valid_semaphore,
         full_mesh_outer_axis);

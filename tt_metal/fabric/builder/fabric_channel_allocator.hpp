@@ -36,13 +36,6 @@ public:
     virtual ~FabricChannelAllocator() = default;
 
     /**
-     * Emit compile-time arguments for the fabric router.
-     * Fills the provided vector with uint32_t values representing the allocation configuration.
-     * @param ct_args Vector to be filled with compile-time arguments
-     */
-    virtual void emit_ct_args(std::vector<uint32_t>& ct_args) const = 0;
-
-    /**
      * Get the total available memory size across all regions.
      * @return Total size in bytes
      */

@@ -10,48 +10,40 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
-    int i{0};
-    const auto num_tiles = get_arg_val<uint32_t>(i++);
-    const auto p = get_arg_val<uint32_t>(i++);
-    const bool p_is_negative = get_arg_val<uint32_t>(i++) == 1;
-    const auto recip_p = get_arg_val<uint32_t>(i++);  // 1 / norm_type, as float bits
+    const auto num_tiles = get_arg(args::num_tiles);
+    const auto p = get_arg(args::p);
+    const bool p_is_negative = get_arg(args::p_is_negative) == 1;
+    const auto recip_p = get_arg(args::recip_p);  // 1 / norm_type, as float bits
 
-    static constexpr uint32_t cb_input = 0;  // input(==tmp_pow_sum)
-    DataflowBuffer dfb_input_obj(cb_input);
-    static constexpr uint32_t cb_decimal = 1;
-    DataflowBuffer dfb_decimal_obj(cb_decimal);
+    DataflowBuffer dfb_input_obj(dfb::input);  // input(==tmp_pow_sum)
+    DataflowBuffer dfb_decimal_obj(dfb::decimal);
 
     // x^p * exp(log(x) * decimal)
-    static constexpr uint32_t cb_y = 16;  // output(==total_norm)
-
-    static constexpr uint32_t cb_x = 24;         // Sum[tmp_pow_sum](==x)
-    static constexpr uint32_t cb_xpow = 25;      // x^p
-    static constexpr uint32_t cb_logx = 26;      // log(x)
-    static constexpr uint32_t cb_exp_lxmd = 27;  // exp(log(x) * decimal)
-    DataflowBuffer dfb_y_obj(cb_y);
-    DataflowBuffer dfb_x_obj(cb_x);
-    DataflowBuffer dfb_xpow_obj(cb_xpow);
-    DataflowBuffer dfb_logx_obj(cb_logx);
-    DataflowBuffer dfb_exp_lxmd_obj(cb_exp_lxmd);
+    DataflowBuffer dfb_y_obj(dfb::y);                // output(==total_norm)
+    DataflowBuffer dfb_x_obj(dfb::x);                // Sum[tmp_pow_sum](==x)
+    DataflowBuffer dfb_xpow_obj(dfb::xpow);          // x^p
+    DataflowBuffer dfb_logx_obj(dfb::logx);          // log(x)
+    DataflowBuffer dfb_exp_lxmd_obj(dfb::exp_lxmd);  // exp(log(x) * decimal)
 
     constexpr uint32_t onetile = 1;
 
 #if defined FP32_DEST_ACC_EN
-    // With fp32 dest the packer adds the partial sums onto cb_x in L1 in fp32, and the SFPU takes x^(1/p) in fp32.
+    // With fp32 dest the packer adds the partial sums onto dfb::x in L1 in fp32, and the SFPU takes x^(1/p) in fp32.
     // The FPU add and the root through exp(log(x) * decimal) read their operands through 19-bit source registers.
     // With bf16 dest both stay as they were: they lose less than the packer's bf16 accumulation and bf16 SFPU power.
-    compute_kernel_hw_startup(cb_input, cb_x);
+    compute_kernel_hw_startup(dfb::input, dfb::x);
 
-    // Compute cb_x. The first tile seeds it.
+    // Compute dfb::x. The first tile seeds it.
     ckl::eltwise_chain(
         ckl::IterationShape::tiles(num_tiles),
-        ckl::CopyTile<ckl::input(cb_input)>{dfb_input_obj},
+        ckl::CopyTile<ckl::input(dfb::input)>{dfb_input_obj},
         ckl::PackTile<ckl::output(
-            cb_x,
+            dfb::x,
             ckl::ReservePolicy::OneUpfront,
             ckl::PushPolicy::OneAtEnd,
             ckl::DataFormatReconfig::Enabled,
@@ -64,7 +56,7 @@ void kernel_main() {
     // gives a norm of 0, as in torch, and a NaN sum an infinite norm.
     ckl::eltwise_chain(
         ckl::IterationShape::one_tile(),
-        ckl::CopyTile<ckl::input(cb_x)>{dfb_x_obj},
+        ckl::CopyTile<ckl::input(dfb::x)>{dfb_x_obj},
         ckl::CopyDest<ckl::Dst::D0, ckl::Dst::D1, DataFormat::Float32>{},
         ckl::Power<ckl::Dst::D0>{recip_p},
         ckl::runtime_if(
@@ -77,26 +69,30 @@ void kernel_main() {
             ckl::CopyDest<ckl::Dst::D2, ckl::Dst::D1, DataFormat::Float32>{})
             .otherwise(ckl::Isfinite<ckl::Dst::D1>{}),
         ckl::MaskPosInf<ckl::Dst::D0>{},
-        ckl::PackTile<ckl::output(cb_y)>{dfb_y_obj});
+        ckl::PackTile<ckl::output(dfb::y)>{dfb_y_obj});
+
+    // The reader fills decimal for both paths; this one does not use it.
+    dfb_decimal_obj.wait_front(onetile);
 #else
     if (num_tiles > 1) {
-        compute_kernel_hw_startup(cb_input, cb_x, cb_y);
+        compute_kernel_hw_startup(dfb::input, dfb::x, dfb::y);
     } else {
-        compute_kernel_hw_startup(cb_logx, cb_decimal, cb_y);
+        compute_kernel_hw_startup(dfb::logx, dfb::decimal, dfb::y);
     }
 
     dfb_decimal_obj.wait_front(onetile);  // comes from the reader
 
-    // Compute cb_x
+    // Compute dfb::x
     for (uint32_t tile_idx = 0; tile_idx < num_tiles; tile_idx++) {
         if (tile_idx == 0) {
-            copy_tile_to_dfb<cb_input, cb_x>(dfb_input_obj, dfb_x_obj);
+            copy_tile_to_dfb<dfb::input, dfb::x>(dfb_input_obj, dfb_x_obj);
         } else {
-            add_tiles_to_dfb<cb_input, cb_x, cb_x>(dfb_input_obj, dfb_x_obj, dfb_x_obj);
+            add_tiles_to_dfb<dfb::input, dfb::x, dfb::x>(dfb_input_obj, dfb_x_obj, dfb_x_obj);
         }
     }
     // x^p
-    power_tile_to_dfb<cb_x, cb_xpow, cb_logx, cb_decimal, cb_exp_lxmd, cb_y>(
+    power_tile_to_dfb<dfb::x, dfb::xpow, dfb::logx, dfb::decimal, dfb::exp_lxmd, dfb::y>(
         dfb_x_obj, dfb_xpow_obj, dfb_logx_obj, dfb_decimal_obj, dfb_exp_lxmd_obj, dfb_y_obj, p, p_is_negative);
 #endif
+    dfb_decimal_obj.pop_front(onetile);
 }

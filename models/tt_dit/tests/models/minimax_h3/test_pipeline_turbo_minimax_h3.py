@@ -5,6 +5,9 @@
 
 Env: MINIMAX_H3_TURBO_LORA_PATH (required), MINIMAX_H3_TURBO_KEYFRAME (fl2va), MINIMAX_H3_TURBO_TASK
 (fl2va|t2va|ref2va), MINIMAX_H3_TURBO_POINT (768p|544p|hyperflow), MINIMAX_H3_TURBO_NFE (4|8).
+MINIMAX_H3_SOL_ATTN=1 runs the DiT attention with Sol-Attn on the eager bucketed path (`MiniMaxH3SolConfig.from_env`).
+MINIMAX_H3_TURBO_BUCKET_LADDER (comma-separated rungs) replaces the preset ladder on the bucketed path: every rung pins
+its own buffers, and the full Wormhole 4x8 t2va ladder leaves no DRAM for the video decode.
 
 Scale is ``__metadata__["alpha"] / rank`` (0.0625 for Turbo), resolved by the loader; 1.0 would be 16x too
 strong yet still produce video. 768p was distilled at video shift 6, 544p and HyperFlow at 12 (audio 3).
@@ -24,6 +27,7 @@ from PIL import Image
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import (
@@ -142,6 +146,12 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
         ladder = {"bucket_denoise": False, "trace_audio": False}
     else:
         ladder = {}
+    sol_config = MiniMaxH3SolConfig.from_env()
+    if sol_config is not None:
+        # Sol-Attn's pre-pass bakes the request length into host constants: eager bucketed path only.
+        ladder.update(dynamic_length=False, trace_denoise=False)
+    if os.environ.get("MINIMAX_H3_TURBO_BUCKET_LADDER"):
+        ladder["bucket_ladder"] = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))
 
     pipeline = PIPELINE.create_pipeline(
         mesh_device=mesh_device,
@@ -153,6 +163,7 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
         lora_path=lora_path,
         video_shift=VIDEO_SHIFT,
         audio_shift=AUDIO_SHIFT,
+        sol_config=sol_config,
         **ladder,
     )
     conditioning = {"references": references} if is_ref2va else {"image": keyframe}
@@ -218,7 +229,8 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
 
     if is_host():
         artifacts = artifact_dir("h3_turbo_artifacts")
-        mp4 = artifacts / f"{TASK}_turbo_{WIDTH}x{HEIGHT}_{duration_s}s_{NUM_FORWARDS}fwd.mp4"
+        sol_tag = f"_sol_tau{sol_config.tau:g}" if sol_config is not None else ""
+        mp4 = artifacts / f"{TASK}_turbo_{WIDTH}x{HEIGHT}_{duration_s}s_{NUM_FORWARDS}fwd{sol_tag}.mp4"
         export_video_audio_yuv(
             output.video,
             str(mp4),

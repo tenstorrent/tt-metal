@@ -121,12 +121,17 @@ ttnn::Tensor permute_impl(
     bool cnwh = N == 1 && C == 0 && H == 3 && W == 2;
     bool bfloat8_supported = wh || cn || cnwh;
     // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
+    // A sharded permute that keeps dim 0 runs as transposes, and ttnn::transpose does its own block-float conversion:
+    // only its WH and CN kernels take block-float tiles, and HC converts to bfloat16 and back around the transpose.
+    // So the conversion still happens for such a permute, just inside transpose, not here.
+    const bool sharded_transpose_chain = a.is_sharded() && N == 0;
     const DataType input_dtype = formatted_input_tensor.dtype();
-    bool typecast =
-        (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
-        !a.is_sharded();
-    formatted_input_tensor =
-        typecast ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16) : formatted_input_tensor;
+    bool typecast = (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
+                    !sharded_transpose_chain;
+    // A sharded input stages its bfloat16 detour in DRAM, so the bfloat16 copies don't take L1 next to the input.
+    const bool stage_in_dram = typecast && a.is_sharded();
+    formatted_input_tensor = typecast && !stage_in_dram ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16)
+                                                        : formatted_input_tensor;
 
     auto output = formatted_input_tensor;
     auto transpose_wh = [&](const ttnn::Tensor& input,
@@ -166,6 +171,17 @@ ttnn::Tensor permute_impl(
                 input_memory_config.created_with_nd_shard_spec()
                     ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
                     : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()));
+            if (stage_in_dram) {
+                // typecast can't change the memory layout, so the moves to and from DRAM are explicit. The conversion
+                // back runs on the interleaved tensor, whose padding fill has no single-slice limit.
+                const auto target_config =
+                    PermuteDeviceOperation::compute_output_specs({dims, effective_config, pad_value}, {a, std::nullopt})
+                        .memory_config();
+                const auto dram = ttnn::DRAM_MEMORY_CONFIG;
+                auto as_bf16 = ttnn::typecast(ttnn::to_memory_config(a, dram, std::nullopt), DataType::BFLOAT16);
+                auto permuted = ttnn::prim::permute(as_bf16, dims, dram, std::nullopt, pad_value);
+                return ttnn::to_memory_config(ttnn::typecast(permuted, input_dtype), target_config, std::nullopt);
+            }
             output = ttnn::prim::permute(formatted_input_tensor, dims, effective_config, std::nullopt, pad_value);
         }
     } else {
@@ -182,7 +198,7 @@ ttnn::Tensor permute_impl(
         }
     }
     // Convert back to original dtype if typecast was performed.
-    output = typecast ? ttnn::typecast(output, input_dtype) : output;
+    output = typecast && !stage_in_dram ? ttnn::typecast(output, input_dtype) : output;
     return output;
 }
 

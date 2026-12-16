@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <hostdevcommon/fabric_common.h>
 #include <tt_stl/small_vector.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
@@ -35,14 +36,10 @@ struct CreditTransportPlan {
 };
 
 struct StreamRegAssignments {
-    // An ethernet core has 32 NOC overlay stream registers. That is a hardware limit rather than a
-    // convention -- ETH_NOC_NUM_STREAMS in noc_overlay_parameters.h, and 32 on Wormhole, Blackhole,
-    // and Quasar alike, while Tensix cores get 64. Mirrored here because that header is
-    // architecture-private and not visible to host code.
-    //
-    // Ids 0-29 are computed by the requirement-driven assignment below (group definitions plus name
-    // patterns), so the only register constants that survive are the pinned region {30, 31}.
-    static constexpr uint32_t num_eth_stream_registers = 32;
+    // An Ethernet core's stream registers. Ids 0-29 are computed by the requirement-driven assignment below
+    // (group definitions plus name patterns), so the only register constants that survive are the pinned region
+    // {30, 31}.
+    static constexpr uint32_t num_eth_stream_registers = tt::tt_fabric::num_eth_stream_registers;
 
     // The pinned inc-on-write ids, deliberately multiplexed among mutually exclusive consumers.
     struct IncrementOnWrite {
@@ -68,15 +65,6 @@ struct StreamRegAssignments {
     };
 };
 
-// The declared name-set extents: how many names of each pattern the router kernel declares
-// unconditionally (fabric_erisc_router_ct_args.hpp). These extents are ABI and cannot be verified
-// host-side -- they must move with the kernel header, and num_stream_register_names is only as
-// good as this mirror. Keep the two sides in step; the kernel header names this file as its
-// counterpart.
-constexpr uint32_t num_receiver_pkts_sent_names = 3;            // TO_RECEIVER_{0,1,2}_PKTS_SENT_ID
-constexpr uint32_t num_pkts_acked_names = 5;                    // TO_SENDER_{0..4}_PKTS_ACKED_ID
-constexpr uint32_t num_pkts_completed_names = 9;                // TO_SENDER_{0..8}_PKTS_COMPLETED_ID
-constexpr uint32_t num_downstream_free_slots_names_per_vc = 4;  // VC{0,1}_..._EDGE_{1..4}
 // Sender free slots: the fabric's sender channel ceiling (builder_config::get_max_sender_channel_count).
 
 // The total declared set size where VC2 doesn't forward: receivers + acked + completed + both VCs' downstream + sender

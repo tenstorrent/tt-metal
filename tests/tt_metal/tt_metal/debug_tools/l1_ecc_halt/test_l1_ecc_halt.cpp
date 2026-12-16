@@ -7,15 +7,18 @@
 //    write. These cover the host side: Finish and EventSynchronize report the halt, and the message names the cause.
 // 2. Real ECC errors: a NoC read or a load past the end of L1 raises real SBEs and DBEs from the unpopulated rows.
 //    Every DBE must interrupt, and the handler must return without halting.
-// 3. Real interrupt: the watchdog's software interrupt raises IRQ 3, and the real handler halts the core. Reopening
-//    the device must then release the BRISC from the handler.
+// 3. Real interrupt: the watchdog's software interrupt raises IRQ 3, and the real handler halts the core and announces
+//    the halt to ARC's PMM. Reopening the device must then release the BRISC from the handler.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,8 +28,14 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-logger/tt-logger.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include "device_event_test_utils.hpp"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "impl/context/metal_context.hpp"
 #include <internal/l1_ecc_halt.hpp>
@@ -45,8 +54,11 @@ constexpr const char* hang_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l
 constexpr const char* overread_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_overread.cpp";
 constexpr const char* mret_btb_alias_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_mret_btb_alias.cpp";
 constexpr const char* sbe_then_dbe_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_sbe_then_dbe.cpp";
+constexpr const char* shared_noc_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_halt_shared_noc.cpp";
 const CoreCoord test_core{0, 0};
 constexpr auto report_deadline = std::chrono::seconds(30);
+// Within the 10 s a wait stalls before it reads the halt records without an event.
+constexpr auto event_report_deadline = std::chrono::seconds(5);
 
 }  // namespace
 
@@ -64,13 +76,14 @@ protected:
             tt_cxy_pair(devices_[0]->get_device_ids()[0], devices_[0]->worker_core_from_logical_core(test_core));
     }
 
-    distributed::MeshWorkload single_core_workload(const char* kernel_path, const std::vector<uint32_t>& runtime_args) {
+    distributed::MeshWorkload single_core_workload(
+        const char* kernel_path,
+        const std::vector<uint32_t>& runtime_args,
+        DataMovementProcessor processor = DataMovementProcessor::RISCV_0) {
         Program program = CreateProgram(*devices_[0]);
-        KernelHandle kernel = CreateKernel(
-            program,
-            kernel_path,
-            test_core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        const NOC noc = processor == DataMovementProcessor::RISCV_0 ? NOC::RISCV_0_default : NOC::RISCV_1_default;
+        KernelHandle kernel =
+            CreateKernel(program, kernel_path, test_core, DataMovementConfig{.processor = processor, .noc = noc});
         SetRuntimeArgs(program, kernel, test_core, runtime_args);
         distributed::MeshWorkload workload;
         auto zero = distributed::MeshCoordinate(0, 0);
@@ -89,7 +102,7 @@ protected:
     void expect_check_reports(const std::string& text) {
         get_shared_devices().needs_recovery = true;
         EXPECT_THAT(
-            [&] { internal::L1EccHaltWatch(devices_[0].get()).check_now(); },
+            [&] { internal::DeviceErrorWatch(devices_[0].get()).check_now(); },
             ThrowsMessage<std::runtime_error>(HasSubstr(text)));
     }
 
@@ -112,10 +125,10 @@ TEST_F(L1EccHaltTest, EmulatedHaltIsReported) {
     // The record survives until the next firmware init, so it can be written before the launch.
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
     auto workload = single_core_workload(hang_kernel, {0});
-    auto& cq = devices_[0]->mesh_command_queue();
+    auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
     expect_halt_reported_by([&] { distributed::Finish(cq); });
-    EXPECT_TRUE(MetalContext::instance().l1_ecc_halt_detected());
+    EXPECT_TRUE(MetalContext::instance().device_error_detected());
     // A retry after the caught error must not return as if the work had completed.
     EXPECT_THROW(distributed::Finish(cq), std::runtime_error);
 }
@@ -127,7 +140,7 @@ TEST_F(L1EccHaltTest, HaltMessageNamesTheCause) {
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
     expect_check_reports("bank 5 row 10 (L1 0x1450)");
 
-    MetalContext::instance().set_l1_ecc_halt_detected(false);
+    MetalContext::instance().clear_device_error();
     record_.view().last_l1_error_banks_0_15() = 0x8000000A;  // valid [31], row 10
     record_.view().last_l1_error_banks_16_31() = 0x10000;    // bank 20 [16]
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
@@ -141,7 +154,7 @@ TEST_F(L1EccHaltTest, EventSynchronizeReportsHalt) {
     record_.view().reason() = L1_ECC_HALT_REASON_UNEXPECTED;
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
     auto workload = single_core_workload(hang_kernel, {0});
-    auto& cq = devices_[0]->mesh_command_queue();
+    auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
     auto event = cq.enqueue_record_event_to_host();
     expect_halt_reported_by([&] { distributed::EventSynchronize(event); });
@@ -170,8 +183,8 @@ TEST_F(L1EccHaltTest, UnpopulatedRowErrorsAreIgnored) {
     EXPECT_EQ(int_no, 0u) << "BRISC interrupt left latched";
     // The DBEs raised IRQ 3, and only the handler's clear drops it.
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised: the handler did not run";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 // After a power cycle, most cores log a false error at another word's address, a populated row, unless firmware flushes
@@ -257,8 +270,8 @@ TEST_F(L1EccHaltTest, MretWithAliasedBranchReturns) {
     ctx.get_cluster().read_reg(&irq3, test_target_, hal.get_tensix_debug_reg_addr(TensixDebugReg::PIC_HW_INT_3));
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler";
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 // A DBE in the word of the last logged SBE must interrupt (#63755). False errors from the unpopulated rows change type
@@ -292,7 +305,7 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
     distributed::MeshWorkload workload;
     auto zero = distributed::MeshCoordinate(0, 0);
     workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
-    auto& cq = devices_[0]->mesh_command_queue();
+    auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
     std::vector<uint32_t> result(2, 0);
@@ -309,16 +322,43 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
     EXPECT_EQ(result[0], wanted) << "at most " << result[0] << " of " << wanted
                                  << " DBEs in a row in the word of a logged SBE interrupted in " << result[1]
                                  << " loads";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     auto& ctx = MetalContext::instance();
+    const tt_cxy_pair arc(test_target_.chip, arc_noc_x, arc_noc_y);
+    // The handler's message, and so its mailbox word, carry the core's NOC0 coordinates.
+    const auto noc0 =
+        ctx.get_cluster()
+            .get_soc_desc(test_target_.chip)
+            .translate_coord_to(
+                tt_xy_pair(test_target_.x, test_target_.y), tt::CoordSystem::TRANSLATED, tt::CoordSystem::NOC0);
+    const uint32_t x = noc0.x;
+    const uint32_t y = noc0.y;
+    // The core's PMM mailbox word keeps the last message until an ARC reset, across processes. Clearing it first
+    // means a match below comes from this run.
+    const uint32_t pmm_clear = arc_pmm_clear_message(x, y);
+    ctx.get_cluster().write_reg(&pmm_clear, arc, arc_pmm_message_addr);
+
+    const auto chip = static_cast<ChipId>(test_target_.chip);
+    // Created before the halt.
+    const std::unique_ptr<tt::umd::DeviceEventReader> events = create_firmware_event_reader(chip);
+    // Without NOC translation the halt handler does not send.
+    const bool noc_translation = ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(chip);
+    const bool arc_handles = arc_handles_pmm(chip);
+    const bool host_gets_events = arc_handles && events != nullptr;
+
     auto workload = single_core_workload(hang_kernel, {1});  // raises IRQ 3
-    auto& cq = devices_[0]->mesh_command_queue();
+    auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
+    const auto halt_start = std::chrono::steady_clock::now();
     expect_halt_reported_by([&] { distributed::Finish(cq); });
+    // The runtime's own listener gets the halt event, which ends the wait early.
+    if (host_gets_events) {
+        EXPECT_LT(std::chrono::steady_clock::now() - halt_start, event_report_deadline);
+    }
 
     // Firmware never clears the watchdog interrupt, so the test does, first: left raised, it would halt the core again
     // as soon as the next firmware init arms IRQ 3.
@@ -334,6 +374,82 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     EXPECT_EQ(record_.view().reason(), L1_ECC_HALT_REASON_UNEXPECTED);
     // The handler selects other views before it halts, so only the interrupt enables are checked.
     EXPECT_EQ(record_.view().ecc_ctrl() & ~ECC_CTRL_VIEW_MASK, l1_ecc_ctrl_irq_enables);
+    EXPECT_EQ(record_.view().type(), DEVICE_EVENT_L1_ECC_HALT);
+
+    // BRISC announced the record to ARC through the PMM. ARC firmware that handles the message clears the mailbox word
+    // and then the record's magic, after it publishes the event the wait above may already have seen; without such
+    // firmware, both keep what BRISC wrote.
+    uint32_t pmm_word = 0;
+    uint32_t magic = 0;
+    const auto read_pmm_state = [&] {
+        ctx.get_cluster().read_reg(&pmm_word, arc, arc_pmm_mailbox_addr + sizeof(uint32_t) * (arc_pmm_grid_x * y + x));
+        ctx.get_cluster().read_core(record_.data(), record_.size(), test_target_, halt_record_addr());
+        magic = record_.view().magic();
+    };
+    read_pmm_state();
+    const auto ack_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (arc_handles && (pmm_word != 0 || magic != 0) && std::chrono::steady_clock::now() < ack_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        read_pmm_state();
+    }
+    const uint32_t pmm_sent =
+        arc_pmm_record_message(x, y, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
+    log_info(
+        tt::LogTest,
+        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: NOC translation {}, ARC firmware {} PMM "
+        "messages, the host {} its events",
+        x,
+        y,
+        pmm_word,
+        magic,
+        noc_translation ? "on" : "off",
+        arc_handles ? "handles" : "does not handle",
+        events != nullptr ? "reads" : "does not read");
+    if (!noc_translation) {
+        EXPECT_EQ(pmm_word, 0u) << "the halt handler sent a message without NOC translation";
+        EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
+    } else if (!arc_handles) {
+        EXPECT_EQ(pmm_word, pmm_sent) << "the halt message did not land";
+        EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
+    } else {
+        // ARC clears the mailbox word even when it rejects the record, and the magic only when it takes it.
+        EXPECT_EQ(pmm_word, 0u) << "ARC did not clear the mailbox word";
+        EXPECT_EQ(magic, 0u) << "ARC did not take the record";
+    }
+    if (host_gets_events) {
+        // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
+        const uint16_t source = device_event_source_tile(test_target_.x, test_target_.y);
+        bool found = false;
+        // Other events on the chip can arrive first, so read until this core's arrives.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!found && std::chrono::steady_clock::now() < deadline) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            for (const tt::umd::DeviceEvent& e : events->read_for(16, left).events) {
+                if (e.source != source) {
+                    continue;
+                }
+                found = true;
+                EXPECT_EQ(e.type, DEVICE_EVENT_L1_ECC_HALT);
+                EXPECT_EQ(e.cause, L1_ECC_HALT_REASON_UNEXPECTED);
+                EXPECT_EQ(e.data[0], record_.view().ecc_ctrl());
+                EXPECT_EQ(e.data[1], record_.view().l1_counts());
+                EXPECT_EQ(e.data[2], record_.view().last_l1_error_banks_0_15());
+                log_info(
+                    tt::LogTest,
+                    "Event seq {} source 0x{:x} type 0x{:x} cause 0x{:x} data 0x{:x} 0x{:x} 0x{:x}",
+                    e.seq,
+                    e.source,
+                    e.type,
+                    e.cause,
+                    e.data[0],
+                    e.data[1],
+                    e.data[2]);
+                break;
+            }
+        }
+        EXPECT_TRUE(found) << "no device event from translated (" << test_target_.x << ", " << test_target_.y << ")";
+    }
 
     // Reopening must release the BRISC from its handler without a chip reset.
     destroy_shared_devices();
@@ -344,5 +460,102 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler after reopening";
     const uint32_t l1 = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
     auto copy = single_core_workload(overread_kernel, {l1, l1 + 64, 64});
+    this->RunProgram(devices_[0], copy);
+}
+
+// With both kernels on one NOC (SHARED_DISJOINT_TRAFFIC), NCRISC writes through the command buffer the halt handler's
+// PMM message uses. The handler must stop NCRISC first: left running, NCRISC could change the message, and its
+// stateful writes would follow the message's coordinate to ARC.
+TEST_F(L1EccHaltTest, HaltStopsNcriscSharingTheNoc) {
+    auto& ctx = MetalContext::instance();
+    const auto chip = static_cast<ChipId>(test_target_.chip);
+    const std::unique_ptr<tt::umd::DeviceEventReader> events = create_firmware_event_reader(chip);
+    const bool host_gets_events = arc_handles_pmm(chip) && events != nullptr;
+
+    constexpr uint32_t min_ncrisc_writes = 1000;
+    const uint32_t l1 = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const CoreCoord dst_virtual = devices_[0]->worker_core_from_logical_core(CoreCoord{1, 0});
+    const tt_cxy_pair dst_target(test_target_.chip, dst_virtual);
+    // Words 0 and 4: NCRISC's count and the count of its last issued write (l1_ecc_halt_shared_noc.cpp).
+    std::array<uint32_t, 8> count{};
+    ctx.get_cluster().write_core(count.data(), sizeof(count), test_target_, l1);
+    ctx.get_cluster().write_core(count.data(), sizeof(count), dst_target, l1);
+
+    const auto shared_noc0 = [](DataMovementProcessor processor) {
+        return DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = processor,
+                    .noc = NOC::NOC_0,
+                    .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+                    .dedicated_noc_sharing = DedicatedNocSharing::SHARED_DISJOINT_TRAFFIC,
+                },
+        };
+    };
+    const KernelSpecName brisc_name{"brisc_halt"};
+    const KernelSpecName ncrisc_name{"ncrisc_writer"};
+    ProgramSpec spec{
+        .name = "l1_ecc_halt_shared_noc",
+        .kernels =
+            {KernelSpec{
+                 .unique_id = brisc_name,
+                 .source = shared_noc_kernel,
+                 .compile_time_args = {{"count_addr", l1}, {"min_writes", min_ncrisc_writes}},
+                 .hw_config = shared_noc0(DataMovementProcessor::RISCV_0),
+             },
+             KernelSpec{
+                 .unique_id = ncrisc_name,
+                 .source = shared_noc_kernel,
+                 .compile_time_args =
+                     {{"count_addr", l1},
+                      {"dst_x", static_cast<uint32_t>(dst_virtual.x)},
+                      {"dst_y", static_cast<uint32_t>(dst_virtual.y)},
+                      {"dst_addr", l1}},
+                 .hw_config = shared_noc0(DataMovementProcessor::RISCV_1),
+             }},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {brisc_name, ncrisc_name},
+            .target_nodes = NodeCoord{test_core},
+        }},
+    };
+    distributed::MeshWorkload workload;
+    auto zero = distributed::MeshCoordinate(0, 0);
+    workload.add_program(distributed::MeshCoordinateRange(zero, zero), Program(*devices_[0], spec));
+    auto& cq = devices_[0]->mesh_command_queue(0);
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    const auto halt_start = std::chrono::steady_clock::now();
+    expect_halt_reported_by([&] { distributed::Finish(cq); });
+    // A lost message leaves the wait to the halt-record scan.
+    if (host_gets_events) {
+        EXPECT_LT(std::chrono::steady_clock::now() - halt_start, event_report_deadline);
+    }
+
+    // NCRISC is stopped: neither its count nor the copy on the destination core changes any more.
+    std::array<uint32_t, 4> dst{};
+    ctx.get_cluster().read_core(count.data(), sizeof(count), test_target_, l1);
+    ctx.get_cluster().read_core(dst.data(), sizeof(dst), dst_target, l1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::array<uint32_t, 8> count_later{};
+    std::array<uint32_t, 4> dst_later{};
+    ctx.get_cluster().read_core(count_later.data(), sizeof(count_later), test_target_, l1);
+    ctx.get_cluster().read_core(dst_later.data(), sizeof(dst_later), dst_target, l1);
+    log_info(
+        tt::LogTest, "NCRISC count {}, last issued write {}, the destination holds {}", count[0], count[4], dst[0]);
+    EXPECT_GE(count[0], min_ncrisc_writes);
+    EXPECT_EQ(count_later[0], count[0]) << "NCRISC still running after the halt";
+    EXPECT_EQ(dst_later[0], dst[0]) << "NCRISC still writing after the halt";
+    // Every write NCRISC issued has landed by now, so a destination behind the last one means a write went elsewhere.
+    // The destination can be one ahead: NCRISC stopped between issuing a write and recording it.
+    EXPECT_GE(dst[0], count[4]) << "a write NCRISC issued did not reach its destination";
+    EXPECT_LE(dst[0], count[0]);
+
+    // Reopening must start NCRISC again.
+    const uint32_t wdt_cntl = 0;
+    ctx.get_cluster().write_reg(&wdt_cntl, test_target_, ctx.hal().get_tensix_debug_reg_addr(TensixDebugReg::WDT_CNTL));
+    destroy_shared_devices();
+    create_shared_devices(l1_small_size_, trace_region_size_);
+    devices_ = get_shared_devices().devices;
+    auto copy = single_core_workload(overread_kernel, {l1, l1 + 64, 64}, DataMovementProcessor::RISCV_1);
     this->RunProgram(devices_[0], copy);
 }
