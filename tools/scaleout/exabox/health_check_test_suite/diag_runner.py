@@ -21,6 +21,7 @@ Run via run_diag.sh which sets TT_METAL_HOME / PYTHONPATH / LD_LIBRARY_PATH.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import socket
@@ -311,6 +312,23 @@ def _print_eth_summary(report: dict, output: Path, logs_dir: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _stops_its_recording(run: Callable[..., tuple[int, dict]]) -> Callable[..., tuple[int, dict]]:
+    """However the pipeline ends, the recording it started stops: a caller that
+    catches its exception is not left polling and leasing."""
+
+    @functools.wraps(run)
+    def wrapper(*args, **kwargs) -> tuple[int, dict]:
+        before = telemetry_record.active()
+        try:
+            return run(*args, **kwargs)
+        finally:
+            if telemetry_record.active() is not before:
+                telemetry_record.stop()
+
+    return wrapper
+
+
+@_stops_its_recording
 def run_diag(
     tier: str,
     *,

@@ -237,6 +237,17 @@ class BuildTest(unittest.TestCase):
         self.assertEqual((t["min"], t["max"]), (42.25, 45.0))
         self.assertTrue((self.root / "phases" / "02_tests" / "summary.json").is_file())
 
+    def test_a_phase_the_run_never_ended_lasts_to_the_end_of_the_capture(self) -> None:
+        # Killed during the tests phase: neither it nor the recording has an end marker.
+        markers = telemetry_files.read_markers(self.root / "markers.jsonl")
+        kept = [m for m in markers if not (m["edge"] == "end" and m["name"] in ("tests", "recording"))]
+        (self.root / "markers.jsonl").write_text("".join(json.dumps(m) + "\n" for m in kept))
+        telemetry_files.build(self.root)
+        summary = json.loads((self.root / "phases" / "02_tests" / "summary.json").read_text())
+        # fast's last poll arrives at T+5905, after 24 temperature changes since the phase began.
+        self.assertEqual((summary["status"], summary["end_ms"]), ("", T + 5905))
+        self.assertEqual(summary["sources"]["fast"]["tt_asic_temperature_celsius"]["changes"], 24)
+
     def test_manifest_and_readme_describe_the_files(self) -> None:
         manifest = json.loads((self.root / "MANIFEST.json").read_text())
         paths = {f["path"]: f for f in manifest["files"]}
@@ -294,6 +305,18 @@ class BuildTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(telemetry_files.main([str(self.root)]), 0)
         self.assertEqual(json.loads(out.getvalue())["changes"], self.manifest["changes"])
+
+
+class PhaseSpanTest(unittest.TestCase):
+    def test_a_phase_without_an_end_ends_where_the_next_one_starts(self) -> None:
+        spans = telemetry_files.phase_spans(
+            [
+                marker(T, "phase", "a", "start"),
+                marker(T + 10, "phase", "b", "start"),
+                marker(T + 20, "phase", "b", "end", status="PASS"),
+            ]
+        )
+        self.assertEqual([(s.name, s.end_ms, s.status) for s in spans], [("a", T + 10, ""), ("b", T + 20, "PASS")])
 
 
 if __name__ == "__main__":

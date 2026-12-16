@@ -212,6 +212,25 @@ class PollTest(_Recording):
             self.assertLess(time.monotonic() - t0, 2.0)
         self.assertFalse(summary["sources"]["fast"]["still_running"])
 
+    def test_a_second_recording_in_the_same_directory_replaces_the_first(self) -> None:
+        with FakeProm(lambda n: body(1000 + 50 * n)) as fake:
+            self.start(fake.port, name="first")
+            self.assertTrue(wait_for(lambda: fake.requests >= 2))
+            telemetry_record.stop()
+            telemetry_files.build(self.out)
+            (self.out / "lease.jsonl").write_text("{}\n")
+            seen = fake.requests
+            self.start(fake.port, name="second")
+            self.assertTrue(wait_for(lambda: fake.requests >= seen + 2))
+            telemetry_record.stop()
+
+        self.assertEqual([p.name for p in (self.out / "raw").iterdir()], ["second.prom.jsonl.gz"])
+        markers = [json.loads(line) for line in (self.out / "markers.jsonl").read_text().splitlines()]
+        self.assertEqual([(m["name"], m["edge"]) for m in markers], [("recording", "start"), ("recording", "end")])
+        self.assertEqual(list(json.loads((self.out / "recording.json").read_text())["sources"]), ["second"])
+        for stale in ("lease.jsonl", "MANIFEST.json", "changes.csv.gz"):
+            self.assertFalse((self.out / stale).exists(), stale)
+
 
 class MarkerTest(_Recording):
     def test_markers_carry_the_phase_they_fall_in(self) -> None:
@@ -320,6 +339,23 @@ class RunDiagTest(_Recording):
         self.assertTrue((self.out / "recording.json").is_file())
         # Only the recording is kept; the files to read are built on demand.
         self.assertFalse((self.out / "changes.csv.gz").exists())
+
+    def test_a_run_that_raises_still_stops_its_recording(self) -> None:
+        begin = diag_runner._begin
+
+        def interrupted(name: str) -> float:
+            if name == "tests":
+                raise KeyboardInterrupt
+            return begin(name)
+
+        with FakeRate() as fake, mock.patch.object(diag_runner, "_begin", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_diag(record_telemetry=True, telemetry_sources=[f"fast=127.0.0.1:{fake.port}"])
+            self.assertIsNone(telemetry_record.active())
+            self.assertEqual(fake.leases, {})
+        markers = [json.loads(line) for line in (self.out / "markers.jsonl").read_text().splitlines()]
+        self.assertEqual([markers[-1][k] for k in ("kind", "name", "edge")], ["run", "recording", "end"])
+        self.assertTrue((self.out / "recording.json").is_file())
 
     def test_a_programmatic_run_records_only_when_asked(self) -> None:
         _rc, report = self.run_diag()

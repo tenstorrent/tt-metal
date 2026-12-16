@@ -18,6 +18,7 @@ import csv
 import gzip
 import heapq
 import json
+import math
 import re
 import sys
 import time
@@ -97,7 +98,9 @@ and ended between two polls is not seen, only its outcome.
 - `phases/<NN>_<phase>/summary.json`: per source and metric, over that phase:
   how many changes, over how many series, and the minimum, maximum and mean of
   the values seen, the value each series had at the start of the phase
-  included. Rows are placed in a phase by `recv_ms`.
+  included. Rows are placed in a phase by `recv_ms`. A phase the run never
+  ended, as in a run killed during it, lasts until the next phase starts or the
+  capture ends.
 - `lease.jsonl`: every request for the shorter interval and the collector's
   reply.
 - `recording.json`: the recorder's own account: per source, the polls, how
@@ -316,22 +319,27 @@ def read_markers(path: Path) -> list[dict]:
 
 
 def phase_spans(markers: list[dict]) -> list[PhaseSpan]:
-    """The phases, numbered in the order they started."""
+    """The phases, numbered in the order they started. A phase without an end, as in
+    a run killed during it, ends where the next one starts; the last such phase is
+    left open (``end_ms`` infinite) for ``build`` to end with the capture."""
     spans: dict[str, PhaseSpan] = {}
-    last = max((m.get("t_ms", 0.0) for m in markers), default=0.0)
     for m in markers:
         if m.get("kind") != "phase":
             continue
         name = m.get("name", "")
         if m.get("edge") == "start" and name not in spans:
-            spans[name] = PhaseSpan(len(spans) + 1, name, m["t_ms"], last)
+            spans[name] = PhaseSpan(len(spans) + 1, name, m["t_ms"], math.inf)
         elif m.get("edge") == "end" and name in spans:
             spans[name].end_ms = m["t_ms"]
             spans[name].status = m.get("status", "")
     for m in markers:
         if m.get("kind") in ("reset", "test", "snapshot") and m.get("phase") in spans:
             spans[m["phase"]].markers.append({k: m[k] for k in ("kind", "name", "edge", "t_ms") if k in m})
-    return sorted(spans.values(), key=lambda s: s.number)
+    ordered = sorted(spans.values(), key=lambda s: s.number)
+    for span, following in zip(ordered, ordered[1:]):
+        if span.end_ms == math.inf:
+            span.end_ms = following.start_ms
+    return ordered
 
 
 class _PhaseStats:
@@ -560,6 +568,13 @@ def build(out_dir: Path) -> dict:
         changes.close()
         by_metric.close()
         by_chip.close()
+    capture_end = max(
+        [m.get("t_ms", 0.0) for m in markers] + [t.message_times[-1] for t in tracks.values() if t.message_times],
+        default=0.0,
+    )
+    for span in spans:
+        if span.end_ms == math.inf:
+            span.end_ms = capture_end
 
     for summary in stats.summaries():
         d = out_dir / "phases" / f"{summary['number']:02d}_{_SAFE_NAME_RE.sub('_', summary['phase'])}"
