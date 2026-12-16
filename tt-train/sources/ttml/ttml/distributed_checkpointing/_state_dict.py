@@ -33,7 +33,7 @@ from ttml.fsdp import _ShardedState, fsdp_axis_of
 from ttml.modules.parameter import Parameter
 
 from ._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError, TopologyError
-from ._index import Entry
+from ._index import Entry, alias_map
 from ._layouts import DECLARATIONS, Identity, Segments, Transform, declared_transform
 from ._planner import TensorInfo
 from ._topology import Label, Placement, global_shape, tp_split
@@ -180,8 +180,6 @@ def collect_model_names(model, *, include_buffers: bool = False) -> tuple[tuple[
     ``param_names`` lists ``role == "param"`` FQNs (in ``model.parameters()`` order) and ``name_to_primary`` maps every
     primary name and tied alias (plus buffers when ``include_buffers=True``) to its primary FQN.
     """
-    from ._index import alias_map
-
     raw_params = model.parameters()
     py_names, _ = _python_parameters(model, raw_params)
     param_names = tuple(raw_params)

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol
 
 import ml_dtypes
 import numpy as np
@@ -19,7 +19,6 @@ from ttml.formats import (
     AddOffset,
     FormatSpec,
     GroupLayout,
-    TensorRef,
     Transpose,
     WeightRule,
     validate_positive_int,
@@ -66,23 +65,21 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
     return validated
 
 
-def validate_allow_row_padding(names: Any, *, source: str) -> tuple[str, ...]:
-    """Validate *names* as an iterable of non-empty ``str`` parameter names (rejecting bare ``str``/``bytes``)."""
+def _validate_param_name_collection(names: Any, *, source: str) -> tuple[str, ...]:
+    """Validate *names* as a non-mapping iterable of non-empty ``str`` parameter names."""
+    if isinstance(names, Mapping):
+        raise TypeError(f"{source} must be an iterable of parameter names, not {type(names).__name__}")
     return validate_str_iterable(names, source=source, item_desc="parameter names")
 
 
-def validate_slice_rows(slice_rows: Any, *, source: str) -> dict[str, int]:
-    """Validate *slice_rows* as a mapping of non-empty ``str -> positive int`` (rejecting ``bool`` and ``float``)."""
-    if not isinstance(slice_rows, Mapping):
-        raise TypeError(f"{source} must be a mapping of parameter names to int, got {type(slice_rows).__name__}")
-    validated: dict[str, int] = {}
-    for key, value in slice_rows.items():
-        if not isinstance(key, str):
-            raise TypeError(f"{source} keys must be str, got {type(key).__name__}")
-        if not key:
-            raise ValueError(f"{source} keys must be non-empty strings")
-        validated[key] = validate_positive_int(value, what=f"{source}[{key!r}]")
-    return validated
+def validate_allow_row_padding(names: Any, *, source: str) -> tuple[str, ...]:
+    """Validate *names* as an iterable of non-empty ``str`` parameter names (rejecting bare ``str``/``bytes``/``Mapping``)."""
+    return _validate_param_name_collection(names, source=source)
+
+
+def validate_slice_rows(names: Any, *, source: str) -> tuple[str, ...]:
+    """Validate *names* as an iterable of non-empty ``str`` parameter names to slice to their spec tensor's rows."""
+    return _validate_param_name_collection(names, source=source)
 
 
 @dataclass(frozen=True)
@@ -92,7 +89,7 @@ class HfLoadPlan:
     rules: tuple[WeightRule, ...] | None = None
     aliases: Mapping[str, str] = field(default_factory=dict)
     allow_row_padding: Collection[str] = ()
-    slice_rows: Mapping[str, int] = field(default_factory=dict)
+    slice_rows: Collection[str] = ()
 
     def __post_init__(self) -> None:
         if self.rules is not None:
@@ -108,8 +105,11 @@ class HfLoadPlan:
         object.__setattr__(
             self,
             "slice_rows",
-            MappingProxyType(validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows")),
+            validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows"),
         )
+
+    def __hash__(self) -> int:
+        return hash((self.rules, tuple(sorted(self.aliases.items())), self.allow_row_padding, self.slice_rows))
 
 
 @dataclass(frozen=True)
@@ -128,7 +128,7 @@ class HfSpec(FormatSpec):
     # (embed_key, head_key) for architectures that support weight tying:
     # - when head_key is unmapped (weight-tied model), load() refuses a checkpoint shipping a distinct head_key;
     # - when head_key is mapped (untied model) and only head_key is missing while embed_key is present, load() hints
-    #   to enable weight tying or pass aliases={head_key: embed_key}.
+    #   to enable weight tying or pass aliases={head_key: embed_key} to hf.load().
     tied_embeddings: tuple[str, str] | None = None
     # Called before FSDP reshard with (checkpoint, param_names, spec); ``param_names`` holds ``role == "param"`` names.
     prepare_load: Callable[[HfCheckpoint, AbstractSet[str], HfSpec], HfLoadPlan | None] | None = None
@@ -142,6 +142,11 @@ class HfSpec(FormatSpec):
         if self.canonical_name is not None and not callable(self.canonical_name):
             raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
         object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
+        if isinstance(self.ignored_key_suffixes, Mapping):
+            raise TypeError(
+                f"HfSpec.ignored_key_suffixes must be an iterable of suffix strings, not "
+                f"{type(self.ignored_key_suffixes).__name__}"
+            )
         object.__setattr__(
             self,
             "ignored_key_suffixes",
@@ -167,9 +172,24 @@ class HfSpec(FormatSpec):
                 )
             if not embed_key or not head_key:
                 raise ValueError("HfSpec.tied_embeddings elements must be non-empty strings")
+            if embed_key == head_key:
+                raise ValueError(f"HfSpec.tied_embeddings embed_key and head_key must differ, got {embed_key!r}")
             object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
         if self.prepare_load is not None and not callable(self.prepare_load):
             raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.rules,
+                self.patch_hf_config,
+                self.canonical_name,
+                tuple(sorted(self.aliases.items())),
+                self.ignored_key_suffixes,
+                self.tied_embeddings,
+                self.prepare_load,
+            )
+        )
 
 
 class HfSpecProvider(Protocol):
@@ -362,16 +382,17 @@ def resolve_rule_primaries(
     rules: Sequence[WeightRule],
     name_to_primary: Mapping[str, str],
     *,
-    missing_msg: str,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
 ) -> dict[str, str]:
-    """Resolve every TTML name referenced by *rules* to its primary model/checkpoint name, refusing missing names and
-    duplicate aliases pointing to the same tied parameter."""
+    """Resolve every TTML name referenced by *rules* to its primary model/checkpoint name, refusing duplicate aliases
+    pointing to the same tied parameter (and unknown names when *require_known* is True)."""
     ttml_names = [ref.name for rule in rules for ref in rule.ttml.tensors]
-    if missing := sorted(set(ttml_names) - set(name_to_primary)):
+    if require_known and (missing := sorted(set(ttml_names) - set(name_to_primary))):
         raise RuntimeError(f"{missing_msg} {missing}")
     seen_primary: dict[str, str] = {}
     for name in ttml_names:
-        primary = name_to_primary[name]
+        primary = name_to_primary[name] if require_known else name_to_primary.get(name, name)
         if primary in seen_primary:
             raise ValueError(
                 f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
@@ -389,46 +410,12 @@ def normalize_rules_to_primaries(
 ) -> tuple[WeightRule, ...]:
     """Rewrite known TTML tied-parameter aliases in *rules* to their primary names, refusing duplicate aliases pointing
     to the same tied parameter (and optionally unknown names when *require_known* is True)."""
-    if require_known:
-        resolve_rule_primaries(rules, name_to_primary, missing_msg=missing_msg)
-    else:
-        seen_primary: dict[str, str] = {}
-        for rule in rules:
-            for ref in rule.ttml.tensors:
-                primary = name_to_primary.get(ref.name, ref.name)
-                if primary in seen_primary:
-                    raise ValueError(
-                        f"{ref.name} and {seen_primary[primary]} map the same tied parameter ({primary}); "
-                        "include only one"
-                    )
-                seen_primary[primary] = ref.name
+    resolve_rule_primaries(rules, name_to_primary, require_known=require_known, missing_msg=missing_msg)
     normalized: list[WeightRule] = []
     for rule in rules:
         ttml_refs = tuple(replace(ref, name=name_to_primary.get(ref.name, ref.name)) for ref in rule.ttml.tensors)
         normalized.append(WeightRule(ttml=GroupLayout(ttml_refs, rule.ttml.combine), target=rule.target))
     return tuple(normalized)
-
-
-_V = TypeVar("_V")
-
-
-def normalize_alias_mapping(
-    mapping: Mapping[str, _V],
-    name_to_primary: Mapping[str, str],
-    *,
-    conflict: str,
-) -> dict[str, _V]:
-    """Map known tied-parameter aliases in *mapping* to their primary names (preserving unknown keys), refusing
-    duplicate aliases that point to the same tied parameter."""
-    normalized: dict[str, _V] = {}
-    seen_primary: dict[str, str] = {}
-    for name, value in mapping.items():
-        primary = name_to_primary.get(name, name)
-        if primary in seen_primary:
-            raise ValueError(f"{name} and {seen_primary[primary]} {conflict.format(primary=primary)}")
-        seen_primary[primary] = name
-        normalized[primary] = value
-    return normalized
 
 
 def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]) -> None:

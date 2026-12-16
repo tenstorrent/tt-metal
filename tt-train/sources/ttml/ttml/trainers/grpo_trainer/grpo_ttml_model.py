@@ -199,7 +199,7 @@ def _build_llama(
         load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
     else:
         logging.info("Loading HuggingFace weights from: %s", hf_path)
-        logging.info("%s", load_from_safetensors(tt_model, hf_path))
+        logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[0]))
 
     return tt_model, tokenizer
 

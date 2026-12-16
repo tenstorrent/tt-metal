@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import ttnn
 from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
+from thread_ranks import _Fake, _run_ranks
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
@@ -451,73 +452,6 @@ def test_merge_results_refuses_parts_that_do_not_match_the_election(case, expect
     election, r0, r1 = _big_mesh_save()
     with expect_error(CheckpointError, f"^{message}$"):
         merge_results([r0, dataclasses.replace(r1, entries=entries_of(r1))], election, "x")
-
-
-class _Fake:
-    """An in-process transport: ``size`` threads share a barrier for allgathers and queues for point-to-point."""
-
-    def __init__(self, size):
-        self.size = size
-        self.values = [None] * size
-        self.barrier = threading.Barrier(size)
-        self.boxes = {(s, d): [] for s in range(size) for d in range(size)}
-        self.cv = threading.Condition()
-        self.die = set()
-
-    def transport(self, rank):
-        fake = self
-
-        class T:
-            def __init__(self):
-                self.broken = None
-                self.rank = rank
-                self.size = fake.size
-                self.world_rank = rank
-
-            def allgather_int(self, value):
-                if rank in fake.die:
-                    raise RuntimeError("MPI_ERR_PROC_FAILED")
-                fake.values[rank] = int(value)
-                fake.barrier.wait()
-                out = list(fake.values)
-                fake.barrier.wait()
-                return out
-
-            def send_bytes(self, data, dest):
-                with fake.cv:
-                    fake.boxes[(rank, dest)].append(bytes(data))
-                    fake.cv.notify_all()
-
-            def recv_bytes(self, size, source):
-                with fake.cv:
-                    fake.cv.wait_for(lambda: fake.boxes[(source, rank)] or source in fake.die)
-                    if not fake.boxes[(source, rank)]:  # the sender died: what ULFM reports to the receiver
-                        raise RuntimeError("MPI_ERR_PROC_FAILED")
-                    data = fake.boxes[(source, rank)].pop(0)
-                assert len(data) == size
-                return data
-
-        return T()
-
-
-def _run_ranks(size, body):
-    fake = _Fake(size)
-    results, errors = {}, {}
-
-    def run(rank):
-        try:
-            results[rank] = body(Group(fake.transport(rank)), fake)
-        except BaseException as err:  # noqa: BLE001
-            errors[rank] = err
-
-    # Daemon threads: a rank that hangs fails its test without keeping the process from exiting.
-    threads = [threading.Thread(target=run, args=(r,), daemon=True) for r in range(size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    assert not any(t.is_alive() for t in threads), "a rank hung"
-    return results, errors
 
 
 def test_phases_gather_and_broadcast_over_three_ranks():
@@ -1274,6 +1208,19 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     for rank, err in errors.items():
         assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
     assert placed == {0: {}, 1: {}}, "no rank placed anything when an unknown name was present"
+
+    # Batched assign where one rank holds none of the batch's parameters still enters the placing collective.
+    placed[0].clear()
+    placed[1].clear()
+
+    def one_sided_batch_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0})
+
+    _, errors = _run_ranks(2, one_sided_batch_body)
+    assert errors == {}, errors
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: []}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
 
 
 def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):

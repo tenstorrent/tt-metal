@@ -11,6 +11,8 @@ coordination.
 
 from __future__ import annotations
 
+import functools
+import os
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -20,8 +22,10 @@ from typing import Any
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats._spec import (
+from ttml.formats import (
+    CustomTransform,
     PathLike,
+    TensorTransform,
     WeightRule,
     apply_to_ttml,
     check_canonical_shape,
@@ -34,7 +38,6 @@ from ._spec import (
     HfSpecLike,
     check_fused_layout,
     check_spec_kind,
-    normalize_alias_mapping,
     normalize_rules_to_primaries,
     resolve_spec,
     validate_aliases,
@@ -48,6 +51,19 @@ _TIED_CHECK_CHUNK_ROWS = 4096
 _DEFAULT_ALLOWED_DTYPES = tuple(HF_FLOAT_DTYPES)
 _STORED_FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _UINT_BY_ITEMSIZE = {2: np.uint16, 4: np.uint32}
+_LOAD_WORDING = dcp.AssignWording(
+    op="hf.load",
+    item_noun="parameters",
+    past_verb="loaded",
+    partly="the model is partly loaded",
+    retry="load again or discard it",
+    verb="loading",
+)
+
+
+def _check_stored_dtype(name: str, dtype: str, allowed: Collection[str] = _DEFAULT_ALLOWED_DTYPES) -> None:
+    if dtype not in allowed:
+        raise RuntimeError(f"{name}: stored as {dtype}; only {', '.join(allowed)} checkpoints load")
 
 
 class HfCheckpoint:
@@ -81,8 +97,16 @@ class HfCheckpoint:
             raise FileNotFoundError(f"Checkpoint directory does not exist: {dir_path}")
         if not dir_path.is_dir():
             raise NotADirectoryError(f"Checkpoint path is not a directory: {dir_path}")
-        self._directory: str = str(dir_path.resolve())
-        files = [path for path in sorted(dir_path.glob("*.safetensors")) if path.is_file()]
+        # Keep the logical path (matching dcp.load) so per-host symlinks to local caches agree across ranks.
+        self._directory: str = os.path.abspath(os.fspath(dir_path))
+        files: list[Path] = []
+        for path in sorted(dir_path.glob("*.safetensors")):
+            if path.is_dir():
+                continue
+            if path.is_symlink() and not path.exists():
+                raise FileNotFoundError(f"Broken safetensors symlink: {path}")
+            if path.is_file():
+                files.append(path)
         if not files:
             raise FileNotFoundError(f"No .safetensors files found in {dir_path}")
         self._files = ExitStack()
@@ -92,8 +116,12 @@ class HfCheckpoint:
                 file = self._files.enter_context(safe_open(str(path), framework="np"))
                 for raw in file.keys():
                     name = canonical_name(raw) if canonical_name is not None else raw
-                    if not isinstance(name, str) or not name:
-                        raise TypeError(f"canonical_name({raw!r}) must return a non-empty str, got {name!r}")
+                    if not isinstance(name, str):
+                        raise TypeError(
+                            f"canonical_name({raw!r}) must return a non-empty str, got {type(name).__name__}"
+                        )
+                    if not name:
+                        raise ValueError(f"canonical_name({raw!r}) must return a non-empty str, got ''")
                     if name in self._where:
                         raise RuntimeError(f"{raw}: collides with another tensor already read as {name}")
                     self._where[name] = (file, raw)
@@ -102,11 +130,15 @@ class HfCheckpoint:
             raise
         self.names: frozenset[str] = frozenset(self._where)
 
+    def close(self) -> None:
+        """Close all open safetensors file handles."""
+        self._files.close()
+
     def __enter__(self) -> HfCheckpoint:
         return self
 
     def __exit__(self, *exc) -> None:
-        self._files.close()
+        self.close()
 
     def __contains__(self, name: object) -> bool:
         return name in self._where
@@ -114,8 +146,8 @@ class HfCheckpoint:
     def _checked_header(self, name: str) -> tuple[Any, str, Any]:
         file, raw = self._where[name]
         header = file.get_slice(raw)
-        if self._allowed_dtypes is not None and (dtype := header.get_dtype()) not in self._allowed_dtypes:
-            raise RuntimeError(f"{raw}: stored as {dtype}; only {', '.join(self._allowed_dtypes)} checkpoints load")
+        if self._allowed_dtypes is not None:
+            _check_stored_dtype(raw, str(header.get_dtype()), self._allowed_dtypes)
         return file, raw, header
 
     def dtype(self, name: str) -> str:
@@ -149,15 +181,23 @@ class HfCheckpoint:
 
 @dataclass(frozen=True)
 class LoadResult:
-    loaded: tuple[str, ...]  # primary parameter names assigned from the checkpoint
-    left_at_init: tuple[str, ...]  # primary parameters of the model the spec does not map
-    unused: tuple[str, ...]  # checkpoint tensors no rule reads (excluding ignored_key_suffixes)
+    """Summary returned by :func:`load`.
+
+    * ``loaded``: primary model parameter names assigned from the checkpoint.
+    * ``left_at_init``: primary model parameters not mapped by the spec (kept at their existing values).
+    * ``unused``: checkpoint tensor names not consumed by any rule (excluding ``ignored_key_suffixes``).
+    """
+
+    loaded: tuple[str, ...]
+    left_at_init: tuple[str, ...]
+    unused: tuple[str, ...]
 
     def __str__(self) -> str:
         lines = [f"Loaded {len(self.loaded)} parameters."]
         if self.left_at_init:
             lines.append(
-                f"Left at their initial values: {len(self.left_at_init)} parameters the checkpoint has no tensor for:"
+                f"Left at their initial values: {len(self.left_at_init)} parameters the spec does not map "
+                "(kept as they were):"
             )
             lines += [f"  - {name}" for name in self.left_at_init]
         if self.unused:
@@ -200,8 +240,7 @@ def _check_tied_embeddings(
     if head_src is None or head_src in mapped_sources or embed_src is None or embed_src not in mapped_sources:
         return
     for src in (head_src, embed_src):
-        if (dtype := checkpoint.dtype(src)) not in HF_FLOAT_DTYPES:
-            raise RuntimeError(f"{src}: stored as {dtype}; only {', '.join(HF_FLOAT_DTYPES)} checkpoints load")
+        _check_stored_dtype(src, checkpoint.dtype(src), _DEFAULT_ALLOWED_DTYPES)
     head_shape = checkpoint.shape(head_src)
     embed_shape = checkpoint.shape(embed_src)
     mismatch = head_shape != embed_shape
@@ -255,18 +294,52 @@ def _check_missing_sources(
             ):
                 hint = (
                     f"\nA tied checkpoint ships no {head_key}; enable weight tying (e.g. weight_tying=Enabled) "
-                    f"or pass aliases={{{head_key!r}: {embed_src!r}}}."
+                    f"or pass aliases={{{head_key!r}: {embed_src!r}}} to hf.load()."
                 )
         raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
     return resolved
 
 
+def _arg_sig(value: Any) -> Any:
+    return _callable_sig(value) if callable(value) else repr(value)
+
+
+def _callable_sig(fn: Any) -> Any:
+    """Process-stable identifier for a callable (avoids ASLR memory addresses from default ``repr``)."""
+    if fn is None:
+        return None
+    if isinstance(fn, functools.partial):
+        return (
+            "partial",
+            _callable_sig(fn.func),
+            [_arg_sig(a) for a in fn.args],
+            sorted((k, _arg_sig(v)) for k, v in (fn.keywords or {}).items()),
+        )
+    return (
+        getattr(fn, "__module__", None),
+        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
+        type(fn).__qualname__,
+    )
+
+
+def _transform_sig(tr: TensorTransform) -> Any:
+    if isinstance(tr, CustomTransform):
+        return (
+            type(tr).__qualname__,
+            _callable_sig(tr.to_ttml),
+            _callable_sig(tr.to_target),
+            _callable_sig(tr.shape_to_ttml),
+            _callable_sig(tr.shape_to_target),
+        )
+    return repr(tr)
+
+
 def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
     return (
         rule.ttml.combine,
-        [(r.name, r.shape, tuple(repr(tr) for tr in r.transforms)) for r in rule.ttml.tensors],
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
         rule.target.combine,
-        [(r.name, r.shape, tuple(repr(tr) for tr in r.transforms)) for r in rule.target.tensors],
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
     )
 
 
@@ -277,8 +350,9 @@ def load(
     spec: HfSpecLike | None = None,
     canonical_name: Callable[[str], str] | None = None,
     aliases: Mapping[str, str] | None = None,
-    allow_row_padding: Collection[str] = (),
-    slice_rows: Mapping[str, int] | None = None,
+    allow_row_padding: Collection[str] | None = None,
+    slice_rows: Collection[str] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> LoadResult:
     """Load the HuggingFace checkpoint in *directory* into *model* using ``type(model).hf_spec(model.config, ...)``.
 
@@ -287,6 +361,25 @@ def load(
     checkpoint keeps its own name normalization, so *canonical_name* cannot be passed alongside it). Each
     :class:`WeightRule` transforms its HF tensor(s) into canonical TTML array(s) (:func:`apply_to_ttml`) and streams
     them into *model* through :func:`dcp.assign_canonical_stream`.
+
+    Optional overrides:
+    * *spec*: override ``type(model).hf_spec`` with an :class:`HfSpec`, ``(ModelClass, config)`` pair, or callable.
+    * *canonical_name*: override ``spec.canonical_name`` when opening a path *directory*.
+    * *aliases*: fallback ``{expected_hf_name: checkpoint_key}`` entries merged over ``spec.aliases`` and
+      ``HfLoadPlan.aliases`` (caller wins per key).
+    * *allow_row_padding*: parameter names permitted to zero-pad leading rows up to their canonical shape. When
+      ``None`` (default), inherits ``HfLoadPlan.allow_row_padding``; pass an explicit iterable (including ``()``) to
+      override the plan.
+    * *slice_rows*: 1-to-1 untransformed 2-D parameter names whose checkpoint tensor may have more rows than the spec
+      and should be sliced to ``spec_tensor.shape[0]`` rows on read. When ``None`` (default), inherits
+      ``HfLoadPlan.slice_rows``; pass an explicit iterable (including ``()``) to override the plan.
+    * *ranks*: optional rank subset under ``tt-run`` (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+
+    Collective under ``tt-run``: every rank in the context must call ``load`` unless *ranks* scopes the call. When
+    running with more than one rank, ranks agree on checkpoint metadata and options before FSDP resharding and on a
+    CRC32 of the streamed tensor contents after placement, and non-``CheckpointError`` errors (``TypeError``,
+    ``ValueError``, ``FileNotFoundError``, ``NotADirectoryError``, ``RuntimeError``, ``OSError``) are wrapped in
+    :class:`dcp.CheckpointError` on every rank (with the original error as ``__cause__`` on failing ranks).
 
     Argument/spec validation, checkpoint presence, float dtypes, checkpoint shapes, and tied-embedding checks all run
     before any FSDP reshard. Model-side checks (stored float dtypes, fusion layouts, and canonical shapes) run after
@@ -301,8 +394,12 @@ def load(
         if canonical_name is not None and not callable(canonical_name):
             raise TypeError(f"canonical_name must be callable or None, got {type(canonical_name).__name__}")
         caller_aliases = validate_aliases(aliases, source="aliases") if aliases is not None else {}
-        caller_pad_allowed = validate_allow_row_padding(allow_row_padding, source="allow_row_padding")
-        caller_slice_rows = validate_slice_rows(slice_rows, source="slice_rows") if slice_rows is not None else {}
+        caller_pad_allowed = (
+            validate_allow_row_padding(allow_row_padding, source="allow_row_padding")
+            if allow_row_padding is not None
+            else None
+        )
+        caller_slice_rows = validate_slice_rows(slice_rows, source="slice_rows") if slice_rows is not None else None
 
         param_names, pre_by_name = dcp.model_parameter_aliases(model)
         resolved = resolve_spec(spec, param_names, model=model)
@@ -318,7 +415,7 @@ def load(
 
         plan_aliases: Mapping[str, str] = {}
         plan_pad: tuple[str, ...] = ()
-        plan_slices: Mapping[str, int] = {}
+        plan_slices: tuple[str, ...] = ()
         active_rules = normalized_rules
 
         if resolved.prepare_load is not None:
@@ -330,15 +427,14 @@ def load(
                     active_rules = load_plan.rules
                 plan_aliases = load_plan.aliases
                 plan_pad = tuple(load_plan.allow_row_padding)
-                plan_slices = load_plan.slice_rows
+                plan_slices = tuple(load_plan.slice_rows)
 
         merged_aliases: dict[str, str] = {**resolved.aliases, **plan_aliases, **caller_aliases}
-        pad_allowed: set[str] = {pre_by_name.get(name, name) for name in (*plan_pad, *caller_pad_allowed)}
-        slice_conflict = "name the same tied parameter ({primary}) in slice_rows; include only one"
-        row_slices: dict[str, int] = {
-            **normalize_alias_mapping(plan_slices, pre_by_name, conflict=slice_conflict),
-            **normalize_alias_mapping(caller_slice_rows, pre_by_name, conflict=slice_conflict),
-        }
+        effective_pad = plan_pad if caller_pad_allowed is None else caller_pad_allowed
+        effective_slices = plan_slices if caller_slice_rows is None else caller_slice_rows
+        pad_allowed: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_pad}))
+        pad_allowed_set = frozenset(pad_allowed)
+        slice_names: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_slices}))
 
         active_rules = normalize_rules_to_primaries(
             active_rules,
@@ -348,7 +444,8 @@ def load(
         )
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
 
-        for name, n_rows in row_slices.items():
+        row_slices: dict[str, int] = {}
+        for name in slice_names:
             if name not in ttml_to_rule:
                 raise ValueError(f"{name}: slice_rows names a parameter not in spec")
             rule, ref = ttml_to_rule[name]
@@ -360,12 +457,9 @@ def load(
                 or ref.transforms
             ):
                 raise ValueError(f"{name}: slice_rows supports only a 1-to-1 untransformed 2-D HF tensor")
-            if n_rows != rule.target.tensors[0].shape[0]:
-                raise ValueError(
-                    f"{name}: slice_rows={n_rows} must match the spec tensor rows {rule.target.tensors[0].shape[0]}"
-                )
+            row_slices[name] = rule.target.tensors[0].shape[0]
 
-        for name in sorted(pad_allowed):
+        for name in pad_allowed:
             if name not in ttml_to_rule:
                 raise ValueError(f"{name}: allow_row_padding names a parameter not in spec")
             _, ref = ttml_to_rule[name]
@@ -380,14 +474,13 @@ def load(
 
         resolved_sources = _check_missing_sources(ckpt, active_rules, source, tied_embeddings=resolved.tied_embeddings)
 
-        # Map target tensor name -> slice_rows when its 1-to-1 TTML parameter requests row slicing.
+        # Map target tensor name -> spec rows when its 1-to-1 TTML parameter requests row slicing.
         target_slices = {ttml_to_rule[name][0].target.tensors[0].name: n_rows for name, n_rows in row_slices.items()}
 
         for rule in active_rules:
             for ref in rule.target.tensors:
                 src = resolved_sources[ref.name]
-                if (dtype := ckpt.dtype(src)) not in HF_FLOAT_DTYPES:
-                    raise RuntimeError(f"{src}: stored as {dtype}; only {', '.join(HF_FLOAT_DTYPES)} checkpoints load")
+                _check_stored_dtype(src, ckpt.dtype(src), _DEFAULT_ALLOWED_DTYPES)
                 shape = ckpt.shape(src)
                 if ref.name in target_slices:
                     n_rows = target_slices[ref.name]
@@ -407,23 +500,22 @@ def load(
             ckpt._manifest(),
             [_rule_agreement_sig(rule) for rule in active_rules],
             sorted(merged_aliases.items()),
-            sorted(pad_allowed),
-            sorted(row_slices.items()),
+            list(pad_allowed),
+            list(slice_names),
         )
         agreement_shown = (
             ckpt._directory,
             len(ckpt.names),
             len(active_rules),
             sorted(merged_aliases.items()),
-            sorted(pad_allowed),
-            sorted(row_slices.items()),
+            list(pad_allowed),
+            list(slice_names),
         )
 
-        used: set[str] = set()
         state["param_names"] = param_names
         state["ckpt_names"] = ckpt.names
         state["ignored_suffixes"] = resolved.ignored_key_suffixes
-        state["used"] = used
+        state["used"] = frozenset(resolved_sources.values())
 
         def validate_model(infos: Mapping[str, dcp.TensorInfo]) -> None:
             for rule in active_rules:
@@ -436,23 +528,23 @@ def load(
                         supported = ", ".join(sorted(_STORED_FLOAT_DTYPES))
                         raise ValueError(f"{ref.name}: hf.load supports {supported} parameters, not {info.dtype}")
                     check_canonical_shape(
-                        ref.name, ref.shape, info.canonical_shape, allow_row_padding=ref.name in pad_allowed
+                        ref.name, ref.shape, info.canonical_shape, allow_row_padding=ref.name in pad_allowed_set
                     )
 
-        def stream(_infos: Mapping[str, dcp.TensorInfo]) -> Iterator[tuple[str, np.ndarray]]:
+        def stream() -> Iterator[tuple[str, np.ndarray]]:
             for rule in active_rules:
                 values: dict[str, np.ndarray] = {}
                 for ref in rule.target.tensors:
                     src = resolved_sources[ref.name]
-                    used.add(src)
                     if ref.name in target_slices:
                         values[ref.name] = ckpt.slice(src, slice(0, target_slices[ref.name]))
                     else:
                         values[ref.name] = ckpt[src]
                 ttml_arrays = apply_to_ttml(values, rule)
                 del values
-                for ttml_name, arr in ttml_arrays.items():
-                    yield ttml_name, arr
+                # Pop each entry before yielding so this generator frame does not pin arrays during placement.
+                for ttml_name in list(ttml_arrays):
+                    yield ttml_name, ttml_arrays.pop(ttml_name)
                 del ttml_arrays
 
         target_names = tuple(ref.name for rule in active_rules for ref in rule.ttml.tensors)
@@ -461,18 +553,15 @@ def load(
             stream=stream,
             validate_model=validate_model,
             allow_row_padding=pad_allowed,
-            agreement=("the HF checkpoint and load options", agreement_state, agreement_shown),
+            agreement=dcp.RankAgreement("the HF checkpoint and load options", agreement_state, agreement_shown),
         )
 
     loaded = dcp.assign_canonical_stream(
         model,
         prepare,
         roles=("param",),
-        op_name="hf.load",
-        placed_items="parameters were loaded",
-        partly="the model is partly loaded",
-        retry="load again or discard it",
-        verb="loading",
+        wording=_LOAD_WORDING,
+        ranks=ranks,
     )
     ignored = state["ignored_suffixes"]
     unused = tuple(
