@@ -126,3 +126,18 @@ This task gives rows and pairs only: no verdict here lands anything.
 - Next: unchanged (the "Next (at the wake, when t1998-seq.rc exists)" line above), with the rc file of run 8102.
   If a later update says READY-erosmax is posted for the yyz2-c21u08 lane and j1 is still unsent: stop the chain and
   send the job there through templates/broker-box/send.sh (BROKER_BOX_QUIET=1 for the timed job).
+- 15:47 PST, run 8153 (urgent update of 15:32 PST: unsent jobs go to the ErosMax lane on yyz2-c21u08):
+  - blx04: `t1998-c1` and `t1998-seq` of run 8102 stopped about 15:36 PST with `ttp detach --stop` (c1.state's last
+    line `j1.1 refused`); the blx04 broker holds no job of task 1998. No device job of this task has run anywhere yet.
+  - Lane (T=/mnt/raid/smarton/fasth3-c21u08): the tip's tree `$T/tree-4f60c90b109a` (COMMIT 4f60c90b109a, has the
+    second-pass sound fixes) was staged there by another task at 15:40 PST, build `$T/build-91b739f8f40b`. I read it
+    only: no tree of mine is staged. /mnt/raid free 209507 MiB at 15:43 PST (job guard 205824 MiB = 201 GiB).
+  - drive1998.py: quiet gate and marks around timed clips (QUIET_SH of a job sent with BROKER_BOX_QUIET=1); no-op
+    when unset. run1998-box.sh: the job body for the lane (port of run1998.sh; env -i; heartbeat every 20 s; free
+    room at start and end; exit 0 done, 7 cut, 6 failed, 3 missing file, 75 no room).
+  - Next: ledger entry on yyz2-c21u08 for `$T/t1998`; stage1998-box.sh (driver, fasth3_ab.py, body, home.png,
+    prompt.txt; job.env from `$T/t2003/job.env`); collect-only check on the box (`run1998-box.sh 570 j1-0 check`);
+    chain1998-box.sh j1 4 (send.sh run with BROKER_BOX_QUIET=1, tags j1-1.., resend on 7, rsync out/j1 back to
+    /home/smarton/fasth3/data/t1998/out/j1 and remove the clip-/ykeys-/audio- files on the box); launch with
+    `ttp detach t1998-box --step none --idle-ok "waits on the c21u08 broker"`; after1998.sh STAMP becomes
+    "yyz2-c21u08 12-16 4f60c90b109a"; hand off `waiting`.

@@ -32,6 +32,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 import traceback
@@ -394,6 +395,24 @@ def _append(row):
     return row
 
 
+QSH = os.environ.get("QUIET_SH")  # the broker-box kit's quiet.sh (a job sent with BROKER_BOX_QUIET=1); unset: no-op
+GATE = {}
+
+
+def _quiet(*args, wait=0):
+    """quiet.sh gate | mark start | mark end, outside every timed window."""
+    if not QSH:
+        return None
+    try:
+        p = subprocess.Popen(["bash", QSH, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if wait:
+            p.wait(timeout=wait)
+        return p
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.info(f"t1998: quiet {args}: {exc}")
+        return None
+
+
 def _sha(x):
     return hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()[:16]
 
@@ -590,9 +609,22 @@ def _run_cell(pipeline, prompt, picture, cell, first, n0, shapes):
         rough = clip_s(cell) + (0 if shape_of(cell) in shapes else COLD_S) + (EXPORT_S if clip["export"] else 0)
         if _stop(max(FIRST_S if n == 0 else 25, 1.25 * rough + 10), n, clip["arm"]):
             return None
-        if clip["kind"] == "warm":
+        timed = clip["kind"] == "timed"
+        if not timed:
             _forget(pipeline)
+            if "p" not in GATE:
+                GATE["p"] = _quiet("gate")  # waits for a quiet host while the process's untimed clips run
+        elif GATE.get("p") is not None:
+            try:
+                GATE["p"].wait(timeout=160)
+            except subprocess.TimeoutExpired:
+                logger.info("t1998: quiet gate still waits after 160 s")
+            GATE["p"] = None
+        if timed:
+            _quiet("mark", "start", wait=20)
         frames, audio, result, row = _clip(pipeline, prompt, _pictures(picture, clip["shift"]), cell, clip)
+        if timed:
+            _quiet("mark", "end", wait=20)
         _enter(shapes, cell)
         row["n"] = n
         if clip["export"]:
