@@ -7,8 +7,10 @@ Owner 2026-12-16. Context for anyone running these goldens on another machine.
 - The CPU golden (full-precision reference) exists only up to 56,320 tokens (`s56320_c5120`, all 40 layers). A full
   40-layer golden at 1M would take days of CPU.
 - The model's long-history paths only switch on at long history:
-  - **block top-k**: the indexer pre-selects key blocks when a source has >= 196,608 keys; layer 2 compresses 2
-    tokens into a key, so that is ~393k tokens of history;
+  - **block top-k**: the indexer pre-selects key blocks above a key-count threshold that depends on the path
+    (`BSEL_MIN_AUTO` in `tt/indexer.py`). Layer 2 compresses 2 tokens into a key, so:
+    - single request: 262,144 keys = 524,288 tokens;
+    - packed chunk: 196,608 keys, ~393k tokens;
   - **the gather engine**: the device-side history transfer. A packed chunk uses it when its longest request
     history is >= 393,216 tokens, or when >= 4 requests are each >= 229,376. A single 8192-token request uses it
     from 917,504.
@@ -67,13 +69,14 @@ RUNG=s524288_l02 bash models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy
   path that the Galaxy's mirror syncs from, then run
   `python -m models.demos.common.bringup.reference.golden sync --spec <spec> --rung s524288_l02` on the Galaxy.
 
-Measured cost (Galaxy host, 2 x 16 threads, concurrent):
+Cost (Galaxy host, 2 x 16 threads, concurrent). The per-chunk time grows with the history (layer 2's indexer scores
+every earlier key):
 
-| Rung | CPU time | Disk |
-|---|---|---|
-| smoke | 83 s a chunk (native), 98 s (official) | |
-| 512k | ~2 h, both passes | ~7.5 GB |
-| 1M (`s1040384`, 127 chunks; still to be added) | ~4.7 h, both passes | ~10.6 GB |
+| Rung | CPU time | Basis | Disk |
+|---|---|---|---|
+| smoke | 83 s a chunk (native), 98 s (official) | measured | measured 2.8 + 1.4 GB |
+| 512k | ~2.2 h, both passes | measured as it ran: the chunk time grows from 83-98 s at the start to 168-174 s near 500k | ~7.5 GB (estimate) |
+| 1M (`s1040384`, 127 chunks; still to be added) | ~6 h, both passes | estimate: the 512k growth extended linearly to ~255 s a chunk at 1M | ~10.6 GB (estimate) |
 
 Host RAM: about 20-30 GB a pass.
 
