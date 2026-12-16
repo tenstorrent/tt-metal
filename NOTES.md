@@ -128,3 +128,56 @@ Obligation o954: progress recorded 02:07 PST; milestone served-tree-rows (task 1
   id 6516. Per finished job: measure, one ROWS note (arm, scene, seeds, sB with wrong-voice control, speaker words in
   the prompt, pass or miss). Note on the card's words for the hybrid and the ref2va file; note on the prompt path.
 - Hand off `waiting` on the rc files by about 03:18 PST if jobs still run.
+
+## State 02:45 PST 12-16 (run 7833, 8th compaction: hand-off)
+Done since 02:25 PST:
+- yyz2-c21u08 broker job 243 (chain t1952-c21, label r2): rc 0 in 462 s, 21 clips = arms st, st2, sd-af, sd2-af, wo-af,
+  wo2-af, sn x seeds 42 / 43 / 44. Sound: `yyz2-c21u08:/mnt/raid/smarton/fasth3-c21u08/t1952/out/r2/voice/audio-<arm>-s<seed>.npy`,
+  rows.jsonl beside it (23 lines). Its clip rows say frames [243, 1152, 1344]: not yet set beside task 1947's rows
+  (the spec says 1344x768): look at it when measuring.
+- yyz2-c21u08 broker job 246 (chain t1952-c21d, label r3, step prefix `own`): rc 0 in 138 s, arms sdn-af + won-af
+  (own-length encode on the two lost scenes), sound in `.../t1952/out/r3/voice/`.
+  Chain t1952-c21b ran nothing (same step prefix `run` as chain 1: every chain needs its own step prefix; a chain's
+  rc 0 is no proof its job ran, read its log).
+- ref2va file: the single-connection fetch stalled at about 1 MiB/s; `tt-project/t1952/get1952b.sh` (6 ranges at once)
+  finished it: `/home/smarton/fasth3/data/t1952/ref2va/v1r.safetensors`, 40,222,934,056 B, sha256 equal to the card's
+  (GET_DONE 02:32:58 PST; SHA256SUMS beside it; ledger #10947).
+- Header check (`fasth3-cpu python3 -I tt-project/t1952/hdr1952.py <v1t> <v1r>`): 532 keys against the hybrid's 534;
+  the hybrid only has `adaln_basis [8, 2688]` and `adaln_mean [2688]` more (our converter drops both,
+  convert_comfy_minimax_h3.py:43-45); no shape or dtype differs on the shared keys. Metadata: hybrid
+  `H3 LoRA merge (orthogonal=False, global_normalize=True)`; ref2va file `H3 LoRA merge (orthogonal=False,
+  global_normalize=False)` and `ref2va_orth_patch: B25-49 mlp.fc1/fc2 orthogonalized vs Sulphur-3 (strength=1.0,
+  source=minimax_h3_ref2va - minimax_h3_fl2va_pruned rank-256)`.
+- Notes sent: PROMPT PATH + CARD (no template or words added to a voice job's prompt; labels only); the ack of the
+  02:37 PST update.
+Not done: NO similarity number yet for any arm (no ROWS note for jobs 243 and 246), no blx04 job, no tree change.
+
+Update 02:37 PST (coordinator, card rule) still open: (1) one arm: the lost scenes (sdn-af, won-af... as served form
+sd-af, wo-af) at 8 forwards against 4, same noise and prompt, unless tasks 1942 / 1946 / 1947 / 1949 already have it
+with voice rows; (2) list from code the speed defaults on in a served voice job (Sol attention, low-res first steps,
+block-table or other caches, the voice encoder's time split) against the card's 'No cache or spectrum if doing
+reference'; each gets an arm or a written reason; (3) our sampler beside the card's 'LCM/simple' (our jobs:
+MINIMAX_H3_SAMPLER=lcm); (4) done above. The update also says the served voice form with first + last pictures is one
+pass of 4 forwards (message id 6525): my arms ran the split (3 small + 2 full) by the 01:57 PST update: say so in rows.
+
+Measure routes:
+- First read now, on blx04: `/home/smarton/fasth3/data/ecapa/` (READ ONLY; dl-ecapa = hyperparams.yaml + ckpts;
+  `venv/bin/python` has speechbrain, torchaudio, soundfile; no whisper) through `tt-project/harness/bin/fasth3-cpu`,
+  with a savedir of my own under /home/smarton/fasth3/data/t1952/. Copy the .npy files from yyz2-c21u08 (small).
+  drive1952.py:237-244 saves the waveform; read its rate there. Calibrate on arm `st` against task 1947's woman-scene
+  rows (0.543 / 0.555 / 0.509) and label it a first read (whole clip, not 1947's spoken span, no word errors).
+- Full measure: copy of `/home/smarton/fasth3/data/t1947/job/measure1947.sh` on yyz2-c31u02, open to me from 04:30 PST.
+
+blx04 kit for the ref2va arm (NOT written): model on `/home/smarton/fasth3/data/t1947/job/{run1947.sh, chain1947.sh,
+blx04-submit.sh, env1947.yaml}`; tree `/home/smarton/fasth3/data/t1942/tree` (c43101b15110), build
+`/home/smarton/fasth3/data/builds/91b739f8f40b`; own cache folder `/home/smarton/fasth3/data/t1952/dit_cache/minimax-h3/`
+with symlinks to every `/home/smarton/fasth3/data/t1936/dit_cache/minimax-h3/<name>` but the v1t transformer folder;
+leaf build of the ref2va file first (about 41 GB, several 570 s jobs) with a sed copy of the project root's
+`tt-project/t1946/c21/drive1946b.py` (T1588_BUILD=1, test_t1946b; call pattern in t1946's job1946c.sh:86-127), then
+one run job: process a (v1t, served cache) and process r (ref2va file), arms st, sd-af, wo-af, seeds 42-44.
+chainlib books box hours itself when CHAIN_BOX and CHAIN_TASK are set. Guard before each submit: the yyz2-c21u08
+broker shows a job under RUNNING or QUEUED (`tt-device-mcp status` there), or the clock is past 03:40 PST.
+Spec line `# blx04 reason: the ref2va file's weights and device cache live only on blx04`.
+
+Exact next step: measure jobs 243 and 246 (first read on blx04), post one ROWS note per job; then the blx04 kit and
+the 8-forwards arm; then the lists of update 02:37 PST items (2) and (3).
