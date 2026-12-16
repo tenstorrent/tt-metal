@@ -74,11 +74,11 @@ void py_module_types(nb::module_& m) {
         py_distributed,
         "DistributedContext",
         "A communicator: the ranks of an MPI job or of a sub-context of it (one rank outside MPI). barrier, "
-        "all_gather_int, create_sub_context, duplicate, send and recv block until the ranks they involve join, and "
-        "release the GIL while they wait, so other Python threads of this process keep running. A context is still "
-        "not safe to share between threads: two threads must not run collectives on one context at the same time, "
-        "making sub-contexts or duplicates of it included (a second thread needs a duplicate() of its own, made "
-        "beforehand).");
+        "all_gather_int, create_sub_context, duplicate and recv block until the ranks they involve join (send until "
+        "its message is on its way, at once for a small one), and they release the GIL while they wait, so other "
+        "Python threads of this process keep running. A context is still not safe to share between threads: two "
+        "threads must not run collectives on one context at the same time, making sub-contexts or duplicates of it "
+        "included (a second thread needs a duplicate() of its own, made beforehand).");
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
@@ -445,20 +445,21 @@ void py_module(nb::module_& m) {
             nb::arg("ranks"),
             nb::arg("tag") = nb::none(),
             "Collective over the listed ranks only: a new context of `ranks`, distinct ranks of this context that "
-            "include this one, numbered in list order. Every listed rank passes the same list; the other ranks do not "
-            "call it. A list that repeats a rank, holds one outside this context or leaves this rank out raises "
-            "ValueError before any message.\n\n"
+            "include this one, numbered in list order. Every listed rank passes the same list, and the same tag; the "
+            "other ranks do not call it. Nothing compares the ranks' lists or tags: ranks that pass different ones "
+            "wait for each other forever, as ranks that call different collectives do. A list that repeats a rank, "
+            "holds one outside this context or leaves this rank out raises ValueError before any message.\n\n"
             "Without `tag`, the group is made with MPI_Comm_create_group under tag 0 on this context, which Open MPI "
             "matches against point-to-point traffic: no tag-0 message (the default tag of send and recv) may be "
             "outstanding between the listed ranks when they call it, or the creation can fail, hang, or exchange its "
             "own message with that one.\n\n"
-            "With `tag` (1 to 255 characters without a NUL, the same on every listed rank; ValueError otherwise), the "
-            "members agree through the launcher's runtime instead (tt-metal's experimental tagged sub-context), so no "
-            "message pending between them can be taken. One tag serves any number of groups, but two threads making "
-            "tagged contexts at the same time need distinct tags, and a blocking send from one member to another must "
-            "not be pending through the creation, as through any collective. It costs milliseconds, not microseconds, "
-            "so make such a context once and keep it. A list of this rank alone works anywhere; a list of several "
-            "ranks needs supports_tagged_sub_context() and raises RuntimeError where it is false.");
+            "With `tag` (1 to 255 bytes of UTF-8 without a NUL, ValueError otherwise), the members agree through the "
+            "launcher's runtime instead (tt-metal's experimental tagged sub-context), so no message pending between "
+            "them can be taken. One tag serves any number of groups, but two threads making tagged contexts at the "
+            "same time need distinct tags, and a blocking send from one member to another must not be pending through "
+            "the creation, as through any collective. It costs milliseconds, not microseconds, so make such a context "
+            "once and keep it. A list of this rank alone works anywhere; a list of several ranks needs "
+            "supports_tagged_sub_context() and raises RuntimeError where it is false.");
         py_dist_ctx.def(
             "supports_tagged_sub_context",
             [](DistributedContext& self) {
