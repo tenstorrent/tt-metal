@@ -477,6 +477,9 @@ uint32_t Store::release(tt::tt_metal::distributed::MeshDevice* device) {
             "on a device that ran a fused collective");
     }
     const uint32_t freed = s.bytes_per_core();
+    // programs already enqueued may still read their tables: let them finish before the L1 is handed back
+    tt::tt_metal::distributed::Finish(ttnn::core::current_mesh_command_queue(*device));
+    tt::tt_metal::distributed::Finish(device->mesh_command_queue());
     g_release_epoch.fetch_add(1);
     g_stores.erase(it);  // (the buffers are freed with the store; the next call makes a new one)
     return freed;

@@ -1,0 +1,264 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""automatmul as a drop-in (USE, DESIGN.md §2.40): trace capture of an unwarmed signature, warmup(), the plan cache on
+whole tiles and its LRU bound, the opt-in fallback, ttnn.linear's in0_column_offset / prefetcher_pipes, activations run
+after the call, core_grid refused, the argument-table store's reserve / release, the hardware guard."""
+import math
+import time
+
+import pytest
+import torch
+
+import ttnn
+from models.common.utility_functions import is_blackhole
+
+pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
+
+amm = ttnn.experimental.automatmul
+TM = ttnn.TensorMemoryLayout
+BT = ttnn.BufferType
+K0, N0 = 1024, 1024
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
+
+
+def weight(device, K=K0, N=N0, seed=0):
+    torch.manual_seed(seed)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    return w_t, amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+
+
+def raw_weight(device, K=K0, N=N0, seed=0, mc=None):
+    torch.manual_seed(seed)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.to_torch(t).float().reshape(K, N), t
+
+
+def act(device, M, K=K0, seed=1, mc=None):
+    torch.manual_seed(seed)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+    return a, ttnn.to_torch(a).float()
+
+
+def planned():
+    return amm.stats()["planned"]
+
+
+# ---------------------------------------------------------------------------------------------- trace capture
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 8 << 20}], indirect=True)
+def test_use_trace_unwarmed(device):
+    """a signature first seen inside a capture raises ValueError naming the warm-up (no fallback, even when asked);
+    a second weight of a warmed shape (a plan-cache miss, a program-cache hit) and a warmup()-ed signature capture and
+    replay bit-identically to the eager call"""
+    w_t, w = weight(device)
+    a32, _ = act(device, 32)
+    a64, a64_q = act(device, 64)
+    amm.linear(a32, w)  # M 32 warmed, M 64 not
+    tid = ttnn.begin_trace_capture(device, cq_id=0)
+    try:
+        with pytest.raises(ValueError, match="trace capture.*warm"):
+            amm.linear(a64, w)
+        with pytest.raises(ValueError, match="trace capture"):
+            amm.linear(a64, w, fallback=True)
+        assert amm._N.automatmul_capturing(device)
+        with pytest.raises(ValueError, match="warmup"):
+            amm.warmup(w, [64])
+        with pytest.raises(ValueError, match="trace capture"):
+            amm.release(device)
+    finally:
+        ttnn.end_trace_capture(device, tid, cq_id=0)
+        ttnn.release_trace(device, tid)
+    assert not amm._N.automatmul_capturing(device)
+
+    # a second weight of the warmed shape: planned afresh (host only), its program already cached
+    w2_t, w2 = weight(device, seed=5)
+    ref2 = ttnn.to_torch(amm.linear(a32, w)).float()  # (keeps M 32 warm on w)
+    p0 = planned()
+    tid = ttnn.begin_trace_capture(device, cq_id=0)
+    y2 = amm.linear(a32, w2)
+    ttnn.end_trace_capture(device, tid, cq_id=0)
+    assert planned() - p0 == 1
+    ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+    got2 = ttnn.to_torch(y2).float()
+    ttnn.release_trace(device, tid)
+    assert torch.equal(got2, ttnn.to_torch(amm.linear(a32, w2)).float())
+    assert not torch.equal(got2, ref2)
+
+    # warmup() then capture: replays the eager result
+    r = amm.warmup(w, [64, 96])
+    assert [x["M"] for x in r] == [64, 96] and all(x["mode"] for x in r), r
+    ref = ttnn.to_torch(amm.linear(a64, w)).float()
+    tid = ttnn.begin_trace_capture(device, cq_id=0)
+    y = amm.linear(a64, w)
+    ttnn.end_trace_capture(device, tid, cq_id=0)
+    for _ in range(2):
+        ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+        assert torch.equal(ttnn.to_torch(y).float(), ref)
+    ttnn.release_trace(device, tid)
+    assert pcc(ref, a64_q @ w_t) >= 0.998
+
+
+# ---------------------------------------------------------------------------------------------- plan cache, first call
+def test_use_plan_cache_tiles(device):
+    """plans are keyed on whole input tiles: M 33..64 share one plan (one planned), M <= 16 and 17..32 of 32-row tiles
+    are two classes; every M's result is right; first-call cost recorded (plan / table write / rest)"""
+    w_t, w = weight(device, seed=2)
+    rows = []
+    for M, new in ((33, True), (64, False), (40, False), (16, True), (8, False), (17, True), (32, False)):
+        a, a_q = act(device, M)
+        s0 = amm.stats(device)
+        t0 = time.perf_counter()
+        y = amm.linear(a, w)
+        ttnn.synchronize_device(device)
+        t1 = time.perf_counter()
+        amm.linear(a, w)
+        ttnn.synchronize_device(device)
+        t2 = time.perf_counter()
+        s1 = amm.stats(device)
+        assert (s1["planned"] - s0["planned"] == 1) == new, (M, s1["planned"] - s0["planned"])
+        assert list(y.shape) == [1, 1, M, N0]
+        assert pcc(ttnn.to_torch(y).float(), a_q @ w_t) >= 0.998, M
+        rows.append(dict(M=M, first_ms=1e3 * (t1 - t0), second_ms=1e3 * (t2 - t1),
+                         plan_ms=1e-6 * (s1["plan_ns"] - s0["plan_ns"]),
+                         table_ms=1e-6 * (s1["store_write_ns"] - s0["store_write_ns"]),
+                         table_writes=s1["store_writes"] - s0["store_writes"], mode=w.last_info["mode"]))
+    for r in rows:
+        print("FIRSTCALL", r)
+
+
+def test_use_plan_cache_lru(device):
+    """the per-weight plan cache is bounded (least recently used out): with the bound lowered to 2, a third signature
+    evicts the oldest, which is planned again on its next call"""
+    old = amm._N.automatmul_plan_cache_limit()
+    assert old == 256
+    try:
+        amm._N.automatmul_plan_cache_limit(2)
+        w_t, w = weight(device, seed=3)
+        acts = {M: act(device, M) for M in (32, 64, 96)}
+        for M in (32, 64, 96):
+            amm.linear(acts[M][0], w)
+        e0, p0 = amm.stats()["evicted"], planned()
+        y = amm.linear(acts[96][0], w)  # still cached
+        assert planned() == p0
+        y = amm.linear(acts[32][0], w)  # evicted by 96: planned again, evicts 64
+        assert planned() == p0 + 1 and amm.stats()["evicted"] == e0 + 1
+        assert pcc(ttnn.to_torch(y).float(), acts[32][1] @ w_t) >= 0.998
+    finally:
+        amm._N.automatmul_plan_cache_limit(old)
+
+
+# ---------------------------------------------------------------------------------------------- fallback
+def test_use_fallback(device, monkeypatch):
+    """opt-in fallback: a refused call runs ttnn.linear / ttnn.matmul with the caller's arguments, recorded in
+    last_info with the refusal; off by default; AMM_FALLBACK=1 turns it on; a prepared strip weight cannot fall back"""
+    monkeypatch.delenv("AMM_FALLBACK", raising=False)
+    cg = ttnn.CoreGrid(y=4, x=8)
+    w_q, t = raw_weight(device, seed=4)
+    a, a_q = act(device, 32)
+    # core_grid: refused (automatmul plans its own grid), served by ttnn with fallback
+    with pytest.raises(ValueError, match="core_grid.*sub_device_id"):
+        amm.linear(a, t, core_grid=cg)
+    y = amm.linear(a, t, core_grid=cg, fallback=True)
+    li = amm.last_info(t)
+    assert li["mode"] == "ttnn.linear" and "core_grid" in li["fallback"], li
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.99
+    y = amm.matmul(a, t, core_grid=cg, fallback=True)
+    assert amm.last_info(t)["mode"] == "ttnn.matmul"
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.99
+    monkeypatch.setenv("AMM_FALLBACK", "1")
+    amm.linear(a, t, core_grid=cg)
+    assert amm.last_info(t)["mode"] == "ttnn.linear"
+    with pytest.raises(ValueError, match="core_grid"):
+        amm.linear(a, t, core_grid=cg, fallback=False)  # the argument wins over the environment
+    monkeypatch.delenv("AMM_FALLBACK")
+    y = amm.linear(a, t)  # the next call is automatmul's again
+    assert amm.last_info(t)["mode"] != "ttnn.linear" and "fallback" not in amm.last_info(t)
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.998
+    t2 = t
+    # unknown keyword arguments: TypeError without fallback
+    with pytest.raises(TypeError, match="unknown argument"):
+        amm.linear(a, t2, not_an_argument=1)
+    # a weight in automatmul's own layout cannot be read by ttnn
+    _, wp = weight(device)
+    with pytest.raises(ValueError, match="fallback"):
+        amm.linear(a, wp, core_grid=ttnn.CoreGrid(y=4, x=8), fallback=True)
+    # a prepared weight read in place falls back with its ttnn tensor
+    wi = amm.prepare_weight(device, t2, math_fidelity="HiFi2")
+    amm.linear(a, wi, core_grid=ttnn.CoreGrid(y=4, x=8), fallback=True)
+    assert wi.last_info["mode"] == "ttnn.linear"
+
+
+def test_use_linear_arguments(device):
+    """ttnn.linear's in0_column_offset (converted: one slice) and prefetcher_pipes (empty: accepted) are no TypeError;
+    a non-empty prefetcher_pipes is refused like global_cb"""
+    w_t, w = weight(device, seed=6)
+    torch.manual_seed(7)
+    wide_t = torch.randn(1, 1, 64, K0 + 128) * 0.5
+    wide = ttnn.from_torch(wide_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    wq = ttnn.to_torch(wide).float()
+    y = amm.linear(wide, w, in0_column_offset=96)
+    assert pcc(ttnn.to_torch(y).float(), wq[..., 96:96 + K0] @ w_t) >= 0.998
+    assert any("in0_column_offset" in s for s in w.last_info["io"]), w.last_info
+    with pytest.raises(ValueError, match="in0_column_offset"):
+        amm.linear(wide, w, in0_column_offset=16)  # not tile-aligned
+    a, a_q = act(device, 32)
+    y = amm.linear(a, w, prefetcher_pipes=[])
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_t) >= 0.998
+    with pytest.raises(ValueError, match="prefetcher_pipes"):
+        amm.linear(a, w, prefetcher_pipes=[object()])
+
+
+@pytest.mark.parametrize("name, ref", [("exp", torch.exp), ("mish", lambda x: x * torch.tanh(torch.nn.functional.softplus(x))),
+                                       ("square", torch.square)])
+def test_use_trailing_activation(device, name, ref):
+    """an activation automatmul does not fuse runs after the call (and its bias) as one ttnn.unary_chain, as ttnn.linear
+    runs it; last_info io records it; an unknown name still raises"""
+    w_t, w = weight(device, seed=8)
+    a, a_q = act(device, 64)
+    b = ttnn.from_torch(torch.randn(1, 1, 1, N0) * 0.1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, w, bias=b, activation=name)
+    exp = ref(a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N0))
+    assert pcc(ttnn.to_torch(y).float(), exp) >= 0.99
+    assert any("unary_chain" in s for s in w.last_info["io"]), w.last_info
+    y = amm.linear(a, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE) if name == "square" else name)
+    with pytest.raises(ValueError, match="not supported"):
+        amm.linear(a, w, activation="not_an_activation")
+
+
+# ---------------------------------------------------------------------------------------------- store, hardware
+def test_use_store_reserve_release(device):
+    """the argument-table store: 16 KB per core on first sight (reserve), stats; release() frees it, later calls rebuild
+    their programs with new tables (no cached program keeps a released address) and stay right"""
+    w_t, w = weight(device, seed=9)
+    assert amm.reserve(device) >= 16 * 1024
+    s = amm.stats(device)
+    assert s["store_bytes_per_core"] >= 16 * 1024 and s["store_bytes_per_core"] <= 64 * 1024
+    a, a_q = act(device, 32)
+    y0 = ttnn.to_torch(amm.linear(a, w)).float()
+    s = amm.stats(device)
+    ep = s["store_release_epoch"]
+    freed = amm.release(device)
+    assert freed >= 16 * 1024
+    s = amm.stats(device)
+    assert s["store_release_epoch"] == ep + 1 and s["store_bytes_per_core"] == 0
+    w0 = s["store_writes"]
+    y1 = ttnn.to_torch(amm.linear(a, w)).float()  # a new store and new tables
+    assert amm.stats(device)["store_writes"] > w0 or amm.stats(device)["store_converted"] == 0
+    assert torch.equal(y0, y1)
+    assert pcc(y1, a_q @ w_t) >= 0.998
+    assert amm.release(device) > 0 and amm.release(device) == 0  # nothing left the second time
+
+
+def test_use_hardware_guard(device):
+    """this Blackhole device passes the guard (8 DRAM banks, an 11 x 10 or 12 x 10 grid)"""
+    amm._N.automatmul_check_supported(device)
+    g = device.compute_with_storage_grid_size()
+    assert g.y == 10 and g.x in (11, 12)

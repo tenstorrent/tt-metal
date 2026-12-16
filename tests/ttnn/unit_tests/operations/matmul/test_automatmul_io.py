@@ -478,16 +478,18 @@ def test_io_compute_kernel_config(device, fp32, l1acc, approx):
 
 
 def test_io_program_config(device):
-    """program_config: ignored (automatmul plans its own grid and blocking) except fused_activation; core_grid
-    ignored; the tt-metal configs models pass are accepted as they are."""
+    """program_config: ignored (automatmul plans its own grid and blocking) except fused_activation; the tt-metal
+    configs models pass are accepted as they are. core_grid (USE): refused with a ValueError naming sub_device_id."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, 32, K0))
     silu = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
     pc1d = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=(8, 4), in0_block_w=4, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
         out_block_w=1, per_core_M=1, per_core_N=1, fuse_batch=True, fused_activation=silu, mcast_in0=True)
-    y = amm.linear(a, w, program_config=pc1d, core_grid=ttnn.CoreGrid(y=4, x=8))
+    y = amm.linear(a, w, program_config=pc1d)
     check("program_config:1d+silu", w, y, torch.nn.functional.silu(a_q @ w_t))
+    with pytest.raises(ValueError, match="core_grid"):
+        amm.linear(a, w, program_config=pc1d, core_grid=ttnn.CoreGrid(y=4, x=8))
     pcd = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(in0_block_w=4, per_core_M=1, per_core_N=4,
                                                                       fused_activation=None)
     y = amm.linear(a, w, program_config=pcd)
@@ -834,7 +836,9 @@ def test_io_refusals(device):
         "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),
         "output_tile": (dict(output_tile=ttnn.Tile((16, 32))), "output_tile"),
         "bias with swiglu": None,
-        "activation": (dict(activation="exp"), "not supported"),
+        "activation": (dict(activation="not_an_activation"), "not supported"),  # (USE: "exp" runs after the call)
+        "core_grid": (dict(core_grid=ttnn.CoreGrid(y=4, x=8)), "core_grid"),
+        "prefetcher_pipes": (dict(prefetcher_pipes=[object()]), "prefetcher_pipes"),
     }
     for name, c in cases.items():
         if c is None:
@@ -904,7 +908,8 @@ MODEL_CASES = {
                              odt=ttnn.bfloat16, ckc=("HiFi2", True)),
     # Mixtral prefill w1: 2D program config with fused SILU
     "mixtral_w1_silu_pc": dict(shape=(1, 1, 256, 1024), N=1792, w="dram_i", pc="2d_silu", ckc=("HiFi2", True)),
-    # Qwen3.8 QB2 fallback: rank-3 [1, S, K] with activation= and core_grid
+    # Qwen3.8 QB2 fallback: rank-3 [1, S, K] with activation= and core_grid (USE: core_grid refused; with
+    # fallback=True the call runs ttnn.linear)
     "q8_rank3_act_coregrid": dict(shape=(1, 128, 1024), N=2048, w="dram_i", act="silu", core_grid=True),
 }
 
@@ -964,6 +969,7 @@ def test_io_model_calls(device, case):
         kw["activation"] = c["act"]
     if c.get("core_grid"):
         kw["core_grid"] = ttnn.CoreGrid(y=8, x=8)
+        kw["fallback"] = True  # USE: core_grid is refused (automatmul plans its own grid); ttnn.linear serves it
     b_ref = 0
     if c.get("bias"):
         bshape = (ref_w.shape[1],) if c["bias"] == "1d" else (1, ref_w.shape[1])
