@@ -1,0 +1,5 @@
+# Task 1984 notes (ErosMax web default st10 + tx10: LCM device step on by default)
+- Code: de2712e6f13a (st10), 7a9e7f6782ed (tx10) on top of 02613b632b51 (task 1983's fl10 commit). policy.py table + test loop.
+- ttp checks on 7a9e7f6782ed: 4 passed (run 7983). ponytail.json: pass for 7a9e7f6782ed (note: stale comment test_policy line 924, left, to keep the tested tree == head).
+- Device job: chain1984 (run dir 7983, chain1984.rc), kit tt-project/t1984/ (data root /home/smarton/fasth3/data/t1984, tree-7a9e7f6782ed), job j1 = st10 + tx10, each unset/=1/=0, seed 42; rows in data/t1984/out/j1/rows.jsonl. Waiting on blx04 queue (task 1982, another owner's job). Due 11:15 PST.
+- Next: read rows (3 device seconds per cell, load1, chip clock; pass lines in spec), box hours (`bin/fasth3-box-hours add blx04 1984 <s> job`), wait `ttp landed --task 1983`, -land branch from origin/ltx-rt with the two code commits, ttp push --detach, landed notes, sulphur note (3 parts), receipt o1045, result.json.
