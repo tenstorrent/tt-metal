@@ -28,6 +28,11 @@ inline void calculate_silu_glu(
     const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
     using namespace sfpi;
     constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    // sfpi builds a literal again in every row, with one or two SFPLOADIs. Loading w_bias and w_quad once here
+    // avoids that. The cubic coefficient and 2^-32 avoid it too: they are read from vConstFloatPrgm1 and
+    // vConstFloatPrgm2, which silu_glu_init has.
+    vFloat w_bias = 127.0f + 32.0f;
+    vFloat w_quad = 3.235038207097512e-15f;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat gate_x = dst_reg[gate_tile_idx * dst_tile_size];
@@ -36,29 +41,33 @@ inline void calculate_silu_glu(
         // the polynomial in w_f, w_c's fraction, is 2^fraction.
         // e^-|z| alone flushes to 0 from |z| = 87.34, but z * e^-|z| is a normal float until z = -91.9.
         // w is a normal float until |z| = 109.5 and the factor 2^-32 handles the scale.
-        vFloat w_c = gate_a * vConstFloatPrgm0 + (127.0f + 32.0f);
+        vFloat w_c = gate_a * vConstFloatPrgm0 + w_bias;
         vFloat w_z = sfpi::max(w_c, 0.5f);
         vInt w_m = sfpi::exman(w_z, sfpi::MantissaMode::ImplicitOne);
         vInt w_s = sfpi::shft(w_m, sfpi::exexp(w_z), sfpi::ShiftMode::Logical);
         vFloat w_y = sfpi::as<vFloat>(w_s);
         vMag w_q = sfpi::exman(w_y);
         vFloat w_f = sfpi::convert<vFloat>(w_q, RoundMode::Nearest);
-        vFloat w = 1.305414094153441e-22f;
-        w = w * w_f + 3.235038207097512e-15f;
+        vFloat w = vConstFloatPrgm1 * w_f + w_quad;
         w = w * w_f + 8.286510677635306e-08f;
         w = w * w_f + 1.0f;
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
-        vFloat inv = SILU_GLU_INV_SCALE;
         vFloat gate_n = gate_x;
-        v_if(gate_x < 0.0f) { gate_n = (gate_n * w) * inv; }
+        // The reciprocal below needs w1 and each of its steps needs the one before it. The v_if needs neither.
+        // It sits between w1 and the reciprocal. up_x is read last.
+        vFloat w1 = w * vConstFloatPrgm2 + 1.0f;
+        v_if(gate_x < 0.0f) {
+            gate_n = gate_n * w;
+            gate_n = gate_n * vConstFloatPrgm2;
+        }
         v_endif;
-        vFloat w1 = w * inv + 1.0f;
         vFloat num = gate_n;
+        vFloat den = w1;
+        vFloat rcp = _silu_glu_reciprocal_(den);
         vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];
         // Every input's NaN reaches the product through a multiply-add.
         vFloat nan_z = 0.0f;
-        vFloat den = w1;
-        vFloat out = num * _silu_glu_reciprocal_(den);
+        vFloat out = num * rcp;
         out = out * up_x + nan_z;
         if constexpr (!is_fp32_dest_acc_en) {
             out = sfpi::convert<sfpi::vFloat16b>(out, sfpi::RoundMode::Nearest);
@@ -68,11 +77,13 @@ inline void calculate_silu_glu(
     }
 }
 
-// silu_glu_init resets the SFPU address counters and loads vConstFloatPrgm0, which the body reads:
-// it runs after any other SFPU op's init.
+// silu_glu_init resets the SFPU address counters and loads vConstFloatPrgm0, vConstFloatPrgm1 and
+// vConstFloatPrgm2, which the body reads: it runs after any other SFPU op's init.
 inline void silu_glu_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstFloatPrgm0 = -1.4426950216293335f;
+    sfpi::vConstFloatPrgm1 = 1.305414094153441e-22f;
+    sfpi::vConstFloatPrgm2 = SILU_GLU_INV_SCALE;
 }
 
 }  // namespace ckernel::sfpu
