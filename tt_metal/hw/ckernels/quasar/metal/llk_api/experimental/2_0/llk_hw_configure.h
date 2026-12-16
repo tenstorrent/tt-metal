@@ -104,7 +104,9 @@ inline void llk_unpack_hw_configure() {
             ckernel::experimental::llk_input_format<DESC_B.format, is_fp32_dest_acc_en>(),
         "compute_kernel_hw_startup (Quasar): unsupported input format; see llk_input_format in "
         "experimental/2_0/llk_formats.h.");
-    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(DESC_A.format, DESC_B.format);
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        ckernel::experimental::llk_detail::src_format(DESC_A.format, is_fp32_dest_acc_en),
+        ckernel::experimental::llk_detail::src_format(DESC_B.format, is_fp32_dest_acc_en));
     _llk_unpack_dest_init_();
 }
 #endif
@@ -125,7 +127,9 @@ template <
     ckernel::experimental::LLKMemDescriptor DESC_A,
     ckernel::experimental::LLKMemDescriptor DESC_B>
 inline void llk_math_hw_configure() {
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(DESC_A.format, DESC_B.format);
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(
+        ckernel::experimental::llk_detail::src_format(DESC_A.format, is_fp32_dest_acc_en),
+        ckernel::experimental::llk_detail::src_format(DESC_B.format, is_fp32_dest_acc_en));
     _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 }
 #endif

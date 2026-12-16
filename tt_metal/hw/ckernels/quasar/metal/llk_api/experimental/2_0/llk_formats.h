@@ -41,9 +41,17 @@ constexpr bool llk_tile_supported() {
 }
 
 // Kernel input formats (hw_startup): Float16_b, or Float32 at a 32-bit Dest.
+// FPU operand (SrcA/SrcB) L1 formats: Float16_b, Float32, and the 8-bit MX formats (Quasar has no Bfp8_b).
+template <DataFormat F, bool is_fp32_dest_acc_en>
+constexpr bool llk_fpu_operand_format() {
+    return F == DataFormat::Float16_b || F == DataFormat::Float32 || F == DataFormat::MxFp8R ||
+           F == DataFormat::MxFp8P || F == DataFormat::MxInt8;
+}
+
+// Kernel input formats (hw_startup): any FPU operand format. Which op takes which is checked by that op.
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_input_format() {
-    return F == DataFormat::Float16_b || (is_fp32_dest_acc_en && F == DataFormat::Float32);
+    return llk_fpu_operand_format<F, is_fp32_dest_acc_en>();
 }
 
 // Pack output formats: Float16_b, or Float32 at a 32-bit Dest.
@@ -59,6 +67,15 @@ constexpr bool llk_block_fits_dest() {
 }
 
 namespace llk_detail {
+/** @brief SrcA/SrcB register format an FPU operand's L1 format unpacks to (the host format table's rule): Float32
+ * narrows to Tf32 at a 32-bit Dest, else to Float16_b; MX block floats expand to Float16_b. */
+constexpr DataFormat src_format(const DataFormat f, const bool en_32bit_dest) {
+    if (f == DataFormat::Float32) {
+        return en_32bit_dest ? DataFormat::Tf32 : DataFormat::Float16_b;
+    }
+    return is_mx_format(f) ? DataFormat::Float16_b : f;
+}
+
 /** @brief Packer input (Dest) format: Float32 with a 32-bit Dest, else the L1 format. */
 template <LLKMemDescriptor D, bool EN_32BIT_DEST>
 constexpr DataFormat pack_src_format() {
