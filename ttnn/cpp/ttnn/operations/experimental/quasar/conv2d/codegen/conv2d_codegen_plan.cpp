@@ -66,6 +66,9 @@ constexpr i64 kKsplitDramReaders = 2;
 // row) where DEST has room for it and the pass is more than one channel tile wide (conv2d_planes_rows.hpp).
 constexpr i64 kPlanesUnitTileRows = 1;
 constexpr i64 kPlanesPassTileRows = 2;
+// The tile-rows of a pass one channel tile wide where the output's store outlasts the products
+// (Plan::planes_pass_rows).
+constexpr i64 kPlanesStoreLedPassTileRows = 1;
 constexpr i64 kPlanesDramReaders = 2;
 // PLANES's wave: a share of the PIPE wave and of the head-first wave, in tiles, and the head-first wave's first shares
 // where a unit has one channel tile, in sixths of a whole share.
@@ -1227,7 +1230,21 @@ i64 Plan::last_tiles() const { return ceil_div(geo.m_t() * geo.n_t(), planes_neo
 
 i64 Plan::planes_neo_rows() const { return ceil_div(rounds_per_group, C()); }
 
-i64 Plan::planes_pass_rows() const { return kPlanesPassTileRows; }
+i64 Plan::planes_pass_rows() const {
+    // A pass one channel tile wide loads a window tile for every product, so its products take as long in passes of
+    // one tile-row as in longer ones. Where the store of the call's output takes longer than the products of the
+    // plan's busiest NEO, the store sets the call's end, and it starts with the first pass's tiles: such a plan's
+    // passes take one tile-row each, which hands the first tiles over soonest and the later ones as the store takes
+    // them.
+    if (n_sub() == 1) {
+        const double store = static_cast<double>(geo.m_t() * geo.n_t()) * kWDramPart;
+        const double products = static_cast<double>(planes_neo_rows() * geo.k_t() * n_b()) * kWTilize;
+        if (store > products) {
+            return kPlanesStoreLedPassTileRows;
+        }
+    }
+    return kPlanesPassTileRows;
+}
 
 i64 Plan::planes_block_rows() const {
     const i64 dest_rows = dest_tiles(geo.fp32_dest_acc_en) / n_sub();
