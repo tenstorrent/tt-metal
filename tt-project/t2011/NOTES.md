@@ -77,3 +77,29 @@ rm out/<arm>/failed, send the chain again.
 Next step: tp-commit; ttp obligation progress o1081; scale note; identity reply on thread 301cc257529f9b3f;
 ttp detach t2011-pilot --idle-ok "waits on the blx04 broker" -- bash tt-project/t2011/chain2011.sh pilot D:42 M234:42 N:42 NE:42;
 hand off waiting on chain-pilot.done. Then read rows, freeze masks, F rows, lamp traces, scoring, ROWS note (promised 16:00 PST).
+
+## State at the hand-off of run 8087 (14:27 PST): waiting on the pilot
+Sent: scale note; identity reply on thread 301cc257529f9b3f = note 449322f2ed0775fc (3,780 characters, 14:22 PST);
+obligation o1081 progress recorded with commit c9602bc375d5.
+Review of drive2011.py by a subagent against the tree: no bug; patched methods exist (_before_step flash.py:459, called
+pipeline_minimax_h3.py:5607; attention forward :760, _sol_attention :410, flag read :866, reset per block each forward
+transformer_minimax_h3.py:999-1001; _run_route sol_prepass.py:655); a request-time H3_SOL_ATTN=1 does run sparse on ref2va.
+Launched 14:23 PST: `ttp detach t2011-pilot` (pid 1639410) = chain2011.sh pilot D:42 M234:42 N:42 NE:42.
+Log tt-project/state/runs/8087/t2011-pilot.log, rc file t2011-pilot.rc beside it. At 14:23 PST it waited at the occupancy
+gate: a live realtime stream of sulphur held blx04. It starts by itself when the stream ends; up to 4 jobs of 600 s.
+Wait probe: tt-project/t2011/probe2011.sh (D and M234 rendered, or chain ended, or 15:45 PST passed).
+Next wake, in this order:
+1. Read /home/smarton/fasth3/data/t2011/chain-steps.log, out/setup.jsonl, out/<arm>/results.jsonl (rows: table, table_ok,
+   wall_s, steps, sections, first_pass, y, masks). A job's log: out/run-pilot-*.log. Failed job: quote its last 20 lines.
+   If the chain is still running, leave it; if it ended with cells left (4 tries used), send it again with the same cells.
+2. Before reading any sparse arm's frames: freeze the region masks from first.png and D's clip (static background, left
+   lamp, right lamp, hands, face, detail) and the absolute floor for a zero baseline; save masks + overlay PNG to
+   /home/smarton/fasth3/private/flash-sparse-schedule/. Write the analysis script here (analyze2011.py), run it through
+   tt-project/harness/bin/fasth3-cpu: F = mean |Y[t]-Y[t-1]| per mask (BT.709 Y/255 from frames.yuv) for pairs 1-242,
+   24-242, 1-23, last 48, absolute and ratio to D (fail over 1.10 x D on a static region); lamp windows: mean-luma trace,
+   arm minus D as bias with sign and duration, on/off; PSNR/PCC against D; audio cosine; side-by-side mp4 (D left, arm
+   right, about 1280 px); VBench only through fasth3-score.
+3. `ttp note "ROWS flash sparse schedule pilot: ..."` as soon as D, C (= D) and M234 are read (promised about 16:00 PST);
+   N and NE follow. `ttp obligation progress o1081` with the rows file.
+4. Held-out seeds only for at most 2 passing arms: chain2011.sh held D:51,52 <arm>:51,52. Then the second ROWS note, INDEX.txt,
+   the terminal reply on thread 301cc257529f9b3f, `ttp obligation receipt o1081`, result.json with message, cells, no_push.
