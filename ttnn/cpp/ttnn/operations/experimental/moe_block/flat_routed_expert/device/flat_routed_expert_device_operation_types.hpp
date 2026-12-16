@@ -16,20 +16,13 @@
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
-// Each relay's words: its snake's freed word at offset 0 (x_injector_writer zeroes it every launch, the snake head
-// counts the freed x slots into it - gate_up_x_forwarder), in one 16 B slot.
-constexpr uint32_t kRelayWordsBytes = 16;
-
-// The layout / program choices a caller makes for the flat routed expert: part of the plan cache key and of every
-// program hash. -1: unset (the plan's own choice). The plan itself is fixed: every gate/up core reads its own weight
-// blocks on NOC0 (one read in flight at 16+ local experts with whole-tile gate / up, else two; pieces of at least 6
-// KB), even gate/up and down splits, x read once by one helper relay a rectangle and fed along unicast snakes; an
-// expert is pinned only at 8 x the next one's rows.
+// Layout options are part of both the plan cache key and the program hash.
+// The four direct X feeders use per-head semaphores to reclaim ring slots.
 struct FlatLayoutOptions {
     // the arena's L1 budget, bytes a core (-1: the L1 bank). The plan fits it: 128-row sub-blocks with 3 down-core h
     // buffers, then 2 h buffers, then fewer sub-block rows (the MoE block: the combine's arena)
     int32_t arena_bytes = -1;
-    // x's data format after the tilize (the relays' tilize / landing slots, the gate/up cores' x CB): bf16 (else
+    // x's data format after the tilize (the feeders' tilized super-blocks, the gate/up cores' x CB): bf16 (else
     // bfp8, the default). Doubles x's L1 a slot.
     bool x_bf16 = false;
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
@@ -67,7 +60,7 @@ struct FlatRoutedExpertParams {
     // combine overlap (flat_program.hpp): the y writers report each local expert to the combine's collector once its
     // rows have landed; the 4 report args sit at this runtime-arg index (0: off)
     uint32_t cmb_rt = 0;
-    // combine overlap: the y writers' L1 hand-off args after the report args (y_row_major.hpp combine_handoff)
+    // Stream Y to combine through L1. Select this before planning since it affects the sub-block size.
     bool y_l1 = false;
     FlatLayoutOptions layout;
 
@@ -117,7 +110,6 @@ struct FlatRoutedExpertInputs {
     Tensor down_weights;       // per-down-core bank regions
     Tensor done_words;         // persistent L1 words on the down coordinators (zero; the op leaves them zero)
     Tensor arena;              // L1 scratch on every role core (FlatRoutedExpertPlan::arena_tiles x 32 rows a core)
-    Tensor words;              // L1 words on the x relays
     Tensor output;             // y [rows, H], DRAM interleaved (only active experts' rows written)
     // indexed mode: [1, rows] uint32 row-major DRAM; flat row r reads x row token_index[r] (x = e.g. all-gathered
     // tokens instead of a dispatch buffer)

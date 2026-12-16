@@ -26,8 +26,8 @@ namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
 inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
-inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kRmChunks = 4;  // x feeder: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;   // x feeder: tilized super-blocks buffered
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
 inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
@@ -49,7 +49,7 @@ inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
 // the same plan). One subgrid; the gate/up cores read their own weight blocks (each weight slot's cores from the
-// slot's bank); even gate/up and down splits; x read once by the helper relays and fed along unicast snakes.
+// slot's bank); even gate/up and down splits; x read once by the direct feeders and fed along unicast snakes.
 struct FlatRoutedExpertPlan {
     using Core = tt::tt_metal::CoreCoord;
 
@@ -101,10 +101,7 @@ struct FlatRoutedExpertPlan {
     // gate/up core j of weight slot r
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
-    // ---- the x relays
-    uint32_t helper_relays_per_primary = 1;
-    uint32_t relay_landing_slots = 3;   // super-block slots in a primary relay's landing rings
-    uint32_t relay_stride = 2;          // super-blocks rotate over the relays: 1 + helper_relays_per_primary
+    // ---- the x feeders
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
@@ -133,16 +130,16 @@ struct FlatRoutedExpertPlan {
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
-    // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
+    // h buffers, output; the x feeders: row-major chunks at 0, super-blocks; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
-    uint32_t super_block_offset = 0, relay_landing_offset = 0;
+    uint32_t super_block_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
-    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;
+    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, x_feeder_arena_bytes = 0;
     // a weight slot's gate/up region (bytes per core region)
     uint32_t gate_up_weight_region_bytes = 0;
     // The down weights' layout (down_weight_reader.cpp reads by it, flat_weight_regions packs by it):
@@ -162,7 +159,7 @@ struct FlatRoutedExpertPlan {
     // ---- role cores (logical)
     // each DRAM bank's anchor: its optimal worker core (gate/up cores are placed by their NOC0 hops from it)
     std::vector<Core> bank_anchor_cores;
-    std::vector<Core> gate_up_cores, idle_gate_up_cores, relay_cores, down_cores;
+    std::vector<Core> gate_up_cores, idle_gate_up_cores, x_feeder_cores, down_cores;
     std::vector<Core> coordinator_cores;  // the core that holds the call's done words (the first down core)
     // the gate/up rectangles: x0, x1, y0, y1
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> gate_up_rectangles;
@@ -170,12 +167,12 @@ struct FlatRoutedExpertPlan {
     std::map<uint32_t, uint32_t> down_chain_predecessor, down_chain_successor;
     std::vector<uint32_t> down_chain_heads;
 
-    // gate_up_cores + down_cores + relay_cores + idle_gate_up_cores
+    // gate_up_cores + down_cores + x_feeder_cores + idle_gate_up_cores
     std::vector<Core> arena_cores() const;
     // The arena a call leaves free on the flat expert cores, up to arena_end (the caller's arena bytes a core): cores
     // with the same free spans ([begin, end) offsets, 64 B aligned) - what the combine lands rows in
-    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; primary relays: below their landing
-    // rings (they read / tilize nothing) and past them; helper relays: from the landing rings' offset (they only send);
+    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; x feeders: after their row-major
+    // and tilized super-block buffers up to CBs 6 / 7;
     // idle / spare cores: all of it (no kernel there, no CB bound); every arena core: past CBs 6 / 7. Down cores: past
     // CBs 6 / 7 (their out CB takes the room up to them).
     struct FreeL1 {
@@ -183,7 +180,7 @@ struct FlatRoutedExpertPlan {
         std::vector<std::pair<uint32_t, uint32_t>> spans;
     };
     std::vector<FreeL1> free_l1(uint32_t arena_end) const;
-    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, relays)
+    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, feeders)
     std::vector<Core> work_cores() const;
     // the gate/up rectangle a core is in
     uint32_t rectangle_of(const Core& c) const;

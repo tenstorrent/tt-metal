@@ -11,8 +11,10 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
 #include <algorithm>
+
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <map>
 #include <string>
 
@@ -29,7 +31,6 @@
 #include <unordered_map>
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
-
 namespace factory_detail {
 using tt::tt_metal::CoreCoord;
 // The flat expert's compile-time options by name (kernels/flat_options.hpp): every kernel of the program gets all of
@@ -38,12 +39,41 @@ using Options = std::map<std::string, uint32_t>;
 using tt::constants::TILE_HEIGHT;
 
 constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
-// semaphore ids (16 created in order on every role core)
-constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
-                   GATH2 = 15;
-// the gate/up cores' grant counter: the receiver counts the landing slots it frees, the weight reads
-// (gate_up_weight_read.hpp) fill granted slots only (id 1 is otherwise unused on them)
-constexpr uint32_t GRANT = 1;
+// Semaphore IDs are local to a core. The feeder, gate/up and down roles can reuse IDs across roles.
+constexpr uint32_t kFlatSemaphoreCount = 16;
+constexpr uint32_t MAILBOX = 0, GRANT = 1, XCONS = 2, XEND = 3;
+constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, SCHED_READY = 11, HSFREE = 12,
+                   GATH1 = 14, GATH2 = 15;
+constexpr std::array<uint32_t, 4> kFeederArrivalSem = {HARR, DONE, HSFREE, GATH1};
+constexpr uint32_t X_HEAD0_FREED = HARR, X_HEAD1_FREED = GO;
+
+constexpr bool valid_role_semaphores(std::initializer_list<uint32_t> ids) {
+    uint32_t seen = 0;
+    for (uint32_t id : ids) {
+        if (id >= kFlatSemaphoreCount || (seen & (1u << id)) != 0) {
+            return false;
+        }
+        seen |= 1u << id;
+    }
+    return true;
+}
+static_assert(valid_role_semaphores({SCHED_READY, X_HEAD0_FREED, X_HEAD1_FREED}));
+static_assert(valid_role_semaphores(
+    {SCHED_READY,
+     MAILBOX,
+     GRANT,
+     XCONS,
+     XEND,
+     DATA,
+     GO,
+     XARR,
+     SFREE,
+     kFeederArrivalSem[0],
+     kFeederArrivalSem[1],
+     kFeederArrivalSem[2],
+     kFeederArrivalSem[3]}));
+static_assert(valid_role_semaphores({SCHED_READY, HARR, HSFREE, DONE, GATH, GATH1, GATH2}));
+
 constexpr const char* KDIR = "ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/";
 
 // A runtime-arg list whose buffer-address words are recorded for the cache-hit patch.
@@ -142,8 +172,13 @@ FlatProgramHandles add_flat_routed_expert_program(
         return static_cast<uint32_t>((q.x << 16) | q.y);
     };
     const uint32_t E = p.experts_per_chip, MT = p.row_tiles_per_sub_block, NP = p.gate_up_pairs_per_core,
-                   V = p.sub_blocks_per_chip, It = p.intermediate_tiles, Ht = p.hidden_tiles;
+                   It = p.intermediate_tiles, Ht = p.hidden_tiles;
     const uint32_t w_tile = p.weight_tile_bytes, banks = p.dram_banks, NR = p.gate_up_rectangles.size();
+    constexpr uint32_t num_feeders = kFeederArrivalSem.size();
+    TT_FATAL(
+        p.x_feeder_cores.size() == num_feeders,
+        "flat_routed_expert: expected 4 X feeders, got {}",
+        p.x_feeder_cores.size());
     const uint32_t n_slots = p.gate_up_weight_slots, ngu = p.gate_up_cores.size(), ND = p.down_cores.size();
     TT_FATAL(
         n_slots == banks,
@@ -187,14 +222,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     for (uint32_t ci = 0; ci < ngu; ++ci) {
         rect_cores[p.rectangle_of(p.gate_up_cores[ci])].push_back(ci);
     }
-    // x delivery: x is read from DRAM once, by the helper relays (one per gate/up rectangle), and delivered by unicast
-    // "snakes", not multicast (a relay's multicast into its rectangle wedged NOC0 beside the weight and DRAM traffic).
-    // Each primary relay writes its blocks into its rectangle's snake head; every gate/up core then forwards each block
-    // to the next core of the snake (down a column, wrapping inside the rectangle, one column over, on down) once that
-    // core has freed the block's ring slot. A block travels as x_pieces pieces, each forwarded as soon as it has
-    // arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
-    // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp).
-    // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
+    // x delivery: x is read from DRAM once by 4 symmetric direct feeders (one quarter of the super-blocks each) and
+    // delivered by unicast "snakes", not multicast (multicast into the rectangle wedged NOC0 beside the weight and DRAM
+    // traffic). All feeders write their blocks directly into both rectangles' snake heads; every gate/up core then
+    // forwards each block to the next core of its snake (down a column, wrapping inside the rectangle, one column over,
+    // on down) once that core has freed the block's ring slot. A block travels as x_pieces pieces, each forwarded as
+    // soon as it has arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
+    // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp). (a
+    // piece is one NoC write into L1: its size a multiple of the L1 alignment)
     const auto props = tt::tt_metal::experimental::get_device_properties(mesh_device);
     const uint32_t l1_align = props.node_local_mem_alignment();
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
@@ -202,29 +237,33 @@ FlatProgramHandles add_flat_routed_expert_program(
     // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
     // kXPieces (set with the op), or 2 / 1 when 4 pieces would not be L1-aligned.
     constexpr uint32_t kXPieces = 4;
-    const uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(kXPieces) ? kXPieces : (aligned(2) ? 2 : 1));
+    const uint32_t x_pieces =
+        (XR < MT || XR <= 2) && aligned(XR) ? XR : (aligned(kXPieces) ? kXPieces : (aligned(2) ? 2 : 1));
     // Pieces the forwarder keeps in flight: X_FWD_DEPTH while it forwards a schedule entry (an expert, or a pinned
     // expert's share) of at least X_FWD_DEEP_ROW_TILES row tiles, X_FWD_SHALLOW for shorter entries (whose weight
     // reads, beside it on the NOC, it would slow). Measured against 3 everywhere on a P150: GLM-5.3 4x4 10240 uniform
     // 1218.3 -> 1157 us (-5.1%), DSV4.1-Flash 8x4 5120 hot -12.1%, K3 8x4 5120 hot -2.8%, no case +0.3% or more;
     // short experts (GLM-5.3 8x4 5120 uniform) stay at 3. The forwarder's transaction ids are 1 .. X_FWD_DEPTH; the
     // weight reads' on the same RISC start at 8.
-    constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
+    constexpr uint32_t X_FWD_DEPTH = 6u;
+    constexpr uint32_t X_FWD_SHALLOW = 3u, X_FWD_DEEP_ROW_TILES = 6u;
     // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
-    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
+    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads");
     log_info(
         tt::LogOp,
-        "flat_routed_expert: x read once (helpers), unicast snakes: {} pieces a block, {} in flight for schedule "
+        "flat_routed_expert: 4 direct x feeders, unicast snakes: {} pieces a block, {} in flight for schedule "
         "entries of {}+ row tiles, else {}",
         x_pieces,
         X_FWD_DEPTH,
         X_FWD_DEEP_ROW_TILES,
         X_FWD_SHALLOW);
     struct XLink {
-        uint32_t pred = 0, succ0 = 0;
+        uint32_t pred = 0, succ0 = 0, snake = 0;
     };
     std::vector<XLink> xlink(ngu);
-    std::vector<uint32_t> x_head(NR, 0);  // each rectangle's snake head (gate/up index)
+    std::vector<uint32_t> x_head(NR, 0);
+    // Start both vertical snakes (west and east) on the row of the first feeder when possible.
+    const uint32_t feeder_row = p.x_feeder_cores[0].y;
     for (uint32_t k = 0; k < NR; ++k) {
         const auto [x0, x1, y0, y1] = p.gate_up_rectangles[k];
         std::map<std::pair<uint32_t, uint32_t>, uint32_t> at;
@@ -233,23 +272,21 @@ FlatProgramHandles add_flat_routed_expert_program(
         }
         const uint32_t W = x1 - x0 + 1, H = y1 - y0 + 1;
         TT_FATAL(at.size() == W * H, "flat x snakes: rectangle {} is not full of gate/up cores", k);
-        // the snake: from the relay's row, down a column (wrapping inside the rectangle, one NoC hop a step, NOC0:
-        // east / south), one column over, on down from that row - every core forwards once
-        const uint32_t yr = std::clamp<uint32_t>(p.relay_cores[k].y, y0, y1);
         std::vector<uint32_t> seq;
-        uint32_t row = yr;
+        uint32_t row = std::clamp<uint32_t>(feeder_row, y0, y1);
         for (uint32_t i = 0; i < W; ++i) {
             for (uint32_t r = 0; r < H; ++r) {
                 const uint32_t y = y0 + (row - y0 + r) % H;
                 seq.push_back(at.at({x0 + i, y}));
                 if (r + 1 == H) {
-                    row = y;  // the next column starts on this row
+                    row = y;
                 }
             }
         }
         x_head[k] = seq.front();
         for (size_t j = 0; j < seq.size(); ++j) {
             XLink& l = xlink[seq[j]];
+            l.snake = k;
             l.pred = j ? pk(p.gate_up_cores[seq[j - 1]]) : 0;
             l.succ0 = j + 1 < seq.size() ? pk(p.gate_up_cores[seq[j + 1]]) : 0;
         }
@@ -286,6 +323,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     }
     options["down_weights_per_load"] = dn_reg ? 1 : 0;
     options["schedule_scratch_bytes"] = dyn_half;
+    options["is_schedule_leader"] = 0;
+    options["schedule_leader_xy"] = pk(p.x_feeder_cores[0]);
+    options["schedule_ready_sem"] = SCHED_READY;
     options["schedule_page_bytes"] = meta_bytes;
     options["local_experts"] = E;
     options["hidden_tiles"] = Ht;
@@ -299,14 +339,20 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_slot_free_sem"] = SFREE;
     options["x_indexed"] = t.token_index.has_value() ? 1 : 0;
     options["x_chain_pieces"] = x_pieces;
-    // x (the primaries' writes into the snake heads, the snake's forwarding) gets unicast VC 3 to itself, so it does
+    // x (the feeders' writes into the snake heads and the snake's forwarding) gets unicast VC 3 to itself, so it does
     // not queue behind other traffic: h is on VC 0, the weight read requests and the default writes on 1, row-major y
     // on 2 (the combine uses none of them).
     options["x_vc"] = 3;
-    options["x_credit_sem"] = 0;  // (an x primary relay's own)
+    for (uint32_t feeder_index = 0; feeder_index < num_feeders; ++feeder_index) {
+        const auto option_prefix = "x_feeder" + std::to_string(feeder_index);
+        options[option_prefix + "_xy"] = pk(p.x_feeder_cores[feeder_index]);
+        options[option_prefix + "_arr_sem"] = kFeederArrivalSem[feeder_index];
+    }
+    options["x_head0_freed_sem"] = X_HEAD0_FREED;
+    options["x_head1_freed_sem"] = X_HEAD1_FREED;
     // the gate/up cores: the x receiver's consumed / end counts for the x forwarder (semaphores 2 / 3, free there)
-    options["x_consumed_sem"] = 2;
-    options["x_end_sem"] = 3;
+    options["x_consumed_sem"] = XCONS;
+    options["x_end_sem"] = XEND;
     // gate/up weights read by the gate/up cores (gate_up_weight_read.hpp): the receiver's grant counter (GRANT) and
     // its landed-blocks count (DATA), semaphore 0 the loads-list mailbox to the NCRISC reader
     options["gate_up_block_tiles"] = p.weight_block_tiles;
@@ -323,7 +369,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
-    options["gate_up_mailbox_sem"] = 0;
+    options["gate_up_mailbox_sem"] = MAILBOX;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;
     // Start-up cap: until a gate/up core has its first x row group (all K blocks of the first x_row_tiles rows), it
@@ -358,12 +404,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["down_columns"] = 0;  // (the down kernels': their column width's)
     options["down_k_block_tiles"] = 0;
     options["down_block_tiles"] = 0;
+    options["stream_h_halves"] = 0;
     options["down_weight_ring_blocks"] = 0;
     options["combine_writer_index_arg"] = 0;  // (the y writers', running with the combine)
     options["combine_report_arg"] = 0;
     options["combine_handoff_arg"] = 0;
     // h pieces per sub-block down the chains
-    constexpr uint32_t H_PIECES = 32;
+    const bool short_h = MT == 2 && NP == 1 && E >= 16 && p.gate_up_row_passes;
+    const uint32_t H_PIECES = short_h ? 16u : 32u;
 
     // ---- kernels + runtime args ----
     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
@@ -464,20 +512,13 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
         return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
     };
-    // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
-    auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };
-    auto rl_sb = [&](uint32_t idx) {
-        uint32_t n = 0;
-        for (uint32_t g = 0; g < V * p.super_blocks; ++g) {
-            n += g % p.relay_stride == rl_off(idx);
-        }
-        return n;
-    };
+    // x feeders: 4 symmetric direct feeders (read / tilize one quarter of x each, inject directly into both snake
+    // heads)
     {
-        // indexed mode: the token index address is the relay reader's last runtime arg (after dyn)
+        // indexed mode: the token index address is the feeder reader's last runtime arg (after dyn)
         const bool indexed = t.token_index.has_value();
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
-        // the relay reads x in segments of sbt x 32 bf16 (one super-block row): a segment must not straddle two x
+        // the feeder reads x in segments of sbt x 32 bf16 (one super-block row): a segment must not straddle two x
         // pages (they sit in different banks), so the page is a multiple of the segment or divides it
         const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes, seg_bytes = p.row_segment_bytes;
         TT_FATAL(
@@ -489,10 +530,8 @@ FlatProgramHandles add_flat_routed_expert_program(
             p.hidden / t.x.logical_shape()[-1],
             seg_bytes);
         TT_FATAL(kRmChunks % XRD_BATCH == 0, "flat_routed_expert: XRD_BATCH must divide the row-major chunks");
-        // x reads on NOC1, the relays' sends on NOC0 (one RISC per NoC on a relay: dedicated-NoC mode)
-        const std::vector<CoreCoord> x_helper_cores(p.relay_cores.begin() + NR, p.relay_cores.end());
-        // the CB the reader fills with row-major chunks and the tilizer empties (x_row_major_cb), the CB of the tilized
-        // super-blocks (x_super_block_cb)
+        // All four X feeders run the same pipeline (BRISC NOC1 reads 1/4 of x, TRISC tilizes, NCRISC NOC0
+        // writes directly into both snake heads' x rings).
         constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1;
         const Options x_reader_options = with_added(
             options,
@@ -501,79 +540,52 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"row_chunks_per_read_barrier", XRD_BATCH},
              {"token_index_arg", idx_arg},
              {"x_pages_per_row", p.hidden / t.x.logical_shape()[-1]}});
-        // (the helpers read / tilize all of x; the primaries only multicast it)
         const auto k_x_reader =
-            dm("x_injector_reader.cpp", x_helper_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_reader_options);
+            dm("x_injector_reader.cpp", p.x_feeder_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_reader_options);
         cp("x_injector_tilize_compute.cpp",
-           x_helper_cores,
+           p.x_feeder_cores,
            with_added(options, {{"x_row_major_cb", X_ROW_MAJOR_CB}, {"x_super_block_cb", X_SUPER_BLOCK_CB}}));
-        // one kernel per primary, its credits to the helpers on its own semaphore (5 / 6 there)
-        std::vector<KernelHandle> k_x_injectors;
-        k_x_injectors.reserve(NR);
-        for (uint32_t q = 0; q < NR; ++q) {
-            k_x_injectors.push_back(
+        std::vector<KernelHandle> k_x_writers;
+        k_x_writers.reserve(num_feeders);
+        for (uint32_t feeder_index = 0; feeder_index < num_feeders; ++feeder_index) {
+            Options x_writer_options = with_added(
+                options,
+                {{"x_super_block_cb", X_SUPER_BLOCK_CB}, {"x_feeder_arr_sem", kFeederArrivalSem[feeder_index]}});
+            if (feeder_index == 0) {
+                x_writer_options["is_schedule_leader"] = 1;
+            }
+            k_x_writers.push_back(
                 dm("x_injector_writer.cpp",
-                   {p.relay_cores[q]},
+                   {p.x_feeder_cores[feeder_index]},
                    DataMovementProcessor::RISCV_1,
                    NOC::NOC_0,
-                   with(options, {{"x_credit_sem", 5 + q}})));
+                   x_writer_options));
         }
-        // one kernel per helper k: its arrivals are semaphore {4, 7}[k] on both primaries, its credits come back on 5
-        // (primary 0) and 6 (primary 1)
-        std::vector<KernelHandle> k_x_helpers;
-        k_x_helpers.reserve(NR);
-        for (uint32_t k = 0; k < NR; ++k) {
-            k_x_helpers.push_back(
-                dm("x_injector_helper_writer.cpp",
-                   {p.relay_cores[NR + k]},
-                   DataMovementProcessor::RISCV_1,
-                   NOC::NOC_0,
-                   with_added(
-                       options,
-                       {{"x_super_block_cb", X_SUPER_BLOCK_CB},
-                        {"x_landing_slots", p.relay_landing_slots},
-                        {"x_primary_data_sem", k ? 7u : 4u},
-                        {"x_helper_credit_sem", 5}})));
+        // The leader signals its own BRISC locally. Notify every other worker with one unicast.
+        auto& schedule_recipients = program.kernels[k_x_writers[0]].common_runtime_args;
+        schedule_recipients.push_back(0);
+        for (const auto& core : p.work_cores()) {
+            if (core != p.x_feeder_cores[0]) {
+                schedule_recipients.push_back(pk(core));
+            }
         }
-        // (a super-block as the x path ships it: XR row tiles. On the primary, helper k's landing ring starts after k
-        // rings of relay_landing_slots such super-blocks - x_injector_writer.cpp)
-        const uint32_t sbb = XR * p.super_block_tiles * x_tile;
-        for (uint32_t idx = 0; idx < p.relay_cores.size(); ++idx) {
-            const CoreCoord rl = p.relay_cores[idx];
-            const uint32_t k = idx % NR;
-            if (idx >= NR) {  // helper k: the super-blocks g % 2 == k of the whole stream
-                Args xr;
-                xr.a(FlatAddr::X).lit(NR).lit(k).cat(dyn);
-                if (indexed) {
-                    xr.a(FlatAddr::TokenIndex);
-                }
-                add_rt(k_x_reader, rl, xr);
+        schedule_recipients[0] = static_cast<uint32_t>(schedule_recipients.size() - 1);
+        for (uint32_t feeder_index = 0; feeder_index < num_feeders; ++feeder_index) {
+            const CoreCoord feeder_core = p.x_feeder_cores[feeder_index];
+            Args x_reader_args;
+            x_reader_args.a(FlatAddr::X).lit(num_feeders).lit(feeder_index).cat(dyn);
+            if (indexed) {
+                x_reader_args.a(FlatAddr::TokenIndex);
             }
-            if (idx < NR) {
-                // the snake head and its freed word, helper 0's xy, the landing rings, their slots, helper 1's xy
-                // (rectangle 0's first - helper k's ring k), then the expert_schedule.hpp args
-                Args xm;
-                xm.a(FlatAddr::Arena, p.x_ring_offset)
-                    .lit(pk(p.gate_up_cores[x_head[k]]))
-                    .a(FlatAddr::Words)
-                    .lit(pk(p.relay_cores[NR]))
-                    .a(FlatAddr::Arena, p.relay_landing_offset)
-                    .lit(p.relay_landing_slots)
-                    .lit(pk(p.relay_cores[NR + 1]));
-                xm.cat(dyn);
-                add_rt(k_x_injectors[idx], rl, xm);
-            } else {
-                Args hl;
-                hl.lit(pk(p.relay_cores[0]))  // (primary 0 first, ring k on both primaries)
-                    .a(FlatAddr::Arena, p.relay_landing_offset + k * p.relay_landing_slots * sbb)
-                    .lit(rl_sb(idx))
-                    .lit(1)
-                    .lit(0)
-                    .cat(dyn);
-                hl.lit(NR).lit(k);             // (x_injector_helper_writer.cpp: every NR-th super-block from k)
-                hl.lit(pk(p.relay_cores[1]));  // (the second primary)
-                add_rt(k_x_helpers[k], rl, hl);
-            }
+            add_rt(k_x_reader, feeder_core, x_reader_args);
+            Args x_writer_args;
+            x_writer_args.a(FlatAddr::Arena, p.x_ring_offset)
+                .lit(pk(p.gate_up_cores[x_head[0]]))
+                .lit(pk(p.gate_up_cores[x_head[1]]))
+                .lit(num_feeders)
+                .lit(feeder_index);
+            x_writer_args.cat(dyn);
+            add_rt(k_x_writers[feeder_index], feeder_core, x_writer_args);
         }
     }
 
@@ -637,14 +649,13 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .lit(p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile)
                     .a(FlatAddr::Arena, 0);
                 add_rt(kr, gc, a);
-                // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
+                // x ring, predecessor (+ its free word's sem), successor, snake index (0 or 1)
                 Args f;
                 f.a(FlatAddr::Arena, p.x_ring_offset)
                     .lit(xlink[ci].pred)
                     .lit(SFREE)
                     .lit(xlink[ci].succ0)
-                    .lit(pk(p.relay_cores[p.rectangle_of(gc)]))
-                    .a(FlatAddr::Words, 0);
+                    .lit(xlink[ci].snake);
                 f.cat(gw);
                 add_rt(k_x_forwarder, gc, f);
                 set_runtime_args(program.kernels[kc], gc, std::vector<uint32_t>{(cg_ * p.units_per_core) & 1u});
@@ -681,7 +692,8 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_weight_ring_blocks", ring},
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
-             {"down_block_tiles", slot}});
+             {"down_block_tiles", slot},
+             {"stream_h_halves", short_h && nblk % 2 == 0}});
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
@@ -749,7 +761,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                 return semaphore.core_type == tt::CoreType::WORKER && semaphore.core_ranges.intersects(all_crs);
             }),
         "flat_routed_expert: a semaphore already on the flat expert's cores (its ids 0..15 are fixed)");
-    for (uint32_t semaphore_id = 0; semaphore_id < 16; ++semaphore_id) {
+    for (uint32_t semaphore_id = 0; semaphore_id < kFlatSemaphoreCount; ++semaphore_id) {
         program.semaphores.push_back(
             SemaphoreDescriptor{.id = semaphore_id, .core_ranges = all_crs, .initial_value = 0});
     }
@@ -795,16 +807,15 @@ FlatProgramHandles add_flat_routed_expert_program(
             tt::DataFormat::Float16_b,
             kBf16TileBytes);
     };
-    // (the read / tilize CBs on the helper relays only: the primaries read nothing - their arena there is free)
-    const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
+    // All four x feeders get rm_cb (CB 0) and sb_cb (CB 1)
     arena_cb(
         0,
         0,
         kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
-        helper_relays,
+        p.x_feeder_cores,
         tt::DataFormat::Float16_b,
         p.row_segment_bytes);
-    arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, helper_relays, xf, x_tile);
+    arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, p.x_feeder_cores, xf, x_tile);
     arena_cb(1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, wf, w_tile);
     arena_cb(0, p.x_ring_offset, x_ring_bytes, p.gate_up_cores, xf, x_tile);
     arena_cb(3, p.h_local_offset, p.down_h_buffers * MT * p.h_tiles_per_core * h_tile, p.gate_up_cores, hf, h_tile);
@@ -847,16 +858,14 @@ std::array<uint32_t, static_cast<size_t>(FlatAddr::Count)> flat_source_addresses
     addr[size_t(FlatAddr::Down)] = t.down_weights.buffer()->address();
     addr[size_t(FlatAddr::Done)] = t.done_words.buffer()->address();
     addr[size_t(FlatAddr::Arena)] = t.arena.buffer()->address();
-    addr[size_t(FlatAddr::Words)] = t.words.buffer()->address();
     addr[size_t(FlatAddr::TokenIndex)] = t.token_index ? t.token_index->buffer()->address() : 0;
     return addr;
 }
 
-FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan, bool y_l1) {
+FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan) {
     cfg.y_row_major = true;
     // (the writers report local experts in slot order, with cumulative counts: combine_done.hpp)
     cfg.cmb_rt = 48 + static_cast<uint32_t>(plan.gate_up_cores.size()) + 2 * cfg.experts_per_chip;
-    cfg.y_l1 = y_l1;
     return cfg;
 }
 
@@ -937,8 +946,8 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
     for (const auto& range : tensor_coords.ranges()) {
         // (every chip's program is the same: one program for the range)
         tt::tt_metal::ProgramDescriptor desc;
-        const auto handles =
-            add_flat_routed_expert_program(desc, mesh_device, cfg, *flat_routed_expert_plan(mesh_device, cfg), t);
+        const auto& plan = *flat_routed_expert_plan(mesh_device, cfg);
+        auto handles = add_flat_routed_expert_program(desc, mesh_device, cfg, plan, t, std::nullopt);
         // (the args stay runtime args: every address arg is rewritten on a hit, the descriptor holds offsets only)
         ProgramAddresses addresses;
         for (const auto& patch : handles.patches) {

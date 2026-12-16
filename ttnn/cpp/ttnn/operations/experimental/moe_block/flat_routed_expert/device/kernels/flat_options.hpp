@@ -36,6 +36,9 @@ constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
+constexpr uint32_t is_schedule_leader = get_named_compile_time_arg_val("is_schedule_leader");
+constexpr uint32_t schedule_leader_xy = get_named_compile_time_arg_val("schedule_leader_xy");
+constexpr uint32_t schedule_ready_sem = get_named_compile_time_arg_val("schedule_ready_sem");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
@@ -62,14 +65,23 @@ constexpr uint32_t super_blocks_per_sub_block = get_named_compile_time_arg_val("
 constexpr uint32_t x_block_k_tiles = get_named_compile_time_arg_val("x_block_k_tiles");
 // x pieces a gate/up core's x block arrives in (the x arrival semaphore counts pieces)
 constexpr uint32_t x_chain_pieces = get_named_compile_time_arg_val("x_chain_pieces");
-// unicast VC of the x writes (the primaries' into the snake heads, the snake's forwarding): their own
+// unicast VC of the x writes (the feeders' into the snake heads, the snake's forwarding): their own
 constexpr uint32_t x_vc = get_named_compile_time_arg_val("x_vc");
-// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the primary relay, else from the
+// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the feeders, else from the
 // predecessor); and the count of x blocks the core's successor freed (the forwarder's, on the predecessor)
 constexpr uint32_t x_arrived_sem = get_named_compile_time_arg_val("x_arrived_sem");
 constexpr uint32_t x_slot_free_sem = get_named_compile_time_arg_val("x_slot_free_sem");
-// x primary relays: the semaphore on the helpers that this primary returns freed landing slots on
-constexpr uint32_t x_credit_sem = get_named_compile_time_arg_val("x_credit_sem");
+// Direct feeders post arrivals separately. Each head returns credits to all feeders.
+constexpr uint32_t x_feeder0_xy = get_named_compile_time_arg_val("x_feeder0_xy");
+constexpr uint32_t x_feeder1_xy = get_named_compile_time_arg_val("x_feeder1_xy");
+constexpr uint32_t x_feeder2_xy = get_named_compile_time_arg_val("x_feeder2_xy");
+constexpr uint32_t x_feeder3_xy = get_named_compile_time_arg_val("x_feeder3_xy");
+constexpr uint32_t x_feeder0_arr_sem = get_named_compile_time_arg_val("x_feeder0_arr_sem");
+constexpr uint32_t x_feeder1_arr_sem = get_named_compile_time_arg_val("x_feeder1_arr_sem");
+constexpr uint32_t x_feeder2_arr_sem = get_named_compile_time_arg_val("x_feeder2_arr_sem");
+constexpr uint32_t x_feeder3_arr_sem = get_named_compile_time_arg_val("x_feeder3_arr_sem");
+constexpr uint32_t x_head0_freed_sem = get_named_compile_time_arg_val("x_head0_freed_sem");
+constexpr uint32_t x_head1_freed_sem = get_named_compile_time_arg_val("x_head1_freed_sem");
 // gate/up cores: the semaphores the x receiver publishes its consumed-block count and its end count in, for the x
 // forwarder on the other RISC
 constexpr uint32_t x_consumed_sem = get_named_compile_time_arg_val("x_consumed_sem");

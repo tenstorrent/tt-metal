@@ -80,9 +80,6 @@ class _FakeOps:
         self.tails += 1
         return ("w_up", round(float(latent_up.sum()), 3))
 
-    def flat_routed_expert_plan(self, mesh, Hr, I, epc, E, m, *, weights_bf8, pin, layout):
-        return SimpleNamespace(as_dict=lambda: dict(layout))
-
 
 @pytest.fixture
 def ops(monkeypatch):
@@ -137,7 +134,7 @@ def _block(head_lay, flat=None, accumulators=16):
         dtypes=SimpleNamespace(shared_weights="WeightDtype.Bf8"),
         accumulators=accumulators,
         row_blocks=1,
-        expert_kw={"max_tokens_per_expert": 5120, "layout": dict(flat or FLAT)},
+        plan=SimpleNamespace(flat_plan=SimpleNamespace(as_dict=lambda: dict(flat or FLAT))),
     )
 
 
