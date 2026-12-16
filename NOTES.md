@@ -1,12 +1,6 @@
-# Task 1942 notes (updated 20:05 PST 12-15)
-Done: kit in tt-project/t1942 (drive1942.py, run1942.sh, chain1942.sh, blx04-submit.sh, env1942.yaml), copied to
-/home/smarton/fasth3/data/t1942/job; tree = t1936's (c43101b15110), dit cache leaves symlinked.
-Arms: plain (t2va) p83 = 8 small+3 full LCM (f302 plain cell), p32 = 3+2 LCM; voice (ref2va) v1 = one pass Euler 8 steps
-(as served), vs = 3+2 LCM split keys, load has MINIMAX_H3_WARMUP_SPLIT_VOICE (same keys), warm_split_voice() called.
-Seeds 42-44, seed 42 of each arm untimed (saved), timed rows 43/44.
-Running: `ttp detach chain1942` (run dir state/runs/7743: chain1942.log/.rc); steps c1: plain:p83,p32 then voice:v1,vs, 3 tries each.
-Waits on blx04 occupancy (live user stream, 20:01 PST). Rows: /home/smarton/fasth3/data/t1942/out/c1/{plain,voice}/rows.jsonl,
-clips/frames/audio next to them. Job log: data/t1942/chain-steps.log.
-Next: when rc exists -> box-hours add, rows table (fasth3_ab.py table), quality reads (ECAPA /home/smarton/fasth3/data/ecapa,
-background tool /home/smarton/fasth3/private/background-stability/TOOL), ROWS notes, sheet in /home/smarton/fasth3/private/,
-reply to sulphur (ttp note --reply 6787fa22d24ca837) or fix path if vs falls back/errors/worse.
+# t1942 NOTES (20:30 PST 12-15)
+- Done: FIRST note, ROWS-0 to sulphur (reply note 0a4054e702602994: lowest commit b660986d6069, warm key d57307c1cdd5, tip c43101b15110; 54bc1bd94258 lacks both), box note 20:28.
+- Box: blx04 only (guest builds differ from tip by 7 ttnn/tt_metal files, no ErosMax dit-cache leaves). Chain c1 (run 7743, pid 3525560, log state/runs/7743/chain1942.log) waits at `ttp occupancy --wait` (live stream since 20:01).
+- Kit: tt-project/t1942 (copied to /home/smarton/fasth3/data/t1942/job). Arms: plain p83 (8+3, f302's cell), p32 (3+2); voice v1 (one pass), vs (3+2 split keys as h3.py sends, warm key set). No vs83 arm: with SPLIT_VOICE on serving sends the split recipe (2+2/3+2), not 8+3.
+- Rows land in /home/smarton/fasth3/data/t1942/out/c1/{plain,voice}/rows.jsonl; steps log data/t1942/chain-steps.log.
+- Next: when chain-steps.log shows the first job, note the box + start time; after each job `bin/fasth3-box-hours add blx04 1942 <s> <what>`; then fasth3_ab.py table --reconcile, quality reads (ECAPA voice match, sound, frames, brightness 8/24/120, flicker, background stability, accuracy parts 1-3), sheet under /home/smarton/fasth3/private/, ROWS notes, hand sulphur via ttp note --reply 6787fa22d24ca837, o951 progress every 2 h (last 20:28), receipt at the end.
