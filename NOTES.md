@@ -25,7 +25,7 @@ A miss: do not land; report with the frames.
 ## Next
 1. CPU read of 1965's six clips on yyz2-c31u02 (rule above).
 2. Kit in tt-project/t1972 (copy of 1965's, arm A = key unset, arm B = "0", neighbour clip), staged tree
-   /home/smarton/fasth3/data/t1972/tree-cefd938a0909, ledger entry, device-lint, one blx04 broker job.
+   /home/smarton/fasth3/data/t1972/tree-4af6a1471e5b, ledger entry, device-lint, one blx04 broker job.
 3. Gate, land (land branch, ttp checks --target origin/ltx-rt, ponytail, ttp push), landed note, gap row, sulphur note.
 
 ## 1965 evidence
@@ -40,9 +40,15 @@ A miss: do not land; report with the frames.
   (`$TTP_RUN_DIR/cpuread2.rc`, run 7912); rows land in `tt-project/t1972/cpu-read/*.jsonl`. Judge by the rule above.
 - Device kit (tt-project/t1972/, from task 1965's): `drive1972.py` (arm `on` = key unset = arm A; arm `off` = key "0" =
   arm B; same order and pictures as 1965, then the neighbouring job `nb`: the same request at 6 s, 158 frames, seed 42,
-  pictures moved 200, key unset), `run1972.sh <budget> <label>` (process 1 on data/t1972/tree-cefd938a0909: A/B + nb;
+  pictures moved 200, key unset), `run1972.sh <budget> <label>` (process 1 on data/t1972/tree-4af6a1471e5b: A/B + nb;
   process 2 on data/t1965/tree-d2770f22abba: nb alone into `<out>/nb-base`), `chain1972.sh <name> <label>:<tries>`
   (budget 560, TIMEOUT 590), `blx04-submit.sh`, `env1972.yaml`.
 - Next: stage tree + kit under /home/smarton/fasth3/data/t1972 (ledger entry), device-lint, occupancy, `check` mode,
   `ttp detach chain1972 --idle-ok "waits on the blx04 broker" -- bash .../chain1972.sh c1 a:2`. Then compare shas:
   arm `on` = 1965 a2 on shas, arm `off` = 1965 off shas, nb sha head = nb sha base; then land (see above).
+
+## State 07:14 PST 12-16 (after the 6th compaction)
+- CPU read: done, every line holds (`tt-project/t1972/cpu-read/TABLE.md`; rule above). Remote folder on yyz2-c31u02 removed.
+- Land head: `4af6a1471e5b` in worktree `tt-project/worktrees/t1972-land` (branch `ttp/t1972-land` = origin/ltx-rt 02551066d492 + cherry-pick of cefd938a0909). Tests on it: 482 passed, 1 skipped (`state/runs/7912/out/clip-6.log`, `scratch/land-tests.sh`).
+- Device job: chain `chain1972` (detached; `state/runs/7912/chain1972.rc`), blx04 broker job 053 submitted 07:12:56 PST after 5 refusals (another owner's job waited). Rows: `/home/smarton/fasth3/data/t1972/out/a-1/rows.jsonl`; neighbour on the base tree: `.../out/a-1/nb-base/rows.jsonl`. Ledger entry #11071 covers `/home/smarton/fasth3/data/t1972`.
+- Next, in order: (1) ponytail lane on 4af6a1471e5b -> `state/runs/7912/ponytail.json`; `ttp checks --target origin/ltx-rt` and `ttp slop --diff` in the land worktree. (2) When the job ends: `bin/fasth3-box-hours add blx04 1972 <s> <what>`; gate = no cut/failed row; arm `on` (key unset) sha + audio_sha equal 1965 a2's `on` rows, arm `off` (=0) equal its `off` rows (`/home/smarton/fasth3/data/t1965/out/a2-1/rows.jsonl`); `on` logs hold "stepped on the device", `off` and `nb` do not; nb sha equal between head and nb-base; seconds via `fasth3_ab.py table rows.jsonl --reconcile off on forwards,set-up | fasth3-reconcile`. (3) Gate holds: check origin/ltx-rt is still 02551066d492, `ttp push --detach` from the land worktree, `ttp note "landed: ..."`, remove the land worktree and branch. (4) `fasth3-gap-row beyond-list <s> <commit> 1972`, add 1972 to that row's owners (`tp-commit`), note to sulphur (no line telling serving to set a key; no user clip takes the cell today), `sulphur note <id>` here. (5) result.json.

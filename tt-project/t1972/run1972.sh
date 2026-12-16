@@ -9,7 +9,7 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; CHECK=${3:--}
 Q=/home/smarton/fasth3/data/t1972; T=/home/smarton/fasth3/data/t1942; B=/home/smarton/fasth3/data/builds/91b739f8f40b
-DRV=$Q/job/drive1972.py; W=${T1972_TREE:-$Q/tree-cefd938a0909}
+DRV=$Q/job/drive1972.py; W=${T1972_TREE:-$Q/tree-4af6a1471e5b}
 # The base tree (ltx-rt before the default), read only: the neighbouring job's clip there must be the head's bytes.
 WB=${T1972_BASE_TREE:-/home/smarton/fasth3/data/t1965/tree-d2770f22abba}
 IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
