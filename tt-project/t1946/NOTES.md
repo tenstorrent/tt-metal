@@ -16,3 +16,9 @@
 - Read: 4x8 voice-encoder time-shard is not the cause (job script sets MINIMAX_H3_AUDIO_T_SHARD=0; 12-13 tree predates it). Packing/caps/rotary: no place found where voice rows are dropped (subagent read, cites in the PLAN note). Open: recipe (6 vs 8 fwd), voice position (first in 12-13, last tonight), tree.
 - Running: ttp detach t1946-chain-a (run 7775): chain1946.sh chain-a "a:-:6f-af,6f-al,1p-al,1p-af:3" -> data/t1946/out/a/voice. Waits on blx04's users-first check (stream, 22:27 PST). Fallback c21u08 after 23:45 PST (staging ledger #10923; leaf not built there).
 - Next: when chain-a ends, copy audio-*.npy to c31u02 clips/e1946a/wav, run measure1735.py, ROWS + sulphur notes; then run (b) on the 12-13 tree (build 7521c0d87053) 6 fwd voice first.
+
+## 23:07 PST 12-15 (run 7778, after the 22:46 update, msg 6474)
+- Owner's agent: no job to f201/f202/gbh01/gbh02 (they hold old 10Eros warm for a live stream). Run (a) goes at blx04's first free read, else c21u08 from 23:45 PST.
+- Served tree 54bc1bd94258 (build a29b7b89691c) and 12-13 tree a03c58046a92 (build 7521c0d87053): builds exist on blx04; sources snapshotted to data/t1946/tree-<commit> (git archive). run1946.sh: label prefix s- = served tree, o- = 12-13 tree.
+- Detached: t1946-chain-a (waits on blx04 users-first), t1946-chain-b (waits for chain-a.done, then s-served 1p-af,1p-al and o-1213 6f-af,1p-af), t1946-stage-build (rsync of build 91b739f8f40b to c21u08, ~4 of 6.9 G at 23:06), t1946-c21 (starter: 23:45 PST, leaf build + run (a) on c21u08 unless chain-a has started). Kit: tt-project/t1946/c21/ (commit 6f7150a00d8f).
+- Served recipe note (serving note 748405a91d939e12): served ErosMax voice+first+last = h3-10eros-max-r2v twin, 8 forwards (9 points), Euler, one pass, list [voice, first, last]. Our 1p-af arm = that (steps 9, no low-res), but it also sets MINIMAX_H3_PROMPT_KEYFRAMES=1 (task 1942 form): say so in ROWS. No served box runs c43101b15110 or a03c58046a92.

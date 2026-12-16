@@ -10,7 +10,13 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; PARMS=${3:?plain arms or -}; VARMS=${4:?voice arms or -}; CHECK=${5:--}; VOICEFILE=${6:-}
 Q=/home/smarton/fasth3/data/t1946; T=/home/smarton/fasth3/data/t1942; B=/home/smarton/fasth3/data/builds/91b739f8f40b; DRV=$Q/job/drive1946.py
-W=$T/tree; IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
+W=$T/tree
+# label prefix picks the tree: s- = served tree 54bc1bd94258 (build a29b7b89691c), o- = the 12-13 tree a03c58046a92 (build 7521c0d87053)
+case "$L" in
+  s-*) W=$Q/tree-54bc1bd94258; B=/home/smarton/fasth3/data/builds/a29b7b89691c ;;
+  o-*) W=$Q/tree-a03c58046a92; B=/home/smarton/fasth3/data/builds/7521c0d87053 ;;
+esac
+IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
 VOICE=${VOICEFILE:-$T/in/voiceB-ref.wav}
 LEAF=$T/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1946: budget $BUDGET is outside 150..570"; exit 2; }
