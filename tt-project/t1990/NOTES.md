@@ -10,3 +10,7 @@ Side against mid of the device's second-pass sound against the authors' final so
 Quality rows (read alike on pass-1 and pass-2 sound): LUFS, peak and clipped samples, noise floor, words understood, start of speech against the picture (within one frame of the first-pass clip), length. A row worse for the second-pass sound = no landing, proposal only.
 Speed: arm b slower than arm a by over 0.05 s a clip = say so and stop before landing.
 Picture: byte-identical between the head before and the landing head.
+
+## State (11:05 PST)
+Kit committed (19d8e931818a). Job R submitted via chain1990.sh (detached t1990-chain; state /home/smarton/fasth3/data/t1990/R.state, log chain.log, done marker chain.done). Plan order momo.a, momo.b, hedge.a, hedge.b, momo.a2 (repeat for steady a seconds + determinism).
+Next: read rows in data/t1990/out/v1t (rows.jsonl, done-*.json, audio-*.npy); run t1981 reader (stage-read1981.sh, tab1981.py) vs authors' final/pass-1; apply the pre-registered lines; pairs in private/audio-pass2/; ROWS note; if same/close and no worse row: land (drop `and layout.num_condition_audio_rows`), tests, checks, default-path run, ponytail, push, sulphur note.
