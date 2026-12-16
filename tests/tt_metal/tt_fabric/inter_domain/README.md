@@ -119,6 +119,19 @@ domain (default 2).
 | `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
 | `WorkerKeepsItsConnection` | A worker held open across a link reset sends again after reconnect. |
 | `RequestsStopAtTheGate` | Stopping requests lets the accepted request finish and rejects the next request. Allowing them again restores delivery. |
+| `CallsInDrainChangeNothing` | Cleanup and disconnect leave idle ports unchanged. |
+| `CleanupIdle` | Idle cleanup preserves drop counts. A timed-out connect restores the previous peer and allows a retry. |
+| `CleanupUnknownPeer` | Cleanup of an unknown or unconnected peer leaves the ports unchanged. |
+| `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
+| `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. The healthy side needs at least two chips. |
+| `CleanupCountsPacketsFromTheFailedDomain` | The receiver counts traffic from a peer that continues sending. The failed side needs at least two chips. |
+| `ReconnectWhileThePeerStillSends` | Old traffic arriving during connect stays out of the new session. |
+| `DisconnectWaitsForTheNewSessionsPeer` | A stale marker cannot finish a new session's disconnect. |
+| `WorkerSurvivesACleanup` | A blocked worker finishes its accepted request and rejects the next one. Fresh traffic lands after reconnect. |
+
+Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
+Wait for separate evidence of completion before reusing those buffers or completion counters.
 
 ### Environment
 
@@ -191,7 +204,8 @@ Each connection in `Sanity`, `AllPairs`, `AllAtOnce`, `PeerDrops*` and the lifec
 planned transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
 the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
 each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
-The launcher fails if any rank logs `no disconnect from the peer, forcing`, even if gtest passes.
+A disconnect that gets no marker from the peer does not force: `disconnect_inter_domain` throws with the router in
+`NOTIFY_HOST`, so the case fails.
 
 A run passes only if all of these hold:
 

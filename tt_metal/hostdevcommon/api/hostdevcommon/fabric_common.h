@@ -1168,15 +1168,22 @@ constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t
     return command != command_ack;
 }
 
-static_assert(sizeof(InterDomainRouterControl) == 112);
+static_assert(sizeof(InterDomainRouterControl) == 144);
 static_assert(offsetof(InterDomainRouterControl, command) == 0);
 static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
-static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) == 80);
+static_assert(offsetof(InterDomainRouterControl, marker_count) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker_payload) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) % 16 == 0);
 static_assert(
     offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
-static_assert(offsetof(InterDomainRouterControl, split_enabled) == 96);
+static_assert(offsetof(InterDomainRouterControl, split_enabled) % 16 == 0);
+static_assert(
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) == offsetof(InterDomainRouterControl, split_enabled) + 4);
+static_assert(
+    offsetof(InterDomainRouterControl, wave_drops_recorded) ==
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) + 4);
 
 // The request gate of a core that issues requests into other domains: per destination domain, whether its request
 // handler accepts a new request. The host writes `entries`; the handler writes the two counters and nothing else.

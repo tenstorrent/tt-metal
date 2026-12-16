@@ -63,32 +63,36 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
 // identifies the attempted peer. Throws std::runtime_error if inter-domain fabric is disabled.
 InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 
-// Connect and disconnect calls on the same port must not overlap.
-// Both hosts must confirm success before sending. If only one connects, disconnect that end.
+// Connect, disconnect and cleanup calls on the same port must not overlap.
+// Both hosts must confirm success before sending. If only one connects, clean up that end.
 // Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
 // A failed precondition throws std::runtime_error without modifying the port.
-// Before connecting, wait for senders on the port's chip to finish. Packets published after the last drain
-// pass can reach the new peer.
+// An existing drain wave requires all markers and recorded drop counts. Repeat cleanup for the recorded peer
+// if the router has since dropped more packets from workers, forwarding channels or the cable.
+// Wait for senders on the port's chip to finish. They post no marker and can send into the new session
+// after the host checks the drop counters.
 //
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
-// restores the previous peer ID and throws std::runtime_error. Success enables any auxiliary split.
+// restores the previous peer ID and throws std::runtime_error. Success clears the wave and enables any auxiliary split.
 void connect_inter_domain(
     const InterDomainPort& port,
     uint32_t domain_id,
     const InterDomainMetadata& peer,
     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Requires a live router. Disables any auxiliary split and returns in DRAIN with no pending request.
-// An idle port needs no command. Otherwise waits up to `timeout` for the peer's marker unless `force` is set.
-// On timeout, forces disconnect and throws std::runtime_error if the router has not reached DRAIN within 5 s.
+// Requires a live router and a timeout of 1 to 2^32 - 1 ms. A failed precondition throws std::runtime_error
+// without modifying the port. Returns in DRAIN with no pending request.
+// Disables splitting onto an auxiliary port even if the port is already idle. Stops no requests: the caller stops them
+// (stop_inter_domain_requests) before a graceful disconnect, since what a handler sends after it is dropped in DRAIN.
 //
-// Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
-// packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
-// Stop producers before a graceful disconnect. Call stop_inter_domain_requests for each handler and wait for
-// already accepted requests to finish.
-void disconnect_inter_domain(
-    const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
+// A graceful disconnect from service requires the peer's marker within `timeout`, which the router times. Without it
+// the router enters NOTIFY_HOST, which a late marker does not leave, and the call throws std::runtime_error naming that
+// state, without forcing a disconnect. A router already waiting for a marker restarts its wait with `timeout`; one in
+// NOTIFY_HOST stays there and the call throws the same error. A router that has not finished the request 5 s after
+// `timeout` makes the call throw std::runtime_error with the outcome unresolved. For a failed peer, or to leave
+// NOTIFY_HOST, use force_disconnect_inter_domain_peer.
+void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // A core that runs the inter-domain request handler, and its InterDomainRequestGate.
 struct InterDomainRequestHandler {
@@ -127,6 +131,51 @@ void stop_inter_domain_requests(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,
     std::span<const InterDomainRequestHandler> handlers);
+
+// Use the root mesh device of all of this process's chips: port discovery covers the fabric context and the marker
+// target counts the mesh device's chips.
+// A submesh (a mesh device with a parent, unit meshes included) throws std::runtime_error before any port changes.
+// Serialize commands on the affected ports. Cleanup returns the ports that required a forced disconnect or drain
+// confirmation for `peer_domain_id`. It disables splitting onto affected auxiliary routers. The drain excludes
+// packets already in the owner's receive relay.
+// Confirmation covers outbound traffic. Incoming writes already forwarded beyond the receiver can still land.
+// Success alone does not establish that their destination buffers or completion counters are safe to reuse.
+//
+// Each wave requires one count per chip. The host supplies the exit chip's count only. A retry resumes pending
+// waves and confirms a wave whose markers arrived after the previous call stopped waiting. Drops after confirmation
+// require a new wave.
+//
+// A sender on a forced port's own chip keeps its connection and is credited for every slot it had in flight or
+// waiting, so it runs on; the router drops and counts what it sends after. A confirmed wave does not show that such a
+// sender finished: the caller waits for every one before it treats the drain as confirmed.
+//
+// Each forced router gets its own `timeout`, 1 to 2^32 - 1 ms; any other value throws std::runtime_error before any
+// handler or port changes. A timeout throws std::runtime_error and stops the scan at that port.
+// Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws
+// std::runtime_error listing ports with missing markers.
+//
+// Stops new requests toward the peer on `handlers` (stop_inter_domain_requests) before it touches a router; a handler
+// not named is not stopped.
+std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t peer_domain_id,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30),
+    std::span<const InterDomainRequestHandler> handlers = {});
+
+// Where one chip's drain marker for `port`'s wave is written. Fixed for the life of the fabric.
+struct InterDomainDrainMarker {
+    FabricNodeId exit_node{MeshId{0}, 0};  // the port's chip: the marker's fabric destination
+    tt::tt_metal::CoreCoord router_core;   // the port's router on that chip, virtual NoC coordinates
+    uint32_t payload_addr = 0;             // 16 bytes of any value are written here
+    uint32_t count_addr = 0;               // then this 32-bit counter is incremented by 1 over the NoC
+};
+
+// The marker of `port`. A chip other than `exit_node` posts it as one fused write and flushed atomic increment,
+// routed to `exit_node` for local delivery (not out the cable), on the connection and routing plane its requests
+// toward `port` use, after its last such request and only while the port's wave is pending. One per chip per wave:
+// a count above the target makes the cleanup and connect calls throw. The exit chip posts none; the cleanup counts
+// it. Reads no device memory. Throws std::runtime_error when inter-domain fabric is off or the port has no router.
+InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port);
 
 // Read on device with WorkerToFabricEdmSender::build_from_args.
 void append_inter_domain_connection_rt_args(

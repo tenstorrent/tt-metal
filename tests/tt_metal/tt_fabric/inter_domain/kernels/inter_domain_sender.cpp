@@ -36,6 +36,9 @@ bool request_accepted(volatile tt_l1_ptr tt::tt_fabric::InterDomainRequestGate* 
 //   3: a unicast inside one domain, with the final destination as the target and no cable override
 // Each destination is one request toward `dst_domain`: at the first one the request gate rejects, it sends nothing
 // more. `gate` 0: no gate, every request is sent.
+// Then, where the marker group's count address is nonzero, one drain marker (get_inter_domain_drain_marker) on the
+// same connection: 16 bytes into the inter-domain router's marker payload and +1 on its marker count, delivered on
+// the marker's chip. Not in mode 0: there the connection is the cable's own and the marker would leave by it.
 // Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
 // a hold before each request but the first and before the close.
 void kernel_main() {
@@ -51,6 +54,12 @@ void kernel_main() {
     auto* gate =
         reinterpret_cast<volatile tt_l1_ptr tt::tt_fabric::InterDomainRequestGate*>(get_arg_val<uint32_t>(i++));
     const uint32_t dst_domain = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_chip = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_mesh = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_x = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_y = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_payload_addr = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_count_addr = get_arg_val<uint32_t>(i++);
     auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
@@ -112,6 +121,21 @@ void kernel_main() {
                 *progress = ++published;
             }
         }
+    }
+    if (marker_count_addr != 0) {
+        ASSERT(route != 0);
+        constexpr uint32_t kMarkerBytes = 16;
+        fabric_set_unicast_route(header, marker_chip, marker_mesh);
+        header->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(marker_x, marker_y, marker_payload_addr),
+                get_noc_addr(marker_x, marker_y, marker_count_addr),
+                1,
+                /*flush=*/true},
+            kMarkerBytes);
+        sender.wait_for_empty_write_slot();
+        sender.send_payload_without_header_non_blocking_from_address(src_addr, kMarkerBytes);
+        sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
     }
     if (hold != nullptr) {
         hold[0] = ++holds;
