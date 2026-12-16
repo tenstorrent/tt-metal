@@ -301,6 +301,7 @@ class SpecRunner:
         # spec2 Stage B (DSV41_SPEC2_SAMPLED; DSV41_SPEC2_ALLOC=1 allocates the buffers without turning it on, for in-boot A/B): one set of
         # persistent buffers per drafter (all k, all buckets), allocated before any trace; the flag itself is read at each capture
         self.s2, self.dec.s2, self.dec.s2_live, self.s2_on, self.tid_s2 = None, None, False, False, None
+        self.tid_b2m = self.pack_b2m = None
         if self.sampled and self.draft and (S2.sampled_on() or os.environ.get("DSV41_SPEC2_ALLOC", "0") == "1"):
             root = self.drafter_root
             if getattr(root, "_s2bufs", None) is None:
@@ -633,8 +634,9 @@ class SpecRunner:
                 ttnn.execute_trace(self.md, self.tid_b1, cq_id=0, blocking=False)
                 hs1 = self._rb_issue(self.pack_b1)  # (reads of [a | m] queued right behind B1)
                 ev1 = ttnn.record_event(self.md, 0)
-                ttnn.execute_trace(self.md, self.tid_b2, cq_id=0, blocking=False)
-                hs2 = self._rb_issue(self.pack_b2)
+                b2m = gp is not None and self.tid_b2m is not None
+                ttnn.execute_trace(self.md, self.tid_b2m if b2m else self.tid_b2, cq_id=0, blocking=False)
+                hs2 = self._rb_issue(self.pack_b2m if b2m else self.pack_b2)
                 ev2 = ttnn.record_event(self.md, 0)
                 ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
                 self.sample_stats["rows"] += 1
@@ -870,6 +872,7 @@ class SpecRunner:
         self.cur_bucket = P
         self.cur_logits = t.get("logits")
         self.tid_s2, self.s2_on = t.get("tid_s2"), bool(t.get("s2"))
+        self.tid_b2m, self.pack_b2m = t.get("tid_b2m"), t.get("pack_b2m")
 
     def capture_trace(self):
         dec = self.dec
@@ -939,6 +942,14 @@ class SpecRunner:
                     t["pack_b2"] = dec.pack2
                     if SPEC2_DUMP:
                         t["s2_d_b"] = getattr(dec, "spec2_d", None)
+                    if (
+                        s2_on and self.mask_on
+                    ):  # (grammar-masked rounds draft argmax for every user: the stock trace B2, no sampled tail)
+                        dec.s2_live = False
+                        t["tid_b2m"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                        dec.forward_tail2()
+                        ttnn.end_trace_capture(self.md, t["tid_b2m"], cq_id=0)
+                        t["pack_b2m"] = dec.pack2
                 else:
                     t["tid_b"] = ttnn.begin_trace_capture(self.md, cq_id=0)
                     dec.forward_tail()
@@ -977,7 +988,7 @@ class SpecRunner:
 
     def release(self):
         for t in self.tr.values():
-            for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2", "tid_s2"):
+            for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2", "tid_s2", "tid_b2m"):
                 if t.get(name) is not None:
                     ttnn.release_trace(self.md, t[name])
             if t.get("tid_s") is not None:
