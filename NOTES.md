@@ -41,7 +41,36 @@ where voice rows are dropped.
 - both follow: premise fails. Change no file, hand off done, outcome rejected, with `v1`
   and `vs` on Momo as the evidence that the low reads belong to that scene.
 
-## Next step
+## Locate job 977 (blx04, 00:47-00:52 PST, 271.7 s, tree c43101b15110, process WITH the split warm-up key)
+
+Voice measure (sB = similarity to voice B, sA = wrong-voice control), seeds 42 / 43 / 44:
+- `1p-af` one pass 8 forwards, woman scene: 0.448 / 0.505 / 0.511 (sA 0.03-0.09)
+- `vs-af` split as task 1942 sends it, woman scene: 0.543 / 0.555 / 0.509 (sA -0.01-0.08)
+- `vsr-af` split, sound of the small stage: 0.454 / 0.477 / 0.496
+- `vse-af` split with Euler: 0.558 / 0.547 / 0.584
+- `l3-af` 3 full LCM forwards: 0.480 / 0.403 / 0.473
+- `v1` task 1942's one pass, Momo scene, seed 42: 0.008 (sA 0.096)
+- `vs` task 1942's split, Momo scene, seed 42: 0.105 (sA 0.120)
+Frames of `v1` and `vs` equal task 1942's clips (sha cafb310396, 60ed555b64).
+
+PREMISE FAILS: the split follows the voice on the woman scene (each seed >= 0.30 and within
+0.10 of one pass). The low reads belong to task 1942's request form (Momo prompt
+/home/smarton/fasth3/data/t1912/in/prompt.txt, home.png as first and last), in the same
+process. No file change. Rows: /home/smarton/fasth3/data/t1947/out/loc/measures-e1947-loc.jsonl,
+extra-e1947-loc.jsonl. Measure script: tt-project/t1947/measure1947.sh.
+
+Coordinator updates: 00:33 (reply to sulphur's note 38824b8a3ce6e606 with the result),
+00:47 (name the difference between 1942's and 1946's forms; read serving's form, read only;
+ROWS note), 00:52 (blx04: take turns with task 1946, hold a job at most 30 min).
+
+## Next step (00:59 PST)
+
+1. Read the Momo prompt and serving's form (worker.py _prep_h3 987-1039) and name what in
+   1942's form loses the voice (prompt or pictures); a cross job (woman prompt + home.png,
+   Momo prompt + woman pictures, one pass, seed 42) only if the read does not settle it.
+2. ROWS note, reply to sulphur's note 38824b8a3ce6e606, hand off done / rejected, no_push.
+
+## Old next step (superseded)
 
 1. When out/loc/voice has audio-*.npy: copy them to yyz2-c31u02
    /mnt/raid/smarton/fasth3-t1735/clips/e1947/wav/ and measure as
