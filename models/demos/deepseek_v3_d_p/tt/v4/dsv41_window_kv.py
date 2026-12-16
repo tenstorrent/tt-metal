@@ -25,7 +25,7 @@ class TtV41WindowKV(LightweightModule):
         """Return normalized and rotated [1, 1, tokens, 512] rows before window updates."""
         if (
             len(x.shape) != 4
-            or tuple(x.shape[:2]) != (1, 1)
+            or tuple(x.shape)[:2] != (1, 1)
             or x.shape[-1] != self.wkv.shape[0]
             or x.dtype != ttnn.bfloat16
         ):
