@@ -311,10 +311,11 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         R"doc(
         moe_routed_combine and a reduce-scatter of its output in one program (Blackhole), the way
         matmul_reduce_scatter_async pairs a matmul with it: the combine's rows are num_batches equal batches
-        ([B, 1, T, d], T = rows / B, whole tiles per ring position), written batch after batch, and
-        reduce_scatter_minimal_async's ring kernels (on their own cores in the last rows of the grid) reduce-scatter
-        each batch along T over cluster_axis while the next one is combined. Bit-identical to moe_routed_combine,
-        then ttnn.reduce_scatter of the (1, B, T, d) result along dim 2.
+        ([B, 1, T, d], T = rows / B, whole tiles per ring position), and reduce_scatter_minimal_async's ring kernels
+        (on their own cores in the last rows of the grid) reduce-scatter them along T over cluster_axis. The combine
+        writes the rows in the order the ring reads them (per ring step, per batch) and releases each (step, batch)
+        group as it lands, so the reduce-scatter runs beside the combine. Bit-identical to moe_routed_combine, then
+        ttnn.reduce_scatter of the (1, B, T, d) result along dim 2.
 
         Semaphores: multi_device_global_semaphore (3) and barrier_semaphore belong to this op alone. Create them
         once, e.g. ``[ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(3)]`` and one more for the barrier,
@@ -332,7 +333,7 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         Keyword Args:
             num_links, topology: as reduce_scatter_minimal_async (its workers per link: as ttnn.reduce_scatter picks
                 them for the size; they take whole grid rows from the combine).
-            num_batches (int, optional): batches of rows (default 1: the reduce-scatter starts after the combine).
+            num_batches (int, optional): batches of rows (default 1).
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
 
         Returns:
