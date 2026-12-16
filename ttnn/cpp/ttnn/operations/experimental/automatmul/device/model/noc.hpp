@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstdint>
@@ -84,6 +85,24 @@ inline constexpr double REQ_A = 5.0;
 // One door's floor per read request, cycles. Measured: IBW 269155, 576 B reads at 32.0-32.2 B/clk at 1.345 GHz
 // (1088 B and up are byte-bound). DESIGN §2.32 CMO round 4.
 inline constexpr double T_REQ_MIN = 18.0;
+// PRV-10 (DESIGN §2.42): one door's time per read at saturation by request size, cycles. Measured: exabox 285773
+// (qb2-120-p03t06 d0, one door = bank 2, 16 readers x 15 in flight, NoC0, AICLK cycles): 64 / 256 / 576 / 1088 B at
+// 15.77 / 16.50 / 18.04 / 23.23 cycles (4.06 / 15.51 / 31.94 / 46.84 B/clk; 576 B = IBW 269155's 18.0, 1088 B the
+// channel). Linear between the small-read points; above 576 B the channel binds (CH_GBPS) and the floor stays at 18.04.
+inline double door_read_floor(double nbytes) {
+    if (nbytes <= 256.0) {
+        return 15.77 + (16.50 - 15.77) * (std::max(nbytes, 64.0) - 64.0) / 192.0;
+    }
+    return nbytes <= 576.0 ? 16.50 + (18.04 - 16.50) * (nbytes - 256.0) / 320.0 : 18.04;
+}
+// PRV-10: a door's accept to response-head time, cycles: the unloaded single-reader round trip to the door less the
+// same loop's round trip to a Tensix L1 page at the same hops (17), + the L1's own NOC_L1_READ 6 (ttsim-perf,
+// Spec-level), less the DRAM response's streaming beyond its flits. Measured: exabox 285773, 64 / 576 / 1088 B:
+// 143.6 / 141.7 / 147.6 (RT 416.3 / 425.2 / 443.2 vs L1 278.7 / 287.2 / 296.5 cycles); 29 hops: +99.5..111.9 DRAM,
+// +110..112 L1 (9.2-9.3 per hop). Not read by the default price: the unloaded slot loop it fed, DOOR_RD x
+// (DOOR_LAT + FL), is refuted by the same job (8 slots of 144 + FL cycles would cap a door at 18.3 cycles per 64 B
+// read; measured 15.77)
+inline constexpr double DOOR_LAT_CYC = 144.0;
 // DOOR_RD: reads one DRAM door holds accepted, each held until its response's tail leaves the door's NIU. Measured:
 // NTP 266622 (72 requests queue below row 7 = 8 door reads + 4 x 16 flits). DESIGN §2.30, §2.32 CMO round 4, §2.33.
 // DOOR_HOL_N: reads door_hol_frac simulates per (k, cap); a numerical sample size, not a hardware value.

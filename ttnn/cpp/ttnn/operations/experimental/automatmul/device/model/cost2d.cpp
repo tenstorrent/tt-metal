@@ -127,7 +127,8 @@ constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A
 // nb > 2. Measured: MEAS_cp s10 (55-70 / 127-141 / 63-86); DESIGN §2.4 (FASTBLK). 3 tiles: the mean of 2 and 4 [A].
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
-// pack); multicore programs only. Measured lumped: MEAS_cp s4 (+90 one stream, 100-110 two); register COMP.
+// pack); multicore programs only. Measured: MEAS_cp s4's direct probe, +90 per K block with one landing stream, 95-113
+// with two (in0 and in1: 100); PRV (DESIGN §2.42) retagged it from "measured lumped / COMP".
 // C_REM_SWITCH 60 cycles per subblock row and K block: the two re-programs around a remainder subblock (mop_sync drain
 // + 9 MOP config writes). Not measured: [NM] prediction, DESIGN §2.12.
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
@@ -152,13 +153,18 @@ constexpr double WR_FLIT_CYC = 2048.0 / 64.0 + 1.0;  // ISR-7d (_cost2d C): a 2 
 // Measured: exabox 257781, the last K block's reload 113 / 113 / 109 cycles per tile shorter with bf16 partials
 // (DESIGN §2.25 ISR-7).
 constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
-// AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
-// (an environment switch, not a _debug.py hook; DESIGN §2.25 ISR-7, §4 INT-1)
+// AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook)
+// (an environment switch, not a _debug.py hook; DESIGN §2.25 ISR-7, §4 INT-1). PRV (DESIGN §2.42): re-read once per
+// debug::set generation, per thread, so reset_caches() (which starts a new generation) picks up a change, as the
+// AMM_1D_* switches; it was read once per process.
 inline bool out_links() {
-    static const bool v = [] {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool v = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
         const char* e = std::getenv("AMM_2D_OUT_LINKS");
-        return !(e && std::string(e) == "0");
-    }();
+        v = !(e && std::string(e) == "0");
+        gen = g;
+    }
     return v;
 }
 // AMM_2D_NOC: from _noc's mechanisms (Derived from noc.hpp's constants; DESIGN §2.18 N1, which replaced the fitted
@@ -204,16 +210,19 @@ int phases(const std::string& fid) {
 }
 
 // The last K block's reload of the fp32 partials (L1 accumulation), cycles by output tiles per core. Measured:
-// MEAS_cp s4 (758 / 1730 / 4725 at 8 / 16 / 32 tiles, linear between; DESIGN §2.4 Cost model). Beyond 32 tiles 148 per
-// tile: PROVENANCE UNKNOWN (an extrapolation slope, [A] in the register; MEAS_cp s12 measures 168 per tile at 48).
+// MEAS_cp s4 (758 / 1730 / 4725 at 8 / 16 / 32 tiles, 1x4 subblocks) and s12 (8086 at 48 tiles, bf8 LoFi 1x4, W4b job
+// 219387; bf16 HiFi4 7980), linear between; DESIGN §2.4 Cost model. Beyond 48 tiles the last measured segment
+// extended (210 per tile), as the clock contour's end segments: an assumption until a point above 48 is measured. PRV
+// (DESIGN §2.42): was 148 per tile beyond 32, an extrapolation the 48-tile point refutes (7093 vs 8086 measured).
 double reload_cycles(int64_t tiles, bool dst16) {
     if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
         return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
     }
-    if (tiles >= 32) {
-        return 4725.0 + 148.0 * double(tiles - 32);
+    if (tiles >= 48) {
+        return 8086.0 + (8086.0 - 4725.0) / 16.0 * double(tiles - 48);
     }
-    static const std::array<std::pair<double, double>, 4> pts{{{0, 0.0}, {8, 758.0}, {16, 1730.0}, {32, 4725.0}}};
+    static const std::array<std::pair<double, double>, 5> pts{
+        {{0, 0.0}, {8, 758.0}, {16, 1730.0}, {32, 4725.0}, {48, 8086.0}}};
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         const auto [t0, r0] = pts[i];
         const auto [t1, r1] = pts[i + 1];
@@ -3005,8 +3014,8 @@ std::pair<double, Terms> estimate(
             return r;
         }
         // the AICLK fixed point f = clock(busy / T(f)) (busy does not depend on f), as the simulation's estimate
-        // (clk::solve_clock: from F_MAX, tolerance 5e-4 GHz = TIE's resolution, at most 10 rounds, not below f_lo (the
-        // clocked lower bound's clock); the contour is the die's (clock.hpp; DESIGN §1.8, §2.10))
+        // (clk::solve_clock: from F_MAX, tolerance 5e-4 GHz = TIE's resolution, at most 10 rounds, not below f_lo; the
+        // chooser passes 0 since PRV-3, DESIGN §2.42; the contour is the die's (clock.hpp; DESIGN §1.8, §2.10))
         auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
         auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
         r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);
@@ -3223,9 +3232,17 @@ struct LbGrid {
         s.blk_cyc = double(pcm * pcn * ibw) * s.cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
                     (g.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
         s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16) : 0.0;
-        s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) +
-                     (g.bias ? double(n_subblocks(c)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
         const int64_t nsub = n_subblocks(c);
+        // NAT: the bias passes of the last block. PRV-2 (DESIGN §2.42): as the estimate's writer tail (simple_span's
+        // avail: subblock j's pass runs once it is packed, so the passes overlap the last block's compute), the last
+        // pass ends max(pb, nsub pb - (nsub - 1) per_sub) after the last block's compute. It was nsub pb after it,
+        // which put the bound up to 10 % above the estimate on bias cells (one release pick moved by it).
+        double bias_tail = 0.0;
+        if (g.bias) {
+            const double pb = bias_sub_cycles(double(sh * sw)), ns = double(nsub);
+            bias_tail = std::max(pb, ns * pb - (ns - 1.0) * (s.blk_cyc + s.rl_cyc) / ns);
+        }
+        s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) + bias_tail;
         double w_cyc = w_cyc_of(sh * sw);
         s.out_cyc = double(q.nbt - 1) * s.blk_cyc + double(nsub) * w_cyc;
         if (door_on) {  // ISR-7 (as simulate; KRN: no ack round trip per subblock with posted pages)
@@ -3985,7 +4002,7 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             LbGrid& G = *st.lbg[e->g];
             em->lbc = lb_clocked(G, lb_cfg(G, c), c, e->lb);
         }
-        const auto [lbc, f_lo] = *em->lbc;
+        const double lbc = em->lbc->first;
         if (lbc >= thr) {
             continue;
         }
@@ -4003,8 +4020,12 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             if (em->lbs >= thr) {
                 continue;
             }
+            // PRV-3 (DESIGN §2.42): no floor from the bound's clock (f_lo = 0). The clocked bound's clock is not a
+            // lower bound on the estimate's (its activity is the bound's, at the bound's T), so as the solve's floor it
+            // could clamp the estimate above its own fixed point: up to -0.8 % on 278 of 11.6 M release
+            // configurations, and it carried a bound's error into the price (PRV-2). The estimate depends on no bound.
             em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, st.full_cfg(c), st.io,
-                               st.w_tb, f_lo, act_cyc);
+                               st.w_tb, 0.0, act_cyc);
             em->est_act = act_cyc;
         }
         const auto& [t, tm] = *em->est;

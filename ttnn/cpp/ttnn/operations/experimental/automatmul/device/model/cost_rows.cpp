@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Port of _cost_bands.rows_estimate (the ROWS model; default switches ROWS_NOC, WDIST_RD, ROWS_L1_AGG off since QKV; act_ra() = 1).
+// Port of _cost_bands.rows_estimate (the ROWS model) at the default switches: ROWS_NOC on (the page latencies from
+// noc::lat_read, DESIGN §2.18 N4), WDIST_RD on (wdist_cycles, QKV), ROWS_L1_AGG off (QKV); act_ra() = 1.
 //
 // ROWS (DESIGN §2.6; §2.18 N4, L1, QKV): every core reads its own activation rows (astream_out, NoC0; the top n1_rows
 // NoC rows on NoC1) and computes rows x N against a resident weight that one wdist sender per grid rectangle reads and

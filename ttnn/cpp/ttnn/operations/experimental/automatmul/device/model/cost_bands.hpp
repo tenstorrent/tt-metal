@@ -155,7 +155,7 @@ struct Plan {
 };
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)
-// DISP_E0 + DISP_E1 n + ncb (DISP_CB0 + DISP_CB1 n) - REPLAY_US / 10 (constants in cost_bands_internal.hpp)
+// E(n) + ncb CB(n) - REPLAY_US / 10, through the measured points DISP_N / DISP_E / DISP_CB (cost_bands_internal.hpp)
 double launch_floor(const Plan& pl, std::optional<uint32_t> ncb = std::nullopt);
 // per-call time outside the simulated timeline at AICLK f (us): the launch gap and the kernel's preamble (fixed_us)
 double fixed_us(double f, std::optional<double> pre = std::nullopt);
