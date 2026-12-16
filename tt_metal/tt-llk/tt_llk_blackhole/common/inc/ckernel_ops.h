@@ -691,7 +691,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         TT_OP_SFPARECIP(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x99, (instr_mod1), false, false, false, false),   \
         TT_IP_REG(lreg_dest) /*DST_MASK*/,                             \
-        TT_IP_REG(lreg_c) /*SRC_MASK*/)
+        (TT_IP_REG(lreg_c) | TT_IP_REG_IF((imm12_math) & 15, (instr_mod1), 0x0002)) /*SRC_MASK*/)
 #define TT_SFPARECIP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPARECIP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPARECIP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPARECIP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
