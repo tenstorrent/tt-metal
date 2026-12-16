@@ -659,6 +659,17 @@ std::vector<uint32_t> get_activation_scalar_values(
     return std::move(runtime_scalars.values);
 }
 
+// The operands' native shard specs. Checking for a sharded operand first skips copying b's TensorSpec into an optional
+// when every operand is interleaved.
+std::optional<AllShardSpecs> get_shard_specs(const Tensor& a, const std::optional<Tensor>& b, const Tensor& c) {
+    if (!any_memory_config_sharded(
+            {&a.memory_config(), b.has_value() ? &b->memory_config() : nullptr, &c.memory_config()})) {
+        return std::nullopt;
+    }
+    return CMAKE_UNIQUE_NAMESPACE::get_shard_specs(
+        a.tensor_spec(), b.has_value() ? b->tensor_spec() : std::optional<tt::tt_metal::TensorSpec>{}, c.tensor_spec());
+}
+
 // SINGLE SOURCE OF TRUTH for binary_ng per-core runtime args.  Run by build_program_run_args() for BOTH
 // create_program_artifacts() (cache miss) and override_runtime_arguments() (cache hit).
 //
@@ -704,13 +715,16 @@ const InterleavedSplit& interleaved_split(const tt::tt_metal::CoreRangeSet& grid
 
 // Calls fn(core, reader_args, writer_args, compute_args, has_work) once per core of the worker grid.  The three lists
 // are scratch buffers reused across cores (no per-core allocation on the cache-hit path), so they are only valid for
-// the duration of each call.
+// the duration of each call. shard_specs and activation_scalars are get_shard_specs and get_activation_scalar_values
+// of these operands, computed once per dispatch by the caller.
 template <typename Fn>
 void for_each_core_runtime_args(
     const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
     const Tensor& a,
     const std::optional<Tensor>& b,
     const Tensor& c,
+    const std::optional<AllShardSpecs>& shard_specs,
+    const std::vector<uint32_t>& activation_scalars,
     const Fn& fn) {
     using namespace tt;
     using namespace tt::tt_metal;
@@ -734,16 +748,6 @@ void for_each_core_runtime_args(
         b.has_value() ? CMAKE_UNIQUE_NAMESPACE::get_shape_dims(*b) : std::tuple{1u, 1u, 1u, 1u, 1u};
     const auto [cD, cN, cC, cHt, cWt] = CMAKE_UNIQUE_NAMESPACE::get_shape_dims(c);
 
-    // get_shard_specs() is nullopt unless some operand is sharded. Testing that first avoids copying
-    // b's TensorSpec into an optional when every operand is interleaved.
-    const bool any_sharded = any_memory_config_sharded(
-        {&a.memory_config(), b.has_value() ? &b->memory_config() : nullptr, &c.memory_config()});
-    const auto shard_specs = any_sharded
-                                 ? CMAKE_UNIQUE_NAMESPACE::get_shard_specs(
-                                       a.tensor_spec(),
-                                       b.has_value() ? b->tensor_spec() : std::optional<tt::tt_metal::TensorSpec>{},
-                                       c.tensor_spec())
-                                 : std::nullopt;
     const bool rt_has_sharding = shard_specs.has_value();
     auto grid = rt_has_sharding ? shard_specs->a_shard_spec.grid : CoreRangeSet{};
 
@@ -981,7 +985,6 @@ void for_each_core_runtime_args(
     const size_t noop_reader_len = row_major_inputs ? 30 : 24;
     const size_t noop_writer_len = row_major_inputs ? 16 : (b.has_value() ? 11 : 12);
     const size_t base_compute_len = base_compute_args_len(op_type);
-    const auto activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c);
     const size_t noop_compute_len = base_compute_len + activation_scalars.size();
     const auto append_activation_scalars = [&](RuntimeArgList& compute_args) {
         TT_FATAL(
@@ -1372,14 +1375,9 @@ std::vector<std::string> to_names(const std::array<const char*, N>& names) {
 // points, where's fill value), then the activations' runtime scalars.
 KernelArgNames kernel_arg_names(
     const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
-    const Tensor& a,
     const std::optional<Tensor>& b,
-    const Tensor& c) {
-    const bool has_sharding = get_shard_volumes(
-                                  a.tensor_spec(),
-                                  b.has_value() ? b->tensor_spec() : std::optional<tt::tt_metal::TensorSpec>{},
-                                  c.tensor_spec())
-                                  .has_value();
+    bool has_sharding,
+    size_t num_activation_scalars) {
     const bool row_major = CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
 
     KernelArgNames names{.sharded = has_sharding};
@@ -1402,7 +1400,6 @@ KernelArgNames kernel_arg_names(
         names.compute[3] = "scalar";
     }
     names.compute.resize(base_compute_args_len(op_type));
-    const size_t num_activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c).size();
     for (size_t i = 0; i < num_activation_scalars; ++i) {
         names.compute.push_back(fmt::format("{}{}", kActivationScalarArgPrefix, i));
     }
@@ -1456,6 +1453,8 @@ ProgramRunArgs build_program_run_args(
     const Tensor& a,
     const std::optional<Tensor>& b,
     const Tensor& c,
+    const std::optional<AllShardSpecs>& shard_specs,
+    const std::vector<uint32_t>& activation_scalars,
     const KernelArgNames& names) {
     ProgramRunArgs run_args;
 
@@ -1481,6 +1480,7 @@ ProgramRunArgs build_program_run_args(
         std::vector<uint32_t> common_values;         // per slot
         bool have_common_values = false;
     };
+    const size_t num_cores = operation_attributes.worker_grid.num_cores();
     const auto make_tables =
         [&](const KernelSpecName& kernel, const std::vector<std::string>& slot_names, const char* kernel_label) {
             KernelTables tables{.kernel = kernel_label, .run_args = KernelRunArgs{.kernel = kernel}};
@@ -1490,6 +1490,11 @@ ProgramRunArgs build_program_run_args(
                 tables.common.push_back(!name.empty() && !per_core ? &name : nullptr);
             }
             tables.by_core.resize(slot_names.size());
+            for (size_t slot = 0; slot < slot_names.size(); ++slot) {
+                if (tables.per_core[slot] != nullptr) {
+                    tables.by_core[slot].reserve(num_cores);
+                }
+            }
             tables.common_values.assign(slot_names.size(), 0u);
             return tables;
         };
@@ -1537,6 +1542,8 @@ ProgramRunArgs build_program_run_args(
         a,
         b,
         c,
+        shard_specs,
+        activation_scalars,
         [&](const CoreCoord& core,
             const RuntimeArgList& reader_args,
             const RuntimeArgList& writer_args,
@@ -1687,6 +1694,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         compute_kernel_defines["ISCLOSE_EQUAL_NAN"] = operation_attributes.equal_nan ? "1" : "0";
     }
 
+    const auto activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c);
     {
         const auto activations = get_compute_activations(operation_attributes, op_config, a_dtype, b_dtype, c_dtype);
         const auto& lhs_activations = activations.lhs;
@@ -1724,7 +1732,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
                 compute_kernel_defines, post_activations, "POST", activations.post_dtype, &runtime_scalars);
         }
         TT_FATAL(
-            runtime_scalars.values == get_activation_scalar_values(operation_attributes, a, b, c),
+            runtime_scalars.values == activation_scalars,
             "binary_ng {}: compute runtime args do not match the activation scalars the kernel defines read",
             op_type);
     }
@@ -2016,7 +2024,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
 
     // The runtime-arg tables of the kernel variants picked above. kernel_arg_names re-derives the same choice from the
     // operands, so the cache-hit path, which does not see this function's decisions, names the same slots.
-    const auto arg_names = kernel_arg_names(operation_attributes, a, b, c);
+    const auto arg_names = kernel_arg_names(operation_attributes, b, has_sharding, activation_scalars.size());
 
     // ---- Writer kernel ----
     // The writer drains out into the output through dst. A natively sharded output is packed straight into its
@@ -2211,7 +2219,8 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
 
     // ---- Per-core runtime args and tensor arguments ----
     // Built by the same builder override_runtime_arguments() (cache hit) uses, so the two paths stay identical.
-    auto run_args = build_program_run_args(operation_attributes, a, b, c, arg_names);
+    auto run_args =
+        build_program_run_args(operation_attributes, a, b, c, get_shard_specs(a, b, c), activation_scalars, arg_names);
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
@@ -2236,7 +2245,16 @@ ProgramRunArgs BinaryNgDeviceOperation::ProgramFactory::override_runtime_argumen
     // the tensor's current shard, so an output that aliases an input still lands in the output's DFB.
     const auto& a = tensor_args.input_tensor_a;
     const auto& b = tensor_args.input_tensor_b;
-    return build_program_run_args(operation_attributes, a, b, c, kernel_arg_names(operation_attributes, a, b, c));
+    const auto shard_specs = get_shard_specs(a, b, c);
+    const auto activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c);
+    return build_program_run_args(
+        operation_attributes,
+        a,
+        b,
+        c,
+        shard_specs,
+        activation_scalars,
+        kernel_arg_names(operation_attributes, b, shard_specs.has_value(), activation_scalars.size()));
 }
 
 }  // namespace ttnn::operations::binary_ng
