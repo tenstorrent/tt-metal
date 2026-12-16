@@ -94,3 +94,14 @@ This task gives rows and pairs only: no verdict here lands anything.
 - Next: unchanged (the 'Next (at the wake, when t1998-seq.rc exists)' line above), plus the forwards label on every arm line.
 - 13:02 PST: correction of the stamp above: the line marked 13:05 PST was written at 13:01 PST (the chain's try 92 was at
   13:01:08 PST). Hand-off of run 8073: waiting on t1998-seq.rc, as before.
+- 13:25 PST (run 8085, woken by a task update with no new text): still no device job of task 1998. Chain c1 is at submit
+  try 130 (13:24:45 PST), refused each time by blx04's order only; t1998-c1 (pid 58316) and t1998-seq (pid 1373592) are
+  alive; out/j1 is empty. Cause read from harness/bin/fasth3-blx04-last-resort: FastH3's waiting chains are ordered by
+  FASTH3_BLX04_DUE (a spec's `blx04 due:` line); a submit with no promised time is refused while any other task's fresh
+  waiting record has one. This spec has no `blx04 due:` line. Waiting records at 13:23 PST (state/fasth3-blx04-due/):
+  task 1971 due 13:50 PST, 2003 due 14:15 PST, 1996 due 16:00 PST, 2005 due 18:00 PST, 1998 none. ltx-host's jobs also
+  recur every few minutes (job 194 running at 13:24 PST). So j1 goes only when none of those chains waits, or when the
+  spec gets a `blx04 due:` line (then relaunch nothing: chain1998.sh would need FASTH3_BLX04_DUE in its environment, so
+  stop c1 and seq by pid and start both again with it), or when the yyz2-c21u08 lane is READY for ErosMax (task 1999
+  waits on disk room there; no READY-erosmax at 13:23 PST). Nothing was changed, restarted or sent to a box in this run.
+- Next: unchanged (the 'Next (at the wake, when t1998-seq.rc exists)' line above).
