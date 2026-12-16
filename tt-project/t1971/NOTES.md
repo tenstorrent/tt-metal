@@ -309,3 +309,32 @@ j6 = job 074 (st10r, tx10r, switch on first, seconds only) queued 08:54 PST. The
   stills of both sheets, device VB rows (`grep -h -o 'VB {.*' score/st10-*.log score/tx10-*.log`), apply
   the written rules, post `ROWS lcm cells` for job 072's quality rows; then the same per job j3, j4, j5
   (seconds: `secs1971.py out/<j>/clips.jsonl`; box hours per job from c2.state); then the per-cell table.
+
+## State 09:07 PST (the block above was written at about 09:01 PST, not 09:08)
+- st10 read is in (`read/st10/table-st10.md`, sheet `/home/smarton/fasth3/private/lcm-device-step-cells/st10/`);
+  tx10's read and the device VB rows of both cells were still running in `t1971-after-j2`.
+- st10 off / on, seeds 42, 43, 44: background ratio 0.995, 1.024, 1.069 (off swim 0.2098, 0.1932, 0.1209:
+  SD / mean 0.27; pass). Sound LUFS -16.35/-16.15, -17.47/-17.36, -17.42/-17.48, no clipping (pass).
+  h3 flicker 2.146/2.056, 2.140/2.129, 2.155/2.111: on lower on every seed (not worse; off's spread is
+  0.015 wide, so by the letter on is outside it, on the good side). flick1923 0.533/0.521, 0.590/0.591,
+  0.550/0.538. Luma 0/8/24/120: s42 113.2/113.3/111.8/122.5 vs 112.8/113.0/112.9/121.3; s43
+  113.1/113.4/112.4/115.5 vs 113.0/113.3/112.5/118.2; s44 113.1/113.5/113.2/122.3 vs 113.0/113.6/113.5/121.3.
+  Frame 0 is 0.1-0.4 grey levels darker in on while off's seeds agree within 0.1: by the letter outside
+  off's seed spread (say so with its size; frames 8, 24, 120 are inside by the mean +- SD reading).
+  Laplacian and hair level. First pass: PSNR 26.93 / 31.31 / 27.77 (worst frames 161, 195, 60), PCC
+  0.9715 / 0.9895 / 0.9770, audio cosine 0.60 / 0.51 / 0.20: the arms are different takes of the motion
+  (no last picture pins them). Look (fworst of seeds 42 and 44 viewed): hands and framing differ as two
+  takes; no seam, tile edge, banding or artifact in on that off lacks: pass.
+- Left for st10: device VB rows (`score/st10-*.log`), then the verdict; the same for tx10.
+- Planned follow-ups for the final hand-off: default-on per passing LCM cell, each alone, only where both
+  job orders show the saving; fl10's flicker line on seed 44 and its switch-on-first order; voice forms
+  after the voice-bug fix (o954); policy.py:261-272 at the tip lists the start-picture 4 + 3 LCM 10 s
+  cell as text-only while serving sends PROMPT_KEYFRAMES=1 for it; CPU motion rows once the scoring host
+  is free; `continue:` for cells left.
+- Hand-off items to carry: orders o1039, o1043, o1044 and the 08:57 PST update changed no step (o1043:
+  sound rows are in the ROWS lines; job 067's tracks /home/smarton/fasth3/data/t1971/out/j1/audio-*.npy
+  for the audio task); the 08:30 PST seconds line slipped to about 08:31 PST; steers of 08:42 and 08:52
+  PST taken; box seconds 457 (job 067) + 340 (072) + 330 (074); outside writes: /home/smarton/fasth3/data/t1971
+  (ledger #11066), staging on yyz2-c31u02 (ledger #11090, deleted after each read), sheets under
+  /home/smarton/fasth3/private/t1971-text-stream/ and /home/smarton/fasth3/private/lcm-device-step-cells/,
+  the scoring route's own folder on yyz2-d26u08.
