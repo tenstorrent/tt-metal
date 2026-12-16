@@ -13,6 +13,8 @@ import pytest
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
+from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
 _SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
@@ -249,3 +251,212 @@ def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Quasar MX dtype resolution & native NdShardSpec cache contracts
+# ---------------------------------------------------------------------------
+
+
+def test_quasar_dtype_resolution_defaults_and_opt_in(monkeypatch, expect_error):
+    for var in ("QSR_BFP8_DTYPE", "QSR_BFP4_DTYPE", "QSR_NATIVE_MXFP4", "BF8_AS_MXFP8P", "BF8_AS_MXFP8R"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Default: preserve existing Quasar BF16 behavior and cache directory suffix.
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+    assert quasar_dtype.quasar_cache_suffix() == "_quasar_bf16"
+
+    # Opt-in native MXFP4 experts (bfloat4_b -> mxfp4) while keeping bfloat8_b -> bf16.
+    if hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("QSR_NATIVE_MXFP4", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.mxfp4
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_bf16_bfp4_mxfp4"
+        assert quasar_dtype.is_mx_dtype(ttnn.mxfp4)
+
+    # Opt-in MXFP8P (e4m3) + MXFP4 combined.
+    if hasattr(ttnn, "mxfp8_e4m3") and hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("BF8_AS_MXFP8P", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e4m3
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8p_bfp4_mxfp4"
+        # Activations and KV caches stay in bfloat16 even when MXFP8 weight flags are enabled,
+        # while explicit native MX dtypes pass through unchanged.
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.mxfp4) == ttnn.mxfp4
+
+    # Explicit QSR_BFP8_DTYPE overrides shorthand flags; invalid values raise ValueError.
+    if hasattr(ttnn, "mxfp8_e5m2"):
+        monkeypatch.setenv("QSR_BFP8_DTYPE", "mxfp8r")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e5m2
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8r_bfp4_mxfp4"
+
+    monkeypatch.setenv("QSR_BFP4_DTYPE", "not_a_dtype")
+    with expect_error(ValueError, "not recognized"):
+        quasar_dtype.resolve_quasar_block_float_dtypes()
+
+
+def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
+    dev_1x1 = _fake_device(4, 2, dram_x=8)
+    dev_multi = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+    monkeypatch.delenv("PREFETCH_WITH_SPARSE_MATMUL", raising=False)
+    monkeypatch.delenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_NODES", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    assert prefetch.cache_dir_suffix(dev_1x1) == ""
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    # Enable sparse + experimental prefetch on Saturn 3-node (uses 3 of 8 DRAM banks).
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    assert prefetch.cache_dir_suffix(dev_1x1) == "_prefetch_sd_n3_b3"
+    assert prefetch.cache_dir_suffix(dev_multi) == ""
+
+    # Widths divisible by 3*32=96 receive an NdShardSpec MemoryConfig; non-divisible widths stay on DRAM.
+    captured = {}
+
+    def _fake_weight_mem_cfg(device, shape, *, grouped, nodes=None):
+        captured["last"] = (shape, grouped, nodes)
+        return SimpleNamespace(nd_shard_spec=("nd", shape, grouped, nodes))
+
+    monkeypatch.setattr(prefetch, "_weight_memory_config", _fake_weight_mem_cfg)
+
+    mem_exp = prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+    assert mem_exp.nd_shard_spec == ("nd", (1, 128, 2880, 384), True, 3)
+
+    # wqkv N=5120 is not divisible by 96 -> stays on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 1, 2880, 5120), ttnn.bfloat8_b, grouped=False)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+    # Multi-device meshes always stay on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
+    """Zero-padding each TP=8 shard's intermediate dim (360 -> 384) preserves exact SwiGLU math."""
+    import torch
+
+    torch.manual_seed(0)
+    tp, raw_i, pad = 8, 360, 24
+    total_i = tp * raw_i  # 2880 (GPT-OSS-120B intermediate_size)
+    E, H = 2, 64
+
+    x = torch.randn(4, H)
+    gate = torch.randn(1, E, H, total_i)
+    up = torch.randn(1, E, H, total_i)
+    gate_b = torch.randn(1, E, total_i)
+    up_b = torch.randn(1, E, total_i)
+    down = torch.randn(1, E, total_i, H)
+
+    gate_p = _pad_sharded_dim(gate, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_p = _pad_sharded_dim(up, dim=-1, num_shards=tp, pad_per_shard=pad)
+    gate_bp = _pad_sharded_dim(gate_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_bp = _pad_sharded_dim(up_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    down_p = _pad_sharded_dim(down, dim=-2, num_shards=tp, pad_per_shard=pad)
+
+    assert gate_p.shape[-1] == tp * (raw_i + pad)
+    assert down_p.shape[-2] == tp * (raw_i + pad)
+    assert (raw_i + pad) % 32 == 0
+
+    # Per-shard forward across all 8 TP shards must match unpadded shard output exactly.
+    for r in range(tp):
+        g_raw = x @ gate[0, 0, :, r * raw_i : (r + 1) * raw_i] + gate_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        u_raw = x @ up[0, 0, :, r * raw_i : (r + 1) * raw_i] + up_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        ref = (g_raw * torch.sigmoid(1.702 * g_raw) * (u_raw + 1.0)) @ down[0, 0, r * raw_i : (r + 1) * raw_i, :]
+
+        p_i = raw_i + pad
+        g_pad = x @ gate_p[0, 0, :, r * p_i : (r + 1) * p_i] + gate_bp[0, 0, r * p_i : (r + 1) * p_i]
+        u_pad = x @ up_p[0, 0, :, r * p_i : (r + 1) * p_i] + up_bp[0, 0, r * p_i : (r + 1) * p_i]
+        got = (g_pad * torch.sigmoid(1.702 * g_pad) * (u_pad + 1.0)) @ down_p[0, 0, r * p_i : (r + 1) * p_i, :]
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_align_mxfp4_input_preserves_output_dtype(monkeypatch):
+    """Casting BF16 input_a to MXFP4 preserves BF16 output dtype unless caller overrides it."""
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    if mxfp4 is None:
+        pytest.skip("ttnn.mxfp4 not available in this build")
+
+    cast_calls = []
+
+    def _fake_typecast(tensor, dtype):
+        cast_calls.append((tensor.dtype, dtype))
+        return SimpleNamespace(dtype=dtype)
+
+    monkeypatch.setattr(ttnn, "typecast", _fake_typecast)
+
+    bf16_a = SimpleNamespace(dtype=ttnn.bfloat16)
+    mx_w = SimpleNamespace(dtype=mxfp4)
+
+    # No explicit output dtype: original BF16 dtype is preserved.
+    kwargs = {}
+    aligned_a, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, kwargs)
+    assert cast_a is True
+    assert aligned_a.dtype == mxfp4
+    assert kwargs["dtype"] == ttnn.bfloat16
+
+    # Explicit dtype override is honored.
+    explicit_kwargs = {"dtype": mxfp4}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, explicit_kwargs)
+    assert cast_a is True
+    assert explicit_kwargs["dtype"] == mxfp4
+
+    # Explicit optional_output_tensor is left untouched (dtype not injected).
+    opt_out_kwargs = {"optional_output_tensor": object()}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, opt_out_kwargs)
+    assert cast_a is True
+    assert "dtype" not in opt_out_kwargs
+
+
+def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch):
+    """When TopKRouter uses the fused topk_router_gpt op (128 experts, non-BH), self.weight must stay
+    DRAM-interleaved even with PREFETCH_WITH_EXPERIMENTAL_MATMUL=1."""
+    from models.experimental.ops.quasar.gpt_oss.tt.topk import TopKRouter
+
+    fake_dev = SimpleNamespace(
+        arch=lambda: "quasar",
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 1,
+    )
+    fake_nd_mem = SimpleNamespace(nd_shard_spec=("nd", "router"))
+    as_tensor_mem_cfgs = []
+
+    def _fake_as_tensor(*args, **kwargs):
+        as_tensor_mem_cfgs.append(kwargs.get("memory_config"))
+        return SimpleNamespace(memory_config=lambda: kwargs.get("memory_config"), deallocate=lambda *a, **k: None)
+
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda dev: False)
+    monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
+    monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", lambda *a, **k: None)
+    monkeypatch.setattr(prefetch, "weight_memory_config_for_load", lambda *a, **k: fake_nd_mem)
+    monkeypatch.setattr(prefetch, "prepare_dense_weight", lambda w: SimpleNamespace(prepared_from=w))
+
+    # 128 experts -> use_fused_op=True -> self.weight loads on DRAM_MEMORY_CONFIG, prefetched copy separate.
+    hf_128 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=128, hidden_size=2880)
+    router_128 = TopKRouter(fake_dev, hf_128, state_dict=None)
+    assert router_128.use_fused_op is True
+    assert as_tensor_mem_cfgs[0] == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.weight.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.prefetched_weight is not router_128.weight
+
+    # 32 experts -> use_fused_op=False -> loads directly into the prefetch NdShardSpec memory config.
+    as_tensor_mem_cfgs.clear()
+    hf_32 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=32, hidden_size=2880)
+    router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
+    assert router_32.use_fused_op is False
+    assert as_tensor_mem_cfgs[0] is fake_nd_mem

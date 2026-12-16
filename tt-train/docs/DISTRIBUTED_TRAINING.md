@@ -235,8 +235,7 @@ if sequence_parallel:
 Marked parameters:
 
 - `lora_A` of the column-parallel LoRA;
-- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA;
-- in the Qwen3 example: the per-head QK norms.
+- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA.
 
 Only `ttml.sync_gradients` sums these gradients, so any training loop with a TP axis must call it every step, even
 without data parallelism:
@@ -391,14 +390,7 @@ You can also find additional MGD files in:
 
 ### Automatic MGD Selection
 
-If `TT_MESH_GRAPH_DESC_PATH` is not set, the training binary (via `get_mgd_path` in `tt-train/sources/ttml/ttnn_fixed/distributed/tt_metal.cpp`) will automatically select an MGD file based on the number of devices:
-- **8 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto`
-- **32 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/single_galaxy_mesh_graph_descriptor.textproto`
-- Anything else: no default — you must set `TT_MESH_GRAPH_DESC_PATH` explicitly.
-
-Both defaults are Wormhole descriptors, so on Blackhole set `TT_MESH_GRAPH_DESC_PATH` explicitly.
-
-This automatic selection requires `TT_METAL_RUNTIME_ROOT` to be set.
+If `TT_MESH_GRAPH_DESC_PATH` is not set, tt-train enables `FABRIC_2D` and tt-metal finds the topology itself: on one host it discovers the connected devices, and across hosts it uses its default MGD for the detected machine. Set `TT_MESH_GRAPH_DESC_PATH` when you need a different topology, such as a torus or a submesh. On a Galaxy, use a torus descriptor such as `tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto`, as tt-train's tests do.
 
 ### MGD File Format
 
@@ -644,7 +636,7 @@ python tt-train/sources/examples/train/train.py \
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models, ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
@@ -727,4 +719,4 @@ Check that your mesh graph descriptor specifies the correct topology
 - **MGD Format Documentation**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/MGD_README.md`
 - **Multihost Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
 - **Device Config Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/`
-- **TP+DP Example (Python)**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/linear_regression_tp_dp/linear_regression_tp_dp.py` - Complete example demonstrating combined Tensor Parallelism and Data Parallelism with proper mesh configuration, parallelism context initialization, and distributed tensor mapping
+- **TP+DP Example**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/llama8b/training_shakespeare_llama_8b_tp8_ddp4.yaml` and `training_shakespeare_llama_8b_tp4_ddp8.yaml` - Llama 8B with combined Tensor Parallelism and Data Parallelism, trained with `train.py` in the Galaxy nightly

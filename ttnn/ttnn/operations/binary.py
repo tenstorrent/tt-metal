@@ -392,7 +392,9 @@ def _golden_function_add(
     # result activations afterward. Mirror that order in comparison-mode goldens.
     # Captured before activations, which materialize a scalar operand into a tensor.
     has_scalar_operand = _is_scalar_like(input_tensor_a) or _is_scalar_like(input_tensor_b)
-    input_tensor_a, input_tensor_b = _integral_float_scalars_as_int(input_tensor_a, input_tensor_b)
+    input_tensor_a, input_tensor_b = _integral_float_scalars_as_int(
+        input_tensor_a, input_tensor_b, _promotable_integer_dtypes() | _eight_bit_dtypes()
+    )
     input_tensor_a, input_tensor_b = _integer_path_scalars(input_tensor_a, input_tensor_b)
     input_tensor_a = apply_activations(input_tensor_a, input_tensor_a_activations, input_tensor_b)
     input_tensor_b = apply_activations(input_tensor_b, input_tensor_b_activations, input_tensor_a)
