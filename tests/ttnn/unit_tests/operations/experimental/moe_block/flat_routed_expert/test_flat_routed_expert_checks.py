@@ -311,6 +311,23 @@ def test_kimi_down_split(device):
         assert plan["down_columns_per_core"] == widths
         assert plan["down_first_columns"] == [sum(widths[:i]) for i in range(len(widths))]
         assert len(plan["gate_up_cores"]) == 64 and len(plan["relay_cores"]) == 4
+        _check_down_banks(plan)
+
+
+def _check_down_banks(plan):
+    widths, patterns = plan["down_columns_per_core"], plan["down_bank_patterns"]
+    assert plan["down_weight_regions_per_bank"] == len(widths)
+    for bank in range(plan["dram_banks"]):
+        assert sum(cols * pattern.count(bank) for cols, pattern in zip(widths, patterns, strict=True)) == sum(widths)
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_mixed_down_banks(device):
+    """The 29 wide cores leave five split cores, which cannot divide eight banks evenly."""
+    _skip_unless_supported(device)
+    plan = weights_py.moe_block_utils.flat_routed_expert_plan(device, 5888, 3072, 28, 896, 5120).as_dict()
+    assert plan["down_columns_per_core"] == [6] * 29 + [5, 5]
+    _check_down_banks(plan)
 
 
 @pytest.mark.timeout(1800)

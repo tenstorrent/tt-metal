@@ -91,6 +91,8 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
   grid, K3 and K3.1 with BFP4 weights, 56 local experts and a 10,240-token capacity use 38 down cores.
   The first 36 cores take three columns each and the last two take two each. This leaves 14 cores for
   streaming combine with four X feeders. The weight loader and the device program use the same split.
+  Each DRAM bank gets the same number of pattern entries for each column width. The 38-core plan
+  uses 38 regions per bank, adding 6,193,152 bytes per chip per layer over the 28-core plan.
 * x read once by the 4 symmetric direct feeders (round-robin super-blocks) and injected directly into both
   snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
 * Sub-blocks up to 128 rows, the arena under its L1 budget

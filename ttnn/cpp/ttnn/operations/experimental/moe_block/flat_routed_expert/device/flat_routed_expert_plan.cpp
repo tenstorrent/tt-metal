@@ -687,14 +687,6 @@ FlatRoutedExpertPlan make_plan(
     auto bank_hops = [&](uint32_t b, const Core& c) {
         return bank_hop_table.at(b * grid_cores + c.y * hop_grid.x + c.x);
     };
-    // integer caps summing to `total`, even over the banks (the first total % banks one more)
-    auto even_caps = [&](uint32_t total) {
-        std::vector<uint32_t> c(nbanks, total / nbanks);
-        for (uint32_t b = 0; b < total % nbanks; ++b) {
-            ++c[b];
-        }
-        return c;
-    };
     // The down cores are the free cores in row-major order (row by row, left to right), the bank anchors and their east
     // neighbours last (above). They are not picked by distance to the DRAM banks: that would take exactly those
     // anchor-side cores, and the combine puts its ports on the cores the flat expert leaves free - with those gone the
@@ -952,12 +944,11 @@ FlatRoutedExpertPlan make_plan(
     p.relay_arena_bytes = relay_bytes;
     p.gate_up_weight_region_bytes = p.experts_per_chip * p.gate_up_k_blocks * p.column_groups_per_weight_slot *
                                     p.weight_block_tiles * p.weight_tile_bytes;
-    // The down cores' bank patterns (the layout: FlatRoutedExpertPlan::down_bank_pattern). Each core reads from the
-    // bank(s) nearest it rather than rotating over all banks, aiming at an even column load a bank (a target of
-    // columns x entries a bank). Over the (hops, bank, core) pairs, nearest first:
-    //   1. a whole core (all its entries) to a bank, at most ND / banks cores a bank, while the bank is under target;
-    //   2. the cores left: their next entries to the bank while it is under target;
-    //   3. entries still left (uneven column counts): to the bank furthest below its target, which may then pass it.
+    // Give each bank the same number of entries from each column width. A group of n cores with one
+    // width has n * banks entries, so each bank gets n of them. First put whole cores near their bank.
+    // Then split the remaining cores across the banks with space left, still nearest first.
+    // For Kimi's 36 x 3 + 2 x 2 split, each bank gets four whole cores, half of a fifth, and a quarter
+    // of a narrow core. This fills exactly 38 regions per bank without gaps.
     {
         const uint32_t banks = p.dram_banks;
         TT_FATAL(
@@ -967,13 +958,9 @@ FlatRoutedExpertPlan make_plan(
             banks,
             nbanks);
         std::vector<std::vector<uint32_t>> pat(ND, std::vector<uint32_t>(banks, 0));
-        uint32_t total = 0;
-        for (uint32_t d = 0; d < ND; ++d) {
-            total += p.down_columns_per_core[d] * banks;
-        }
-        const auto capb = even_caps(total);
-        const uint32_t whole = ND / banks;
-        std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
+        std::vector<uint32_t> next(ND, 0);
+        const std::array<uint32_t, 2> cores_by_width{ND - extra, extra};
+        std::vector<std::array<uint32_t, 2>> remaining(banks, cores_by_width);
         std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
         for (uint32_t b = 0; b < banks; ++b) {
             for (uint32_t d = 0; d < ND; ++d) {
@@ -982,32 +969,25 @@ FlatRoutedExpertPlan make_plan(
         }
         std::sort(pairs.begin(), pairs.end());
         for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d] * banks;
-            if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {
+            auto& left = remaining[b][d < extra];
+            if (next[d] == 0 && left >= banks) {
                 std::fill(pat[d].begin(), pat[d].end(), b);
                 next[d] = banks;
-                load[b] += w;
-                ++cores_in[b];
+                left -= banks;
             }
         }
+        // A split core uses a single region base across all its banks. In a mixed-width plan, when the
+        // remaining cores of a width cannot divide the banks evenly, use one entry per bank on each.
+        // This keeps the region bases aligned. Preserve the existing order for equal-width plans.
         for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d];
-            while (next[d] < banks && load[b] + w <= capb[b]) {
-                pat[d][next[d]++] = b;
-                load[b] += w;
-            }
-        }
-        for (uint32_t d = 0; d < ND; ++d) {
-            while (next[d] < banks) {
-                uint32_t b = 0;  // (the bank furthest under its cap)
-                for (uint32_t bb = 1; bb < banks; ++bb) {
-                    if (int(capb[bb]) - int(load[bb]) > int(capb[b]) - int(load[b])) {
-                        b = bb;
-                    }
-                }
-                pat[d][next[d]++] = b;
-                load[b] += p.down_columns_per_core[d];
-            }
+            const bool wide = d < extra;
+            auto& left = remaining[b][wide];
+            const uint32_t tail = cores_by_width[wide] % banks;
+            const uint32_t limit = extra && tail && banks % tail ? 1u : banks;
+            const uint32_t n = std::min({banks - next[d], left, limit});
+            std::fill_n(pat[d].begin() + next[d], n, b);
+            next[d] += n;
+            left -= n;
         }
         // Region bases: a core naming bank b in c entries takes c consecutive regions in b, from one base for all of
         // its banks (the first region free in every one of them). One-bank cores go first, filling each bank from
