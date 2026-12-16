@@ -345,10 +345,10 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             2 * tt::constants::TILE_WIDTH);
     }
 
-    if (attributes.swiglu_oai) {
+    if (attributes.swiglu_mode == SwigluMode::Oai) {
         TT_FATAL(
-            attributes.fuse_swiglu && !attributes.situ_beta.has_value() && !attributes.situ_linear_beta.has_value(),
-            "all_gather_minimal_matmul_async swiglu_oai selects the fused GLU: it needs fuse_swiglu and no SiTU betas");
+            !attributes.situ_beta.has_value() && !attributes.situ_linear_beta.has_value(),
+            "all_gather_minimal_matmul_async swiglu_mode Oai does not combine with the SiTU betas");
     }
     if (attributes.situ_beta.has_value() || attributes.situ_linear_beta.has_value()) {
         TT_FATAL(
@@ -824,8 +824,16 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
     std::optional<float> situ_linear_beta,
-    bool swiglu_oai) {
+    ttnn::experimental::prim::SwigluMode swiglu_mode) {
     using OperationType = ttnn::experimental::prim::AllGatherMinimalMatmulAsyncOp;
+    // fuse_swiglu is SwigluMode::Silu; swiglu_mode selects the fused GLU on its own
+    TT_FATAL(
+        !fuse_swiglu || swiglu_mode != ttnn::experimental::prim::SwigluMode::Oai,
+        "all_gather_minimal_matmul_async: fuse_swiglu (SiLU) and swiglu_mode Oai are exclusive");
+    if (fuse_swiglu) {
+        swiglu_mode = ttnn::experimental::prim::SwigluMode::Silu;
+    }
+    fuse_swiglu = swiglu_mode != ttnn::experimental::prim::SwigluMode::Off;
 
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor.device()->arch(),
@@ -880,7 +888,7 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         swiglu_last_chunk,
         situ_beta,
         situ_linear_beta,
-        swiglu_oai};
+        swiglu_mode};
     // With gather_in1 the weight is the gathered operand and the activation the local one.
     auto tensor_args = OperationType::tensor_args_t{
         gather_in1 ? weight_tensor : input_tensor,

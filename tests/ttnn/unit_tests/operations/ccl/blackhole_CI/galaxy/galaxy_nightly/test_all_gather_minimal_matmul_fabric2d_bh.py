@@ -50,7 +50,7 @@ def _run(
     whole_device_grid=False,
     chunks=1,
     fuse_swiglu=False,
-    swiglu_oai=False,
+    swiglu_mode=ttnn.experimental.SwigluMode.Off,
     grid_size=None,
     workers_per_link=None,
     num_buffers=24,
@@ -59,7 +59,8 @@ def _run(
     """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added. With
     default_config the op picks the grid and blocks; with whole_device_grid the config's grid is the
     whole device. chunks splits each device's n_per_device outputs; fuse_swiglu gives
-    silu(gate) * up, n_per_device wide, from a gate and an up weight (with swiglu_oai GPT-OSS's clamped SwiGLU).
+    silu(gate) * up, n_per_device wide, from a gate and an up weight; swiglu_mode Silu / Oai the same (Oai: GPT-OSS's
+    clamped SwiGLU).
     grid_size and workers_per_link override the grid and the in0 senders per link."""
     rows_per_call = rows_per_call or [rows_per_device] * NUM_CALLS
     other_axis = 1 - gather_axis
@@ -79,9 +80,11 @@ def _run(
         assert in0_senders % NUM_LINKS == 0
         workers_per_link = in0_senders // NUM_LINKS
 
+    oai = swiglu_mode == ttnn.experimental.SwigluMode.Oai
+    fuse = fuse_swiglu or swiglu_mode != ttnn.experimental.SwigluMode.Off
     torch.manual_seed(0)
     torch_inputs = [torch.randn(others * rows, K) for rows in rows_per_call]
-    if fuse_swiglu:
+    if fuse:
         gate, up = torch.randn(K, ring * n_per_device), torch.randn(K, ring * n_per_device)
         torch_weight = prepare_for_fused_swiglu(torch.cat([gate, up], -1), ring, gate_is_first=True)
     else:
@@ -159,7 +162,7 @@ def _run(
             use_mcast=use_mcast,
             chunks=chunks,
             fuse_swiglu=fuse_swiglu,
-            swiglu_oai=swiglu_oai,
+            swiglu_mode=swiglu_mode,
             **op_arguments,
         )
         for tt_input in tt_inputs
@@ -173,16 +176,16 @@ def _run(
             ttnn.from_torch(weight, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT), dtype=torch.float32
         )
 
-    weights = [as_device(gate), as_device(up)] if fuse_swiglu else [as_device(torch_weight)]
+    weights = [as_device(gate), as_device(up)] if fuse else [as_device(torch_weight)]
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=shape, dims=dims(0, 1))
     assert n_per_device % chunks == 0, (n_per_device, chunks)
     width = n_per_device // chunks
     for call, (rows, torch_input, tt_outputs) in enumerate(zip(rows_per_call, torch_inputs, outputs)):
         x = torch_input.to(torch.bfloat16).float()
-        if swiglu_oai:
+        if oai:
             g = (x @ weights[0]).clamp(max=7.0)
             expected = g * torch.sigmoid(1.702 * g) * ((x @ weights[1]).clamp(-7.0, 7.0) + 1)
-        elif fuse_swiglu:
+        elif fuse:
             expected = torch.nn.functional.silu(x @ weights[0]) * (x @ weights[1])
         else:
             expected = x @ weights[0]
@@ -331,7 +334,7 @@ _FABRIC_1D_CASES = [
     # GPT-OSS's clamped SwiGLU fused, on the transposed grid.
     pytest.param(
         dict(_KDA, force_transpose=True, rows_per_device=12 * 2 * 32, n_per_device=9 * 16 * 32, N_block=8,
-             fuse_swiglu=True, swiglu_oai=True),
+             swiglu_mode=ttnn.experimental.SwigluMode.Oai),
         id="transposed_swiglu_oai",
     ),  # fmt: skip
 ]

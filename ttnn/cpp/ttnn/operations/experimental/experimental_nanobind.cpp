@@ -227,6 +227,10 @@ void py_module(nb::module_& mod) {
     bind_tensor_prefetcher(mod);
     test::bind_test_dram_prefetcher_consumer(mod);
 
+    // before the CCL ops: minimal_matmul binds SwigluMode, a default of the all-gather matmul's
+    minimal_matmul::detail::bind_minimal_matmul(mod);
+    minimal_matmul::detail::bind_minimal_matmul_split(mod);
+
     // CCL ops
     fabric_mux::bind_fabric_mux(mod);
     auto m_experimental_ccl = mod.def_submodule("ccl_experimental", "experimental collective communication operations");
@@ -237,9 +241,6 @@ void py_module(nb::module_& mod) {
     fused_msda::detail::bind_fused_msda(mod);
     modulated_deform_conv2d::detail::bind_modulated_deform_conv2d(mod);
     untilize_and_split_heads::detail::bind_untilize_and_split_heads(mod);
-
-    minimal_matmul::detail::bind_minimal_matmul(mod);
-    minimal_matmul::detail::bind_minimal_matmul_split(mod);
 
     isin::detail::bind_isin_operation(mod);
     deepseek::moe::detail::bind_moe_gate_mm(mod);
