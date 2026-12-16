@@ -52,7 +52,7 @@ struct EthTxqLinkTransport {
             }
             fabric_run_routing();
         }
-        internal_::eth_send_packet<false>(TXQ_ID, src_addr >> 4, dest_addr >> 4, num_bytes >> 4);
+        internal_::eth_send_packet_without_txq_busy_check(TXQ_ID, src_addr >> 4, dest_addr >> 4, num_bytes >> 4);
         return true;
     }
 
