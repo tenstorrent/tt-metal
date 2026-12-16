@@ -32,8 +32,8 @@ namespace ttnn::operations::conv::conv2d {
 
 void bind_conv2d(nb::module_& mod) {
     const auto* doc = R"doc(
-        Applies a 2D convolution over an input made of several input planes, as ``torch.nn.functional.conv2d`` does,
-        with the input in [N, H, W, C] order. For more information, see the `CNNs on Tenstorrent Architectures
+        Applies a 2D convolution over an input made of several input planes, with the input in [N, H, W, C] order. For
+        more information, see the `CNNs on Tenstorrent Architectures
         <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/CNNs/ttcnn.md>`_ tech report.
 
         With `slice_config` ``ttnn.Conv2dL1FullSliceConfig``, or with no `slice_config` and an input in L1, the
@@ -44,7 +44,7 @@ void bind_conv2d(nb::module_& mod) {
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, H, W, C] or [1, 1, N * H * W, C] format, on the host or on the device.
-            weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout, as in ``torch.nn.Conv2d``; or weights already prepared on the device by ``ttnn.prepare_conv_weights``, or returned by an earlier call with `return_weights_and_bias`.
+            weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout; or weights already prepared on the device by ``ttnn.prepare_conv_weights``, or returned by an earlier call with `return_weights_and_bias`.
             device (ttnn.MeshDevice): the device that runs the convolution.
             in_channels (int): the number of input channels.
             out_channels (int): the number of output channels.
