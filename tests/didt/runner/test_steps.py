@@ -865,8 +865,8 @@ def test_double_iterations():
 
 
 MLA_LINE = (
-    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical for every forward "
-    "(1 iter(s) x 1 user(s))\n"
+    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical, output and KVPE cache, "
+    "for every forward (1 iter(s) x 1 user(s))\n"
 )
 
 
@@ -907,7 +907,10 @@ def test_mla_soak_pass_without_the_runs_fails(tmp_path, text, why):
 
 
 def test_mla_soak_failure_lists_the_chips(tmp_path):
-    line = "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25])"
+    line = (
+        "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25]) in KVPE cache: "
+        "chip 3: 1/1179648 elements differ in run 2499, max |diff| 2.0e+00"
+    )
     log = (
         "E           Failed: Chunked prefill is not deterministic:\n"
         f"E           {line}\n"

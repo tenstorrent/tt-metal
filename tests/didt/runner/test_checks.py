@@ -194,8 +194,8 @@ def test_loop_seconds_without_iteration_lines(tmp_path):
 
 MLA_PASS = (
     "2026-12-03 10:00:00.000 | SUCCESS  | models.demos.deepseek_v3_d_p.tests.test_mla:_run_chunked_prefill:921 - "
-    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical for every forward "
-    "(1 iter(s) x 1 user(s))\n"
+    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical, output and KVPE cache, "
+    "for every forward (1 iter(s) x 1 user(s))\n"
 )
 
 
@@ -205,14 +205,20 @@ def test_determinism_runs():
 
 
 def test_determinism_failures_with_and_without_the_e_prefix():
-    line = "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25]); replays differ on chips [3] (device ids [11])"
+    # test_mla's pytest.fail text: one measure_determinism failure line per (user, iter), comparison and output
+    lines = [
+        "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25]) in hidden: "
+        "chip 3: 12/5242880 elements differ in run 9, max |diff| 1.0e+00; chip 17: 4/5242880 elements differ in run 9, "
+        "max |diff| 5.0e-01",
+        "user 0 iter 0: replays differ on chips [3] (device ids [11]) in KVPE cache: "
+        "chip 3: 1/1179648 elements differ in replay 9, max |diff| 2.0e+00",
+    ]
     log = (
         "E           Failed: Chunked prefill is not deterministic:\n"
-        f"E           {line}\n"
-        "E           eager last run chip 3: 12/5242880 elements differ, max |diff| 1.0e+00\n"
-        "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
-        f"{line}\n"
+        + "".join(f"E           {line}\n" for line in lines)
+        + "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
+        + "".join(f"{line}\n" for line in lines)
     )
-    assert determinism_failures(log) == [line]
+    assert determinism_failures(log) == lines
     assert determinism_device_ids(determinism_failures(log)) == {11: ["eager runs", "replays"], 25: ["eager runs"]}
     assert determinism_device_ids(["user 0 iter 0: eager runs differ on chips [3]"]) == {}
