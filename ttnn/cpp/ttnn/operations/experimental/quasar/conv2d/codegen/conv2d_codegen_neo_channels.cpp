@@ -436,6 +436,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     // hold the output's shard hands to its writer pass by pass (conv2d_neo_channels_writer.cpp).
     const bool groups = plan.g_n > 1;
     const i64 out_block = groups ? plan.n_sub() : plan.n_neo();
+    TT_FATAL(
+        static_cast<i64>(cores.size()) == plan.clusters() && geo.n_t() == plan.g_n * C * plan.n_neo(),
+        "NEO_CHANNELS: {} clusters placed for {} x {} groups, {} channel tiles for {} N groups of {} a NEO",
+        cores.size(),
+        plan.g_m,
+        plan.g_n,
+        geo.n_t(),
+        plan.g_n,
+        plan.n_neo());
     KernelSpec compute{
         .unique_id = KernelSpecName{"compute"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_neo_channels_compute.cpp",
@@ -510,6 +519,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         neo_channels_set_args(
             writer.compile_time_args,
             {{"compute_threads", C},
+             {"m_tiles", geo.m_t()},
              {"n_tiles", geo.n_t()},
              {"n_neo_tiles", plan.n_neo()},
              {"n_subblock_tiles", plan.n_sub()},

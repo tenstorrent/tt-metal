@@ -14,8 +14,9 @@
 // A cluster of another N group packed each block where the ring has it, and its NEOs push a block for every pass and
 // tile-row, pass group by pass group (conv2d_neo_channels_compute.cpp): NEO t's block number p * rows + r holds the
 // output's tiles (tile-row row_start + r, columns col_start + t * N_neo + p * N_sub ...), which are consecutive pages
-// of the shard. This hart sends each block there with one NoC write, as soon as it is pushed. No slot of the ring is
-// used twice, so the writes stay in flight and are waited for once, at the end. Every transfer with the user id 0.
+// of the shard. This hart sends each block there with one NoC write, as soon as it is pushed; a block of a tile-row
+// past the output's last is not sent. No slot of the ring is used twice, so the writes stay in flight and are waited
+// for once, at the end. Every transfer with the user id 0.
 
 #include <cstdint>
 
@@ -29,6 +30,7 @@
 
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
+    constexpr uint32_t m_tiles = get_arg(args::m_tiles);
     constexpr uint32_t n_tiles = get_arg(args::n_tiles);
     constexpr uint32_t N_neo = get_arg(args::n_neo_tiles);
     constexpr uint32_t N_sub = get_arg(args::n_subblock_tiles);
@@ -56,13 +58,15 @@ void kernel_main() {
             for (uint32_t r = 0; r < rows; ++r) {
                 for (uint32_t t = 0; t < C; ++t) {
                     out.wait_front(N_sub);
-                    noc.async_write<NocOptions::TXN_ID>(
-                        UnicastEndpoint{},
-                        PrecomposedUnicastEndpoint{},
-                        N_sub * page_bytes,
-                        {.addr = out.get_read_ptr()},
-                        {.noc_addr = shard_base + (r * n_tiles + col_start + t * N_neo + p * N_sub) * page_bytes},
-                        user_txn);
+                    if (row_start + r < m_tiles) {
+                        noc.async_write<NocOptions::TXN_ID>(
+                            UnicastEndpoint{},
+                            PrecomposedUnicastEndpoint{},
+                            N_sub * page_bytes,
+                            {.addr = out.get_read_ptr()},
+                            {.noc_addr = shard_base + (r * n_tiles + col_start + t * N_neo + p * N_sub) * page_bytes},
+                            user_txn);
+                    }
                     out.pop_front(N_sub);
                 }
             }
