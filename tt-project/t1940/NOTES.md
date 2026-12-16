@@ -198,3 +198,25 @@ Done since 17:32 PST:
 
 Exact next step: write `bean/ref1940.py` (see the plan in the 17:32 block), add `cond` and `rec` to `bean/rig1940.sh`,
 stage, `scale:` note, cond on c31u02, rig on c21u08 (ledger entry), recipe once pid 2093622 has ended.
+
+## State 17:59 PST 12-15 (run 7728, after its 6th compaction)
+
+- Update 17:41 PST taken: recipe at 10 s on host cores of yyz2-c21u08 (CPUS=4-31, 28 threads, --split-attn, --no-decode),
+  both decodes of the device latents stay on yyz2-c31u02; task 1936's 39 G leaf on c21u08 (ledger 10859) is removed by
+  21:30 PST under the rule of message id 5106, free space in a ROWS note; line to tt-buddy on thread 3970f5017938a2c3
+  before 21:00 PST; times told: small-pass row 23:00 PST, end-pose row 05:30 PST 12-16, full clip 07:30 PST.
+- Device job c DONE (broker job 218 on yyz2-c21u08, 130 s, commit 801359a1d99a): small-pass latents after forward 1 and 2,
+  `/home/smarton/fasth3/data/t1940/c21/out/s42c/lat/base-s42-f243-jc1-c1/step-0{1,2}-before{1,2}-{video,audio}.npy`
+  (video (111712, 96): first 32256 rows are the video rows; audio (1216, 32)); clip hash 3ee162098ec44705 = job a;
+  coefficient on the start noise 0.9598 and 0.8557 (expected 0.96, 0.857). No further device job is needed for the
+  per-stage bisect: the leaf can go now.
+- `bean/ref1940.py` written by a subagent (805 lines, compiles, never run): stage_cond (authors' node at full size, small
+  keyframes re-encoded), explicit p1 sigmas, block saves every REF1940_SAVE_EVERY s inside `<tag>-fwd-<n>-blk.pt`,
+  `--cond-only`, `--no-decode` (done-latents.json, "REF1940 latents ok"). Per-forward files `<tag>-fwd-<n>.npy/.json`.
+  `--cond-only` without noise.json draws seed noise: seed the device noise files first (or keep cond out folder apart).
+- Picture and prompt: `/home/smarton/fasth3/data/t1912/in/home.png`, `prompt.txt`. Upscaler code: tt-project/t1094/
+  upscale1094.py, h3up_model.py. Device noise in authors' layout: `/home/smarton/fasth3/data/t1940/rec/noise/`.
+- c21u08 at 17:55 PST: task 1895's render pid 2093622 still runs (load 30), /mnt/raid 185 G free.
+- NEXT: add `cond` and `rec` to bean/rig1940.sh; stage to c31u02 (cond) and c21u08 (rig, ledger entry); start cond on
+  c31u02 detached; setup venv comfy up on c21u08; watcher that starts the recipe when pid 2093622 has ended; remove the
+  leaf (rule 5106) and close ledger 10859; tt-buddy line; hand off `waiting` by 18:50 PST.
