@@ -163,7 +163,8 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     // as runtime args, so the hash leaves those sizes out. The dims before the
     // padded dim and the row width stay in the hash, because they set the fabric
     // cores' work split and the page size. logical_h also stays in, as one of the
-    // attributes.
+    // attributes, so a caller whose logical_h follows the size still gets one
+    // program per size.
     const auto& input = tensor_args.input_tensor;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;

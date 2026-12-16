@@ -334,9 +334,10 @@ ttnn::Tensor reshape_rm(
         sub_core_grid);
 }
 // With TileReshapeMapMode::RUNTIME_ROWS, a tiled reshape that keeps the last dim
-// runs on the row factory, which compiles one program for all shapes. Codegen's
-// tile-rows program, used otherwise, compiles a new program for each shape.
-// Without the mode, reshapes are routed as they were before the row factory.
+// runs on the row factory, which for interleaved tensors compiles one program for
+// all shapes. Codegen's tile-rows program, used otherwise, compiles a new program
+// for each shape. Without the mode, reshapes are routed as they were before the
+// row factory.
 static bool native_takes_row_factory(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const bool runtime_rows) {
     const auto dtype = tensor.dtype();

@@ -106,8 +106,9 @@ ttsl::hash::hash_t MinimalMatmulDeviceOperation::compute_program_hash(
     const auto& b = tensor_args.fused_ternary_input_b;
     // Only two program decisions depend on the row count. One is the grid
     // orientation (M > N unless the config pins it), and the other, without an
-    // explicit config, is the default subblock choice (N >= M). Both go into the
-    // key as one bit.
+    // explicit config, is the default subblock choice (N >= M). Without a config
+    // the subblock choice is the opposite of M > N, so the single bit
+    // transpose_core_grid determines both, and the key holds only that bit.
     const bool transpose_core_grid = resolve_transpose_core_grid(operation_attributes.config, M, N);
     // A [..., 1, N] gate is broadcast (a full gate of up to 32 rows folds to one tile row too, so the logical rows
     // decide, as in the validator).

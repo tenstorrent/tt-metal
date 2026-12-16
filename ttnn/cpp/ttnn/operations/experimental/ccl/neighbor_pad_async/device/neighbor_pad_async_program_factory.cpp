@@ -266,9 +266,9 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeRuntimeArgs& 
 }
 
 // Returns the local-copy args {unit_offset, units, fill_offset, fill_count} for
-// core i of num_cores. The units are the rows to copy, and the fill is the zero
-// sticks of the T front padding. Both are split evenly over the cores. The
-// reader uses only the first two values.
+// core i of num_cores. The units are the rows to copy, and the fill is the rows
+// of zeros that pad the T dim before the first frame. Both are split evenly over
+// the cores. The reader uses only the first two values.
 std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, uint32_t num_cores, uint32_t i) {
     using ttnn::runtime_length::balanced_range;
     const auto [units_start, units_end] = balanced_range(i, v.local_copy_units, num_cores);
