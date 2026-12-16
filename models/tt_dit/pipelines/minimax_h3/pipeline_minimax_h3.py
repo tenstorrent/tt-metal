@@ -308,6 +308,20 @@ def prompt_reuse_key(
     )
 
 
+def request_pictures(
+    keyframes: Sequence[Image.Image], small: tuple[int, int] | None
+) -> tuple[list[Image.Image], tuple[str, ...] | None]:
+    """The pictures a frame request encodes in one pass, the canvas keyframes and then their copies at a low-res
+    first stage's `small` (height, width) in pixels, and the key their rows are kept under: None with
+    `MINIMAX_H3_KEYFRAME_REUSE=0`. Host work on the pictures alone, so a request runs it beside its prompt encode."""
+    pictures = list(keyframes)
+    if small is not None:
+        pictures += [prepare_keyframe_image(k, *small, True) for k in keyframes]
+    if os.environ.get(_KEYFRAME_REUSE_ENV, "1").strip() == "0":
+        return pictures, None
+    return pictures, prompt_reuse_key("", "", pictures)[2:]
+
+
 def _step_cache_threshold(default: str = "") -> float:
     """MINIMAX_H3_STEP_CACHE: a step reuses the last computed step's blocks 1.. while the relative L1 change of its
     first block's residual stays below this. Unset takes `default`, the request's own value ("" for none); 0 turns
@@ -2774,13 +2788,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         _, unexpected = self._host_vae.load_state_dict(half, strict=False)
         assert not unexpected, f"unexpected {prefixes[0]} keys loading the host VAE: {sorted(unexpected)[:5]}"
 
-    def _encode_request_keyframes(self, keyframes: Sequence[Image.Image]) -> torch.Tensor:
-        """`_encode_keyframes` for a request. The rows depend on the pictures alone, so a request whose keyframes
-        are, picture for picture, one of the last `_KEYFRAME_REUSE_KEPT` sets takes that set's rows and runs no
-        encode. `MINIMAX_H3_KEYFRAME_REUSE=0` encodes every request."""
-        if os.environ.get(_KEYFRAME_REUSE_ENV, "1").strip() == "0":
+    def _encode_request_keyframes(self, keyframes: Sequence[Image.Image], key: tuple[str, ...] | None) -> torch.Tensor:
+        """`_encode_keyframes` for a request's `request_pictures`. The rows depend on the pictures alone, so a
+        request whose keyframes are, picture for picture, one of the last `_KEYFRAME_REUSE_KEPT` sets takes that
+        set's rows and runs no encode. `MINIMAX_H3_KEYFRAME_REUSE=0` (no key) encodes every request."""
+        if key is None:
             return self._encode_keyframes(self._vae, keyframes)
-        key = prompt_reuse_key("", "", keyframes)[2:]
         rows = self._keyframe_reuse.pop(key, None)
         if rows is None:
             rows = self._encode_keyframes(self._vae, keyframes)
@@ -3063,7 +3076,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # observable contract is the order of the draws off one generator, and keeping them in one
         # function is what makes that order testable without a mesh.
         # It hangs on the seed and the request's shape alone: a host thread draws it, and after it the rows a
-        # low-res first stage starts from, while the device encodes the prompt.
+        # low-res first stage starts from, while the device encodes the prompt. A second one shrinks the
+        # keyframes for that stage and hashes the pictures for the kept encode meanwhile.
         request_noise, lowres_noise = self._draw_request_noise_beside(
             seed,
             ((1, latent_height, latent_width),) * len(keyframes),
@@ -3073,6 +3087,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_audio_latents,
             lowres,
         )
+        pictures = None
+        if keyframes:
+            for k in keyframes:
+                k.load()  # a picture still in its file is read here, not by two threads at once
+            small = (lowres[1] * ratio, lowres[2] * ratio) if isinstance(lowres, tuple) else None
+            beside = ThreadPoolExecutor(1, "h3_request_pictures")
+            pictures = beside.submit(request_pictures, keyframes, small)
+            beside.shutdown(wait=False)  # the thread ends with its work
         with self._track_cache_misses(on_event, "encoder"):
             prompt_embeds, text_token_tags = self._encode_request_prompt(
                 "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
@@ -3094,19 +3116,20 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             with self._track_cache_misses(on_event, "vae_encode"):
                 # A low-res first stage's forwards see the canvas frames shrunk to their own size and encoded
                 # there, under the low frequencies of the same conditioning noise: no further draw.
-                small = []
-                if isinstance(lowres, tuple):
-                    size = lowres[1:]
-                    small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
                 # One encode for the canvas keyframes and their low-res copies: the canvas rows come first.
-                rows = self._encode_request_keyframes(keyframes + small)
+                rows = self._encode_request_keyframes(*pictures.result())
                 canvas = len(keyframes) * (latent_height // patch_h) * (latent_width // patch_w)
                 condition_rows = hold_first_keyframe(rows[:canvas], keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
-                if small:
+                if isinstance(lowres, tuple):
                     low_rows = hold_first_keyframe(rows[canvas:], keyframe_anchors)
                     lowres_condition_rows = self._lowres_keyframe_rows(
-                        scheduler, low_rows, condition_noise, len(keyframe_anchors), (latent_height, latent_width), size
+                        scheduler,
+                        low_rows,
+                        condition_noise,
+                        len(keyframe_anchors),
+                        (latent_height, latent_width),
+                        lowres[1:],
                     )
 
         # 4. Layout. One conditioning block of `rows_per_frame` rows per anchor, between text and audio.
