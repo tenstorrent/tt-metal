@@ -179,5 +179,13 @@ chainlib books box hours itself when CHAIN_BOX and CHAIN_TASK are set. Guard bef
 broker shows a job under RUNNING or QUEUED (`tt-device-mcp status` there), or the clock is past 03:40 PST.
 Spec line `# blx04 reason: the ref2va file's weights and device cache live only on blx04`.
 
+Facts for the measure (read 02:42 PST): the .npy is the bare waveform, its rate is `result.sampling_rate`
+(drive1952.py:243; not in the .npy: read it from the pipeline or the clip's mp4); the clip rows of job 243 say frames
+[243, 1152, 1344] and env MINIMAX_H3_PROMPT_KEYFRAMES=1, 4 steps, wall 9.9 s (arm st, seed 42); r3 holds 6 .npy files;
+/mnt/raid on yyz2-c21u08 had 164 G free. Voice B: `/home/smarton/fasth3/data/t1942/in/voiceB-ref.wav` (blx04). Wrong
+voice A: not in that folder; measure1947.sh names no voice path (the voices sit in yyz2-c31u02's fasth3-t1735 folder);
+look in `/home/smarton/fasth3/private/voice-ref/` (cardfile, erosmax, erosmax-woman, lightx2v, lightx2v-woman, set,
+set-pier, set-woman, t1773). speechbrain in the ecapa venv is 1.1.2 (`speechbrain.inference`).
+
 Exact next step: measure jobs 243 and 246 (first read on blx04), post one ROWS note per job; then the blx04 kit and
 the 8-forwards arm; then the lists of update 02:37 PST items (2) and (3).
