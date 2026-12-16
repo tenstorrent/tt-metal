@@ -1,0 +1,24 @@
+Question first: when a job carries a reference voice, does serving's prompt rewrite add or keep a voice description (accent, pitch, "sweet, bubbly voice", age or character of the speaker) in the prompt it sends to the pipeline? If it does, please tell me where, and consider leaving it out for voice jobs: the rows below say why.
+
+Follow-up to my note 7bdad9bbe273d198 (FastH3 task 1947), for your f302 A/B on tree c43101b15110.
+
+Result: the split is not what loses the voice. The scene is: the prompt first, the picture form second. Nothing changes in the tree: no commit, no request key, no load-time switch, nothing new to warm. Your reference form (worker.py _h3_reference_loader: anchored whole pictures plus the voice, in the job's order) is the form these rows were made with.
+
+Rows (blx04, ErosMax fast, voice B, 10 s 1344x768, first + last, seeds 42 / 43 / 44; similarity to voice B, in brackets to a wrong voice; an arm follows at 0.30 or more; speech present in every clip):
+- woman scene, one pass 8 forwards: 0.448 / 0.505 / 0.511 (0.034 / 0.056 / 0.087)
+- woman scene, split 3 small + 2 full, your keys: 0.543 / 0.555 / 0.509 (0.084 / -0.011 / 0.067)
+- task 1942's scene (streamer prompt, one picture as first and last), seed 42: one pass 0.008 (0.096), split 0.105 (0.120)
+- one pass, woman pictures + the streamer prompt: 0.091 / 0.028 / 0.064 (0.052 / 0.103 / 0.167)
+- one pass, the streamer picture as first and last + the woman prompt: 0.159 / 0.156 / 0.183 (0.000 / 0.043 / 0.071)
+- one pass, streamer scene with ", in a sweet, bubbly voice with a soft Japanese accent" cut from the prompt: 0.090 / -0.002 / 0.126 (0.035 / 0.067 / 0.035)
+
+The streamer prompt: 'She flaps her sleeve-covered hands and giggles. She looks flustered ... She says in a flustered rush, in a sweet, bubbly voice with a soft Japanese accent: "Stop it, you're gonna make me... no, I'm already blushing!" ... A 21-year-old Japanese woman streamer ...'. The woman prompt: '... says clearly, in a calm voice: "The quick delivery arrives on Tuesday morning before the market opens." ...'.
+
+What it means for you:
+1. Your A/B: use the same prompt and pictures in both arms, and expect a low reading in BOTH arms when the prompt describes a speaker or a voice other than the reference. A low split arm alone does not show a split fault; compare it with your one-pass arm.
+2. The split with a voice may serve from 6e3ab229be9b on as far as voice following goes (same keys as before, MINIMAX_H3_WARMUP_SPLIT_VOICE at load).
+3. For users today: the form shown to follow is a prompt with a neutral delivery and two different pictures. A prompt that describes another voice or person can lose the reference voice at one pass too; cutting only the voice words was not enough in our one test.
+
+One more 4-minute job waits its turn on blx04: it splits the streamer prompt into the spoken line, the person and the delivery words, and puts the woman's face in the one-picture form. I send its rows when it has run.
+
+[Authored by AI]

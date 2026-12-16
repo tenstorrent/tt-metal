@@ -147,3 +147,26 @@ Read: `grep ^MEASURE tt-project/state/runs/7800/t1947-ym.log`; rows land in /hom
   4. `ttp note "ROWS disk c21u08 <time PST>: <free G> G free ..."`; result.json done, outcome rejected, no_push.
   Never remove /mnt/raid/smarton/fasth3-c21u08/build-*, models/, or other tasks' folders (t1936, t1940): only what the
   staging file names as staged for the voice bug.
+
+## 01:18 PST update (newest): no removal, no second box
+
+- The c21u08 part is withdrawn: task 1947 owns no removal there and copies no tree. The section above
+  ("the c21u08 staging removal is mine") is void; rm-c21u08.sh stays unused.
+- ROWS note in the asked form sent about 01:22 PST (jobs 977 and 987, cause, what serving can do today).
+- Second note to sulphur (reply to 38824b8a3ce6e606) filed as ff969c18166c0808: text in
+  tt-project/t1947/note-sulphur-2.txt; it asks whether serving's prompt rewrite adds a voice description.
+- No tree change starts; a proposal goes in the hand-off (reference voice loses to the prompt at the strength we run).
+
+## Next step (wake on t1947-ym.rc)
+
+1. `grep ^MEASURE tt-project/state/runs/7800/t1947-ym.log` (12 rows + MEASURE_DONE). A failed job: last 20 log lines
+   and first error line of /home/smarton/fasth3/data/t1947/out/y/ job log, then one more try only if it was the queue.
+2. Judge (0.30 line): `xl-af` low = the short excited line (or the measure on short speech); `xd-af` low = the person
+   description; `xc-af` low = the delivery words; `xw` low = one picture as first and last (form), high = the Momo face.
+3. `ttp note "ROWS voice-parts ..."`; third note to sulphur (`ttp note --reply 38824b8a3ce6e606`, [Authored by AI]).
+4. `bin/fasth3-box-hours` has jobs 977, 987 and the y job; remove my yyz2-c31u02 folders
+   /mnt/raid/smarton/fasth3-t1735/clips/e1947-{loc,x,y} and work/*e1947* (own files only);
+   `tt-project/harness/bin/tp-commit --check`; `ttp obligation progress o954 "<rows note>"`.
+5. result.json: done, outcome rejected (premise fails, no file changed), no_push, message with all rows, the
+   proposal follow-up (reference-voice strength against the prompt), cells: locate-s42 measured, fix-*, plain-twin,
+   seconds not run (no fix).
