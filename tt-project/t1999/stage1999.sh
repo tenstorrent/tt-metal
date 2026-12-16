@@ -1,7 +1,9 @@
 #!/bin/bash
 # t1999, blx04 side: stage ErosMax on FastH3's broker lane on yyz2-c21u08. Files only: opens no device, no sudo;
 # reads blx04's ErosMax files and changes none. Ledger entry 11197 (yyz2-c21u08).
-# Usage: stage1999.sh build | tree | check | weights | leaf | all     (all = build, tree, check, weights)
+# Usage: stage1999.sh build | tree | check | weights | weights-lane | leaf | all
+# all = (build, tree, check) beside weights. weights fetches v1t on the box from its public source (sha256 against
+# blx04's file); weights-lane copies it from blx04 through the copy lane instead.
 # Disk rule (message id 6345): /mnt/raid keeps 200 G free; a copy that would leave under 205 GiB is not started (exit 4).
 # Exit: 4 disk rule, 5 ssh or box step failed, 6 a blx04 input is not as expected, 7 rsync failed (rerun resumes).
 set -uo pipefail
@@ -66,6 +68,29 @@ check() {  # the lane's own import check of a build with a staged tree: CPU only
   say "import check rc $rc"; [ $rc = 0 ] || exit 5
 }
 
+lane_v1t() {  # the copy from blx04 through the shared copy lane (one slot, 2000 KB/s: 5.6 h or more for v1t)
+  # --inplace: a resumed copy writes no second 37 GiB file beside the first
+  nice -n 19 ionice -c3 rsync -a --partial --inplace --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH" \
+    $SRC/v1t.safetensors $BOX:$T/models/erosmax-v1/v1t.safetensors || { say "rsync of v1t failed, rc $?"; exit 7; }
+}
+
+fetch_v1t() {  # fetch_v1t <sha256>: the same file from its public source, fetched on the box with no token (fetch1999.sh)
+  $SSH $BOX "mkdir -p $T/t1999 && cat > $T/t1999/fetch.sh.new && mv $T/t1999/fetch.sh.new $T/t1999/fetch.sh" < $P/t1999/fetch1999.sh || { say "ssh failed staging fetch.sh"; exit 5; }
+  # the fetch runs on the box by itself (a second start while one runs does nothing); this side only reads its rc
+  $SSH $BOX "cd $T/t1999 && (setsid nohup flock -n fetch.lock bash -c 'rm -f fetch.rc; bash fetch.sh $1 > fetch.log 2>&1; echo \$? > fetch.rc' > /dev/null 2>&1 < /dev/null &); echo started" || { say "ssh failed starting the fetch"; exit 5; }
+  local bad=0 out rc
+  while :; do
+    sleep 60
+    if out=$($SSH $BOX "cat $T/t1999/fetch.rc 2> /dev/null || echo run; du -sb $T/models/erosmax-v1 | cut -f1; tail -n 1 $T/t1999/fetch.log 2> /dev/null | tr '\r' '\n' | tail -n 1 | cut -c1-200" 2>&1); then bad=0
+    else bad=$((bad + 1)); [ $bad -lt 2 ] && continue; say "ssh failed twice in a row while the fetch runs on the box (it goes on there): $out"; exit 5; fi
+    echo "$(TZ=America/Los_Angeles date '+%H:%M:%S %Z') $(tr '\n' ' ' <<< "$out")" > $D/fetch-progress.txt
+    rc=$(head -n 1 <<< "$out")
+    [ "$rc" = run ] && continue
+    say "fetch on the box ended, rc $rc: $(tail -n 1 <<< "$out")"
+    [ "$rc" = 0 ]; return
+  done
+}
+
 weights() {
   if [ ! -s $D/sha-blx04.txt ]; then
     say "sha256 of v1t and the upscaler on blx04"
@@ -82,9 +107,10 @@ weights() {
   [ $have -ge $V1T_BYTES ] || room $(( V1T_BYTES - have ))
   $SSH $BOX "mkdir -p $T/models/erosmax-v1" || exit 5
   local t0; t0=$(date +%s)
-  # --inplace: a resumed copy writes no second 37 GiB file beside the first
-  nice -n 19 ionice -c3 rsync -a --partial --inplace --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH" \
-    $SRC/v1t.safetensors $BOX:$T/models/erosmax-v1/v1t.safetensors || { say "rsync of v1t failed, rc $?"; exit 7; }
+  if [ $have -ge $V1T_BYTES ]; then say "v1t has its full size on the box: no transfer"
+  elif [ "${LANE_COPY:-0}" = 1 ]; then lane_v1t
+  else fetch_v1t "$got" || { say "public fetch failed: v1t goes through the copy lane instead"; $SSH $BOX "rm -rf $T/models/erosmax-v1/hf"; lane_v1t; }
+  fi
   minutes v1t $t0
   boxcpu "nice -n 19 ionice -c3 sha256sum $T/models/erosmax-v1/v1t.safetensors $T/models/upscaler/upscaler.safetensors" | shas > $D/sha-box.new
   [ "$(wc -l < $D/sha-box.new)" = 2 ] || { say "sha256 on the box failed"; exit 5; }
@@ -127,6 +153,9 @@ leaf() {  # the ErosMax DiT cache leaf (38.6 GiB): only when the disk rule leave
 
 case ${1:?build, tree, check, weights, leaf or all} in
 build) build ;; tree) tree ;; check) check ;; weights) weights ;; leaf) leaf ;;
-all) build; tree; check; weights; say "ALL_DONE" ;;
-*) echo "build, tree, check, weights, leaf or all"; exit 2 ;;
+weights-lane) LANE_COPY=1 weights ;;
+all) ( build; tree; check; say "BT_DONE" ) & p1=$!; ( weights; say "WEIGHTS_DONE" ) & p2=$!
+  wait $p1; r1=$?; wait $p2; r2=$?; say "ALL_END build+tree+check rc $r1, weights rc $r2"
+  [ $r1 = 0 ] || exit $r1; exit $r2 ;;
+*) echo "build, tree, check, weights, weights-lane, leaf or all"; exit 2 ;;
 esac
