@@ -911,3 +911,21 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   after the re-read writes its text to verdict-fl6-reread.txt.
 - Expected with four places from 14:44 PST: st6's motion row about 15:00-15:05 PST, fl15's about 15:40-15:50 PST,
   then tx5 and st5 about 16:10 PST.
+
+## State 14:48 PST 12-16 (run 8115, hand-off)
+- CPU list: all four list runs are through the users-first gate (d at 14:42 PST, b and c at 14:45 PST); four scoring
+  processes at 14:47 PST, all on st6 motion (off-s42 at 521 s then, the other three started 14:43 and 14:45 PST).
+  Expected rows unchanged: st6 about 15:05 PST, fl15 about 15:45 PST, tx5 and st5 about 16:10 PST. The posters post them.
+- Chain c9: j17 try 2 = broker job 210 (submitted 14:42:54 PST, 570 s). At 14:46 PST it was on fl10s (on-s43); fl6s had
+  not started, so fl6's nine seeds most likely end in try 3 (about 15:05-15:15 PST if no stream holds the box). The chain
+  writes the box-hours lines itself (checked: j18.1 and j17.1 are in /home/smarton/fasth3/data/box-hours/2026-12-16.tsv).
+- No VERDICT line was posted in run 8115. Wake probe: `bash tt-project/t1971/probe-8115.sh` (done-fl6s with no
+  verdict-fl6-reread.txt, or c9's .rc, or post2's .rc, or 17:15 PST with st6 or fl15 motion not posted).
+- Next run: 1. `cut -f1,2,3 /home/smarton/fasth3/data/t1971/posted-8065.txt`: post again any line with a non-zero code.
+  2. With out/j17/done-fl6s: `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py j17`;
+  check `LOAD j17: refine_sound` holds (8, 8, 3, "lcm"), the job log's `tree 8f14ca6224ce` line and 'picture keys ...
+  equal'; the poster posts 'ROWS fl6 loudness re-read' (key snd-fl6s); then post 'VERDICT fl6: go' or 'VERDICT fl6: miss'
+  by the written lines and write its text to /home/smarton/fasth3/data/t1971/verdict-fl6-reread.txt.
+  3. After j19: picker cells' loudness (fl5p4s, st5p4s, st10p4s, tx10p4s), 'VERDICT tx10p4: proposal' or 'miss' (never
+  'go'), the final table and the chat message. 4. A later wait: write a new probe (probe-8115.sh passes at once after
+  the fl6 verdict only if c9 or post2 has ended; else it keeps waiting on them, which is right).
