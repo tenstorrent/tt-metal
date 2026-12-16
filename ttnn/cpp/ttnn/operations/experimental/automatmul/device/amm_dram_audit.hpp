@@ -214,6 +214,8 @@ inline bool dm_dynamic(const tt::tt_metal::KernelDescriptor& kd) {
     return false;
 }
 inline uint32_t burst(uint32_t b) { return std::min(b, BURST); }
+// amm_rd1.h amm_dram_read: a DRAM read of `bytes` in pieces of <= 1024 B on NoC1, whole on NoC0
+inline uint32_t rd1(int noc, uint32_t bytes) { return noc == 1 ? std::min<uint32_t>(bytes, RVL_READ_MAX) : bytes; }
 inline constexpr uint8_t ALL_BANKS = 0xFF;
 
 // ------------------------------------------------------------------------------------------- per-kernel table
@@ -314,8 +316,8 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
     if (has_def(c.k, "AMM_IN0_ACC")) {
         dram = acc_at(c.k, 29).dram;
     }
-    if (dram) {
-        c.read(tb, ALL_BANKS, "in0 tiles (lines 109 / 115)");
+    if (dram) {  // AMM_RD1: amm_dram_read (<= 1 KiB pieces on NoC1)
+        c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, tb) : tb, ALL_BANKS, "in0 tiles (lines 109 / 115)");
     }
     out_r1(c);
 }
@@ -459,6 +461,40 @@ inline void k_wdist(const KCtx& c) {  // wdist.cpp
     }
 }
 
+// ------------------------------------------------------------------- the collectives' kernels (DESIGN.md 2.41)
+// xrs_resid.h read_resid (included with XRS, line 70): residual tiles (TB = 2048) through amm_dram_read, bank id
+inline void x_resid(const KCtx& c) {
+    if (has_def(c.k, "XRS")) {
+        c.read(rd1(c.noc, 2048), ALL_BANKS, "residual (xrs_resid.h:70, amm_dram_read)");
+    }
+}
+inline void k_xag_rd(const KCtx& c) {  // xag_rd.cpp
+    // two pages of TB (ct 8) per packet from X or G (lines 112-113, amm_dram_read, page_noc: bank page & 7, noc_index)
+    c.read(rd1(c.noc, ct_at(c.k, 8)), ALL_BANKS, "X / G pages (lines 112-113, amm_dram_read)");
+}
+inline void k_xag_wr(const KCtx& c) {  // xag_wr.cpp
+    // LOCAL_COPY (MODE ct 7 bit 0): two pages of TB (ct 8) into G block 0 per packet (lines 297-306), posted with the
+    // fence under AMM_OUT_POSTED; the fabric sends are the neighbour's router's DRAM writes (check_program fabric)
+    if (ct_at(c.k, 7) & 1u) {
+        c.write(ct_at(c.k, 8), ALL_BANKS, has_def(c.k, "AMM_OUT_POSTED"), "local copy into G (lines 297-306)");
+    }
+}
+inline void k_xfu_in0_sender(const KCtx& c) {  // xfu_in0_sender.cpp
+    // IN0_DRAM (ct 28) == 1: activation tiles of cb_in0 (CB 0) by bank id (line 231, amm_dram_read); the stash moves are
+    // L1 to L1 (lines 190 / 300)
+    if (ct_at(c.k, 28) == 1) {
+        c.read(rd1(c.noc, cb_page(c.pd, 0)), ALL_BANKS, "in0 tiles (line 231, amm_dram_read)");
+    }
+    x_resid(c);
+}
+inline void k_xrd_rd(const KCtx& c) {  // xrd_rd.cpp
+    // per packet a bank's PKT = 2 TB (ct 15) of P and of R (lines 115 / 122, amm_dram_read)
+    c.read(rd1(c.noc, 2 * ct_at(c.k, 15)), ALL_BANKS, "P / R packets (lines 115 / 122, amm_dram_read)");
+}
+inline void k_xrd_out(const KCtx& c, const std::string& where) {  // xrd_wr.cpp (last stage) / xrd_fin.cpp
+    c.write(2 * ct_at(c.k, 15), ALL_BANKS, has_def(c.k, "AMM_OUT_POSTED"), "output pairs (" + where + ")");
+}
+
 // Kernels with no DRAM access (their sources call no bank-id, accessor or address-generator API on DRAM)
 inline const std::set<std::string>& no_dram() {
     static const std::set<std::string> s{"tt_mm2d_in0_receiver.cpp", "compute.cpp", "mm2d_compute.cpp",
@@ -489,7 +525,7 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
         if (b == "mm2d_in1_sender_writer.cpp") {
             k_in1_sender_writer(c);
         } else if (b == "mm2d_in1_receiver_writer.cpp" || b == "tt_mm2d_in1_receiver_writer.cpp" ||
-                   b == "mm2d_in1_rw_ob.cpp") {
+                   b == "mm2d_in1_rw_ob.cpp" || b == "xrs_in1_receiver_writer.cpp") {
             k_in1_receiver_writer(c);
         } else if (b == "mm2d_in0_sender.cpp" || b == "in0s_wr.cpp") {
             k_in0_sender_amm(c);
@@ -512,6 +548,20 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_l1s_astream(c);
         } else if (b == "wdist.cpp") {
             k_wdist(c);
+        } else if (b == "xag_rd.cpp") {
+            k_xag_rd(c);
+        } else if (b == "xag_wr.cpp") {
+            k_xag_wr(c);
+        } else if (b == "xfu_in0_sender.cpp") {
+            k_xfu_in0_sender(c);
+        } else if (b == "xrs_in0_receiver.cpp") {
+            x_resid(c);  // its stash writes go to L1 (line 49)
+        } else if (b == "xrd_rd.cpp") {
+            k_xrd_rd(c);
+        } else if (b == "xrd_wr.cpp") {
+            k_xrd_out(c, "xrd_wr.cpp:137, the last stage");
+        } else if (b == "xrd_fin.cpp") {
+            k_xrd_out(c, "xrd_fin.cpp:34");
         } else if (!no_dram().contains(b)) {
             throw std::runtime_error("automatmul DRAM audit: kernel " + b +
                                      " is not in the audit's table (amm_dram_audit.hpp program_ops)");
@@ -642,6 +692,24 @@ inline std::vector<Finding> fence_findings(const tt::tt_metal::ProgramDescriptor
             }
         }
     }
+    // XRS_SIG with posted writes: the writer fences each phase before its signal, into a dedicated scratch CB
+    // (AMM_FENCE_CB; the out CB may hold the next phase's tiles), which the program must allocate
+    for (const auto& k : pd.kernels) {
+        if (has_def(k, "XRS_SIG") && has_def(k, "AMM_OUT_POSTED")) {
+            const auto fcb = def_of(k, "AMM_FENCE_CB");
+            bool have = false;
+            if (fcb) {
+                for (const auto& c : pd.cbs) {
+                    for (const auto& fd : c.format_descriptors) {
+                        have = have || (fd.buffer_index == std::stoul(*fcb) && c.total_size >= 128);
+                    }
+                }
+            }
+            if (!have) {
+                f.push_back({"FENCE", base_of(k.kernel_source) + ": XRS_SIG with posted writes and no fence scratch CB"});
+            }
+        }
+    }
     std::map<std::pair<size_t, size_t>, size_t> owner;  // core -> writer kernel
     for (size_t ki : writers) {
         for (const auto& r : pd.kernels[ki].core_ranges.ranges()) {
@@ -663,8 +731,18 @@ inline std::vector<Finding> fence_findings(const tt::tt_metal::ProgramDescriptor
 
 // The launch check (native_create, when a program is built; never on a cached call): door rules D1-D4 and static VCs
 // under the die's door table, no response-VC lock exposure, and the fence's single writer per core. Throws.
+// fabric: the program runs with fabric enabled on a multi-device mesh (every collective; item 4's scoped rule): the
+// routers (EDM) write incoming payloads to this die's DRAM acked on NoC1 at any time (edm_to_local_chip_noc = 1,
+// tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp:182-316), so the lock check counts an acked
+// NoC1 DRAM write outside the program: every NoC1 DRAM read of the program must be <= 1024 B.
+inline Op fabric_edm_write() {
+    Op o;
+    o.noc = 1, o.wr = true, o.posted = false, o.cmd = BURST, o.banks = ALL_BANKS, o.addr_noc = 1;
+    o.what = "fabric router (EDM) payload writes to local DRAM, acked on NoC1";
+    return o;
+}
 inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors& doors = legacy_doors(),
-                          const std::string& what = "program") {
+                          const std::string& what = "program", bool fabric = false) {
     const auto ops = program_ops(pd);
     auto fail = [&](const std::string& rule, const std::string& text) {
         throw std::runtime_error("automatmul " + what + ": " + rule + ": " + text +
@@ -673,7 +751,11 @@ inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors
     if (const auto d = door_findings(ops, doors); !d.empty()) {
         fail(d[0].rule, d[0].text);
     }
-    if (const auto r = rvl_exposure(ops); !r.empty()) {
+    auto rops = ops;
+    if (fabric) {
+        rops.push_back(fabric_edm_write());
+    }
+    if (const auto r = rvl_exposure(rops); !r.empty()) {
         fail("RVL", "NoC" + std::to_string(r[0].noc) + " carries a " + std::to_string(r[0].max_read) +
                         " B DRAM read [" + r[0].reader + "] and acked DRAM writes [" + r[0].writer + "]");
     }

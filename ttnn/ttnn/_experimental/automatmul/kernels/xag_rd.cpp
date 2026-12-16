@@ -15,6 +15,7 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "xag_common.h"
+#include "amm_rd1.h"  // KRN: NoC1 DRAM reads <= 1 KiB per command (fabric EDM acked writes on NoC1)
 
 using namespace xag;
 
@@ -108,8 +109,8 @@ void kernel_main() {
             const uint32_t pg0 = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
             const uint32_t pg1 = (fromx ? c1.xp() : c1.gp(g.src)) + phoff;
             noc_async_read_set_trid(itrid);
-            noc_async_read(page_noc(base, pg0, noc_index), slot + POFF, TB);
-            noc_async_read(page_noc(base, pg1, noc_index), slot + POFF + TB, TB);
+            amm_dram_read(page_noc(base, pg0, noc_index), slot + POFF, TB);
+            amm_dram_read(page_noc(base, pg1, noc_index), slot + POFF + TB, TB);
             noc_async_read_set_trid(0);
             itrid = itrid == 15 ? 1 : itrid + 1;
             // the packet's fabric header (1 hop; 2-chunk scatter to its G pages at the neighbour; every CH-th and each

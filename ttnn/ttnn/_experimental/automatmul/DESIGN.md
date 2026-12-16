@@ -7909,6 +7909,17 @@ per bank: 0 of the 332 release prices change. Release 332 against the posted-fen
   1D in0 activation read on NoC0 by the sender core's second RISC (multicast stays on NoC1); a 544 + 544 B cross split
   (~36 door cycles a tile against ~42); ILNOC1 off for this layout only.
 
+**Job B, the A/B timing that becomes the release baseline (exabox QB2 285961, Galaxy 285960, 2026-12-16).** Trees:
+new = 269fcfdb5c3 (posted + fence A, the batched fix; krn_build.sh in /tmp/tcheda_krn/tt, krn_tree.tar), old =
+cd20e9280f3. `ibw17.sbatch`: both staged trees carry an absolute RUNPATH (old /tmp/tcheda_nat4/tt, new /tmp/tcheda_krn/tt,
+readelf), so the old tree is mounted at /tmp/tcheda_nat4 and at /tmp/tcheda_base and the new one at /tmp/tcheda_krn
+(ibw16's layout would have given the old arm the new _ttnncpp.so); each arm logs its loaded library and md5, equal md5
+= DEAD. `krn/jobb/krn_b.sh`: io tests on new (test_io_batched_weight must pass), the ROWS race (qsa_kv, 100 k, both
+platforms), INT B (cmp_sets, per set new a, old a, tt a, old b, new b, tt b), INT A, QB2 dies 1-3 (il cells,
+tra_m128_k4096, q27_qkvg_p2k), the borderline cells (INT4 ours / tt >= 0.95) again as c / d. AMM_CKC=1, AICLK stamp,
+PCC per arm. Landing (coordinator): each changed pick <= old within noise and <= tt; every cell <= tt; any cell over tt
+is a release blocker (INT4's over-tt cells are not known exceptions: job B is the authority).
+
 **Collectives fix (item 3), state.** The collectives always run with fabric enabled, so all three rules hold for them
 at once: their own DRAM writes posted with a fence; every NoC1 DRAM read <= 1 KiB (the EDM routers write incoming
 payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 KiB only next to posted writes.
@@ -7938,6 +7949,34 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   addresses) restarts per phase.
 - Audit: table entries for every x* kernel (read sizes, NoC, posted / acked), CCL cases in `krn/cases_cov.txt`
   (ccl=ag / ccl=rs, done); then the race test on a QB2 mesh with fabric.
+- **Done (offline; kernels not yet compiled on a device).**
+  - `kernels/amm_rd1.h` `amm_dram_read`: on NoC1 (`noc_index`, compile time: a swapped kernel, CCL_SWAP or xrd's snd0,
+    gets the right form) a DRAM read in <= 1024 B commands, whole on NoC0; a trid set before the call tags every piece.
+    Used by xag_rd (X / G pages), xrd_rd (P / R packets, 4 KiB), xrs_resid.h (residual tiles), xfu_in0_sender (in0
+    tiles, IN0_DRAM) and mm2d_in0_sender.cpp under `AMM_RD1` (the host sets it on the collectives' 2D programs).
+  - Posted + fence (`AMM_OUT_POSTED`, amm_ow_fence.h) on xag_wr's local copy into G, xrd_wr's last stage and xrd_fin:
+    a ring / cb_o slot is reused once both its fabric send (NIU non-posted "sent") and its local DRAM pages (NIU posted
+    "sent", `noc_posted_writes_num_issued`) have left L1; the fence at the kernel end reads into the idle ring / cb_o.
+  - XRS: ccl_program.cpp `program_2d` builds the 2D program posted (`ex.posted = true`); the two receiver
+    replacements accept `mm2d_in1_receiver_writer.cpp` too (posted builds pick the automatmul copy: without it the XRS
+    receivers would not have been swapped in). xrs_in1_receiver_writer.cpp writes posted and, as
+    mm2d_in1_sender_writer.cpp under XRS_SIG, runs `amm_fence.finish()` (per bank written in the phase the 64 B read of
+    its last 64 B, same door and VC, then the read barrier) strictly before the phase's semaphore increments; finish()
+    clears the bank mask, so each phase fences only its own writes; the last (unsignalled) phase is fenced at the
+    kernel end. The fence reads land in a dedicated CB (`FENCE_CB` = 13, 128 B on the out CB's cores, define
+    `AMM_FENCE_CB`, aligned up to 64 B in the kernel): mid-kernel the out CB may already hold the next phase's packed
+    tiles and in1 may be a sharded tensor. The kernels `#error` without it; XRS_SIG + posted + AMM_NOB is an `#error`
+    (the interleaved writer would signal before the phase's writes issue).
+  - Audit (`amm_dram_audit.hpp`): entries for xag_rd, xag_wr, xfu_in0_sender, xrs_in0_receiver (residual), xrs_in1_
+    receiver_writer, xrd_rd / wr / fin; `check_program(..., fabric)`: with fabric the lock check adds the routers' acked
+    NoC1 DRAM writes (`fabric_edm_write`), so every NoC1 DRAM read must be <= 1 KiB; ccl_ops.cpp convert() passes
+    fabric = true. `fence_findings` also refuses XRS_SIG + posted without the scratch CB.
+  - Result (`krn_audit` with fabric for ccl=, `krn/out/ccl2`): 60 / 60 collective programs clean (doors under both
+    tables, 0 lock exposures with the EDM writes counted, fence check) for AllGather, FusedAG, FusedRS (4 launches),
+    FusedRS1, FusedRSD on the fake QB2 ring (cov_ccl_rs32 FusedRSD: no plan, as before); every non-collective coverage
+    case still clean (`krn/out/cov2`). Not covered offline: the Galaxy GCL variants (XAG_GEN, XAG_MC, glxmesh).
+  - Next: kernel compile + the device race test on a fabric-enabled QB2 mesh and a Galaxy, test_automatmul_ccl and
+    glxmesh (plan to the coordinator first).
 
 ## 3. Rejected or removed: do not retry
 

@@ -34,6 +34,8 @@ inline constexpr uint32_t N = 4;  // dies on the ring
 inline constexpr uint32_t ILV = 2;
 inline constexpr uint32_t SEGK_MIN_PKTS = 48;
 inline constexpr uint32_t GATE_BASE = 4, RS_GATE = 4, RS_CB = 8, STASH_CB = 12, RS1_MIN_BLOCKS = 4;
+// KRN (DESIGN.md 2.41): the 2D writers' fence scratch under XRS_SIG (ccl_program.cpp program_2d)
+inline constexpr uint32_t FENCE_CB = 13;
 inline constexpr uint32_t WORKER_SEM_BASE = 7;
 inline constexpr double XRD_LOOP_US = 0.126;
 inline constexpr double XRD_RD_ISSUE_US = 0.10, XRD_RD_NOC1_US = 0.11, XRD_RD_NOC0_US = 0.006, XRD_SND_US = 0.17;

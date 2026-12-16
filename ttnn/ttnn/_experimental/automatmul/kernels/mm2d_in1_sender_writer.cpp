@@ -46,6 +46,15 @@
 #endif
 #endif
 #ifdef XRS_SIG
+// KRN (DESIGN.md 2.41, the collectives fix): with AMM_OUT_POSTED the caller runs amm_fence.finish() first (every write
+// of the phase complete: per bank written, a 64 B read of the last 64 B written there, same door and VC, then the read
+// barrier); the reads land in AMM_FENCE_CB (128 B, dedicated: the out CB may already hold the next phase's tiles).
+#if defined(AMM_OUT_POSTED) && !defined(AMM_FENCE_CB)
+#error "XRS_SIG with AMM_OUT_POSTED needs AMM_FENCE_CB (the fence reads' scratch)"
+#endif
+#if defined(AMM_OUT_POSTED) && defined(AMM_NOB)
+#error "XRS_SIG with AMM_OUT_POSTED: interleaved output blocks (AMM_NOB) would signal before the phase's writes issue"
+#endif
 // X2: after a phase's output block is written (every write acked), one increment of the RS workers' "written" counter
 // (program semaphore XRS_WSEM on each of the 4 worker cores, NoC coordinates XRS_WXY = x0, y0, x1, y1, ...)
 inline void xrs_signal_written() {
@@ -1165,6 +1174,9 @@ void kernel_main() {
         }
 #ifdef XRS_SIG
         if (b + 1 < batch || XRS_ALLSTACK_V) {
+#ifdef AMM_OUT_POSTED
+            amm_fence.finish((get_write_ptr(AMM_FENCE_CB) + 63u) & ~63u);  // KRN: the phase's writes in DRAM first
+#endif
             xrs_signal_written();  // this core's block of phase b is in DRAM: the RS workers may send it
         }
 #endif

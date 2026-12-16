@@ -353,9 +353,9 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     }
     // KRN (DESIGN.md 2.41): the DRAM doors, the response-VC lock and the posted writes' fence on every die's program
     // before launch, as native_create does for the matmul programs (always on; once per call signature, never on a
-    // cached launch). Until the collectives write posted with their fence, this refuses their programs (KRN branch only)
+    // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
     for (const auto& pd : ln.dies) {
-        prim::guard::dram::check_program(pd, prim::guard::dram::legacy_doors(), "collective program");
+        prim::guard::dram::check_program(pd, prim::guard::dram::legacy_doors(), "collective program", /*fabric=*/true);
     }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {
