@@ -22,8 +22,8 @@ namespace ckernel::sfpu {
 //
 // The lengths below are the instructions sfpi emits for mac_init()'s two-row body:
 //   6x SFPLOAD, 2x SFPMAD, [2x SFPSTOCHRND for bf16,] 2x SFPSTORE
-// Two rows per record so the second row's SFPMAD fills the latency between the first row's
-// SFPMAD and its SFPSTORE, which a one-row body issues back to back and stalls on.
+// Two rows per record so the second row's SFPMAD and store sit between the first row's
+// dependent SFPMAD and store, which a one-row body issues back to back and stalls on.
 // The count is therefore a property of what sfpi emits for this arch, not of the source
 // below - if mac_init()'s body changes, or sfpi changes how it schedules the block,
 // re-check these against the generated kernel's disassembly.
@@ -48,8 +48,8 @@ inline void mac_init() {
     //
     // sfpi defaults the loads to the arch's no-increment addr_mod (ADDR_MOD_7 here), which
     // is what we want; only the second row's store overrides it, with the auto-advancing ADDR_MOD_6
-    // (set to dest += 4 by calculate_mac). sfpi rows +0 and +1 (two Dest rows each) are computed together so their
-    // dependent chains interleave.
+    // (set to dest += 4 by calculate_mac). Rows +0 and +1 are computed together so their dependent
+    // chains interleave.
     constexpr sfpi::DataLayout dst_fmt = is_fp32_dest_acc_en ? sfpi::DataLayout::F32 : sfpi::DataLayout::FSrcB;
 
     // Slots from replay_buf_offset up belong to the FPU; the recording must stay below them.
