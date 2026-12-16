@@ -1,4 +1,4 @@
-# t1942 NOTES (22:35 PST 12-15, run 7773: fix round after review round 1)
+# t1942 NOTES (23:16 PST 12-15, run 7782: fix round after review round 1; newest state at the end)
 
 ## What stands (tree c43101b15110 = ltx-rt tip, build 91b739f8f40b, blx04 broker)
 - The form works: voice + split arm (vs) runs 3 small forwards at latent 32x56, the learned upscale, 2 full forwards, 0 program-cache
@@ -36,7 +36,8 @@
   Rows land in /home/smarton/fasth3/data/t1942/out/time-j<job id>/{plain,voice}/rows.jsonl; steps in data/t1942/chain-steps.log.
 - Next, once the job has run:
   1. `python tt-project/t1942/time1942.py /home/smarton/fasth3/data/t1942/out/time-j<job> /home/smarton/fasth3/data/t1942/rows-time`
-     (python: /home/smarton/fasth3/tt-metal/python_env/bin/python). Read: gap vs - p32 for a (new voice), b (repeated voice), r; reconcile lines.
+     (python: /home/smarton/fasth3/tt-metal/python_env/bin/python). Read: gap vs - p32 for a (new voice a clip), b (the same voice from a new file: a stream as serving's reference client
+     sends it), r (same inputs again); the 'voice has the bytes of an earlier clip' lines; reconcile lines.
   2. ROWS note (under 900 chars); corrected note to sulphur (replaces the +0.05 s of 58dd7aeb972d728a and 1884be0e7a1171e5; clip counts;
      ask whether its callers repeat a voice across a stream's clips; the flicker line); sheet README seconds line; o953 receipt, o951 receipt.
   3. If the new-voice gap is over ~0.5 s: cut list with seconds per clip (voice encode, longer sequence, traces), the largest named;
@@ -54,3 +55,28 @@
   out/time-j* folder into /home/smarton/fasth3/data/t1942/rows-time/ (time.md, note.txt, ab-*.jsonl; log rows-time.log) and posts note.txt as the ROWS note).
 - On wake: read rows-time/time.md (if missing: chain-steps.log, the job's run-*.log last 20 lines and first error line), then steps 2-4 of the
   list above. If the wake came from the clock (01:30 PST 12-16) with the stream still live: post the new time in a note, hand off waiting again.
+
+## State 23:16 PST 12-15 (run 7782: the 23:06 PST addendum, handed off waiting)
+- Head 5019a4faa124 (+ this notes commit). Addendum 23:06 PST (serving's facts, note 10446300142437aa): each stream clip is its own create
+  with its own references; a voice sent inline is stored as a new file per clip; the reference client repeats the references; cs04 had 0 of
+  9,338 stream clips with an audio reference in 14 days.
+- Read, no device job: the voice encode cache is keyed by CONTENT, not by path. references.py:236-241 `reference_media_key` = (shape, dtype,
+  sha256 of the prepared waveform); :332-334 key ("audio", audio_pad_to_max_duration, that key); kept per pipeline object
+  (pipeline_minimax_h3.py:1147 `_reference_rows`, passed at :3266), last 32 pictures and soundtracks (references.py:235, 346-347).
+  Serving's worker hands us the decoded waveform, never the path (/home/sulphur... ltx_server/worker.py:1037-1039, read only).
+  CPU check (fasth3-cpu, build 91b739f8f40b): voiceB-ref.wav under two paths -> the same key ae20cdd22289de6c; decode 0.165 s first, 0.023 s second.
+  So a repeated voice stored as a new file per clip hits from the stream's second clip on that worker; a new worker process, another box or
+  more than 32 other references in between pay the encode again. No tree change needed (addendum point 4 does not arise).
+- The job was not sent yet (a real user's stream holds blx04: read 23:12 PST), so its plan changed inside the one job (same plan string
+  w,w,a,a,a,b,b,r,r, the detached chain was not relaunched): letter b is now new pictures + the job's voice read again from a copy of its
+  file under a new path (`_stored_again`); rows carry `voice_sha` and, for b, `voice_decode_s`. time1942.py labels a/b/r by case and says per
+  letter in how many vs clips the voice has the bytes of an earlier clip's. Both staged by rename to /home/smarton/fasth3/data/t1942/job/.
+  Dry run of time1942.py on made-up rows: rc 0, note 614 characters.
+- Notes: update + new time (23:14 PST), ROWS note on the cache key, answer to sulphur 13123f56b7337e1d (reply to 10446300142437aa).
+  o953 and o951 progress recorded. Chat was told 23:20 PST likely, 02:00 PST latest: the new time (about 15 min after the stream ends) is in
+  the 23:14 PST note and in this run's chat message.
+- On wake, as above (steps 1-4). In the corrected ROWS note and the note to sulphur name each seconds figure by its case (a: new voice per
+  clip as the API allows; b: repeated voice as the reference client sends it), with its caveats (voice encode kept or not, same job, host
+  load, clip count), and the `conclusion:` line (which case the corrected seconds stand for; the cache is keyed by content).
+  If the wake came from the clock (01:30 PST) with the stream still live: say the new time in a note before 02:00 PST, hand off waiting.
+  task 1946 was sent to f201 (its 22:43 PST update), so its job may no longer stand ahead of ours on blx04: device-lint decides.
