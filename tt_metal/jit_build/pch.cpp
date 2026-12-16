@@ -39,6 +39,9 @@ void write_pch_checksum(
     std::error_code ec;
     try {
         std::ifstream deps_file(depfile);
+        if (!deps_file.is_open()) {
+            throw std::runtime_error("cannot open " + depfile.string());
+        }
         const ParsedDependencies deps = parse_dependency_file(deps_file);
         if (deps.size() != 1) {
             throw std::runtime_error("cannot parse " + depfile.string());
@@ -62,14 +65,16 @@ void write_pch_checksum(
         // changes while it runs. So the .sum is linked into place, never replaced unless it
         // holds a different checksum.
         fs::create_hard_link(sum_temp, sum, ec);
-        if (ec == std::errc::file_exists) {
-            const auto existing = utils::read_file_bytes(sum.string());
+        if (ec) {  // a .sum exists, or this filesystem has no hard links
+            std::error_code exists_ec;
+            const bool matches = fs::exists(sum, exists_ec) && [&] {
+                const auto existing = utils::read_file_bytes(sum.string());
+                return std::equal(existing.begin(), existing.end(), checksum.begin(), checksum.end());
+            }();
             ec.clear();
-            if (!std::equal(existing.begin(), existing.end(), checksum.begin(), checksum.end())) {
+            if (!matches) {
                 fs::rename(sum_temp, sum, ec);
             }
-        } else if (ec) {  // no hard links on this filesystem
-            fs::rename(sum_temp, sum, ec);
         }
         if (ec) {
             throw std::runtime_error("cannot publish " + sum.string() + ": " + ec.message());
@@ -77,6 +82,8 @@ void write_pch_checksum(
         fs::remove(sum_temp, ec);
     } catch (const std::exception& e) {
         fs::remove(sum_temp, ec);
+        // A .sum left from an earlier build would stand for this new .gch.
+        fs::remove(sum, ec);
         log_warning(
             tt::LogBuildKernels, "No PCH checksum for kernel ccache, which keys on the .gch bytes: {}", e.what());
     }
@@ -163,7 +170,8 @@ std::string ensure_pch(
     // for the .gch checksum.
     std::erase(args, "-MMD");
     const fs::path depfile = utils::FileRenamer::generate_temp_path(gch.string() + ".d");
-    args.insert(args.end(), {"-MD", "-MF", depfile.string()});
+    // A fixed target, so the per-process -o name doesn't reach ccache's key for this build.
+    args.insert(args.end(), {"-MD", "-MF", depfile.string(), "-MT", gch.filename().string()});
     args.push_back(header.string());
     args.emplace_back("-o");
 

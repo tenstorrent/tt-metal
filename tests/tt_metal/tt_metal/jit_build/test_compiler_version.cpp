@@ -204,13 +204,19 @@ printf '%s: %s %s\n' "$out" "$header" ")" +
     EXPECT_NE(read(root_ / "first.sum"), read(root_ / "new_header.sum"));
 
     // Only the staged header, the .gch, the .sum and the build log are left.
+    const auto pch_dir = std::filesystem::path(read(root_ / "first.path")).parent_path();
     std::vector<std::string> files;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(pch_root / *std::filesystem::directory_iterator(pch_root))) {
+    for (const auto& entry : std::filesystem::directory_iterator(pch_dir)) {
         files.push_back(entry.path().filename().string());
     }
     std::sort(files.begin(), files.end());
     EXPECT_EQ(files, (std::vector<std::string>{"build.log", "pch.h", "pch.h.gch", "pch.h.gch.sum"}));
+
+    // If the checksum can't be computed, no .sum is left: an old one would stand for the new .gch.
+    std::filesystem::remove(toolchain_header);
+    std::filesystem::remove(read(root_ / "first.path") + ".gch");
+    ASSERT_EXIT(build_in_child("unreadable"), ::testing::ExitedWithCode(0), "");
+    EXPECT_FALSE(std::filesystem::exists(sum_path));
 }
 
 }  // namespace
