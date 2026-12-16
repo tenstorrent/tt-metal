@@ -997,3 +997,28 @@ block computed with 15 and with 30 threads is equal byte for byte. What is done:
 - Times as of now: ex4 s46 forward 6 block 36/50 at 16:36:55 PST (151 s a block): forward ends about 17:12 PST, clip
   about 18:35 PST. ex2 s45 on yyz2-c31u02: about 08:00 PST 12-16, at the latest 11:00 PST. ex2 s46 alone on
   yyz2-d26u08: about 09:30 PST 12-16, at the latest 13:00 PST. Freeze and A-R rows about 2 h after the last clip.
+
+## State at 16:50 PST 12-15 (run 7711, hand-off): ex2 s45 moved, watchers swapped
+
+- ex2 s45 moved: source on yyz2-d26u08 ended 16:44:51 PST after the save of blockstate-f2-b08; job `ref-ex2-s45y` on
+  yyz2-c31u02 (remote detach, mirror in run 7711), CPUs 6-20, 15 threads throughout, read forward00.pt back at
+  16:46:11 PST and does forward 2 from block 1. `state/ex2-s45/MOVED` written. ex2 s46's affinity on yyz2-d26u08 is
+  now 0,3-31 (15 threads as before).
+- `after6367.sh` ran at 16:47 PST: calwatch2 (run 7684) stopped; `calwatch3` (run 7711) launched but WAITS on blx04's
+  stream hold (launched without `--step none`): it starts by itself when the stream ends. Next wake: check
+  `tail -2 tt-project/state/runs/7711/calwatch3.log`; if it still waits when a clip is DONE, start the same command
+  under a new name with `--step none` only if calib1895c.sh computes off blx04 (read its header first), and point the
+  probe at the new name.
+- The probe edit in after6367.sh failed (its assert on the old list lines): edited by hand (commit f877557e30a6):
+  calwatch3 of run 7711, line `yyz2-c31u02 7711 ref-ex2-s45y ex2-s45`. The waiters' block is NOT in the probe.
+- Restart waiters: the two launched by after6367.sh waited on the stream hold and were stopped; running instead
+  (run 7711, `--step none`): `rewatchb-ex2s45` (yyz2-c31u02, cores 6-20) and `rewatchb-ex2s46` (yyz2-d26u08, cores
+  17-31). First looks 16:47 PST: `LOOK 3 0` on both (render, chain and job alive, no other render of ours).
+  rewatch6367.sh has not yet been seen doing a restart: after a host restart read `state/<case>/RESTARTS` and the
+  waiter's log, and check that one render runs.
+- Sent: ltx-rt-mac 164dd91c1de03aec (a, b, c with hashes); tt-buddy 00d9a8c82930f7dd (decode end) and a second line
+  (both installs may go ahead); ROWS note 16:48 PST; o937 progress 16:44 PST (next by 18:44 PST).
+- Box list: yyz2-c31u02 FastH3 until 11:44 PST 12-16 (ex2 s45); yyz2-d26u08 until 17:54 PST 12-16.
+- Next step: wake by `tt-project/t1895/probe1895.sh 1797387600` (18:20 PST): read ex4 s46 (clip about 18:35 PST) and
+  the ex5 s45 calibration (`calwatch-ex5s45`), send their ROWS notes, o937 progress, measure the block rate of each
+  ex2 render alone on its box and correct the times.
