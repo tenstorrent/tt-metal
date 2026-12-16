@@ -170,6 +170,9 @@ void bind_conv2d_route(nb::module_& mod) {
                     result["in_shard_rows"] = plan.geo.in_shard_rows;
                     if (plan.kind == cg::PlanKind::Base) {
                         result["window_in_place"] = plan.window_in_place();
+                        result["group_rows"] = plan.group_rows_dealt;
+                        result["pass_rows"] = plan.pass_rows();
+                        result["n_sub"] = plan.n_sub();
                     }
                     if (plan.kind == cg::PlanKind::Pad) {
                         result["wp"] = plan.wp;

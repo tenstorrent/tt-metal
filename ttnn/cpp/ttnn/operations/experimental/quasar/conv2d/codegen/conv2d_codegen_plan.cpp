@@ -292,6 +292,29 @@ double stair_rate(i64 length) {
 // A product of a stair pass of `length` tiles in the rule's tile weights.
 double stair_weight(i64 length) { return kWMmSnake * stair_rate(length) / kSnakeRate; }
 
+// A pass of a base plan that deals tile-rows (Plan::group_rows_dealt) holds rows x columns accumulators in DEST: by
+// pairs, two tile-rows over as many channel tiles as DEST takes, or by rows, as many tile-rows as DEST takes over two
+// channel tiles.
+constexpr i64 kPairPassRows = 2;
+constexpr i64 kRowPassColumns = 2;
+
+// (tile-rows, channel tiles) of a pass for NEOs of at most `neo_rows` tile-rows over n_b channel tiles: by rows where
+// that takes the busiest NEO fewer passes than by pairs, or as many while its tile-rows are odd (a pass by pairs would
+// then run one tile-row alone, every product on a fresh weight tile).
+std::pair<i64, i64> dealt_pass_shape(i64 neo_rows, i64 n_b, bool fp32_dest_acc_en) {
+    const i64 dest = dest_tiles(fp32_dest_acc_en);
+    const i64 pair_columns = largest_divisor_at_most(n_b, dest / kPairPassRows);
+    const i64 pair_passes = ceil_div(neo_rows, kPairPassRows) * (n_b / pair_columns);
+    const i64 row_pass_rows = dest / kRowPassColumns;
+    if (n_b % kRowPassColumns == 0 && row_pass_rows > kPairPassRows) {
+        const i64 row_passes = ceil_div(neo_rows, row_pass_rows) * (n_b / kRowPassColumns);
+        if (row_passes < pair_passes || (row_passes == pair_passes && neo_rows % kPairPassRows)) {
+            return {row_pass_rows, kRowPassColumns};
+        }
+    }
+    return {kPairPassRows, pair_columns};
+}
+
 std::pair<i64, i64> band_range(const Geometry& geo, i64 row_lo, i64 row_hi) {
     const i64 p_lo = row_lo * kTile;
     const i64 p_hi = std::min(row_hi * kTile, geo.m()) - 1;
@@ -468,9 +491,14 @@ i64 Plan::n_sub() const {
     if (kind == PlanKind::Ksplit) {
         return n_blk();
     }
+    if (window_in_place()) {
+        return dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).second;
+    }
     const i64 cap = dest_tiles(geo.fp32_dest_acc_en) / (mb2() ? m_b : 1);
     return largest_divisor_at_most(n_b(), cap);
 }
+
+i64 Plan::neo_tile_rows() const { return group_rows_dealt ? ceil_div(group_rows_dealt, C()) : rounds_per_group * m_b; }
 
 bool Plan::wmc() const { return weight_mcast && g_m > 1 && geo.k_t() * n_b() >= kWmcMinSliceTiles; }
 
@@ -556,23 +584,6 @@ i64 Plan::window_depth_blocks() const {
     return mb2() && geo.row_entries() > 1 ? depth - depth % m_b : depth;
 }
 
-bool Plan::window_in_place() const {
-    const Geometry& g = geo;
-    if (kind != PlanKind::Base || g.host_upload != HostUpload::L1Shards || !g.in_shards_by_plan || g_n != 1) {
-        return false;
-    }
-    // The input sticks are the output positions, in order: tile-row r of the output is sticks [32 r, 32 r + 32).
-    if (g.taps() != 1 || g.sh != 1 || g.sw != 1 || g.pt || g.pb || g.pl || g.pr || g.m() % kTile) {
-        return false;
-    }
-    // A stick is a row of whole tiles, the sticks of a shard lie back to back, and the unit reads row-major entries.
-    if (g.tiled || g.c_in % kTile || g.in_pitch != g.stick_bytes() || !mb2()) {
-        return false;
-    }
-    // Every cluster's shard holds exactly its own tile-rows, and one ring spans it.
-    return g.in_shard_rows == std::min(out_shard_rows(), g.m()) && g.in_shard_bytes <= kRingCap;
-}
-
 i64 Plan::window_rows_entries() const {
     return window_in_place() ? geo.in_shard_rows / kTile : window_depth_blocks() * C();
 }
@@ -629,7 +640,7 @@ i64 Plan::out_shard_rows() const {
             const i64 holders = grid_cores ? grid_cores : g_m;
             return ceil_div(geo.m_t(), holders) * kTile;
         }
-        default: return rounds_per_group * C() * m_b * kTile;
+        default: return (group_rows_dealt ? group_rows_dealt : rounds_per_group * C() * m_b) * kTile;
     }
 }
 
@@ -806,7 +817,7 @@ LimitTerms Plan::limit_terms() const {
         case PlanKind::Base: {
             const double untilize = static_cast<double>(band_rows_per_neo() * g.c_in_t()) * kWTilize;
             if (mb2()) {
-                terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t() * n_b()) * kWMmSnake;
+                terms.engine = static_cast<double>(neo_tile_rows() * g.k_t() * n_b()) * kWMmSnake;
             } else {
                 terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t()) *
                                    (static_cast<double>(n_b()) * kWMm + kWTilize) +
@@ -817,9 +828,10 @@ LimitTerms Plan::limit_terms() const {
                 const bool remote = g.row_entries() == 1 && !gather_own_shard();
                 w_copy = remote ? kWCopyRemote : kWCopyFused;
             }
-            // The gather's term is the gathered window's for every base plan, one whose window is in place
-            // (window_in_place) included: the clusters and the wave a call gets do not depend on it.
-            const i64 lanes = rounds_per_group * C() * m_b;
+            // The gather's term is the gathered window's for every base plan. A plan whose window is in place
+            // (window_in_place) gathers nothing and keeps the term: its clusters and its wave are chosen as for the
+            // gathered window.
+            const i64 lanes = out_shard_rows() / kTile;
             if (g.taps_regime) {
                 terms.gather = static_cast<double>(lanes) * g.window_tiles() * w_copy;
             } else {
@@ -959,6 +971,9 @@ bool Plan::wmc_self_tail() const {
 i64 Plan::n_neo() const { return n_b() / C(); }
 
 i64 Plan::pass_rows() const {
+    if (kind == PlanKind::Base) {
+        return window_in_place() ? dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).first : m_b;
+    }
     const i64 rows = rounds_per_group * m_b;
     const i64 dest = dest_tiles(geo.fp32_dest_acc_en);
     if (kind == PlanKind::NeoChannels && m_b == kNeoChannelsSingleTileRows) {
@@ -996,9 +1011,11 @@ i64 Plan::placed_shares() const {
     return wave.wmc_shares();
 }
 
-i64 Plan::pass_units() const { return ceil_div(rounds_per_group * m_b, pass_rows()); }
+i64 Plan::pass_tile_rows() const { return kind == PlanKind::Base ? neo_tile_rows() : rounds_per_group * m_b; }
 
-i64 Plan::last_pass_rows() const { return rounds_per_group * m_b - (pass_units() - 1) * pass_rows(); }
+i64 Plan::pass_units() const { return ceil_div(pass_tile_rows(), pass_rows()); }
+
+i64 Plan::last_pass_rows() const { return pass_tile_rows() - (pass_units() - 1) * pass_rows(); }
 
 double Plan::land() const {
     const Geometry& g = geo;
@@ -1433,6 +1450,30 @@ struct Slot {
     Plan plan;
 };
 
+// Whether a base plan that deals tile-rows (group_rows_dealt set) can unpack its window in place
+// (Plan::window_in_place).
+bool window_fits_in_place(const Plan& plan) {
+    const Geometry& g = plan.geo;
+    // The op puts the input into the plan's clusters, one shard a cluster, and the NEOs pack the output in place.
+    if (g.host_upload != HostUpload::L1Shards || !g.in_shards_by_plan || plan.g_n != 1 || plan.out_dram) {
+        return false;
+    }
+    // The input sticks are the output positions, in order: tile-row r of the output is sticks [32 r, 32 r + 32).
+    if (g.taps() != 1 || g.sh != 1 || g.sw != 1 || g.pt || g.pb || g.pl || g.pr || g.m() % kTile) {
+        return false;
+    }
+    // A stick is a row of whole tiles, the sticks of a shard lie back to back, and the unit reads row-major entries.
+    if (g.tiled || g.c_in % kTile || g.in_pitch != g.stick_bytes() || !plan.mb2()) {
+        return false;
+    }
+    // A NEO's run of the output is one block of its ring.
+    if (plan.group_rows_dealt % plan.C() || plan.neo_tile_rows() * g.n_t() > kRingBlockTiles) {
+        return false;
+    }
+    // Every cluster's shard holds exactly its own tile-rows, and one ring spans it.
+    return g.in_shard_rows == std::min(plan.out_shard_rows(), g.m()) && g.in_shard_bytes <= kRingCap;
+}
+
 // choose_plan's enumeration of one form of the call: the best plan of each unit into `best_of`, in the order the
 // slots are first filled. A refusal of the form's ring predicate comes back as its reason.
 std::optional<std::string> choose_unit_plans(
@@ -1483,30 +1524,16 @@ std::optional<std::string> choose_unit_plans(
             if (k_ring * n_b * geo.tile_bytes > kRingCap) {
                 continue;
             }
-            std::set<i64> seen;
-            for (i64 g = 1; g <= num_clusters / g_n; ++g) {
-                const i64 rpg = ceil_div(r_m, g);
-                if (!seen.insert(rpg).second) {
-                    continue;
-                }
-                const i64 g_m = ceil_div(r_m, rpg);
-                const Plan plan = base_plan(
-                    host_shards_for(geo, rpg * kCompute * mb * kTile, g_n),
-                    g_m,
-                    g_n,
-                    rpg,
-                    mb,
-                    out_dram,
-                    weight_mcast,
-                    grid_x);
+            // A plan that passes the unit's checks takes the unit's slot where its key is smaller than the slot's.
+            auto offer = [&](const Plan& plan) {
                 if (mb == 2 && !plan.mb2()) {
-                    continue;
+                    return;
                 }
                 if (plan.band_rows_entries() * geo.tile_bytes > kRingCap) {
-                    continue;
+                    return;
                 }
                 if (plan.footprint_bytes() > budget) {
-                    continue;
+                    return;
                 }
                 const BaseKey key{plan.limit(), plan.clusters(), -n_b};
                 Slot* slot = find_slot(geo.taps_regime, mb);
@@ -1516,6 +1543,49 @@ std::optional<std::string> choose_unit_plans(
                     slot->key = key;
                     slot->plan = plan;
                 }
+            };
+            // The plans that deal tile-rows (their window in place), before the plans of whole rounds: of two plans
+            // with the same key the first stays, and a group of tile-rows is never larger than the rounds that hold
+            // them. A group is as many tile-rows for each of the cluster's NEOs: a NEO's run is one block of the
+            // group's output shard.
+            if (mb == 2 && g_n == 1) {
+                std::set<i64> seen_rows;
+                for (i64 g = 1; g <= num_clusters; ++g) {
+                    const i64 rows = ceil_div(ceil_div(geo.m_t(), g), kCompute) * kCompute;
+                    if (!seen_rows.insert(rows).second) {
+                        continue;
+                    }
+                    Plan plan = base_plan(
+                        host_shards_for(geo, rows * kTile, g_n),
+                        ceil_div(geo.m_t(), rows),
+                        g_n,
+                        ceil_div(rows, kCompute * mb),
+                        mb,
+                        out_dram,
+                        weight_mcast,
+                        grid_x);
+                    plan.group_rows_dealt = rows;
+                    if (window_fits_in_place(plan)) {
+                        offer(plan);
+                    }
+                }
+            }
+            std::set<i64> seen;
+            for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+                const i64 rpg = ceil_div(r_m, g);
+                if (!seen.insert(rpg).second) {
+                    continue;
+                }
+                const i64 g_m = ceil_div(r_m, rpg);
+                offer(base_plan(
+                    host_shards_for(geo, rpg * kCompute * mb * kTile, g_n),
+                    g_m,
+                    g_n,
+                    rpg,
+                    mb,
+                    out_dram,
+                    weight_mcast,
+                    grid_x));
             }
         }
     }
@@ -1647,7 +1717,7 @@ std::optional<Plan> choose_neo_channels_plan(const Geometry& geo, i64 num_cluste
 
 double op_land_neo_channels(const Plan& plan) {
     const Geometry& g = plan.geo;
-    const i64 lanes = plan.rounds_per_group * plan.C() * plan.m_b;
+    const i64 lanes = plan.out_shard_rows() / kTile;
     const double gather =
         g.taps_regime ? static_cast<double>(lanes) * g.window_tiles() : static_cast<double>(lanes * g.k_t());
     double out = 0.0;
@@ -1663,7 +1733,7 @@ double op_land_neo_channels(const Plan& plan) {
 std::pair<double, double> op_rank(const Plan& plan) {
     const LimitTerms terms = plan.limit_terms();
     if (plan.mb2()) {
-        const auto fused_passes = plan.rounds_per_group * (plan.n_b() / plan.n_sub());
+        const auto fused_passes = plan.pass_units() * plan.passes();
         const double chain = terms.engine + static_cast<double>(fused_passes) * kWFusedPass;
         return {std::max({plan.unit_limit(), chain, op_land_neo_channels(plan)}), chain};
     }
@@ -1974,7 +2044,7 @@ std::optional<Plan> choose_padgrid_plan(const Geometry& geo, i64 num_clusters, i
 
 double op_land_pad(const Plan& plan) {
     const Geometry& g = plan.geo;
-    const i64 lanes = plan.rounds_per_group * plan.C() * plan.m_b;
+    const i64 lanes = plan.out_shard_rows() / kTile;
     const double gather =
         g.taps_regime ? static_cast<double>(lanes) * g.window_tiles() : static_cast<double>(lanes * g.k_t());
     const double band =

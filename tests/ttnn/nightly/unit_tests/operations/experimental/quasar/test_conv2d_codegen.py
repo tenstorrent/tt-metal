@@ -428,9 +428,14 @@ GRID_CASES = {
     # YOLOv8's detection head (80 classes): two tile-rows a unit over three channel tiles, an odd count.
     "yolov8s_1x1_128_80_40": (_yolo(40, 128, 80, 1), "Base"),
     "yolov8l_1x1_256_80_20": (_yolo(20, 256, 80, 1), "Base"),
+    # A 1x1 window in place over eleven tile-rows, two a NEO: the second cluster holds three, two for its first NEO,
+    # one for its second, none for the other two.
+    "inplace_1x1_128_64_8x44": (lambda device, seed=0: yolo_call(device, 8, 44, 128, 64, 1, seed=seed), "Base"),
 }
 # Calls no model makes, for what the models' calls leave out of a design: (builder, design).
 SHAPE_CASES = {
+    # A 1x1 window in place over three tile-rows: one cluster, a tile-row for each of three NEOs, none for the fourth.
+    "inplace_1x1_128_64_8x12": (lambda device, seed=0: yolo_call(device, 8, 12, 128, 64, 1, seed=seed), "Base"),
     # NEO_CHANNELS dealing single tile-rows, three a cluster: a last cluster of one tile-row, idle cores in the
     # group's box, two pass groups a NEO.
     "neo_channels_3_rows_512": (_yolo(40, 64, 512, 1, width=68), "NeoChannels"),
@@ -921,7 +926,7 @@ EXPECTED_PLANS = {
     },
     "yolov8l_1x1_320_128_160": {
         "design": "Plan",
-        "g_m": 25,
+        "g_m": 29,
         "g_n": 1,
         "rounds_per_group": 4,
         "m_b": 2,
@@ -929,8 +934,11 @@ EXPECTED_PLANS = {
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 1024,
+        "in_shard_rows": 896,
         "window_in_place": True,
+        "group_rows": 28,
+        "pass_rows": 4,
+        "n_sub": 2,
     },
     "yolov8l_1x1_768_128_80": {
         "design": "Plan",
@@ -944,6 +952,9 @@ EXPECTED_PLANS = {
         "host_upload": "l1_shards",
         "in_shard_rows": 256,
         "window_in_place": True,
+        "group_rows": 8,
+        "pass_rows": 2,
+        "n_sub": 4,
     },
     "yolov8l_1x1_128_64_160": {
         "design": "Plan",
@@ -957,6 +968,25 @@ EXPECTED_PLANS = {
         "host_upload": "l1_shards",
         "in_shard_rows": 1024,
         "window_in_place": True,
+        "group_rows": 32,
+        "pass_rows": 4,
+        "n_sub": 2,
+    },
+    "inplace_1x1_128_64_8x12": {
+        "design": "Plan",
+        "g_m": 1,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 96,
+        "window_in_place": True,
+        "group_rows": 4,
+        "pass_rows": 4,
+        "n_sub": 2,
     },
     "yolov8l_3x3s2_512_512_40": {
         "design": "Plan",
@@ -1714,8 +1744,27 @@ EXPECTED_PLANS = {
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 1024,
+        "in_shard_rows": 896,
         "window_in_place": True,
+        "group_rows": 28,
+        "pass_rows": 2,
+        "n_sub": 3,
+    },
+    "inplace_1x1_128_64_8x44": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+        "window_in_place": True,
+        "group_rows": 8,
+        "pass_rows": 2,
+        "n_sub": 2,
     },
     "yolov8l_1x1_256_80_20": {
         "design": "Plan",
