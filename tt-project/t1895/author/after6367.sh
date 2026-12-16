@@ -15,8 +15,8 @@ rm -f $A/rows/ex2-s45/.idle
 [ -e $A/rows/ex2-s45/FAILED ] && echo "WARNING: rows/ex2-s45/FAILED exists: read it, then remove it"
 $TTP detach calwatch3 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/calib1895c.sh watch "ex4-s46:yyz2-c21u08 ex2-s45:yyz2-c31u02 ex2-s46:yyz2-d26u08" 2>&1 | head -1
 for c in ex2-s45 ex2-s46; do rm -f $A/state/$c/rewatch.done $A/state/$c/rewatch.stop; done
-REPIN=1 $TTP detach rewatch-ex2s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-c31u02 ex2 45 0,3,6-31 0,3,20-31,32,35,52-63 28 2>&1 | head -1
-$TTP detach rewatch-ex2s46 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-d26u08 ex2 46 0,3-31 0,3-31 30 2>&1 | head -1
+REPIN=1 $TTP detach rewatch-ex2s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-c31u02 ex2 45 0,3,6-31 0,3,20-31,32,35,52-63 ${LOOP45:-0} 2>&1 | head -1
+$TTP detach rewatch-ex2s46 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-d26u08 ex2 46 ${CPUS46:-17-31} ${CPUS46:-17-31} ${LOOP46:-0} 2>&1 | head -1
 NAME=$(sed -n 's/.*; \(ref-ex2-s45[a-z0-9-]*\) on yyz2-c31u02.*/\1/p' $A/state/ex2-s45/MOVED); NAME=${NAME:-ref-ex2-s45y}
 RUN=$RUN NAME=$NAME python3 - <<'PY'
 import os
@@ -26,7 +26,7 @@ s=s.replace('$R/7684/calwatch2.','$R/%s/calwatch3.'%run)
 old='yyz2-d26u08 7684 ref-ex2-s45x ex2-s45\nyyz2-d26u08 7684 ref-ex2-s46w ex2-s46\n'
 assert old in s
 s=s.replace(old,'yyz2-c31u02 %s %s ex2-s45\nyyz2-d26u08 %s ref-ex2-s46x ex2-s46\n'%(run,name,run))
-add='''# run %(r)s (order 6367): ex2 s45 runs on yyz2-c31u02, ex2 s46 on yyz2-d26u08 (30 loop threads); each has a restart waiter
+add='''# run %(r)s (order 6367): ex2 s45 runs on yyz2-c31u02, ex2 s46 on yyz2-d26u08; each has a restart waiter
 # (author/rewatch6367.sh, jobs rewatch-ex2s45 and rewatch-ex2s46): a waiter that has ended without its rewatch.done wakes;
 # so does the calibration watch of ex5 s45 (calwatch-ex5s45) when it has ended without that case's eps record.
 for c in ex2-s45 ex2-s46; do

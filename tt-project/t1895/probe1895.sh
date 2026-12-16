@@ -48,7 +48,7 @@ while read -r box run name case; do
 done <<'LIST'
 yyz2-c21u08 7653 ref-ex4-s46d ex4-s46
 yyz2-d26u08 7684 ref-ex2-s45x ex2-s45
-yyz2-d26u08 7684 ref-ex2-s46w ex2-s46
+yyz2-d26u08 7711 ref-ex2-s46x ex2-s46
 LIST
 if [ -n "$gone" ]; then echo "task 1895: an author render job has ended or is dead:$gone"; exit 0; fi
 timeout 40 "$TTP" detach --check "$R/7675/copy1895b.rc" >/dev/null 2>&1; rc=$?
