@@ -27,7 +27,16 @@ is re-applied on a cache hit by `override_runtime_arguments`. Plans are cached p
 
 Every gate/up core reads its own weight blocks from its weight slot's bank (`gate_up_weight_read.hpp`): the receiver loop
 (`gate_up_core_reader.cpp`) grants free landing slots by count, the reads fill granted slots in order and publish a landed-blocks
-count the receiver and the compute consume, two reads in flight. There is one weight slot per DRAM bank: slot r lives in
+count the receiver and compute consume.
+
+The planner chooses a request size and a limit on outstanding requests per worker. It counts workers sharing a
+DRAM bank. With seven or more, each worker issues one request at a time to leave bandwidth for down. With fewer
+workers, two requests help hide latency. The planner splits a weight block into four or two equal, tile-aligned
+pieces when each piece is at least 8 KiB (one request in flight) or 6 KiB (two). Otherwise it reads the block whole.
+For example, with eight workers per bank a 9 KiB BFP4 block takes one request and a 17 KiB BFP8 block takes two
+successive requests. The receiver publishes a block only when every piece has landed.
+
+There is one weight slot per DRAM bank. Slot r lives in
 bank r and holds that bank's share of every local expert's gate/up weights, so the gate/up core count is a multiple of
 the bank count and every bank serves the same bytes.
 The reads are the core's NCRISC's, on NOC0 beside the x forwarder; each slot's cores are the gate/up cores fewest NOC0
@@ -36,6 +45,14 @@ hops from the bank's anchor, its optimal worker core (`get_optimal_dram_bank_to_
 nearest first, then swapped between slots while that lowers the worst slot's mean hops (min-max). Every core waits for
 the whole expert, so the slot whose readers are farthest on average is the one to improve - and nearest-first leaves the
 last bank the cores no other bank took. The swaps only change which core reads which slot, not the weights' layout.
+
+## Routing skew
+
+The schedule compares the largest expert with the mean of the others in units of row sub-blocks.
+When both projections can reuse weights, it can split a long run at lower skew and interleave short
+loads with two successive long runs. The second long run can prefetch into the region freed by the
+last short load of the first run. Once the first long run retires, its region serves the remaining short loads.
+If the weight ring cannot sustain the proposed load order, the schedule falls back to the ordinary order.
 
 ## Gate/up weight ring and column passes
 
@@ -51,6 +68,10 @@ last bank the cores no other bank took. The swaps only change which core reads w
   stay in the ring until the last pass.
 
 ## Down weight reads
+
+For tiled output with full-width gate/up pairs, down uses one read per barrier when gate/up keeps one request
+in flight. Half-width layouts keep two down reads per barrier. Row-major output also keeps two because the same
+RISC sends Y between batches.
 
 The down cores are the free cores in row-major order (row by row, left to right), with the DRAM banks' anchor cores and
 their east neighbours last. They are not picked by distance to DRAM: that would take exactly the anchor-side cores, and
@@ -76,7 +97,7 @@ layout options.
 
 Feeder 0 reads counts, regions and expert IDs once from DRAM on NoC 0. It sets `SCHED_READY` locally
 and sends one unicast increment to each other worker. Workers pull the inputs from its L1. Each kernel
-builds the same schedule in `expert_schedule.hpp`, including any splits of the longest run.
+builds the same schedule in `expert_schedule.hpp`, including any splits of the two longest runs.
 
 Compile-time configuration is all named: every kernel gets the program's options (`kernels/flat_options.hpp`, one name a
 meaning, shared by every kernel) plus its own named values (CBs, semaphores; each kernel's header lists them); no
