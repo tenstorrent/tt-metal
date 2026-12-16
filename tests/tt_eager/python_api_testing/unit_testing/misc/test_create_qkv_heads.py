@@ -99,10 +99,6 @@ def run_create_qkv_heads_test(
 
     if dtype == ttnn.bfloat8_b:
         pcc = 0.99
-    elif (
-        dtype == ttnn.float32 and transpose_k
-    ):  # conversion from fp32 to tf32 when unpack writes to register for compute will decrease pcc in the transpose case
-        pcc = 0.9999999
     else:
         pcc = 1.0
 
@@ -267,10 +263,6 @@ def run_create_q_and_kv_heads_test(
 
     if dtype == ttnn.bfloat8_b:
         pcc = 0.99
-    elif (
-        dtype == ttnn.float32 and transpose_k
-    ):  # conversion from fp32 to tf32 when unpack writes to register for compute will decrease pcc in the transpose case
-        pcc = 0.9999999
     else:
         pcc = 1.0
 
@@ -381,3 +373,19 @@ def test_create_qkv_heads_from_separate_tensors_offset_grid(device, orientation,
         core_y=core_y,
         orientation=orientation,
     )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 8192}], indirect=True)
+def test_create_qkv_heads_fp32_transpose_k_exact(device):
+    """Splitting heads and transposing K only move values, so float32 must come back bit-exact."""
+    cores_h, cores_w = 2, 8
+    _skip_unless_grid_fits(device, 0, 0, cores_w, cores_h)
+    run_create_qkv_heads_test(2, 64, 8, 8, 64, ttnn.float32, cores_h, cores_w, device, True)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 8192}], indirect=True)
+def test_create_qkv_heads_from_separate_tensors_fp32_transpose_k_exact(device):
+    """Splitting heads and transposing K only move values, so float32 must come back bit-exact."""
+    cores_h, cores_w = 2, 8
+    _skip_unless_grid_fits(device, 0, 0, cores_w, cores_h)
+    run_create_q_and_kv_heads_test(2, 64, 64, 8, 8, 64, ttnn.float32, cores_h, cores_w, device, True)
