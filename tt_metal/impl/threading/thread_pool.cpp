@@ -244,8 +244,12 @@ void release_cpus(
 }
 
 // Picks a CPU for the pool's next worker and counts it as taken; pool_cpus: the CPUs the pool holds so far.
+// Sets affinity to the CPUs the worker may run on: the device's whole block when it has one, else the picked CPU.
 uint32_t reserve_cpu_for_physical_device(
-    ContextId context_id, uint32_t physical_device_id, const std::vector<uint32_t>& pool_cpus) {
+    ContextId context_id,
+    uint32_t physical_device_id,
+    const std::vector<uint32_t>& pool_cpus,
+    std::vector<uint32_t>& affinity) {
     auto& placement = cpu_placement();
     const std::lock_guard<std::mutex> lock(placement.mutex);
     // One snapshot of the allowed CPUs, taken on first use, feeds both the NUMA map and the fallback.
@@ -286,34 +290,36 @@ uint32_t reserve_cpu_for_physical_device(
     }
     if (slot && whole_nodes.contains(numa_node) && cpu_cores_per_numa_node.contains(numa_node)) {
         // Every process on the host sees the same device order, so each device's workers stay in its own block
-        // whichever process opens it. The block is small, so its ties need no round robin.
+        // whichever process opens it. The block is small, so its ties need no round robin. The worker may run on any
+        // CPU of its block, so another process keeping one of them busy does not stall it.
         size_t next_in_block = 0;
-        return pick_cpu(
-            device_cpu_block(cpu_cores_per_numa_node[numa_node], slot->slot, slot->num_slots),
-            pool_cpus,
-            workers_per_cpu,
-            next_in_block);
+        affinity = device_cpu_block(cpu_cores_per_numa_node[numa_node], slot->slot, slot->num_slots);
+        return pick_cpu(affinity, pool_cpus, workers_per_cpu, next_in_block);
     }
+    uint32_t cpu = 0;
     if (cpu_cores_per_numa_node.contains(numa_node)) {
-        return pick_cpu(
+        cpu = pick_cpu(
             cpu_cores_per_numa_node[numa_node],
             pool_cpus,
             workers_per_cpu,
             placement.next_cpu_per_numa_node[numa_node]);
+    } else if (!allowed_cpus.empty()) {
+        cpu = pick_cpu(allowed_cpus, pool_cpus, workers_per_cpu, placement.next_cpu_per_numa_node[-1]);
+    } else {
+        uint32_t num_threads = std::thread::hardware_concurrency();
+        TT_FATAL(num_threads, "Could not detect the number of CPU cores on host.");
+        cpu = physical_device_id % num_threads;
+        workers_per_cpu[cpu]++;
     }
-    if (!allowed_cpus.empty()) {
-        return pick_cpu(allowed_cpus, pool_cpus, workers_per_cpu, placement.next_cpu_per_numa_node[-1]);
-    }
-    uint32_t num_threads = std::thread::hardware_concurrency();
-    TT_FATAL(num_threads, "Could not detect the number of CPU cores on host.");
-    const uint32_t cpu = physical_device_id % num_threads;
-    workers_per_cpu[cpu]++;
+    affinity = {cpu};
     return cpu;
 }
 
 // A pool's worker CPUs, counted as taken in cpu_placement() until the pool is destroyed.
 struct CpuReservation {
     std::vector<uint32_t> cpus;
+    // The CPUs each worker may run on.
+    std::vector<std::vector<uint32_t>> affinities;
 
     CpuReservation() = default;
     CpuReservation(const CpuReservation&) = delete;
@@ -337,16 +343,22 @@ void bind_memory_to_numa_node(void* base, size_t bytes, int numa_node) {
     numa_tonode_memory(base, bytes, numa_node);
 }
 
-void set_worker_affinity(std::thread& worker, uint32_t cpu_core) {
-    // Sized for cpu_core, so CPUs beyond CPU_SETSIZE work too.
-    cpu_set_t* cpuset = CPU_ALLOC(cpu_core + 1);
-    if (cpuset == nullptr) {
-        log_warning(tt::LogMetal, "Unable to bind worker thread to CPU Core {}: out of memory", cpu_core);
+void set_worker_affinity(std::thread& worker, const std::vector<uint32_t>& cpus) {
+    if (cpus.empty()) {
         return;
     }
-    const size_t size = CPU_ALLOC_SIZE(cpu_core + 1);
+    // Sized for the highest CPU, so CPUs beyond CPU_SETSIZE work too.
+    const uint32_t max_cpu = *std::max_element(cpus.begin(), cpus.end());
+    cpu_set_t* cpuset = CPU_ALLOC(max_cpu + 1);
+    if (cpuset == nullptr) {
+        log_warning(tt::LogMetal, "Unable to bind worker thread to CPU {}: out of memory", max_cpu);
+        return;
+    }
+    const size_t size = CPU_ALLOC_SIZE(max_cpu + 1);
     CPU_ZERO_S(size, cpuset);
-    CPU_SET_S(cpu_core, size, cpuset);
+    for (const uint32_t cpu : cpus) {
+        CPU_SET_S(cpu, size, cpuset);
+    }
     int rc = pthread_setaffinity_np(worker.native_handle(), size, cpuset);
     CPU_FREE(cpuset);
     if (rc) {
@@ -530,7 +542,7 @@ class ParallelJob;
 class NumaAwareExecutor {
 public:
     NumaAwareExecutor(
-        uint32_t cpu_core,
+        const std::vector<uint32_t>& cpus,
         Completion& completion,
         uint32_t index_in_pool,
         const std::atomic<uint64_t>& pool_published_job,
@@ -546,7 +558,7 @@ public:
         // Set the priority for this process to 0 (niceness value in linux)
         thread_binding::set_process_priority(0);
         worker = std::thread([this]() { worker_loop(); });
-        thread_binding::set_worker_affinity(worker, cpu_core);
+        thread_binding::set_worker_affinity(worker, cpus);
     }
 
     // Delete copy and move operations as this class manages a thread and should not be copied or moved
@@ -933,15 +945,16 @@ public:
         num_workers_(physical_devices.size()) {
         allocate_jobs();
         cpu_reservation_.cpus.reserve(num_workers_);
+        cpu_reservation_.affinities.resize(num_workers_);
         for (uint32_t i = 0; i < num_workers_; i++) {
             cpu_reservation_.cpus.push_back(thread_binding::reserve_cpu_for_physical_device(
-                context_id, physical_devices[i]->id(), cpu_reservation_.cpus));
+                context_id, physical_devices[i]->id(), cpu_reservation_.cpus, cpu_reservation_.affinities[i]));
         }
         spin_window = spin_window_for(cpu_reservation_.cpus, spin_window);
         workers_.reserve(num_workers_);
         for (uint32_t i = 0; i < num_workers_; i++) {
             workers_.emplace_back(std::make_unique<NumaAwareExecutor>(
-                cpu_reservation_.cpus[i],
+                cpu_reservation_.affinities[i],
                 completion_,
                 i,
                 published_,
@@ -957,13 +970,14 @@ public:
     DeviceBoundThreadPool(ContextId context_id, uint32_t thread_count) : num_workers_(thread_count) {
         allocate_jobs();
         cpu_reservation_.cpus.reserve(thread_count);
+        cpu_reservation_.affinities.resize(thread_count);
         workers_.reserve(thread_count);
 
         for (uint32_t i = 0; i < thread_count; i++) {
-            cpu_reservation_.cpus.push_back(
-                thread_binding::reserve_cpu_for_physical_device(context_id, i, cpu_reservation_.cpus));
+            cpu_reservation_.cpus.push_back(thread_binding::reserve_cpu_for_physical_device(
+                context_id, i, cpu_reservation_.cpus, cpu_reservation_.affinities[i]));
             workers_.emplace_back(std::make_unique<NumaAwareExecutor>(
-                cpu_reservation_.cpus.back(),
+                cpu_reservation_.affinities[i],
                 completion_,
                 i,
                 published_,
