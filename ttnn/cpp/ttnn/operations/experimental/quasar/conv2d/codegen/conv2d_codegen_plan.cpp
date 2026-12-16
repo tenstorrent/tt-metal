@@ -1405,16 +1405,18 @@ i64 Plan::row_pieces() const {
     return most;
 }
 
+i64 Plan::stair_len_cap() const { return dest_tiles(geo.fp32_dest_acc_en); }
+
 i64 Plan::stair_len() const {
     const i64 rows = group_tile_rows();
     const i64 tiles = rows * n_b();
     i64 best = 1;
     double least = 0.0;
-    for (i64 length = dest_tiles(geo.fp32_dest_acc_en); length >= 1; --length) {
+    for (i64 length = stair_len_cap(); length >= 1; --length) {
         const i64 passes = ceil_div(ceil_div(tiles, length), C());
         const double cost =
             stair_products_weight(rows, n_b(), geo.k_t(), length, C()) + static_cast<double>(passes) * kWFusedPass;
-        if (length == dest_tiles(geo.fp32_dest_acc_en) || cost < least) {
+        if (length == stair_len_cap() || cost < least) {
             best = length;
             least = cost;
         }

@@ -449,6 +449,9 @@ GRID_CASES = {
     "planes_3x3_32_192_45x46": (_planes(45, 46, 32, 192), "Planes"),
     # and with a 32-bit accumulator, where DEST holds two tile-rows of two channel tiles.
     "planes_3x3_32_64_45x46_fp32": (_planes(45, 46, 32, 64, fp32_dest_acc_en=True), "Planes"),
+    # PADGRID's STAIR with three passes a NEO over three channel tiles: more piece tables than the writer keeps, so
+    # it works one out before every pass.
+    "stair_3x3_32_96_28": (_resnet(28, 28, 32, 96, (3, 3), (1, 1), (1, 1), n=2), "Pad"),
 }
 # Calls no model makes, for what the models' calls leave out of a design: (builder, design).
 SHAPE_CASES = {
@@ -741,11 +744,13 @@ def test_routed_call_gives_the_convolution(device, name):
         ttnn.deallocate(t)
 
 
-# One of the smaller calls of each design, and of NEO_CHANNELS dealing single tile-rows.
+# One of the smaller calls of each design, NEO_CHANNELS dealing single tile-rows, PADGRID in both its forms (STAIR and
+# the slots).
 CACHE_CASES = [
     "resnet50_layer3_conv2_full",
     "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
     "resnet50_layer2_conv2_full",
+    "slots_3x3_32_256_28",
     "resnet50_layer3_conv1_b16",
     "neo_channels_3_rows_512",
     "yolov8l_3x3_512_64_20",
@@ -1843,6 +1848,23 @@ EXPECTED_PLANS = {
         "wp": 32,
         "grid_cores": 2,
         "group_rows": 14,
+        "stair": True,
+        "head_wave": False,
+    },
+    "stair_3x3_32_96_28": {
+        "design": "PadPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 784,
+        "wp": 32,
+        "grid_cores": 2,
+        "group_rows": 28,
         "stair": True,
         "head_wave": False,
     },

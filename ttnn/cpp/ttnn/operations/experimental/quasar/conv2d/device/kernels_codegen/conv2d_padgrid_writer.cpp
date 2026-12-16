@@ -38,7 +38,11 @@
 // passes of L = stair_len tiles, dealt to the NEOs in turn: NEO t's pass u is the path's pass u * C + t, its tile j
 // position (u * C + t) * L + j of the path, packed j-th and pushed as it is packed, and every pass moves the column by
 // L (a short pass pushes its unused entries empty). Its tile-rows get a slot of the table each (a new slot where a
-// tile's tile-row is not the previous tile's: at most L a pass), worked out before the pass's first tile.
+// tile's tile-row is not the previous tile's). Where the data segment holds a table for every pass of a NEO, they are
+// all worked out before the NEO's first tile, while the band is staged and the first pass runs: a pass's table takes a
+// thread about as long to work out as the pass's writes take to issue, and worked out between two passes it makes the
+// writer of short passes fall behind its NEO pass by pass. Else there is one table, worked out before each pass's
+// first tile.
 
 #include <cstdint>
 
@@ -100,22 +104,33 @@ void kernel_main() {
     constexpr uint32_t TABLE_BYTES = 3072;
 #ifdef CONV2D_PADGRID_STAIR
     constexpr uint32_t L = get_arg(args::stair_len);
-    constexpr uint32_t SLOTS = L;  // a STAIR pass's tile-rows (a new one where a tile's is not the previous tile's)
+    // A STAIR pass's tile-rows (a new one where a tile's is not the previous tile's): where every strip of the path is
+    // two channel tiles wide a tile-row holds two consecutive tiles of it, so a pass has at most L / 2 + 1; where the
+    // last strip is one wide, at most L.
+    constexpr uint32_t SLOTS = N_b % 2 == 0 ? L / 2 + 1 : L;
+    constexpr uint32_t max_passes = get_arg(args::stair_passes);  // the most passes a NEO of the plan runs
     // The host takes STAIR for a plan of at most stair_row_pieces pieces a tile-row (kPadgridStairRowPieces), whatever
-    // its passes' length: the tables of the longest pass, DEST's tiles, must fit with that many.
-    constexpr uint32_t MAX_PASS_TILES = 8;
+    // its passes' length: one table of the longest pass the host may choose (stair_max_len, DEST's tiles) must fit
+    // with that many.
+    constexpr uint32_t max_len = get_arg(args::stair_max_len);
     constexpr uint32_t row_pieces_cap = get_arg(args::stair_row_pieces);
-    static_assert(L <= MAX_PASS_TILES, "a pass is at most DEST's tiles");
+    static_assert(L <= max_len, "a pass must be within the host's longest");
     static_assert(row_pieces <= row_pieces_cap, "the plan's pieces a tile-row must be within the host's cap");
     static_assert(
-        W * MAX_PASS_TILES * (row_pieces_cap * sizeof(Piece) + 2 * sizeof(uint64_t)) <= TABLE_BYTES,
-        "the host's cap of pieces a tile-row must fit the piece tables of the longest pass");
+        W * max_len * (row_pieces_cap * sizeof(Piece) + 2 * sizeof(uint64_t)) <= TABLE_BYTES,
+        "the host's cap of pieces a tile-row must fit the piece table of the longest pass");
 #else
-    constexpr uint32_t SLOTS = M_b;  // a unit's tile-rows
+    constexpr uint32_t SLOTS = M_b;     // a unit's tile-rows
+    constexpr uint32_t max_passes = 1;  // one table, the unit's
 #endif
+    // A thread's tables: one for every pass of its NEO where they fit, else one.
+    constexpr uint32_t table_bytes = SLOTS * (row_pieces * sizeof(Piece) + 2 * sizeof(uint64_t));
+    constexpr bool tables_ahead = max_passes > 1 && W * max_passes * table_bytes <= TABLE_BYTES;
+    constexpr uint32_t TABLES = tables_ahead ? max_passes : 1;
     static_assert(
-        W * SLOTS * (row_pieces * sizeof(Piece) + 2 * sizeof(uint64_t)) <= TABLE_BYTES,
+        W * TABLES * table_bytes <= TABLE_BYTES,
         "the threads' piece tables must fit their share of the kernel's data segment");
+    static_assert(row_pieces <= UINT8_MAX && N_b <= UINT8_MAX, "a table's counts and channel tiles are bytes");
 
     const uint32_t num_rounds = get_arg(args::num_rounds);
     // The M group's first padded tile-row and its tile-rows (whole rounds, or whole images: the host's regime IMG).
@@ -136,19 +151,22 @@ void kernel_main() {
     constexpr uint32_t face_bytes = tile_bytes / 4;
     constexpr uint32_t face_row_bytes = face_bytes / FACE_ROWS;
 
-    static Piece piece_tables[W][SLOTS][row_pieces];
-    static uint64_t base_tables[W][SLOTS][2];  // slot i's tile-row's shards' NoC bases (channel tile col_start's page)
+    static Piece piece_tables[W][TABLES][SLOTS][row_pieces];
+    // slot i's tile-row's shards' NoC bases (channel tile col_start's page)
+    static uint64_t base_tables[W][TABLES][SLOTS][2];
     auto& pieces = piece_tables[t];
     auto& bases = base_tables[t];
-    uint32_t num_pieces[SLOTS];
+    uint8_t num_pieces[TABLES][SLOTS];
     const uint32_t stride = out.get_stride_size();  // bytes between this thread's consecutive entries of the ring
 
     // The stateful writes carry no id of their own: the hart's sticky tag, set here to this thread's id, tags them, and
     // the barrier below waits on it (the tag is handed back as 0 at the end).
     noc_async_write_set_trid(txn.trid, noc.get_noc_id());
-    // Padded tile-row p's pieces into slot i of the table: its runs of real rows, cut at the faces.
-    auto row_table = [&](uint32_t i, uint32_t p) {
-        num_pieces[i] = 0;
+    // Padded tile-row p's pieces into slot i of table `tab`: its runs of real rows, cut at the faces.
+    auto row_table = [&](uint32_t tab, uint32_t i, uint32_t p) {
+        auto& count = num_pieces[tab][i];
+        auto& base = bases[tab][i];
+        count = 0;
         uint32_t first_shard = 0;
         const uint32_t n = p * ROWS / img_out;
         const uint32_t q0 = p * ROWS - n * img_out;
@@ -170,16 +188,16 @@ void kernel_main() {
                 piece = piece < os ? piece : os;
                 const uint32_t page0 = (o / ROWS) * n_tiles + col_start;
                 const uint32_t shard = page0 / shard_pages;
-                if (num_pieces[i] == 0) {
+                if (count == 0) {
                     first_shard = shard;
-                    bases[i][0] = bases[i][1] = acc_out.get_noc_addr(shard * shard_pages);
-                } else if (shard != first_shard && bases[i][1] == bases[i][0]) {
-                    bases[i][1] = acc_out.get_noc_addr(shard * shard_pages);
+                    base[0] = base[1] = acc_out.get_noc_addr(shard * shard_pages);
+                } else if (shard != first_shard && base[1] == base[0]) {
+                    base[1] = acc_out.get_noc_addr(shard * shard_pages);
                 }
                 const uint32_t sel = shard != first_shard;
                 const uint32_t orow = o & (ROWS - 1);
                 const uint32_t dst_in = (orow / FACE_ROWS) * 2 * face_bytes + (orow & (FACE_ROWS - 1)) * face_row_bytes;
-                Piece& pc = pieces[i][num_pieces[i]++];
+                Piece& pc = pieces[tab][i][count++];
                 pc.dst_off = (page0 - shard * shard_pages) * tile_bytes + dst_in;
                 pc.src_in = (r / FACE_ROWS) * 2 * face_bytes + (r & (FACE_ROWS - 1)) * face_row_bytes;
                 pc.bytes_sel = piece * face_row_bytes | sel << 15;
@@ -189,12 +207,17 @@ void kernel_main() {
             }
         }
     };
-    // A piece's two column faces from the packed tile at src_tile into channel tile ch_off of its destination.
-    auto issue_tile = [&](uint32_t i, uint32_t src_tile, uint32_t ch_off) __attribute__((always_inline)) {
-        for (uint32_t pi = 0; pi < num_pieces[i]; ++pi) {
-            const Piece& pc = pieces[i][pi];
+    // The pieces of slot i of table `tab`: a piece's two column faces from the packed tile at src_tile into channel
+    // tile ch_off of its destination. The slot's row of the tables is taken once a tile: the hart issues the writes as
+    // fast as it steps through them, so every index worked out a piece is time of the write.
+    auto issue_tile = [&](uint32_t tab, uint32_t i, uint32_t src_tile, uint32_t ch_off) __attribute__((always_inline)) {
+        const Piece* const slot_pieces = pieces[tab][i];
+        const uint64_t* const slot_bases = bases[tab][i];
+        const uint32_t count = num_pieces[tab][i];
+        for (uint32_t pi = 0; pi < count; ++pi) {
+            const Piece& pc = slot_pieces[pi];
             const uint32_t bytes = pc.bytes_sel & 0x7fff;
-            const uint64_t dst = bases[i][pc.bytes_sel >> 15] + pc.dst_off + ch_off;
+            const uint64_t dst = slot_bases[pc.bytes_sel >> 15] + pc.dst_off + ch_off;
             // the piece's length and the shard holder's node in the write command buffer once: its two column faces
             // are one-packet stateful writes (source and destination address, issue)
             noc.set_async_write_state<NocOptions::DEFAULT, one_packet>(
@@ -213,27 +236,41 @@ void kernel_main() {
     // Regime STAIR: NEO t's num_rounds passes of the group's path, pass u the path's pass u * C + t.
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
-    for (uint32_t u = 0; u < num_rounds; ++u) {
-        // the pass's real tiles (none: a pass past the path's end, which recomputes its last tile, never stored)
+    // Pass u into table `tab`: its real tiles (none: a pass past the path's end, which recomputes the path's last
+    // tile, never stored), each tile's slot and channel tile, and the slots' pieces.
+    uint8_t counts[TABLES], slot_of[TABLES][L], ch_of[TABLES][L];
+    auto pass_table = [&](uint32_t u, uint32_t tab) __attribute__((always_inline)) {
         const uint32_t first = (u * C + t) * L;
         const uint32_t count = tiles > first ? (tiles - first < L ? tiles - first : L) : 0;
-        uint32_t slot_of[L], ch_of[L];
         uint32_t slots = 0, prev = ~0u;
         for (uint32_t j = 0; j < count; ++j) {
             uint32_t r, c;
             stair_tile(first + j, rows, N_b, r, c);
             if (r != prev) {
-                row_table(slots++, row_start + r);
+                row_table(tab, slots++, row_start + r);
                 prev = r;
             }
-            slot_of[j] = slots - 1;
-            ch_of[j] = c * tile_bytes;
+            slot_of[tab][j] = slots - 1;
+            ch_of[tab][j] = c;
         }
+        counts[tab] = count;
+    };
+    if constexpr (tables_ahead) {
+        for (uint32_t u = 0; u < num_rounds; ++u) {
+            pass_table(u, u);
+        }
+    }
+    for (uint32_t u = 0; u < num_rounds; ++u) {
+        const uint32_t tab = tables_ahead ? u : 0;
+        if constexpr (!tables_ahead) {
+            pass_table(u, tab);
+        }
+        const uint32_t count = counts[tab];
         // Each tile's writes as soon as the compute has pushed it.
         const uint32_t src0 = out.get_read_ptr();
         for (uint32_t j = 0; j < count; ++j) {
             out.wait_front(j + 1);  // the j-th tile the compute packed (cumulative: nothing popped yet)
-            issue_tile(slot_of[j], src0 + j * stride, ch_of[j]);
+            issue_tile(tab, slot_of[tab][j], src0 + j * stride, ch_of[tab][j] * tile_bytes);
         }
         out.wait_front(L);  // the pass's other entries (a short pass's, pushed empty)
         const bool last = u + 1 == num_rounds;
@@ -251,10 +288,10 @@ void kernel_main() {
         for (uint32_t i = 0; i < M_b; ++i) {
             const uint32_t p = row_start + (u * C + t) * M_b + i;
             if (p >= row_end) {
-                num_pieces[i] = 0;
+                num_pieces[0][i] = 0;
                 continue;  // a recomputed slot (past the group's last tile-row): never stored
             }
-            row_table(i, p);
+            row_table(0, i, p);
         }
         // Each tile's writes as soon as the compute has pushed it.
         const uint32_t src0 = out.get_read_ptr();
@@ -263,7 +300,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < M_b; ++i) {
                 for (uint32_t d = 0; d < N_sub; ++d, ++k) {
                     out.wait_front(k + 1);  // the k-th tile the compute packed (cumulative: nothing popped yet)
-                    issue_tile(i, src0 + k * stride, (s * N_sub + d) * tile_bytes);
+                    issue_tile(0, i, src0 + k * stride, (s * N_sub + d) * tile_bytes);
                 }
             }
         }
