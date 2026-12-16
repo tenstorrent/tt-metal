@@ -102,3 +102,26 @@
 - Next: `python3 /home/smarton/fasth3/data/t1957/job/table1957.py /home/smarton/fasth3/data/t1957/out/run1`; when lx is
   done and all pairs are equal: `ttp push --detach` from the land branch, `landed:` note, `fasth3-gap-row ref2va-setup`,
   one note to sulphur (never `MINIMAX_H3_AUDIO_T_SHARD=1` on 54bc1bd94258), result.json with `message`.
+
+## 05:15 PST 12-16: job 022 read, checks passed, push started
+
+- blx04 broker job 022 (04:59 to 05:07 PST, exit 0). Rows: `/home/smarton/fasth3/data/t1957/out/run1/{voice,lx}/rows.jsonl`;
+  table: `python3 /home/smarton/fasth3/data/t1957/job/table1957.py /home/smarton/fasth3/data/t1957/out/run1`.
+- ErosMax fast + voice + first + last, seeds 42-44: set-up 0.213 s off, 0.108 s on, 0.205 s off again; clip 10.03 s off,
+  9.92 s on. LightX2V + sheet + first + last: set-up 0.214 s off, 0.108 s on. Pictures and sound byte-equal 7 of 7 pairs.
+  First request on the short buffer: no extra cost on 4x8.
+- Land branch `ttp/t1957-short-condition-buffer-for-voice-and-pic-land`, head 7e0d7e11c5af (bf22c029ac1b + 7e0d7e11c5af on
+  origin/ltx-rt 30858a50f7c5). Review: Ship on that head (run 7861 ponytail.json). `ttp checks --target origin/ltx-rt`: 4 passed.
+- `ttp push --detach` started 05:11 PST; marker
+  `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1957-20261216-131151-3979970.json`. The push reads the worktree:
+  it stays on the land branch until the push ends.
+- After the landing: `/home/smarton/fasth3/data/t1957/job/postland.sh` (landed: note, note to sulphur from
+  `note-sulphur.tmpl`, back to the task branch), then `python3 /home/smarton/fasth3/data/t1957/job/mkresult.py done <sha> <note id>`.
+- `fasth3-gap-row` not run: row `ref2va-setup` holds task 966's 0.508 s; a second record would overwrite it.
+
+## 05:16 PST 12-16: landed, notes sent
+
+- Landed on ltx-rt at 05:14 PST: 7e0d7e11c5af (with bf22c029ac1b below it), by `ttp push` from the land branch.
+- `landed:` note written. Note to sulphur filed as aec2069d1bcf6c5e (text: `/home/smarton/fasth3/data/t1957/note-sulphur.txt`).
+- Nothing is left for this task. Open on the voice overhead: voice encode +0.17 s, the voice's 547 rows (serving's
+  rung and voice length), text encode +0.02-0.03 s.
