@@ -131,7 +131,9 @@ std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> AutoCo
     // The current world, whether this AutoContext or ttnn.init_distributed_context() initialized it.
     using tt::tt_metal::distributed::multihost::DistributedContext;
     if (!DistributedContext::is_initialized()) {
-        throw std::runtime_error("DistributedContext is not initialized.");
+        throw std::runtime_error(
+            "the distributed context is not initialized: call ttnn.init_distributed_context() or "
+            "AutoContext.get_instance().initialize_distributed_context() first");
     }
     return DistributedContext::get_current_world();
 }
