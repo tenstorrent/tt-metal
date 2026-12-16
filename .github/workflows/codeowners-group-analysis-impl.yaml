@@ -2148,9 +2148,6 @@ jobs:
           PR_AUTHOR_NAME: ${{ steps.setup-notifications.outputs.pr-author-name }}
           AUTHOR_NOTES: ${{ steps.generate-comment.outputs.author-notes }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
-          CODEOWNERS_ADMIN_SLACK_IDS: ${{ vars.CODEOWNERS_ADMIN_SLACK_IDS }}
-          ADMIN_REPORT: ${{ steps.select-owners.outputs.admin-report }}
-          ADMIN_REPORT_FILE: ${{ runner.temp }}/codeowners_admin_report.txt
         run: |
           # Fetch PR title safely to avoid shell injection
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
@@ -2241,6 +2238,9 @@ jobs:
           TOTAL_DELETIONS: ${{ steps.get-files.outputs.total-deletions || 0 }}
           CHANGED_FILES_COUNT: ${{ steps.get-files.outputs.changed-files-count || 0 }}
           REQUESTER_LOGIN: ${{ steps.req.outputs.comment-author || '' }}
+          CODEOWNERS_ADMIN_SLACK_IDS: ${{ vars.CODEOWNERS_ADMIN_SLACK_IDS }}
+          ADMIN_REPORT: ${{ steps.select-owners.outputs.admin-report }}
+          ADMIN_REPORT_FILE: ${{ runner.temp }}/codeowners_admin_report.txt
         run: |
           REQUESTER_NAME="$REQUESTER_LOGIN"
 
@@ -2659,7 +2659,7 @@ jobs:
             echo "Slack notification enabled but no owners available for notification (only PR author is codeowner)"
             if [ "$ADMIN_REPORT" = "true" ]; then
               # Nobody to thread under: post a short parent so admins still see it.
-              python3 .github/scripts/codeowners_slack.py report --channel "C07G47JMQHM" \
+              python3 .github/scripts/codeowners_slack.py report --channel "$SLACK_CHANNEL" \
                 --report-file "$ADMIN_REPORT_FILE" \
                 --pr-url "https://github.com/${{ github.repository }}/pull/$PR_NUMBER" --pr-title "$PR_TITLE"
             fi

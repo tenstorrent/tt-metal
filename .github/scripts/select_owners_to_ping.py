@@ -311,9 +311,16 @@ class SlackDirectory:
             return self.by_id.get(override)
         live = [u for u in self.users if not u.get("deleted")]
         gone = [u for u in self.users if u.get("deleted")]
-        return self._match_in(login, live) or self._match_in(login, gone)
+        # Exact matches in both pools come before any word-by-word guess: a leaver with an exact deactivated
+        # profile must not resolve to a live colleague who merely shares a first name.
+        return (
+            self._match_in(login, live, fuzzy=False)
+            or self._match_in(login, gone, fuzzy=False)
+            or self._match_in(login, live, fuzzy=True)
+            or self._match_in(login, gone, fuzzy=True)
+        )
 
-    def _match_in(self, login: str, users: list[dict]) -> dict | None:
+    def _match_in(self, login: str, users: list[dict], fuzzy: bool) -> dict | None:
         # Step order and exact-case comparisons are copied from the workflow. It
         # is tempting to try the login first and skip the GitHub call, but a
         # display_name that happens to equal someone else's login would then
@@ -321,6 +328,8 @@ class SlackDirectory:
         if not users:
             return None
         full_name = self.full_name(login)
+        if fuzzy:
+            return self._match_words(full_name, users)
         if full_name:
             for user in users:
                 profile = user.get("profile") or {}
@@ -334,7 +343,10 @@ class SlackDirectory:
             profile = user.get("profile") or {}
             if login in (user.get("name") or "", profile.get("display_name") or ""):
                 return user
+        return None
 
+    @staticmethod
+    def _match_words(full_name: str, users: list[dict]) -> dict | None:
         # Word-by-word, and only when a word identifies exactly one person. A
         # surname shared by two colleagues has to fall through rather than guess.
         for word in full_name.split():
@@ -553,6 +565,36 @@ class Selector:
                 out.append(username)
         return out
 
+    def record_orphans(
+        self,
+        candidates: list[tuple[str, list[str]]],
+        covered_files: set[str],
+        selected: set[str],
+        files_to_members: dict[str, str],
+    ) -> None:
+        """Report each rule that picked nobody, for the files that no pinged group, picked owner or approval covers."""
+
+        def members_of(fname: str) -> set[str]:
+            return {
+                m
+                for fset, members in files_to_members.items()
+                if fname in fset.split(",")
+                for m in members.split(",")
+                if m
+            }
+
+        for label, files in candidates:
+            remaining = []
+            for fname in files:
+                members = members_of(fname)
+                if fname in covered_files or members & selected:
+                    continue
+                if any(approved_exact(m, self.approved_reviewers) for m in members):
+                    continue
+                remaining.append(fname)
+            if remaining:
+                self.orphans.append((label, remaining))
+
     # -- STEP 3: selection -----------------------------------------------------
     def select(self):
         files_to_members, _ = self.build_file_maps()
@@ -560,9 +602,10 @@ class Selector:
 
         selected_owners: list[str] = []
         selected_slack_groups: list[str] = []
-        # Files a pinged Slack group already covers, so an individual pattern
-        # over the same files is not reported as having nobody to ping.
-        group_files: set[str] = set()
+        # Files someone pinged here already covers (a Slack group or a picked owner), and the rules that picked
+        # nobody. A rule is reported as an orphan only for files nothing else covers, decided after both loops.
+        covered_files: set[str] = set()
+        orphan_candidates: list[tuple[str, list[str]]] = []
 
         # Teams
         for team_entry in split_nonempty(self.teams, "§"):
@@ -590,7 +633,7 @@ class Selector:
             gid = slack_group_id(team)
             if gid:
                 selected_slack_groups.append(gid)
-                group_files.update(f for f in team_files.split(",") if f)
+                covered_files.update(f for f in team_files.split(",") if f)
                 log(f"Added pending Slack group: {team} -> {gid}")
                 continue
 
@@ -609,7 +652,9 @@ class Selector:
 
             selected_owners.extend(self.pick_two(unapproved))
             if len(selected_owners) == picked_before:
-                self.orphans.append((f"`{team}`", [f for f in team_files.split(",") if f]))
+                orphan_candidates.append((f"`{team}`", [f for f in team_files.split(",") if f]))
+            else:
+                covered_files.update(f for f in team_files.split(",") if f)
 
         # Individual patterns
         for pattern_group in split_nonempty(self.individuals, "§"):
@@ -633,12 +678,15 @@ class Selector:
             file_list = [f for f in files.split(",") if f]
             picked = self.pick_two(self.unapproved_filtered(usernames))
             selected_owners.extend(picked)
-            if not picked and not set(file_list) <= group_files:
+            if picked:
+                covered_files.update(file_list)
+            else:
                 label = ", ".join(f"`{u}`" for u in dict.fromkeys(usernames) if u) or "none"
-                self.orphans.append((label, file_list))
+                orphan_candidates.append((label, file_list))
 
         # Sort + dedupe individual owners (parity with sort | uniq).
         final_owners = sorted(set(o for o in selected_owners if o))
+        self.record_orphans(orphan_candidates, covered_files, set(final_owners), files_to_members)
         final_groups = [g for g in selected_slack_groups if g]
         no_owners = not final_owners and not final_groups
 
