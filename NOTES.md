@@ -1,23 +1,26 @@
 # Task 1949: voice encoder's time split on the served one-pass voice form
 
-State at 01:10 PST 2026-12-16 (run 7808, 5 compactions). Chain started 01:07 PST: `ttp detach t1949-chain`
-(pid 1894127; log and rc in `state/runs/7808/t1949-chain.{log,rc}`), running
-`/home/smarton/fasth3/data/t1949/job/chain1949.sh tm1 time1:p1:v18,v1:2:<voiceB>:plan=w,w,a,a,a,b`. Its gate waits
-(2-minute looks, 45-minute cap) while a chain or job of task 1946 or 1947 is up; then it submits through
-blx04-submit.sh (device-lint inside), posts the FIRST note itself, and a late note at 02:30 PST if no job id.
-State file `/home/smarton/fasth3/data/t1949/tm1.state`, done file `tm1.done`, steps `chain-steps.log`,
-job folder `/home/smarton/fasth3/data/t1949/out/time1-j<job>/{plain,voice8,voice}/rows.jsonl`.
-Kit done and staged in `/home/smarton/fasth3/data/t1949/job/`: run1949.sh, chain1949.sh, blx04-submit.sh,
-drive1949.py, env1949.yaml, unset.inc (collect-only check passed; killscan flags only the gate's look-only pgrep).
-NOT done: time1949.py (still the split form's logic; rewrite for one pass), rowsnote1949.sh (job folder
-`time1-j*`, drop the c21u08 branch), obligation o966 progress (send once a job id exists), step 3 code read,
-step 2 test ids, speaker measure on yyz2-c31u02 (label e1949a), note to sulphur, hand-off.
-No code change, no landing so far.
+State at 01:27 PST 2026-12-16 (run 7808, 6 compactions). The 01:07 chain was stopped at 01:16 PST (no job sent).
+Kit changed for the coordinator's 01:11 PST update and committed (a9998e800401): no gate behind tasks 1946/1947;
+every arm runs `prompt-long.txt` (500 words, served length) so plain and voice both pad to the 79872 rung
+(`T1949_PROMPT`, `T1949_RUNG=79872`, the driver stops an arm on another rung); arm `p1s` = plain with the scene's
+short prompt (rung 77824); time1949.py is the one-pass table; rowsnote1949.sh posts a ROWS note per job.
+Running now (started 01:26 PST), both detached from run 7808:
+- `t1949-chain2` (rc `state/runs/7808/t1949-chain2.rc`): `chain1949.sh tm1 time1:p1:v18,v1:2:<voiceB>:plan=w,w,a,a,a,b
+  short1:p1,p1s:-:1:<voiceB>:plan=w,w,a,a,a`: job time1 (plain, voice split on, voice split off), then job short1
+  (plain only: served-length prompt against short prompt). It posts the FIRST note and the o966 progress itself, and a
+  late note at 02:30 PST if no job id. State `/home/smarton/fasth3/data/t1949/tm1.state`, steps `chain-steps.log`,
+  rows `/home/smarton/fasth3/data/t1949/out/{time1,short1}-j<job>/{plain,voice8,voice}/rows.jsonl`.
+- `t1949-rows2` (rc `state/runs/7808/t1949-rows2.rc`): tables in `/home/smarton/fasth3/data/t1949/rows-{time1,short1}/`
+  (`time.md`, `note.txt`), ROWS notes posted.
+NOT done: step 3 code read, step 2 test ids, speaker measure on yyz2-c31u02 (label e1949a), note to sulphur,
+`ttp obligation receipt o966`, hand-off. No code change, no landing so far.
 
 ## Orders in force
 - Spec: one blx04 broker job, arms plain (t2va, first + last), voice split off, voice split on; one pass 8 forwards
   (`num_inference_steps=9`, `MINIMAX_H3_PROMPT_KEYFRAMES=1`), plan `w,w,a,a,a,b`, seeds 42-44.
-- Coordinator 00:52 PST: tasks 1946 and 1947 go first on blx04; look every 2 min before a submit, at most 45 min.
+- Coordinator 00:52 PST: one FastH3 job at a time on blx04, all arms in one job. 01:11 PST: no hold behind tasks
+  1946/1947; every arm on a served-length prompt (79872 rung); short-prompt plain arm as a labelled row.
 - Coordinator 00:56 PST (obligation o966): every arm on the same padding ladder, the one serving sets; each seconds
   row carries rows packed and rows padded; whole-clip row is voice minus plain on equal padding; FIRST note names the
   ladder and where serving sets it; a new-time note if the job cannot start by 02:30 PST. `ttp obligation progress
@@ -51,14 +54,15 @@ Speaker measure: yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735`, label `clips/e194
 ## Serving's ladder (for the FIRST note)
 `h3_dense_ladder(pipeline)`, sulphur `ltx_server/worker.py:1210` (H3_BUCKET_STEP = 2048, H3_DENSE_TOP = 131072, lines
 1206-1207), called for every H3 pipeline serving builds: a rung every 2048 rows. Sulphur's note c19fec4ede5b3c24
-confirms; expect plain 77824, voice 79872 on the full forward: real for users, report as part of the voice's cost.
+confirms. With served prompts both forms pad to 79872 (coordinator 01:11 PST); a short prompt puts plain on 77824.
 Coordinator 01:04 PST: each arm's sound-trace state as serving runs it, said per arm in the rows.
 
 ## Next step
-1. Write the one-pass time1949.py and adapt rowsnote1949.sh; stage both in data/t1949/job/.
-2. When `tm1.state` has a job id: `ttp obligation progress o966 "<job id>"`.
-3. While the job waits: step 3 code read (ref2va denoise set-up, kept audio decode traces for this form),
-   step 2 test ids.
-4. Job done (`tm1.done`): table, speaker + sound rows (yyz2-c31u02, label e1949a), ROWS note, note to sulphur,
-   `ttp obligation receipt o966`, hand-off. If the session ends first: hand off `waiting`, retry_when
-   `ttp detach --check .../state/runs/7808/t1949-chain.rc`, wake_tier standard (the wake reads rows).
+1. While the jobs wait: step 3 code read (ref2va denoise set-up, kept audio decode traces for this form), step 2
+   test ids.
+2. Job time1 done (`chain-steps.log` has `time1 try N: job J exit 0`): read `rows-time1/time.md`; copy
+   `out/time1-j*/{voice,voice8}/audio-*.npy` to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735/clips/e1949a/wav/`,
+   run measure1735.py + extra1946.py there (as `work/run1946m.sh`), read sB (sent voice, pass 0.30) and sA.
+3. Note to sulphur (default already on since 6e3ab229be9b; pin can go for one-pass voice loads; rows), ROWS with
+   speaker rows, `ttp obligation receipt o966`, hand-off. If the session ends first: hand off `waiting`, retry_when
+   `ttp detach --check .../state/runs/7808/t1949-chain2.rc`, wake_tier standard (the wake reads rows).
