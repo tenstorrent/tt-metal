@@ -198,10 +198,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
         };
     }
 
-    KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
-    if (rope_kc1_enabled()) {
-        reload_define.insert({"ROPE_KC1", "1"});
-    }
+    const KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
 
     // ------------------------------------------------------------------
     // Kernels

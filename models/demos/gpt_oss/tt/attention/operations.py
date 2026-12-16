@@ -8,6 +8,7 @@ import ttnn
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
+from ..rope import rotary_embedding_llama_prefill
 from .weights import AttentionWeights
 
 
@@ -94,6 +95,9 @@ def apply_rope(tensor, rope_mats, transformation_mat, is_decode_mode: bool):
     Returns:
         Tensor with RoPE applied
     """
+    if not is_decode_mode:
+        # TT_ROPE_KC1=1: the model-local KC1 op (tt/rope) for the calls that take that path; else ttnn's, as below
+        return rotary_embedding_llama_prefill(tensor, rope_mats[0], rope_mats[1], transformation_mat)
     return ttnn.experimental.rotary_embedding_llama(
         tensor, rope_mats[0], rope_mats[1], transformation_mat, is_decode_mode=is_decode_mode
     )

@@ -2201,8 +2201,10 @@ class BatchedDraft:
                 ctx = self._linear(tx, self.fc_full)
             free(tx)
             w = getattr(self, "small_hidden_norm", None)
-            normed = ttnn.rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm if w is None else w,
-                                   compute_kernel_config=self.ck)  # fmt: skip
+            from ..norm import rms_norm as blocksq_rms_norm  # (TT_LN_RMS_BLOCKSQ=1: tt/norm; else ttnn.rms_norm)
+
+            normed = blocksq_rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm if w is None else w,
+                                      compute_kernel_config=self.ck)  # fmt: skip
             ctx.deallocate(True)
             ctx = normed
             rg = getattr(self, "_rope_rm", None)

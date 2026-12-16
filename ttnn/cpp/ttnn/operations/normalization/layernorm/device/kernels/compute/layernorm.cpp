@@ -33,11 +33,6 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"  // square
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
-#ifdef LN_RMS_BLOCK_SQ
-#include "api/compute/reduce.h"
-#include "api/compute/eltwise_binary_sfpu.h"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"  // Square
-#endif
 
 namespace ckl = compute_kernel_lib;
 
@@ -273,68 +268,6 @@ void kernel_main() {
 #if defined(ARCH_QUASAR) && (!defined(RMSNORM) || defined(FUSE_PRE_ADD))
         pack_init(dfb_xmm2_id);  // Quasar: retarget the packer after producing dfb_xmm.
 #endif
-#ifdef LN_RMS_BLOCK_SQ
-        {
-            // x^2 and its row sum block by block (the large-tensor kernel's reduction, same order and accumulator),
-            // x kept in dfb_xmm (not popped) for the normalisation below.
-            constexpr int dst0 = 0;
-            DataflowBuffer dfb_accumulate(dfb::accumulate);
-            const bool last_tile_is_partial = W % tile_width > 0;
-            dfb_scaler.wait_front(last_tile_is_partial ? 2 : 1);
-            for (auto block : generic::blocks(Wt, block_size)) {
-                const auto block_shape = ckl::IterationShape::tiles(block.size())
-                                             .block_size(block.full_block_size(), ckl::BlockTailSync::FullBlock);
-                dfb_xmm.wait_front(block.start() + block.full_block_size());
-                ckl::eltwise_chain(
-                    block_shape,
-                    ckl::CopyTile<
-                        ckl::input(
-                            dfb_xmm_id,
-                            ckl::WaitPolicy::Upfront,
-                            ckl::PopPolicy::None,
-                            ckl::InputTileMapping::Block,
-                            ckl::DataFormatReconfig::Enabled,
-                            ckl::TileAddressing::Offset),
-                        ckl::Dst::D0>{dfb_xmm, block.start()},
-                    ckl::Square<ckl::Dst::D0>{},
-                    ckl::PackTile<ckl::output(
-                        dfb_xmm2_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_xmm2});
-
-                tile_regs_acquire();
-                if (!block.is_first()) {
-                    dfb_accumulate.wait_front(1);
-                    reconfig_data_format_srca(dfb::accumulate);
-                    copy_init(dfb::accumulate);
-                    copy_tile(dfb::accumulate, 0, dst0);
-                    dfb_accumulate.pop_front(1);
-                }
-                dfb_xmm2.wait_front(static_cast<uint16_t>(block.full_block_size()));
-                reconfig_data_format(dfb_scaler_id, dfb_xmm2_id);
-                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(dfb_xmm2_id, dfb_scaler_id, dfb::accumulate);
-                for (auto i : block.local()) {
-                    const auto scaler_tile_idx = block.to_global(i) == Wt - 1 && last_tile_is_partial ? 1 : 0;
-                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(
-                        dfb_xmm2_id, dfb_scaler_id, i, static_cast<uint32_t>(scaler_tile_idx), dst0);
-                }
-                dfb_xmm2.pop_front(static_cast<uint16_t>(block.full_block_size()));
-                const auto final_iter = block.last() == Wt;
-                const auto pack_id = final_iter ? dfb_ex2_id : dfb::accumulate;
-                DataflowBuffer pack_obj(pack_id);
-                if (final_iter) {
-                    binop_with_scalar_tile_init();
-                    mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W));
-                }
-                reduce_uninit();
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_obj.reserve_back(1);
-                pack_reconfig_data_format(pack_id);
-                pack_tile(dst0, pack_id);
-                tile_regs_release();
-                pack_obj.push_back(1);
-            }
-        }
-#else
         ckl::square<
             ckl::input(
                 dfb_xmm_id,
@@ -355,7 +288,6 @@ void kernel_main() {
         numeric::
             row_wise_mean<PoolType::SUM, ReduceDim::REDUCE_ROW, FLOAT32_REDUCTION, policies::FullBlockWithPopPolicy>(
                 dfb_xmm2, dfb_scaler, dfb_ex2, W, Wt, block_size, tile_width);
-#endif  // LN_RMS_BLOCK_SQ
 
         // 1/sqrt(Var[x] + eps)
 #ifdef ARCH_QUASAR

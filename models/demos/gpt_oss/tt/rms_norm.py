@@ -6,6 +6,7 @@ from torch import nn
 
 from models.demos.gpt_oss.config import MeshConfig, ModeConfig
 from models.demos.gpt_oss.settings import flag
+from models.demos.gpt_oss.tt.norm import rms_norm as blocksq_rms_norm
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name, get_default_num_links
 
@@ -118,7 +119,11 @@ class RMSNorm(nn.Module):
             ttnn.deallocate(tt_gathered_stats)
             return tt_output
         elif self.small_w is not None and not x.is_sharded():
-            return ttnn.rms_norm(x, weight=self.small_w, epsilon=self.eps, compute_kernel_config=self.prefill_compute)
+            # (TT_LN_RMS_BLOCKSQ=1: the calls whose full-width buffers do not fit run the model-local block-squared
+            # plan, tt/norm; every other call is ttnn.rms_norm)
+            return blocksq_rms_norm(
+                x, weight=self.small_w, epsilon=self.eps, compute_kernel_config=self.prefill_compute
+            )
         else:
             tt_output = ttnn.rms_norm(
                 x,

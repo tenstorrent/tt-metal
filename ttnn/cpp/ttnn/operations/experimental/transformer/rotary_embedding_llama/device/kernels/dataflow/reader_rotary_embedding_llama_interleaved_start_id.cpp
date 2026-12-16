@@ -5,7 +5,6 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/endpoints.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
@@ -69,82 +68,6 @@ void kernel_main() {
             Wt = 4
     */
 
-#if RELOAD_IMPL == 1 && defined(ROPE_KC1)
-    // Sequence tiles outer, heads inner (the writer walks the same order): a sequence tile's cos / sin rows come
-    // from DRAM once, for the first head; every later head copies them from the previous row's CB slot (still
-    // intact: only this reader writes the CB, and it writes that slot again two rows later at the earliest).
-    const UnicastEndpoint self_ep;
-    const uint32_t my_noc_x = my_x[noc.get_noc_id()];
-    const uint32_t my_noc_y = my_y[noc.get_noc_id()];
-    for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
-        for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
-            uint32_t prev_sin_addr = 0;
-            uint32_t prev_cos_addr = 0;
-            for (uint32_t head_num = head_start; head_num < head_end; ++head_num) {
-                dfb_sin.reserve_back(Wt);
-                dfb_cos.reserve_back(Wt);
-                const uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
-                const uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
-
-                dfb_input.reserve_back(Wt);
-                uint32_t input_l1_write_addr = dfb_input.get_write_ptr();
-                uint32_t input_curr_idx = batch_id * n_heads * Ht * Wt + head_num * Ht * Wt + seq_tile * Wt;
-                for (uint32_t j = 0; j < Wt; ++j) {
-                    noc.async_read(
-                        s0,
-                        CoreLocalMem<uint32_t>(input_l1_write_addr),
-                        input_tile_bytes,
-                        {.page_id = input_curr_idx},
-                        {});
-                    input_curr_idx++;
-                    input_l1_write_addr += input_tile_bytes;
-                }
-                if (freq_per_head || head_num == head_start) {
-                    uint32_t cos_curr_idx;
-                    uint32_t sin_curr_idx;
-                    if constexpr (freq_per_head) {
-                        cos_curr_idx = head_num * cos_Ht * Wt + seq_tile * Wt;
-                        sin_curr_idx = head_num * sin_Ht * Wt + seq_tile * Wt;
-                    } else {
-                        cos_curr_idx = seq_tile * Wt;
-                        sin_curr_idx = seq_tile * Wt;
-                    }
-                    uint32_t sin_w = sin_l1_write_addr;
-                    uint32_t cos_w = cos_l1_write_addr;
-                    for (uint32_t j = 0; j < Wt; ++j) {
-                        noc.async_read(
-                            s2, CoreLocalMem<uint32_t>(sin_w), sin_tile_bytes, {.page_id = sin_curr_idx}, {});
-                        noc.async_read(
-                            s1, CoreLocalMem<uint32_t>(cos_w), cos_tile_bytes, {.page_id = cos_curr_idx}, {});
-                        sin_curr_idx++;
-                        cos_curr_idx++;
-                        sin_w += sin_tile_bytes;
-                        cos_w += cos_tile_bytes;
-                    }
-                } else {
-                    noc.async_read(
-                        self_ep,
-                        CoreLocalMem<uint32_t>(sin_l1_write_addr),
-                        Wt * sin_tile_bytes,
-                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = prev_sin_addr},
-                        {});
-                    noc.async_read(
-                        self_ep,
-                        CoreLocalMem<uint32_t>(cos_l1_write_addr),
-                        Wt * cos_tile_bytes,
-                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = prev_cos_addr},
-                        {});
-                }
-                noc.async_read_barrier();
-                dfb_input.push_back(Wt);
-                dfb_sin.push_back(Wt);
-                dfb_cos.push_back(Wt);
-                prev_sin_addr = sin_l1_write_addr;
-                prev_cos_addr = cos_l1_write_addr;
-            }
-        }
-    }
-#else
     for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
         uint32_t sin_l1_write_addr = 0;
         uint32_t cos_l1_write_addr = 0;
@@ -235,5 +158,4 @@ void kernel_main() {
             }
         }
     }
-#endif
 }

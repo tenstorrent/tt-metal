@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
-#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -386,37 +385,6 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
             usable_l1);
     }
 
-    // TT_LN_RMS_BLOCKSQ=1 (default off): an RMS norm without pre-add that would stream (re-reading every row) keeps
-    // the single-read kernel when it fits with a block-sized x^2 buffer plus a one-tile accumulator
-    // (squared_tiles < width_block_tiles marks it; LN_RMS_BLOCK_SQ in the compute kernel).
-    if (plan.large_tensor && rms_norm && !residual.has_value() && !input_is_row_major && !plan.use_welford &&
-        !row_major_affine) {
-        static const bool rms_block_sq = [] {
-            const char* v = std::getenv("TT_LN_RMS_BLOCKSQ");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (rms_block_sq) {
-            LayerNormInterleavedPlan bsq = plan;
-            bsq.large_tensor = false;
-            bsq.width_block_tiles = tt::round_up(width_tiles, block_size);
-            bsq.input_tiles = bsq.width_block_tiles;
-            bsq.output_tiles = block_size * 2;
-            bsq.centred_tiles = bsq.width_block_tiles;
-            bsq.squared_tiles = block_size * 2;
-            bsq.gamma_tiles = bsq.width_block_tiles;
-            bsq.beta_tiles = bsq.width_block_tiles;
-            const LayerNormInterleavedPlan saved = plan;
-            plan = bsq;
-            auto fp = footprint(false);
-            fp.accumulate = intermediate_tile_size;
-            if (bsq.squared_tiles < bsq.width_block_tiles && fp.fits(usable_l1)) {
-                plan = bsq;
-            } else {
-                plan = saved;
-            }
-        }
-    }
-
     // Retained residual rows require the finaliser's offset-aware FP32 input alias.
     if (fp32_sfpu_finalizer && plan.large_tensor && residual.has_value() && gamma.has_value() && beta.has_value()) {
         const std::uint32_t full_row_tiles = tt::round_up(width_tiles, block_size);
@@ -604,8 +572,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
                                      out_data_format == tt::DataFormat::Float32 &&
                                      !operation_attributes.fused_activation.has_value();
     const bool large_tensor_needed = selected_plan.large_tensor;
-    const bool rms_block_sq = rms_norm && !large_tensor_needed && !selected_plan.use_welford &&
-                              selected_plan.squared_tiles < selected_plan.width_block_tiles;
     const bool uses_reciprocal_lut = use_welford && large_tensor_needed;
     if (uses_reciprocal_lut) {
         TT_FATAL(tensor_args.recip_tensor.has_value(), "Reciprocal tensor not provided for Welford layernorm");
@@ -748,7 +714,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     // Large-tensor variance accumulator. The large-tensor non-Welford reduce kernel needs an
     // intermediate Float32 buffer that can be unpacked directly to dest (if doing a Float32
     // reduction).
-    if ((large_tensor_needed && !use_welford) || rms_block_sq) {
+    if (large_tensor_needed && !use_welford) {
         const auto accumulate_data_format = float32_reduction ? tt::DataFormat::Float32 : interm_data_format;
         const auto accumulate_tile_size = tt::tile_size(accumulate_data_format);
         add_dfb(ACCUMULATE, 1, accumulate_tile_size, accumulate_data_format);
@@ -1103,9 +1069,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
     if (rms_norm) {
         compute.compiler_options.defines.emplace("RMSNORM", "1");
-        if (rms_block_sq) {
-            compute.compiler_options.defines.emplace("LN_RMS_BLOCK_SQ", "1");
-        }
     }
     if (input_is_row_major) {
         compute.compiler_options.defines.emplace("TILIZE_IN", "1");
@@ -1183,7 +1146,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (uses_reciprocal_lut) {
         bind_self_loop(compute, RECIPROCALS, "reciprocals");
     }
-    if ((large_tensor_needed && !use_welford) || rms_block_sq) {
+    if (large_tensor_needed && !use_welford) {
         bind_self_loop(compute, ACCUMULATE, "accumulate");
     }
     if (welford_fp32_alias) {
@@ -1237,8 +1200,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         // UNPACK_MATH semaphore, which only unpack-to-dest unpacks post. The large-tensor kernel's
         // reduces unpack to SrcA/SrcB, so math would stall at its first acquire. The accumulator
         // is then restored through SrcA instead.
-        if (((large_tensor_needed && !use_welford) || rms_block_sq) && float32_reduction &&
-            device->arch() != tt::ARCH::QUASAR) {
+        if (large_tensor_needed && !use_welford && float32_reduction && device->arch() != tt::ARCH::QUASAR) {
             unpack_to_dest.push_back(ACCUMULATE);
         }
         if (welford_fp32_alias) {
