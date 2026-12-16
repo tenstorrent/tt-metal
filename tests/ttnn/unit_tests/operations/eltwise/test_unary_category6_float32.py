@@ -37,7 +37,7 @@ Category 6: ops with multiple or special parameters
 | 6  | ttnn.unary_chain      | ops_chain (list of UnaryWithParam)                  |
 | 7  | ttnn.clamp            | min, max (scalar or Tensor)                         |
 | 8  | ttnn.clip             | min, max (scalar or Tensor)                         |
-| 9  | ttnn.selu             | scale (1.0507), alpha (1.67326)                     |
+| 9  | ttnn.selu             | scale (1.050700987), alpha (1.673263242)            |
 | 10 | ttnn.hardtanh         | min_val (-1.0), max_val (1.0)                       |
 | 11 | ttnn.threshold        | threshold, value                                    |
 | 12 | ttnn.tril             | diagonal (0)                                        |
