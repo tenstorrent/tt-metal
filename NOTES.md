@@ -139,13 +139,49 @@ Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/
   files, the `ttp note` lines; reused: task 1965's kit, chainlib, fasth3_ab.py, fasth3-reconcile, the blx04-submit
   template, build 91b739f8f40b.
 
+## Run 7941 (07:53-08:10 PST): job 061, the verdict, the land head
+
+- Job 061 (blx04 broker, chain `chain1970b`, swapped order: head 90c025da513e first, ltx-rt 02551066d492 second,
+  07:44:48-07:51:16 PST, AICLK 1350, 377 s after a 607 s wait): byte-equal 15 of 15 pairs, picture and sound.
+  Table: `tt-project/t1970/p1s-1-gate.txt`. Wall before -> after: 3 + 1 Euler fresh 6.448 -> 6.417, kept
+  6.269 -> 6.254; 3 + 2 LCM fresh 8.395 -> 8.272, kept 8.228 -> 8.110 (host load before 28-34, after 21-28).
+  After minus before: wall -0.031 / -0.015 / -0.123 / -0.118; acted part (encoder + vae_encode)
+  -0.003 / -0.025 / -0.046 / -0.038; step 4 -0.020 / +0.018 / -0.037 / -0.054.
+- Read by the rule: the plus follows the place in the job, not the head (the second process is slower in both
+  jobs: wall +0.050 s in 057, +0.072 s in 061 on average). One cell (Euler kept) has the head's step 4 on the plus
+  side in both orders (+0.091, +0.018), the second inside the clip spread (up to 0.11 s within a cell); its wall in
+  061 is -0.015. Verdict: byte-equal 30 of 30 pairs over two jobs, not slower: land.
+- Pooled over both jobs (order balanced): wall -0.011 s (3 + 1 Euler alone +0.002 s); acted part -0.018 s (3 + 1
+  Euler alone -0.013 s; kept pictures -0.026 s in 4 of 4 cells; fresh -0.011 s). The 0.04 s estimate was not
+  reached: on kept pictures vae_encode goes 0.041 -> 0.002 s, but the encoder section grows about 0.02 s (the thread
+  shares the host with the prompt encode). Saving for the gap row: 0.01 s (3 + 1 Euler form).
+- Gap line: 3 + 1 Euler (what users get), AICLK 1350, host load 22-34: 6.42-6.47 s fresh, 6.24-6.30 s kept: about
+  1.5 s under 8.0 s (older 3.7 s line: about 2.7 s over). 3 + 2 LCM test recipe with the switch on: 8.27-8.41 s
+  fresh, 8.11-8.23 s kept (0.1-0.4 s over 8.0 s). Reconcile (Euler fresh, 061 head): encoder 0.368 + vae_encode
+  0.294 + denoise 4.456 + decode 1.211 + audio 0.058 + residue 0.030 = 6.417; steps 0.76 + 0.656 + 0.655 + 2.364.
+- Urgent turn order of 07:52 PST acked: no further blx04 job of this task (none is planned).
+- ltx-rt moved to 6b15be50ee83 (three commits: LCM device step default for ErosMax 3 + 2 LCM first + last, the
+  `_call_ref2va` no_grad and its test; none touches the picture preparation). Land branch rebased: head
+  506d7a066743, same patch-id as the measured 90c025da513e (5b3b7dd2c57c4d2e); 70 added, 15 deleted. No device job
+  on the rebased head (the blx04 turn belongs to tasks 1971 and 1966): the device proof is the same patch on
+  02551066d492. CPU: the two touched files, 213 passed in 42.99 s (build 91b739f8f40b).
+- Ponytail lane on 506d7a066743 (fresh opus subagent): pass, `$TTP_RUN_DIR/ponytail.json` of run 7941. Notes: the
+  `k.load()` loop (pipeline_minimax_h3.py:3089) and `pictures = None` (:3087) do nothing; both go with the
+  follow-up on the open cuts, so the landed patch is the measured one.
+- `ttp push --detach` refused: `ttp checks` must pass on the head first. `ttp checks --detach` started 08:02 PST
+  (pid 934038, output `runs/7941/checks.out`, rc `runs/7941/checks.rc`). The worktree stays on
+  `ttp/t1970-piece1-land` while it runs; this notes commit was made without a switch.
+
 ## Next step
 
-1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7914/chain1970b.rc`; then
-   `python /home/smarton/fasth3/data/t1970/job/gate1970.py /home/smarton/fasth3/data/t1970/out/p1s-1`.
-2. Apply the rule above. Land: `git switch ttp/t1970-piece1-land`, `ttp push --detach` (head fb5b7d3cc671, ponytail
-   pass in run 7914; a later run copies or reruns the lane), switch back; `ttp note "landed: <sha> ..."`;
-   `fasth3-gap-row beyond-list <measured s> <sha> 1970`; add 1970 to beyond-list's owners in
-   `tt-project/harness/bin/fasth3-rows-owners.json` (project root, tp-commit); `ttp note --to sulphur` (commit, rows,
-   serve line c43101b15110 does not contain it; no key to set; ends `[Authored by AI]`); `sulphur note <id>` here.
-3. Hand-off in the run's result.json.
+1. `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7941` (exit 0: finished). Passed:
+   in the worktree (on `ttp/t1970-piece1-land`, head 506d7a066743, clean) `ttp push --detach`; copy
+   `runs/7941/ponytail.json` into the new run folder first. Failed: read `checks.out`; a failure that is the same
+   on origin/ltx-rt is `ttp checks --target origin/ltx-rt`'s to excuse; the two touched files pass by exact path.
+2. After `pushed <sha>`: `ttp note "landed: <sha> minimax_h3: a frame request shrinks and hashes its pictures on a
+   host thread beside the prompt encode"`; `fasth3-gap-row` (usage first; row beyond-list, 0.01, sha, 1970); add
+   1970 to beyond-list's owners in `tt-project/harness/bin/fasth3-rows-owners.json` (project root, tp-commit);
+   `ttp note --to sulphur` (commit, rows, serve line c43101b15110 does not contain it; no key to set; ends
+   `[Authored by AI]`); `sulphur note <id>` here; `git switch` back to the task branch; `tp-commit --check`.
+3. Hand-off in the run's result.json (message for the chat: per piece landed or not, seconds, byte rows, clip time
+   against 8.0 s; piece 2's split and the forms its path covers).
