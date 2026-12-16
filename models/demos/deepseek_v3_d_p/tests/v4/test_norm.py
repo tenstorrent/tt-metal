@@ -23,13 +23,16 @@ def _check(device, x, weight, eps, expected):
     actual = ttnn.to_torch(norm(inputs))
     assert actual.dtype == x.dtype
     assert_equal(actual, ttnn.to_torch(norm(inputs)), name="repeat")
+    # Blackhole 6725d922445, 320 synthetic rows and 64 layer-0 rows (s56320_c5120 chunk_10).
+    # Worst per-row PCC 0.999997, NRMSE 2.746e-3, relative Linf 8.866e-2.
+    # Using 1e-5 instead of 1e-20 on the tiny index-key rows gives NRMSE ~1.
     assert_accurate(
         expected.flatten(0, -2),
         actual.float().flatten(0, -2),
         name="RMSNorm",
-        pcc_threshold=0.9999,
-        nrmse_threshold=0.015,
-        linf_threshold=0.3,
+        pcc_threshold=0.99999,
+        nrmse_threshold=0.006,
+        linf_threshold=0.18,
         slice_dim=0,
     )
 
