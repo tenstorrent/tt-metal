@@ -1,3 +1,6 @@
+# TEST ONLY, DO NOT MERGE. This copy of the workflow is for one run from a branch, to see how it
+# behaves on a device runner. The main-only checks are off, the package name has a "test-" part
+# and the image with the kernels is not pushed. Every changed place is marked "TEST ONLY".
 name: "Build model server image"
 run-name: "Build model server image: ${{ inputs.model }} on ${{ inputs.device-type }}"
 
@@ -76,8 +79,7 @@ jobs:
           id='[A-Za-z0-9][A-Za-z0-9._-]*'
           model_re="^${id}/${id}$"
           ref_re='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
-          # build-kernels gets its Hugging Face read token on main only.
-          [[ "$GITHUB_REF" == refs/heads/main ]] || fail "this workflow runs on main only"
+          # TEST ONLY: the requirement that the run is on refs/heads/main is dropped.
           [[ "$MODEL" =~ $model_re ]] || fail "model must be <org>/<model>, as the model specs name it"
           [[ "$SERVER_REF" =~ $ref_re ]] || fail "inference-server-ref must be a branch, tag or commit"
           [[ -z "$MODEL_SERVER_WORK_DIR" || "$MODEL_SERVER_WORK_DIR" == /* ]] \
@@ -99,6 +101,8 @@ jobs:
       # Both jobs can write packages, and build-kernels runs the tool on a device runner: only
       # tt-inference-server code that is on main runs here, also when no weights are published.
       - name: Require a tt-inference-server commit on main
+        # TEST ONLY: not run, so that a tt-inference-server commit that is not merged can be used.
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -145,7 +149,8 @@ jobs:
           tag_re='^[0-9]+(\.[0-9]+)*-[0-9a-f]{40}-[0-9a-f]{7}-[0-9]+$'
           [[ "$tag" =~ $tag_re ]] || fail "unexpected image tag: $tag"
           {
-            echo "image=$repository/tt-media-inference-server-$slug:$tag"
+            # TEST ONLY: "test-" in the name, so the run makes and touches no package but its own.
+            echo "image=$repository/tt-media-inference-server-test-$slug:$tag"
             echo "server-sha=$server_sha"
           } >> "$GITHUB_OUTPUT"
 
@@ -252,6 +257,8 @@ jobs:
       # A new package takes the visibility of this repository, and the image with the kernels
       # names a private repository. The plain image is pushed already: a re-run goes on from it.
       - name: Require a private package
+        # TEST ONLY: not run. The test package is new and public, and no image with kernels is pushed.
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -379,7 +386,8 @@ jobs:
         uses: tenstorrent/.github/actions/hf-oidc-token@d31c308a8c85847acb5c6f5f0a48d58ecf962d33 # hf-oidc-token-v1.0.0
         with:
           resource: ${{ vars.HF_OIDC_RESOURCE }}
-          if-no-token: fail
+          # TEST ONLY: off main the action gives no token; with warn it goes on with an empty output.
+          if-no-token: warn
 
       - name: Build the kernels into the image, check it and push it
         working-directory: tt-inference-server
@@ -396,6 +404,11 @@ jobs:
           set -euo pipefail
           # The build and the server do not inherit the OIDC request variables.
           unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          # TEST ONLY: without a token a placeholder. The checkpoint comes from the shared cache, so
+          # no token is used, and with the placeholder no download can succeed unnoticed.
+          if [[ -z "$HF_TOKEN" ]]; then
+            export HF_TOKEN="placeholder-no-token-in-this-test-run"
+          fi
           python="$RUNNER_TEMP/venv/bin/python"
           JWT_SECRET="$("$python" -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::add-mask::$JWT_SECRET"
@@ -407,12 +420,15 @@ jobs:
             "$RUNNER_TEMP/model_info.json")"
           echo "::add-mask::$TT_WEIGHTS_ORG/$name"
           echo "::add-mask::$name"
+          # TEST ONLY: --no-push keeps the image with the kernels on the runner, under a name no
+          # registry has and with the tag of this run, so the cleanup step removes it.
           "$python" scripts/prebuilt_artifacts.py build \
             --model "$MODEL" --device "$DEVICE_TYPE" --dev-mode --ci-mode \
             --base-image "$IMAGE" --server-sha "$SERVER_SHA" \
             --host-volume "$RUN_VOLUME" ${CHECKPOINT_COMMIT:+--host-hf-cache "$SHARED_HF_CACHE"} \
             --tt-weights-repo "$TT_WEIGHTS_REPO" --tt-weights-org "$TT_WEIGHTS_ORG" \
             --out-dir "$RUNNER_TEMP/build-out" \
+            --no-push --push-as "not-pushed.invalid/${IMAGE#*/}" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
       # What a test of the image is started with. The record also names the private weights repo.
