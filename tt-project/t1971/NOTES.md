@@ -24,3 +24,12 @@ Per cell, on switched on against off from the same noise, seeds 42-44:
 
 ## Next step
 Post the FIRST note, obligation progress, then build the kit from tt-project/t1965 (branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l).
+
+## State 07:15 PST 12-16 (run 7911)
+
+- Done: Part A. SERVED-RECIPES.md committed (e6999cfc3e46); the 'FIRST: served recipes' note sent 07:05 PST; obligation o1030 progress recorded (no milestone receipt yet: it needs the note seen in chat c3897f6 with the 8.0 s rows restated).
+- Ledger entry made for /home/smarton/fasth3/data/t1971 (blx04, expires 7 d); folders job/ out/ tmp/ cwd/ created.
+- ltx-rt tip is 02551066d492 (3 commits past d2770f22abba; e85f6193fbb8 moves text and reference requests' start noise to the host thread, so the text cell must run on the tip). Build key of the tip: 91b739f8f40b (exists). Stage the tip as /home/smarton/fasth3/data/t1971/tree-02551066d492.
+- J1 gets a 4th arm: Ef = quality 'fast' first + last (3 + 1 Euler, PROMPT_KEYFRAMES=1), 1 + 3 clips, beside Es = the stream form (PROMPT_KEYFRAMES=0), 1 + 6.
+- Owed after J1 is read: a 'ROWS served recipes seconds' note (both recipes, stage split, load, chip clock, reconcile and gap lines, which cuts act, open cuts).
+- Next step: build the kit (drive1971.py, run1971.sh, chain1971.sh, blx04-submit.sh, env1971.yaml) from tt-project/t1965 on branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l, note the job count and box-minutes, lint, launch J1 detached, then the read kit.
