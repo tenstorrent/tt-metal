@@ -52,7 +52,9 @@ trains, and their optimizer state, with ``trainable_only``:
 
 from ._boxes import Box
 from ._canonical import (
+    AssignWording,
     CanonicalAssignPlan,
+    RankAgreement,
     assign_canonical,
     assign_canonical_stream,
     canonical_parameters,
@@ -85,6 +87,7 @@ from ._topology import Label, Placement
 from ._train_state import read_train_state
 
 __all__ = [
+    "AssignWording",
     "Box",
     "CanonicalAssignPlan",
     "CheckpointError",
@@ -102,6 +105,7 @@ __all__ = [
     "MissingKeyError",
     "Pad",
     "Placement",
+    "RankAgreement",
     "RoleMismatchError",
     "SaveResult",
     "Segments",
