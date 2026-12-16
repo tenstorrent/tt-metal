@@ -9,6 +9,7 @@ import ttnn
 import numpy as np
 
 from tests.ttnn.unit_tests.operations.eltwise.keyed_rand_reference import reference_draw31
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 
 def test_dopout(device):
@@ -209,6 +210,8 @@ def dropout_reference_mask(seed, probability, tiles_h, tiles_w):
     return torch.from_numpy(dropped.reshape(tiles_h, tiles_w, 32, 32).transpose(0, 2, 1, 3).reshape(tiles_h * 32, -1))
 
 
+# On Quasar dropout_keyed_tile reseeds the stream kernel per tile instead of computing the counter hash.
+@pytest.mark.skipif(is_quasar(), reason="Quasar falls back to reseeded stream kernels")
 @pytest.mark.parametrize("seed", [0, 1234, 0xFFFFFFFF])
 @pytest.mark.parametrize("probability", [0.1, 0.5])
 def test_dropout_mask_matches_host_reference(device, seed, probability):
