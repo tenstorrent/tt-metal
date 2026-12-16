@@ -47,3 +47,8 @@
 - No CPU motion row yet for fl10p4, st6, fl15 (all within 0.002 of a bar, so they wait). Task 1971 stopped its yyz2-c31u02 copy drivers at 13:20 PST and now scores motion on the project host (about 10 min a clip, 4 at once; order fl10p4, st6, fl15, then tx5, st5). fl10p4 and fl15 background CPU rows pass (0.97586 vs 0.97467; 0.97325 vs 0.97139).
 - fl6: 8042 VERDICT miss at 12:15; 8065 re-reads loudness (j17); land only on 'VERDICT fl6: go'. Commit 55e58787eb09 on this branch only.
 - Next: probe tt-project/t1991/wait2.sh; on pass: land each cell alone from worktrees/t1991-land (fl10p4 a3df64bf2cb3 has checks rc 0; st6 393ca9623532; fl15 8cd2ea22cf38), landed note, sulphur note, ROWS note, box-hours, ledger.
+
+## 14:45 PST (run 8118)
+- wait2 passed: fl10p4 motion 0.99368 vs bar 0.99350 pass (background pass too). st6 and fl15 motion rows not in yet.
+- fl10p4 land branch ttp/t1991-land-fl10p4 reset to origin/ltx-rt c24324150f4f + cherry-pick: head 1fc7ecd1a7bc (8 lines). Ponytail lane (opus): pass. `ttp checks --detach` in runs/8118, waiting (spill host down, blx04 quiet gate). Device check was on tree-393ca9623532 (before the sound commits; byte-identical unset==on, 0 misses).
+- On checks pass: tt-project/t1991/push-fl10p4.sh (ttp push --detach), then `ttp note "landed: <sha> fl10p4 <time PST>"`. Then st6 (393ca9623532) and fl15 (8cd2ea22cf38) when their motion rows pass: probe wait2 only shows one line; check `python3 tt-project/t1971/cpurows1971.py fl10p4 st6 fl15` from project root.
