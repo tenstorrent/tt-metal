@@ -155,3 +155,9 @@
 - Reconcile of the sound decode (job 962): vs8 minus p32 = sound decode +0.34, voice encode +0.13, set-up +0.20, other +0.05 = +0.72,
   less forwards -0.59 (3 x 57 ms + 2 x 200 ms shorter on the voice form) = +0.13 s. Cause of the forwards difference: not read (open).
 - Next step: write `$TTP_RUN_DIR/result.json` (status done, no_push: notes and drivers only). Nothing runs detached.
+
+## State 00:45 PST 12-16 (task #1948, run 7803): the two cells already have valid rows; nothing rerun
+
+- voice-new-encsplit-off = arm `vs`, voice-new-encsplit-on = arm `vs8` of #1942's jobs 962 (blx04 00:01-00:09 PST) and 970 (00:18-00:27 PST), clips a (3 seeds, new pictures, new voice). Tables: `tt-project/t1942/results/time-job962.md`, `time-job970.md`.
+- Job 970: p32 9.38 s; off 10.12 s (+0.74); on 9.50 s (+0.12). Job 962: 9.43 / 10.06 (+0.63) / 9.57 (+0.13). Misses 0. Clips on = off on 12 of 12.
+- Sound: split does not follow the voice (0.06); not this task's fix: the coordinator's new code task owns it. No device job started here.
