@@ -37,7 +37,7 @@ class TtV41Output(LightweightModule):
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> ttnn.Tensor:
         """Project [1, heads, tokens, 512] SDPA output to [1, 1, tokens, hidden]."""
-        if len(x.shape) != 4 or tuple(x.shape[:2]) != (1, self.heads) or x.shape[-1] != 512 or x.dtype != ttnn.bfloat16:
+        if len(x.shape) != 4 or tuple(x.shape)[:2] != (1, self.heads) or x.shape[-1] != 512 or x.dtype != ttnn.bfloat16:
             raise ValueError(f"Expected BF16 [1, {self.heads}, tokens, 512] SDPA output")
         rows = x.shape[2]
         tokens = ttnn.transpose(rope.inverse(x), 1, 2)
