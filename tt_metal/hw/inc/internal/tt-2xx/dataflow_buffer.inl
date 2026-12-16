@@ -21,6 +21,20 @@
 
 #include <type_traits>
 
+namespace {
+#if defined(UCK_CHLKC_ISOLATE_SFPU) && !DFB_TRISC_SFPU_PIPELINE
+// trisc3 compiled no DFB ops here, so a DFB naming it on either end waits forever for credit this
+// thread will never post or ack. Condition only -- the constructor keeps its own ASSERT, so the
+// ebreak's PC names which DataflowBuffer failed.
+#if ASSERT_ENABLED
+[[gnu::noinline]]
+#endif
+inline bool dfb_trisc_has_no_sfpu_role(const LocalDFBInterface& intf) {
+    return (intf.tensix_trisc_mask & (DFB_TRISC_ROLE_PRODUCER_T3 | DFB_TRISC_ROLE_CONSUMER_T3)) == 0;
+}
+#endif
+}  // namespace
+
 #if DFB_IS_COMPUTE_MATH
 template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline DataflowBuffer<Pap, Cap>::DataflowBuffer(uint16_t logical_dfb_id) : logical_dfb_id_(logical_dfb_id) {
@@ -31,6 +45,9 @@ template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline DataflowBuffer<Pap, Cap>::DataflowBuffer(uint16_t logical_dfb_id)
     : logical_dfb_id_(logical_dfb_id), local_dfb_interface_(get_local_dfb_interface(logical_dfb_id)) {
     dfb_ensure_ready(g_dfb_config_base_addr, static_cast<uint8_t>(logical_dfb_id));
+#if defined(UCK_CHLKC_ISOLATE_SFPU) && !DFB_TRISC_SFPU_PIPELINE
+    ASSERT(dfb_trisc_has_no_sfpu_role(local_dfb_interface_));
+#endif
     if constexpr (!pattern_known) {
         // UNKNOWN (raw id) only supports rings with no BLOCKED side.
         ASSERT(local_dfb_interface_.block_size <= 1u);
