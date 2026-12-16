@@ -10,6 +10,7 @@ from models.common.utility_functions import copy_to_buffer
 from models.ttt_compat.tt.ccl import tt_all_reduce
 from models.ttt_compat.tt.common import Mode, pad_to_size
 from models.ttt_compat.tt.model_config import OpGroup, TensorGroup
+from models.ttt_compat.tt.wht import MLPRotation, mlp_wht_block, mlp_wht_cache_tag, transform_mlp_weight
 
 
 class MLP(LightweightModule):
@@ -44,6 +45,15 @@ class MLP(LightweightModule):
         # If padding was applied (e.g. via env var), add the unpadded hidden dim to the cache name to avoid loading incorrect weights
         hidden_dim_string = f".hidden_dim_{args.hidden_dim}" if args.hidden_dim != args.unpadded_hidden_dim else ""
 
+        # Walsh-Hadamard-transformed weights (wht.py): w1/w3 -> H.T @ W, w2 -> W @ H, with online rotations in forward
+        self.wht_block = mlp_wht_block()
+        self.rotation = None
+        if self.wht_block > 0:
+            assert not args.is_galaxy, "TTT_MLP_WHT_BLOCK is not supported on Galaxy (hidden dim is sharded)"
+            assert prefetcher is None, "TTT_MLP_WHT_BLOCK is not supported with the prefetcher"
+            self.rotation = MLPRotation(mesh_device, args.dim, self.wht_block)
+            hidden_dim_string += mlp_wht_cache_tag()
+
         if args.dummy_weights:
             cache_name = lambda _: None
         else:
@@ -58,6 +68,8 @@ class MLP(LightweightModule):
         def as_sharded_tensor(name, type, dims):
             # First get the raw weight and transpose it
             raw_weight = torch_weight(name[:2])  # This is 2D: [H, W]
+            if self.wht_block > 0:
+                raw_weight = transform_mlp_weight(name[:2], raw_weight, self.wht_block)
             # Pad if needed
             padded_weight = pad_hidden_dim(raw_weight, dims[0] if args.is_galaxy else dims[-1])
             # Make 4D: [1, 1, H, W] - CRITICAL for prefetcher to work correctly
@@ -189,6 +201,11 @@ class MLP(LightweightModule):
         li_ff1_3_compute_kernel_cfg = self.decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.LI_FF1_FF3, configuration=self.args
         )
+
+        if self.rotation is not None:
+            x_rotated = self.rotation.rotate_input(x)  # x @ H (the caller owns x unless w1/w3 consume it below)
+            ttnn.deallocate(x)
+            x = x_rotated
 
         if mode == Mode.PREFILL and seq_len >= self.args.prefill_len_cutoff:  # 512 if Blackhole, 1024 if Wormhole
             # Reshape input to to fit on device and parallelize computation
@@ -426,6 +443,11 @@ class MLP(LightweightModule):
         w2_out_reduced = ttnn.reshape(
             w2_out_reduced, (1, 1, original_shape[-4] * original_shape[-3] * original_shape[-2], original_shape[-1])
         )
+
+        if self.rotation is not None:
+            rotated = w2_out_reduced
+            w2_out_reduced = self.rotation.unrotate_output(rotated)  # y' @ H.T
+            ttnn.deallocate(rotated)
 
         if mode == Mode.DECODE:
             w2_out_reduced = ttnn.to_memory_config(
