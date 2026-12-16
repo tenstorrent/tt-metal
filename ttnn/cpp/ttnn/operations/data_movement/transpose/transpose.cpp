@@ -50,8 +50,11 @@ inline bool rm_wh_exceeds_l1_budget(
     const auto factory = ttnn::prim::TransposeDeviceOperation::select_program_factory(attributes, tensor_args);
     uint64_t num_cb_tiles = 0;
     if (std::holds_alternative<ttnn::prim::TransposeWHShardedRMProgramFactory>(factory)) {
-        // Input/output CBs alias the shard buffers; the ht > 8 path adds untilize + staging CBs.
-        num_cb_tiles = 2 * Wt + Ht * Wt + (Ht > 8 ? 3 * Ht : 0);
+        // Input/output CBs alias the shard buffers; the staging path adds its double-buffered staging CB (2 * Ht
+        // tiles), counted as 3 * Ht to keep the estimate on the safe side.
+        const bool staging =
+            ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(a, a.element_size()).use_out_staging;
+        num_cb_tiles = 2 * Wt + Ht * Wt + (staging ? 3 * Ht : 0);
     } else {
         num_cb_tiles = 2 * Wt + 2 * Ht + Ht * Wt;
     }

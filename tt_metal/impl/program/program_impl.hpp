@@ -355,7 +355,10 @@ public:
     std::shared_ptr<Kernel> get_kernel(KernelHandle kernel_id) const;
     ProgramConfig& get_program_config(uint32_t programmable_core_type_index);
     const ProgramConfig& get_program_config(uint32_t programmable_core_type_index) const;
+    // The sub-devices whose cores hold the program's kernels, or objects that fast dispatch writes to their cores.
     const std::vector<SubDeviceId>& determine_sub_device_ids(const IDevice* device);
+    // What puts the program on a sub-device, for an error message. Empty if nothing does.
+    std::string describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id);
 
     void generate_trace_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache);
     std::unordered_map<uint64_t, ProgramCommandSequence>& get_trace_cached_program_command_sequences() noexcept;
@@ -779,6 +782,22 @@ public:
     // Returns nullptr if name is not registered (caller validates).
     const distributed::MeshDevice* get_global_semaphore_parameter_device(const std::string& name) const;
     std::vector<std::string> get_registered_global_semaphore_parameter_names() const;
+    // Metal 2.0: MeshSocketParameters, with the mesh and the device range the program was built for (a bound
+    // MeshSocket must live on that mesh and have an endpoint core on each device of the range).
+    // A MeshSocketParameter as the Program was built for it.
+    struct RegisteredMeshSocketParameter {
+        const distributed::MeshDevice* device = nullptr;
+        distributed::MeshCoordinateRange devices;
+    };
+    // Records the MeshSocketParameter `name` with the mesh and the device range that the Program was built for.
+    // side-effect: get_mesh_socket_parameter(name) returns this record.
+    void register_mesh_socket_parameter(
+        const std::string& name,
+        const distributed::MeshDevice& device,
+        const distributed::MeshCoordinateRange& devices);
+    // Returns nullptr if name is not registered (caller validates).
+    const RegisteredMeshSocketParameter* get_mesh_socket_parameter(const std::string& name) const;
+    std::vector<std::string> get_registered_mesh_socket_parameter_names() const;
     // Footprint of the tensor most recently bound to a registered parameter. The setter ignores unregistered names;
     // the getter returns nullptr if no tensor has been bound.
     void set_bound_tensor_footprint(const std::string& name, const BoundTensorFootprint& footprint);
@@ -932,6 +951,10 @@ public:
     // (the program was moved out of it) does not apply to it, and the earlier entry is no longer the owner.
     void reset_per_device_run_arg_drops(uint64_t owner) { per_device_run_arg_drops_ = {.owner = owner}; }
 
+    // Set data format and tile metadata in `build_options` for every dataflow buffer intersecting `crs` (the
+    // compile's prep, and emulation's copy of a kernel's generated descriptors).
+    void set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
+
 private:
     HWCommandQueue* last_used_command_queue_for_testing = nullptr;
 
@@ -1018,6 +1041,7 @@ private:
         std::unordered_map<std::string, RegisteredTensorParameter> tensor_parameter_layouts;
         std::unordered_map<std::string, RegisteredSRAMArenaParameter> sram_arena_parameters;
         std::unordered_map<std::string, const distributed::MeshDevice*> global_semaphore_parameters;
+        std::unordered_map<std::string, RegisteredMeshSocketParameter> mesh_socket_parameters;
 
         std::vector<DFBStorageBinding> dfb_storage_bindings;
     };
@@ -1098,9 +1122,6 @@ private:
     // Set data format and tile metadata in `build_options` for every circular buffer
     // intersecting `crs`.
     void set_cb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
-
-    // Same as `set_cb_data_fmt_and_tile`, but for dataflow buffers.
-    void set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
 
     void update_kernel_groups(uint32_t programmable_core_type_index);
 
