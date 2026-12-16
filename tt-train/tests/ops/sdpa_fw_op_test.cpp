@@ -40,6 +40,7 @@
 #include "metal/ops/sdpa_fw/device/sdpa_fw_config.hpp"
 #include "metal/ops/sdpa_fw/device/sdpa_fw_device_operation_types.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
+#include "test_utils/mesh_utils.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
@@ -4187,29 +4188,14 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitNoProgramCache) {
 
 // Two chips: the op runs as one mesh workload, so each chip gets the program, its own copy of the DRAM
 // scratch (one mesh buffer) and its own semaphores, and the batch is sharded across the chips so each one cuts
-// and merges its own rows. Skipped on a single chip; the nightly multi-chip legs run it.
-class SDPAForwardTwoChipTest : public ::testing::Test {
+// and merges its own rows. Named Mesh1x2 so the QuietBox 2 job runs it; skipped on a single chip.
+class Mesh1x2SDPAForwardTest : public ttml::test_utils::Mesh1x2Fixture {
 protected:
-    void SetUp() override {
-        if (tt::tt_metal::GetNumAvailableDevices() < 2U) {
-            GTEST_SKIP() << "needs two chips";
-        }
-        ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 2));
-        ttml::autograd::ctx().set_seed(42);
-        m_opened = true;
+    Mesh1x2SDPAForwardTest() : Mesh1x2Fixture(/*seed=*/42) {
     }
-
-    void TearDown() override {
-        if (m_opened) {
-            ttml::autograd::ctx().close_device();
-        }
-    }
-
-private:
-    bool m_opened = false;
 };
 
-TEST_F(SDPAForwardTwoChipTest, SDPAForwardTest_ChunkKnobs_SplitOnTwoChips) {
+TEST_F(Mesh1x2SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitOnTwoChips) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
