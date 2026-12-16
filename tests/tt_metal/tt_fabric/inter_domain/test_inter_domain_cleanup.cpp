@@ -113,6 +113,13 @@ public:
     bool single_process = true;
     std::shared_future<void> finish;
 
+    // A test that ends with sender work still enqueued (a fatal failure or an exception before close) ends the
+    // process here: releasing the mesh device would block on that work.
+    ~Domain() { exit_if_work_is_stuck(); }
+    Domain() = default;
+    Domain(Domain&&) = default;
+    Domain& operator=(Domain&&) = default;
+
     bool is_failed() const { return id == failed; }
 
     // Include the test name because rendezvous files persist across tests in the same run.
@@ -218,11 +225,16 @@ public:
     }
 
     // Closing a mesh can block on outstanding work, so a stuck queue requires process termination.
-    void close() {
+    void exit_if_work_is_stuck() const {
         if (finish.valid() && finish.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             log_error(tt::LogTest, "domain {}: enqueued work never finished; exiting without closing the device", id);
+            std::fflush(nullptr);
             std::_Exit(1);
         }
+    }
+
+    void close() {
+        exit_if_work_is_stuck();
         if (mesh) {
             mesh->close();
             mesh.reset();
@@ -388,8 +400,10 @@ public:
     // Waits for the sender work enqueued so far; throws when it does not finish within kFinishDeadline.
     void wait_for_senders() const {
         if (finish.valid() && !finished_within(kFinishDeadline)) {
-            throw std::runtime_error(fmt::format(
-                "domain {}: enqueued sender work did not finish within {} s", id, kFinishDeadline.count()));
+            const auto error =
+                fmt::format("domain {}: enqueued sender work did not finish within {} s", id, kFinishDeadline.count());
+            log_error(tt::LogTest, "{}", error);  // the process exits before the exception is reported
+            throw std::runtime_error(error);
         }
     }
 
