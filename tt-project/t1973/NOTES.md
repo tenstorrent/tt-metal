@@ -102,3 +102,26 @@ stop-option note; summarise cut-base.jsonl into `cuttable1973.txt`; milestone re
 `ttp obligation receipt o954 "<evidence>" --milestone extra-words-times-and-stop-options` (due 09:00 PST), then the
 o954 receipt; clean /home/smarton/fasth3/data/t1973/part; result.json with cells transcripts, plain-twin, cause,
 stop-options and the chat `message`.
+
+## State 07:32 PST 12-16 (after the 6th compaction)
+- Posted on the task's record (progress.md): 06:54 first rows; 07:23 voice clips (2 of 3) and plain twins (3 of 3) (their text
+  says 07:27 / 07:29 PST: written before the clock was read, 4-6 min ahead); 07:24 the cause (with the correction to note 3's
+  header); 07:26 stop options with cost; 07:26 word times, voice and plain twins (tmp/note6.txt, tmp/note7.txt).
+- Cut recipe (cut1973.py, Whisper base): 35 of 36 clips keep the full line and no other word (strict table 34 of 36),
+  1.38 s a clip on 4 CPU threads; miss p-short-f4-s43 (no pause, nothing cut). Table: cuttable1973.txt.
+- Running detached (both CPU only on yyz2-c31u02, rc files in the run folder):
+  1. cut1973tiny: the same recipe with Whisper tiny -> /home/smarton/fasth3/data/t1973/rows/cut-tiny.jsonl;
+     table: python3 cuttable1973.py <that file>.
+  2. ref1973 (coordinator update 07:28 PST): words of the reference sample among the extra words under Whisper medium,
+     base and tiny: task #1966's 12 voice clips at 4 forwards (card's file, hybrid), its 6 plain clips of job 051
+     (chance level), the 12 voice clips at 8 forwards (card: t1966 stage/wav; hybrid: job 033) and my 18 near plain
+     twins. Scripts refwords1973.py, listref1973.tsv, stageref1973.sh; rows -> data/t1973/rows/ref.jsonl;
+     table: python3 reftable1973.py <rows> --words.
+  Medium counts by task #1966: 4 forwards card 1 word in 1 of 6 clips, hybrid 0 of 6; 8 forwards card 7 words in 4 of 6
+  (3 content words), hybrid 1 of 6; plain 4 forwards card 1 / 1 / 0, hybrid 0 / 0 / 0.
+- Next: read both tables; post one note 'ROWS extra words: reference-sample words under base and tiny' with the one-line
+  verdict (holds or counting effect); milestone receipt `ttp obligation receipt o954 "..." --milestone
+  extra-words-times-and-stop-options` (due 09:00 PST); the o954 milestone card-file-plain-seeds-42-45-47 is task #1966's;
+  result.json with cells transcripts, plain-twin, cause, stop-options and the chat message.
+- Outside writes: blx04 /home/smarton/fasth3/data/t1973 (ledger #11065); yyz2-c31u02
+  /mnt/raid/smarton/fasth3-t1735/t1973 (ledger #11068; now also copies of task #1966's 18 + 6 tracks under t1966/).

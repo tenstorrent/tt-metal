@@ -1,0 +1,20 @@
+ROWS extra words, word times (voice), task #1973: the 18 hybrid voice clips, 85 extra words. Whisper medium's read; each extra word with its start in seconds. Where the line's start reads 0.0, Whisper stretched the line's first word over sound it could not write: for the line's span trust the pause-based times in notes 2 and 3. 'No extra word written' does not mean silence: see those notes. Full transcripts with the line's words too: /home/smarton/fasth3/tt-metal/tt-project/t1973/WORDS-times.txt (project host).
+
+long f4 s43: line 0.0-5.3; no extra word written
+long f4 s44: line 0.0-5.8; no extra word written
+long f4 s46: line 0.0-5.4; after: thank 6.3 you 6.4 very 6.7 much 6.9 for 7.5 your 7.7 time 8.6 (ends 8.9)
+long f8 s43: line 0.0-5.2; after: aslare 5.9 chams 6.3 tadaq 6.7 yahad 7.1 islam 7.5 with 8.0 kliss 8.2 hiskrav 8.6 wawr 9.2 (ends 9.7)
+long f8 s44: line 0.0-6.1; after: yen 7.3 la 7.4 drives 7.6 of 8.2 tr 8.5 s 8.5 than 9.1 (ends 9.3)
+long f8 s46: line 0.0-5.4; after: there 6.3 quem 6.3 vi 6.7 tat 6.9 wai 7.4 raum 7.8 faag 8.2 lep 8.8 wan 9.1 siu 9.4 (ends 9.8)
+long-nosound f8 s43: line 0.0-5.2; after: authorics 5.9 trouble 6.5 with 6.8 yihardistan 7.1 with 8.0 kreuztheskrab 8.2 w 9.3 w 9.3 (ends 9.7)
+long-nosound f8 s44: line 0.0-6.0; after: elie 7.0 wuthagraves 7.3 of 8.2 triktsan 8.5 (ends 9.3)
+long-nosound f8 s46: line 0.0-5.2; after: fast 5.9 tracks 6.1 of 6.5 tide 7.0 y 7.4 buying 7.7 fagremat 8.5 worse 9.0 (ends 9.4)
+short f4 s43: line 5.1-9.5; before: this 0.0 the 1.3 kaperbeim 1.4 is 2.1 finally 2.2 ready 2.6 to 2.9 arslauspaus 3.3 (ends 4.3)
+short f4 s44: line 3.5-9.6; no extra word written
+short f4 s46: line 0.0-9.6; no extra word written
+short f8 s43: line 5.0-9.5; before: thus 0.0 the 1.4 kaverlaar 1.4 was 2.0 far 2.1 dreight 2.6 (ends 3.7)
+short f8 s44: line 4.4-9.6; before: why 1.1 i 2.0 bathe 2.4 on 2.7 tracts 2.9 (ends 4.4)
+short f8 s46: line 0.0-9.6; no extra word written
+short-sound f8 s43: line 5.2-9.5; before: anne 1.2 is 2.0 called 2.2 rivereid 2.5 to 3.1 ask 3.3 mals 3.6 task 4.0 (ends 4.4)
+short-sound f8 s44: line 0.0-6.0; after: jeroel 7.3 drives 7.6 a 8.1 train 8.4 fan 8.9 (ends 9.3)
+short-sound f8 s46: line 0.0-9.6; no extra word written

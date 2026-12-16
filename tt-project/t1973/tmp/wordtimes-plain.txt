@@ -1,0 +1,18 @@
+long f4 s42: line 0.0-4.8; after: im 5.9 chaj 6.0 barristanar 6.4 setkug 7.1 do 7.9 my 8.0 ladle 8.2 to 8.6 dininghir 8.7 (ends 9.1)
+long f4 s43: line 0.0-5.0; after: did 5.9 david 6.0 tom 6.3 searching 6.6 lines 7.1 (ends 7.6)
+long f4 s44: line 0.0-6.0; after: reclaid 6.8 m 7.2 frappem 7.7 leifsdouter 7.9 (ends 8.7)
+long f4 s45: line 0.0-4.9; after: the 6.1 related 6.1 smart 6.4 house 6.7 to 7.0 feren 7.1 laguz 7.5 roe 7.7 is 8.0 now 8.3 open 8.4 (ends 8.7)
+long f4 s46: line 0.0-4.5; after: a 5.4 clamor 5.4 image 5.9 here 6.2 at 6.3 sattvik 6.5 and 7.0 on 7.3 rhein 7.5 rhein 7.8 wenkraalschrand 8.1 (ends 8.8)
+long f4 s47: line 0.8-5.2; after: in 6.1 fageting 6.2 were 6.7 done 6.9 transforming 7.0 it 7.5 (ends 7.8)
+long f8 s42: line 0.8-4.9; after: and 6.0 shalaj 6.1 dardis 6.4 than 6.8 arsakrid 6.9 you 7.9 might 8.0 hon 8.2 want 8.4 to 8.6 dinner 8.7 here 8.8 (ends 9.1)
+long f8 s43: line 0.0-4.6; after: as 5.5 quicked 5.5 dives 5.9 toms 6.3 mornings 7.2 (ends 7.5)
+long f8 s44: line 0.0-5.9; after: the 6.8 klie 6.9 cham 7.1 fra 7.5 pim 7.7 leistend 7.9 (ends 8.5)
+long f8 s45: line 0.0-4.9; after: their 6.0 legs 6.1 march 6.5 less 6.8 different 7.0 on 7.3 this 7.6 robe 7.7 and 8.1 tetraprene 8.3 moment 8.9 (ends 9.2)
+long f8 s46: line 0.0-4.5; after: the 5.4 clamor 5.5 meant 5.9 here 6.2 at 6.3 some 6.5 vague 6.7 and 7.0 on 7.3 rhine 7.5 rhingham 7.8 cautions 8.3 (ends 8.7)
+long f8 s47: line 0.0-5.2; after: intacting 6.2 redundance 6.7 (ends 7.2)
+short f4 s42: line 4.0-9.7; no extra word written
+short f4 s43: line 0.0-5.5; after: latte 6.1 turin 6.4 special 6.7 ladies 7.2 time 7.6 without 8.0 peers 8.3 to 8.6 shop 8.8 hoarding 9.0 (ends 9.4)
+short f4 s44: line 5.0-9.5; before: the 0.0 quick 1.7 delivery 2.0 arrives 2.6 on 3.3 tuesday 3.6 (ends 4.1)
+short f4 s45: line 4.8-9.6; before: the 0.0 quick 1.3 delivery 1.6 arrives 2.3 on 3.0 tuesday 3.3 morning 3.7 (ends 4.5)
+short f4 s46: line 0.0-4.5; no extra word written
+short f4 s47: line 4.0-9.6; no extra word written
