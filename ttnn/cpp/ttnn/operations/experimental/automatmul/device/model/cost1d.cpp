@@ -1431,10 +1431,24 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
 // default on
 bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
 // PRV-10 (DESIGN §2.42): ILCF2's third read bound from the measured door (noc::door_read_floor) instead of the
-// unloaded slot loop at DOOR_LAT 162. Off by default until PRV-1's closed form lands (one of its 3 pick moves measured
-// slower, 285764): 162 is held only until then, never for fit.
-// Debug hook 1D_ILDOOR (_debug.py): "1" prices the measured door floor; default "0" (the slot loop at 162)
-bool il_door_measured() { return debug::get_or("1D_ILDOOR", "0") == "1"; }
+// unloaded slot loop at DOOR_LAT 162. PRVA (DESIGN §2.44): held behind this hook, on only together with the latest row's
+// block landing in DBK (a)'s chains (1D_ILLATE=1), never alone (alone it moves picks toward deeper blocks, measured slower:
+// Galaxy q27_inproj_p128 2 / 32, 285764).
+// Held (PRVA landing rule, §2.44: the il set's rms grows 0.001 / 0.002 and the Galaxy move is unmeasured; the deep
+// il-bound loss of §4 PRV-1 is not priced). Debug hook 1D_ILDOOR (_debug.py): "1" prices the measured door (with
+// 1D_ILLATE=1); default off (the 162 loop)
+bool il_door_measured() { return debug::get_or("1D_ILDOOR", "") == "1"; }
+// PRVA (DESIGN §2.44): DBK (a)'s in1 block, from in0 block k's delivery to in1 block k + 1 landed on the latest row, is
+// the later of one unloaded reader block (T1) and the busiest door's block: in order 0 every row issues block k + 1 only
+// after in0 block k (edge (a)), so the rows' requests of a block reach the door together; the door serves them first in,
+// first out in the order its route tree merges them (§2.30, §2.33 round 18), and the row whose requests merge last
+// lands when the door has served its whole block: IL_ISS0 + IL_RT + Rb / nb (Rb: ILCF2's read bound, the busiest door's
+// or link's work; nb blocks). That row's landing, its compute and the in0 credit, multicast and flag of block
+// k + 1 + nslot0 form the slot loop of nslot0 + 1 blocks (and the fill and the drain) priced in IL0's closed form; the
+// slot count nslot0 is a parameter there. Derived: no new constant (IL_ISS0, IL_RT and Rb exist).
+// Held with 1D_ILDOOR (§2.44). Debug hook 1D_ILLATE (_debug.py): "1" takes the latest row's landing; default off (T1,
+// the unloaded reader block)
+bool il_late_enabled() { return debug::get_or("1D_ILLATE", "") == "1"; }
 thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
 
 // one request stream on a link into a door: its length and each reader's last request index
@@ -2383,7 +2397,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // door_lat = IL_RT - 29 HOP - DELIVER = 162: FITTED in effect. PRV-10 (DESIGN §2.42): 285773 measured DOOR_LAT
         // = 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows, so the unloaded
         // loop is no bound; 162 stands in for a door's slots held longer while its responses wait on a shared link
-        // (§4 PRV-1) and is held only until that closed form lands. 1D_ILDOOR=1: the measured door floor instead.
+        // (§4 PRV-1). PRVA (§2.44): the measured door floor is held behind 1D_ILDOOR=1 (with 1D_ILLATE=1).
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
@@ -2432,9 +2446,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             }
             chain = double(nb) * (IL_ISS0 + double(ibw) * row + IL_RT);
         }
-        // DBK (a): T1 = one reader block, only where a reader reads a cross bank on NoC1 and the order is 0 or 1
+        // DBK (a): T1 = one reader block, only where a reader reads a cross bank on NoC1 and the order is 0 or 1. PRVA:
+        // the latest row's block lands no earlier than the busiest door's whole block after the first issue and round
+        // trip (the door serves the block's requests in merge order; that row's are last)
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
-            il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;
+            const double t1 = IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT;
+            il_T1 = (il_late_enabled() ? std::max(t1, IL_ISS0 + IL_RT + Rb / double(nb)) : t1) / fk;
         }
         // DBK round 19: the barrier tail per block boundary (the laggards' share of the block's read, less the chain
         // the next block pays anyway). In the lower bound (lb_at: a bound for every clock <= f) the chain is taken at

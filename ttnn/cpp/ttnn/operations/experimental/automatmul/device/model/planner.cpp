@@ -124,7 +124,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
-            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
+            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
                                                 {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
             if (!b) {
                 return std::nullopt;
@@ -139,7 +139,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.chunks = {b->second};
             return q;
         }
-        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
+        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
                                     {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
         std::optional<PlanC> p;
         if (r) {

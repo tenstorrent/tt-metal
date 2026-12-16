@@ -42,7 +42,7 @@ tags to list a file's fitted or unsourced terms. Every `debug::get_or` site name
 | `model/noc.cpp/.hpp` | NoC/DRAM mechanisms: latencies, door read / write (DOOR_RD, WR_DOOR_*), rr_shares, head-of-line, max-min | §1.1-1.4, §2.18 (N1-N16), §2.25, §2.29, §2.30, §2.33 r16 |
 | `model/cost_bands*.cpp`, `cost_bands_internal.hpp` | BANDS: channel rates, multicast sets, the closed chains (BANDS_SIM=1: the recurrences), tails | §2.3, §2.18, §2.25, §2.38, §2.39 |
 | `model/plan_bands.cpp/.hpp` | BANDS candidates, bound order, ties (vpref, wr_tie, l1b_tie) | §2.0, §2.3 |
-| `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking | §2.4, §2.18, §2.32, §2.37 |
+| `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking; in1_paths (held: 2D_RESP, 2D_QPATH) | §2.4, §2.18, §2.32, §2.37, §2.45 |
 | `model/cost1d.cpp/.hpp`, `cost1d_kresp.cpp` | 1D: strip closed form (P8), the il read (ILCF2 + IL0 + edge (a) + barrier tail), writer | §2.5, §2.30, §2.33 (r13-r19), §2.39 |
 | `model/il_req.hpp` | request-level il read (A / B only); IL_RT, IL_ISS0, HOP, DELIVER | §2.33 r9-r11, §4 IBW-1 |
 | `model/cost_rows.cpp` | ROWS | §2.6 |
@@ -8523,6 +8523,298 @@ landed and 1D_ILDOOR stays off. This records why, and what the data says the mis
   and nwt 2/6 amm before 2/15). The device check: zone stamps of each row's block landings and in0 arrivals in
   q27_inproj_p128 2/20 vs 2/32 on one Galaxy chip (where the doors idle between blocks), and the same on QB2 4/8.
 
+**PRVA (2026-12-16, branch `tcheda/automatmul-prva`): the latest row's landing in DBK (a)'s chains; ILDOOR with it.**
+Tools: `qwen38-mm-bw/fp_model/prva/` (`device/`: the zone patch and job scripts; the offline harness is prv2's with
+`dbg3_patch.py`, which also prints IL0's closed-form terms, and `ilan3.py`, which reprices every measured il record plus
+the seven §2.44 configs at their stamped clocks). **Status (PRVA close, 2026-12-16): held behind
+`1D_ILDOOR=1` + `1D_ILLATE=1` (default off) by the landing rule below; the code and the evidence stay.**
+- **The structure of order 0 (in0r_il.cpp / mm2d_in1_sender_writer.cpp, per core).**
+  - RISCV_0 issues in1 block k (posting il_go(k)) only after it has pushed block k - 1. That push follows its own NoC0
+    barrier of k - 1 and the NoC1 RISC's count, and the count follows in0 block k - 1's arrival: this is edge (a).
+  - The NoC1 RISC credits in0 block k at the start of its iteration k. Iteration k - 1 ended only after il_go(k - 1),
+    so the credit for k also waits for the core's NoC0 barrier of k - 2.
+  - Three loops therefore carry a row's block landing Λ, i.e. the time from in0 block k's arrival to that row's in1
+    block k + 1 having landed:
+    1. the in0 slot loop of nslot0 + 1 blocks: Λ, compute, then the credit, multicast and flag of block
+       k + 1 + nslot0. DBK (a) priced this loop with Λ = T1, one unloaded reader block;
+    2. the il_go loop of 3 blocks: Λ, then the credit, multicast and flag. Note: it does not depend on nslot0, so a
+       deeper in0 ring alone leaves it in place (sent to krn);
+    3. the fill and the drain.
+- **The mechanism priced.** In order 0 every row issues block k + 1 right after in0 block k, so a block's requests
+  reach the door together. The door serves them first in, first out, in the order its route tree merges them (§2.30,
+  §2.33 round 18), and the row whose requests merge last lands only when the door has served its whole block. Hence
+  Λ = max(T1, IL_ISS0 + IL_RT + Rb / nb), where Rb is ILCF2's read bound (the busiest door's or link's work) and nb the
+  number of blocks.
+  - It enters every use of il_T1 in IL0's closed form: the slot loop over (nslot0 + 1) blocks (nslot0 stays a
+    parameter, so the price follows the planned nslot0 3 -> 4-5), block 0's in1, each block's in1 delivery
+    S1(j) = S0(j - 1) + Λ, and the drain.
+  - No new constant: IL_ISS0, IL_RT and Rb already exist.
+  - Debug hooks `1D_ILLATE=1` (Λ) and `1D_ILDOOR=1` (the measured door); both on together, never ILDOOR alone.
+    They were default on in fad0c8f3fc6..249c1d79abc and are held since (below).
+- **Offline (stamped clocks, us; old = the default before this change, new = ILDOOR + the latest row's landing, DBK-1's
+  tail kept):**
+
+  | config | measured | old | ILDOOR alone | new |
+  |---|---|---|---|---|
+  | QB2 q27_inproj_p128 4/8 (285852) | 53.03 | 47.43 | 46.85 | 47.05 |
+  | QB2 3/20 | 48.74 | 48.09 | 45.18 | 46.53 |
+  | QB2 2/32 | 49.66 | 48.04 | 45.31 | 47.44 |
+  | Galaxy 2/20 (285764) | 54.71 | 53.72 | 51.74 | 52.91 |
+  | Galaxy 2/32 | 55.11 | 53.66 | 50.91 | 53.23 |
+  | nwt il M128 2/15 tt (285806, at 1.35 GHz) | 52.16 | 42.78 | 42.78 | 42.78 |
+  | nwt 2/6 amm | 46.91 | 42.35 | 42.35 | 42.35 |
+
+  - At the stamped clocks all three required orders hold with the new price: QB2 3/20 < 4/8, Galaxy 2/20 < 2/32,
+    nwt 2/6 < 2/15. The old price had the first two wrong.
+  - At the planner's solved clocks (us, old -> new):
+    - QB2: 4/8 48.27 -> 47.94, 3/20 48.87 -> 47.34 (now ordered), 2/32 48.80 -> 48.22, 3/16 48.73 -> 47.25.
+    - Galaxy: 2/20 53.83 -> 53.21, 2/32 54.06 -> 53.73 (ordered both before and after), 3/16 54.13 -> 53.01.
+    - nwt: 2/15 tt 45.74 -> 43.52, 2/6 amm 46.12 -> 46.06. **Still misordered.** 2/15 is priced by ILCF2's door bound;
+      its miss is the open il-bound one below, which this change does not touch.
+  - Accuracy on the 547-config set (stamped / solved clock, mean / rms log error):
+    - overall -0.010 / 0.067 and +0.002 / 0.057 before; -0.011 / 0.067 and +0.001 / 0.057 after;
+    - il (83 configs): +0.024 / 0.108 and +0.035 / 0.100 before; +0.020 / 0.109 and +0.031 / 0.102 after;
+    - il, ILNOC1 on only, plus the seven configs above: +0.006 / 0.105 (47) and -0.083 / 0.100 (7) after, against
+      +0.011 / 0.103 and -0.072 / 0.096 before.
+    So accuracy is neutral; what changes is the order.
+- **Picks (harness against dfb504d7acc).**
+  - 332 cases: 3 picks change; 5 prices change with the same pick (at most 11 %).
+    - The 5 price moves are all ILDOOR's lower door floor at the planner's solved clocks. t5120_m128 2/10:
+      Galaxy 92.26 -> 81.86 us (measured 87.31 at 0.867 GHz), QB2 66.44 -> 60.99 (measured 73.94). il_q27 m128 and m32
+      move by 1.5-2.1 %.
+    - Galaxy il_head: 27/1 1x3 pad -> 18/1 1x2. Measured in 285764 on the a09u14 chip 0: 721.5 vs 725.6 us, tt 876.6,
+      so it passes.
+    - q27_inproj_p128: QB2 4/8 1x2 -> 3/16 1x3 pad, and Galaxy 2/20 1x2 -> 3/16 1x3 pad. Neither is measured; both
+      are arms in 286027 / 286026.
+  - Per-die sets: the same q27_inproj_p128 move on QB2 d1-d3, nothing else.
+  - Planning time: median 5.7 ms, max 80.4 ms.
+- **What it does not explain (open, needs the stamps).**
+  - The remaining 3-11 % on q27_inproj_p128.
+  - The il-bound deep configs, whose price is ILCF2's door bound: nwt 2/15 -18 %, il_q27 m128 qb2 2/16 -20 %,
+    t5120 qb2 2/10 -18 %.
+  - In 273902's zones (il_q27 m128 2/16) the slowest row's block lands 2-3 door blocks after its issue (9-13 us
+    against Λ = 4.9 us), at about the time the fast rows finish block k + 1. The merge shares starve it while faster
+    rows have work, and the stalls come through the il_go edge: I0_MCAST(k) starts about BAR_max(k - 2) + 1.15 us.
+  - The multicast itself runs about 11 % over mz at both depths, an in0 term that is not yet priced.
+  - DBK-1's fitted tail is not replaced: without it il_head over-shoots (18/16 -30 %).
+- **Device check (planned, submitted).**
+  - Zones from `device/prva_zones.py`, applied in the container tree only: I1_RSV / I1_GO / I1_BAR / I1_DONE,
+    X_RSV / X_GO / X_VAL / X_BAR, plus the existing I0_* and C_WAIT / C_PACK.
+  - Configs: q27_inproj_p128 4/8, 3/20, 2/32 and 3/16 on QB2 d0; 2/20, 2/32 and 3/16 on the Galaxy chip.
+  - Arms are timed, zoned, timed, then a reverse timed pass.
+  - Landing rule: each new pick measures at or below the old one (QB2 4/8, Galaxy 2/20) within noise, and below tt.
+- **QB2 result (exabox 286027, qb2-120-p03t06 die 0, tree dfb504d7acc; reset first, completed, reset on exit rc=0).**
+  - Timed means (sustained us; arms a / b / c, the c pass run in reverse order):
+    - 4/8 1x2, the old pick: 53.07 / 53.04 / 53.04;
+    - 3/20 1x3: 48.75 / 48.75 / 48.75;
+    - 2/32 1x2: 49.67 / 49.67 / 49.67;
+    - 3/16 1x3 pad, the new pick: 48.67 / 48.67 / 48.67.
+  - The new pick is 0.918 of the old one and the fastest of the four; tt is 62.92 (274008). **The QB2 move passes.**
+  - Zones (`device/prva_an.py`; profiled runs, cycles):
+    - **Λ checks out.** From the latest row's push of block k - 1 (I1_DONE end, which follows in0 block k - 1's
+      arrival) to its own NoC0 barrier of block k (BAR_max) is 2865 cycles at 4/8, 6629 at 3/20, 10819 at 2/32 and
+      5305 at 3/16. The priced Λ = IL_ISS0 + IL_RT + Rb / nb is 2890 / 6408 / 9926 / 5235, within -1..+9 %.
+    - **The il_go edge does not bind here.** I0_MCAST_start(k) is 2-11 k cycles after BAR_max(k - 2) on every block,
+      and the in0 slot does not bind either. The per-row lag is small: 0.2 k cycles at 4/8, 2.5 k at 2/32.
+    - **The rest of the loss is the in0 sender's own loop.** Its period is about 3.35 k cycles at 4/8 (priced
+      cl1 2714), 7.0 k at 3/20 (6401) and 11.0 k at 2/32 (10231).
+      - The multicast (I0_MCAST) takes 1.85 k / 4.1 k / 6.3 k cycles against mz 1520 / 3575 / 5773 (+22 / +15 / +9 %).
+      - The gap between multicasts (the next block's page reads) is 1.5 k / 2.92 k / 4.36 k against iss0 1194 / 2826 /
+        4458: the deep blocks are right, and 4/8 is about 300 cycles over per block.
+      - The multicast runs over mz on every shape measured so far, il_q27 m128 included (+11 %).
+      - This is an in0 multicast mechanism (open, §4 PRV-1). Candidate: NoC1 links shared with ILNOC1's cross-read
+        responses during the multicast. It is not the latest row's landing.
+- **The il-bound deep misses in the current kernel (QB2 286151, qb2-120-p03t06 die 0, tree dfb504d7acc, forced 1D
+  blind / corner, AMM_CKC=1; reset first rc=0, end reset served, completed; `device/prva_z2.sh`, `cases_prva2.json`,
+  analysis `device/an_286151.txt`).** Timed (sustained us, a / b / c): nwt_m128 2/15 1x2 tt 52.13 / 52.12 / 52.12
+  (285806: 52.16); 2/15 amm 50.14 / 50.12 / 50.13; 2/6 amm 46.94 / 46.93 / 46.93; t5120_m128 2/10 74.62 / 74.57 / 74.61;
+  il_q27_inproj_m128 2/16 60.58 / 60.56 / 60.61 (the acc set's 64.34 is an older tree). Zones (cycles):
+  - **t5120 2/10: the il_go loop binds, on the slowest row's landing.** Every other multicast starts 0.9-1.2 k after
+    BAR_max(k - 2) (blocks 4, 6, 10, 12, 14), the rest right after the previous multicast and its page reads. The
+    slowest row (physical y 3 / 4) lands its block 10.6-16.4 k cycles after its issue (in0 block k - 1's arrival)
+    against Λ = IL_ISS0 + IL_RT + Rb / nb = 5.2 k: 2.3-3.5 door blocks (D = Rb / nb = 4.6 k). The median row lands one
+    block per ~5.5 k. So the period is the 3-block il_go loop (mz + fl0 + Λ_slow + ~1 k) / 3, with Λ_slow the share-
+    starved landing, not the FIFO one. This is the mechanism (b) asks for; it is not priced (below).
+  - **nwt 2/15 tt: the tt in0 sender's loop binds, not the door.** In0 arrivals (X_VAL ends) come every 10.6-10.9 k
+    against the priced in0 loop (cl1) 6.70 k and D = 7.83 k; each arrival is 5.9-6.5 k after the previous block's last
+    pack. 2/15 with amm in0 runs 2.0 us faster (50.13). So (a)'s -18 % is mostly an in0-side miss of the tt sender
+    with DRAM activations (no I0 zones on that path), on top of the il read.
+  - **il_q27 m128 2/16:** page-read gaps 2.6 k (iss0 2.28 k), multicast 3.3-3.7 k (mz 3.12 k), and two stalls of
+    5.4-5.9 k (blocks 4 and 8) while the slowest row (y 2) runs 2.6 k behind the median; the same pattern as 273902.
+  - **nwt 2/6 amm:** multicast 1.42-1.54 k (mz 1.38 k), page-read gaps 1.6-1.9 k (iss0 0.92 k, DRAM in0), stalls
+    of 3.4-3.8 k at blocks 4 and 10.
+- **(a) at the solved clock.** The planner solves nwt 2/15 at 1.208 GHz and 2/6 at 1.203 (the device ran ~1.35: the
+  stamps and 286151's spans). At ~1.2 GHz 2/6 turns in0-bound (c0C 40.6 us > ilC 37.6) while 2/15 stays il-bound on
+  the door channel (fixed in ns), so the pair flips (43.52 vs 46.06); at 1.35 it is ordered (42.78 vs 42.35). Two
+  separate misses: the clock solve for this shape (-11 %), and 2/15's loop above. Neither is ILDOOR's: at 1088 B the
+  channel (23.2 cycles per read) binds over the door floor in both.
+- **An offline check of share starvation** (`prva/sim/door.py`, analysis only: one busiest door, 6 rows of equal work
+  with geometric merge weights 1/2 or 1/3, order 0's loops). It gives +0.9-1.4 k a block for nwt 2/15, +0.3-0.8 k for
+  il_q27 m128 2/16, ~0.1 k for t5120 2/10 against the measured 2.1 / 1.75 / 1.15 k: the direction, not the size. The
+  missing size sits in the per-door merge orders (rows split by the side of x 9, two door columns) the sim leaves out.
+- **The multicast over mz (task 3, candidate checked, not priced).** In 286027 the first multicast (no reads under it)
+  runs at or below mz (1429 / 3322 / 5436 / 2961 against mz 1520 / 3575 / 5773 / 2894 at 4/8, 3/20, 2/32, 3/16); every
+  later one runs 390 / 800 / 1180 / 460 cycles over that first one. Under it the cross reads of the same block return
+  on NoC1 (issued 0.4-0.9 k before X_VAL, barrier immediate at arrival). il_load's NoC1 response loads per block
+  (`lk1_patch.py`): the busiest NoC1 x link carries 28 / 55 / 56 / 44 packets (10 flits) a block, its row sum 84 /
+  210 / 328 / 168. One link's flits (280 / 550 / 560 / 440) give the excess at 4/8, 3/20, 3/16 to 0.7-1.05x but 2/32 at
+  0.48x; the row sum over-counts by 2-4x with a ratio that falls with depth. So the shared-link mechanism has the right
+  size but neither form fits all four; the multicast tree's NoC1 links and the responses' timing inside the window
+  are needed before it can be priced. Open (§4 PRV-1).
+- **Landing (rule: every pick move measured <= old and <= tt, and il accuracy not worse).** Against 1ab15d57b4d,
+  default on: 332 cases 3 picks move (QB2 q27_inproj_p128 4/8 -> 3/16 1x3 pad, measured 0.918, passes; Galaxy il_head
+  27/1 -> 18/1, measured 0.994, passes; Galaxy q27_inproj_p128 2/20 -> 3/16 1x3 pad, 286026 not yet run), 5 prices
+  move with the same pick; per-die d1-d3: the QB2 move only. Accuracy (547 configs, stamped / solved, mean / rms):
+  overall -0.010 / 0.067 and +0.002 / 0.057 -> -0.011 / 0.067 and +0.001 / 0.057; il (83) +0.024 / 0.108 and +0.035 /
+  0.100 -> +0.020 / 0.109 and +0.031 / 0.102. The il rms grows (0.001 / 0.002) and one move is unmeasured, so the rule
+  holds them: `1D_ILDOOR` and `1D_ILLATE` are default off (249c1d79abc + this change), picks and prices equal
+  1ab15d57b4d's. Λ alone (ILDOOR off) moves no pick and no il statistic (one price by 0.2 %). To land them: 286026's
+  Galaxy move measured <= 2/20 and <= tt, and an il accuracy at least neutral, i.e. the share-starved landing priced.
+- **Galaxy result (286026, waiting on 285976).** Pending. It must show 3/16 1x3 at or below 2/20 1x2. Analyse with
+  `prva_an.py out_286026`.
+
+### 2.45 The 2D in-place read's response links and the per-path request queue (PRVB, 2026-12-16)
+
+Branch `tcheda/automatmul-prvb` (from e36c07d8155, merged dfb504d7acc). Tools: `qwen38-mm-bw/fp_model/prvb/` (the PRV
+harness; `d2_patch.py`: simple_at's 2D terms on stderr under AMM_2DDBG plus AMM_RD1SET, an override of the in1 block read;
+`fz2.sh`: one forced 2D config's terms; `implied.py` / `impan.py`: for every arm of the 72 inplace / prep pairs, the in1
+read per block that makes the stamped price equal the measured time; `lk.py` / `fluid.py`: the response-link loads and a
+max-min fluid finish time of one block's responses (offline prototypes); `pairlist.py`; `p_*.py` accuracy variants).
+**Both mechanisms are in cost2d behind debug hooks `2D_RESP=1` / `2D_QPATH=1`, default off**: they move 10 release picks
+that are not measured yet (below). Default build: picks and prices bit-identical (332 + 498 runs), planning time
+unchanged (median 5.7 ms, max 79 ms).
+
+- **PRV-2, the response side (cost2d `in1_paths`, `In1Pre::eval(..., resp)`).** Each in1 sender (untransposed: row 0,
+  NoC0; transposed: column 0, NoC1, as program_2d's n_in1s) reads one request per K row and segment from the segment
+  bank's door on its NoC (EP_NOC0 / EP_NOC1); the responses follow the dimension order (NoC0 +x then +y, NoC1 -y then -x)
+  on the die's columns (cfg.out_px, else noc::Die's default). The new bound is the busiest response link's flits per K
+  block (noc::flits per response, one flit per cycle), maxed into the in1 block read rd1 as ILCF2's link bound; no
+  constant. The grid bounds keep the read without it (smaller), so they stay bounds.
+  - What it finds. Untransposed, the busiest link is the row-11 pair (banks 0 and 4 share row 11's eastbound links):
+    2.0 x a door's bytes in place, 1.75 x prepared (ws_p512 4352 / 3808 cycles a block). Transposed (NoC1), it is the
+    x = 0 door column's northbound links, which carry banks 0-3 to every sender: 3.4 x a door in place vs 2.9 x
+    prepared (notra / dt_dn m1024 3/7/16: 7344 / 6256; bias_m1024 3/13/15: 14535 / 10710), above the lumped c1_bclk
+    cap (6770 / 11787) in place and below it prepared, so it separates the layouts the way the device does. A max-min
+    fluid of the block's responses (doors at the channel rate, links at 64 B/clk) finishes within 2 % of the busiest
+    link on every pair: the closed form is the fluid result here.
+  - The device's read (implied.py: the rd1 at which the stamped price meets the measurement; where the slot loop or
+    the read can bind). Transposed m1024 pairs, Galaxy (clock pinned at 0.80 GHz, prep arms priced +0.01): in place
+    8050-8330 a block for 3/7/16 against 7344 of link (+700..+1000), prepared 5740-6160 against 6256; 3/13/10 9900 /
+    6440 against 9690 / 7140; bias 15495 / 10833 against 14535 / 10710. So the link carries most of the in-place
+    excess (link difference 0.6-0.8 of the implied difference), and about 700-1000 cycles a block of the in-place read
+    remain unpriced (candidates: one response at a time per door (K_RESP) with 120-flit responses behind a 4-door link,
+    and the last packet's drain; not derived here).
+  - Untransposed it does not explain the gap. ws_p512 QB2 in place implies 10587 cycles a block (prepared 7107)
+    against a busiest link of 4352 / 3808 and doors of 2176: 2.4 x any link or door. QB2 bs_rm_m1024 6278 / 5497 vs
+    2176 / 1904. Galaxy untransposed pairs show no in-place loss (l8_down 0.996, q27_o 0.995, l8_qkv 0.967); QB2 ones
+    do (bs_rm 1.05, l8_down 1.025, l8_qkv 1.023, q27_o 1.018). The QB2 / Galaxy split and the factor 2.4 point at a
+    mechanism outside the response links (request side: the door columns' request FIFO with long same-door runs, or
+    the in-place writer's scattered L1-shard writes for ws / bs outputs); open (§4 PRV-2).
+  - Accuracy (547 configs, stamped / solved mean / rms): default -0.0103 / 0.0671, +0.0020 / 0.0567; 2D_RESP=1
+    -0.0091 / 0.0669, +0.0030 / 0.0566; 2D -0.0040 / 0.0620 -> -0.0013 / 0.0616; 2D in place -0.0172 / 0.0747 ->
+    -0.0121 / 0.0741 (solved +0.0019 / 0.0501 -> +0.0062 / 0.0497); the 72 pairs' log(priced ratio / measured ratio)
+    -0.0242 / 0.0558 -> -0.0180 / 0.0539. 46 samples move, all transposed in-place arms (+0.022..+0.039 on 3/13/x).
+  - Release picks with 2D_RESP=1 (7 of 332; per-die 3 of 498, the same q27_qkvg move on d1-d3): glx bias_m1024 inplace
+    3/13/15 1x4 tr -> 4/11/10 1x4 (+0.15 % priced), glx bs_cm_m1024 inplace 3/7/16 tr -> 4/6/8 1x3 (+0.33 %), glx
+    notra_m1024 inplace 3/7/16 tr -> 4/6/8 1x3 (+0.09 %), glx dt_dn_bf16_bf4 inplace 3/7/8 tr -> 3/7/16 tr (+1.45 %),
+    glx dt_up_fp32_bf16 inplace amm -> tt in0 (+2.27 %), glx sub84 inplace tr 4/16/8 -> 8/8/8 (-0.04 %; measured 131.0
+    vs 131.3 on 263925 / 272353: supporting), qb2 q27_qkvg_p2k inplace (2-chunk, +0.18 %). The transposed in-place
+    picks leave tr for untransposed configs, which the 2.4 x untransposed residual above may make slower: measure
+    before landing.
+- **PRV-3, Q_RD per request path (cost2d `in1_paths`, b.q1).** IN1_PACED's share in flight q1 = min(1, Q / requests)
+  with Q per (sender, door) path = NIU_Q 20 (il_req::NIU_Q, ttsim's 16 + 4) + (DOOR_RD 8 + REQ_VC_BUF 16 x the request
+  route's hops) / the senders reading that door (NTP 266622's 8 door reads + 16 per backed-up hop, shared by the
+  path's streams); a sender's Q is its first path to fill (the min over its doors), q1 the min over senders. No
+  constant beyond the three sourced ones. It binds only on read-ahead configurations with more requests per block than
+  Q (Q 42 on ws_p512 prepared, 48 requests): 9 samples move (ws_p512 prep +0.015..+0.026, better; q27_o_p512 glx prep
+  +0.023 and tra_m128_k4096 prep +0.006..+0.011, worse); 2D rms 0.0620 -> 0.0616, pairs 0.0558 -> 0.0590 (the prep arms
+  of two pairs get dearer). The lumped 48 -> 24 sensitivity (2D 0.0596, §2.42) is not reproduced by the derived Q: on
+  most paths Q is above 48 (several hops, few senders per door), so 24 was a refit, not this mechanism. Release picks
+  (3): glx q27_o_p512 prep 2/14/12 -> 2/14/8 (+0.63 %), glx ws_p512 prep ra 1 -> 0 (+2.36 %), qb2 tra_m128_k4096 prep
+  1x3 pad -> 1x1 (+0.50 %).
+- Both on (2D_RESP=1, 2D_QPATH=1): 10 release picks (the union), 28 prices (max 2.3 %); accuracy all -0.0089 / 0.0668
+  stamped, +0.0032 / 0.0565 solved; 2D -0.0008 / 0.0612.
+- **Device check needed to land** (one Galaxy, one QB2; forced configs, old vs new, a / b, same chip): the 7 Galaxy
+  moves above (bias_m1024, bs_cm_m1024, notra_m1024, dt_dn_bf16_bf4, dt_up_fp32_bf16 in place; q27_o_p512, ws_p512
+  prep) and on QB2 q27_qkvg_p2k inplace, tra_m128_k4096 prep; plus, to locate the untransposed residual, zone stamps of
+  the in1 sender's block barrier in ws_p512 QB2 in place vs prep. Land each hook only where its moves measure new <=
+  old within noise and <= tt.
+
+- **PRVB2 (branch `tcheda/automatmul-prvb2`, from 1ab15d57b4d; tools `qwen38-mm-bw/fp_model/prvb2/`: `device/` the job
+  scripts and analysers, `sim/` the offline simulators).** Device method: a hook changes only prices, so old = the
+  default pick and new = the pick under `AMM_DEBUG=<hook>=1`, same tree, same chip, every arm its own process (tt a,
+  old a, new a, new b, old b, tt b; AMM_CKC=1; cmp4r.py's AICLK stamp per arm; each arm's recorded plan and price
+  confirm that the plan changed). Jobs: QB2 286144 (qb2-120-p03t06, die 0) and Galaxy 286143.
+  - QB2, 2D_RESP, q27_qkvg_p2k in place (the 2-chunk plan, chunk 2 tt -> amm in0): old 250.21 / 250.25 us, new
+    250.22 / 250.22 (clocks 0.973-0.976 GHz): equal; tt 307.5 (2d g10x10 ibw8). Passes.
+  - QB2, 2D_QPATH, tra_m128_k4096 prep, 1x3 pad -> 1x1: old 22.726 / 22.726, new 22.820 / 22.819 (all at 1.350 GHz):
+    **+0.41 %, fails** (tt 28.3). Not a Q mechanism: at a fixed 1.35 GHz both builds price 1x1 below 1x3 (default
+    29090 vs 29115 cycles, QPATH 29262 vs 29313); QPATH's +170-200 cycles on both widen that 25-cycle lead to 51 and
+    flip the near-tie pick. The miss is the 1x1 vs 1x3-pad subblock cost (the device has 1x3 pad ~125 cycles faster).
+    2D_QPATH stays off.
+  - **The untransposed in-place gap is in the output writes, not the in1 read (zones, QB2 286144, ws_p512, the default
+    pick 2/6/16 1x3 for both layouts).** `device/prvb2_zones.py` (the container tree only) zones the in1 sender (I1_RSV,
+    R_ISS0 / R_ISS, R_BAR, I1_SLOT, I1_RECV, I1_MC), the receivers (R_WT) and every writer (W_WT, W_WR); `zan.py`.
+    In place and prepared run the same read and multicast: R_BAR's median is 50 cycles in every block of both, I1_MC
+    ends at 21.2-21.6k (max 23.2-23.6k) in place and 20.9-21.2k (max 23.3-23.4k) prepared, R_WT and C_WAIT1 alike. The
+    kernel spans differ by 16.4-16.8k cycles (56971 / 56282 in place, 40161 / 40525 prepared), and the gap sits after
+    the K loop: the writes run from the first packed subblock (W_WT k0 end, ~34k in place / ~30.4k prepared) to 56.7k
+    / 40.0k, i.e. 22.3k vs 9.6k cycles (W_WR per core 9.5k vs 2.9k median); compute's last block also starts ~4.4k
+    later in place (C_WAIT0 k2 max 6.9k vs 44, an in0 delay not located here). Mechanism: the output is L1
+    width-sharded on 8 cores of logical row 0 (shard [512, 256], tt's own output config for this input). With the
+    in-place weight's permuted columns (AMM_OUT_PERM_WB: computed column c = b Wb + j is output column b + 8 j, shard
+    core j) every writer's subblock scatters over 6 of the 8 shard cores, so the row-0 links carry nearly every
+    writer's pages: the busiest write link (writers on mm2d_program's NoCs: row 0 / column 0 NoC0 +x then +y, the rest
+    NoC1 -y then -x; 33 flits a 2 KB page) is 14784 flits in place vs 7392 prepared (the NoC1 westbound link out of x =
+    12 on row 2, both layouts; ejection 3696 per core and NoC in both; `sim/wlink.py`). The link carries 2.0 of the
+    measured 2.3 x and 7.4k of the 12.7k-cycle write difference; both phases sit 1.3-1.5 x above it (the same class of
+    merge loss as the reads below). The 2D price has no such term: an L1 output is priced by the writer table
+    (writer_cycles("l1"), no routes, no permutation); out_write_cycles routes DRAM outputs only. The Galaxy shows the
+    same loss in cycles (ws_p512 in place 52.4 us at 1.00 GHz = 52.4k cycles vs prep 50.0 us at 0.817 GHz = 40.9k):
+    in place the chip idles through the write phase, so under the Galaxy's 75 W cap its AICLK rises and hides the
+    loss in time. That, not a different mechanism, is the QB2 / Galaxy split of §2.45 PRV-2.
+  - **The transposed in-place residual: K_RESP with 120-flit packets, simulated, does not explain it.** `sim/psim.py`
+    is a flit-level offline simulation of one K block's in1 responses: each door serves its FIFO KR responses at a time
+    at min(1, ch_bclk / 64) flits a cycle out of one NIU; wormhole routers with the ISA's VC rules (responses in class
+    0b11, the dateline bit flipping at the wrap, the buddy bit free per hop: BlackholeA0/NoC/README.md "Virtual
+    channels"), 16-flit VC buffers, one flit per link and per input port a cycle, ejection one a cycle. On the m1024
+    3/7/16 tr cluster (Galaxy notra / bs_cm / dt_dn: implied in place 8054-8321, prepared 5736-6163; busiest link 7344 /
+    6256) KR 2 gives 8345 / 6613 and KR 1 7607 / 6517: KR 2 reproduces the in-place point (the second door column's
+    links idle 40-50 % of the first half of the block, their doors held behind the first column's VCs). Over all 29
+    transposed pairs with an implied read, though, it predicts log(in place / prep) worse than the busiest link alone
+    (rms 0.240 KR 2, 0.224 KR 1, 0.177 link) and over-prices the prepared 3/13/x arms by 25-40 % (dt_up_bf16_bf8 9097
+    vs 6854). So the candidate is not supported as the general mechanism, and no closed form is derived from it; the
+    700-1000 cycles stay open. The fixed-buddy variant (buddy chosen at injection, the K_RESP-2 form of §2.18 N14) is
+    worse still (8325 / 7462).
+  - **2D_OWL1 (c0a55d9f71f, debug hook, default off: picks and prices bit-identical, 332 + 498).** The mechanism above in
+    closed form: `cost2d::out_l1_link_cycles`, every output page from its writer (program_2d's core and NoC) to its
+    shard core (output column o = c, in place (c mod Wb) x 8 + c / Wb; shard (m / mh, o / nw) on the shard grid,
+    row-major or COL_MAJOR), routed in dimension order; the max over links and ejection ports of the flits (noc::
+    wr_flits per page) paces the output phase from the first packed subblock (the DRAM output's out_door term in
+    simple_span; the writer table keeps the per-subblock issue; the bounds leave it out, so they stay bounds). The
+    shard geometry reaches the planner as `cost2d::Io::out_sg` (packed [mh, nw] tiles, the grid width, COL_MAJOR) from
+    the call's output memory config (native_matmul plan_entry -> l1s_choice -> Planner::out_sg); a grid not anchored at
+    (0, 0) gets none. No constant. Offline (the PRVB harness, pharn passes cmp4r.py's output shards; `pharn` now forces
+    the native 2D for force=2D records, so a sharded record is priced as the 2D it measured, not GATHER): QB2
+    ws_p512 in place 33.9 -> 38.4 us (measured 41.65 at 1.344 GHz), prepared 33.9 -> 34.1 (34.0 at 1.22). 547-config
+    set (551 records after the force fix): stamped -0.011 / 0.067 -> -0.009 / 0.062, solved +0.002 / 0.057 -> +0.004 /
+    0.055; 2D -0.005 / 0.062 -> -0.001 / 0.050 (solved 0.047 -> 0.043); in place (all modes) 0.079 -> 0.073. With
+    2D_RESP as well: stamped 0.062, 2D 0.050. Release picks with 2D_OWL1=1 (7 of 332; per-die 12 of 498): glx
+    bs_cm_m256 prep ibw 8 -> 16 (+1.95 % priced), glx bs_rm_m1024 inplace and prep 3/7/16 1x4 tr -> 4/6/8 1x3 pad
+    (+1.41 %), qb2 bs_cm_m1024 prep ibw 8 -> 16 (+1.46 %), qb2 bs_cm_m256 prep 2D -> GATHER, qb2 ws_p512 inplace and prep
+    1x3 pad -> 1x2 (+13.4 % / +0.6 %). Planning time unchanged (median 5.7-5.9 ms, max 80-83 ms under 12 parallel
+    runs). Device check: Galaxy 286143 (its staged tree.tar at /data/tcheda/prvb2x/w_1ab15d57b4d/ was swapped for
+    c0a55d9f71f before the job started, NOTE file there; the hooks are default off, so the earlier groups run the same
+    code) and QB2 286188 (the OWL1 group only, scripts_prvb2o).
+  - **2D_QPATH's failed move, read further (open).** tra_m128_k4096 prep (1/3/16, 11 x 4, ra 1, 3 slots), at 1.35 GHz:
+    1x3 pad tb 2823 cycles a block, 1x1 2965 (8 blocks: 1x3 ahead by 1136 in compute), but the model has 1x3 waiting
+    on in1 (exp1 674 cycles; rd1 2832 = rd1_own: the issue of 48 requests 1710 + 1122) and a longer tail (span - C_last
+    924 vs 437), so it prices 1x1 25 cycles cheaper; the device has 1x3 pad 127 cycles faster. The implied prepared
+    read of this pair is 649 cycles a block (implied_0.json), far below rd1_own 2832: the in1 sender's own issue path
+    looks over-priced for small-pcn read-ahead blocks (the issue of block k + 1 overlaps block k's barrier under
+    AMM_IN1_EARLY), and QPATH's q1 0.875 adds to the same term. Next: zone the R_ISS / R_BAR of this config (the
+    prvb2_zones.py patch applies unchanged) and price the overlapped issue; QPATH is retried on top of it.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -10391,9 +10683,22 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   block depth (QB2 q27_inproj_p128 ibw 8 / 20 / 32: 440 / 685 / 1465 cycles; Galaxy ibw 20 / 32: 500 / 1260; nwt M128
   ibw 15: ~1.4 k, ibw 6: ~70): NTP's depth mechanism, today only in DBK-1's fitted tail (0 on all of these). Next:
   that loss in closed form, then ILDOOR with it.
+  **Update (PRVA, §2.44):** DBK (a)'s reader block is now the latest row's landing behind the busiest door's block,
+  max(T1, IL_ISS0 + IL_RT + Rb / nb), with ILDOOR; held behind 1D_ILLATE=1 + 1D_ILDOOR=1 (il rms +0.001 / +0.002,
+  Galaxy move unmeasured). 286151's zones locate the deep miss: t5120 2/10's period is the 3-block il_go loop on the
+  slowest row's share-starved landing (2.3-3.5 door blocks after its issue), nwt 2/15 tt's is the tt in0 sender's loop
+  (10.6 k vs 6.7 k priced), and the solved clock (1.2 vs 1.35 GHz) flips nwt's pair. Next: Λ_slow in closed form from
+  each busiest door's merge order (both door columns, the x 9 split) under the fast rows' run-ahead the il_go loop
+  allows (2 blocks), then the il_go loop (mz + fl0 + Λ_slow + credit) / 3 in IL0; the tt in0 sender's loop with DRAM
+  activations; and the multicast's NoC1 tree against ILNOC1's cross responses.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.
+  **Update (PRVB, §2.45):** the response links are priced behind 2D_RESP=1 (busiest link's flits; the transposed
+  NoC1 door column carries 3.4 x a door in place vs 2.9 x prepared): 2D in place stamped -0.0172 / 0.0747 -> -0.0121 /
+  0.0741, pairs rms 0.0558 -> 0.0539; held off until its 7 pick moves are measured. Left: ~700-1000 cycles a block of
+  the transposed in-place read beyond the link, and the untransposed QB2 in-place read at 2.4 x any link or door
+  (ws_p512, bs_rm), which no response-link mechanism reaches.
 - **PRV-4 (2026-12-16, §2.42; nwt 285806): matmul_block's cost, with NWT-1.** il M1024 K2880 N5760, 2D ibw 15, 1x3,
   the same plan: transposed tiles (matmul_block) 222.1 us vs the untransposed twin's 210.3 / 200.2 (+5.6..11 %), priced
   +3.2 % by p5's form (2.2 + (3.5 / kd)(4 / sw) per pair); DRAM-bound gpt-oss gate_up +0.4 %. NWT-1 (trb priced on
@@ -10410,6 +10715,27 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **PRV-3 (2026-12-16, §2.42): Q_RD.** FITTED (48); 2D picks are sensitive to it (24: 7 picks, 2D rms 0.0620 ->
   0.0596). Derivation: per path, the requests held below the reader (NTP 266622: the door's accepted reads + 16 flits
   per backed-up hop) shared by the path's streams.
+  **Update (PRVB, §2.45):** derived behind 2D_QPATH=1 (Q = NIU_Q 20 + (DOOR_RD 8 + 16 hops) / senders per door, min
+  over a sender's doors): 3 release picks, 2D rms 0.0620 -> 0.0616, but the pairs worsen (0.0558 -> 0.0590); most paths
+  give Q > 48, so the 24 sensitivity was a refit. Held off until its moves are measured.
+  **Update (PRVB2, §2.45):** QB2 286144: tra_m128_k4096 prep 1x3 pad -> 1x1 measured +0.41 % (fails). A near-tie
+  flip carried by the in1 sender's own issue price (rd1_own 2832 vs an implied read of 649 a block), not by Q: that
+  term first, then QPATH again.
+- **PRVB2-1 (§2.45): L1-sharded output writes.** The untransposed in-place gap (QB2 ws_p512 41.65 vs 34.0 us) is the
+  output phase: writes 22.3k vs 9.6k cycles (zones, 286144), busiest write link 14784 vs 7392 flits. Priced behind
+  2D_OWL1 (stamped 2D rms 0.062 -> 0.050); lands when 286143 / 286188 measure its 7 pick moves new <= old and <= tt.
+  Left: both write phases sit 1.3-1.5 x above their busiest link (the merge loss class of the transposed read), and
+  compute's last block starts ~4.4k cycles later in place (C_WAIT0, an in0 delay).
+- **PRVB2-2, kernel item for krn: the in-place writer's shard scatter.** With AMM_OUT_PERM_WB the computed column c =
+  b Wb + j is output column b + 8 j, so a writer's pcn consecutive computed columns land on pcn different shards of a
+  width-sharded output (ws_p512: each 1x3 subblock on 3 of the 8 shard cores, a writer's 6 columns on 6), and the row-0
+  links carry nearly every writer's pages: 14784 flits on the busiest link vs 7392 for the same output written
+  unpermuted, 22.3k vs 9.6k cycles of write phase, 41.65 vs 34.0 us end to end on QB2 (Galaxy: 52.4k vs 40.9k cycles,
+  hidden in time by its clock). Choosing the writer-to-column map so that each writer's columns (or at least each
+  subblock) map to one shard core (e.g. assign computed columns to cores so that a core's pcn columns share j, i.e.
+  read the same within-bank offset from pcn banks instead of pcn offsets from one bank, or permute the shard
+  assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
+  (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
 
 ## 5. Contradictions between sources (latest state)
 

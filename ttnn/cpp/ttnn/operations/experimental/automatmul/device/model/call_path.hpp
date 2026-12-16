@@ -60,7 +60,8 @@ struct L1sChoice {
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force = std::nullopt,
-    const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false, uint32_t in_mh = 0, uint32_t in_kw = 0);
+    const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false, uint32_t in_mh = 0, uint32_t in_kw = 0,
+    uint64_t out_sg = 0);
 // a ttnn conversion op's traced time (one per non-zero byte count): fixed + bytes at the measured rate [M] (_l1s)
 inline constexpr double CONV_FIXED_US = 1.4, CONV_GBPS = 400.0;
 inline double conversion_us(double in_bytes, double out_bytes) {
