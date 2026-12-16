@@ -25,8 +25,11 @@ def trace() -> bool:
     return os.environ.get(TRACE_ENV, "0") == "1"
 
 
+TAIL_FILE = "/tmp/qwen4_tail_only"  # measurement only: with QWEN4_PREFILL_TRACE=1 the existence of this file turns tail-only on per request (one boot measures both modes)
+
+
 def tail_only() -> bool:
-    return os.environ.get(TAIL_ONLY_ENV, "0") == "1"
+    return os.environ.get(TAIL_ONLY_ENV, "0") == "1" or (trace() and os.path.exists(TAIL_FILE))
 
 
 class DraftChunkHook(DraftPrefillHook):
