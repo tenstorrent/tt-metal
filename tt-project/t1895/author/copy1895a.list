@@ -1,6 +1,7 @@
 # HOST CASE: the renders whose saved states copy1895a.sh copies to the project host (read again each round)
-yyz2-c21u08 ex4-s46
-yyz2-d26u08 ex2-s45
+# yyz2-c21u08 ex4-s46   (ended 18:04 PST 12-15, its states are here)
+yyz2-c31u02 ex2-s45
+# (ex2-s45 moved from yyz2-d26u08 to yyz2-c31u02 at 16:45 PST 12-15, order 6401; line changed 18:27 PST: its forward states are copied from the new box; the run.log of the first box is state/ex2-s45/d26u08-until-move.run.log)
 yyz2-d26u08 ex2-s46
 # yyz2-c31u02 ex5-s45   (12:45 PST 12-15: stopped with six forwards and final-latents.pt, all here; the line comes back when its decode starts after the other project's window, so nothing connects to that box in the window)
 # yyz2-c31u02 ex5-s46   (ended 12:33 PST 12-15, its states are here)

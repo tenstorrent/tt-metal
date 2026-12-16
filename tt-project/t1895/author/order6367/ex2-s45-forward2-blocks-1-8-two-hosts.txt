@@ -1,0 +1,14 @@
+# Task 1895, read 18:25 PST 12-15 (run 7734). ex2 seed 45, forward 2, blocks 1-8: tensor sha256 as the render saved them on
+# yyz2-d26u08 before the move (run.log there, sha256 41598448f8bc7c6a917ecf1ccd5153a6517ebdd393e1a3481cc47f028170bb84; copy:
+# data/t1895-author/state/ex2-s45/d26u08-until-move.run.log) and as the moved render computed them again on yyz2-c31u02
+# from forward00.pt sha256 3d6e9dc604f253a631334326266fc3698ffaf5eaa177f7ae994d0126b305734b; 15 threads on both.
+# All eight are equal. Blocks 7, 22 and 23 of 50 repeat the hash before them in every forward of both ex2 renders:
+# the Flash config's dropped blocks (ref1517.py prints them as 'dropped blocks'), 47 computed blocks a forward.
+f2-b01 yyz2-d26u08 e8ac62e7f8ddc768ac6f8c24a8d5e5a7fdd90d16ce4191e5e584f987813b07b5 yyz2-c31u02 e8ac62e7f8ddc768ac6f8c24a8d5e5a7fdd90d16ce4191e5e584f987813b07b5 equal
+f2-b02 yyz2-d26u08 2f151d5ac3387c80e4e757df6a8fe31f49f3a02aada85471c7d5c3d443967a36 yyz2-c31u02 2f151d5ac3387c80e4e757df6a8fe31f49f3a02aada85471c7d5c3d443967a36 equal
+f2-b03 yyz2-d26u08 71e16dd2adcf0c053a8e2e4c651ed2989dfd05c46cb703d395e0fe6058d4bb92 yyz2-c31u02 71e16dd2adcf0c053a8e2e4c651ed2989dfd05c46cb703d395e0fe6058d4bb92 equal
+f2-b04 yyz2-d26u08 e44feb2d6cd4b1c26b0026811964f0d13544c72cb69ac0f4acec1469556d6204 yyz2-c31u02 e44feb2d6cd4b1c26b0026811964f0d13544c72cb69ac0f4acec1469556d6204 equal
+f2-b05 yyz2-d26u08 d7985e90d7831878062d3bf0b1511c107a1d50028365ecdbe08ddf48323705c3 yyz2-c31u02 d7985e90d7831878062d3bf0b1511c107a1d50028365ecdbe08ddf48323705c3 equal
+f2-b06 yyz2-d26u08 d5597a6755cefde9f29edfe856ee6ced5006d6f5cb09e85b1feb5ad2a6449c98 yyz2-c31u02 d5597a6755cefde9f29edfe856ee6ced5006d6f5cb09e85b1feb5ad2a6449c98 equal
+f2-b07 yyz2-d26u08 d5597a6755cefde9f29edfe856ee6ced5006d6f5cb09e85b1feb5ad2a6449c98 yyz2-c31u02 d5597a6755cefde9f29edfe856ee6ced5006d6f5cb09e85b1feb5ad2a6449c98 equal
+f2-b08 yyz2-d26u08 433eae34994efcc4c2ef8d5760c35e2f1c6f1d30b3b68d4122f8aa2fd88a5237 yyz2-c31u02 433eae34994efcc4c2ef8d5760c35e2f1c6f1d30b3b68d4122f8aa2fd88a5237 equal
