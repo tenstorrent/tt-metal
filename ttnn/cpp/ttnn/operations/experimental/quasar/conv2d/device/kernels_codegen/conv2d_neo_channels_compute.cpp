@@ -47,6 +47,13 @@
 // tile-rows (one block each) after their last pass; the writer (conv2d_writer.cpp, CONV2D_OUT_DIRECT) only returns the
 // credits.
 //
+// Several N groups (CONV2D_NEO_CHANNELS_GROUPS: the host's Plan::g_n > 1): the cluster takes only its N group's N_b of
+// the output's n_tiles channel tiles (col_start on), so only that part of the weight slice and of the bias; the
+// clusters of the other N groups work on the same tile-rows and stage the same band. The shard of the tile-rows is on
+// N group 0's cluster, which packs in place as above (a tile-row of the shard is n_tiles wide). Any other cluster has
+// the ring at the same address of its own L1 and packs there what its writer sends to the shard
+// (conv2d_neo_channels_writer.cpp). A block is N_sub tiles: what one pass packs of one tile-row.
+//
 // The product runs on the experimental compute API matmul_tilize_in0.h, as the op's fused units: the unpacker
 // tilizes the matmul's in0 straight from the band (one resident ring shared by the cluster's NEOs) at any row, and
 // each product releases only the source register the next one reloads. The helpers' split (WS2D+WMC, one tile-row a
@@ -249,6 +256,14 @@ void kernel_main() {
         "a pass is one row-pair x N_sub channel tiles, or more tile-rows x two channel tiles");
     static_assert(M_b == 2 || R > 2, "tile-rows dealt one by one go to passes two channel tiles wide");
     constexpr uint32_t num_pass = N_neo / N_sub;
+    constexpr uint32_t out_block = get_arg(args::out_block_tiles);  // a block of cb_out_tiles (the host's binding)
+#ifdef CONV2D_NEO_CHANNELS_GROUPS
+    constexpr uint32_t n_tiles = get_arg(args::n_tiles);  // the output's channel tiles: a tile-row of its shard
+    static_assert(n_tiles % N_b == 0 && n_tiles > N_b, "the output's channel tiles are several N groups");
+    static_assert(out_block == N_sub, "with several N groups a block is what a pass packs of one tile-row");
+#else
+    static_assert(out_block == N_neo, "a block is a NEO's channel tiles of one tile-row");
+#endif
     constexpr uint32_t blk = R * N_sub;  // a pass's accumulators: (i, d) at DEST tile i * N_sub + d
     static_assert(blk <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's R x N_sub accumulators must fit DEST");
     constexpr uint32_t G = C * N_sub;  // cb_weight slots of one K tile of a pass group (every NEO's N_sub)
@@ -266,6 +281,12 @@ void kernel_main() {
     const uint32_t rows_all = num_units * M_b;            // its tile-rows
 #ifndef CONV2D_NEO_CHANNELS_ROWWAIT
     const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares
+#endif
+#ifdef CONV2D_NEO_CHANNELS_GROUPS
+    // The cluster's N group: its first channel tile. N group 0's clusters hold the output's shard.
+    const uint32_t col_start = get_arg(args::col_start);
+    const bool holds_shard = col_start == 0;
+    uint32_t pushed = 0;  // the blocks this NEO has pushed: its cursor is that many blocks of every NEO on
 #endif
     const uint32_t neo = get_my_thread_id();
     const uint32_t reps = tag_threads ? neo + 1 : 1;
@@ -298,7 +319,7 @@ void kernel_main() {
         // addressed from its cursor, which moves only when tile-rows are pushed (in the last pass group).
         pack_reconfig_data_format(dfb::cb_out_tiles);
         pack_init(dfb::cb_out_tiles);
-        out.reserve_back(N_neo);
+        out.reserve_back(out_block);
     }
 #ifdef CONV2D_NEO_CHANNELS_ROWWAIT
     static_assert(T < 1024, "the wait's tile count in the instruction's ten bits");
@@ -373,15 +394,42 @@ void kernel_main() {
             // the tile-row being packed, and the writer's hart returns the blocks' credits (one wait and pop a block)
             // under the packs of the next tile-rows instead of after the pass's last.
             const bool done = p + 1 == num_pass;
+#ifdef CONV2D_NEO_CHANNELS_GROUPS
+            // Several N groups: the shard's tile-rows are n_tiles wide and a block is the pass's N_sub tiles of one
+            // tile-row. The cursor of this NEO is at tile (pushed * C + neo) * out_block of the ring. A cluster that
+            // holds the shard packs in place, tile-row (row + i) at the NEO's columns of the shard, which lie at or
+            // past the cursor (it pushes one block a tile-row, in the last pass group, and a tile-row of the shard is
+            // more than a block of every NEO). Any other cluster packs every pass's tiles of a tile-row into its next
+            // block and pushes it: its writer sends the block to the shard (conv2d_neo_channels_writer.cpp), pass by
+            // pass, so the cluster's output is not all on the NoC after its last products.
+            for (uint32_t i = 0; i < rows; ++i) {
+                if (holds_shard) {
+                    const uint32_t at = (row + i) * n_tiles + neo * N_neo + p * N_sub - (pushed * C + neo) * out_block;
+                    for (uint32_t d = 0; d < N_sub; ++d) {
+                        pack_tile<true>(i * N_sub + d, dfb::cb_out_tiles, at + d);
+                    }
+                    if (done) {
+                        out.push_back(out_block);
+                        ++pushed;
+                    }
+                } else {
+                    for (uint32_t d = 0; d < N_sub; ++d) {
+                        pack_tile<true>(i * N_sub + d, dfb::cb_out_tiles, d);
+                    }
+                    out.push_back(out_block);
+                }
+            }
+#else
             for (uint32_t i = 0; i < rows; ++i) {
                 const uint32_t at = (done ? 0 : row + i) * N_b + p * N_sub;
                 for (uint32_t d = 0; d < N_sub; ++d) {
                     pack_tile<true>(i * N_sub + d, dfb::cb_out_tiles, at + d);
                 }
                 if (done) {
-                    out.push_back(N_neo);
+                    out.push_back(out_block);
                 }
             }
+#endif
             tile_regs_release();
         }
     }

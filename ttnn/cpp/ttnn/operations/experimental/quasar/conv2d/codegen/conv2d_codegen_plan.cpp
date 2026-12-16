@@ -60,6 +60,9 @@ constexpr double kWNocWrite = 6.0 / 32.0;
 // last pass of a cluster holds what the full passes leave, down to one tile-row.
 constexpr i64 kNeoChannelsUnitTileRows = 2;
 constexpr i64 kNeoChannelsSingleTileRows = 1;
+// NEO_CHANNELS cuts the output's channel tiles into at most this many N groups: a cluster takes one N group's channel
+// tiles of its tile-rows, so its weight slice is that part of the whole, and only N group 0's clusters hold the output.
+constexpr i64 kNeoChannelsMaxChannelGroups = 2;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
@@ -286,6 +289,27 @@ std::vector<i64> neo_channels_head_snap(const std::vector<i64>& rows, i64 group)
         snapped.push_back(last);
     }
     return shares_of(snapped);
+}
+
+// The shares `rows` with every share that holds rows of two pass groups of `group` rows cut at the groups' boundary,
+// from the first share on, while there are fewer than `most` shares: a NEO sees a share when all of it has landed, so
+// a pass group whose last rows lie in such a share waits for the next pass group's rows in it.
+std::vector<i64> neo_channels_head_cut(const std::vector<i64>& rows, i64 group, i64 most) {
+    std::vector<i64> out;
+    i64 spare = most - static_cast<i64>(rows.size());
+    i64 begin = 0;
+    for (const i64 r : rows) {
+        const i64 boundary = (begin / group + 1) * group;
+        if (spare > 0 && begin + r > boundary) {
+            out.push_back(boundary - begin);
+            out.push_back(begin + r - boundary);
+            --spare;
+        } else {
+            out.push_back(r);
+        }
+        begin += r;
+    }
+    return out;
 }
 
 i64 dest_tiles(bool fp32_dest_acc_en) { return fp32_dest_acc_en ? 4 : 8; }
@@ -1260,10 +1284,21 @@ double Plan::chain() const {
     }
 }
 
+double Plan::intake() const {
+    const Geometry& g = geo;
+    const double band = static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes);
+    const i64 wave = g.k_t() * n_b() + (g.has_bias ? n_b() : 0);
+    const i64 output = (g_n - 1) * pass_tile_rows() * n_b();
+    return (band + static_cast<double>(wave + output)) * kWCopy;
+}
+
 std::pair<double, double> Plan::rank() const {
     const double c = chain();
     if (kind == PlanKind::Planes) {
         return {std::max({c, land(), deliver(), limit_terms().part}) + store(), c};
+    }
+    if (kind == PlanKind::NeoChannels && g_n > 1) {
+        return {std::max({c, land(), limit_terms().part, intake()}), c};
     }
     return {std::max({c, land(), limit_terms().part}), c};
 }
@@ -1712,9 +1747,15 @@ std::vector<i64> Plan::head_rows() const {
         const i64 total = passes() * geo.k_t();
         const i64 bias = static_cast<i64>(geo.has_bias);
         const i64 most = std::max<i64>(1, std::min({kNeoChannelsHeadReaders, kHeadMaxShares, total, g_m - bias}));
-        std::vector<i64> rows = neo_channels_head_snap(
-            neo_channels_head_ramp(total, wslot_group_tiles(), geo.has_bias ? n_b() : 0, most), geo.k_t());
         const i64 members = std::min(kHeadMaxShares, g_m - bias);  // one share a member at most
+        std::vector<i64> ramp = neo_channels_head_ramp(total, wslot_group_tiles(), geo.has_bias ? n_b() : 0, most);
+        // With N groups a pass group's end becomes a share's end by a cut while a member is free for the share more:
+        // the ramp's shares stay what has landed when their turn comes, where the snap below would move a share's end
+        // to the pass group's and make that share larger than that.
+        if (g_n > 1) {
+            ramp = neo_channels_head_cut(ramp, geo.k_t(), members);
+        }
+        std::vector<i64> rows = neo_channels_head_snap(ramp, geo.k_t());
         const i64 shares = static_cast<i64>(rows.size());
         if (kNeoChannelsHeadFirstHalves && passes() >= shares && shares > 1 && rows[0] >= 2 && shares < members) {
             const i64 first = rows[0];
@@ -2116,36 +2157,47 @@ bool neo_channels_single_rows(const Plan& plan) {
 
 std::optional<Plan> choose_neo_channels_plan(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
     std::optional<std::pair<std::tuple<double, double, i64>, Plan>> best;
-    for (const i64 m_b : {kNeoChannelsUnitTileRows, kNeoChannelsSingleTileRows}) {
-        const i64 units = ceil_div(geo.m_t(), m_b);
-        std::set<i64> seen;
-        for (i64 g = 1; g <= num_clusters; ++g) {
-            const i64 rpg = ceil_div(units, g);
-            if (!seen.insert(rpg).second) {
-                continue;
-            }
-            const i64 g_m = ceil_div(units, rpg);
-            Plan plan = base_plan(host_shards_for(geo, rpg * m_b * kTile, 1), g_m, 1, rpg, m_b, false, true, grid_x);
-            plan.kind = PlanKind::NeoChannels;
-            if (m_b == kNeoChannelsSingleTileRows && !neo_channels_single_rows(plan)) {
-                continue;
-            }
-            if (!plan.wmc()) {
-                continue;
-            }
-            if (plan.band_bytes() > kRingCap) {
-                continue;
-            }
-            if (plan.out_entries() * geo.tile_bytes > kRingCap) {
-                continue;
-            }
-            if (plan.footprint_bytes() > budget) {
-                continue;
-            }
-            const auto [limit, chain] = plan.rank();
-            const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
-            if (!best || key < best->first) {
-                best = std::make_pair(key, plan);
+    const i64 grid_y = num_clusters / grid_x;
+    for (i64 g_n = 1; g_n <= kNeoChannelsMaxChannelGroups; ++g_n) {
+        if (geo.n_t() % (g_n * kCompute)) {
+            continue;
+        }
+        for (const i64 m_b : {kNeoChannelsUnitTileRows, kNeoChannelsSingleTileRows}) {
+            const i64 units = ceil_div(geo.m_t(), m_b);
+            std::set<i64> seen;
+            for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+                const i64 rpg = ceil_div(units, g);
+                if (!seen.insert(rpg).second) {
+                    continue;
+                }
+                const i64 g_m = ceil_div(units, rpg);
+                // Several N groups lie on grid rows of their own (compact_placement).
+                if (g_n > 1 && g_n * ceil_div(g_m, grid_x) > grid_y) {
+                    continue;
+                }
+                Plan plan =
+                    base_plan(host_shards_for(geo, rpg * m_b * kTile, 1), g_m, g_n, rpg, m_b, false, true, grid_x);
+                plan.kind = PlanKind::NeoChannels;
+                if (m_b == kNeoChannelsSingleTileRows && !neo_channels_single_rows(plan)) {
+                    continue;
+                }
+                if (!plan.wmc()) {
+                    continue;
+                }
+                if (plan.band_bytes() > kRingCap) {
+                    continue;
+                }
+                if (plan.out_entries() * geo.tile_bytes > kRingCap) {
+                    continue;
+                }
+                if (plan.footprint_bytes() > budget) {
+                    continue;
+                }
+                const auto [limit, chain] = plan.rank();
+                const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
+                if (!best || key < best->first) {
+                    best = std::make_pair(key, plan);
+                }
             }
         }
     }

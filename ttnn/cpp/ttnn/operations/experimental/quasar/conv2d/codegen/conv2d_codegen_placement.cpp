@@ -329,9 +329,11 @@ tt::tt_metal::MemoryConfig host_input_memory_config(const Plan& plan, const Core
             tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
     }
     const auto placed = plan_cores(plan, grid);
+    // A plan that stages bands from the input's shards has one shard an M group: on the group's cluster of N group 0.
+    const i64 shard_groups = plan.band_from_shards() ? 1 : plan.g_n;
     std::vector<CoreCoord> cores;
     for (i64 m = 0; m < plan.g_m; ++m) {
-        for (i64 n = 0; n < plan.g_n; ++n) {
+        for (i64 n = 0; n < shard_groups; ++n) {
             cores.push_back(placed[n * plan.g_m + m]);
         }
     }

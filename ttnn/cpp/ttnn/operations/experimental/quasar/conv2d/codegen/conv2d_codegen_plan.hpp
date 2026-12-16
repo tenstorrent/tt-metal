@@ -143,7 +143,9 @@ struct Geometry {
 // NeoChannels: a cluster's NEOs (its compute engines) split its output channels (N) between them, each NEO over all
 // of the cluster's rows; in the base design each NEO takes its own rows over all of the cluster's channels. A cluster
 // takes rounds_per_group units of m_b tile-rows: row-pairs (m_b = 2), or single tile-rows (m_b = 1) where an odd count
-// of them leaves the busiest cluster less work than whole row-pairs do.
+// of them leaves the busiest cluster less work than whole row-pairs do. With g_n N groups the clusters (m, 0) ..
+// (m, g_n - 1) take the same tile-rows, cluster (m, n) on N group n's n_b() channel tiles: each takes in that part of
+// the weight slice only, N group 0's clusters hold the output's shards, and the others send their tiles there.
 enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad };
 
 const char* plan_kind_name(PlanKind kind);
@@ -253,6 +255,10 @@ struct Plan {
     i64 pass_units() const;
     double land() const;
     double chain() const;
+    // NEO_CHANNELS with several N groups: the tiles the interface of a cluster that holds a shard of the output takes
+    // in over the call, one after another: its band, its weight slice and bias, and the output tiles of the other N
+    // groups' clusters on its tile-rows. A term of such a plan's rank
+    double intake() const;
     std::pair<double, double> rank() const;
     // The weight ring's slots pass-major (CONV2D_WSLOT) where a NEO's channel tiles take several passes: a K tile of
     // one pass group is every NEO's N_sub channel tiles (a run of N_sub, runs N_neo columns apart)

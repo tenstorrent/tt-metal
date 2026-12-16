@@ -81,12 +81,17 @@ constexpr i64 kNeoChannelsBandReaders = 1;
 constexpr i64 kNeoChannelsWriters = 1;
 constexpr i64 kNeoChannelsShortBlockWriters = 2;
 constexpr i64 kNeoChannelsWriterBlockProducts = 8;
+// With several N groups the regime's own writer takes every block of the ring in order: one hart.
+constexpr i64 kNeoChannelsGroupWriters = 1;
 static_assert(
     cg::kCompute % kNeoChannelsWriters == 0 && cg::kCompute % kNeoChannelsShortBlockWriters == 0,
     "a writer hart returns the credits of whole NEOs");
 
 // The plan's writer harts: the factory's count for the kernel spec and the kernel's `writer_threads`.
 i64 neo_channels_writers(const cg::Plan& plan) {
+    if (plan.g_n > 1) {
+        return kNeoChannelsGroupWriters;
+    }
     const i64 block_products = plan.geo.k_t() * plan.n_neo();
     return block_products < kNeoChannelsWriterBlockProducts ? kNeoChannelsShortBlockWriters : kNeoChannelsWriters;
 }
@@ -412,9 +417,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     }
 
     // The NEOs: every one on the cluster's tile-rows, NEO t on its own N_neo channel tiles, the window unpacked in
-    // place from cb_band, the output packed in place into the cluster's shard. A pass's snake alternates along a side
-    // of two: the pass is one row-pair, or more tile-rows of two channel tiles, which is what single tile-rows are
-    // dealt to.
+    // place from cb_band, the output packed in place into the cluster's shard (with several N groups: into N group 0's
+    // clusters' shards; the other clusters pack into the same place of their own L1 and their writer sends it on). A
+    // pass's snake alternates along a side of two: the pass is one row-pair, or more tile-rows of two channel tiles,
+    // which is what single tile-rows are dealt to.
     TT_FATAL(
         plan.pass_rows() == 2 || (plan.pass_rows() > 2 && plan.n_sub() == 2),
         "NEO_CHANNELS: a pass of {} tile-rows x {} channel tiles has no side of two",
@@ -425,6 +431,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         "NEO_CHANNELS: units of {} tile-rows cannot go to passes of {} tile-rows",
         plan.m_b,
         plan.pass_rows());
+    // The output ring's block. One N group: a NEO's channel tiles of a tile-row, pushed when the tile-row's last pass
+    // is packed. Several N groups: the N_sub channel tiles a pass packs of a tile-row, which a cluster that does not
+    // hold the output's shard hands to its writer pass by pass (conv2d_neo_channels_writer.cpp).
+    const bool groups = plan.g_n > 1;
+    const i64 out_block = groups ? plan.n_sub() : plan.n_neo();
     KernelSpec compute{
         .unique_id = KernelSpecName{"compute"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_neo_channels_compute.cpp",
@@ -443,12 +454,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         if (head) {
             defines["CONV2D_NEO_CHANNELS_ROWWAIT"] = "1";
         }
+        if (groups) {
+            defines["CONV2D_NEO_CHANNELS_GROUPS"] = "1";
+        }
         compute.compiler_options.defines = defines;
     }
     compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_band"}, "cb_band"));
     compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
     compute.dfb_bindings.push_back(
-        tt::tt_metal::BlockedProducerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", neo_channels_u32(plan.n_neo())));
+        tt::tt_metal::BlockedProducerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", neo_channels_u32(out_block)));
     if (has_bias) {
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_bias"}, "cb_bias"));
     }
@@ -462,37 +476,56 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
          {"in_c_tiles", geo.c_in_t()},
          {"n_neo_tiles", plan.n_neo()},
          {"band_entries", plan.band_entries()},
+         {"out_block_tiles", out_block},
          {"activation", static_cast<i64>(params.activation)},
          {"tag_threads", 0}});
     compute.runtime_arg_schema.runtime_arg_names = {"num_units", "wmc_shares"};
+    if (groups) {
+        compute.runtime_arg_schema.runtime_arg_names.push_back("col_start");
+    }
 
     // The writers: the op's kernel on its borrowed-shard path (CONV2D_OUT_DIRECT): each hart waits for and pops the
     // blocks of its NEOs in order, one a NEO and tile-row, and moves no byte.
+    // With several N groups the regime's own writer (conv2d_neo_channels_writer.cpp), one hart: on a cluster of N
+    // group 0, which holds the shard, it returns the credits likewise; on any other it sends every block to the shard
+    // of its tile-rows.
+    const i64 writers = neo_channels_writers(plan);
     KernelSpec writer{
         .unique_id = KernelSpecName{"writer"},
-        .source = std::string(kNeoChannelsKernelDir) + "conv2d_writer.cpp",
-        .num_threads = neo_channels_u32(neo_channels_writers(plan)),
+        .source =
+            std::string(kNeoChannelsKernelDir) + (groups ? "conv2d_neo_channels_writer.cpp" : "conv2d_writer.cpp"),
+        .num_threads = neo_channels_u32(writers),
     };
     writer.hw_config = neo_channels_explicit_sync(ttnn::create_writer_datamovement_config(), {"cb_out_tiles"});
-    {
+    if (!groups) {
         KernelSpec::CompilerOptions::Defines defines;
         defines["CONV2D_OUT_BLOCKED"] = "1";
         defines["CONV2D_OUT_DIRECT"] = "1";
         writer.compiler_options.defines = defines;
     }
     writer.dfb_bindings.push_back(
-        tt::tt_metal::BlockedConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", neo_channels_u32(plan.n_neo())));
+        tt::tt_metal::BlockedConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", neo_channels_u32(out_block)));
     writer.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{"output"}, .accessor_name = "output"});
-    neo_channels_set_args(
-        writer.compile_time_args,
-        {{"reader_threads", kNeoChannelsBandReaders},
-         {"compute_threads", C},
-         {"writer_threads", neo_channels_writers(plan)},
-         {"unit_tile_rows", 1},
-         {"m_tiles", geo.m_t()},
-         {"n_tiles", geo.n_t()},
-         {"n_block_tiles", plan.n_neo()},
-         {"n_subblock_tiles", plan.n_sub()}});
+    if (groups) {
+        neo_channels_set_args(
+            writer.compile_time_args,
+            {{"compute_threads", C},
+             {"n_tiles", geo.n_t()},
+             {"n_neo_tiles", plan.n_neo()},
+             {"n_subblock_tiles", plan.n_sub()},
+             {"out_block_tiles", out_block}});
+    } else {
+        neo_channels_set_args(
+            writer.compile_time_args,
+            {{"reader_threads", kNeoChannelsBandReaders},
+             {"compute_threads", C},
+             {"writer_threads", writers},
+             {"unit_tile_rows", 1},
+             {"m_tiles", geo.m_t()},
+             {"n_tiles", geo.n_t()},
+             {"n_block_tiles", plan.n_neo()},
+             {"n_subblock_tiles", plan.n_sub()}});
+    }
     writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
 
     tt::tt_metal::Group<SemaphoreSpec> semaphore_specs;
@@ -516,23 +549,28 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
             .target_nodes = core_set}},
     };
 
-    // Cluster m: its M group's units (row-pairs, or single tile-rows), tile-rows, first tile-row and band; a pad has
-    // none.
+    // Cluster (m, n): its M group's units (row-pairs, or single tile-rows), tile-rows, first tile-row and band, and its
+    // N group's first channel tile; a pad has no tile-rows.
     std::map<CoreCoord, std::uint32_t> num_units, tile_rows, row_start, col_start, band_lo, band_count;
-    for (i64 m = 0; m < plan.g_m; ++m) {
-        const CoreCoord& core = cores[m];
-        const auto [first, units] = plan.group_rounds(m);
-        num_units[core] = neo_channels_u32(units);
-        tile_rows[core] = neo_channels_u32(units * plan.m_b);
-        row_start[core] = neo_channels_u32(first * plan.m_b);
-        col_start[core] = 0;
-        const auto [lo, count] = plan.band_of(m);
-        band_lo[core] = neo_channels_u32(lo);
-        band_count[core] = neo_channels_u32(count);
+    for (i64 n = 0; n < plan.g_n; ++n) {
+        for (i64 m = 0; m < plan.g_m; ++m) {
+            const CoreCoord& core = cores[n * plan.g_m + m];
+            const auto [first, units] = plan.group_rounds(m);
+            num_units[core] = neo_channels_u32(units);
+            tile_rows[core] = neo_channels_u32(units * plan.m_b);
+            row_start[core] = neo_channels_u32(first * plan.m_b);
+            col_start[core] = neo_channels_u32(n * plan.n_b());
+            const auto [lo, count] = plan.band_of(m);
+            band_lo[core] = neo_channels_u32(lo);
+            band_count[core] = neo_channels_u32(count);
+        }
     }
-    for (const auto& core : pad_cores) {
-        num_units[core] = tile_rows[core] = row_start[core] = col_start[core] = 0;
-        band_lo[core] = band_count[core] = 0;
+    for (const auto& [n, group_pads] : pads) {
+        for (const auto& core : group_pads) {
+            num_units[core] = tile_rows[core] = row_start[core] = 0;
+            col_start[core] = neo_channels_u32(n * plan.n_b());
+            band_lo[core] = band_count[core] = 0;
+        }
     }
 
     using KernelRunArgs = ProgramRunArgs::KernelRunArgs;
@@ -554,6 +592,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     KernelRunArgs compute_run{.kernel = KernelSpecName{"compute"}};
     put(compute_run, "num_units", num_units);
     put(compute_run, "wmc_shares", shares);
+    if (groups) {
+        put(compute_run, "col_start", col_start);
+    }
     KernelRunArgs writer_run{.kernel = KernelSpecName{"writer"}};
     put(writer_run, "num_rounds", tile_rows);
     put(writer_run, "round_start", row_start);
