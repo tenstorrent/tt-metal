@@ -150,3 +150,46 @@ def test_norm_row_major_affine_over_the_padded_width(device, norm):
     expected = ttnn.to_torch(norm(plain, **kwargs(3)))
     result = ttnn.to_torch(norm(_padded(device, torch_input, [1, 1, 64, 128]), **kwargs(4)))
     assert_equal(expected, result)
+
+
+@pytest.mark.parametrize("norm", [ttnn.layer_norm, ttnn.rms_norm], ids=["layer_norm", "rms_norm"])
+def test_norm_residual_wider_than_the_input_is_rejected(device, norm, expect_error):
+    """A residual as wide as the input's padded width is not the input's shape, so it is rejected, not trimmed."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    residual = ttnn.from_torch(torch.randn([1, 1, 64, 128]).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "residual logical and padded shapes must match"):
+        norm(_padded(device, torch_input, [1, 1, 64, 128]), residual_input_tensor=residual)
+
+
+def _neg_inf_padded_mask(device, torch_mask, padded_shape):
+    mask_rm = ttnn.from_torch(torch_mask, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    return ttnn.tilize_with_val_padding(mask_rm, ttnn.Shape(padded_shape), -float("inf"))
+
+
+@pytest.mark.parametrize(
+    "input_shape, input_padded_shape, mask_width",
+    [
+        ([1, 1, 32, 96], [1, 1, 32, 128], 80),
+        ([1, 1, 32, 128], [1, 1, 64, 128], 64),
+    ],
+    ids=["width_rebuilt", "height_rebuilt"],
+)
+def test_scale_mask_softmax_mask_padding_survives_input_rebuild(device, input_shape, input_padded_shape, mask_width):
+    """A mask whose -inf padding covers real input columns keeps masking them once the input is rebuilt on the default
+    grid, whether the input loses padded columns or only padded rows."""
+    torch.manual_seed(0)
+    width = input_shape[-1]
+    torch_input = torch.randn(input_shape).bfloat16()
+    torch_mask = torch.where(torch.rand([1, 1, 1, mask_width]) < 0.3, -1e4, 0.0).bfloat16()
+    full_mask = torch.cat([torch_mask, torch.full([1, 1, 1, width - mask_width], -float("inf")).bfloat16()], dim=-1)
+    mask = _neg_inf_padded_mask(device, torch_mask, [1, 1, 32, input_padded_shape[-1]])
+
+    def tile(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=tile(full_mask)))
+    result = ttnn.to_torch(
+        ttnn.scale_mask_softmax(_padded(device, torch_input, input_padded_shape), scale=0.5, mask=mask)
+    )
+    assert_equal(expected, result)

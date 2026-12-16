@@ -37,7 +37,11 @@ Tensor rms_norm(
     };
     const auto weight = on_grid(weight_arg);
     const auto bias = on_grid(bias_arg);
-    const auto residual_input_tensor = on_grid(residual_input_tensor_arg);
+    const auto residual_input_tensor =
+        residual_input_tensor_arg.has_value()
+            ? std::optional<const Tensor>(operations::normalization::detail::same_shape_operand_on_input_grid(
+                  *residual_input_tensor_arg, input_tensor_arg, input_tensor))
+            : residual_input_tensor_arg;
 
     auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
     auto rank = input_tensor.logical_shape().size();
