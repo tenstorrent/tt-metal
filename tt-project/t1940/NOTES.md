@@ -454,3 +454,58 @@ Exact next step (wake on `probe1940.sh 1797405000 rate`, at the latest 23:10 PST
 plus: paused minutes = (forward 2 + forward 3 seconds in `rec/s42/p1-fwd-{1,2}.json`) - 2 x 4,509 s, less the 6 %
 slower block rate seen at 20:10 PST (94 s against 88 s); pace outside the pauses over 15 % down: a note with the
 cores. If the small rows are not out by 23:10 PST: a ROWS note with the new time before 23:20 PST.
+
+## 23:25 PST 12-15: run 7784 hand-off (woken by the `rate` probe's latest-wake time)
+
+State of step (3), the fast recipe in the authors' code on yyz2-c21u08 (run rec-s42-r4, pid 2125541 there):
+- Small pass ended 22:35 PST with no pause: forwards took 4509.0, 4603.4 and 4711.2 s. Learned upscale done 22:37 PST (116 s).
+- Full-size forward: block 1/50 at 385 s, block 3/50 at 1153 s (384 s a block): it ends about 04:00 PST 12-16.
+  Then `t1940-rec` pulls the latents, `t1940-refdec` decodes on yyz2-c31u02: end pose (about 35 min), then the full clip
+  (about 1 h 54 min). Estimate: end-pose row about 04:45 PST, full clip about 06:45 PST. Told in the 23:18 PST ROWS note:
+  end-pose row at the latest 06:10 PST, full clip at the latest 08:10 PST 12-16.
+- Quad holds yyz2-c21u08's lock exclusively (its task #16159, 23:00 to about 23:45 PST), so nothing was read on the box
+  after 22:57 PST: the block rate under that hold is not known.
+
+Rows made this run (`/home/smarton/fasth3/data/t1940/meas/pcc-small-part.txt`, device against reference, seed 42):
+- state after forward 1: PCC 0.99999 (rms difference 0.33 % of the reference's spread); after forward 2: 0.99994 (1.13 %)
+- denoised prediction of forward 1: 0.99754 (7.01 %, worst channel 0.98991); of forward 2: 0.99731 (7.32 %, worst 0.98704)
+- small pass end (the upscale's input): 0.99479 (10.17 %), worst channel 0.9782, last 9 latent frames 0.99903
+- after the learned upscale and final latents: not made yet (`p2-up-video.npy` was written 4 s after `t1940-rec`'s last
+  pull and the box lock was Quad's).
+No stage falls; the difference grows slowly through the small pass. No verdict yet: the reference's own end-pose row decides.
+
+Why `t1940-prog2` sent no small-pass row: it needs `rec/s42/p2-up-video.npy` at home, and `watchrec1940.sh` pulls only
+when the list of forward files changes. Sent by hand in the 23:18 PST ROWS note (small-pass end row, block rate, times).
+
+New this run:
+- `rows1940.sh`, detached as `t1940-rows` (run 7784, pid 2001459, log `tt-project/state/runs/7784/t1940-rows.log`):
+  every 150 s it (a) pulls the recipe's small files while `p2-up-video.npy` is not home and the box lock is free (then
+  `t1940-prog2` sends the small row with the upscale's PCC), (b) sends the POST line of the end-pose decode
+  (`ref_s42_tail22`) and of the full decode (`em4_ref_s42_cpu`) from `runs/7736/t1940-refdec.log` once each as a ROWS note
+  and as progress on o948 (markers `meas/posted-ref-tail`, `meas/posted-ref-full`), beside the device's rows. Numbers only,
+  no verdict. Stop file: `/home/smarton/fasth3/data/t1940/rows.stop`. It leaves after both rows or 12 h.
+- `probe1940.sh`: stage `rows` (passes when `meas/posted-ref-full` exists), a wake when `t1940-rows` ends early, and a
+  4th argument: the epoch by which the end-pose row must be sent (else it wakes).
+
+Wait: `bash tt-project/t1940/probe1940.sh 1797436200 rows 4 1797429000` (latest wake 07:50 PST 12-16; a wake at 05:50 PST
+if the end-pose row is not sent by then, so the told 06:10 PST can be moved in a ROWS note before it passes).
+
+Next wake, in order:
+1. Woken at 05:50 PST with no end-pose row: read where it stands (`rec/s42/done-latents.json` home?, `c31ref/PULLED`,
+   `runs/7736/t1940-refdec.log`, the box log through `ttp lock --cpu yyz2-c21u08`), send a ROWS note with the new times
+   before 06:10 PST, hand off waiting on the same probe with a later 4th argument.
+2. Woken with the full clip's rows: POST lines in `runs/7736/t1940-refdec.log` (k25 and u00, sweater / mouth / wall at
+   215:243) beside the device's 0.978 / 0.398 / 0.088 and the device-latents-through-reference-decode 0.947 / 0.388 / 0.086.
+   Final PCC rows: `fasth3-cpu python_env/bin/python -I tt-project/t1940/pcc1940.py $R $D` (R = data/t1940/rec/s42,
+   D = data/t1940/c21/out/s42c/lat/base-s42-f243-jc1-c1).
+   Verdict: "the reference is as rough" with rows, or the first stage that departs. If the reference is smooth: step (4)
+   does not fit the budget left (about $13 of $70): hand off done with a `continue:` follow-up for the bisect
+   (reference latents through the device decode, per-stage rows are already here).
+3. Copy the k25 clip of `em4_ref_s42_cpu` to `/home/smarton/relayer-momo/em4/em4_ref_s42_cpu.mp4` with its README entry
+   (code and commit, weights with sha256, box, threads, seed and noise, export, time: 4 forwards = 4509 + 4603 + 4711 s +
+   the full-size one, upscale 116 s).
+4. `ttp obligation receipt o948 "<evidence>"`; the end-of-task removals of the 18:16 and 19:05 PST blocks (rule of message
+   id 5106), ledger entries closed, box-claim entries released, free space of /mnt/raid stated; stop watchers still alive
+   by pid (t1940-rec 1019360, t1940-refdec 3617328, t1940-prog2 4045344, t1940-rows 2001459; or the stop files).
+5. Say in the hand-off: the box-hours of device jobs a1, b1 and c1 were booked twice; the block titled 20:55 PST was
+   written at about 20:45 PST.
