@@ -2859,16 +2859,18 @@ void ControlPlane::write_routing_info_to_devices(
         // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
         for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_MESH_SIZE; i++) {
             direction_table::set_original_direction(
-                intra_mesh_directions, 
-                i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
+                intra_mesh_directions,
+                i,
+                static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
         }
 
         for (ChipId dst_chip_id = 0; dst_chip_id < router_intra_mesh_routing_table[*mesh_id][chip_id].size();
              dst_chip_id++) {
             if (chip_id == dst_chip_id) {
                 direction_table::set_original_direction(
-                intra_mesh_directions, 
-                    dst_chip_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
+                    intra_mesh_directions,
+                    dst_chip_id,
+                    static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
                 continue;
             }
             auto forwarding_direction = router_intra_mesh_routing_table[*mesh_id][chip_id][dst_chip_id];
@@ -2888,16 +2890,18 @@ void ControlPlane::write_routing_info_to_devices(
         // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
         for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_NUM_MESHES; i++) {
             direction_table::set_original_direction(
-                inter_mesh_directions, 
-                i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
+                inter_mesh_directions,
+                i,
+                static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
         }
 
         for (std::uint32_t dst_mesh_id = 0; dst_mesh_id < router_inter_mesh_routing_table[*mesh_id][chip_id].size();
              dst_mesh_id++) {
             if (*mesh_id == dst_mesh_id) {
                 direction_table::set_original_direction(
-                inter_mesh_directions, 
-                    dst_mesh_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
+                    inter_mesh_directions,
+                    dst_mesh_id,
+                    static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
                 continue;
             }
             auto forwarding_direction = router_inter_mesh_routing_table[*mesh_id][chip_id][dst_mesh_id];
