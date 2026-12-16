@@ -30,11 +30,11 @@ for j in blockwatch blockcopy; do
 done
 # the calibration watch of run 7675 (author/calib1895c.sh watch, detached as calwatch): while it runs it calibrates each
 # render that ends, so a render's end wakes no model run; its own end (all its cases done, or one failed) does.
-timeout 40 "$TTP" detach --check "$R/7684/calwatch2.rc" >/dev/null 2>&1; cw=$?
+timeout 40 "$TTP" detach --check "$R/7711/calwatch3.rc" >/dev/null 2>&1; cw=$?
 timeout 40 "$TTP" detach --check "$R/7675/finalwait.rc" >/dev/null 2>&1; fw=$?
 # the final step (author/final1895c.sh wait, detached as finalwait) runs once all six cases are calibrated: its end wakes.
 if [ -e "$R/7675/finalwait.log" ] && [ $fw -ne 1 ] && [ $fw -ne 255 ] && [ $fw -ne 124 ]; then echo "task 1895: the final step of the author rows has ended (check rc $fw): read rows/final/FINAL.txt and finalwait.log, send the rows"; exit 0; fi
-if [ -e "$R/7684/calwatch2.log" ] && [ $cw -ne 1 ] && [ $cw -ne 255 ] && [ $cw -ne 124 ]; then
+if [ -e "$R/7711/calwatch3.log" ] && [ $cw -ne 1 ] && [ $cw -ne 255 ] && [ $cw -ne 124 ]; then
   if [ $cw -ne 0 ] || [ $fw -ne 1 ]; then echo "task 1895: the calibration watch has ended (check rc $cw) and the final step does not run: read calwatch.log and rows/*/eps.json"; exit 0; fi
 fi
 gone=""
@@ -47,7 +47,7 @@ while read -r box run name case; do
   [ $rc -eq 0 ] && gone="$gone $name@$box(ended)"
 done <<'LIST'
 yyz2-c21u08 7653 ref-ex4-s46d ex4-s46
-yyz2-d26u08 7684 ref-ex2-s45x ex2-s45
+yyz2-c31u02 7711 ref-ex2-s45y ex2-s45
 yyz2-d26u08 7711 ref-ex2-s46r ex2-s46
 LIST
 if [ -n "$gone" ]; then echo "task 1895: an author render job has ended or is dead:$gone"; exit 0; fi
