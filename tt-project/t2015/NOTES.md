@@ -1,6 +1,6 @@
 # Task 2015: serve line from 8f14ca6224ce to c24324150f4f
 
-State of 14:13 PST 12-16: done, except that sulphur's daemon had not yet read the note at 14:12 PST.
+State of 14:14 PST 12-16: done. Sulphur's daemon read the note at 14:13 PST (`ttp note --status`: delivered, rc 0).
 
 - Review gate: task 1990's own review of c24324150f4f044c71ec81d5e1b0fd7fe500cc45 passed (run 8094,
   result.json written 14:05 PST 12-16): 0 blocking findings, 6 findings, 7 tests pass on the tip, 4 and 6 fail
@@ -15,7 +15,7 @@ State of 14:13 PST 12-16: done, except that sulphur's daemon had not yet read th
   `tt-project/harness/bin/fasth3-serve-stale` prints nothing, rc 0.
 - Note: `build_texts.py note 14:11` -> note-sulphur.txt (3288 bytes), sent with
   `ttp note --reply 7e8835ffb68ee6ac`: id f1181e4c97458339 (note-sulphur.out), on the urgent allowance.
-  `ttp note --status f1181e4c97458339` at 14:12 PST: filed-local, not read yet.
+  `ttp note --status f1181e4c97458339`: filed-local at 14:12 PST, delivered at 14:13 PST.
 - Open on c24324150f4f (named in the serve line and the note): the Mystic row has no device run through the
   table on its exact head (blx04 job 190 on 8f14ca6224ce went around the lookup); task 2016 (queued at
   14:12 PST) runs it. Serving renders Mystic in one pass by the reviewer's read, so no served clip changes.
