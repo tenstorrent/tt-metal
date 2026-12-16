@@ -297,9 +297,9 @@ class MeshLayout:
             s._gathered = (xc, o)
         return xc
 
-    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24) -> ttnn.Tensor:
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
-        all-gather matmul."""
+        all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it)."""
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
@@ -311,7 +311,7 @@ class MeshLayout:
             input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=compute,
             persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.tp_axis),
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
-            force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=24, chunks=1,
+            force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=mux_buffers, chunks=1,
             dtype=ttnn.bfloat16)[0]  # fmt: skip
         return y
 
