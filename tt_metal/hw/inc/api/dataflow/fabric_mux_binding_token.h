@@ -47,11 +47,11 @@ class FabricMuxV1BindingToken;
 namespace tt::tt_fabric {
 template <bool EAGER_STAGING, uint8_t NUM_BUFFERS>
 class FabricMuxV2Sender;
-namespace fabric_mux_v1_binding {
+namespace runtime_interface::fabric_mux_v1_binding {
 enum Word : uint32_t;
 uint32_t arg(FabricMuxV1BindingToken token, Word word);
 FabricMuxClientState& client_state(FabricMuxV1BindingToken token);
-}  // namespace fabric_mux_v1_binding
+}  // namespace runtime_interface::fabric_mux_v1_binding
 }  // namespace tt::tt_fabric
 
 // The binding of a kernel to a V1 fabric mux.
@@ -71,9 +71,10 @@ private:
     // The state of the binding's mux client in this kernel instance.
     constexpr FabricMuxClientState* client_state() const noexcept { return client_state_; }
 
-    friend uint32_t tt::tt_fabric::fabric_mux_v1_binding::arg(
-        FabricMuxV1BindingToken token, tt::tt_fabric::fabric_mux_v1_binding::Word word);
-    friend FabricMuxClientState& tt::tt_fabric::fabric_mux_v1_binding::client_state(FabricMuxV1BindingToken token);
+    friend uint32_t tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::arg(
+        FabricMuxV1BindingToken token, tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::Word word);
+    friend FabricMuxClientState& tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::client_state(
+        FabricMuxV1BindingToken token);
 
     uint32_t rta_word_;
     uint8_t num_buffers_per_client_;

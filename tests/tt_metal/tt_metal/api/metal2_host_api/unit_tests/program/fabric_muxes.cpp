@@ -51,7 +51,7 @@ constexpr size_t kFabricMuxChannelWordForTest = 2;
 constexpr size_t kFabricMuxNumBuffersPerClientWordForTest = 3;
 
 // Not a public API: the words of a V1 client's mux args that hold the semaphore in which the mux publishes its map's
-// address, and the number of clients of the mux (fabric_mux_v1_binding::Word).
+// address, and the number of clients of the mux (runtime_interface::fabric_mux_v1_binding::Word).
 constexpr size_t kV1L1BaseSemaphoreWordForTest = 5;
 constexpr size_t kV1NumClientsWordForTest = 19;
 
@@ -60,7 +60,7 @@ constexpr size_t kV1NumClientsWordForTest = 19;
 constexpr size_t kV2L1BaseSemaphoreWordForTest = 11;
 
 // Not a public API: the words of a V1 client's mux args that hold the termination master's NOC coordinates, and the
-// word that is 1 only for the termination master (fabric_mux_v1_binding::Word).
+// word that is 1 only for the termination master (runtime_interface::fabric_mux_v1_binding::Word).
 constexpr size_t kV1TerminationMasterNocXWordForTest = 16;
 constexpr size_t kV1TerminationMasterNocYWordForTest = 17;
 constexpr size_t kV1IsTerminationMasterWordForTest = 20;

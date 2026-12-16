@@ -35,13 +35,17 @@ constexpr uint32_t forwarder_service_burst_size =
 constexpr uint32_t shared_trid_ring_capacity = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_shared_trid_ring_capacity");
 constexpr uint32_t forwarder_ready_sem_id = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_forwarder_ready_sem_id");
 constexpr uint32_t manager_init_done_sem_id = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_manager_init_done_sem_id");
-// In program-local L1, the region addresses above are offsets into the mux's map, and the mux publishes the map's
-// address in semaphore l1_base_semaphore_id for its clients. l1_placement says where the map is:
-//   0: at the addresses above (not in program-local L1);
-//   1: in the circular buffer at program_local_l1_cb_index (FabricMuxV2Config::place_in_program_local_l1);
-//   2: at the address in the first common runtime arg (FabricMuxV2Config::place_in_caller_reserved_l1).
-constexpr uint32_t l1_placement = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_in_program_local_l1");
-constexpr bool in_program_local_l1 = l1_placement != 0;
+// Where the mux's memory map is: the regions at mux_status_address and the *_region_base_address args above.
+// FabricMuxV2Config defines the same values.
+enum class L1PlacementKind : uint32_t {
+    FIXED_ADDRESSES = 0,          // the map starts at the config's base_l1_address; these args are L1 addresses
+    PROGRAM_CIRCULAR_BUFFER = 1,  // the map is the circular buffer at program_local_l1_cb_index
+    M2_CRTA = 2,                  // the map starts at the address in the first common runtime arg (Metal 2.0)
+};
+// For the other placements than FIXED_ADDRESSES, these args are offsets from the start of the map, and the mux
+// publishes the start address in semaphore l1_base_semaphore_id for its clients.
+constexpr auto l1_placement = static_cast<L1PlacementKind>(FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_l1_placement"));
+constexpr bool in_program_local_l1 = l1_placement != L1PlacementKind::FIXED_ADDRESSES;
 constexpr uint32_t program_local_l1_cb_index = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_program_local_l1_cb_index");
 constexpr uint32_t l1_base_semaphore_id = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_l1_base_semaphore_id");
 

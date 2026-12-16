@@ -265,7 +265,7 @@ std::unordered_map<std::string, uint32_t> FabricMuxV2Config::get_fabric_mux_v2_n
         {"fabric_mux_v2_per_channel_scalar_region_stride_bytes",
          to_uint32_checked(per_channel_scalar_region_stride_bytes_, "per_channel_scalar_region_stride_bytes")},
         {"fabric_mux_v2_forwarder_service_burst_size", forwarder_service_burst_size_},
-        {"fabric_mux_v2_in_program_local_l1", l1_placement_compile_time_arg()},
+        {"fabric_mux_v2_l1_placement", l1_placement_compile_time_arg()},
         {"fabric_mux_v2_program_local_l1_cb_index", program_local_l1_cb_index_},
         {"fabric_mux_v2_l1_base_semaphore_id", l1_base_semaphore_id_}};
 }
@@ -289,10 +289,17 @@ uint32_t FabricMuxV2Config::place_in_caller_reserved_l1(uint32_t l1_base_semapho
 }
 
 uint32_t FabricMuxV2Config::l1_placement_compile_time_arg() const {
+    // Where the mux kernel's L1 map is. The mux kernel defines the same values (tt_fabric_mux_v2_kernel_ct_args.hpp).
+    enum class L1PlacementKind : uint32_t {
+        FIXED_ADDRESSES = 0,
+        PROGRAM_CIRCULAR_BUFFER = 1,
+        M2_CRTA = 2,
+    };
     if (!in_program_local_l1_) {
-        return 0;
+        return static_cast<uint32_t>(L1PlacementKind::FIXED_ADDRESSES);
     }
-    return l1_base_in_common_runtime_arg_ ? 2 : 1;
+    return static_cast<uint32_t>(
+        l1_base_in_common_runtime_arg_ ? L1PlacementKind::M2_CRTA : L1PlacementKind::PROGRAM_CIRCULAR_BUFFER);
 }
 
 void FabricMuxV2Config::place_in_program_local_l1(

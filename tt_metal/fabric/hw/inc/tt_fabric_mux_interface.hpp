@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/fabric_mux_binding_token.h"
+#include "tt_metal/fabric/impl/kernels/fabric_mux_binding_support.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "internal/profiler/fabric_event_profiler.hpp"
@@ -149,47 +150,11 @@ FORCE_INLINE void fabric_endpoint_terminate(
     noc_async_write_barrier();
 }
 
-// Metal 2.0 bindings to a V1 fabric mux (KernelAdvancedOptions::FabricMuxBinding): the runtime args of a mux client,
-// from the first runtime arg of its binding.
-namespace fabric_mux_v1_binding {
-enum Word : uint32_t {
-    MUX_NOC_X,
-    MUX_NOC_Y,
-    CHANNEL_ID,
-    NUM_BUFFERS_PER_CLIENT,
-    CHANNEL_BUFFER_SIZE_BYTES,
-    L1_BASE_SEMAPHORE_ID,
-    CHANNEL_BASE_OFFSET,
-    CONNECTION_INFO_OFFSET,
-    CONNECTION_HANDSHAKE_OFFSET,
-    FLOW_CONTROL_OFFSET,
-    BUFFER_INDEX_OFFSET,
-    LOCAL_FLOW_CONTROL_SEMAPHORE_ID,
-    LOCAL_TEARDOWN_SEMAPHORE_ID,
-    LOCAL_BUFFER_INDEX_SEMAPHORE_ID,
-    LOCAL_SCRATCH_SEMAPHORE_ID,
-    TERMINATION_SIGNAL_OFFSET,
-    TERMINATION_MASTER_NOC_X,
-    TERMINATION_MASTER_NOC_Y,
-    TERMINATION_COUNT_SEMAPHORE_ID,
-    NUM_CLIENTS,
-    IS_TERMINATION_MASTER,
-};
-
-// The value of `word` of the binding of `token`.
-FORCE_INLINE uint32_t arg(FabricMuxV1BindingToken token, Word word) {
-    return get_arg_val<uint32_t>(token.rta_word() + word);
-}
-
-// The state of the mux client of the binding of `token` in this kernel instance.
-FORCE_INLINE FabricMuxClientState& client_state(FabricMuxV1BindingToken token) { return *token.client_state(); }
-}  // namespace fabric_mux_v1_binding
-
-// Builds the connection of a Metal 2.0 fabric mux binding to its V1 mux server.
+// Builds a Mux sender using a binding token specified in KernelAdvancedOptions::FabricMuxBinding.
 template <uint8_t FABRIC_MUX_CHANNEL_NUM_BUFFERS = 0>
 WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_program_local_fabric_mux(
     FabricMuxV1BindingToken token) {
-    using namespace fabric_mux_v1_binding;
+    using namespace runtime_interface::fabric_mux_v1_binding;
     uint32_t fabric_mux_l1_base = 0;
     return build_connection_to_program_local_fabric_mux<FABRIC_MUX_CHANNEL_NUM_BUFFERS>(
         static_cast<uint8_t>(arg(token, MUX_NOC_X)),
@@ -212,43 +177,7 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
 
 // Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux.
 FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
-    using namespace fabric_mux_v1_binding;
-    client_state(token) = FabricMuxClientState::ENDED;
-    const uint32_t termination_count_address = get_semaphore(arg(token, TERMINATION_COUNT_SEMAPHORE_ID));
-    if (arg(token, IS_TERMINATION_MASTER) == 0) {
-        noc_semaphore_inc(
-            get_noc_addr(
-                arg(token, TERMINATION_MASTER_NOC_X), arg(token, TERMINATION_MASTER_NOC_Y), termination_count_address),
-            1);
-        noc_async_atomic_barrier();
-        return;
-    }
-    noc_semaphore_wait(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_count_address), arg(token, NUM_CLIENTS) - 1);
-    const auto mux_x = static_cast<uint8_t>(arg(token, MUX_NOC_X));
-    const auto mux_y = static_cast<uint8_t>(arg(token, MUX_NOC_Y));
-    const uint32_t fabric_mux_l1_base = poll_fabric_mux_l1_base(
-        mux_x,
-        mux_y,
-        arg(token, L1_BASE_SEMAPHORE_ID),
-        get_semaphore(arg(token, LOCAL_SCRATCH_SEMAPHORE_ID)),
-        noc_index);
-    fabric_endpoint_terminate(mux_x, mux_y, fabric_mux_l1_base + arg(token, TERMINATION_SIGNAL_OFFSET));
-}
-
-// Ends the client of a Metal 2.0 fabric mux binding to a V1 mux if the kernel did not end it, and only if the client
-// is the termination master exactly when `termination_master` is true.
-// precondition: the kernel has returned from kernel_main().
-// postcondition: when termination_master is false, the call does not wait for other clients.
-FORCE_INLINE void end_fabric_mux_client_if_not_ended(FabricMuxV1BindingToken token, bool termination_master) {
-    using namespace fabric_mux_v1_binding;
-    if (client_state(token) == FabricMuxClientState::ENDED) {
-        return;
-    }
-    if ((arg(token, IS_TERMINATION_MASTER) != 0) != termination_master) {
-        return;
-    }
-    fabric_endpoint_terminate(token);
+    runtime_interface::fabric_mux_v1_binding::end_client(token);
 }
 
 // assumes packet header is correctly populated

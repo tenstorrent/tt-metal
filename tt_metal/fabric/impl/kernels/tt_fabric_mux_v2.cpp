@@ -7,10 +7,11 @@
 
 void kernel_main() {
     set_l1_data_cache<false>();
-    if constexpr (tt::tt_fabric::mux_v2::ct_args::l1_placement == 1) {
+    using tt::tt_fabric::mux_v2::ct_args::L1PlacementKind;
+    if constexpr (tt::tt_fabric::mux_v2::ct_args::l1_placement == L1PlacementKind::PROGRAM_CIRCULAR_BUFFER) {
         tt::tt_fabric::mux_v2::kernel::l1_base_address =
             get_write_ptr(tt::tt_fabric::mux_v2::ct_args::program_local_l1_cb_index);
-    } else if constexpr (tt::tt_fabric::mux_v2::ct_args::l1_placement == 2) {
+    } else if constexpr (tt::tt_fabric::mux_v2::ct_args::l1_placement == L1PlacementKind::M2_CRTA) {
         tt::tt_fabric::mux_v2::kernel::l1_base_address = get_common_arg_val<uint32_t>(0);
     }
 

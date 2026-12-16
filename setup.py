@@ -371,6 +371,8 @@ class CMakeBuild(build_ext):
             "fabric/impl/kernels/tt_fabric_mux_v2_forwarder.hpp",
             "fabric/impl/kernels/tt_fabric_mux_v2_manager.hpp",
             "fabric/impl/kernels/tt_fabric_mux_v2_kernel_common.hpp",
+            "fabric/impl/kernels/fabric_mux_binding_support.hpp",
+            "fabric/impl/kernels/fabric_post_kernel_main_cleanup.hpp",
             "hw/**/*",
             "hostdevcommon/api/hostdevcommon/**/*",
             # The Tensor prefetcher kernels and the host/device shared headers they include:

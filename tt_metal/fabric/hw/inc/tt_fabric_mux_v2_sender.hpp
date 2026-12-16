@@ -25,6 +25,11 @@ enum class FabricMuxV2SenderState : uint8_t {
 
 static constexpr uint8_t kInvalidStatusReadTrid = 0xFF;
 
+namespace runtime_interface {
+// Defined in tt_metal/fabric/impl/kernels/fabric_post_kernel_main_cleanup.hpp.
+inline void cleanup_binding(FabricMuxV2BindingToken token);
+}  // namespace runtime_interface
+
 /*
  * Worker client for transient Mux V2.
  *
@@ -56,44 +61,19 @@ static constexpr uint8_t kInvalidStatusReadTrid = 0xFF;
  */
 template <bool EAGER_STAGING = false, uint8_t NUM_BUFFERS = 0>
 class FabricMuxV2Sender {
+    friend void runtime_interface::cleanup_binding(FabricMuxV2BindingToken token);
+
 public:
     static constexpr bool USER_DEFINED_NUM_BUFFERS = NUM_BUFFERS != 0;
 
     FabricMuxV2Sender() = default;
 
-    // Builds the sender of a Metal 2.0 fabric mux binding to a V2 mux (KernelAdvancedOptions::FabricMuxBinding).
+    // Builds a Mux sender using a binding token specified in KernelAdvancedOptions::FabricMuxBinding.
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
         FabricMuxV2Sender sender = build_from_args(arg_idx);
         sender.binding_client_state = token.client_state();
         return sender;
-    }
-
-    // Ends the client of a Metal 2.0 fabric mux binding to a V2 mux if the kernel did not end it: opens the client if
-    // the kernel did not open it, connects it and sends its staged packets if the kernel left it staging, then closes
-    // it.
-    // precondition: the kernel has returned from kernel_main().
-    static void end_binding_client_if_not_ended(FabricMuxV2BindingToken token) {
-        FabricMuxV2Sender sender = build_from_binding(token);
-        switch (sender.binding_client_state->state) {
-            case FabricMuxClientState::ENDED: return;
-            case FabricMuxClientState::NOT_STARTED: sender.open_blocking(); break;
-            case FabricMuxClientState::STAGING:
-                // A status read of the kernel can still write the scratch (the teardown semaphore).
-                noc_async_read_barrier(noc_index);
-                sender.resolve_l1_base();
-                sender.deferred_count = sender.binding_client_state->num_staged_packets;
-                sender.wait_until_ready_blocking();
-                sender.open_finish();
-                break;
-            case FabricMuxClientState::STARTED:
-                // The address poll uses the teardown semaphore as scratch, and close() waits for the mux to count it
-                // up from 0.
-                sender.resolve_l1_base();
-                *sender.teardown_ptr = 0;
-                break;
-        }
-        sender.close();
     }
 
     static FabricMuxV2Sender build_from_args(std::size_t& arg_idx) {

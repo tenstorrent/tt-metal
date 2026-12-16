@@ -21,6 +21,8 @@
 #include "internal/tensix_functions.h"
 #include "c_tensix_core.h"
 #include "kernel_includes.hpp"
+// This header must be included after kernel_includes.hpp.
+#include "internal/fabric_cleanup.hpp"
 #if defined ALIGN_LOCAL_CBS_TO_REMOTE_CBS
 #include "api/remote_circular_buffer.h"
 #endif
@@ -73,11 +75,8 @@ uint32_t _start() {
     WAYPOINT("K");
     RiscvPmcBegin();
     kernel_main();
+    FabricCleanup();
     RiscvPmcEnd();
-#ifdef END_FABRIC_MUX_CLIENTS_NOT_ENDED
-    // A Metal 2.0 kernel with fabric mux bindings: end each mux client that the kernel did not end.
-    END_FABRIC_MUX_CLIENTS_NOT_ENDED();
-#endif
     WAYPOINT("KD");
     // Unregister all the DFB L1 extents this RISC declared in the DFB ctor. Done here rather than in the dtor so
     // DFBs stays trivially copyable.

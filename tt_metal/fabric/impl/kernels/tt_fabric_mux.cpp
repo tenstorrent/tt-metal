@@ -39,14 +39,18 @@ constexpr size_t NUM_ITERS_BETWEEN_TEARDOWN_CHECKS = get_compile_time_arg_val(15
 constexpr ProgrammableCoreType CORE_TYPE = static_cast<ProgrammableCoreType>(get_compile_time_arg_val(16));
 constexpr bool wait_for_fabric_endpoint = get_compile_time_arg_val(17) == 1;
 
-// In program-local L1, the mux's addresses above, and the regions to clear in the runtime args, are offsets into its
-// map, and the mux publishes the map's address in semaphore l1_base_semaphore_id for its clients.
-// fabric_router_status_address is the router's, so it stays absolute. l1_placement says where the map is:
-//   0: at the addresses above (not in program-local L1);
-//   1: in the circular buffer at program_local_l1_cb_index (FabricMuxConfig::place_in_program_local_l1);
-//   2: at the address in the first common runtime arg (FabricMuxConfig::place_in_caller_reserved_l1).
-constexpr uint32_t l1_placement = get_compile_time_arg_val(18);
-constexpr bool in_program_local_l1 = l1_placement != 0;
+// Where the mux's memory map is: the regions at status_address through local_fabric_router_status_address above.
+// FabricMuxConfig defines the same values.
+enum class L1PlacementKind : uint32_t {
+    FIXED_ADDRESSES = 0,          // the map starts at the config's base_l1_address; these args are L1 addresses
+    PROGRAM_CIRCULAR_BUFFER = 1,  // the map is the circular buffer at program_local_l1_cb_index
+    M2_CRTA = 2,                  // the map starts at the address in the first common runtime arg (Metal 2.0)
+};
+// For the other placements than FIXED_ADDRESSES, these args and the regions to clear in the runtime args are offsets
+// from the start of the map, and the mux publishes the start address in semaphore l1_base_semaphore_id for its
+// clients. fabric_router_status_address is the router's, so it stays an L1 address.
+constexpr auto l1_placement = static_cast<L1PlacementKind>(get_compile_time_arg_val(18));
+constexpr bool in_program_local_l1 = l1_placement != L1PlacementKind::FIXED_ADDRESSES;
 constexpr uint32_t program_local_l1_cb_index = get_compile_time_arg_val(19);
 constexpr uint32_t l1_base_semaphore_id = get_compile_time_arg_val(20);
 
@@ -149,9 +153,9 @@ void kernel_main() {
     size_t rt_args_idx = 0;
 
     size_t l1_base = 0;
-    if constexpr (l1_placement == 1) {
+    if constexpr (l1_placement == L1PlacementKind::PROGRAM_CIRCULAR_BUFFER) {
         l1_base = get_write_ptr(program_local_l1_cb_index);
-    } else if constexpr (l1_placement == 2) {
+    } else if constexpr (l1_placement == L1PlacementKind::M2_CRTA) {
         l1_base = get_common_arg_val<uint32_t>(0);
     }
 

@@ -534,10 +534,18 @@ uint32_t FabricMuxConfig::place_in_caller_reserved_l1(uint32_t l1_base_semaphore
 }
 
 uint32_t FabricMuxConfig::l1_placement_compile_time_arg() const {
+    // Where the mux kernel's L1 map is.
+    // The mux kernel defines the same values (tt_fabric_mux.cpp, compile-time arg 18).
+    enum class L1PlacementKind : uint32_t {
+        FIXED_ADDRESSES = 0,
+        PROGRAM_CIRCULAR_BUFFER = 1,
+        M2_CRTA = 2,
+    };
     if (!in_program_local_l1_) {
-        return 0;
+        return static_cast<uint32_t>(L1PlacementKind::FIXED_ADDRESSES);
     }
-    return l1_base_in_common_runtime_arg_ ? 2 : 1;
+    return static_cast<uint32_t>(
+        l1_base_in_common_runtime_arg_ ? L1PlacementKind::M2_CRTA : L1PlacementKind::PROGRAM_CIRCULAR_BUFFER);
 }
 
 bool FabricMuxConfig::is_in_program_local_l1() const { return in_program_local_l1_; }
