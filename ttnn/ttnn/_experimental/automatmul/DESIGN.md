@@ -7820,6 +7820,13 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
     0.113 -> +0.049 / 0.111. Measured evidence so far: glx q27_inproj 2/32 53.0 us (hrv 263925, ILNOC1 off) vs 2/20
     56.0-56.3 (272353), other chip and tree: the new pick about 5.5 % faster (est.). Galaxy job 285764 measures il_head
     27/1 vs 18/1 and q27_inproj 2/20 vs 2/32 on one chip; the qb2 move needs a QB2 arm.
+  - krn's RDP probe (285845, QB2 d0, 8 / 16 / 32 readers into bank 1's NoC1 door, `fp_model/krn/rdp/out_285845`):
+    17.7-18.4 / 24.3-25.5 / 25.2-25.8 / 44-46 cycles per read at 64 / 1024 / 1088 / 2048 B (1088 B: 42-43 B/clk). So
+    the NoC1 door is slower per read than the NoC0 (MRISC) door of 285773 (15.77 at 64 B, 46.8 B/clk at 1088 B): the
+    per-read floor and the rate are per door, and noc::door_read_floor is the NoC0 door's. ILCF2's busiest door is a
+    NoC0 door except for ILNOC1's cross banks; the NoC1 door's floor enters when those reads bind (not yet priced
+    apart). A 1088 B tile read as 1024 + 64 costs ~42 door cycles against 25.4 whole: the per-request floor is real.
+    No NoC0 traffic to that bank ran at the same time, so per-door vs per-bank slots stays open.
   - What 162 stood in for (§4 PRV-1, open): a door's slots held longer while its responses wait on a shared response
     link (the row-11 two-door link, round 12), which the closed form does not price; the il picks are now 7.8 % under.
 
