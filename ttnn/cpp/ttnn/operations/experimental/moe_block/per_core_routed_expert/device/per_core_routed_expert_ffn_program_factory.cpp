@@ -18,6 +18,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 
+#include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
@@ -33,6 +34,12 @@ constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
 // once, so the larger the units the fewer weight bytes per call (the DRAM reads pace the op).
 constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
+// Cores per team (kernels/expert_team.hpp): only a team's leader reads the weights from DRAM, the other members read
+// them from its L1, so the weight bytes per call fall by about this factor. Teams pay off where the weight reads pace
+// the op: 2 KB (bf16) weight tiles, not bfloat8_b's (MAGI-2's experts at 14,528 rows a device: bf16 4.56 -> 3.87 ms
+// with teams of 2, the same with 3 or 4, 4.14 with 8; bfloat8_b 3.35 -> 3.47 ms, the team coupling costing more than
+// the halved reads save).
+constexpr uint32_t TEAM_SIZE = 2;
 
 constexpr uint32_t CB_X_RM = tt::CBIndex::c_0;
 constexpr uint32_t CB_GATE_UP = tt::CBIndex::c_1;
@@ -94,12 +101,15 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
 
     // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles; then the
-    // core's work queue box (2 records).
+    // core's work queue box (2 records) and team scratch (kernels/expert_team.hpp: inbox, forward source, done words).
     const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
-    const uint32_t routing_bytes = 6 * routing_stride + 64;
+    const uint32_t routing_bytes = 6 * routing_stride + 256;
 
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t num_cores = grid.x * grid.y;
+    // teams of the cores past the dealer (core 0); one core alone: no dealer, a team of one
+    const uint32_t team_size = num_cores > TEAM_SIZE && weight_tile_bytes >= BF16_TILE_BYTES ? TEAM_SIZE : 1;
+    const uint32_t num_teams = num_cores > 1 ? (num_cores - 1) / team_size : 1;
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
     const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
@@ -129,6 +139,18 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         l1_budget);
 
     const CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
+    const uint32_t sem_gu_ready = ttnn::experimental::ccl::add_semaphore_descriptor(desc, cores);
+    const uint32_t sem_dn_ready = ttnn::experimental::ccl::add_semaphore_descriptor(desc, cores);
+    const uint32_t sem_fwd = ttnn::experimental::ccl::add_semaphore_descriptor(desc, cores);
+    const uint32_t sem_ack = ttnn::experimental::ccl::add_semaphore_descriptor(desc, cores);
+    // every core's NoC x | y << 16 in the kernels' row-major order (logical index y * grid.x + x)
+    std::vector<uint32_t> core_xy;
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            const CoreCoord w = device->worker_core_from_logical_core(CoreCoord(x, y));
+            core_xy.push_back(static_cast<uint32_t>(w.x) | (static_cast<uint32_t>(w.y) << 16));
+        }
+    }
     const auto add_cb = [&](uint32_t index, uint32_t pages, tt::DataFormat format, uint32_t page_size) {
         desc.cbs.push_back(CBDescriptor{
             .total_size = pages * page_size,
@@ -183,6 +205,12 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
+        {"team_size", team_size},
+        {"num_teams", num_teams},
+        {"sem_gu_ready", sem_gu_ready},
+        {"sem_dn_ready", sem_dn_ready},
+        {"sem_fwd", sem_fwd},
+        {"sem_ack", sem_ack},
     };
     // the activation (common/kernels/expert_activation.hpp; RoutedExpertActivation's codes are its kinds) with its
     // default constants
@@ -219,6 +247,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     reader_args.push_back(t.x_row_index.buffer());
     // without x_tail its slot holds x (never read past x's rows)
     reader_args.push_back(t.x_tail.has_value() ? t.x_tail->buffer() : t.x.buffer());
+    for (const uint32_t xy : core_xy) {
+        reader_args.push_back(xy);
+    }
     reader.emplace_common_runtime_args(reader_args);
     reader.config = tt::tt_metal::ReaderConfigDescriptor{};
 
@@ -233,6 +264,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(t.down_proj.buffer());
     writer_args.push_back(output.buffer());
+    for (const uint32_t xy : core_xy) {
+        writer_args.push_back(xy);
+    }
     writer.emplace_common_runtime_args(writer_args);
     writer.config = tt::tt_metal::WriterConfigDescriptor{};
 

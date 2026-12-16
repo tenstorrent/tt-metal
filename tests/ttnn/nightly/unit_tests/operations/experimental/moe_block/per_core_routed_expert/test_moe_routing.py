@@ -102,10 +102,15 @@ ROUTER_CASES = {
     "two_heads_top8": (2, 97, 128, 64, 8, 1.0, "sigmoid"),
     "softmax_top2": (1, 64, 384, 32, 2, 1.0, "softmax"),
     "top1_odd_rows": (3, 5, 96, 96, 1, 1.0, "sigmoid"),
+    # sigmoid routing runs fused (scores, top-k and weights in one program) where it fits: MAGI-2's shape, more rows
+    # than cores, k past one routing tile
+    "magi2_fused": (3, 1024, 256, 256, 6, 4.9, "sigmoid"),
+    "top10_odd_rows": (2, 300, 256, 256, 10, 1.0, "sigmoid"),
+    "top16_two_tiles": (1, 96, 128, 128, 16, 1.0, "sigmoid"),
 }
 
 
-@pytest.mark.parametrize("case", ci_subset(list(ROUTER_CASES), {"sigmoid_top6", "softmax_top2"}))
+@pytest.mark.parametrize("case", ci_subset(list(ROUTER_CASES), {"sigmoid_top6", "softmax_top2", "magi2_fused"}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router(mesh_device, device_params, case):
     heads, tokens, d, experts, top_k, route_scale, score_func = ROUTER_CASES[case]

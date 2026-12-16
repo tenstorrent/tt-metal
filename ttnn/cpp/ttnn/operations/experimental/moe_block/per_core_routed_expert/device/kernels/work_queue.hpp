@@ -140,14 +140,23 @@ FORCE_INLINE void clear_slots(uint32_t slots_l1, uint32_t num_cores) {
     asm volatile("fence" ::: "memory");
 }
 
-// The dealer: hands out units 0 ... num_units - 1 in request order, then the end (num_units) once to each of the
-// other cores (slots 1 ... num_cores - 1; the dealer is slot 0), and returns when all have had it.
-FORCE_INLINE void deal(uint32_t slots_l1, uint32_t num_cores, uint32_t box_l1, uint32_t num_units) {
+// The dealer: hands out units 0 ... num_units - 1 in request order, then the end (num_units) once to each requester,
+// and returns when all have had it. The requesters: slots 1, 1 + stride, ... (num_requesters of them; the dealer is
+// slot 0).
+FORCE_INLINE void deal(
+    uint32_t slots_l1,
+    uint32_t num_cores,
+    uint32_t box_l1,
+    uint32_t num_units,
+    uint32_t stride = 1,
+    uint32_t num_requesters = 0xFFFFFFFF) {
     const uint32_t replies_l1 = slots_l1 + num_cores * kRecordBytes;
+    const uint32_t requesters = num_requesters < num_cores - 1 ? num_requesters : num_cores - 1;
     uint32_t next = 0;
     uint32_t ended = 0;
-    while (ended + 1 < num_cores) {
-        for (uint32_t w = 1; w < num_cores; ++w) {
+    while (ended < requesters) {
+        for (uint32_t i = 0; i < requesters; ++i) {
+            const uint32_t w = 1 + i * stride;
             volatile tt_l1_ptr uint32_t* req =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots_l1 + w * kRecordBytes);
             volatile tt_l1_ptr uint32_t* rep =
