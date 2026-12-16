@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import zlib
-from collections.abc import Collection, Iterable, Iterator, Mapping, Set as AbstractSet
+from collections.abc import Iterable, Iterator, KeysView, Mapping, Set as AbstractSet
 from math import prod
 
 import ml_dtypes
@@ -95,10 +95,10 @@ class _DefaultRole:
 _DEFAULT_ROLE = _DefaultRole()
 
 
-def _validate_roles(roles: Collection[str] | None) -> frozenset[str] | None:
+def _validate_roles(roles: Iterable[str] | None) -> frozenset[str] | None:
     if roles is None:
         return None
-    if isinstance(roles, (str, bytes, bytearray)) or not isinstance(roles, Iterable):
+    if isinstance(roles, (str, bytes, bytearray, Mapping)) or not isinstance(roles, Iterable):
         raise TypeError(f"roles must be an iterable of role names or None, got {type(roles).__name__}")
     validated: set[str] = set()
     for role in roles:
@@ -115,7 +115,7 @@ def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False
         return None
     if isinstance(names, (str, bytes, bytearray)):
         raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    if preserve_order and isinstance(names, AbstractSet):
+    if preserve_order and isinstance(names, AbstractSet) and not isinstance(names, KeysView):
         raise TypeError("preserve_order=True requires an ordered iterable of names, not an unordered set")
     ordered: list[str] = []
     seen: set[str] = set()
@@ -128,7 +128,7 @@ def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False
     return ordered
 
 
-def inspect_model(model, *, roles: Collection[str] | None = ("param",)) -> dict[str, TensorInfo]:
+def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[str, TensorInfo]:
     """Return ``{fqn: TensorInfo}`` for every tensor of the live ``model`` matching ``roles``, without reading any
     tensor bytes. The live counterpart of :func:`read_index`'s ``entries``.
 
@@ -261,9 +261,8 @@ def _read_live(live: LiveTensor, chunks: list[Chunk]) -> np.ndarray:
 
 
 def _canonical_parameters_from_live(
-    params: list[LiveTensor], names: Iterable[str] | None = None, *, preserve_order: bool = False
+    params: list[LiveTensor], wanted: list[str] | None = None, *, preserve_order: bool = False
 ) -> Iterator[tuple[str, np.ndarray]]:
-    wanted = _validate_names(names, preserve_order=preserve_order)
     by_key = {live.key: live for live in params}
     selected_keys, missing = _select(
         [(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted, preserve_order=preserve_order
@@ -285,7 +284,7 @@ def canonical_parameters(
     model,
     names: Iterable[str] | None = None,
     *,
-    roles: Collection[str] | None = ("param",),
+    roles: Iterable[str] | None = ("param",),
     preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
     """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order (or
@@ -564,18 +563,15 @@ def _iter_canonical_from_index(
     *,
     prefix: str = MODEL_PREFIX,
     role: str | None | _DefaultRole = _DEFAULT_ROLE,
-    names: Iterable[str] | None = None,
+    wanted: list[str] | None = None,
     preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
         default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
-        effective_role: str | None = None if names is not None else default_role
+        effective_role: str | None = None if wanted is not None else default_role
     else:
-        if role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
-            raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
         effective_role = role
-    wanted = _validate_names(names, preserve_order=preserve_order)
     keys = [
         key
         for key in sorted(index.entries)
@@ -632,8 +628,10 @@ def iter_canonical(
     entry's bytes are read only when it is reached, and entries left out are never read. One array is held at a time."""
     if role is not _DEFAULT_ROLE and role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
         raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
+    if index is not None and not isinstance(index, Index):
+        raise TypeError(f"index must be an Index or None, got {type(index).__name__}")
     wanted = _validate_names(names, preserve_order=preserve_order)
     resolved_index = read_index(ckpt_dir) if index is None else index
     return _iter_canonical_from_index(
-        ckpt_dir, resolved_index, prefix=prefix, role=role, names=wanted, preserve_order=preserve_order
+        ckpt_dir, resolved_index, prefix=prefix, role=role, wanted=wanted, preserve_order=preserve_order
     )

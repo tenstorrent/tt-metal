@@ -643,9 +643,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
-            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
-        )
+        assert (
+            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
+        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -1215,11 +1215,51 @@ class TestWeightRulesAndTransforms:
         with expect_error(ValueError, "anchor must be a non-empty string"):
             resolve_root(["a/b"], None, anchor="/", default="Llama")
 
-        # AddOffset accepts np.integer and round-trips bfloat16 cleanly.
+        # AddOffset accepts np.integer and ml_dtypes.bfloat16, handles big-endian bf16, and rejects non-floats/overflow.
         off = AddOffset(np.int64(1))
         assert off.delta == 1.0
+        assert AddOffset(ml_dtypes.bfloat16(1.0)).delta == 1.0
         bf = np.array([1.0, 2.0, 3.0], dtype=ml_dtypes.bfloat16)
         np.testing.assert_array_equal(off.inverse_np(off.forward_np(bf)), bf)
+        be_bf = bf.astype(np.dtype(ml_dtypes.bfloat16).newbyteorder(">"))
+        np.testing.assert_array_equal(off.forward_np(be_bf).astype(np.float32), np.array([2.0, 3.0, 4.0], np.float32))
+        np.testing.assert_array_equal(off.inverse_np(off.forward_np(be_bf)).astype(np.float32), bf.astype(np.float32))
+        with expect_error(ValueError, "floating-point"):
+            off.forward_np(np.array([1, 2], dtype=np.int32))
+        with expect_error(ValueError, "finite"):
+            AddOffset(10**400)
+
+        # per_head == 2 returns an owned non-aliasing copy; odd rotary_dim == per_head is rejected.
+        w_ph2 = np.arange(16, dtype=np.float32).reshape(4, 4)
+        u_ph2 = unpermute_proj_rows(w_ph2, 2)
+        assert u_ph2.flags.owndata and not np.shares_memory(u_ph2, w_ph2)
+        p_ph2 = permute_proj_rows(w_ph2, 2)
+        assert p_ph2.flags.owndata and not np.shares_memory(p_ph2, w_ph2)
+        with expect_error(RuntimeError, "rotary_dim"):
+            unpermute_proj_rows(np.zeros((6, 4), np.float32), 2, rotary_dim=3)
+        with expect_error(TypeError, "rotary_dim must be int"):
+            unpermute_proj_rows(w_ph2, 2, rotary_dim=2.0)
+
+        # apply_to_target does not scan unrelated entries in values; bare class & bad types raise TypeError.
+        rule_off = WeightRule.one_to_one("t", "h", (4, 4), transforms=AddOffset(1.0))
+        out_off = apply_to_target({"t": np.ones((1, 1, 4, 4), np.float32), "unrelated": [[1, 2], [3]]}, rule_off)
+        assert out_off["h"].shape == (4, 4)
+        with expect_error(TypeError, "TensorRef.shape"):
+            WeightRule.one_to_one("t", "h", b"\x02\x04")
+        with expect_error(ValueError, "2-D tensors"):
+            Transpose().forward_np(np.arange(4))
+        with expect_error(TypeError, "skip_transforms"):
+            apply_to_ttml(
+                {"q_hf": np.zeros((8, 4), np.float32)}, WeightRule.one_to_one("q", "q_hf", (8, 4)), skip_transforms=None
+            )
+        # Mixed bfloat16 + int32 promotes cleanly via float64.
+        rule_mix = WeightRule.fuse("m", (TensorRef("a", (2, 2)), TensorRef("b", (2, 2))))
+        assert (
+            apply_to_ttml({"a": np.ones((2, 2), ml_dtypes.bfloat16), "b": np.ones((2, 2), np.int32)}, rule_mix)[
+                "m"
+            ].dtype
+            == np.float64
+        )
 
         # WeightRule.split with valid target_transforms and invalid target_transforms -> TypeError (not AttributeError).
         rule_split_tr = WeightRule.split(
@@ -1415,6 +1455,16 @@ class TestCheckFusedLayout:
         )
         with expect_error(ValueError, "cannot verify fused_segments layout through CustomTransform"):
             check_fused_layout(opaque_fused, dcp.Identity(), (1, 1, 2, 1))
+
+        # stack_dim0 is skipped by check_fused_layout; invalid rule/transform/tp_split raise TypeError.
+        stacked = WeightRule.fuse("s", (TensorRef("e0", (4, 8)), TensorRef("e1", (4, 8))), combine="stack_dim0")
+        check_fused_layout(stacked, dcp.Identity(), (1, 1, 2, 1))
+        with expect_error(TypeError, "WeightRule"):
+            check_fused_layout(None, dcp.Identity(), (1, 1, 2, 1))
+        with expect_error(TypeError, "DCP Transform"):
+            check_fused_layout(cols_2d, None, (1, 1, 1, 2))
+        with expect_error(TypeError, "tp_split"):
+            check_fused_layout(cols_2d, dcp.Identity(), "1112")
 
 
 class TestHfSpec:
@@ -1621,13 +1671,36 @@ class TestWrite:
         assert np.array_equal(got["t1.weight"], expected_nm[1:], equal_nan=True)
         np.testing.assert_array_equal(got["w.weight"], w_t.T.astype(ml_dtypes.bfloat16))
 
-        # Same-dtype multi-target write exercises the detach-copy branch for non-owning slices.
+        # Cross-shard multi-target split detaches the parent buffer immediately so the parent is freed before shard 2.
+        import gc
+        import weakref
+
         fused_same = WeightRule.fuse("gu", (TensorRef("gate.weight", (2, 2)), TensorRef("up.weight", (2, 2))))
-        gu_bf16 = np.arange(8, dtype=np.float32).reshape(4, 2).astype(ml_dtypes.bfloat16)
+        extra_rule = WeightRule.one_to_one("tail", "tail.weight", (2, 2))
+        gu_expected = np.arange(8, dtype=np.float32).reshape(4, 2).astype(ml_dtypes.bfloat16)
+        tail_val = np.arange(8, 12, dtype=np.float32).reshape(2, 2).astype(ml_dtypes.bfloat16)
+        parent_ref: list[weakref.ReferenceType[np.ndarray]] = []
+
+        def cross_shard_stream():
+            gu_local = gu_expected.copy()
+            parent_ref.append(weakref.ref(gu_local))
+            yield "gu", gu_local
+            del gu_local
+            gc.collect()
+            assert parent_ref[0]() is None, "cross-shard multi-target views must detach from parent buffer"
+            yield "tail", tail_val
+
         out_same = hf_format.write(
-            [("gu", gu_bf16)], HfSpec(rules=(fused_same,)), tmp_path / "same_dtype", dtype=ml_dtypes.bfloat16
+            cross_shard_stream(),
+            HfSpec(rules=(fused_same, extra_rule)),
+            tmp_path / "same_dtype",
+            dtype=ml_dtypes.bfloat16,
+            max_shard_size=8,
         )
-        assert_same_tensors(read_safetensors_dir(out_same), {"gate.weight": gu_bf16[:2], "up.weight": gu_bf16[2:]})
+        assert_same_tensors(
+            read_safetensors_dir(out_same),
+            {"gate.weight": gu_expected[:2], "up.weight": gu_expected[2:], "tail.weight": tail_val},
+        )
 
     def test_save_safetensors_streaming_dtypes_metadata_endianness_and_edge_cases(self, tmp_path, expect_error):
         from safetensors import safe_open
@@ -1639,6 +1712,7 @@ class TestWrite:
         bf16 = np.array([[1.0, -3.5], [2.0, 4.0]], dtype=ml_dtypes.bfloat16)
         be_f32 = f32.astype(">f4")
         be_f16 = f16.astype(">f2")
+        be_bf16 = bf16.astype(np.dtype(ml_dtypes.bfloat16).newbyteorder(">"))
         non_contig = f32.T
         empty = np.empty((0, 3), dtype=np.float32)
         scalar = np.array(3.25, dtype=np.float32)
@@ -1651,6 +1725,7 @@ class TestWrite:
                 "bf16": bf16,
                 "be_f32": be_f32,
                 "be_f16": be_f16,
+                "be_bf16": be_bf16,
                 "non_contig": non_contig,
                 "empty": empty,
                 "scalar": scalar,
@@ -1667,12 +1742,128 @@ class TestWrite:
         np.testing.assert_array_equal(loaded["bf16"], bf16)
         np.testing.assert_array_equal(loaded["be_f32"], f32)
         np.testing.assert_array_equal(loaded["be_f16"], f16)
+        np.testing.assert_array_equal(loaded["be_bf16"], bf16)
         np.testing.assert_array_equal(loaded["non_contig"], non_contig)
         assert loaded["empty"].shape == (0, 3) and loaded["empty"].dtype == np.float32
         assert loaded["scalar"].shape == () and loaded["scalar"].item() == 3.25
 
         with expect_error(ValueError, "unsupported safetensors dtype"):
             hf_writer._save_safetensors_streaming({"bad": np.zeros(4, dtype=np.int32)}, tmp_path / "bad.safetensors")
+        with expect_error(ValueError, "'__metadata__' is reserved"):
+            hf_writer._save_safetensors_streaming(
+                {"__metadata__": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "meta.safetensors"
+            )
+        with expect_error(ValueError, "metadata must map str -> str"):
+            hf_writer._save_safetensors_streaming(
+                {"w": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "bad_meta.safetensors", metadata={"n": 1}
+            )
+        with expect_error(ValueError, "'__metadata__' is reserved"):
+            hf_format.write(
+                [],
+                HfSpec(rules=(WeightRule.one_to_one("a", "__metadata__", (2, 2)),)),
+                tmp_path / "meta_out",
+                dtype=np.float32,
+            )
+
+    def test_hardened_validation_symlinks_config_json_and_shard_size(self, tmp_path, expect_error):
+        from ttml.formats.hf import sync_rope_config
+
+        # max_shard_size validation rejects bool, <= 0, non-finite, and invalid units/strings.
+        for bad in (0, -5, "-5GB", "0GB", "nanGB", "infGB", "5XB"):
+            with expect_error(ValueError, "max_shard_size"):
+                hf_format.write([], self.SPEC, tmp_path / "ms", dtype=np.float32, max_shard_size=bad)
+        for bad_t in (False, True, float("nan"), 1.5):
+            with expect_error(TypeError, "max_shard_size"):
+                hf_format.write([], self.SPEC, tmp_path / "ms", dtype=np.float32, max_shard_size=bad_t)
+
+        # Symlinked directory + '..' traversal must resolve symlinks before walking '..'.
+        dir_a = tmp_path / "dir_a"
+        sub = dir_a / "sub"
+        sub.mkdir(parents=True)
+        (dir_a / "regfile").write_bytes(b"x")
+        (dir_a / "dangling").symlink_to(dir_a / "nonexistent_target")
+        link_to_sub = tmp_path / "link_to_sub"
+        link_to_sub.symlink_to(sub)
+        with expect_error(NotADirectoryError, "not a directory"):
+            hf_format.write([], self.SPEC, link_to_sub / ".." / "dangling" / "child", dtype=np.float32)
+        assert not (dir_a / "nonexistent_target").exists()
+        with expect_error(NotADirectoryError, "not a directory"):
+            hf_format.write([], self.SPEC, link_to_sub / ".." / "regfile" / "..", dtype=np.float32)
+
+        # Broken symlinks and directories inside hf_source_dir fail fast instead of silently deleting out_dir files.
+        bad_src = tmp_path / "broken_src"
+        bad_src.mkdir()
+        (bad_src / "config.json").symlink_to(bad_src / "missing_blob")
+        with expect_error(FileNotFoundError, "broken symlink in hf_source_dir"):
+            hf_format.write([], self.SPEC, tmp_path / "out_bs", dtype=np.float32, hf_source_dir=bad_src)
+        dir_src = tmp_path / "dir_src"
+        (dir_src / "config.json").mkdir(parents=True)
+        with expect_error(IsADirectoryError, "expected file in hf_source_dir"):
+            hf_format.write([], self.SPEC, tmp_path / "out_ds", dtype=np.float32, hf_source_dir=dir_src)
+
+        # _prepare_config_json rejects NaN/Infinity and distinguishes True from 1.
+        src_cfg = tmp_path / "src_cfg"
+        src_cfg.mkdir()
+        (src_cfg / "config.json").write_text(
+            '{"model_type": "llama", "tie_word_embeddings": 1, "torch_dtype": "float32"}\n'
+        )
+        a = np.zeros((4, 2), dtype=np.float32)
+        b = np.zeros((4, 2), dtype=np.float32)
+        with expect_error(ValueError, "Out of range float values"):
+            hf_format.write(
+                [("a", a), ("b", b)],
+                self.SPEC,
+                tmp_path / "nan_cfg",
+                dtype=np.float32,
+                hf_source_dir=src_cfg,
+                patch_hf_config=lambda cfg: cfg.__setitem__("rms_norm_eps", float("nan")),
+            )
+        out_bool = hf_format.write(
+            [("a", a), ("b", b)],
+            self.SPEC,
+            tmp_path / "bool_cfg",
+            dtype=np.float32,
+            hf_source_dir=src_cfg,
+            patch_hf_config=lambda cfg: cfg.__setitem__("tie_word_embeddings", True),
+        )
+        assert '"tie_word_embeddings": true' in (out_bool / "config.json").read_text(encoding="utf-8")
+
+        # sync_rope_config handles configs with no rope_scaling attribute (rs is None): updates rope_theta, preserves scaling.
+        v4_cfg = {"rope_theta": 10000.0, "rope_scaling": {"rope_type": "yarn"}}
+        sync_rope_config(SimpleNamespace(rope_theta=500000.0), v4_cfg)
+        assert v4_cfg == {"rope_theta": 500000.0, "rope_scaling": {"rope_type": "yarn"}}
+        v5_cfg = {"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0}}
+        sync_rope_config(SimpleNamespace(rope_theta=500000.0), v5_cfg)
+        assert v5_cfg == {"rope_parameters": {"rope_type": "yarn", "rope_theta": 500000.0, "factor": 4.0}}
+
+        # Passing a bare class (Llama) or .config-less model or bad-return hf_spec fails fast with TypeError.
+        with expect_error(TypeError, r"pass \(Llama, config\)"):
+            hf_format.export_from_checkpoint(tmp_path / "unused", Llama, tmp_path / "cls_out")
+
+        class NoConfigModel:
+            @classmethod
+            def hf_spec(cls, config, parameter_names=None):
+                return self.SPEC
+
+        with expect_error(TypeError, "has no .config attribute"):
+            hf_format.export(NoConfigModel(), tmp_path / "no_cfg")
+
+        class BadReturnModel:
+            config = object()
+
+            @classmethod
+            def hf_spec(cls, config, parameter_names=None):
+                return "not-an-hf-spec"
+
+        with expect_error(TypeError, "must return an HfSpec"):
+            from ttml.formats.hf._spec import resolve_spec
+
+            resolve_spec((BadReturnModel, object()), ("a",))
+
+        # _natural_key handles Unicode superscript digits without crashing.
+        from ttml.formats.hf._writer import _natural_key
+
+        assert _natural_key("layer²") == ((1, "layer²"),)
 
     def test_f32_to_bf16_rounds_nearest_even_and_failed_nested_out_dir_cleans_parents(self, tmp_path, expect_error):
         # Half-ULP tie-to-even values: 0x3f808000 -> 0x3f80 (even), 0x3f818000 -> 0x3f82 (even), 0x3f808001 -> 0x3f81.

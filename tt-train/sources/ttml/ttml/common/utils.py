@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import operator
 import os, random
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -170,45 +171,59 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
-def _proj_rows_per_head(w: np.ndarray, n_heads: int, *, require_even: bool = True) -> int:
+def _validate_int_arg(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be int, not bool")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
+
+
+def _proj_rows_per_head(w: np.ndarray, n_heads: int) -> int:
+    if not isinstance(w, np.ndarray):
+        raise TypeError(f"expected np.ndarray, got {type(w).__name__}")
     if w.ndim < 1:
         raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
-    if n_heads <= 0:
-        raise RuntimeError(f"n_heads must be positive, got {n_heads}")
+    heads = _validate_int_arg(n_heads, "n_heads")
+    if heads <= 0:
+        raise RuntimeError(f"n_heads must be positive, got {heads}")
     rows = w.shape[0]
-    if rows % n_heads != 0:
-        raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
-    per_head = rows // n_heads
-    if require_even and per_head % 2 != 0:
-        raise RuntimeError(f"rows per head {per_head} must be even")
-    return per_head
+    if rows % heads != 0:
+        raise RuntimeError(f"rows {rows} not divisible by n_heads {heads}")
+    return rows // heads
 
 
 def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, *, to_interleaved: bool) -> np.ndarray:
     """Reorder axis 0 between HF's ``[first_half, second_half]`` and TTML's interleaved RoPE pairs."""
-    per_head = _proj_rows_per_head(w, n_heads, require_even=rotary_dim is None)
-    if rotary_dim is not None and rotary_dim != per_head:
-        if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
-            raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
-        half = rotary_dim // 2
-        tail = w.shape[1:]
-        heads = w.reshape(n_heads, per_head, *tail)
-        out = np.empty(heads.shape, dtype=w.dtype)
-        if to_interleaved:
-            out[:, 0:rotary_dim:2] = heads[:, :half]
-            out[:, 1:rotary_dim:2] = heads[:, half:rotary_dim]
-        else:
-            out[:, :half] = heads[:, 0:rotary_dim:2]
-            out[:, half:rotary_dim] = heads[:, 1:rotary_dim:2]
-        out[:, rotary_dim:] = heads[:, rotary_dim:]
-        out.shape = w.shape
-        return out
+    per_head = _proj_rows_per_head(w, n_heads)
+    heads_n = operator.index(n_heads)
+    if rotary_dim is not None:
+        rdim = _validate_int_arg(rotary_dim, "rotary_dim")
+        if rdim % 2 != 0 or not 0 < rdim <= per_head:
+            raise RuntimeError(f"rotary_dim {rdim} must be even and in (0, rows per head {per_head}]")
+        if rdim < per_head:
+            half = rdim // 2
+            tail = w.shape[1:]
+            heads = w.reshape(heads_n, per_head, *tail)
+            out = np.empty(heads.shape, dtype=w.dtype)
+            if to_interleaved:
+                out[:, 0:rdim:2] = heads[:, :half]
+                out[:, 1:rdim:2] = heads[:, half:rdim]
+            else:
+                out[:, :half] = heads[:, 0:rdim:2]
+                out[:, half:rdim] = heads[:, 1:rdim:2]
+            out[:, rdim:] = heads[:, rdim:]
+            out.shape = w.shape
+            return out
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
     shape_2d = (
-        (n_heads, 2, per_head // 2, *w.shape[1:]) if to_interleaved else (n_heads, per_head // 2, 2, *w.shape[1:])
+        (heads_n, 2, per_head // 2, *w.shape[1:]) if to_interleaved else (heads_n, per_head // 2, 2, *w.shape[1:])
     )
     out = np.ascontiguousarray(w.reshape(shape_2d).swapaxes(1, 2))
+    if np.shares_memory(out, w):
+        out = out.copy()
     out.shape = w.shape
     return out
 
@@ -464,7 +479,7 @@ def summary(model) -> None:
     sep = "=" * total_w
     thin_sep = "-" * total_w
 
-    header = f" {col_name:<{name_w}} | {col_shape:<{shape_w}} | {col_nparams:>{nparams_w}} | {col_train}"
+    header = f" {col_name:<{name_w}} | {col_shape:<{shape_w}} " f"| {col_nparams:>{nparams_w}} | {col_train}"
 
     lines = [sep, header, sep]
 
@@ -474,7 +489,7 @@ def summary(model) -> None:
             lines.append(thin_sep)
         prev_trainable = is_train
         mark = "Yes" if is_train else "No"
-        lines.append(f" {name:<{name_w}} | {str(shape):<{shape_w}} | {n:>{nparams_w},} | {mark}")
+        lines.append(f" {name:<{name_w}} | {str(shape):<{shape_w}} " f"| {n:>{nparams_w},} | {mark}")
 
     total = sum(e[2] for e in entries)
     total_train = sum(e[2] for e in trainable)

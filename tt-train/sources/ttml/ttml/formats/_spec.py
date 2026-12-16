@@ -5,8 +5,8 @@
 """Format-agnostic declarative weight conversion primitives and NumPy rule executor.
 
 Models declare how canonical TTML parameters map to external-format tensors as a sequence of symmetric
-:class:`WeightRule` entries. Each rule links one or more canonical TTML :class:`TensorRef`s to one or more
-target-format :class:`TensorRef`s through a :class:`GroupLayout` (``"single"``, ``"concat_rows"``, ``"concat_cols"``,
+:class:`WeightRule` entries. Each rule links one or more canonical TTML :class:`TensorRef` entries to one or more
+target-format :class:`TensorRef` entries through a :class:`GroupLayout` (``"single"``, ``"concat_rows"``, ``"concat_cols"``,
 or ``"stack_dim0"``) and declarative, invertible :class:`TensorTransform` descriptors (:class:`Transpose`,
 :class:`RopePermute`, :class:`AddOffset`, or :class:`CustomTransform`).
 
@@ -86,8 +86,8 @@ def resolve_root(
         raise ValueError("anchor must be a non-empty string")
     if not isinstance(default, str):
         raise TypeError(f"default must be str, got {type(default).__name__}")
-    if not default:
-        raise ValueError("default must be a non-empty string")
+    if not default.strip("/") or default.endswith("/"):
+        raise ValueError("default must be a non-empty string without a trailing '/'")
     names: set[str] | None = (
         set(validate_str_iterable(parameter_names, source="parameter_names", item_desc="parameter names"))
         if parameter_names is not None
@@ -105,7 +105,7 @@ def resolve_root(
             )
             is not None
         ):
-            resolved_root = found.removesuffix(suffix)
+            resolved_root = found.removesuffix(suffix).rstrip("/")
         elif names and (prefixes := [p for n in names if "/" in n and (p := n.split("/", 1)[0])]):
             resolved_root = min(prefixes)
         else:
@@ -113,8 +113,8 @@ def resolve_root(
     else:
         if not isinstance(root, str):
             raise TypeError(f"root must be str or None, got {type(root).__name__}")
-        if not root:
-            raise ValueError("root must be a non-empty string")
+        if not root.strip("/") or root.endswith("/"):
+            raise ValueError("root must be a non-empty string without a trailing '/'")
         resolved_root = root
     return resolved_root, names
 
@@ -159,9 +159,15 @@ class Transpose(TensorTransform):
         return self._check_2d(shape)
 
     def forward_np(self, array: np.ndarray) -> np.ndarray:
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"Transpose expects np.ndarray, got {type(array).__name__}")
+        self._check_2d(array.shape)
         return array.T
 
     def inverse_np(self, array: np.ndarray) -> np.ndarray:
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"Transpose expects np.ndarray, got {type(array).__name__}")
+        self._check_2d(array.shape)
         return array.T
 
 
@@ -206,9 +212,15 @@ class RopePermute(TensorTransform):
         return self._check_shape(shape)
 
     def forward_np(self, array: np.ndarray) -> np.ndarray:
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"RopePermute expects np.ndarray, got {type(array).__name__}")
+        self._check_shape(array.shape)
         return unpermute_proj_rows(array, self.num_heads, self.rotary_dim)
 
     def inverse_np(self, array: np.ndarray) -> np.ndarray:
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"RopePermute expects np.ndarray, got {type(array).__name__}")
+        self._check_shape(array.shape)
         return permute_proj_rows(array, self.num_heads, self.rotary_dim)
 
 
@@ -220,10 +232,13 @@ class AddOffset(TensorTransform):
 
     def __post_init__(self) -> None:
         if isinstance(self.delta, (bool, np.bool_)) or not isinstance(
-            self.delta, (int, float, np.integer, np.floating)
+            self.delta, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
         ):
             raise TypeError(f"AddOffset.delta must be a finite float, got {type(self.delta).__name__}")
-        val = float(self.delta)
+        try:
+            val = float(self.delta)
+        except OverflowError:
+            raise ValueError(f"AddOffset.delta must be finite, got {self.delta!r}") from None
         if not math.isfinite(val):
             raise ValueError(f"AddOffset.delta must be finite, got {self.delta!r}")
         object.__setattr__(self, "delta", val)
@@ -235,12 +250,17 @@ class AddOffset(TensorTransform):
         return shape
 
     def _shift(self, array: np.ndarray, sign: float) -> np.ndarray:
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"AddOffset expects np.ndarray, got {type(array).__name__}")
+        native = array.dtype if array.dtype.byteorder in ("=", "|") else array.dtype.newbyteorder("=")
+        if native not in _FLOAT_DTYPES and not np.issubdtype(native, np.floating):
+            raise ValueError(f"AddOffset requires a floating-point array, got {array.dtype}")
         delta = sign * self.delta
-        if array.dtype == _BF16:
+        if native == _BF16:
             tmp = array.astype(np.float32)
             tmp += np.float32(delta)
-            return tmp.astype(_BF16)
-        return (array + np.asarray(delta, dtype=array.dtype)).astype(array.dtype, copy=False)
+            return tmp.astype(array.dtype)
+        return (array + np.asarray(delta, dtype=native)).astype(array.dtype, copy=False)
 
     def forward_np(self, array: np.ndarray) -> np.ndarray:
         return self._shift(array, 1.0)
@@ -303,7 +323,7 @@ def _apply_shape_transforms(
 def _normalize_transforms(transforms: Any, *, owner: str) -> tuple[TensorTransform, ...]:
     if isinstance(transforms, TensorTransform):
         return (transforms,)
-    if isinstance(transforms, (str, bytes, bytearray)) or not isinstance(transforms, Iterable):
+    if isinstance(transforms, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(transforms, Iterable):
         raise TypeError(f"{owner}: transforms must be an iterable of TensorTransform, got {type(transforms).__name__}")
     result = tuple(transforms)
     for tr in result:
@@ -325,7 +345,7 @@ class TensorRef:
             raise TypeError(f"TensorRef.name must be str, got {type(self.name).__name__}")
         if not self.name:
             raise ValueError("TensorRef.name must be non-empty")
-        if isinstance(self.shape, (str, bytes, bytearray)) or not isinstance(self.shape, Iterable):
+        if isinstance(self.shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(self.shape, Iterable):
             raise TypeError(
                 f"{self.name}: TensorRef.shape must be an iterable of positive ints, got {type(self.shape).__name__}"
             )
@@ -379,7 +399,7 @@ def _combine_shapes(
 
 @dataclass(frozen=True)
 class GroupLayout:
-    """One side of a :class:`WeightRule`: one or more :class:`TensorRef`s combined into a single intermediate array."""
+    """One side of a :class:`WeightRule`: one or more :class:`TensorRef` entries combined into one intermediate array."""
 
     tensors: tuple[TensorRef, ...]
     combine: CombineKind = "single"
@@ -387,7 +407,9 @@ class GroupLayout:
     def __post_init__(self) -> None:
         if isinstance(self.tensors, TensorRef):
             tensors = (self.tensors,)
-        elif isinstance(self.tensors, (str, bytes, bytearray)) or not isinstance(self.tensors, Iterable):
+        elif isinstance(self.tensors, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+            self.tensors, Iterable
+        ):
             raise TypeError(f"GroupLayout.tensors must be an iterable of TensorRef, got {type(self.tensors).__name__}")
         else:
             tensors = tuple(self.tensors)
@@ -450,7 +472,7 @@ class WeightRule:
         transforms: Sequence[TensorTransform] | TensorTransform = (),
     ) -> WeightRule:
         """Convenience constructor for a 1 <-> 1 mapping; infers the TTML shape by applying *transforms* forward."""
-        target_ref = TensorRef(target_name, tuple(target_shape), transforms=transforms)
+        target_ref = TensorRef(target_name, target_shape, transforms=transforms)
         ttml_ref = TensorRef(ttml_name, target_ref.block_shape(direction="forward"))
         return cls(ttml=GroupLayout((ttml_ref,), "single"), target=GroupLayout((target_ref,), "single"))
 
@@ -463,6 +485,8 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for 1 TTML <-> N target (e.g. fused ``qkv_linear``, ``w_gate_up``, stacked EP)."""
+        if isinstance(targets, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(targets, Iterable):
+            raise TypeError(f"WeightRule.fuse targets must be an iterable of TensorRef, got {type(targets).__name__}")
         refs = tuple(targets)
         if not refs:
             raise ValueError("WeightRule.fuse requires at least one target TensorRef")
@@ -486,6 +510,12 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for N TTML <-> 1 target (target fuses tensors TTML holds separately)."""
+        if isinstance(ttml_tensors, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+            ttml_tensors, Iterable
+        ):
+            raise TypeError(
+                f"WeightRule.split ttml_tensors must be an iterable of TensorRef, got {type(ttml_tensors).__name__}"
+            )
         refs = tuple(ttml_tensors)
         if not refs:
             raise ValueError("WeightRule.split requires at least one TTML TensorRef")
@@ -505,7 +535,7 @@ class WeightRule:
 
 def validate_rules(rules: Any, *, source: str = "rules") -> tuple[WeightRule, ...]:
     """Validate that *rules* is a non-empty iterable of :class:`WeightRule` with unique TTML and target names."""
-    if isinstance(rules, (str, bytes, bytearray, Mapping)) or not isinstance(rules, Iterable):
+    if isinstance(rules, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(rules, Iterable):
         raise TypeError(f"{source} must be an iterable of WeightRule, got {type(rules).__name__}")
     materialized = tuple(rules)
     if not materialized:
@@ -528,7 +558,7 @@ def validate_rules(rules: Any, *, source: str = "rules") -> tuple[WeightRule, ..
 
 @dataclass(frozen=True)
 class FormatSpec:
-    """Format-agnostic bidirectional conversion contract built from declarative :class:`WeightRule`s."""
+    """Format-agnostic bidirectional conversion contract built from declarative :class:`WeightRule` entries."""
 
     rules: tuple[WeightRule, ...]
 
@@ -561,34 +591,46 @@ def check_canonical_shape(
     TTML stores 1-D logical tensors as ``[1, ..., 1, cols]`` (rank >= 2), 2-D tensors as ``[1, ..., rows, cols]``
     (rank >= 2), and 3-D dim-0 stacked tensors as ``[D, 1, ..., rows, cols]`` (rank >= 3).
     """
-    shape = tuple(int(dim) for dim in canonical_shape)
-    ndim = len(expected_shape)
+    if isinstance(expected_shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        expected_shape, Iterable
+    ):
+        raise TypeError(
+            f"{name}: expected_shape must be an iterable of positive ints, got {type(expected_shape).__name__}"
+        )
+    expected = tuple(validate_positive_int(dim, what=f"{name}: expected_shape dims") for dim in expected_shape)
+    ndim = len(expected)
+    if ndim not in (1, 2, 3):
+        raise ValueError(f"{name}: expected a 1-D, 2-D, or 3-D expected_shape, got {expected}")
+    if isinstance(canonical_shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        canonical_shape, Iterable
+    ):
+        raise TypeError(
+            f"{name}: canonical_shape must be an iterable of positive ints, got {type(canonical_shape).__name__}"
+        )
+    shape = tuple(validate_positive_int(dim, what=f"{name}: canonical_shape dims") for dim in canonical_shape)
     if ndim == 3:
         if allow_row_padding:
             raise ValueError(f"{name}: allow_row_padding is not supported for 3-D stacked tensors")
-        depth, rows, cols = expected_shape
+        depth, rows, cols = expected
         if len(shape) < 3 or shape[0] != depth or any(d != 1 for d in shape[1:-2]) or shape[-2:] != (rows, cols):
             raise RuntimeError(
-                f"{name}: canonical shape {tuple(canonical_shape)} does not match expected stacked "
-                f"({depth}, ..., {rows}, {cols})"
+                f"{name}: canonical shape {shape} does not match expected stacked ({depth}, ..., {rows}, {cols})"
             )
         return
-    expected_2d = (1, expected_shape[0]) if ndim == 1 else expected_shape
+    expected_2d = (1, expected[0]) if ndim == 1 else expected
     if len(shape) < 2:
-        raise RuntimeError(
-            f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected_2d}"
-        )
+        raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
     if len(shape) > 2:
         if any(dim != 1 for dim in shape[:-2]):
             raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
-        shape = shape[-2:]
+        shape_2d = shape[-2:]
+    else:
+        shape_2d = shape
     if ndim == 1 or not allow_row_padding:
-        if shape != expected_2d:
-            raise RuntimeError(
-                f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected_2d}"
-            )
-    elif expected_2d[0] > shape[0] or expected_2d[1] != shape[1]:
-        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} cannot hold expected 2-D {expected_2d}")
+        if shape_2d != expected_2d:
+            raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
+    elif expected_2d[0] > shape_2d[0] or expected_2d[1] != shape_2d[1]:
+        raise RuntimeError(f"{name}: canonical shape {shape} cannot hold expected 2-D {expected_2d}")
 
 
 def _promoted_dtype(blocks: list[np.ndarray]) -> np.dtype | None:
@@ -597,18 +639,25 @@ def _promoted_dtype(blocks: list[np.ndarray]) -> np.dtype | None:
         return None
     except TypeError:
         native_dtypes = [b.dtype if b.dtype.byteorder in ("=", "|") else b.dtype.newbyteorder("=") for b in blocks]
-        if all(dt in _FLOAT_DTYPES or np.issubdtype(dt, np.floating) for dt in native_dtypes):
-            # Mixed float16 + bfloat16 have no common numpy dtype; promote directly in stack/concatenate.
+        if all(dt in _FLOAT_DTYPES or np.issubdtype(dt, np.floating) or dt.kind in ("i", "u") for dt in native_dtypes):
+            # Mixed float16 + bfloat16 (or bfloat16 + wider ints) have no common numpy dtype; promote via float32.
             return np.result_type(np.float32, *(dt for dt in native_dtypes if dt != _BF16))
         raise
 
 
-def _normalize_skip(skip_transforms: Collection[type[TensorTransform]]) -> tuple[type[TensorTransform], ...]:
-    if not skip_transforms:
-        return ()
+def _normalize_skip(
+    skip_transforms: Collection[type[TensorTransform]] | type[TensorTransform],
+) -> tuple[type[TensorTransform], ...]:
     if isinstance(skip_transforms, type):
-        skip_transforms = (skip_transforms,)
-    types = tuple(skip_transforms)
+        types: tuple[Any, ...] = (skip_transforms,)
+    elif isinstance(skip_transforms, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        skip_transforms, Iterable
+    ):
+        raise TypeError(
+            f"skip_transforms must be an iterable of TensorTransform subclasses, got {type(skip_transforms).__name__}"
+        )
+    else:
+        types = tuple(skip_transforms)
     for cls in types:
         if not (isinstance(cls, type) and issubclass(cls, TensorTransform)):
             raise TypeError(f"skip_transforms must contain TensorTransform subclasses, got {cls!r}")
@@ -684,15 +733,19 @@ def _execute_rule(
     src_direction: Literal["forward", "inverse"],
     dst_direction: Literal["forward", "inverse"],
     src_is_ttml: bool,
-    skip_transforms: Collection[type[TensorTransform]] = (),
+    skip_transforms: Collection[type[TensorTransform]] | type[TensorTransform] = (),
     copy_views: bool = True,
 ) -> dict[str, np.ndarray]:
+    if not isinstance(values, Mapping):
+        raise TypeError(f"values must be a mapping of name -> array, got {type(values).__name__}")
     skip = _normalize_skip(skip_transforms)
     src_blocks: list[np.ndarray] = []
+    src_raws: list[np.ndarray] = []
     for ref in src_group.tensors:
         if ref.name not in values:
             raise RuntimeError(f"{ref.name}: missing from values")
         raw = np.asarray(values[ref.name])
+        src_raws.append(raw)
         if src_is_ttml:
             arr = _reshape_from_canonical(raw, ref)
         else:
@@ -723,7 +776,7 @@ def _execute_rule(
         # *values* (without copying again if a transform or combine step already allocated a fresh buffer).
         # On import, return the transformed array directly without an extra copy.
         if src_is_ttml:
-            if copy_views and (not out.flags.owndata or any(np.shares_memory(out, v) for v in values.values())):
+            if copy_views and (not out.flags.owndata or any(np.shares_memory(out, v) for v in src_raws)):
                 result[ref.name] = out.copy()
             else:
                 result[ref.name] = out
@@ -736,9 +789,11 @@ def apply_to_ttml(
     target_values: Mapping[str, np.ndarray],
     rule: WeightRule,
     *,
-    skip_transforms: Collection[type[TensorTransform]] = (),
+    skip_transforms: Collection[type[TensorTransform]] | type[TensorTransform] = (),
 ) -> dict[str, np.ndarray]:
     """Convert target-format tensors in *target_values* into canonical TTML arrays according to *rule*."""
+    if not isinstance(rule, WeightRule):
+        raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
     return _execute_rule(
         target_values,
         rule.target,
@@ -754,7 +809,7 @@ def apply_to_target(
     ttml_values: Mapping[str, np.ndarray],
     rule: WeightRule,
     *,
-    skip_transforms: Collection[type[TensorTransform]] = (),
+    skip_transforms: Collection[type[TensorTransform]] | type[TensorTransform] = (),
     copy: bool = True,
 ) -> dict[str, np.ndarray]:
     """Convert canonical TTML arrays in *ttml_values* into target-format tensors according to *rule*.
@@ -762,6 +817,8 @@ def apply_to_target(
     When *copy* is True (default), each returned target tensor is an owned array that never aliases *ttml_values*.
     Pass ``copy=False`` when the caller will immediately cast or copy the result and wants to avoid a redundant copy.
     """
+    if not isinstance(rule, WeightRule):
+        raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
     return _execute_rule(
         ttml_values,
         rule.ttml,

@@ -997,3 +997,13 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
 
     with expect_error(TypeError, "ordered iterable"):
         dcp.canonical_parameters(object(), names=set(requested), preserve_order=True)
+    # Ordered dict.keys() is accepted with preserve_order=True, while Mapping roles and non-Index index are rejected.
+    from_keys = [
+        name
+        for name, _ in dcp.canonical_parameters(object(), names=dict.fromkeys(requested).keys(), preserve_order=True)
+    ]
+    assert from_keys == requested
+    with expect_error(TypeError, "iterable of role names"):
+        dcp.inspect_model(object(), roles={"param": 1})
+    with expect_error(TypeError, "Index or None"):
+        dcp.iter_canonical("unused", index="bad")
