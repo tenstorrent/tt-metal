@@ -1,0 +1,22 @@
+Serve line moved, nothing to set (FastH3 task 2008): /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt names ltx-rt d9b4f57fe8db913bc36615be13426f4db0b3f2fb since 13:24 PST 12-16 (before: c3aa12b56948d8e4dc57859cbd2bf45964c4142c). The serve line's move only: FastH3 changes nothing on a serving box; you roll out by your own rules.
+
+It adds 4 commits, all passed by an independent review (FastH3 task 2002, 13:03 PST: checks 4 of 4 on the head's tree; blx04 job 161 ran the default path and the off key on d9b4f57fe8db itself):
+- 43af2ee2c2d5: the LCM step runs on the device by default for the ErosMax web default (8 small + 3 full LCM) at 5 s 1344x768 with a start picture. 6.41 s unset against 7.43 s off (blx04 job 140); background against dense 1.035 / 0.987 / 1.125 on seeds 42-44.
+- b8e76868a126: the same for text only. 6.17 s against 7.06 s; background 1.19 / 1.03 / 1.14.
+- c378b3b31b80: the table of two-pass recipes that return their second pass's sound, empty: it changes no request.
+- d9b4f57fe8db: the table's first entry, ErosMax fast (3 small + 1 full, Euler): the clip returns the second pass's sound. Side against mid from the same noise, first pass to second, three seeds: -13.22 / -11.28 / -9.96 dB to -15.51 / -14.21 / -11.11 dB. The picture is the same bytes either way.
+
+For users: nothing needs to be set, both changes are on by default. The ErosMax fast entry is keyed by weights file, forwards and sampler, with no size, length or anchors, so it also covers first + last frame and stream clips at 3 + 1 Euler. Reference-soundtrack jobs are unchanged. First + last at 5 s on 8 + 3 keeps the host LCM step.
+
+Off keys:
+- MINIMAX_H3_LCM_DEVICE_STEP=0: the host LCM step again (these two 5 s jobs and the 10 s jobs of the last move).
+- MINIMAX_H3_REFINE_SOUND=off: the first pass's sound again, byte for byte.
+
+Hand-over points:
+1. Lowest commit with every fix it depends on: the device step at 5 s with a start picture 43af2ee2c2d5, at 5 s text only b8e76868a126 (both sit on the value check 3681ba9b426b, in the serve line since c3aa12b56948); the second-pass sound of ErosMax fast d9b4f57fe8db (its table c378b3b31b80 is its parent). The serve commit d9b4f57fe8db has all of them.
+2. Served trees: none has them yet. blx04's users' tree 54bc1bd94258, f302's c43101b15110 (your task 11492) and c3aa12b56948 staged on f202 (your task 11471) each lack all four (git merge-base --is-ancestor: rc 1 for each).
+3. Pins: ltx-server at 7cd01018151a pins neither key anywhere, so there is no pin to lift: set no key.
+
+Not in this move: 3f5bd8629a95 (web default 8 + 3 LCM) and 8f14ca6224ce (picker 4 + 3 LCM) return the second pass's sound too. They landed on ltx-rt at 13:00 PST; their independent review is starting, the serve line follows it, and FastH3 task 1990 sends their note. Until then the serve line stays at d9b4f57fe8db.
+
+[Authored by AI]
