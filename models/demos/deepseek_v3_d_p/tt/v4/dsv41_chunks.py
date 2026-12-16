@@ -4,7 +4,7 @@
 
 """Logical V4.1 chunk metadata in absolute token coordinates, before packing."""
 
-from dataclasses import KW_ONLY, InitVar, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, PrefillChunk, validate_chunks
 
@@ -30,12 +30,13 @@ class PrefillReplayChunk:
     chunk: PrefillChunk
     _: KW_ONLY
     chunk_size: int
-    num_users: InitVar[int]
-    max_seq_len: InitVar[int]
+    num_users: int = field(compare=False, repr=False)
+    max_seq_len: int = field(compare=False, repr=False)
     cached_prefix: int
     prev_token_ids: tuple[int, int, int]
 
-    def __post_init__(self, num_users: int, max_seq_len: int) -> None:
+    def __post_init__(self) -> None:
+        num_users, max_seq_len = self.num_users, self.max_seq_len
         c = self.chunk
         if any(
             type(n) is not int
