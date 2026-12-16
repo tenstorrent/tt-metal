@@ -711,7 +711,7 @@ def test_topk_sfpu_adversarial(
     descending = sort_direction == TopKSortDirection.Descending
     if stable_sort and stimuli_class == "nan_and_infinities":
         pytest.xfail(
-            "the comparator-stable engine orders a NaN above the infinity of its sign (as on main)"
+            "the comparator-stable engine orders a NaN above the infinity of its sign (as on main), #56626"
         )
 
     # Per-test seed for anything drawing from the global RNG (e.g. src_B);

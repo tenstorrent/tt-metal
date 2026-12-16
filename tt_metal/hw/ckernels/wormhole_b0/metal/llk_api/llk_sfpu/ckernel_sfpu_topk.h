@@ -190,7 +190,7 @@ inline void _topk_uint16_move_dest_tile_to_pack_half_(std::uint32_t dst_tile_ind
 // they are transposed into DEST and before their local sort; defuse each output tile once.
 // Called from inside the sfpu wrapper (addr_mod_base already 1, so ADDR_MOD_3 is the incr-0 mod).
 // Instruction count of the _topk_fuse_tile_ replay body; the record and every replay of it use this length.
-constexpr std::uint32_t TOPK_FUSE_BODY_LEN = 15;
+constexpr std::uint32_t TOPK_FUSE_BODY_LEN = 19;
 
 template <bool largest>
 inline void _topk_fuse_tile_() {
@@ -217,6 +217,12 @@ inline void _topk_fuse_tile_() {
     TTI_SFPSHFT((-24) & 0xFFF, 0, p_sfpu::LREG2, 1);
     TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
+    TOPK_SFPENCC_ALL_LANES_ON();
+    // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign as the FPU datacopy's
+    // output did. An infinity is unchanged.
+    TTI_SFPIADD((-255) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+    TTI_SFPSHFT((-23) & 0xFFF, 0, p_sfpu::LREG0, 1);
+    TTI_SFPSHFT(23, 0, p_sfpu::LREG0, 1);
     TOPK_SFPENCC_ALL_LANES_ON();
     TTI_SFPSETCC(0, p_sfpu::LREG0, 0, largest ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
     TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);  // complement enabled lanes
@@ -373,6 +379,18 @@ inline void _topk_stamp_tile_rank_range_(std::uint32_t dst_tile_index, std::uint
             TTI_SFPSETCC(0, p_sfpu::LREG1, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);  // zero lanes -> +0.0
             TOPK_SFPENCC_ALL_LANES_ON();
+            if constexpr (TAG_BITS == 16) {
+                // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign as the FPU datacopy's
+                // output did. An infinity is unchanged.
+                TTI_SFPIADD(
+                    (-255) & 0xFFF,
+                    p_sfpu::LREG1,
+                    p_sfpu::LREG1,
+                    sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+                TTI_SFPSHFT((-23) & 0xFFF, 0, p_sfpu::LREG0, 1);
+                TTI_SFPSHFT(23, 0, p_sfpu::LREG0, 1);
+                TOPK_SFPENCC_ALL_LANES_ON();
+            }
             // Tag with the sequence position, sign-conditioned.
             TTI_SFPOR(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
             TTI_SFPSETCC(0, p_sfpu::LREG0, 0, largest ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
