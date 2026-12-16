@@ -36,12 +36,8 @@ sfpi_inline void calculate_fmod_int32_body(
 
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
-    // fmod(a, b) = a - trunc(a/b) * b, evaluated on the magnitudes. The reciprocal
-    // works on copyman(-1, b) and re-applies the sign, the multiply and the MAD round
-    // symmetrically, and _trunc_body_ masks the sign bit through, so every lane of this
-    // chain equals the signed chain up to the sign of a. That collapses the four
-    // sign-dependent correction branches into unsigned ones; the sign of a is applied
-    // once at the end.
+    // fmod(a, b) = a - trunc(a/b) * b, evaluated on |a| and |b| so the corrections
+    // below are sign-independent; the sign of a is applied once at the end.
     sfpi::vFloat a_abs = sfpi::abs(a);
     sfpi::vFloat b_abs = sfpi::abs(b);
 
