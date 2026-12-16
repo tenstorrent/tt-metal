@@ -312,7 +312,7 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Next: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b2-r b2-a` when job 013 ends, ROWS step 3b, note to sulphur
   (rows, sha256, load route, stem caveat; no change asked), hand-off as a proposal (the line is missed on the streamer scene).
 
-## State 03:58 PST 12-16 (run 7850): job 013 rows, picture rows, hand-off
+## State 03:50 PST 12-16 (run 7850): job 013 rows, picture rows, hand-off
 
 - Chain t1952-blx2 ended rc 0 (run 7842's `t1952-blx2.rc`): blx04 jobs 009 (build, 272 s), 011 (513 s), 013 (392 s), all
   exit 0; box-hours lines written by the chain. Nothing of this task runs on blx04 or yyz2-c21u08 now.
@@ -340,7 +340,7 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Verdict against the line written first: no arm passes. The streamer scene is lost (0.13 or less) on both files at
   one pass 4 and 8 forwards and in the split. The card's file lifts the plain control (+0.15 in the split) and the
   described-speaker scene (split mean 0.08 to 0.19; one pass 8 forwards 0.07 to 0.32, 2 of 3 seeds over 0.30).
-- Sent: ROWS step 3b (03:52 PST); note to sulphur 38011330d069574f (rows, sha256, load route, stem caveat; no change
+- Sent: ROWS step 3b (about 03:47 PST); note to sulphur 38011330d069574f (rows, sha256, load route, stem caveat; no change
   asked; text in `tt-project/t1952/note-sulphur-b.txt`).
 - Not read: word errors (whisper only on yyz2-c31u02, open from 04:30 PST; the name-to-line map of extra1946.py and
   measure1735.py there must be checked for the arm names st, sd-af, wo-af, s8l, s4l, sd8l-af, sd4l-af, wo8l-af).
