@@ -27,6 +27,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_corner_word.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tile_layout.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_value_layout.hpp"
@@ -38,6 +39,19 @@ constexpr bool ZERO_SKIPPED_SLOTS = false;
 #else
 constexpr bool ZERO_SKIPPED_SLOTS = true;
 #endif
+
+// L1 byte address of a scratchpad: the arenas and the mailbox are addressed by
+// raw byte offsets. The RISCs read what the NoC or the other kernel wrote there,
+// so on Quasar DM this is the uncached L1 alias, as DataflowBuffer::get_write_ptr()
+// returns; the Noc API maps it back.
+inline uint32_t scratch_l1(const Scratchpad<uint32_t>& pad) {
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    constexpr uint32_t l1_uncached_offset = MEM_L1_UNCACHED_BASE;
+#else
+    constexpr uint32_t l1_uncached_offset = 0;
+#endif
+    return static_cast<uint32_t>(local_mem::detail::AddressAccess::address(pad.local_mem())) + l1_uncached_offset;
+}
 
 // Everything one point's gather needs, as the reader hands it to the writer
 // through the mailbox. Plain uint32 words so the mailbox is a flat L1 copy.

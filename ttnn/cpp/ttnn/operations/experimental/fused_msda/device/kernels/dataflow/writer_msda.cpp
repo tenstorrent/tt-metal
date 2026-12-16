@@ -29,50 +29,33 @@
 // Tile face layout (bf16, 32x32 = 4 faces of 16x16, 2048 B) is documented in
 // ../msda_tile_layout.hpp. D-tile k holds value columns [k*32, k*32+31].
 //
-// Runtime args:
-//   [0]        output buffer address
-//   [1]        num_output_tiles
-//   [2]        value buffer address (read only with SPLIT_GATHER)
-//   [3 ...]    per output tile: base_page, head, v_rows, where
-//              base_page = b * Q + q_start; rows 0..v_rows-1 go to consecutive pages
-// With MSDA_DEVICE_COUNTS defined, [1] is the address of the (MSDA_BATCH,)
-// uint32 valid query counts and [3], [4] are this core's index and the core
-// count. The writer stages its own copy of the counts in MSDA_WRITER_COUNTS_CB
-// and derives the same tile run as the reader (msda_device_counts.hpp);
-// MSDA_NUM_QUERIES is Q.
-// Compile-time arg order is fixed by fused_msda_program_factory.cpp (writer_ct).
+// Runtime args: core_index, the common num_cores and, with MSDA_HOST_COUNTS,
+// the common valid_counts. The writer derives the same tile
+// run as the reader (msda_device_counts.hpp); with MSDA_DEVICE_COUNTS it stages
+// its own copy of the (MSDA_BATCH,) uint32 counts tensor in its counts
+// scratchpad. MSDA_NUM_QUERIES is Q.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/semaphore.h"
+#include "experimental/kernel_args.h"
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tile_layout.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/msda_device_counts.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/msda_gather_rows.hpp"
 
-constexpr uint32_t output_tile_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t output_page_nbytes = get_compile_time_arg_val(1);  // aligned H*D*2
-constexpr uint32_t D = get_compile_time_arg_val(2);
-constexpr bool SPLIT_GATHER = get_compile_time_arg_val(3) != 0;
-constexpr uint32_t gather_ready_sem_id = get_compile_time_arg_val(4);
-constexpr uint32_t gather_done_sem_id = get_compile_time_arg_val(5);
-constexpr uint32_t gather_mailbox_cb_index = get_compile_time_arg_val(6);
-constexpr uint32_t gather_mailbox_nbytes = get_compile_time_arg_val(7);  // allocated page; 0 without SPLIT_GATHER
-constexpr uint32_t POINTS_PER_BLOCK = get_compile_time_arg_val(8);
-constexpr uint32_t NUM_HEADS = get_compile_time_arg_val(9);
-constexpr uint32_t NUM_KEYS = get_compile_time_arg_val(10);
-constexpr auto VALUE_LAYOUT = static_cast<fused_msda_value_layout::ValueLayout>(get_compile_time_arg_val(11));
-constexpr uint32_t value_stick_nbytes = get_compile_time_arg_val(12);
-constexpr uint32_t value_page_nbytes = get_compile_time_arg_val(13);
-
-constexpr auto output_args = TensorAccessorArgs<14>();
-constexpr auto value_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-#ifdef MSDA_DEVICE_COUNTS
-constexpr auto counts_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
-#endif
+constexpr uint32_t D = get_arg(args::head_dim);
+constexpr bool SPLIT_GATHER = get_arg(args::split_gather) != 0;
+constexpr uint32_t gather_mailbox_nbytes = get_arg(args::gather_mailbox_nbytes);  // 0 without SPLIT_GATHER
+constexpr uint32_t POINTS_PER_BLOCK = get_arg(args::points_per_block);
+constexpr uint32_t NUM_HEADS = get_arg(args::num_heads);
+constexpr uint32_t NUM_KEYS = get_arg(args::num_keys);
+constexpr auto VALUE_LAYOUT = static_cast<fused_msda_value_layout::ValueLayout>(get_arg(args::value_layout));
+constexpr uint32_t value_stick_nbytes = get_arg(args::value_stick_nbytes);
 
 struct WriterGatherCfg {
     static constexpr uint32_t D = ::D;
@@ -103,41 +86,43 @@ static_assert(
     "PointArgs no longer fits the gather mailbox page");
 
 void kernel_main() {
-    const uint32_t output_addr = get_arg_val<uint32_t>(0);
-    const uint32_t value_addr = get_arg_val<uint32_t>(2);
-
-    const auto output_acc = TensorAccessor(output_args, output_addr, output_page_nbytes);
-    [[maybe_unused]] const auto value_acc = TensorAccessor(value_args, value_addr, value_page_nbytes);
+    const auto output_acc = TensorAccessor(tensor::output);
+    [[maybe_unused]] const auto value_acc = TensorAccessor(tensor::value);
 
     Noc noc;
-    CircularBuffer output_tile_cb(output_tile_cb_index);
+    DataflowBuffer output_tile_cb(dfb::output_tile);
 
     [[maybe_unused]] const uint32_t gather_mailbox_l1 =
-        SPLIT_GATHER ? CircularBuffer(gather_mailbox_cb_index).get_write_ptr() : 0u;
-    [[maybe_unused]] Semaphore<> gather_ready(gather_ready_sem_id);
-    [[maybe_unused]] Semaphore<> gather_done(gather_done_sem_id);
+        SPLIT_GATHER
+            ? fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(*scratch::get_token_if_present<"gather_mailbox">()))
+            : 0u;
+    [[maybe_unused]] Semaphore<> gather_ready(sem::gather_ready);
+    [[maybe_unused]] Semaphore<> gather_done(sem::gather_done);
     [[maybe_unused]] uint32_t gather_seq = 0;
 
 #ifdef MSDA_DEVICE_COUNTS
-    const auto counts_acc = TensorAccessor(counts_args, get_arg_val<uint32_t>(1), MSDA_BATCH * sizeof(uint32_t));
+    const auto counts_acc = TensorAccessor(tensor::counts);
     const auto work = fused_msda_work::stage_work_list<MSDA_BATCH, MSDA_NUM_QUERIES, NUM_HEADS>(
-        noc, counts_acc, MSDA_WRITER_COUNTS_CB, get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4));
-    const uint32_t num_output_tiles = work.run.count;
+        noc,
+        counts_acc,
+        fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(scratch::counts)),
+        get_arg(args::core_index),
+        get_arg(args::num_cores));
+#elif defined(MSDA_HOST_COUNTS)
+    const auto work = fused_msda_work::work_list<MSDA_BATCH, MSDA_NUM_QUERIES, NUM_HEADS>(
+        reinterpret_cast<uint32_t>(get_arg(args::valid_counts).begin()),
+        get_arg(args::core_index),
+        get_arg(args::num_cores));
 #else
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(1);
-    uint32_t arg_idx = 3;
+    const fused_msda_work::AllValidWorkList<MSDA_BATCH, MSDA_NUM_QUERIES, NUM_HEADS> work(
+        get_arg(args::core_index), get_arg(args::num_cores));
 #endif
+    const uint32_t num_output_tiles = work.run.count;
     for (uint32_t t = 0; t < num_output_tiles; ++t) {
-#ifdef MSDA_DEVICE_COUNTS
         const auto u = work.unit(t);
         const uint32_t base_page = u.b * MSDA_NUM_QUERIES + u.q_start;
         const uint32_t head = u.head;
         const uint32_t v_rows = u.v_rows;
-#else
-        const uint32_t base_page = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t head = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t v_rows = get_arg_val<uint32_t>(arg_idx++);
-#endif
         const uint32_t head_byte_offset = head * HEAD_NBYTES;
 
         if constexpr (SPLIT_GATHER) {

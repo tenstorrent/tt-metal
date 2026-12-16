@@ -16,8 +16,10 @@ import pytest
 
 from tests.ttnn.unit_tests.operations.experimental.test_fused_msda import (
     LARGE_COUNTS,
+    NUM_VALID_QUERIES_CASES,
     SMALL_COUNTS,
     SPLIT_ROW,
+    test_fused_msda_batch_past_host_counts_limit as _batch_past_host_counts_limit,
     test_fused_msda_l1_check_takes_tiled_head_major_value as _l1_check_takes_tiled_head_major_value,
     test_fused_msda_untilize_and_split_heads_feeds_fused_msda as _untilize_and_split_heads_feeds_fused_msda,
     test_fused_msda_untilize_and_split_heads_repeated_calls_hit_program_cache as _head_major_program_cache,
@@ -28,6 +30,9 @@ from tests.ttnn.unit_tests.operations.experimental.test_fused_msda import (
     test_fused_msda_v2_bevformer_pillar_shape as _v2_bevformer_pillar_shape,
     test_fused_msda_v2_head_major_value_equivalence as _v2_head_major_value_equivalence,
     test_fused_msda_v2_head_major_value_with_num_valid_queries_tensor as _v2_head_major_num_valid_queries_tensor,
+    test_fused_msda_v2_host_counts_at_limit as _v2_host_counts_at_limit,
+    test_fused_msda_v2_num_valid_queries_matches_reference_and_reuses_program as _v2_num_valid_queries_reuses_program,
+    test_fused_msda_v2_num_valid_queries_tensor_matches_host_list as _v2_num_valid_queries_tensor_matches_host_list,
     test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace as _v2_num_valid_queries_tensor_in_trace,
     test_fused_msda_v2_repeated_calls_hit_program_cache as _v2_program_cache,
     test_reference_matches_bevformer_reference as _reference_matches_bevformer_reference,
@@ -62,6 +67,29 @@ def test_fused_msda_v1_repeated_calls_hit_program_cache(device):
 
 def test_fused_msda_v2_repeated_calls_hit_program_cache(device):
     _v2_program_cache(device, 4)
+
+
+# Host counts that change between calls of one cached program: the case that broke the tile lists in #60696.
+@pytest.mark.parametrize("packed", [True, False], ids=["packed", "unpacked"])
+@pytest.mark.parametrize("B,Q,H,counts", NUM_VALID_QUERIES_CASES, ids=["small", "large"])
+def test_fused_msda_v2_num_valid_queries_matches_reference_and_reuses_program(device, B, Q, H, counts, packed):
+    _v2_num_valid_queries_reuses_program(device, B, Q, H, counts, packed)
+
+
+@pytest.mark.parametrize(
+    "B,Q,H,counts,packed", [(*SMALL_COUNTS, True), (*LARGE_COUNTS, False)], ids=["small-packed", "large-unpacked"]
+)
+def test_fused_msda_v2_num_valid_queries_tensor_matches_host_list(device, B, Q, H, counts, packed):
+    _v2_num_valid_queries_tensor_matches_host_list(device, B, Q, H, counts, packed, 32, False)
+
+
+@pytest.mark.parametrize("path", ["v1", "v2-packed", "v2-unpacked"])
+def test_fused_msda_batch_past_host_counts_limit(device, path):
+    _batch_past_host_counts_limit(device, path)
+
+
+def test_fused_msda_v2_host_counts_at_limit(device, expect_error):
+    _v2_host_counts_at_limit(device, expect_error)
 
 
 # Q = 32 + SPLIT_ROW + 1 leaves the writer exactly one row of the tail block to gather.

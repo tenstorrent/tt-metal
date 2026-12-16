@@ -66,7 +66,7 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_corner_word.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tiled_geometry.hpp"
@@ -98,18 +98,6 @@ struct AxisConstants {
     uint32_t secondary_scale;
     uint32_t bias;
     uint32_t extent;
-};
-
-// The circular buffers one geometry pass moves through. Grouped rather than
-// passed positionally: same-typed CB indices in a row let a transposition
-// (geom_x for geom_y) compile cleanly and produce transposed sampling that PCC
-// survives on symmetric shapes.
-struct GeometryPipes {
-    uint32_t geom_x;  // reader -> compute, primary x | secondary x
-    uint32_t geom_y;
-    uint32_t attn;    // reader -> compute
-    uint32_t corner;  // compute -> reader, float32, the corner word in column 16
-    uint32_t scalar;  // compute -> compute, consumed by the reduction
 };
 
 namespace sfpu {
@@ -309,14 +297,20 @@ inline void copy_from(uint32_t new_cb, uint32_t& srca_cb) {
 //
 // The corner tile is float32 and every other pack target bf16, so the packer is
 // reconfigured around the corner pack and left on the scalar CB's format.
+//
+// Inlined, with the DFBs one by one rather than as a struct of references, so
+// the compiler folds their ids. Mind the order: a transposition (geom_x for
+// geom_y) compiles cleanly and PCC survives it on symmetric shapes.
 template <bool FROM_OFFSETS>
-inline void point(const GeometryPipes& cb, const AxisConstants& kx, const AxisConstants& ky, uint32_t& srca_cb) {
-    CircularBuffer geom_x(cb.geom_x);
-    CircularBuffer geom_y(cb.geom_y);
-    CircularBuffer attn(cb.attn);
-    CircularBuffer corner_out(cb.corner);
-    CircularBuffer scalar_out(cb.scalar);
-
+ALWI void point(
+    DataflowBufferAnyPattern& geom_x,      // reader -> compute, primary x | secondary x
+    DataflowBufferAnyPattern& geom_y,      // reader -> compute, primary y | secondary y
+    DataflowBufferAnyPattern& attn,        // reader -> compute
+    DataflowBufferAnyPattern& corner_out,  // compute -> reader, float32, the corner word in column 16
+    DataflowBufferAnyPattern& scalar_out,  // compute -> compute, consumed by the reduction
+    const AxisConstants& kx,
+    const AxisConstants& ky,
+    uint32_t& srca_cb) {
     geom_x.wait_front(1);
     geom_y.wait_front(1);
     attn.wait_front(1);
@@ -327,12 +321,12 @@ inline void point(const GeometryPipes& cb, const AxisConstants& kx, const AxisCo
 
     // Every copy_tile first, then the maths. Interleaving an SFPU op between two
     // copies reconfigures the unpacker mid-window.
-    copy_from(cb.geom_x, srca_cb);
-    copy_tile(cb.geom_x, 0, DST_X);
-    copy_from(cb.geom_y, srca_cb);
-    copy_tile(cb.geom_y, 0, DST_Y);
-    copy_from(cb.attn, srca_cb);
-    copy_tile(cb.attn, 0, DST_ATTN);
+    copy_from(geom_x.get_id(), srca_cb);
+    copy_tile(geom_x.get_id(), 0, DST_X);
+    copy_from(geom_y.get_id(), srca_cb);
+    copy_tile(geom_y.get_id(), 0, DST_Y);
+    copy_from(attn.get_id(), srca_cb);
+    copy_tile(attn.get_id(), 0, DST_ATTN);
 
     rounding_op_tile_init();
     // Every pass names its slots itself, so all of them start at slot 0.
@@ -356,14 +350,14 @@ inline void point(const GeometryPipes& cb, const AxisConstants& kx, const AxisCo
     tile_regs_wait();
     // The corner goes before the scalars: the reader waits on it, the
     // reduction does not need the scalars until after the gather.
-    pack_reconfig_data_format(cb.scalar, cb.corner);
-    pack_tile<true>(DST_X, cb.corner, 0);
+    pack_reconfig_data_format(scalar_out.get_id(), corner_out.get_id());
+    pack_tile<true>(DST_X, corner_out.get_id(), 0);
     corner_out.push_back(1);
-    pack_reconfig_data_format(cb.corner, cb.scalar);
-    pack_tile<true>(DST_NW, cb.scalar, 0);
-    pack_tile<true>(DST_NE, cb.scalar, 1);
-    pack_tile<true>(DST_SW, cb.scalar, 2);
-    pack_tile<true>(DST_SE, cb.scalar, 3);
+    pack_reconfig_data_format(corner_out.get_id(), scalar_out.get_id());
+    pack_tile<true>(DST_NW, scalar_out.get_id(), 0);
+    pack_tile<true>(DST_NE, scalar_out.get_id(), 1);
+    pack_tile<true>(DST_SW, scalar_out.get_id(), 2);
+    pack_tile<true>(DST_SE, scalar_out.get_id(), 3);
     tile_regs_release();
     scalar_out.push_back(4);
 
@@ -394,13 +388,14 @@ inline void point(const GeometryPipes& cb, const AxisConstants& kx, const AxisCo
 // multiplies inf and NaN by zero to zero.
 // ---------------------------------------------------------------------------
 struct BlockPipes {
-    uint32_t rm;         // reader -> compute, row-major [offsets | attn] rows
-    uint32_t operands;   // compute scratch, the row-major page tilized
-    uint32_t ref;        // reader -> compute, the reference tile
-    uint32_t ref_parts;  // the bf16 tiles the matmuls read: ref itself, or its split when float32
-    uint32_t consts;     // reader -> compute once, never popped
-    uint32_t weights;    // compute -> compute, w_NW w_NE w_SW w_SE per group
-    uint32_t corner;     // compute -> reader, float32, corner word_j in column 16 + j, per group
+    DataflowBufferAnyPattern& rm;        // reader -> compute, row-major [offsets | attn] rows
+    DataflowBufferAnyPattern& operands;  // compute scratch, the row-major page tilized
+    DataflowBufferAnyPattern& ref;       // reader -> compute, the reference tile
+    // The bf16 tiles the matmuls read: ref itself, or its split when float32.
+    DataflowBufferAnyPattern& ref_parts;
+    DataflowBufferAnyPattern& consts;   // reader -> compute once, never popped
+    DataflowBufferAnyPattern& weights;  // compute -> compute, w_NW w_NE w_SW w_SE per group
+    DataflowBufferAnyPattern& corner;  // compute -> reader, float32, corner word_j in column 16 + j, per group
 };
 
 // Slot names for the table above. The outputs land where `corner_weights`
@@ -440,18 +435,19 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
     constexpr uint32_t RM_TILES = tg::rm_tiles(POINTS);
     constexpr uint32_t REF_PARTS = REF_FP32 ? tg::FP32_REF_PARTS : 1;
     static_assert(GROUPS <= tg::MAX_GROUPS);
-    CircularBuffer rm(cb.rm);
-    CircularBuffer operands(cb.operands);
-    CircularBuffer ref(cb.ref);
-    CircularBuffer ref_parts(cb.ref_parts);
-    CircularBuffer weights(cb.weights);
-    CircularBuffer corner_out(cb.corner);
+    auto& rm = cb.rm;
+    auto& operands = cb.operands;
+    auto& ref = cb.ref;
+    auto& ref_parts = cb.ref_parts;
+    auto& weights = cb.weights;
+    auto& corner_out = cb.corner;
+    const uint32_t consts = cb.consts.get_id();
 
     rm.wait_front(RM_TILES);
     operands.reserve_back(RM_TILES);
-    tilize_init(cb.rm, RM_TILES, cb.operands);
-    tilize_block(cb.rm, RM_TILES, cb.operands);
-    tilize_uninit(cb.rm, cb.operands);
+    tilize_init(rm.get_id(), RM_TILES, operands.get_id());
+    tilize_block(rm.get_id(), RM_TILES, operands.get_id());
+    tilize_uninit(rm.get_id(), operands.get_id());
     operands.push_back(RM_TILES);
     rm.pop_front(RM_TILES);
 
@@ -460,23 +456,23 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
         // point, so the matmuls read it as bf16 parts instead.
         ref.wait_front(1);
         ref_parts.reserve_back(REF_PARTS);
-        copy_from(cb.ref, srca_cb);
+        copy_from(ref.get_id(), srca_cb);
         tile_regs_acquire();
-        copy_tile(cb.ref, 0, 0);
+        copy_tile(ref.get_id(), 0, 0);
         rounding_op_tile_init();  // the generic SFPU init; the split rounds nothing
         MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::split_bf16_parts, 0, VectorMode::RC)));
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t p = 0; p < REF_PARTS; ++p) {
-            pack_tile<true>(p, cb.ref_parts, p);
+            pack_tile<true>(p, ref_parts.get_id(), p);
         }
         tile_regs_release();
         ref_parts.push_back(REF_PARTS);
         ref.pop_front(1);
         // copy_from left SrcA on the float32 tile; the matmuls unpack the
         // bf16 constants there.
-        reconfig_data_format_srca(cb.ref, cb.consts);
-        srca_cb = cb.consts;
+        reconfig_data_format_srca(ref.get_id(), consts);
+        srca_cb = consts;
     }
 
     operands.wait_front(RM_TILES);
@@ -491,19 +487,19 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
         // Every matmul operand is bf16 32x32, so switching CBs needs no
         // format reconfiguration (see the compute config in the program
         // factory).
-        matmul_init(cb.operands, cb.consts);
-        matmul_tiles(cb.operands, cb.consts, tg::off_tile(g), tg::const_m_off(g), BLK_PXPY);
-        matmul_init(cb.ref_parts, cb.consts);
+        matmul_init(operands.get_id(), consts);
+        matmul_tiles(operands.get_id(), consts, tg::off_tile(g), tg::const_m_off(g), BLK_PXPY);
+        matmul_init(ref_parts.get_id(), consts);
         for (uint32_t p = 0; p < REF_PARTS; ++p) {
-            matmul_tiles(cb.ref_parts, cb.consts, p, tg::const_m_ref(g), BLK_PXPY);
+            matmul_tiles(ref_parts.get_id(), consts, p, tg::const_m_ref(g), BLK_PXPY);
         }
         // M_extent is zero outside row BIAS_COL, and the bias column is 1 in
         // the first part and 0 in the others.
-        matmul_tiles(cb.ref_parts, cb.consts, 0, tg::const_m_extent(g), BLK_EXTENT);
-        srca_cb = cb.consts;  // matmul unpacks in1 to SrcA
+        matmul_tiles(ref_parts.get_id(), consts, 0, tg::const_m_extent(g), BLK_EXTENT);
+        srca_cb = consts;  // matmul unpacks in1 to SrcA
 
-        copy_from(cb.operands, srca_cb);
-        copy_tile(cb.operands, tg::attn_tile(POINTS), BLK_ATTN);
+        copy_from(operands.get_id(), srca_cb);
+        copy_tile(operands.get_id(), tg::attn_tile(POINTS), BLK_ATTN);
 
         if constexpr (GROUPS == 1) {
             solve_group<0>();
@@ -516,14 +512,14 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
         tile_regs_commit();
         tile_regs_wait();
         // The corner tile first: the reader is waiting on it, the reduction is not.
-        pack_reconfig_data_format(cb.weights, cb.corner);
-        pack_tile<true>(BLK_EXTENT, cb.corner, 0);
+        pack_reconfig_data_format(weights.get_id(), corner_out.get_id());
+        pack_tile<true>(BLK_EXTENT, corner_out.get_id(), 0);
         corner_out.push_back(1);
-        pack_reconfig_data_format(cb.corner, cb.weights);
-        pack_tile<true>(DST_NW, cb.weights, 0);
-        pack_tile<true>(DST_NE, cb.weights, 1);
-        pack_tile<true>(DST_SW, cb.weights, 2);
-        pack_tile<true>(DST_SE, cb.weights, 3);
+        pack_reconfig_data_format(corner_out.get_id(), weights.get_id());
+        pack_tile<true>(DST_NW, weights.get_id(), 0);
+        pack_tile<true>(DST_NE, weights.get_id(), 1);
+        pack_tile<true>(DST_SW, weights.get_id(), 2);
+        pack_tile<true>(DST_SE, weights.get_id(), 3);
         tile_regs_release();
         weights.push_back(tg::WEIGHTS_PER_GROUP);
     }
@@ -538,25 +534,25 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
 // column 0. The block's weight tiles stay at the front until its last point,
 // which pops them; the next block's are pushed behind them meanwhile.
 template <uint32_t POINTS>
-inline void extract(const BlockPipes& cb, uint32_t scalar_cb_index, uint32_t point, uint32_t& srca_cb) {
+inline void extract(const BlockPipes& cb, DataflowBufferAnyPattern& scalar_out, uint32_t point, uint32_t& srca_cb) {
     namespace tg = fused_msda_tiled_geometry;
     constexpr uint32_t WEIGHT_TILES = tg::weight_tiles(POINTS);
     const uint32_t first = tg::group_of(point) * tg::WEIGHTS_PER_GROUP;
     const uint32_t e = tg::const_e(POINTS, tg::lane_of(point));
-    CircularBuffer weights(cb.weights);
-    CircularBuffer scalar_out(scalar_cb_index);
+    auto& weights = cb.weights;
+    const uint32_t consts = cb.consts.get_id();
     weights.wait_front(WEIGHT_TILES);
     scalar_out.reserve_back(4);
-    matmul_init(cb.weights, cb.consts);
-    srca_cb = cb.consts;
+    matmul_init(weights.get_id(), consts);
+    srca_cb = consts;
     tile_regs_acquire();
     for (uint32_t c = 0; c < 4; ++c) {
-        matmul_tiles(cb.weights, cb.consts, first + c, e, c);
+        matmul_tiles(weights.get_id(), consts, first + c, e, c);
     }
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t c = 0; c < 4; ++c) {
-        pack_tile<true>(c, scalar_cb_index, c);
+        pack_tile<true>(c, scalar_out.get_id(), c);
     }
     tile_regs_release();
     scalar_out.push_back(4);
