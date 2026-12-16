@@ -502,35 +502,64 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
+def preview_layout(video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=()) -> tuple[torch.Tensor, ...]:
+    """(coords [n, 9] fp32, modality [n] (0 video, 1 audio, 2 text)) of a preview sequence's tokens in order, as
+    `preview_data_proxy.SingleData` packs them: video (T, H, W) raster, audio, text, then per reference image its
+    special token (text) and its (1, h, w) latent tokens (video). Image k sits at time T + 2 + k (past the clip, a gap
+    of 1), its special token at (h, w) = (-1, -1) of the image's grid."""
+    t = video_thw[0]
+    audio_ref_t = (n_audio - 1) // 8 + 1  # the proxy's "magic_audio_ref_t"
+    coords = [
+        get_coords(video_thw, video_thw),  # spatial_rope_interpolation "extra": reference grid = own grid
+        get_coords((n_audio, 1, 1), (audio_ref_t, 1, 1)),
+        get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+    ]
+    modality = [0] * math.prod(video_thw) + [1] * n_audio + [2] * n_text
+    for k, (h, w) in enumerate(ref_hw):
+        t_off = t + 2 + k
+        coords.append(torch.tensor([[t_off, -1, -1, 1, h, w, 1, h, w]], dtype=torch.float32))
+        coords.append(get_coords((1, h, w), (1, h, w), offset_thw=(t_off, 0, 0)))
+        modality += [2] + [0] * (h * w)
+    return torch.cat(coords), torch.tensor(modality)
+
+
 class PreviewSequence:
     """Host-side geometry of one preview sequence, as the data proxy packs it (`preview_data_proxy.SingleData`):
-    video tokens (T, H, W) in raster order, then audio, then text, padded at the end for the sequence-parallel split.
-    The rows reserve `text_slots(n_text)` text rows, so every prompt of a text bucket has the same rows; the token
-    count reaches the attention as a device tensor (`logical_n`). Holds the device RoPE tables and modality masks."""
+    video tokens (T, H, W) in raster order, then audio, then text, then per reference image its special token (text)
+    and its (h, w) latent tokens (video), padded at the end for the sequence-parallel split. The rows reserve
+    `text_slots(n_text)` text rows, so every prompt of a text bucket with the same reference images has the same rows;
+    the token count reaches the attention as a device tensor (`logical_n`). Holds the device RoPE tables and modality
+    masks. `ref_hw`: the latent (h, w) of each reference image (none: text-to-video)."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int,
-                 rope_bands: torch.Tensor | None = None):  # fmt: skip
-        t, h, w = video_thw
-        self.layout, self.video_thw = layout, video_thw
-        self.n_video, self.n_audio, self.n_text = t * h * w, n_audio, n_text
-        self.n = self.n_video + n_audio + n_text
-        self.padded = padded_len(self.n_video + n_audio + text_slots(n_text), layout.sp)
+                 rope_bands: torch.Tensor | None = None, ref_hw=()):  # fmt: skip
+        self.layout, self.video_thw, self.ref_hw = layout, video_thw, tuple(tuple(x) for x in ref_hw)
+        self.n_video, self.n_audio, self.n_text = math.prod(video_thw), n_audio, n_text
+        self.ref_lens = [1 + a * b for a, b in self.ref_hw]  # per image: its special token and its latent tokens
+        self.n_ref = sum(self.ref_lens)
+        self.n = self.n_video + n_audio + n_text + self.n_ref
+        self.padded = padded_len(self.n_video + n_audio + text_slots(n_text) + self.n_ref, layout.sp)
         self.logical_n = replicated(torch.tensor([[[[self.n]]]], dtype=torch.int32), layout.mesh_device, ttnn.uint32,
                                     ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-        audio_ref_t = (n_audio - 1) // 8 + 1  # the proxy's "magic_audio_ref_t"
-        coords = torch.cat([
-            get_coords(video_thw, video_thw),  # spatial_rope_interpolation "extra": reference grid = own grid
-            get_coords((n_audio, 1, 1), (audio_ref_t, 1, 1)),
-            get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
-        ])  # fmt: skip
+        coords, modality = preview_layout(video_thw, n_audio, n_text, self.ref_hw)
         self.coords = coords
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
-        modality = torch.tensor([0] * self.n_video + [1] * n_audio + [2] * n_text + [-1] * (self.padded - self.n))
-        self.masks = modality_masks(modality, layout)
+        self.masks = modality_masks(torch.cat([modality, torch.full((self.padded - self.n,), -1)]), layout)
         # the row-tiles past the video on some device, to the end of the rows (the text bucket's, not the prompt's)
         local = self.padded // layout.sp
         self.masks.tail = [(max(0, self.n_video - (layout.sp - 1) * local) // TILE, local // TILE)]
-        self.noisy_mask = ttnn.add(self.masks[0], self.masks[1])  # video and audio rows carry the diffusion time
+        # the rows carrying the diffusion time (noisy video and audio) and those carrying time 0 (text, special tokens,
+        # reference image tokens)
+        nva = self.n_video + n_audio
+        if self.ref_hw:
+            rows = torch.arange(self.padded).view(1, 1, -1, 1)
+            self.noisy_mask = layout.rows((rows < nva).float())
+            self.clean_mask = layout.rows(((rows >= nva) & (rows < self.n)).float())
+        else:
+            self.noisy_mask = ttnn.add(self.masks[0], self.masks[1])
+            self.clean_mask = self.masks[2]
+        # row of each reference image's special token
+        self.special_rows = [nva + n_text + sum(self.ref_lens[:k]) for k in range(len(self.ref_hw))]
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.pad(x, (0, 0, 0, self.padded - x.shape[0]))
@@ -561,6 +590,7 @@ class PreviewSequencePair:
         self.masks.onehot = cat(fm.onehot, sm.onehot)
         self.masks.bf16 = [cat(a, b) for a, b in zip(fm.bf16, sm.bf16)]
         self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
+        self.clean_mask = cat(first.clean_mask, second.clean_mask) if first.ref_hw or second.ref_hw else self.masks[2]
         self.rope = PartialRope.concat_rows(first.rope, second.rope)
         self.n = first.n + second.n
 
@@ -596,12 +626,12 @@ class Magi2PreviewTransformer(Module):
         self._tracer, self._tracer_sig = None, None
         self._extras: dict[str, torch.Tensor] = {}
 
-    def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
-        return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
+    def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=()) -> PreviewSequence:
+        return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands, ref_hw=ref_hw)
 
-    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts) -> list[PreviewSequence]:
-        """The CFG pair's sequences (one per text length)."""
-        return [self.sequence(video_thw, n_audio, n) for n in n_texts]
+    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts, ref_hw=()) -> list[PreviewSequence]:
+        """The CFG pair's sequences (one per text length); both hold the reference images (`use_ref_for_uncond`)."""
+        return [self.sequence(video_thw, n_audio, n, ref_hw) for n in n_texts]
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
@@ -735,10 +765,16 @@ class Magi2PreviewTransformer(Module):
                 mod._sdpa_configs = {}
         logger.info("preview DiT: low-precision configuration")
 
-    def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
-        """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt."""
-        x = torch.zeros(seq.n_video + seq.n_audio + seq.n_text, self.pre_adapter.channels[2])
-        x[seq.n_video + seq.n_audio :, : text_feat.shape[-1]] = text_feat.float()
+    def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor,
+                     ref_special: torch.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
+        """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt.
+        `ref_special` [images, 5120]: the reference images' special-token embeddings (text rows too)."""
+        nva = seq.n_video + seq.n_audio
+        x = torch.zeros(seq.n if seq.special_rows else nva + seq.n_text, self.pre_adapter.channels[2])
+        x[nva : nva + seq.n_text, : text_feat.shape[-1]] = text_feat.float()
+        if seq.special_rows:
+            assert ref_special is not None and ref_special.shape[0] == len(seq.special_rows), "one token per image"
+            x[seq.special_rows, : ref_special.shape[-1]] = ref_special.float()
         out = self.pre_adapter.text_embedder(seq.rows(x), dtype=ttnn.float32)
         return ttnn.multiply(out, seq.masks[2])
 
@@ -747,25 +783,34 @@ class Magi2PreviewTransformer(Module):
         return ttnn.concat(rows, dim=2)
 
     def forward(self, seq: PreviewSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
-                audio_tokens: torch.Tensor, t: float) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
-        """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000) ->
-        velocity (video [T*H*W, 48], audio [A, 64]) fp32 on host."""
-        out = self._run(seq, seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens)), text_rows, t, seq.logical_n)
-        return self._split(seq, out)
+                audio_tokens: torch.Tensor, t: float, ref_tokens=()) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+        """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000), ref_tokens
+        each reference image's latent tokens [h*w, 48] (raster order) -> velocity (video [T*H*W, 48], audio [A, 64])
+        fp32 on host."""
+        x = seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens, ref_tokens))
+        return self._split(seq, self._run(seq, x, text_rows, t, seq.logical_n))
 
     def forward_cfg(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
-                    audio_tokens: torch.Tensor, t: float) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
-        """Both CFG sequences of `pair` in one pass (same noisy tokens, text_rows = both sequences' prepare_text rows
-        concatenated per device: `pair_text_rows`) -> [(video, audio) of the first, (video, audio) of the second]."""
-        x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens) for s in pair.seqs])
+                    audio_tokens: torch.Tensor, t: float, ref_tokens=()) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
+        """Both CFG sequences of `pair` in one pass (same noisy tokens and reference images, text_rows = both
+        sequences' prepare_text rows concatenated per device: `pair_text_rows`) -> [(video, audio) of the first,
+        (video, audio) of the second]."""
+        x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens, ref_tokens) for s in pair.seqs])
         outs = self._run(pair, x, text_rows, t, pair.segments)
         return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
 
-    def _noisy_rows(self, seq: PreviewSequence, video_tokens: torch.Tensor, audio_tokens: torch.Tensor) -> torch.Tensor:
+    def _noisy_rows(self, seq: PreviewSequence, video_tokens: torch.Tensor, audio_tokens: torch.Tensor,
+                    ref_tokens=()) -> torch.Tensor:  # fmt: skip
+        """The video / audio embedders' input rows: the noisy tokens, then (with reference images) zero text rows
+        and each image's latent tokens after its special token's row."""
         nv, na = seq.n_video, seq.n_audio
-        x = torch.zeros(nv + na, self.pre_adapter.channels[0])
+        assert len(ref_tokens) == len(seq.ref_hw), "the sequence's reference images"
+        x = torch.zeros(seq.n if seq.ref_hw else nv + na, self.pre_adapter.channels[0])
         x[:nv, : video_tokens.shape[-1]] = video_tokens
-        x[nv:, : audio_tokens.shape[-1]] = audio_tokens
+        x[nv : nv + na, : audio_tokens.shape[-1]] = audio_tokens
+        for row, (h, w), tokens in zip(seq.special_rows, seq.ref_hw, ref_tokens):
+            assert tokens.shape[0] == h * w, (tokens.shape, h, w)
+            x[row + 1 : row + 1 + h * w, : tokens.shape[-1]] = tokens
         return x
 
     @staticmethod
@@ -775,8 +820,8 @@ class Magi2PreviewTransformer(Module):
 
     def embed(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float) -> ttnn.Tensor:
         """PreAdapter on the noisy rows x plus the prepared text rows, the time channels written over the first 64
-        (`Transformer.forward`: sinusoidal of t / 1000 on video / audio rows, of 0 on text rows): the first layer's
-        input, bf16 [1, 1, R, 12288]."""
+        (`Transformer.forward`: sinusoidal of t / 1000 on the noisy video / audio rows, of 0 on text and reference
+        image rows): the first layer's input, bf16 [1, 1, R, 12288]."""
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
@@ -784,8 +829,8 @@ class Magi2PreviewTransformer(Module):
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
         e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
         m = seq.masks
-        # bf16((v * m0 + a * m1 + text) * keep + (noisy * e_t + m2 * e_0)) as one op
-        return embed_rows(v, a, text_rows, m[0], m[1], m[2], seq.noisy_mask, self.keep_cols, e_t, e_0)
+        # bf16((v * m0 + a * m1 + text) * keep + (noisy * e_t + clean * e_0)) as one op (clean = m2 without images)
+        return embed_rows(v, a, text_rows, m[0], m[1], seq.clean_mask, seq.noisy_mask, self.keep_cols, e_t, e_0)
 
     def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence

@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -1516,3 +1517,39 @@ class WanEncoder:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass through encoder."""
         return self.encode(x)
+
+
+def wan22_state_to_diffusers(state: dict[str, torch.Tensor], *, num_res_blocks: int) -> dict[str, torch.Tensor]:
+    """Original Wan2.2 VAE keys (Wan2.2_VAE.pth, MAGI-2's vae2_2.py) -> diffusers AutoencoderKLWan keys, which
+    WanEncoder (here) and WanVaeEncoder2D load. The decoder and post-quant conv are dropped."""
+    resblock = (
+        ("residual.0.", "norm1."),
+        ("residual.2.", "conv1."),
+        ("residual.3.", "norm2."),
+        ("residual.6.", "conv2."),
+        ("shortcut.", "conv_shortcut."),
+    )
+    top = (
+        (r"^conv1\.", "quant_conv."),
+        (r"^encoder\.conv1\.", "encoder.conv_in."),
+        (r"^encoder\.head\.0\.", "encoder.norm_out."),
+        (r"^encoder\.head\.2\.", "encoder.conv_out."),
+        (r"^encoder\.middle\.0\.", "encoder.mid_block.resnets.0."),
+        (r"^encoder\.middle\.1\.", "encoder.mid_block.attentions.0."),
+        (r"^encoder\.middle\.2\.", "encoder.mid_block.resnets.1."),
+    )
+    down = lambda m: f"encoder.down_blocks.{m[1]}." + (
+        f"resnets.{m[2]}." if int(m[2]) < num_res_blocks else "downsampler."
+    )
+
+    out = {}
+    for key, value in state.items():
+        if key.startswith(("decoder.", "conv2.")):
+            continue
+        for pattern, repl in top:
+            key = re.sub(pattern, repl, key)
+        key = re.sub(r"^encoder\.downsamples\.(\d+)\.downsamples\.(\d+)\.", down, key)
+        for src, dst in resblock:
+            key = key.replace(f".{src}", f".{dst}")
+        out[key] = value
+    return out

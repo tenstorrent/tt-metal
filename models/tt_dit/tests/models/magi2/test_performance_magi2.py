@@ -20,8 +20,9 @@ from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
+from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
-from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
+from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Config, Magi2Pipeline
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
@@ -33,6 +34,7 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     count_stage_programs,
     log_dram,
     output_dir,
+    ref2vid_inputs,
     write_video,
 )
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
@@ -224,6 +226,117 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
         out_dir = output_dir(tmp_path, f"full_size_{tag}_{clip}")
         write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         mean = check_frames(frames, out_dir, prompt)
+        assert mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+    loads = [k for k in pipe.timings if k.endswith("_load_s")]
+    assert not loads, f"the second clip loaded {loads}"
+
+
+# The configurations of test_pipeline_full_size_config: mode (reference images: none, 1, 2, 4), ref_image_type,
+# precision, refiner or preview only.
+FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4}
+FULL_CONFIGS = [
+    (mode, kind, precision, refine)
+    for mode, n in FULL_MODES.items()
+    for kind in (("original", "square") if n else ("original",))
+    for precision in ("lossless", "low_precision")
+    for refine in (True, False)
+]
+# Stage times; call_s minus their sum is the host's other work. Derived per-step and first-step times are not stages.
+STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_encode_s", "preview_denoise_s",
+              "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
+
+
+def _config_id(mode, kind, precision, refine) -> str:
+    return "-".join([mode] + ([kind] if FULL_MODES[mode] else []) + [precision, "refine" if refine else "preview"])
+
+
+class DramPeak:
+    """The largest DRAM use per chip at the preview's high-water points (its embedding, each attention call) during
+    the first denoising step of each call: allocator queries on the host, no device syncs."""
+
+    def __init__(self, mesh_device, monkeypatch):
+        self.mesh_device, self.armed, self.active, self.peak = mesh_device, False, False, 0.0
+        for name in ("embed_rows", "ring_attention_with_sink"):
+            monkeypatch.setattr(tm, name, self._probe(getattr(tm, name)))
+        forward_cfg = tm.Magi2PreviewTransformer.forward_cfg
+
+        def first_step(model, *args, **kwargs):
+            self.active, self.armed = self.armed, False
+            try:
+                return forward_cfg(model, *args, **kwargs)
+            finally:
+                self.active = False
+
+        monkeypatch.setattr(tm.Magi2PreviewTransformer, "forward_cfg", first_step)
+
+    def _probe(self, fn):
+        def probed(*args, **kwargs):
+            if self.active:
+                view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.DRAM)
+                self.peak = max(self.peak, view.total_bytes_allocated_per_bank * view.num_banks / 2**30)
+            return fn(*args, **kwargs)
+
+        return probed
+
+    def start(self) -> None:
+        """Probe the next call's first step."""
+        self.armed, self.peak = True, 0.0
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(7200)
+@pytest.mark.parametrize(("mode", "ref_image_type", "precision", "refine"), FULL_CONFIGS,
+                         ids=[_config_id(*c) for c in FULL_CONFIGS])  # fmt: skip
+def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision, refine, tmp_path, monkeypatch):
+    """One configuration of the pricing matrix at the production size (10 s clip): two clips in one process (the first
+    loads the models; the second is the steady-state run). Per clip a result line "MAGI2 RESULT {json}" (config,
+    every timing, call wall time and host other time, token counts, DRAM, CLIP, mp4), also appended to
+    $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs)."""
+    n_images = FULL_MODES[mode]
+    low_precision = precision == "low_precision"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(ref_image_type=ref_image_type),
+                         text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
+    counts = count_stage_programs(pipe, mesh_device, dram=True)
+    peak = DramPeak(mesh_device, monkeypatch)
+    tag = _config_id(mode, ref_image_type, precision, refine)
+    results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
+    for clip in (1, 2):
+        if n_images:
+            prompt, images = ref2vid_inputs(clip, n_images)
+        else:
+            prompt, images = (PROMPT if clip == 1 else PROMPT2), None
+        pipe.timings = {}
+        peak.start()
+        result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        timings = dict(pipe.timings)
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        frames = result["video"]
+        out_dir = output_dir(tmp_path, f"full_{tag}_{clip}")
+        write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
+        mean = check_frames(frames, out_dir, prompt)
+        stages = sum(timings.get(k, 0.0) for k in STAGE_KEYS) + sum(
+            v for k, v in timings.items() if k.endswith("_load_s")
+        )
+        line = {
+            "config": tag, "mode": mode, "ref_images": n_images, "ref_image_type": ref_image_type if n_images else None,
+            "precision": precision, "refine": refine, "clip": clip, **pipe.run_info, "timings": timings,
+            "stages_s": stages, "host_other_s": timings["call_s"] - stages,
+            "run_s": sum(timings.get(k, 0.0) for k in RUN_PARTS),
+            "dram_gib": {"preview_first_step_peak": round(peak.peak, 3),
+                         "after_call": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
+                         "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)},
+            "programs": dict(counts), "clip_score": round(mean, 2), "frames": list(frames.shape),
+            "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4"),
+        }  # fmt: skip
+        logger.info(f"MAGI2 RESULT {json.dumps(line)}")
+        with open(results_path, "a") as f:
+            f.write(json.dumps(line) + "\n")
+        if refine:
+            assert frames.shape == (249, 1088, 1920, 3), frames.shape
+        else:
+            assert frames.shape[1:] == (pipe.config.height, pipe.config.width, 3), frames.shape
         assert mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"

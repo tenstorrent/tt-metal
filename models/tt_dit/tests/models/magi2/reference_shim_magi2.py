@@ -235,6 +235,28 @@ def load():
     return _PREVIEW, _REFINER
 
 
+_DATA_PROXY = None
+
+
+def load_data_proxy() -> types.ModuleType:
+    """`inference/pipeline/preview_data_proxy.py` (its `SingleData` packs a preview sequence: token order, coords,
+    modality, per-token time) on top of `load()`. `unfoldNd` (only its `Magi2DataProxy.img2tokens` uses it) is stubbed
+    when not installed."""
+    global _DATA_PROXY
+    if _DATA_PROXY is None:
+        load()
+        sys.modules["inference.common.magi2_config"].DataProxyConfig = SimpleNamespace
+        try:
+            import unfoldNd  # noqa: F401
+        except ImportError:
+            stub_module("unfoldNd", UnfoldNd=_Anything())
+        stub_module("inference.pipeline")
+        root = os.environ["MAGI2_CODE"]
+        _DATA_PROXY = _load("inference.pipeline.preview_data_proxy",
+                            os.path.join(root, "inference/pipeline/preview_data_proxy.py"))  # fmt: skip
+    return _DATA_PROXY
+
+
 def preview_config(**overrides) -> SimpleNamespace:
     """The preview's arch config (configs/magi2_preview.json), with `num_heads_q/kv` filled as the pipeline does."""
     moe = SimpleNamespace(num_experts=256, top_k=6, score_func="sigmoid", route_norm=True, route_scale=4.9,

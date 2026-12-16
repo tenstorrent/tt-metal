@@ -24,6 +24,7 @@ from PIL import Image
 import ttnn
 from models.tt_dit.models.transformers.magi2 import layers_magi2
 from models.tt_dit.models.transformers.magi2.layers_magi2 import text_slots
+from models.tt_dit.pipelines.magi2.conditioning_magi2 import ensure_figure_tokens, preprocess_image
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
     NEGATIVE_PROMPT,
     Magi2Config,
@@ -97,8 +98,15 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-STAGES = ("encode_prompts", "sample", "refine", "decode_video", "decode_audio")
-LOADS = ("load_text_encoder", "load_transformer", "load_refiner", "load_vae", "load_audio_decoder")
+STAGES = ("encode_images", "encode_prompts", "sample", "refine", "decode_video", "decode_audio")
+LOADS = (
+    "load_text_encoder",
+    "load_transformer",
+    "load_refiner",
+    "load_vae",
+    "load_audio_decoder",
+    "load_image_encoder",
+)
 
 
 def count_stage_programs(pipe, mesh_device, dram: bool = False) -> dict:
@@ -247,6 +255,96 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path, monkeypatch):
         write_video(frames, result["fps"], out_dir)
         mean = check_frames(frames, out_dir, prompt)
         assert mean >= CLIP_FLOOR, f"{name}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+
+
+def sample_prompt(name: str) -> str:
+    """A prompt of the reference repo's assets (MAGI2_CODE), written for its image of the same name."""
+    with open(os.path.join(code_dir(), "assets", name)) as f:
+        return f.read().strip()
+
+
+def sample_image(name: str) -> str:
+    return os.path.join(code_dir(), "assets", name)
+
+
+def ref2vid_inputs(clip: int, n_images: int) -> tuple[str, dict[str, str]]:
+    """(prompt, images) of a reference-image clip: clip 1 the reference repo's sample 0 (its prompt, its image as
+    <Figure 1>), clip 2 its sample 1; with more images the other sample (and repeats) as <Figure 2>, ... named in the
+    prompt. Both samples are 16:9: every image gives the same latent size at either ref_image_type."""
+    names = ["sample_000", "sample_001"] if clip == 1 else ["sample_001", "sample_000"]
+    prompt = sample_prompt(f"{names[0]}.txt")
+    if n_images > 1:
+        others = ", ".join(f"<Figure {i}>" for i in range(2, n_images + 1))
+        prompt += f" The scene also shows the characters and places of {others}."
+    images = {f"<Figure {i + 1}>": sample_image(f"{names[i % 2]}.jpeg") for i in range(n_images)}
+    return prompt, images
+
+
+def first_frame_pcc(frames: np.ndarray, image: str, pipe) -> float:
+    """PCC of the first frame's luma with the reference image as the preview sees it (resized to the frame)."""
+    c = pipe.config
+    px = preprocess_image(image, c.ref_image_type, c.height, c.width)[:, :, 0]
+    px = torch.nn.functional.interpolate(px, size=frames.shape[1:3], mode="bilinear").mean(1).flatten()
+    f0 = torch.from_numpy(frames[0]).float().mean(-1).flatten()
+    return torch.corrcoef(torch.stack([px, f0]))[0, 1].item()
+
+
+@MESH
+@pytest.mark.timeout(3600)
+def test_pipeline_magi2_images(mesh_device, tmp_path):
+    """Reference images at the 1 s size (preview only), five calls on one pipeline: image-to-video (one image,
+    "original") twice with prompts of one text bucket, then the first again (no new programs, the same latent), one
+    image at "square", and two images (ref2vid). CLIP floor on each kind; frames and token counts checked."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
+                         text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"))  # fmt: skip
+    counts = count_stage_programs(pipe, mesh_device)
+    prompt, images = ref2vid_inputs(1, 1)
+    tok = pipe._tokenizer()
+    lengths = [tok([ensure_figure_tokens(p)], return_tensors="pt")["input_ids"].shape[1]
+               for p in (prompt, prompt + " The camera holds still.")]  # fmt: skip
+    assert len({text_slots(n) for n in lengths}) == 1, lengths
+
+    def call(name, prompt, images, kind="original"):
+        pipe.config.ref_image_type = kind
+        pipe.timings = {}
+        result = pipe(prompt, images=images, seed=SEED, refine=False, decode_audio=False)
+        info = dict(pipe.run_info)
+        logger.info(f"IMAGES {name}: {info}, programs {counts}, timings {pipe.timings}")
+        log_dram(mesh_device, f"after {name}")
+        frames = result["video"]
+        assert frames.shape == (4 * result["video_latent"].shape[2] - 3, pipe.config.height, pipe.config.width, 3)
+        hw = (20, 20) if kind == "square" else (30, 56)
+        assert info["ref_images"] == len(images) and info["ref_image_tokens"] == [hw[0] * hw[1]] * len(images)
+        n_ref = len(images) * (1 + hw[0] * hw[1])
+        assert [n - t for n, t in zip(info["preview_tokens"], info["text_tokens"])] == [
+            result["video_latent"][0, 0].numel() + 25 + n_ref
+        ] * 2
+        return result
+
+    first = call("i2v", prompt, images)
+    out_dir = output_dir(tmp_path, "i2v")
+    write_video(first["video"], pipe.config.fps, out_dir)
+    logger.info(f"i2v: first frame vs <Figure 1> PCC {first_frame_pcc(first['video'], images['<Figure 1>'], pipe):.3f}")
+    assert check_frames(first["video"], out_dir, prompt) >= CLIP_FLOOR
+    call("i2v_2", prompt + " The camera holds still.", images)
+    programs = mesh_device.num_program_cache_entries()
+    third = call("i2v_3", prompt, images)
+    assert mesh_device.num_program_cache_entries() == programs, "a prompt of the same bucket made new programs"
+    assert torch.equal(first["video_latent"], third["video_latent"])
+
+    square = call("i2v_square", prompt, images, "square")
+    out_dir = output_dir(tmp_path, "i2v_square")
+    write_video(square["video"], pipe.config.fps, out_dir)
+    assert check_frames(square["video"], out_dir, prompt) >= CLIP_FLOOR
+
+    prompt2, images2 = ref2vid_inputs(1, 2)
+    two = call("ref2vid", prompt2, images2)
+    out_dir = output_dir(tmp_path, "ref2vid")
+    write_video(two["video"], pipe.config.fps, out_dir)
+    assert check_frames(two["video"], out_dir, prompt2) >= CLIP_FLOOR
+    assert not torch.equal(two["video_latent"], first["video_latent"])
+    assert not [k for k in pipe.timings if k.endswith("_load_s")], "a later call loaded a model"
 
 
 def _reference_scheduler_class():

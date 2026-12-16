@@ -12,7 +12,12 @@ Prompt -> Qwen3.5-27B `hidden_states[-3]` (TP 8 over axis 1) -> preview DiT on t
 Oobleck audio decoder. Latents and samplers stay on the host in fp32, as in the reference; every model call runs on
 device.
 
-Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `refiner/`, `text_encoder/`, `turbo_vae/`,
+Reference images (image-to-video, ref2vid; `Magi2InferenceEngine.evaluate` with `image`): each image resized,
+encoded by the Wan2.2 VAE encoder on the host (`vae/`) and appended to both preview CFG sequences after its special
+token (the prompt's encoding pooled over its "<Figure N>" tokens); the prompt gets the reference hint
+(`conditioning_magi2`). The refiner takes no reference images.
+
+Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `refiner/`, `text_encoder/`, `turbo_vae/`, `vae/`,
 `stable-audio-open-1.0/`).
 """
 
@@ -36,6 +41,15 @@ from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransform
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
+from .conditioning_magi2 import (
+    Wan22ImageEncoder,
+    ensure_figure_tokens,
+    figure_id,
+    normalize_prompt,
+    parse_images,
+    preprocess_image,
+    special_tokens,
+)
 
 # inference_engine.DEFAULT_NEGATIVE_PROMPT (use_negative_prompt is on in configs/magi2_preview.json).
 NEGATIVE_PROMPT = (
@@ -96,6 +110,25 @@ class Magi2Config:
     num_inference_steps: int = 100
     text_skip_layer: int = 2
     text_max_length: int = 7000
+    ref_image_type: str = "original"  # reference images: long edge = the clip's long side ("original") or 320 x 320
+
+
+@dataclass
+class ReferenceImages:
+    """A call's reference images (`_encode_images`), in sorted "<Figure N>" key order: each one's normalised Wan2.2
+    latent (48, h, w) fp32 and figure number; `special` [images, 5120] bf16, their special tokens."""
+
+    latents: list[torch.Tensor]
+    figure_ids: list[int]
+    special: torch.Tensor | None = None
+
+    @property
+    def hw(self) -> list[tuple[int, int]]:
+        return [tuple(x.shape[1:]) for x in self.latents]
+
+    def tokens(self) -> list[torch.Tensor]:
+        """Each image's latent tokens [h * w, 48] in raster order (`img2tokens`)."""
+        return [x.permute(1, 2, 0).reshape(-1, x.shape[0]) for x in self.latents]
 
 
 @dataclass
@@ -158,6 +191,21 @@ def flow_unipc_scheduler(shift: float):
     )
 
 
+def load_tokenizer(text_encoder_dir: str):
+    """The text encoder's tokenizer as `qwen35.Qwen35TextEncoder` sets it up: right padding, CJK characters split
+    into their own pre-tokens."""
+    from tokenizers import Regex, pre_tokenizers
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(text_encoder_dir, padding_side="right")
+    cjk = pre_tokenizers.Split(
+        pattern=Regex(r"([ᄀ-ᇿ⺀-꓏ꡀ-힯豈-﫿︰-﹏･-ￜ\U00020000-\U0002FFFF])"),
+        behavior="isolated",
+    )
+    tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk, tok.backend_tokenizer.pre_tokenizer])
+    return tok
+
+
 class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
@@ -185,7 +233,10 @@ class Magi2Pipeline:
         self.refiner = None
         self.vae = None
         self.audio_decoder = None
+        self.image_encoder = None  # the Wan2.2 VAE encoder (host), loaded with the first reference image
+        self._tok = None
         self.timings: dict[str, float] = {}
+        self.run_info: dict = {}  # the last call's token counts
 
     def load(self, *, refine: bool = True) -> None:
         """Every model not loaded yet (the refiner only with `refine`), before any runs, in the order their transient
@@ -201,17 +252,9 @@ class Magi2Pipeline:
                 load()
 
     def _tokenizer(self):
-        from tokenizers import Regex, pre_tokenizers
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(self.text_encoder_dir, padding_side="right")
-        # qwen35.Qwen35TextEncoder: CJK characters split into their own pre-tokens.
-        cjk = pre_tokenizers.Split(
-            pattern=Regex(r"([ᄀ-ᇿ⺀-꓏ꡀ-힯豈-﫿︰-﹏･-ￜ\U00020000-\U0002FFFF])"),
-            behavior="isolated",
-        )
-        tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk, tok.backend_tokenizer.pre_tokenizer])
-        return tok
+        if self._tok is None:
+            self._tok = load_tokenizer(self.text_encoder_dir)
+        return self._tok
 
     def load_text_encoder(self) -> None:
         """Qwen3.5-27B without its last `text_skip_layer` layers, for prompts up to `text_max_length` tokens."""
@@ -232,11 +275,12 @@ class Magi2Pipeline:
         self.timings["text_encoder_load_s"] = time.time() - t0
 
     def encode_prompts(self, prompts: list[str], *, warm_runs: int = 0) -> list[torch.Tensor]:
-        """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B). `warm_runs`: encode the prompts that
-        many more times and record the fastest as `text_encode_warm_s`."""
+        """Each prompt (structured JSON prompts normalised as the reference encoder does) -> [T, 5120] bf16
+        (`hidden_states[-3]` of Qwen3.5-27B). `warm_runs`: encode the prompts that many more times and record the
+        fastest as `text_encode_warm_s`."""
         tok = self._tokenizer()
         ids = [
-            tok([p], return_tensors="pt", padding="longest", max_length=self.config.text_max_length,
+            tok([normalize_prompt(p)], return_tensors="pt", padding="longest", max_length=self.config.text_max_length,
                 truncation=True)["input_ids"]
             for p in prompts
         ]  # fmt: skip
@@ -288,9 +332,40 @@ class Magi2Pipeline:
         t = (frames - 1) // c.vae_stride[0] + 1
         return (t, height // c.vae_stride[1], width // c.vae_stride[2]), int(round(seconds * c.audio_latent_fps))
 
-    def sample(self, text: torch.Tensor, null_text: torch.Tensor, *, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def load_image_encoder(self) -> None:
+        t0 = time.time()
+        self.image_encoder = Wan22ImageEncoder.from_checkpoint_dir(self.checkpoint_dir, LATENT_MEAN, LATENT_STD)
+        self.timings["image_encoder_load_s"] = time.time() - t0
+
+    def encode_images(self, images) -> ReferenceImages | None:
+        """`_encode_images`: the images argument (a path or image = <Figure 1>, or {"<Figure N>": path} / its JSON) ->
+        their latents at the config's `ref_image_type`, in sorted key order (None without images). All images must
+        give the same latent size (the reference stacks them)."""
+        image_dict = parse_images(images)
+        if not image_dict:
+            return None
+        c = self.config
+        keys = sorted(image_dict)
+        t0 = time.time()
+        pixels = [preprocess_image(image_dict[k], c.ref_image_type, c.height, c.width) for k in keys]
+        self.timings["image_preprocess_s"] = time.time() - t0
+        if self.image_encoder is None:
+            self.load_image_encoder()
+        t0 = time.time()
+        latents = [self.image_encoder(p) for p in pixels]
+        self.timings["image_encode_s"] = time.time() - t0
+        if len({tuple(x.shape) for x in latents}) > 1:
+            raise ValueError(f"reference images must give one latent size (the reference stacks them), got "
+                             f"{[tuple(x.shape[1:]) for x in latents]}: use ref_image_type 'square' or one aspect")  # fmt: skip
+        refs = ReferenceImages(latents, [figure_id(k) for k in keys])
+        logger.info(f"reference images {keys}: latents {refs.hw}, {self.timings['image_encode_s']:.1f} s encode")
+        return refs
+
+    def sample(self, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
+               refs: ReferenceImages | None = None) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """Preview denoising (`Magi2PreviewSampler.sample`) at the config's clip length and size: returns the video
-        latent (1, 48, T, H, W) and the audio latent (1, A, 64), fp32 on host."""
+        latent (1, 48, T, H, W) and the audio latent (1, A, 64), fp32 on host. `refs` (with `special` set): reference
+        images in both CFG sequences."""
         c, model = self.config, self.transformer
         steps = c.num_inference_steps
         (t_len, h, w), n_audio = self.latent_shape(c.seconds, c.width, c.height)
@@ -299,10 +374,17 @@ class Magi2Pipeline:
         audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
         # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
         with self.layout.ccl_manager.transient_ping_pong_buffers():
-            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)])
+            ref_hw, special = (refs.hw, refs.special) if refs else ((), None)
+            ref_tokens = refs.tokens() if refs else ()
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw)
             pair = PreviewSequencePair(*seqs)
-            text_rows = model.pair_text_rows([model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))])
-            logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+            text_rows = model.pair_text_rows(
+                [model.prepare_text(s, x, special) for s, x in zip(seqs, (text, null_text))]
+            )
+            self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
+                                 text_tokens=[x.shape[0] for x in (text, null_text)])  # fmt: skip
+            logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
+                        f"{seqs[0].n_ref} of them for {len(ref_hw)} reference images")  # fmt: skip
 
             v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
             set_flow_timesteps(v_sched, steps, c.shift)
@@ -310,7 +392,7 @@ class Magi2Pipeline:
             t0 = time.time()
             for i, t in enumerate(v_sched.timesteps):
                 tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t))
+                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens)
                 v = vu + c.video_guidance * (vc - vu)
                 a = au + c.audio_guidance * (ac - au)
                 v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
@@ -503,18 +585,33 @@ class Magi2Pipeline:
         self.timings["audio_decode_s"] = time.time() - t0
         return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
 
-    def __call__(self, prompt: str, *, seed: int = 42, refine: bool = True, decode_audio: bool = True) -> dict:
+    def __call__(self, prompt: str, *, images=None, seed: int = 42, refine: bool = True,
+                 decode_audio: bool = True) -> dict:  # fmt: skip
         """prompt -> {"video": uint8 (T, H, W, 3) at "fps", "video_latent", "audio_latent"[, "preview_latent"]
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
-        the preview's 896x512. Models not loaded yet are loaded first (`load`) and stay loaded for the next call."""
+        the preview's 896x512. Models not loaded yet are loaded first (`load`) and stay loaded for the next call.
+        `images`: reference images (a path or image = <Figure 1>, or {"<Figure N>": path} or its JSON string); the
+        prompt names them as <Figure N> and gets the reference hint. `timings["call_s"]` is the call's wall time
+        (loads included)."""
+        t_call = time.time()
+        self.run_info = {}
         self.load(refine=refine)
+        refs = self.encode_images(images)
+        if refs is not None:
+            prompt = ensure_figure_tokens(prompt)
         if self.null_text is None:
             text, self.null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         else:
             (text,) = self.encode_prompts([prompt])
         null_text = self.null_text
-        latent, audio = self.sample(text, null_text, seed=seed)
+        if refs is not None:
+            t0 = time.time()
+            refs.special = special_tokens(self._tokenizer(), prompt, refs.figure_ids, text, self.config.text_max_length)
+            self.timings["special_token_s"] = time.time() - t0
+        self.run_info.update(ref_images=len(refs.latents) if refs else 0,
+                             ref_image_tokens=[h * w for h, w in refs.hw] if refs else [])  # fmt: skip
+        latent, audio = self.sample(text, null_text, seed=seed, refs=refs)
         result = {"fps": self.config.fps, "audio_latent": audio}
         if refine:
             result["preview_latent"], latent = latent, self.refine(latent, text, null_text, seed=seed)
@@ -522,4 +619,6 @@ class Magi2Pipeline:
         result["video"], result["video_latent"] = self.decode_video(latent), latent
         if decode_audio:
             result["audio"], result["audio_sample_rate"] = self.decode_audio(audio), self.audio_sample_rate
+        self.timings["call_s"] = time.time() - t_call
+        logger.info(f"call: {json.dumps(self.run_info)}, {self.timings['call_s']:.1f} s")
         return result

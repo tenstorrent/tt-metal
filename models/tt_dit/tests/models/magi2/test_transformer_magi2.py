@@ -172,8 +172,9 @@ class RefSequence:
         self.video_idx, self.audio_idx = torch.arange(nv), torch.arange(nv, nv + n_audio)
         self.text_idx = torch.arange(nv + n_audio, self.n)
 
-    def embed(self, pre, video, audio, text, t: float):
+    def embed(self, pre, video, audio, text, t: float, ref_tokens=(), special=None):
         """(first layer's input fp32 [n, 12288], RoPE table)."""
+        assert not ref_tokens, "RefImagesSequence"
         x = torch.zeros(self.n, 5120)
         x[self.video_idx, :48], x[self.audio_idx, :64], x[self.text_idx] = video, audio, text
         time = torch.cat([torch.full((self.n_video + self.n_audio,), t / 1000.0), torch.zeros(self.n_text)])
@@ -193,6 +194,62 @@ class RefSequence:
         with torch.no_grad():
             v = post(s, self.video_idx, self.audio_idx).float()
         return v[self.video_idx, :48], v[self.audio_idx, :64]
+
+
+class RefImagesSequence(RefSequence):
+    """RefSequence with reference images, packed by the reference data proxy itself (`SingleData`: token sequence,
+    coords, modality, per-token time): video, audio, text, then per image its special token and latent tokens."""
+
+    def __init__(self, P, video_thw, n_audio: int, n_text: int, ref_hw):
+        super().__init__(P, video_thw, n_audio, n_text)
+        self.video_thw, self.ref_hw = video_thw, list(ref_hw)
+        sd = self._single(torch.zeros(self.n_video, 48), torch.zeros(n_audio, 64), torch.zeros(n_text, 5120), 0.0,
+                          [torch.zeros(h * w, 48) for h, w in self.ref_hw], torch.zeros(len(self.ref_hw), 5120))  # fmt: skip
+        self.n = sd.total_token_num
+        self.coords, modality = sd.coords_mapping, sd.modality_mapping.long()
+        self.dispatcher = P.ModalityDispatcher(modality, 3)
+        self.perm, self.inv = self.dispatcher.permute_mapping, self.dispatcher.inv_permute_mapping
+        self.varlen = SimpleNamespace(cu_seqlens_q=torch.tensor([0, self.n]), cu_seqlens_k=torch.tensor([0, self.n]),
+                                      max_seqlen_q=self.n, max_seqlen_k=self.n)  # fmt: skip
+        self.video_idx, self.audio_idx, self.text_idx = ((modality == m).nonzero().flatten() for m in range(3))
+
+    def _single(self, video, audio, text, t: float, ref_tokens, special):
+        t_, h, w = self.video_thw
+        nv, na = self.n_video, self.n_audio
+        return shim.load_data_proxy().SingleData(
+            video_x_t=video.float(), audio_x_t=audio.float(), audio_feat_len=na, txt_feat=text,
+            txt_feat_len=text.shape[0], t=t_, h=h, w=w, patch_size=1, t_patch_size=1,
+            spatial_rope_interpolation="extra", per_token_video_t=torch.full((nv, 1), t / 1000.0),
+            per_token_audio_t=torch.full((na, 1), t / 1000.0), time_channel_dim=64,
+            ref_image_feats=[x.float() for x in ref_tokens], ref_image_feat_lens=[[a, b] for a, b in self.ref_hw],
+            ref_image_special_tokens=[special[k : k + 1] for k in range(len(self.ref_hw))],
+        )  # fmt: skip
+
+    def embed(self, pre, video, audio, text, t: float, ref_tokens=(), special=None):
+        """`Transformer.forward`'s PreAdapter and time channels on the proxy's packed sequence."""
+        sd = self._single(video, audio, text, t, ref_tokens, special)
+        with torch.no_grad():
+            h, rope = pre(sd.token_sequence, sd.coords_mapping, self.video_idx, self.audio_idx, self.text_idx,
+                          torch.zeros(0, dtype=torch.long))  # fmt: skip
+            h[:, :64] = sd.time_token_sequence
+        return h, rope
+
+    def post(self, post, s: torch.Tensor):
+        """(video [nv, 48], audio [na, 64]) velocity of the clip's tokens (`depack_token_sequence`)."""
+        with torch.no_grad():
+            v = post(s, self.video_idx, self.audio_idx).float()
+        nv, na = self.n_video, self.n_audio
+        return v[:nv, :48], v[nv : nv + na, :64]
+
+
+# latent (h, w) of the reference images at the preview size: "original" 16:9 images (896 x 480), "square" (320 x 320)
+REF_IMAGES = {
+    "1-original": [(30, 56)],
+    "2-original": [(30, 56)] * 2,
+    "1-square": [(20, 20)],
+    "2-square": [(20, 20)] * 2,
+}
+VIDEO_1S, AUDIO_1S = (4, 32, 56), 25  # the 1 s clip's latent and audio frames
 
 
 @GALAXY
@@ -787,6 +844,62 @@ def test_layer_kernels(mesh_device, rows):
              lm.to_bf16(ttnn.add(ttnn.multiply(hh, keep), tt)))  # fmt: skip
 
 
+@GALAXY
+@pytest.mark.timeout(2400)
+@pytest.mark.parametrize("ref_hw", list(REF_IMAGES.values()), ids=list(REF_IMAGES))
+def test_preview_model_refs(mesh_device, ref_hw):
+    """The CFG pair at the 1 s size with reference images (both sequences hold them) vs the reference data proxy's
+    packing through the reference PreAdapter, two multi-modality layers and PostAdapter; and the text-to-video pair
+    of the same model unchanged by the image path."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(61)
+    layout = mesh_layout(mesh_device)
+    acfg = _adapter_config(P)
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    shim.randomize_(ref_pre, gen)
+    shim.randomize_(ref_post, gen)
+    ref_layers = [_ref_layer(P, i, gen) for i in (0, 1)]
+    state = {f"pre_adapter.{k}": v for k, v in ref_pre.state_dict().items()}
+    state.update({f"post_adapter.{k}": v for k, v in ref_post.state_dict().items()})
+    for i, layer in enumerate(ref_layers):
+        state.update({f"block.layers.{i}.{k}": v for k, v in layer.state_dict().items()})
+    model = tm.Magi2PreviewTransformer(layout, num_layers=2)
+    model.load_torch_state_dict(state)
+
+    n_texts, t = (PREVIEW_TEXT, PREVIEW_TEXT + 40), 900.0
+    seqs = model.cfg_sequences(VIDEO_1S, AUDIO_1S, n_texts, ref_hw)
+    video = torch.randn(seqs[0].n_video, 48, generator=gen)
+    audio = torch.randn(AUDIO_1S, 64, generator=gen)
+    texts = [torch.randn(n, 5120, generator=gen).bfloat16() for n in n_texts]
+    ref_tokens = [torch.randn(h * w, 48, generator=gen) for h, w in ref_hw]  # a VAE latent's scale (unit std)
+    special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16()
+    text_rows = [model.prepare_text(s, txt, special) for s, txt in zip(seqs, texts)]
+    pair = tm.PreviewSequencePair(*seqs)
+    outs = model.forward_cfg(pair, model.pair_text_rows(text_rows), video, audio, t, ref_tokens)
+
+    for seq, txt, out in zip(seqs, texts, outs):
+        rs = RefImagesSequence(P, VIDEO_1S, AUDIO_1S, txt.shape[0], ref_hw)
+        assert seq.n == rs.n and torch.equal(seq.coords, rs.coords)
+        h, rope = rs.embed(ref_pre, video, audio, txt, t, ref_tokens, special)
+        s = h.bfloat16()
+        for layer in ref_layers:
+            s = rs.layer(layer, s, rope).bfloat16()
+        expected = rs.post(ref_post, s)
+        for e, o in zip(expected, out):
+            assert_quality(e, o, **FLOOR)
+        logger.info(f"{len(ref_hw)} images {ref_hw}: {seq.n} tokens ({seq.n_ref} reference), {seq.padded} rows")
+
+    # without images the sequences take the text-to-video path (its masks and rows as before); the images change the
+    # velocity
+    t2v = model.cfg_sequences(VIDEO_1S, AUDIO_1S, n_texts)
+    assert all(s.clean_mask is s.masks[2] and not s.special_rows and s.n == s.n_video + AUDIO_1S + n for s, n in
+               zip(t2v, n_texts))  # fmt: skip
+    rows = [model.prepare_text(s, txt) for s, txt in zip(t2v, texts)]
+    plain = model.forward_cfg(tm.PreviewSequencePair(*t2v), model.pair_text_rows(rows), video, audio, t)
+    for a, b in zip(plain, outs):
+        assert not torch.allclose(a[0], b[0], atol=1e-3)
+
+
 def _ref_load(ref_module: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
     """Checkpoint tensors into a reference module as the model's own loader does: the module's keys cast to its
     dtypes, the router's expert_bias := expert_bias_ema; strict."""
@@ -869,19 +982,25 @@ class _RealModel:
 
 @GALAXY
 @pytest.mark.timeout(3600)
-def test_preview_real_weights(mesh_device):
+@pytest.mark.parametrize("ref_hw", [[], [(30, 56)]], ids=["t2v", "1-original"])
+def test_preview_real_weights(mesh_device, ref_hw):
+    """Embedding, layers 0 (multi-modality), 2 (MoE) and 39 and the PostAdapter with the checkpoint, each fed the
+    reference's input; with a reference image (its latent tokens and special token in the sequence) too."""
     real = _RealModel(mesh_device)
     model, P = real.model, real.P
     gen = torch.Generator().manual_seed(90)
-    seq = model.sequence(PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT)
-    rs = RefSequence(P, PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT)
+    seq = model.sequence(PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT, ref_hw)
+    rs = (RefImagesSequence(P, PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT, ref_hw) if ref_hw
+          else RefSequence(P, PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT))  # fmt: skip
     assert torch.equal(seq.coords, rs.coords)
     video, audio = torch.randn(seq.n_video, 48, generator=gen), torch.randn(PREVIEW_AUDIO, 64, generator=gen)
     text, t = torch.randn(PREVIEW_TEXT, 5120, generator=gen), 999.0
-    h_ref, rope_ref = rs.embed(real.ref_pre, video, audio, text, t)
+    refs = [torch.randn(h * w, 48, generator=gen) for h, w in ref_hw]
+    special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
+    h_ref, rope_ref = rs.embed(real.ref_pre, video, audio, text, t, refs, special)
     assert_quality(rope_ref, lm.fourier_rope_table(seq.coords, tm.HEAD_DIM, model.rope_bands), **FP32)
-    h_dev = seq.to_host(model.embed(seq, seq.rows(model._noisy_rows(seq, video, audio)), model.prepare_text(seq, text),
-                                    t))  # fmt: skip
+    x = seq.rows(model._noisy_rows(seq, video, audio, refs))
+    h_dev = seq.to_host(model.embed(seq, x, model.prepare_text(seq, text, special), t))
     assert_quality(h_ref, h_dev, **FP32)
 
     s_ref = h_ref.bfloat16()
@@ -889,8 +1008,9 @@ def test_preview_real_weights(mesh_device):
         s_ref, _ = real.check_layer(i, seq, rs, rope_ref, s_ref)
     expected = rs.post(real.ref_post, s_ref)
     out = seq.to_host(model.post_adapter(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.masks))
-    assert_quality(expected[0], out[rs.video_idx, :48], **FP32)
-    assert_quality(expected[1], out[rs.audio_idx, :64], **FP32)
+    nv, na = rs.n_video, rs.n_audio
+    assert_quality(expected[0], out[:nv, :48], **FP32)
+    assert_quality(expected[1], out[nv : nv + na, :64], **FP32)
 
 
 @GALAXY

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import functools
 import math
-import re
 
 import pytest
 import torch
@@ -20,6 +19,7 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.audio_vae.oobleck_magi2 import OobleckDecoder
 from models.tt_dit.models.vae.vae_turbo_magi2 import TurboVAEDDecoder, TurboVAEDUpBlock3D
+from models.tt_dit.models.vae.vae_wan2_1_encoder_host import wan22_state_to_diffusers
 from models.tt_dit.models.vae.vae_wan_2d import WanVaeEncoder2D, _patchify
 from models.tt_dit.parallel.config import ParallelFactor, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
@@ -330,42 +330,6 @@ def test_oobleck_decoder(mesh_device, frames):
         assert_quality(expected, chunked, **BF16)
 
 
-def _wan_encoder_state_to_diffusers(state: dict[str, torch.Tensor], *, num_res_blocks: int) -> dict[str, torch.Tensor]:
-    """Original Wan2.2 VAE keys (MAGI's vae2_2.py) -> diffusers AutoencoderKLWan keys, which WanVaeEncoder2D loads.
-    The decoder and post-quant conv are dropped."""
-    resblock = (
-        ("residual.0.", "norm1."),
-        ("residual.2.", "conv1."),
-        ("residual.3.", "norm2."),
-        ("residual.6.", "conv2."),
-        ("shortcut.", "conv_shortcut."),
-    )
-    top = (
-        (r"^conv1\.", "quant_conv."),
-        (r"^encoder\.conv1\.", "encoder.conv_in."),
-        (r"^encoder\.head\.0\.", "encoder.norm_out."),
-        (r"^encoder\.head\.2\.", "encoder.conv_out."),
-        (r"^encoder\.middle\.0\.", "encoder.mid_block.resnets.0."),
-        (r"^encoder\.middle\.1\.", "encoder.mid_block.attentions.0."),
-        (r"^encoder\.middle\.2\.", "encoder.mid_block.resnets.1."),
-    )
-    down = lambda m: f"encoder.down_blocks.{m[1]}." + (
-        f"resnets.{m[2]}." if int(m[2]) < num_res_blocks else "downsampler."
-    )
-
-    out = {}
-    for key, value in state.items():
-        if key.startswith(("decoder.", "conv2.")):
-            continue
-        for pattern, repl in top:
-            key = re.sub(pattern, repl, key)
-        key = re.sub(r"^encoder\.downsamples\.(\d+)\.downsamples\.(\d+)\.", down, key)
-        for src, dst in resblock:
-            key = key.replace(f".{src}", f".{dst}")
-        out[key] = value
-    return out
-
-
 # As models/tt_dit/tests/models/fibo/test_vae_fibo.py::test_vae_encoder, the in-tree test of WanVaeEncoder2D
 # (is_residual=True): Galaxy mesh, its device parameters, the VAE submesh and parallel config of the FIBO pipeline, and
 # 1024x1024. The encoder hung on a (1, 1) mesh at 128x128.
@@ -402,7 +366,7 @@ def test_wan22_encoder_single_frame(mesh_device, height, width):
         ccl_manager=CCLManager(vae_device, num_links=config.num_links, topology=config.topology),
     )
     tt_encoder.load_torch_state_dict(
-        _wan_encoder_state_to_diffusers(ref.state_dict(), num_res_blocks=WAN22_ENCODER["num_res_blocks"])
+        wan22_state_to_diffusers(ref.state_dict(), num_res_blocks=WAN22_ENCODER["num_res_blocks"])
     )
 
     gen = torch.Generator().manual_seed(32)
