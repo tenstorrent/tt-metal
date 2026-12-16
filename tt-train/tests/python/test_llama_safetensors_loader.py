@@ -342,12 +342,23 @@ class TestReadCheckpoint:
         with expect_error(FileNotFoundError, "No .safetensors files found"):
             HfCheckpoint(subdir)
 
+        broken_dir = tmp_path / "broken_symlink"
+        broken_dir.mkdir()
+        (broken_dir / "model.safetensors").symlink_to(tmp_path / "nonexistent_blob.safetensors")
+        with expect_error(FileNotFoundError, "Broken safetensors symlink"):
+            HfCheckpoint(broken_dir)
+
         valid_dir = tmp_path / "valid"
         valid_dir.mkdir()
         save_checkpoint(valid_dir, {"w": np.zeros((2, 2), np.float32)})
+        ckpt_manual = HfCheckpoint(valid_dir)
+        assert "w" in ckpt_manual
+        ckpt_manual.close()
         with expect_error(TypeError, "canonical_name must be callable"):
             HfCheckpoint(valid_dir, canonical_name="not-callable")
         with expect_error(TypeError, "must return a non-empty str"):
+            HfCheckpoint(valid_dir, canonical_name=lambda _: 42)
+        with expect_error(ValueError, "must return a non-empty str"):
             HfCheckpoint(valid_dir, canonical_name=lambda _: "")
         with expect_error(ValueError, "non-empty or None"):
             HfCheckpoint(valid_dir, allowed_dtypes=())
@@ -441,7 +452,7 @@ class TestCoverage:
         assert "no rule feeds       Llama/blocks/0/attention/q_linear/weight" in message
         assert "no such parameter   Llama/blocks/0/attention/qkv_linear/weight" in message
 
-    def test_hf_spec_infers_custom_root_prefix_from_parameter_names(self, expect_error):
+    def test_hf_spec_infers_custom_root_prefix_from_parameter_names(self):
         config = coverage_config()
         custom_names = {n.replace("Llama/", "MyModel/", 1) for n in param_names(_PER_LAYER_FUSED)}
         spec = Llama.hf_spec(config, custom_names)
@@ -603,6 +614,13 @@ class TestSources:
         with HfCheckpoint(d_nan) as ckpt:
             _check_tied_embeddings(ckpt, rules, ("embed", "head"))
 
+        # Shape mismatch between head and embed is refused without reading tensor data.
+        d_shape = tmp_path / "shape_mismatch"
+        d_shape.mkdir()
+        save_checkpoint(d_shape, {"embed": emb, "head": np.zeros((4, 2), dtype=np.float32)})
+        with HfCheckpoint(d_shape) as ckpt, expect_error(RuntimeError, "differs from embed"):
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+
         # Aliased head key is resolved and checked just like direct head key.
         d_aliased = tmp_path / "aliased_head"
         d_aliased.mkdir()
@@ -677,7 +695,7 @@ def expected_value(param: str, hf: dict[str, np.ndarray], tp_size: int, tied: bo
 
 def assert_every_parameter_loaded(model, hf, tp_size=1, placement=EmbeddingPlacement.Replicated):
     """Every parameter holds its HF sources bit-exactly, in the layout its placement demands. A
-    tile-padded parameter holds them in its leading rows, with noise rather than zeros below."""
+    tile-padded parameter holds them in its leading rows, zero-filled below."""
     params = model.parameters()
     tied = model.config.weight_tying == WeightTyingType.Enabled
     for name in params:
@@ -739,7 +757,7 @@ class TestLoadIntoModel:
         model = Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated))
         before = {name: param.to_numpy(ttnn.DataType.FLOAT32) for name, param in model.parameters().items()}
 
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(model, tmp_path)
         for name, param in model.parameters().items():
             assert np.array_equal(param.to_numpy(ttnn.DataType.FLOAT32), before[name]), f"{name} was assigned"
@@ -759,7 +777,7 @@ class TestLoadIntoModel:
         hf[f"{pfx}.{short}.weight"] = short_block[:-MODEL_HEAD_DIM]
         hf[f"{pfx}.{long}.weight"] = np.concatenate([long_block, short_block[-MODEL_HEAD_DIM:]])
         write_hf_checkpoint(tmp_path, hf)
-        with expect_error(RuntimeError, "the config implies"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated)), tmp_path)
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
@@ -804,7 +822,7 @@ class TestLoadIntoModel:
     def test_rejects_a_checkpoint_whose_vocab_disagrees_with_the_config(self, tmp_path, vocab, expect_error):
         """A shorter vocab would leave noise for real tokens; main cropped a longer one."""
         write_hf_checkpoint(tmp_path, hf_tensors(vocab=vocab))
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated)), tmp_path)
 
 
@@ -1639,18 +1657,18 @@ class TestLoad:
             tied_embeddings=("embed", "head"),
             prepare_load=lambda ckpt, names, sp: None,
         )
-        # Positional HfSpec(rules, patch_hf_config) keeps patch_hf_config as the second field.
+        # Positional HfSpec(rules, patch_hf_config) keeps patch_hf_config as the second field; both types remain hashable.
         patcher = lambda c: None
         assert HfSpec((r,), patcher).patch_hf_config is patcher
+        assert isinstance(hash(spec), int) and isinstance(hash(Llama.hf_spec(coverage_config())), int)
         with expect_error(TypeError, "does not support item assignment"):
             spec.aliases["x"] = "y"  # type: ignore[index]
 
-        plan = HfLoadPlan(rules=(r,), aliases={"h": "e"}, allow_row_padding=["p"], slice_rows={"p": 4})
-        assert plan.allow_row_padding == ("p",)
+        plan = HfLoadPlan(rules=(r,), aliases={"h": "e"}, allow_row_padding=["p"], slice_rows=["p"])
+        assert plan.allow_row_padding == ("p",) and plan.slice_rows == ("p",)
+        assert isinstance(hash(plan), int)
         with expect_error(TypeError, "does not support item assignment"):
             plan.aliases["x"] = "y"  # type: ignore[index]
-        with expect_error(TypeError, "does not support item assignment"):
-            plan.slice_rows["p"] = 2  # type: ignore[index]
 
         with expect_error(TypeError, "canonical_name must be callable"):
             HfSpec(rules=(r,), canonical_name="bad")
@@ -1660,12 +1678,20 @@ class TestLoad:
             HfSpec(rules=(r,), aliases={"a": ""})
         with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
             HfSpec(rules=(r,), ignored_key_suffixes=".inv_freq")
+        with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
+            HfSpec(rules=(r,), ignored_key_suffixes={".inv_freq": False})
         with expect_error(ValueError, "length 2"):
             HfSpec(rules=(r,), tied_embeddings=("only_one",))
+        with expect_error(ValueError, "must differ"):
+            HfSpec(rules=(r,), tied_embeddings=("embed", "embed"))
         with expect_error(TypeError, "prepare_load must be callable"):
             HfSpec(rules=(r,), prepare_load="bad")
-        with expect_error(TypeError, "must be int, not bool"):
-            HfLoadPlan(slice_rows={"p": True})
+        with expect_error(TypeError, "iterable of parameter names"):
+            HfLoadPlan(allow_row_padding={"p": False})
+        with expect_error(TypeError, "iterable of parameter names"):
+            HfLoadPlan(slice_rows={"p": 4})
+        with expect_error(TypeError, "iterable of parameter names"):
+            HfLoadPlan(slice_rows="p")
 
     def test_fail_closed_spec_forms_open_checkpoint_and_load_result_str(self, tmp_path, monkeypatch, expect_error):
         w = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -1688,7 +1714,9 @@ class TestLoad:
         assert res.loaded == ("p1",)
         assert res.left_at_init == ("p_unused",)
         assert res.unused == ("extra.weight",)
-        assert "Loaded 1 parameters." in str(res) and "p_unused" in str(res) and "extra.weight" in str(res)
+        assert "Loaded 1 parameters." in str(res)
+        assert "parameters the spec does not map (kept as they were):" in str(res)
+        assert "p_unused" in str(res) and "extra.weight" in str(res)
         assert np.array_equal(placed["p1"].reshape(4, 2), w)
 
         # Reusing an already-open HfCheckpoint works, and rejects canonical_name alongside it.
@@ -1730,6 +1758,37 @@ class TestLoad:
         assert np.array_equal(placed["tt/k"].reshape(4, 4), unpermute_proj_rows(k_hf, 1))
         assert np.array_equal(placed["tt/v"].reshape(4, 4), v_hf)
 
+        # N <-> M repack (2 TTML [q; kv] <-> 3 HF [q; k; v]) through hf.load.
+        nm_dir = tmp_path / "nm"
+        nm_dir.mkdir()
+        save_checkpoint(nm_dir, {"q.w": q_hf, "k.w": k_hf, "v.w": v_hf})
+        nm_spec = HfSpec(
+            rules=(
+                WeightRule(
+                    ttml=GroupLayout((TensorRef("tt/q", (8, 4)), TensorRef("tt/kv", (8, 4))), "concat_rows"),
+                    target=GroupLayout(
+                        (
+                            TensorRef("q.w", (8, 4), transforms=(RopePermute(2),)),
+                            TensorRef("k.w", (4, 4), transforms=(RopePermute(1),)),
+                            TensorRef("v.w", (4, 4)),
+                        ),
+                        "concat_rows",
+                    ),
+                ),
+            )
+        )
+        nm_model, nm_placed, _, _ = self._stub_model(
+            monkeypatch,
+            {"tt/q": (1, 1, 8, 4), "tt/kv": (1, 1, 8, 4)},
+            spec_fn=lambda _n: nm_spec,
+        )
+        nm_res = hf_format.load(nm_model, nm_dir)
+        assert nm_res.loaded == ("tt/q", "tt/kv") and nm_res.unused == ()
+        assert np.array_equal(nm_placed["tt/q"].reshape(8, 4), unpermute_proj_rows(q_hf, 2))
+        assert np.array_equal(
+            nm_placed["tt/kv"].reshape(8, 4), np.concatenate([unpermute_proj_rows(k_hf, 1), v_hf], axis=0)
+        )
+
     def test_aliases_allow_row_padding_slice_rows_and_prepare_load_precedence(
         self, tmp_path, monkeypatch, expect_error
     ):
@@ -1737,7 +1796,8 @@ class TestLoad:
         w_pos = np.arange(20, dtype=np.float32).reshape(10, 2)
         save_checkpoint(tmp_path, {"embed": w_emb, "wpe": w_pos})
 
-        base_spec = HfSpec(
+        # Verify plan.aliases overrides spec.aliases without caller override.
+        plan_wins_spec = HfSpec(
             rules=(
                 WeightRule.one_to_one("emb", "embed", (6, 2)),
                 WeightRule.one_to_one("head", "lm_head", (6, 2)),
@@ -1745,22 +1805,17 @@ class TestLoad:
             ),
             aliases={"lm_head": "nonexistent_spec_alias"},
             prepare_load=lambda ckpt, names, sp: HfLoadPlan(
-                aliases={"lm_head": "nonexistent_plan_alias"},
-                allow_row_padding=("emb",),
-                slice_rows={"pos": 4},
+                aliases={"lm_head": "embed"},
+                allow_row_padding=("emb", "head"),
+                slice_rows=("pos",),
             ),
         )
         model, placed, _, _ = self._stub_model(
             monkeypatch,
             {"emb": (1, 1, 8, 2), "head": (1, 1, 8, 2), "pos": (1, 1, 4, 2)},
-            spec_fn=lambda _n: base_spec,
+            spec_fn=lambda _n: plan_wins_spec,
         )
-        res = hf_format.load(
-            model,
-            tmp_path,
-            aliases={"lm_head": "embed"},
-            allow_row_padding=("head",),
-        )
+        res = hf_format.load(model, tmp_path)
         assert set(res.loaded) == {"emb", "head", "pos"}
         assert np.array_equal(placed["emb"].reshape(8, 2)[:6], w_emb)
         assert np.all(placed["emb"].reshape(8, 2)[6:] == 0.0)
@@ -1768,12 +1823,38 @@ class TestLoad:
         assert np.all(placed["head"].reshape(8, 2)[6:] == 0.0)
         assert np.array_equal(placed["pos"].reshape(4, 2), w_pos[:4])
 
-        # Invalid slice_rows and allow_row_padding fail before resharding.
-        _, _, reshard_calls, _ = self._stub_model(
+        # Caller aliases override plan.aliases, and explicit allow_row_padding=() / slice_rows=() withdraw plan entries.
+        base_spec = HfSpec(
+            rules=plan_wins_spec.rules,
+            aliases={"lm_head": "nonexistent_spec_alias"},
+            prepare_load=lambda ckpt, names, sp: HfLoadPlan(
+                aliases={"lm_head": "nonexistent_plan_alias"},
+                allow_row_padding=("emb", "head"),
+                slice_rows=("pos",),
+            ),
+        )
+        model2, placed2, reshard_calls, _ = self._stub_model(
             monkeypatch, {"emb": (1, 1, 8, 2), "head": (1, 1, 8, 2), "pos": (1, 1, 4, 2)}, spec_fn=lambda _n: base_spec
         )
-        with expect_error(ValueError, "must match the spec tensor rows"):
-            hf_format.load(model, tmp_path, aliases={"lm_head": "embed"}, slice_rows={"pos": 5})
+        res2 = hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"})
+        assert set(res2.loaded) == {"emb", "head", "pos"} and np.array_equal(placed2["head"].reshape(8, 2)[:6], w_emb)
+
+        # Withdrawing plan's slice_rows via slice_rows=() rejects the 10-row checkpoint before resharding.
+        reshard_calls[0] = 0
+        with expect_error(RuntimeError, "the model's config implies"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, slice_rows=())
+        assert reshard_calls[0] == 0
+
+        # Withdrawing plan's allow_row_padding via allow_row_padding=() fails canonical shape check for 6-row emb -> 8.
+        with expect_error(RuntimeError, "canonical shape"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, allow_row_padding=())
+
+        # Invalid slice_rows and allow_row_padding fail before resharding.
+        reshard_calls[0] = 0
+        with expect_error(ValueError, "slice_rows names a parameter not in spec"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, slice_rows=("no_such_param",))
+        with expect_error(ValueError, "allow_row_padding names a parameter not in spec"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, allow_row_padding=("no_such_param",))
         assert reshard_calls[0] == 0
 
     def test_tied_parameter_aliases_and_duplicate_tied_refusal(self, tmp_path, monkeypatch, expect_error):
@@ -1851,12 +1932,14 @@ class TestLoad:
             hf_format.load(model2, d_part)
         assert set(placed2) == {"p1"}
 
-    def test_multirank_loopback_happy_path_and_disagreement(self, tmp_path, monkeypatch, expect_error):
-        """Two-rank in-process Group exercises multi-rank agreement and coordinated phase failures."""
+    def test_multirank_loopback_happy_path_and_disagreement(self, tmp_path, monkeypatch):
+        """Two-rank in-process Group exercises multi-rank agreement, content CRC, symlinks, CustomTransform,
+        coordinated phase failures, and single-rank ``ranks=[0]`` loading (GRPO remote rollout)."""
         import threading
+        from thread_ranks import _run_ranks
         from ttml.distributed_checkpointing import _canonical as canonical_mod
         from ttml.distributed_checkpointing._state_dict import LiveTensor
-        from distributed_checkpointing.test_dcp_coordinator import _run_ranks
+        from ttml.formats.hf import _reader as reader_mod
 
         d1 = tmp_path / "d1"
         d2 = tmp_path / "d2"
@@ -1936,6 +2019,80 @@ class TestLoad:
         _, dis_err = run_two([d1, d2])
         assert set(dis_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in dis_err.values()), dis_err
         assert reshards == [0, 0]
+
+        # Same logical path with different tensor bytes (stale local copy on rank 1) is caught by post-place CRC.
+        def same_path_diff_bytes(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            with HfCheckpoint(d1 if group.rank == 0 else d2) as ckpt:
+                ckpt._directory = "/shared/logical/ckpt"
+                return hf_format.load(M(), ckpt)
+
+        _, crc_err = _run_ranks(2, same_path_diff_bytes)
+        assert set(crc_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "streamed tensor contents" in str(v) for v in crc_err.values()
+        ), crc_err
+
+        # Per-host symlinks resolving to different physical directories with identical contents agree cleanly.
+        d1_copy = tmp_path / "d1_copy"
+        d1_copy.mkdir()
+        save_checkpoint(d1_copy, {"a": a, "b": b})
+        link_dir = tmp_path / "host_link"
+        link_dir.symlink_to(d1)
+        with HfCheckpoint(link_dir) as c_link:
+            assert c_link._directory == str(link_dir)
+
+        def symlink_same_logical(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            with HfCheckpoint(d1 if group.rank == 0 else d1_copy) as ckpt:
+                ckpt._directory = str(link_dir)
+                return hf_format.load(M(), ckpt)
+
+        sym_res, sym_err = _run_ranks(2, symlink_same_logical)
+        assert not sym_err and all(val.loaded == ("p1", "p2") for val in sym_res.values()), (sym_res, sym_err)
+
+        # CustomTransform agreement sig is process-stable (including functools.partial wrapping callables).
+        import functools
+
+        def make_ct():
+            def helper(x):
+                return x
+
+            def fwd(fn, x):
+                return fn(x)
+
+            def inv(x):
+                return x
+
+            return CustomTransform(functools.partial(fwd, helper), inv)
+
+        r_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
+        r_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
+        assert reader_mod._rule_agreement_sig(r_a) == reader_mod._rule_agreement_sig(r_b)
+        assert "0x" not in str(reader_mod._rule_agreement_sig(r_a))
+
+        # Coordinated phase failure: rank 1 failing in prepare stops rank 0 too as CheckpointError.
+        reshards[:] = [0, 0]
+        _, phase_err = run_two([d1, tmp_path / "missing_rank1"])
+        assert set(phase_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) for v in phase_err.values()
+        ), phase_err
+        assert reshards == [0, 0]
+
+        # GRPO remote-rollout regression: 2-rank world where only rank 0 loads with ranks=[0] then sends handshake,
+        # while rank 1 blocks on recv_bytes without calling hf.load.
+        def grpo_remote_rollout(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            if group.rank == 0:
+                res = hf_format.load(M(), d1, ranks=[0])
+                group.transport.send_bytes(b"ready", 1)
+                return res.loaded
+            return group.transport.recv_bytes(5, 0)
+
+        grpo_res, grpo_err = _run_ranks(2, grpo_remote_rollout)
+        assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
 
 
 class TestWrite:

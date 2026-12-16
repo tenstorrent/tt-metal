@@ -29,6 +29,7 @@ from llama_safetensors_helpers import (
 from ttml.common.utils import build_causal_mask
 from ttml.formats import hf
 from ttml.fsdp import _ShardedState
+from ttml.models import WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
 
 pytestmark = pytest.mark.requires_device
@@ -88,45 +89,52 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     assert_same_tensors(read_safetensors_dir(offline), hf_expected)
 
 
-def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_error(fsdp_mesh, tmp_path, expect_error):
+@pytest.mark.parametrize("tying", [WeightTyingType.Disabled, WeightTyingType.Enabled], ids=["untied", "tied"])
+def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_error(
+    fsdp_mesh, tmp_path, expect_error, tying
+):
     """hf.load leaves a gathered FSDP model untouched on checkpoint errors, and on a valid load reshards it,
-    clears stale _cached_shards, and installs weights that survive a subsequent forward + reshard."""
+    clears stale _cached_shards, and installs weights that survive a subsequent forward + reshard (both untied and
+    root-sharded tied embeddings)."""
+    tied = tying == WeightTyingType.Enabled
     source_a = tmp_path / "source_a"
     source_b = tmp_path / "source_b"
     source_a.mkdir()
     source_b.mkdir()
-    write_hf_checkpoint(source_a, hf_tensors(dtype=ml_dtypes.bfloat16, seed=1))
-    hf_b = write_hf_checkpoint(source_b, hf_tensors(dtype=ml_dtypes.bfloat16, seed=2))
+    write_hf_checkpoint(source_a, hf_tensors(dtype=ml_dtypes.bfloat16, tied=tied, seed=1))
+    hf_b = write_hf_checkpoint(source_b, hf_tensors(dtype=ml_dtypes.bfloat16, tied=tied, seed=2))
 
-    model = Llama(coverage_config())
+    model = Llama(coverage_config(weight_tying=tying))
     load_from_safetensors(model, source_a)
     for block in model.blocks:
         ttml.fsdp.fully_shard(block, reshard_after_forward=False)
+    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
+    sharded_modules = (*model.blocks, model)
 
     ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
     mask = build_causal_mask(SEQ_LEN, device=True)
     model(ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32), mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    for block in model.blocks:
-        assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
-        assert block._fsdp_state._cached_shards, "precondition: gathered block should hold cached shards"
+    for mod in sharded_modules:
+        assert mod._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+        assert mod._fsdp_state._cached_shards, "precondition: gathered module should hold cached shards"
 
     # A failing load must not reshard the gathered FSDP modules or clear their cached shards.
     with expect_error(FileNotFoundError, "does not exist"):
         load_from_safetensors(model, tmp_path / "missing")
-    for block in model.blocks:
-        assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
-        assert block._fsdp_state._cached_shards
+    for mod in sharded_modules:
+        assert mod._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+        assert mod._fsdp_state._cached_shards
 
     # Loading into the gathered FSDP model reshards it and clears stale _cached_shards.
     load_from_safetensors(model, source_b)
-    for block in model.blocks:
-        assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
-        assert not block._fsdp_state._cached_shards
+    for mod in sharded_modules:
+        assert mod._fsdp_state.sharded_state == _ShardedState.SHARDED
+        assert not mod._fsdp_state._cached_shards
 
     # Confirm the newly loaded sharded weights survive a subsequent forward + reshard + export cycle.
     model(ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32), mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    for block in model.blocks:
-        block.reshard()
+    for mod in sharded_modules:
+        mod.reshard()
     assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_b)

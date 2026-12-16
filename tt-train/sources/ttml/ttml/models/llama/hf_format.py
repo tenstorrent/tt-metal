@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Set as AbstractSet
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -83,7 +83,7 @@ def _check_coverage(
     detail += "".join(line("bias shipped for", name) for name in shipped_biases)
     hints = []
     if uncovered or unknown:
-        hints.append(f"Update Llama.hf_spec() in {Path(__file__).name} to match the model.")
+        hints.append(f"Update _build_hf_spec() in {Path(__file__).name} to match the model.")
     if shipped_biases:
         hints.append("This loader leaves biases at their init values and cannot load the ones this checkpoint ships.")
     raise RuntimeError(f"the loader and this Llama disagree about its parameters:{detail}\n" + "\n".join(hints))
@@ -204,11 +204,19 @@ def _build_hf_spec(
     )
 
 
-def load_from_safetensors(model: AbstractModuleBase, safetensors_path: str | os.PathLike[str]) -> LoadResult:
-    """Load a HuggingFace Llama checkpoint into *model* via ``ttml.formats.hf.load``."""
+def load_from_safetensors(
+    model: AbstractModuleBase,
+    safetensors_path: str | os.PathLike[str],
+    *,
+    ranks: Sequence[int] | None = None,
+) -> LoadResult:
+    """Load a HuggingFace Llama checkpoint into *model* via ``ttml.formats.hf.load``.
+
+    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    """
     from ttml.formats import hf as hf_format
 
-    return hf_format.load(model, safetensors_path)
+    return hf_format.load(model, safetensors_path, ranks=ranks)
 
 
 def __getattr__(name: str) -> Any:
