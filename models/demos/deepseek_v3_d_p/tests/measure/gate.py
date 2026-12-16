@@ -6,6 +6,7 @@ it"). A mode without a target only reports."""
 
 from models.common.ci_failure import assert_perf_gate
 
+MODES = ("untraced", "traced")
 MARGIN = {"untraced": 0.05, "traced": 0.03}
 
 

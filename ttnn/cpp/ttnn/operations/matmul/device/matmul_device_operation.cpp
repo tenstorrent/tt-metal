@@ -2304,6 +2304,15 @@ void validate_matmul_mcast1d_config(
 
     // Gather in0 specific validation
     if (program_config.gather_in0) {
+        const bool out_is_mx =
+            attributes.output_dtype.has_value() && tt::tt_metal::is_mx(attributes.output_dtype.value());
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor_a.dtype()) && !tt::tt_metal::is_mx(input_tensor_b.dtype()) && !out_is_mx,
+            "{}: MX operands and MX outputs are not supported with gather_in0 (in0 {}, in1 {}, out {})",
+            config_name,
+            input_tensor_a.dtype(),
+            input_tensor_b.dtype(),
+            attributes.output_dtype.value_or(input_tensor_a.dtype()));
         TT_FATAL(
             program_config.num_global_cb_receivers > 0,
             "{}: Num global CB receivers must be greater than 0.",
@@ -2828,6 +2837,38 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
 
     // ---- choose + normalize the program config ----
     const auto& optional_bias = optional_input_tensors.at(0);
+    // MX (OCP microscaling) operand guards, matching experimental::quasar::matmul:
+    //  - MXFP4 unpacks via the 2x-packed src format, so both operands must be MXFP4 (or neither);
+    //  - 2x src formats have no transpose path;
+    //  - pad_last_ktile does not handle MX scale+element tile layout, so K must be a tile multiple;
+    //  - bias runs through the Float16_b path, so MX bias is rejected.
+    const auto a_dtype = input_tensor_a.dtype();
+    const auto b_dtype = input_tensor_b.dtype();
+    if (tt::tt_metal::is_mx(a_dtype) || tt::tt_metal::is_mx(b_dtype)) {
+        const auto& a_tile = input_tensor_a.tensor_spec().tile();
+        const auto& b_tile = input_tensor_b.tensor_spec().tile();
+        TT_FATAL(
+            (a_dtype == DataType::MXFP4) == (b_dtype == DataType::MXFP4),
+            "MXFP4 matmul needs both operands in MXFP4 (the 2x-packed src format pairs FP4 with FP4), got in0 {} "
+            "and in1 {}",
+            a_dtype,
+            b_dtype);
+        TT_FATAL(
+            !attributes.transpose_a && !attributes.transpose_b && !a_tile.get_transpose_of_faces() &&
+                !a_tile.get_transpose_within_face() && !b_tile.get_transpose_of_faces() &&
+                !b_tile.get_transpose_within_face(),
+            "transpose_a / transpose_b and transposed tiles are not supported with MX operands (in0 {}, in1 {})",
+            a_dtype,
+            b_dtype);
+        TT_FATAL(
+            a_shape[-1] % a_tile.get_width() == 0,
+            "MX matmul needs K to be a tile multiple (the MX tile layout cannot be zero-padded in L1), got K = {}",
+            a_shape[-1]);
+        TT_FATAL(
+            !optional_bias.has_value() || !tt::tt_metal::is_mx(optional_bias->dtype()),
+            "MX bias tensors are not supported, got {}",
+            optional_bias->dtype());
+    }
     uint32_t bias_single_tile_size = 0;
     if (optional_bias.has_value()) {
         auto bias_data_format = tt::tt_metal::datatype_to_dataformat_converter(optional_bias.value().dtype());

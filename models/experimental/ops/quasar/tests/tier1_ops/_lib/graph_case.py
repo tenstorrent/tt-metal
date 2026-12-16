@@ -142,9 +142,9 @@ def _capacity_skip(why):
 DTYPE = {
     "BFLOAT16": ttnn.bfloat16,
     "FLOAT32": ttnn.float32,
-    "UINT32": ttnn.uint32,
+    "UINT32": ttnn.int32,
     "INT32": ttnn.int32,
-    "UINT16": ttnn.uint16,
+    "UINT16": ttnn.int32,
     "UINT8": ttnn.uint8,
     # MX: per-element E4M3 under a shared E8M0 scale per 32 elements (``LLK MxFp8P``). TILE only:
     # ``ttnn.from_torch`` packs it on the host (tt_metal/impl/tensor/mx_host_packing.hpp,
@@ -1525,10 +1525,23 @@ def _mesh_mapper_for(per_device, mesh_device):
     )
 
 
+# Inputs that keep their recorded unsigned dtype instead of running as int32. On Quasar topk runs 16-bit
+# indices as Int16 internally, and embedding reads its ids as raw bytes in its data-movement kernels; both
+# reject int32 here.
+_KEEP_UNSIGNED = {("ttnn.topk", "indices_tensor"), ("ttnn.embedding", "0"), ("ttnn.embedding", "input_tensor")}
+_UNSIGNED_DTYPE = {"UINT32": ttnn.uint32, "UINT16": ttnn.uint16}
+
+
+def _input_dtype(spec, op_name, key):
+    if (op_name, key.split("[")[0]) in _KEEP_UNSIGNED and spec["dtype"] in _UNSIGNED_DTYPE:
+        return _UNSIGNED_DTYPE[spec["dtype"]]
+    return DTYPE[spec["dtype"]]
+
+
 def build_tensor(spec, ctx, key):
     """Materialize one recorded input tensor. Returns the ttnn tensor; records the torch values it holds."""
     case, op_name, mesh_device = ctx.case, ctx.op_name, ctx.mesh_device
-    dtype, layout = DTYPE[spec["dtype"]], LAYOUT[spec["layout"]]
+    dtype, layout = _input_dtype(spec, op_name, key), LAYOUT[spec["layout"]]
     if _is_host_spec(spec) or (op_name, key) in HOST_INPUT:
         data = _torch_data(spec, case, op_name, key)
         tt = ttnn.from_torch(data, dtype=dtype, layout=layout)
@@ -3633,7 +3646,7 @@ def _run_dram_prefetcher(op, case, mesh_device):
     )
     tt_addrs = ttnn.from_torch(
         addrs,
-        dtype=ttnn.uint32,
+        dtype=ttnn.int32,
         device=mesh_device,
         memory_config=addr_mem,
         mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(mesh_device),
@@ -3775,7 +3788,7 @@ _EMU_MAX_ROWS = 128
 _EMU_GRID = (2, 1)  # the 2-node emulator's compute grid (x, y), the grid the shrinker targets
 _EMU_MAX_INPUT_BYTES = 16 << 20
 _EMU_MAX_SCALAR_ELEMS = {"ttnn.argmax": 1 << 20}
-_ELEM_BYTES = {"FLOAT32": 4, "INT32": 4, "UINT32": 4, "BFLOAT16": 2, "UINT16": 2, "UINT8": 1, "MXFP8_E4M3": 1.03125}
+_ELEM_BYTES = {"FLOAT32": 4, "INT32": 4, "UINT32": 4, "BFLOAT16": 2, "UINT16": 4, "UINT8": 1, "MXFP8_E4M3": 1.03125}
 # Ops whose arg 0 is a cache, not the activation that decides "prefill sized".
 _PRIMARY_ARG = {
     "ttnn.experimental.paged_update_cache": 1,

@@ -999,7 +999,21 @@ def test_uint32_reduce_max_min_bit31(block, pool_type):
 #   nan                   the total-order case. Under SFPSWAP's order a +NaN is the maximum, so
 #                         Min over a column containing one must return the *finite* minimum --
 #                         where torch.min propagates the NaN. This is the class that caught the
-#                         golden modelling IEEE instead of the kernel.
+#                         golden modelling IEEE instead of the kernel. On Quasar the NaN is the
+#                         fold's first operand, so Min returns it there.
+#   nan_not_first         the same +NaN at reduced position 5 instead of 0. On Wormhole and
+#                         Blackhole the order makes the position irrelevant; on Quasar the NaN
+#                         is dropped once it is not the fold's first operand (see
+#                         UnarySFPUGolden._quasar_reduce_extremum), which position 0 cannot show.
+#                         With a uniform 1.0 fill, dropping the NaN and skipping it give the same
+#                         answer, so the two classes below are the ones that pin the fold order.
+#   nan_subtree           NaN at position 5 and 2.0 at position 9. On Quasar, the column fold
+#                         folds row 9 into row 5 while the NaN is DST, so the 2.0 is lost with it
+#                         and column Max is 1.0. The row fold meets the NaN first as SRC (column
+#                         4 . column 5) and drops it, so row Max is 2.0. A golden that only skips
+#                         NaN gives 2.0 for both.
+#   nan_shadows_max       [1, 1, NaN, 2]: the case measured on ZeBu, where Max is 1.0 for both
+#                         column and row on Quasar. The 2.0 is folded into the NaN and lost.
 #   all_inf               every lane +inf: the degenerate fold, where the pool identity is the
 #                         only other operand involved.
 #   signed_zero           every lane -0.0. Read this one narrowly: it asserts that the fold
@@ -1034,6 +1048,9 @@ _REDUCE_SPECIAL_CLASSES = {
     "neg_inf": [-_INF],
     "both_inf": [_INF, -_INF],
     "nan": [_NAN],
+    "nan_not_first": [1.0] * 5 + [_NAN],  # positions 0-4 keep the 1.0 fill
+    "nan_subtree": [1.0] * 5 + [_NAN] + [1.0] * 3 + [2.0],
+    "nan_shadows_max": [1.0, 1.0, _NAN, 2.0],
     "all_inf": None,  # whole tile, handled below
     "signed_zero": None,  # whole tile, handled below
 }

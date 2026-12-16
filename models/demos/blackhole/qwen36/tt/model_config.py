@@ -166,6 +166,7 @@ class Qwen36ModelArgs(ModelArgs):
         # prefill_agmm_bf8: prefill AGMM gathers its activation as bf8, half the fabric bytes (QWEN36_AGMM_BF8=1).
         self.prefill_fused_dist_norm = os.environ.get("QWEN36_FUSED_DIST_NORM", "0") == "1"
         self.prefill_agmm_bf8 = os.environ.get("QWEN36_AGMM_BF8", "0") == "1"
+        self.gdn_fused_prefill = os.environ.get("QWEN36_GDN_FUSED_PREFILL", "0") == "1"
         # Per-S prefill tuning hooks (None = the built-in configs). prefill_sdpa_config_fn(S) -> (q_chunk, k_chunk,
         # exp_approx) for the prefill SDPA; prefill_agmm_config_fn(S, shape_name) -> dict | None for the prefill AGMM
         # (shape_name: mlp_gateup | gdn_in | attn_qkv | gdn_out; keys: see tp_common._agmm_launch_config).
@@ -185,8 +186,14 @@ class Qwen36ModelArgs(ModelArgs):
         # ~100 µs floor at short S); 0 = off
         self.prefill_small_m_max = 0
         self.prefill_options = Qwen36PrefillOptions()
-        # Dense-MLP precision (tt/mlp.py); None = BFP4 gate/up and LoFi.
+        # Dense-MLP precision (tt/mlp.py); None = BFP4 gate/up and LoFi. QWEN36_MLP_GATEUP_DTYPE (bfp4 | bfp8 | bf16)
+        # sets the gate/up dtype; down stays bfp8. The tensor cache keys files on dtype, so switching never reuses them.
+        _gu = os.environ.get("QWEN36_MLP_GATEUP_DTYPE")
+        if _gu is not None and _gu not in ("bfp4", "bfp8", "bf16"):
+            raise ValueError(f"QWEN36_MLP_GATEUP_DTYPE={_gu!r}: expected one of bfp4, bfp8, bf16")
         self.mlp_gateup_dtype = None
+        if _gu is not None and mesh_device is not None:  # ttnn is imported above only with a device (CPU-only tests)
+            self.mlp_gateup_dtype = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[_gu]
         self.mlp_math_fidelity = None
         # cap (channels) for the GDN prefill conv's channel_chunk_size (gdn/tp.py kda_channel_chunk_size); smaller chunks
         # spread work over more cores (bit-exact)
