@@ -335,7 +335,13 @@ class M4ChunkedAttention(M4PrefillAttention):
         )
 
     def chunk_context(
-        self, start: int, chunk: int, slot: int | None = None, end: int | None = None, pool_users: int | None = None
+        self,
+        start: int,
+        chunk: int,
+        slot: int | None = None,
+        end: int | None = None,
+        pool_users: int | None = None,
+        pool_layers: tuple[int, int] | None = None,
     ) -> dict:
         """Per-chunk inputs every layer of the stage shares, built once per chunk (runtime.prefill_chunk): row
         positions, the RoPE tables and, on the device indexer path, each row's position and own block on device.
@@ -370,6 +376,14 @@ class M4ChunkedAttention(M4PrefillAttention):
                                       ttnn.ReplicateTensorToMesh(self.mesh))
             ctx["slot_cold"] = _upload(self.mesh, "slot_cold", 1.0 - hot, ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                        ttnn.ReplicateTensorToMesh(self.mesh))
+            # Row-3 stamp v2 (decode's reports/1m/pool_state/stamp.py, t4 12-16): magic, k, P = end - 1, model layer
+            # id; no token ids. One packed stamp window per layer of this stage: [1, 1, n_layers, 512].
+            from .runners.kv_chunk_table import stamp_window
+
+            first, n = pool_layers
+            st = torch.stack([stamp_window(end - 1, first + l) for l in range(n)]).reshape(1, 1, n, -1)
+            ctx["pool_stamp"] = _upload(self.mesh, "pool_stamp", st, ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                        ttnn.ReplicateTensorToMesh(self.mesh))
         return ctx
 
     def write_pool_window(self, raw, caches: M4Caches, ctx: dict, layer_slot: int):
@@ -377,7 +391,8 @@ class M4ChunkedAttention(M4PrefillAttention):
         row (layer_slot, slot), decode's byte order, rows >= k zero. raw: [1,1,cl,128] fp32 per chip (pooled_keys).
         The group sits on one chip: select its rows (one-hot matmul), sum over the SP ring (exact: one non-zero
         term), BF16, permute to [shard][face][row][16], then rewrite this layer's U slot pages with the slot's page
-        replaced (old * cold + window * hot: exact for 0/1 masks). Trace-safe: per-chunk inputs are persistent."""
+        replaced (old * cold + window * hot: exact for 0/1 masks); row 3 carries decode's stamp v2. Trace-safe:
+        per-chunk inputs are persistent."""
         c, U = self.cfg, caches.num_users
         part = ttnn.matmul(ctx["grp_sel"], raw, dtype=ttnn.float32, compute_kernel_config=_FP32_ACC)  # [1,1,4,128]
         allp = ttnn.all_gather(
@@ -388,6 +403,8 @@ class M4ChunkedAttention(M4PrefillAttention):
         win = ttnn.reshape(ttnn.permute(win, (1, 2, 0, 3)), (1, 1, 1, c.pool_ratio * c.idx_dim))  # decode order
         win = ttnn.to_layout(win, ttnn.TILE_LAYOUT)
         buf, w = caches.pool_window, caches.pool_window.shape[-1]
+        stamp = ttnn.slice(ctx["pool_stamp"], [0, 0, layer_slot, 0], [1, 1, layer_slot + 1, w])
+        win = ttnn.add(win, stamp)  # row 3 of the data window is always zero (k <= 3): exact
         lo, hi = layer_slot * U, (layer_slot + 1) * U
         old = ttnn.to_layout(ttnn.reshape(ttnn.slice(buf, [lo, 0, 0, 0], [hi, 1, 1, w]), (1, 1, U, w)), ttnn.TILE_LAYOUT)
         new = ttnn.add(ttnn.multiply(old, ctx["slot_cold"]), ttnn.multiply(win, ctx["slot_hot"]))  # [1,1,U,512]

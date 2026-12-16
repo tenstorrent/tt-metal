@@ -122,6 +122,7 @@ class TtM4PrefillRuntime:
         # self.last_hidden (the final residual) on the last rank. Off in serving.
         self.taps = None
         self._pool_users = None  # kv_cache.num_users when the open-group window (config 02) is exported
+        self._pool_layers = (self.config.first_layer_idx, self.config.num_layers)  # model layer ids in the stamp
         self.last_hidden = None
 
     # ------------------------------------------------------------------ inputs
@@ -204,7 +205,7 @@ class TtM4PrefillRuntime:
         with zone("chunk_context", COARSE):  # positions, RoPE tables, device row tensors: once per chunk
             self._pool_users = kv_cache.num_users if getattr(kv_cache, "pool_window", None) is not None else None
             ctx = self.layers[0].attn.chunk_context(
-                actual_start, cfg.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users
+                actual_start, cfg.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users, pool_layers=self._pool_layers
             )
         if d2h_service is not None:  # P7: the layer's 12 B {slot,start,end} record goes out over D2H, no host sync
 
@@ -318,7 +319,7 @@ class TtM4PrefillRuntime:
                 inp = self.make_chunk_input([0] * C, s)
             ttnn.copy(inp, self._tin)  # the replay's staging copy (compiled here)
             self._pool_users = kv_cache.num_users if getattr(kv_cache, "pool_window", None) is not None else None
-            ctx = self.layers[0].attn.chunk_context(s, C, slot=0, end=s + C, pool_users=self._pool_users)
+            ctx = self.layers[0].attn.chunk_context(s, C, slot=0, end=s + C, pool_users=self._pool_users, pool_layers=self._pool_layers)
             self._forward(self._tin, kv_cache, ctx, 0, s, s + C, self._trace_ack(True) if k == 0 else None)
             ttnn.synchronize_device(self.mesh_device)
             tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
@@ -340,7 +341,7 @@ class TtM4PrefillRuntime:
             if d2h_service is not None:
                 ttnn.copy(metadata_msg, self._md)
             self.layers[0].attn.chunk_context(
-                actual_start, self.config.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users
+                actual_start, self.config.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users, pool_layers=self._pool_layers
             )
         with zone("replay", COARSE):
             ttnn.execute_trace(self.mesh_device, tid, cq_id=0, blocking=False)

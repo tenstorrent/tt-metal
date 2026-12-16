@@ -90,6 +90,40 @@ def pack_pool_window(raw):
     return w.view(POOL_WINDOW_ROWS, 4, 2, 16).permute(1, 2, 0, 3).reshape(-1)
 
 
+STAMP_MAGIC = b"M4PS"
+
+
+def stamp_row(P: int, layer: int, token_ids=None, version: int | None = None):
+    """Row 3 of the window ([128] bf16): decode's stamp (reports/1m/pool_state/stamp.py). Every stamp word is
+    0x3F00 | byte. ch0-3 'M4PS', ch4 version, ch5 k = P % 4, ch6-9 P (uint32 LE), ch10-11 model layer id (uint16 LE),
+    ch12-27 the token ids of positions P-k..P (uint32 LE each; unused / unknown slots byte 0), ch28-127 zero.
+    token_ids None (prefill ranks never see host token ids in serving): every id slot unused, version 2."""
+    import struct
+
+    import torch
+
+    k = P % 4
+    if token_ids is not None and len(list(token_ids)) != k + 1:
+        raise ValueError(f"need the {k + 1} token ids of positions {P - k}..{P}")
+    ver = version if version is not None else (1 if token_ids is not None else 2)
+    payload = STAMP_MAGIC + bytes([ver, k]) + struct.pack("<IH", P, layer)
+    ids = list(token_ids) if token_ids is not None else []
+    payload += b"".join(struct.pack("<I", t) for t in ids) + bytes(4 * (4 - len(ids)))
+    words = torch.zeros(128, dtype=torch.int32)
+    words[:28] = torch.tensor([0x3F00 | b for b in payload], dtype=torch.int32)
+    return words.to(torch.int16).view(torch.bfloat16)
+
+
+def stamp_window(P: int, layer: int, token_ids=None, version: int | None = None):
+    """The 1 KiB window with only row 3 (the stamp) set, in decode's byte order ([512] bf16): added on device to the
+    data window, whose row 3 is always zero (k <= 3), so the sum is exact."""
+    import torch
+
+    w = torch.zeros(POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH, dtype=torch.bfloat16)
+    w[3] = stamp_row(P, layer, token_ids, version)
+    return w.view(POOL_WINDOW_ROWS, 4, 2, 16).permute(1, 2, 0, 3).reshape(-1)
+
+
 def unpack_pool_window(flat):
     """Inverse of pack_pool_window: 512 BF16 -> [4, 128]."""
     return flat.reshape(4, 2, POOL_WINDOW_ROWS, 16).permute(2, 0, 1, 3).reshape(POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH)

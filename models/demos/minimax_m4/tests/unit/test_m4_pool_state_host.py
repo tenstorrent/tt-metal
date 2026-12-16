@@ -186,3 +186,26 @@ def test_open_group_select_picks_the_open_group(start, tail):
     for i in range(4):
         want = (first + i) * 1000 + torch.arange(128).float() if i < k else torch.zeros(128)
         assert torch.equal(win[i], want), (start, end, i)
+
+
+def test_stamp_v2_matches_decode_reference():
+    """kt.stamp_row(P, layer) == decode's stamp.py v2 (data/pool_state_stamp_ref.py, copied 12-16) and passes its
+    check_row; stamp_window places it in row 3 of the packed window and nowhere else."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("stamp_ref", Path(__file__).parent / "data/pool_state_stamp_ref.py")
+    ref = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ref)
+    assert ref.VERSION == 2
+    for P in (0, 1, 2, 3, 4097, 4098, 4099, 4100, 1048574, (1 << 20) - 1):
+        for layer in (0, 7, 67):
+            row = kt.stamp_row(P, layer)
+            assert torch.equal(row.view(torch.int16), ref.stamp_row(P, layer).view(torch.int16)), (P, layer)
+            win = kt.unpack_pool_window(kt.stamp_window(P, layer))
+            assert not ref.check_row(win[3], P, layer) and not win[:3].any()
+            assert ref.check_row(win[3], P + 4, layer) and ref.check_row(win[3], P, layer + 1)
+    data = kt.pack_pool_window(torch.randn(3, 128))
+    both = (data.float() + kt.stamp_window(4099, 5).float()).bfloat16()  # what the device add produces
+    assert torch.equal(kt.unpack_pool_window(both)[:3], kt.unpack_pool_window(data)[:3])
+    assert not ref.check_row(kt.unpack_pool_window(both)[3], 4099, 5)

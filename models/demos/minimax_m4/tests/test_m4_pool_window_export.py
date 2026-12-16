@@ -5,7 +5,7 @@
 One L0 stage, C 5120, 3 slots, PREFILL_M4_MIGRATE_POOL_STATE=1. Chunks ending at end with (end - 1) % 4 = 0..3 (k
 of a len = end hand-off), at an aligned and at a rotated (128-aligned) start, written into slot 1. Per chunk: the
 page (layer 0, slot 1) of pool_window on SP chip 0 == pack_pool_window(fp32 raw keys of positions 4g .. end-2 from
-the tapped device raw) byte for byte (fp32 -> bf16 rounding mode reported if it differs), rows >= k zero; slots 0/2
+the tapped device raw) + the row-3 stamp v2 byte for byte (fp32 -> bf16 rounding mode reported if it differs), rows >= k zero; slots 0/2
 untouched (zero). Every SP chip's replica is checked equal to chip 0's.
 NEVER RUN ON SILICON (written 2026-12-16).
 """
@@ -58,7 +58,9 @@ def test_m4_pool_window_export(mesh_device, device_params, m4_cfg, monkeypatch):
         pos = attn.chunk_positions(start, C)  # [sp, cl]
         first, k = kt.open_group(end - 1)
         rows = [raw[(pos == p).nonzero()[0][0], (pos == p).nonzero()[0][1]] for p in range(first, first + k)]
-        want = kt.pack_pool_window(torch.stack(rows) if rows else torch.zeros(0, cfg.idx_dim))
+        stamp = kt.stamp_window(end - 1, 0)  # v2 stamp in row 3 (layer 0 of this one-layer stage)
+        want = (kt.pack_pool_window(torch.stack(rows) if rows else torch.zeros(0, cfg.idx_dim)).float()
+                + stamp.float()).bfloat16()
         reps = [ttnn.to_torch(t).reshape(USERS, -1) for t in ttnn.get_device_tensors(kv.pool_window)]
         got = reps[0][SLOT]
         exact = torch.equal(got.view(torch.int16), want.view(torch.int16))
@@ -66,6 +68,7 @@ def test_m4_pool_window_export(mesh_device, device_params, m4_cfg, monkeypatch):
         if rows:  # the same rows truncated instead of RNE, to name the rounding mode on a mismatch
             t = torch.stack(rows).view(torch.int32) & ~0xFFFF
             trunc = kt.pack_pool_window(t.view(torch.float32))
+        trunc = (trunc.float() + stamp.float()).bfloat16()
         logger.info(f"[{start},{end}) k={k} group@{first}: byte-exact {exact}; "
                     f"matches truncation {torch.equal(got.view(torch.int16), trunc.view(torch.int16))}; "
                     f"other slots zero {not reps[0][[0, 2]].any()}; replicas equal "
