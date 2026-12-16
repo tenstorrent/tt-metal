@@ -7,7 +7,8 @@
 Three ranks on one Blackhole host (``bh_three_ranks_two_meshes.textproto``): rank 0 alone on a ``[1, 2]`` mesh, ranks
 1 and 2 sharing a ``[1, 4]`` mesh, two devices each. The listed ranks save and load among themselves while the others
 do something else, as the rollout ranks of an asynchronous GRPO run do; their per-rank state is keyed by position in
-the list, so a group on other world ranks, and of another size, restores it. Launch on one Blackhole host:
+the list, so a group on other world ranks, and of another size, restores it. The last test trains, saves and trains on,
+for ``test_dcp_training_ranks_restore`` to resume in other worlds. Launch on one Blackhole host:
 
     tt-run --mesh-graph-descriptor \\
         tt-train/tests/python/distributed_checkpointing/bh_three_ranks_two_meshes.textproto \\
@@ -30,6 +31,7 @@ import ttnn
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
 from dcp_harness import rank_world, ranks_in_lockstep
 from dcp_oracle import Loader, generator_states, perturb_generators
+from dcp_resume import RESUME_DIR, save_and_train_on
 from dcp_shards import assert_same_shards, assert_some_differ, model_shards
 from tp_block import fresh_tp
 
@@ -192,3 +194,12 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     assert index.world["group_size"] == 1 and [r["world_rank"] for r in index.world["ranks"]] == [0]
     assert {f.world_rank for f in index.files} == {0}, "files are named by world rank"
     assert sorted(state["rng"]["ranks"]) == ["0"], "the generators are stored for position 0"
+
+
+def test_the_pair_trains_saves_and_trains_on(three_ranks):
+    """Ranks 1 and 2 train, save among themselves and train on: the run that never stopped, whose checkpoint
+    ``test_dcp_training_ranks_restore`` resumes in other worlds. Each writes its record (``dcp_resume``) into
+    ``DCP_RESUME_DIR``, or into this module's directory when the module runs alone. Rank 0 takes no part."""
+    rank, root = three_ranks
+    if rank in PAIR:
+        save_and_train_on(rank, PAIR, os.environ.get(RESUME_DIR) or os.path.join(root, "resume"))

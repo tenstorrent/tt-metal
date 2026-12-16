@@ -11,8 +11,9 @@ layout plus the logits on a fixed batch; the load child builds the destination w
 module holds no device fixture of its own: the children need the chips.
 
 The tt-run modules (``test_dcp_multirank``, ``test_dcp_multirank_uneven_failure``, ``test_dcp_multimesh``,
-``test_dcp_training_ranks``) skip under plain pytest; this module runs each of them whole, in a tt-run world of its own,
-on two or three ranks of this host, so CI runs every one of their tests. The three-rank world runs in the galaxy job.
+``test_dcp_training_ranks``, ``test_dcp_training_ranks_restore``) skip under plain pytest; this module runs each of them
+whole, in a tt-run world of its own, on two or three ranks of this host, so CI runs every one of their tests. The
+three-rank worlds run in the galaxy job.
 """
 
 import json
@@ -24,6 +25,7 @@ import numpy as np
 import pytest
 from dcp_driver import LOGITS_TOLERANCE, RESUME, compare
 from dcp_harness import DRIVER, HERE, TIMED_OUT, TT_RUN, output_lines, run_checked, run_world, tt_run_command
+from dcp_resume import RESUME_DIR, compare_runs
 
 # Each child is one process opening a mesh, training or loading a tiny Llama: in CI the whole module takes about
 # 3.5 minutes and its slowest case (two children) 78 s, while on a host reading its files over NFS one child has taken
@@ -212,6 +214,7 @@ def test_a_scrambled_fused_weight_fails_the_logits_check(tmp_path, release_metal
 DUAL_RANK_MGD = "tests/ttnn/distributed/config/bh_1x4_dual_rank_mesh_graph_descriptor.textproto"
 TWO_MESH_MGD = os.path.join(HERE, "bh_two_1x2_meshes_one_host.textproto")
 THREE_RANK_MGD = os.path.join(HERE, "bh_three_ranks_two_meshes.textproto")
+SHARED_FIRST_MGD = os.path.join(HERE, "bh_three_ranks_shared_first.textproto")
 # A tt-run module runs its two-rank tests in one world; on a QuietBox 2 each takes under a minute. A world that hangs
 # fails within this budget, leaving the leg's time to the tests after it.
 MODULE_TIMEOUT_S = CHILD_TIMEOUT_S
@@ -269,13 +272,25 @@ def test_the_two_mesh_module_passes_on_two_ranks(tmp_path, release_metal_env, sk
 
 
 @pytest.mark.galaxy
-@pytest.mark.timeout(MODULE_TIMEOUT_S + 60)
-def test_the_training_ranks_module_passes_on_three_ranks(tmp_path, release_metal_env, skip_if_host_too_small):
+@pytest.mark.timeout(2 * MODULE_TIMEOUT_S + 60)
+def test_the_training_ranks_module_passes_and_other_ranks_resume_its_checkpoint(
+    tmp_path, release_metal_env, skip_if_host_too_small
+):
     """The test_dcp_training_ranks module, whole: three ranks, one alone on a [1, 2] mesh and two sharing a [1, 4]
-    mesh, saving and loading on the ranks each test lists while the others do something else."""
-    skip_if_host_too_small((6,), "the three-rank module")
+    mesh, saving and loading on the ranks each test lists while the others do something else. Its last test's pair,
+    ranks 1 and 2, trains, saves and trains on; test_dcp_training_ranks_restore then restores that checkpoint in a new
+    world where ranks 0 and 1 share the [1, 4] mesh, each the state of the rank that saved its position, and trains on.
+    The restored run must match the run that never stopped bit for bit."""
+    skip_if_host_too_small((6,), "the three-rank modules")
     release_metal_env()
-    _run_module_on_ranks("test_dcp_training_ranks.py", THREE_RANK_MGD, dict(os.environ), str(tmp_path), ranks=3)
+    root = str(tmp_path / "resume")
+    env = dict(os.environ, **{RESUME_DIR: root})
+    _run_module_on_ranks("test_dcp_training_ranks.py", THREE_RANK_MGD, env, str(tmp_path / "save"), ranks=3)
+    _run_module_on_ranks(
+        "test_dcp_training_ranks_restore.py", SHARED_FIRST_MGD, env, str(tmp_path / "restore"), ranks=3
+    )
+    problems = compare_runs(root)
+    assert not problems, problems[:10]
 
 
 @pytest.mark.timeout(MODULE_TIMEOUT_S + 60)

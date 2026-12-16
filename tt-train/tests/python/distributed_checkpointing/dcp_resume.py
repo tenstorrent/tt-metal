@@ -1,0 +1,223 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""A run that trains, saves on some ranks, is restored in another world and resumes, against the run that never
+stopped: what ``test_dcp_training_ranks`` (the save), ``test_dcp_training_ranks_restore`` (the restore) and
+``test_dcp_cross_world`` (the comparison) share.
+
+The saving pair trains a TP block for ``BEFORE`` steps, saves, and trains ``AFTER`` more steps: the run that never
+stopped. The restoring pair loads the checkpoint into a fresh block and trains the same ``AFTER`` steps. Each rank of a
+pair writes a record under its position in the group: its pieces of every parameter and optimizer state tensor, with
+what places them in the full tensor, at the checkpoint and after the ``AFTER`` steps; the losses; and the optimizer
+scalars, learning rate, dataloader position and generators at both points. ``compare_runs`` rebuilds the full tensors
+from both positions' records, so the ranks that restore need not hold the coordinates their positions saved.
+"""
+
+from __future__ import annotations
+
+import os
+import pickle
+
+import numpy as np
+import torch
+import ttnn
+from dcp_oracle import Loader, generator_states, perturb_generators
+from dcp_shards import NATIVE, shard_arrays
+from tp_block import TPBlock, make_adamw
+
+import ttml
+import ttml.distributed_checkpointing as dcp
+from ttml.common.schedulers import CosineAnnealingScheduler
+from ttml.common.utils import set_seed
+from ttml.distributed_checkpointing._state_dict import local_coords
+
+RESUME_DIR = "DCP_RESUME_DIR"  # the environment variable naming the checkpoint's and the records' directory
+# Each device of the shared mesh holds a quarter of a 64-wide weight, less than a tile, so the TP block's collectives
+# take the composite path, as in every module here that trains on a mesh two processes share: at 128 they take the
+# fused path, whose line crosses the two processes, and the pair's training can hang there (#65032).
+DIM = 64
+BEFORE, AFTER = 2, 3  # the steps trained before the checkpoint, and after it
+SAVED, RESTORED = "saved", "restored"  # the records of the run that never stopped, and of the restored one
+
+
+def checkpoint_dir(root: str) -> str:
+    return os.path.join(root, "ckpt", dcp.step_dir_name(BEFORE))
+
+
+def _step(model, opt, sched, loader) -> float:
+    """One training step on a fixed input, then the scheduler and the dataloader; returns the loss, read from this
+    process's first device."""
+    x = ttml.autograd.Tensor.from_numpy(
+        np.random.default_rng(0).standard_normal((1, 1, DIM, DIM), dtype=np.float32),
+        ttnn.Layout.TILE,
+        ttnn.DataType.BFLOAT16,
+    )
+    opt.zero_grad()
+    loss = ttml.ops.unary.mean(model(x))
+    loss.backward(False)
+    ttml.sync_gradients(model.parameters())
+    opt.step()
+    (value,) = shard_arrays(loss.get_value(NATIVE), local_coords()[:1]).values()
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    sched.step()
+    loader.advance()
+    return float(value.reshape(-1)[0])
+
+
+def _snapshot(params, opt, sched, loader) -> dict:
+    """This process's pieces of every parameter and optimizer state tensor (keyed ``param:<name>`` and
+    ``<state path>:<name>``), each as (global shape, the tensor dim each mesh axis shards or None, {mesh coordinate:
+    array}); the optimizer scalars; the learning rate, the dataloader position and the generators."""
+    coords = local_coords()
+    pieces, scalars = {}, {}
+
+    def piece(key, tensor):
+        sharding = ttml.Sharding.from_tensor(tensor)
+        dims = [sharding.shard_dim(axis) for axis in range(len(ttml.mesh().shape))]
+        pieces[key] = (tuple(sharding.global_shape), dims, shard_arrays(tensor.get_value(NATIVE), coords))
+
+    for name, tensor in params.items():
+        piece("param:" + name, tensor)
+
+    def walk(node, path):
+        if isinstance(node, ttml.NamedParameters):
+            for name, tensor in node.items():
+                piece("/".join(path) + ":" + name, tensor)
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                walk(child, path + (str(key),))
+        else:
+            scalars["/".join(path)] = node
+
+    walk(opt.get_state_dict(), ())
+    return {
+        "pieces": pieces,
+        "scalars": scalars,
+        "lrs": sched.get_last_lrs(),
+        "loader": loader.position,
+        "generators": generator_states(),
+    }
+
+
+def _resume(model, params, opt, sched, loader) -> dict:
+    """The snapshot at the checkpoint, the losses of the ``AFTER`` steps after it, and the snapshot after them."""
+    start = _snapshot(params, opt, sched, loader)
+    losses = [_step(model, opt, sched, loader) for _ in range(AFTER)]
+    return {"start": start, "losses": losses, "end": _snapshot(params, opt, sched, loader)}
+
+
+def _write(root: str, run: str, position: int, record: dict) -> None:
+    directory = os.path.join(root, "records", run)
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, f"position{position}.pkl"), "wb") as f:
+        pickle.dump(record, f)
+
+
+def save_and_train_on(rank: int, ranks: list[int], root: str) -> None:
+    """World rank ``rank`` of the saving group ``ranks``: trains ``BEFORE`` steps with generators and a dataloader of
+    its own (weights from one seed, as one model's), saves with ``ranks``, trains ``AFTER`` more steps, and writes its
+    record of the run that never stopped."""
+    set_seed(100 + rank)
+    torch.manual_seed(100 + rank)
+    ttml.init.manual_seed(11)
+    model = TPBlock(DIM)
+    params = model.parameters()
+    opt = make_adamw(params)
+    sched = CosineAnnealingScheduler(opt, T_max=8)
+    loader = Loader()
+    loader.position = 10 * rank
+    for _ in range(BEFORE):
+        _step(model, opt, sched, loader)
+    dcp.save(
+        checkpoint_dir(root),
+        model=model,
+        optimizer=opt,
+        scheduler=sched,
+        dataloader=loader,
+        header={"step": BEFORE},
+        ranks=ranks,
+    )
+    _write(root, SAVED, ranks.index(rank), {"world_rank": rank, **_resume(model, params, opt, sched, loader)})
+
+
+def restore_and_resume(rank: int, ranks: list[int], root: str) -> None:
+    """World rank ``rank`` of the restoring group ``ranks``: loads the checkpoint into a fresh TP block, with fresh
+    generators and dataloader, trains the ``AFTER`` steps, and writes its record."""
+    perturb_generators()
+    ttml.init.manual_seed(12)
+    model = TPBlock(DIM)
+    params = model.parameters()
+    opt = make_adamw(params)
+    sched = CosineAnnealingScheduler(opt, T_max=8)
+    loader = Loader()
+    loaded = dcp.load(checkpoint_dir(root), model=model, optimizer=opt, scheduler=sched, dataloader=loader, ranks=ranks)
+    record = {"world_rank": rank, "missing": loaded.missing, "unexpected": loaded.unexpected, "header": loaded.header}
+    _write(root, RESTORED, ranks.index(rank), {**record, **_resume(model, params, opt, sched, loader)})
+
+
+def _records(root: str, run: str) -> list[dict]:
+    records = []
+    for position in (0, 1):
+        with open(os.path.join(root, "records", run, f"position{position}.pkl"), "rb") as f:
+            records.append(pickle.load(f))
+    return records
+
+
+def _assemble(records: list[dict], when: str) -> dict[str, np.ndarray]:
+    """Every full tensor, rebuilt from the pieces both positions hold at ``when``: replicas must agree, and the
+    pieces must cover every element."""
+    full, placed = {}, {}
+    for record in records:
+        for key, (shape, dims, pieces) in record[when]["pieces"].items():
+            out = full.setdefault(key, np.full(shape, np.nan, np.float32))
+            seen = placed.setdefault(key, set())
+            for coord, piece in pieces.items():
+                where = [slice(None)] * len(shape)
+                for axis, index in enumerate(coord):
+                    if dims[axis] is not None:
+                        size = piece.shape[dims[axis]]
+                        where[dims[axis]] = slice(index * size, (index + 1) * size)
+                region = tuple((s.start, s.stop) for s in where)
+                if region in seen:
+                    assert np.array_equal(out[tuple(where)], piece), f"{key}: two replicas differ at {coord}"
+                else:
+                    seen.add(region)
+                    out[tuple(where)] = piece
+    for key, array in full.items():
+        assert not np.isnan(array).any(), f"{key}: the pieces do not cover the tensor"
+    return full
+
+
+def _rel(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.linalg.norm(a - b) / max(float(np.linalg.norm(b)), 1e-30))
+
+
+def compare_runs(root: str) -> list[str]:
+    """The problems of the restored run against the run that never stopped. At the checkpoint, every tensor, optimizer
+    scalar, learning rate, dataloader position and generator must be the saved one, each position's those of the rank
+    that saved it; after the steps, the losses and all of these must be the uninterrupted run's, bit for bit."""
+    saved, restored = _records(root, SAVED), _records(root, RESTORED)
+    problems = []
+    for position, record in enumerate(restored):
+        if record["missing"] or record["unexpected"] or record["header"] != {"step": BEFORE}:
+            problems.append(
+                f"position {position}: missing {record['missing'][:3]}, unexpected {record['unexpected'][:3]}, "
+                f"header {record['header']}"
+            )
+    for when in ("start", "end"):
+        expected, actual = _assemble(saved, when), _assemble(restored, when)
+        if set(actual) != set(expected):
+            problems.append(f"{when}: tensors differ: {sorted(set(actual) ^ set(expected))[:5]}")
+        for key in sorted(set(actual) & set(expected)):
+            if not np.array_equal(actual[key], expected[key]):
+                problems.append(f"{when}: {key} differs (relative L2 {_rel(actual[key], expected[key]):.3e})")
+        for position, (r, s) in enumerate(zip(restored, saved)):
+            for what in ("scalars", "lrs", "loader", "generators"):
+                if r[when][what] != s[when][what]:
+                    problems.append(f"{when}: position {position}'s {what} differ from world rank {s['world_rank']}'s")
+    for position, (r, s) in enumerate(zip(restored, saved)):
+        print(f"position {position}, world rank {r['world_rank']}: losses {r['losses']}, uninterrupted {s['losses']}")
+        if r["losses"] != s["losses"]:
+            problems.append(f"position {position}'s losses {r['losses']} differ from the uninterrupted {s['losses']}")
+    return problems
