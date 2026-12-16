@@ -419,6 +419,12 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             }
             w->out_perm = 0;
             probe_geometry(t.device(), *w);
+            if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && w->ox == 0 && w->oy == 0) {
+                for (uint32_t b = 0; b < w->l1_banks; ++b) {  // NWT-3: the bank map (link loads, plan_batched)
+                    const auto c = t.device()->allocator()->get_logical_core_from_bank_id(b);
+                    w->l1_bank_core.push_back(uint16_t(c.y * w->gx + c.x));
+                }
+            }
             return w;
         }
         if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {

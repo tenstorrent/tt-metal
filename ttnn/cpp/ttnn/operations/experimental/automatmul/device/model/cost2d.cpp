@@ -4616,6 +4616,73 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
 
+// NWT-3: the busiest NoC link of the batched mode's L1-to-L1 streams, in flits (= cycles: a link, an NIU injection
+// port or an ejection port moves one flit per AICLK; Spec: NOC-1). Every page's packet is counted on every link of
+// its dimension-order route (noc::route's rule: NoC0 east then south, NoC1 north then west, on the 17 x 12 torus;
+// Spec: ISA RoutingPaths.md): the weight's responses bank -> core (NoC0; with SPLIT the odd tiles h pcn + w of a block
+// on NoC1), the activation's responses bank -> core (NoC1, the in0 RISC's), the output's writes core -> bank (NoC0).
+// Pages rotate over the L1 banks by page id (page p in bank p mod nbanks), each bank on the core the allocator's
+// shuffled map names (WeightLayout::l1_bank_core); core (x, y) at NoC (phys_x[x], y + 2) (HRV). Response packets carry
+// noc::flits(page) flits, writes noc::wr_flits(page). Streams that are not L1-interleaved add nothing (0 when the map is
+// unknown). A bound: the busiest link carries its flits back to back at best (DESIGN 2.43 NWT-3).
+double l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t Nt, int64_t B, int64_t pcn, int64_t G,
+                     int64_t ibw, bool w_l1i, bool in_l1i, bool out_l1i, bool split, bool trb, double w_tb, double atb,
+                     double ocb) {
+    if (!kw.l1_bank_core || kw.l1_bank_core->empty() || !kw.phys_x || kw.phys_x->empty() || !kw.gx) {
+        return 0.0;
+    }
+    constexpr int NX = noc::GX, NY = noc::GY;
+    const auto& bank = *kw.l1_bank_core;
+    const auto& px = *kw.phys_x;
+    const int64_t nbk = int64_t(bank.size()), gx = kw.gx, s = Nt / pcn, q = B / G;
+    // per NoC: link (x, y) -> (x + 1, y) / (x, y + 1) (NoC0) or (x, y - 1) / (x - 1, y) (NoC1), the injection and the
+    // ejection port of (x, y)
+    std::vector<double> ld(size_t(2 * 4 * NX * NY), 0.0);
+    auto at = [&](int noc, int kind, int x, int y) -> double& { return ld[size_t(((noc * 4 + kind) * NY + y) * NX + x)]; };
+    auto xy = [&](int64_t core) { return std::pair<int, int>{px[size_t(core % gx)], int(core / gx) + 2}; };
+    auto add = [&](int noc, std::pair<int, int> a, std::pair<int, int> b, double fl) {
+        auto [x, y] = a;
+        at(noc, 2, x, y) += fl;
+        if (noc == 0) {
+            while (x != b.first) { at(0, 0, x, y) += fl; x = (x + 1) % NX; }
+            while (y != b.second) { at(0, 1, x, y) += fl; y = (y + 1) % NY; }
+        } else {
+            while (y != b.second) { at(1, 1, x, y) += fl; y = (y + NY - 1) % NY; }
+            while (x != b.first) { at(1, 0, x, y) += fl; x = (x + NX - 1) % NX; }
+        }
+        at(noc, 3, x, y) += fl;
+    };
+    const double fw = double(noc::flits(w_tb)), fa = double(noc::flits(atb)), fo = double(noc::wr_flits(ocb));
+    for (int64_t i = 0; i < s * G; ++i) {
+        const int64_t x = i % s, g = i / s;
+        const auto me = xy(i);
+        for (int64_t b = g * q; b < (g + 1) * q; ++b) {
+            if (w_l1i) {
+                for (int64_t k = 0; k < Kt; ++k) {
+                    for (int64_t n = x * pcn; n < (x + 1) * pcn; ++n) {
+                        const int64_t p = trb ? (b * Nt + n) * Kt + k : (b * Kt + k) * Nt + n;
+                        const int noc = split && (((k % ibw) * pcn + (n - x * pcn)) & 1) ? 1 : 0;
+                        add(noc, xy(bank[size_t(p % nbk)]), me, fw);
+                    }
+                }
+            }
+            if (in_l1i) {
+                for (int64_t r = 0; r < Mt * Kt; ++r) {
+                    add(1, xy(bank[size_t((b * Mt * Kt + r) % nbk)]), me, fa);
+                }
+            }
+            if (out_l1i) {
+                for (int64_t m = 0; m < Mt; ++m) {
+                    for (int64_t n = x * pcn; n < (x + 1) * pcn; ++n) {
+                        add(0, me, xy(bank[size_t(((b * Mt + m) * Nt + n) % nbk)]), fo);
+                    }
+                }
+            }
+        }
+    }
+    return *std::max_element(ld.begin(), ld.end());
+}
+
 // NAT round 3: the batched mode (a weight [B, K, N]: per-head / per-expert). Every core is its own in0 and in1 sender
 // (no multicast): core (x, g) computes output columns [x pcn, (x + 1) pcn) of batches [g q, (g + 1) q), q = B / G,
 // reading its activation rows (automatmul's in0 sender, Mt x ibw pages per K block) and its weight tiles (one request

@@ -108,6 +108,9 @@ struct CandKw {
     uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
     uint32_t l1b = 0;         // NAT-4: WeightLayout::l1_banks (an L1 weight)
     uint32_t l1bps = 0;       // NWT-3: WeightLayout::l1_bps (an L1 weight sharded by whole batches, one shard column)
+    const std::vector<uint16_t>* l1_bank_core = nullptr;  // NWT-3: WeightLayout::l1_bank_core (L1 bank map)
+    const std::vector<int>* phys_x = nullptr;              // NWT-3: WeightLayout::phys_x (logical x -> NoC x)
+    uint32_t gx = 0;                                       // NWT-3: the grid's columns (logical core index y gx + x)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
 };

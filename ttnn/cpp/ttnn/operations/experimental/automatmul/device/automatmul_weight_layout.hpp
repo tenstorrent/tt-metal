@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+namespace tt::tt_metal {
+class Buffer;  // NWT-3: CallIo::w_buffer (the in-place in1 CB)
+}  // namespace tt::tt_metal
+
 namespace ttnn::experimental::prim::automatmul {
 
 using Core = std::pair<uint32_t, uint32_t>;  // logical (x, y)
@@ -77,6 +81,9 @@ struct WeightLayout {
     // as the in1 CB (0 / empty: interleaved, or not that layout)
     uint32_t l1_bps = 0;
     std::vector<Core> l1_shard_cores;
+    // NWT-3: the die's L1 banks (an interleaved L1 batched weight): bank id -> logical core index y gx + x (the
+    // allocator's shuffled bank map; tt-metal's l1_banking_allocator), for the L1-to-L1 streams' link loads
+    std::vector<uint16_t> l1_bank_core;
     // NAT-4: sub_device_id: plans and programs on the sub-device's worker rectangle; logical core (x, y) of a program is
     // die core (x + ox, y + oy). gx / gy are then the rectangle's size and co the rectangle's NoC coordinates.
     uint32_t ox = 0, oy = 0;
