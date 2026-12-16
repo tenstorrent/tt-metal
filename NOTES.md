@@ -5,3 +5,9 @@ Driver/data: /home/smarton/fasth3/data/t1996 (job/drive1996.py, run1996.sh, chai
 Run: ttp detach t1996-a --idle-ok "waits on the blx04 broker" -- bash data/t1996/job/chain1996.sh ca a1:2:1600 a2:2:1600
 Rows: out/<job>/rows.jsonl (clip rows carry "parts").
 Next: read rows, fill buckets, decide Cut A / Cut B.
+
+## State 2026-12-16 11:36 PST
+- Ledger entry recorded (#11154, until task 1996 ends).
+- Chain detached: `ttp detach t1996-a` running `chain1996.sh ca a1:2:1600 a2:2:1600` (log tt-project/state/runs/8026/t1996-a.log, rc t1996-a.rc). It waits at `ttp occupancy` (sulphur serving) before submitting to the blx04 broker.
+- Next: when the rc exists, read /home/smarton/fasth3/data/t1996/out/a1/rows.jsonl and out/a2/rows.jsonl (clip rows: parts, sections_s, step_end_s, wall_s, upscale_s, host load). Build bucket table (first vs steady step per stage; LCM extra: draw/upload/ops/sync vs Euler; 0.08 s residue). Then decide Cut A (only if saving > ~0.05 s) and Cut B; each its own commit from origin/ltx-rt, not including 39a8aa5818e2.
+- Book box hours: bin/fasth3-box-hours add blx04 1996 <s> <what> if chainlib does not.
