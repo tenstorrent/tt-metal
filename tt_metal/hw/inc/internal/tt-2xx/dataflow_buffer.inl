@@ -257,6 +257,21 @@ inline void dfb_dm_broadcast_advance(LocalDFBInterface& intf, uint32_t n) {
 inline uint32_t dfb_trisc_per_counter(const LocalDFBInterface& intf, uint32_t n) {
     return intf.split_tc ? n / intf.num_tcs_to_rr : n;
 }
+
+#if DFB_TRISC_HAS_INTERFACE
+// Capacity check for reserve_back / push_back / wait_front / pop_front. Takes the interface rather
+// than the caller's tc_id so the call site can drop the tc_idx -> slot -> packed_tile_counter walk
+// that exists only to feed it: ~84 B per sync site, and trisc3 compiles four sites per DFB.
+// Only the condition is out of line -- each caller keeps its own ASSERT, so the lightweight ebreak
+// stays at the call site and its PC still names which op failed.
+#if ASSERT_ENABLED
+[[gnu::noinline]]
+#endif
+inline bool dfb_trisc_capacity_ok(const LocalDFBInterface& intf, uint32_t n) {
+    return ckernel::trisc::tile_counters[dfb::get_counter_id(intf.tc_slots[intf.tc_idx].packed_tile_counter)]
+               .f.buf_capacity >= dfb_trisc_per_counter(intf, n);
+}
+#endif
 #endif
 
 inline uint32_t dfb_ring_span_address_units(const LocalDFBInterface& intf) {
@@ -385,12 +400,15 @@ inline void DataflowBuffer<Pap, Cap>::reserve_back_impl(uint16_t num_entries) {
     }
 #endif
     WAYPOINT("RBW");
+#if !defined(COMPILE_FOR_TRISC)
+    // DM only: a TRISC re-derives the counter inside llk_* and dfb_trisc_capacity_ok.
     dfb::PackedTileCounter packed_tc =
         local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx].packed_tile_counter;
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
+#endif
     ASSERT(num_entries == get_producer_share() || !share_strict);
 #if DFB_TRISC_CAN_PRODUCE
-    ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
+    ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
     llk_wait_for_free_tiles<Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
     if (producer_broadcast()) {
@@ -412,14 +430,17 @@ inline void DataflowBuffer<Pap, Cap>::reserve_back_impl(uint16_t num_entries) {
 template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline void DataflowBuffer<Pap, Cap>::push_back_impl(uint16_t num_entries) {
 #if !DFB_IS_COMPUTE_MATH
+#if !defined(COMPILE_FOR_TRISC)
+    // DM only: a TRISC re-derives the counter inside llk_* and dfb_trisc_capacity_ok.
     dfb::PackedTileCounter packed_tc = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx].packed_tile_counter;
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
+#endif
     ASSERT(num_entries == get_producer_share() || !share_strict);
 #if DFB_TRISC_CAN_PRODUCE
     if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_PRODUCER_ROLE) == 0) {
         return;  // another TRISC produces for this DFB
     }
-    ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
+    ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
     llk_push_tiles<DFB_PACK_DONE_WAIT_MASK, Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
     if (producer_broadcast()) {
@@ -450,11 +471,14 @@ inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
     }
 #endif
     WAYPOINT("WFW");
+#if !defined(COMPILE_FOR_TRISC)
+    // DM only: a TRISC re-derives the counter inside llk_* and dfb_trisc_capacity_ok.
     dfb::PackedTileCounter packed_tc = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx].packed_tile_counter;
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
+#endif
     ASSERT(num_entries == get_consumer_share() || !share_strict);
 #if DFB_TRISC_CAN_CONSUME
-    ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
+    ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
     llk_wait_tiles<Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
     if (consumer_split) {
@@ -473,14 +497,17 @@ inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
 template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
 #if !DFB_IS_COMPUTE_MATH
+#if !defined(COMPILE_FOR_TRISC)
+    // DM only: a TRISC re-derives the counter inside llk_* and dfb_trisc_capacity_ok.
     dfb::PackedTileCounter packed_tc = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx].packed_tile_counter;
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
+#endif
     ASSERT(num_entries == get_consumer_share() || !share_strict);
 #if DFB_TRISC_CAN_CONSUME
     if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) == 0) {
         return;  // another TRISC consumes for this DFB
     }
-    ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
+    ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
     llk_pop_tiles<DFB_UNPACK_DONE_WAIT_MASK, Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
     if (consumer_split) {
