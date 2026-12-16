@@ -281,9 +281,11 @@ struct Plan {
     i64 pass_units() const;
     double land() const;
     double chain() const;
-    // NEO_CHANNELS with several N groups: the tiles the interface of a cluster that holds a shard of the output takes
-    // in over the call, one after another: its band, its weight slice and bias, and the output tiles of the other N
-    // groups' clusters on its tile-rows. A term of such a plan's rank
+    // NEO_CHANNELS: the tiles the interface of the plan's busiest cluster takes in over the call, one after another.
+    // Every cluster takes its weight slice and bias. A cluster of N group 0 has its band in its own L1 (the input's
+    // shard is placed on it) and takes the output tiles of the other N groups' clusters on its tile-rows; a cluster of
+    // another N group stages its band over the NoC. A term of the rank of a plan with several N groups, and what
+    // such a plan must cut against one N group to be listed
     double intake() const;
     std::pair<double, double> rank() const;
     // The weight ring's slots pass-major (CONV2D_WSLOT) where a NEO's channel tiles take several passes: a K tile of

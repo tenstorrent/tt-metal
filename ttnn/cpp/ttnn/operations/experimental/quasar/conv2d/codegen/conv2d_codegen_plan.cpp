@@ -67,6 +67,11 @@ constexpr i64 kNeoChannelsSingleTileRows = 1;
 // NEO_CHANNELS cuts the output's channel tiles into at most this many N groups: a cluster takes one N group's channel
 // tiles of its tile-rows, so its weight slice is that part of the whole, and only N group 0's clusters hold the output.
 constexpr i64 kNeoChannelsMaxChannelGroups = 2;
+// N groups are taken where the busiest cluster's intake (Plan::intake) is at most this part of what a cluster of one
+// N group takes in: at about the same intake the groups' own costs (the band staged over the NoC, the output sent to
+// the holder) leave nothing.
+constexpr double kNeoChannelsGroupIntakeNum = 9.0;
+constexpr double kNeoChannelsGroupIntakeDen = 10.0;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
@@ -1400,10 +1405,13 @@ double Plan::chain() const {
 
 double Plan::intake() const {
     const Geometry& g = geo;
+    const double wave = static_cast<double>(g.k_t() * n_b() + (g.has_bias ? n_b() : 0));
+    if (g_n == 1) {
+        return wave * kWCopy;
+    }
     const double band = static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes);
-    const i64 wave = g.k_t() * n_b() + (g.has_bias ? n_b() : 0);
-    const i64 output = (g_n - 1) * pass_tile_rows() * n_b();
-    return (band + static_cast<double>(wave + output)) * kWCopy;
+    const double output = static_cast<double>((g_n - 1) * pass_tile_rows() * n_b());
+    return (wave + std::max(band, output)) * kWCopy;
 }
 
 std::pair<double, double> Plan::rank() const {
@@ -2392,6 +2400,14 @@ std::optional<Plan> choose_neo_channels_plan(const Geometry& geo, i64 num_cluste
                 }
                 if (!plan.wmc()) {
                     continue;
+                }
+                // Several N groups only where they cut the busiest cluster's intake.
+                if (g_n > 1) {
+                    Plan one = plan;
+                    one.g_n = 1;
+                    if (plan.intake() * kNeoChannelsGroupIntakeDen > one.intake() * kNeoChannelsGroupIntakeNum) {
+                        continue;
+                    }
                 }
                 if (plan.band_bytes() > kRingCap) {
                     continue;
