@@ -12,7 +12,7 @@ The whole forward runs on the device as three traces:
 |---|---|
 | Prefill | SigLIP2 vision tower and projector, the 28-layer Cosmos3 Edge LM over the prompt, the first CoT token |
 | Decode step | one CoT token through the LM, the next token sampled on the device |
-| Flow | the 28-layer action expert over the LM cache, 10 Euler steps |
+| Flow | the 28-layer action expert over the LM cache, 5 Euler steps (the checkpoint's config runs 10) |
 
 The host prepares the inputs with the official package, reads each sampled token back to stop at the end of the CoT, and converts the actions to a trajectory.
 
