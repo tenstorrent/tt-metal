@@ -57,3 +57,10 @@
 - Job 974 (o-1213) failed in 68 s: driver read pme.WARMUP_SPLIT_VOICE_ENV, absent in the 12-13 tree. Fixed with getattr (commit 5a39a02258c8). Job 972 (served) failed earlier on import path (fixed).
 - Live: chain-c (served 1p-af, resending; blx04 submit refused while another owner's jobs wait), then chain-e (o-1213 6f-af,1p-af; state/runs/7807/t1946-chain-e.rc, waits for data/t1946/chain-c.done). Disk of c21u08: 214 G (checked 00:51 PST); o960 received.
 - Next: when each job ends read its rc/log at once (a failed start is never waited on), copy audio-*.npy to c31u02 clips/e1946<x>/wav, scripts/run1946m.sh, ROWS + sulphur notes, rows page, box-hours, result.json.
+
+## 01:12 PST 12-16 (run 7814)
+- Job 981 (served tree 54bc1bd94258, 1p-af): sB 0.448/0.505/0.511 (sA 0.03-0.09): FOLLOWS voice B. Job 984 (12-13 tree): 6f-af 0.518/0.502/0.451, 1p-af same as served. All three trees follow with first+last pictures; af/al byte-identical.
+- ROWS notes (served, 12-13), sulphur note a98f378a1276050f, disk note (214 G), o960 receipt, box-hours (981, 984) done.
+- Discrepancy with task #1942 (its one-pass v1 read 0.03/-0.04/0.07 on tree c43101b15110): 1942 used scene t1912/in (home.png as first AND last, prompt describes a sweet bubbly voice with a Japanese accent); mine used set-woman (distinct first/last, calm-voice prompt). Same keys/tree.
+- Live: chain-f (detached t1946-chain-f, run dir 7814): jobs c-home (scene data/t1946/scenes/home = 1942's scene, 1p-af) and c-vd (woman pictures, prompt with the voice description), today's tree, seeds 42-44. run1946.sh picks the scene by label (c-home*, c-vd*).
+- Next: when chain-f ends: copy out/c-home/voice and out/c-vd/voice audio-*.npy to c31u02 clips/e1946h, e1946v (sed run1946m.sh), read sB; then rows page (/home/smarton/fasth3/private/erosmax-fast-voice-split/README.md), PLAN note, follow-up if a cause is named, box-hours, result.json.

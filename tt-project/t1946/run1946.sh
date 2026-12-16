@@ -36,6 +36,7 @@ export TT_DIT_HOST_WEIGHT_CACHE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_
 export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
 JOB=${TT_DEVICE_MCP_JOB_TAG:-nojob}; JOB=${JOB%%-*}; DL=$((START + BUDGET - 30))
 export PYTHONPATH=$W:$B/ttnn:$B/tools:$B T1946_IN=$IN T1946_VOICE=$VOICE T1946_DEADLINE=$DL T1946_SEEDS=42,43,44
+case "$L" in c-home*) export T1946_SCENE=$Q/scenes/home ;; c-vd*) export T1946_SCENE=$Q/scenes/vd ;; esac  # task 1946 follow-up: 1942's scene, the woman with a voice-describing prompt
 if [[ "$VARMS" == *-af* || "$VARMS" == *-al* ]]; then export T1946_SCENE=${T1946_SCENE:-/home/smarton/fasth3/private/voice-ref/set-woman}; [ -e $T1946_SCENE/first.jpg ] || { echo "T1946: missing $T1946_SCENE/first.jpg"; exit 3; }; fi
 PYT="python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1946"
 if [ "$CHECK" = check ]; then cd $Q/cwd && T1946_ROOT=$Q/out/$L/check T1946_PROC=plain T1946_ARMS=p83 exec $PYT --collect-only -q; fi
