@@ -209,3 +209,58 @@ fl10 read done (rc 0): `/home/smarton/fasth3/data/t1971/read/fl10/{rows-fl10.jso
 `/home/smarton/fasth3/private/lcm-device-step-cells/fl10/`.
 
 Next: text stream note 'ROWS text stream 3+1' (due 10:00 PST), `ROWS lcm cells` line for fl10, then job 072's reads.
+
+## State 08:52 PST (after the 5th compaction)
+
+Updates taken: o1043 (audio artifacts, message 6650) and o1044 (task 1966's voice recipe) change no step here; no audio study
+starts under this task. Where o1043 touches it: each cell's sound rows (loudness, peak, clipping, off against on) go in the ROWS
+lines; job 067's exported tracks are `/home/smarton/fasth3/data/t1971/out/j1/audio-*.npy` (ErosMax 8 + 3 LCM and text Euler clips).
+Steer 08:52 PST (turn 7967.3): (a) reconcile 0.59 + 0.20 = 0.79 against 0.765 (below); (b) split the 0.12 s the text one-pass-of-4
+row (8.71 s) leaves open (audio, picture encode) or name the residue. Budget raised to $60.
+
+Detached (run 7951): `t1971-read-ts` rc 0, `t1971-read-fl10` rc 0, `t1971-score-j1` rc 0 (device backend, all 12 clips of j1),
+`t1971-score-ts-cpu` running at 08:51 PST (CPU route, six text stream clips, list `data/t1971/score/list-j1-ts-cpu.txt`,
+logs `score/cpu-<arm>-s<seed>.log`), `t1971-c2b` running (job 072 = j2 was still queued on blx04 at 08:50 PST).
+
+### Text stream pair (tsp4 left, ts31 right), read of `data/t1971/read/ts/table-ts.md`
+- background swim ratio: s42 1.041, s43 0.905, s44 2.212 (0.0260 / 0.0575): over the 1.25 bar -> miss.
+- sound LUFS: -19.63 / -21.02 (1.39 LU), -14.95 / -14.63, -21.88 / -23.25 (1.37 LU): two seeds over 1 LU -> miss; no clipping.
+- detail: Laplacian variance seed means dense 81.0, 83.2, 88.6 against 70.4, 83.2, 78.8; hair band 5.4, 6.33, 6.83 against
+  4.8, 5.98, 5.68 (lower on all three seeds) -> miss.
+- flicker: h3 0.495/0.515, 0.325/0.313, 0.612/0.437; flick1923 0.120/0.089, 0.135/0.104, 0.133/0.108 -> pass.
+- first pass: PSNR 18.42 / 17.69 / 17.50, PCC 0.845 / 0.813 / 0.808, audio cosine 0.09 / 0.08 / 0.27 (different recipes).
+- look (stills s44 f110 worst, f120, s42 f181, native crops `read/ts/crop-*-s44-f{110,150}.png`): 3 + 1 softer in background and
+  fine detail (teddy bear, lamp, posters, shelf); seed 44 frame 110 the hand at the microphone has merged fingers; no seam,
+  banding or grid -> miss on the look.
+- Provisional answer (1): text on 3 + 1 does not hold up (background s44, loudness on two seeds, detail, look). 8.71 -> 5.64 s.
+  VBench rows still to add (CPU rows decide).
+
+### fl10 (ErosMax 8 + 3 LCM, start + last, 10 s), read of `data/t1971/read/fl10/table-fl10.md`, off / on
+- seconds 14.416 / 13.651 (0.765 saved), second pair 14.406 / 13.634 (0.772); 0.755 across the on -> off join. Blocks ran
+  off, on, off, on in one process; no process began with the switch on.
+- reconcile: off stages 0.367 + 0.300 + 12.450 + 0.057 + 1.223 = 14.397 (residue 0.019); steps small 6.023 + full 6.424 (with
+  upscale 0.297 and about 0.21 set-up) = 12.447 of 12.450. On: 0.385 + 0.292 + 11.679 + 0.057 + 1.218 = 13.631 (residue 0.020);
+  small 5.431 + full 6.233 = 11.664 of 11.679. Saving: small steps 0.592 + full steps 0.191 = 0.783; the denoise stage's own
+  rest grew 0.012 -> 0.771 in the stage; other stages net 0.005 the other way (encoder +0.018, vae_encode -0.008, vae -0.005);
+  whole clip 0.765. This is steer (a): 0.79 of step time, 0.765 on the clip, residue 0.012 stage rest + 0.005 other stages
+  + 0.001 rounding.
+- background swim ratio on/off: 1.004, 0.932, 0.909 -> pass. Sound LUFS within 0.42 LU, clip share 0 (peak 0.997 on s43 on).
+- luma, Laplacian, hair, last-frame PSNR: level (see the table). flick1923 0.210/0.204, 0.179/0.186, 0.191/0.190: level.
+- h3 still-pixel flicker: off 1.791, 1.842, 1.893; on 1.909, 1.822, 2.228. Seed 44 on is 0.335 over off's top: by the written
+  line ("on within off's seed spread") a miss on seed 44. `still_flicker` uses each clip's own still mask (|f24 - f8| < 3), so
+  different hand motion moves it; a common-mask read would settle it (not done yet).
+- look (s42 f67, s44 f123 worst frames): fast hand motion differs slightly; nothing on has that off lacks -> pass.
+- first pass: PSNR 32.17 / 32.30 / 33.17, PCC 0.989 / 0.992 / 0.993, audio cosine 0.28 / 0.55 / 0.82.
+
+### Sized list for the web default beyond the device LCM step (13.65 s with the switch; records and job 067 only)
+a. LCM small step 0.668 s against Euler small forward 0.627 s: 0.041 x 8 = 0.33 s (measured gap, cause not split).
+   Full step 1.92 s against about 1.80 s text Euler full forward: up to 0.3 s (estimated, other conditioning).
+b. Text encode 0.37-0.39 s against 0.04 s cached: 0.33 s (measured stage), only on a repeated prompt.
+c. Picture encode 0.30 s: no cut on record. d. Set-ups: 0.10 + about 0.17 s: up to 0.27 s (estimated ceiling, task 851).
+e. Upscale 0.30 s: no cut on record. f. Decode 1.22 s = device 0.55-0.57 + rest 0.65: up to 0.6 s (estimated; load 20-34).
+g. Fewer forwards (owner's recipe question): small step 0.668 s, full step 1.92 s; 8 + 2 about 11.7 s, 6 + 2 about 10.4 s,
+   4 + 3 about 11.0 s, 4 + 2 about 9.1 s, 3 + 1 about 6.5 s.
+Floor at 8 + 3: forwards alone 10.4-10.8 s; with a-f taken about 11.8-12.2 s. 8.0 s needs faster or fewer forwards.
+
+Next: VB lines (`grep -h -o 'VB {.*' data/t1971/score/*.log`), the 'ROWS text stream 3+1' note (due 10:00 PST), the
+`ROWS lcm cells` fl10 note, then after-job.sh j2 when job 072 ends.
