@@ -5,8 +5,8 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
+#include "api/dataflow/noc_semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "matmul_wo_ring_common.h"
 
@@ -75,12 +75,10 @@ void kernel_main() {
     //-------------------------------------------------------------------------
     // Reduction transactions
     //-------------------------------------------------------------------------
-    // NoC 1 (this writer kernel's noc_index). Each partial tile is a posted write, followed by a posted increment
-    // of that collector's semaphore on the same NoC and VC.
+    // NoC 1 (this writer kernel's noc_index). Each partial tile is a posted write, followed by an increment of
+    // that collector's semaphore on the same NoC and VC, so the increment lands after the tile.
     const Noc noc;
-    UnicastEndpoint collector;
-    // The increment below needs the semaphore's raw L1 address, which a Device 2.0 Semaphore does not expose
-    const uint32_t reduce_semaphore_addr = get_semaphore(reduce_semaphore_id);
+    Semaphore<> reduce_semaphore(reduce_semaphore_id);
 
     for (uint32_t iter_id = 0; iter_id < num_iters; ++iter_id) {
         cb_c2w_out.wait_front(num_n_tiles_per_iter);
@@ -98,12 +96,7 @@ void kernel_main() {
                 out_tile_size,
                 {.offset_bytes = src_offset},
                 {.offset_bytes = collector_dst_offset});
-            // Stays on Device 1.0: Device 2.0 has no posted remote increment yet (Semaphore::up is non-posted only)
-            noc_semaphore_inc</*posted=*/true>(
-                collector.get_noc_unicast_addr(collector_x, collector_y, reduce_semaphore_addr, noc.get_noc_id()),
-                /*incr=*/1,
-                noc.get_noc_id(),
-                /*vc=*/vchannel);
+            reduce_semaphore.up(noc, collector_x, collector_y, /*value=*/1, /*vc=*/vchannel);
 
             src_offset += out_tile_size;
         }
@@ -113,7 +106,7 @@ void kernel_main() {
         collector_dst_offset += collector_dst_stride;
     }
 
-    // Ensure the partial writes have left the core before the kernel exits. The posted increments are not tracked;
-    // each collector waits for its own count.
+    // Ensure the partial writes have left the core and the increments are acknowledged before the kernel exits
     noc.async_writes_flushed<NocOptions::POSTED>();
+    noc.async_atomic_barrier();
 }
