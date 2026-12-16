@@ -111,7 +111,7 @@ constexpr size_t FOLLOW_POLL_PASSES = 32;
 constexpr bool follows_within_round = !is_context_switch_master && NUM_ACTIVE_ERISCS > 1;
 
 FORCE_INLINE bool context_switch_requested() {
-    return context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT);
+    return context_switch_state() == static_cast<uint32_t>(CoordinatedEriscContextSwitchState::RETRAIN_INTENT);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
