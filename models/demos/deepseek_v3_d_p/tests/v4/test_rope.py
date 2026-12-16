@@ -37,6 +37,9 @@ def _check(device, rope: TtV41RoPE, x: torch.Tensor, expected: torch.Tensor, *, 
     magnitude = expected.unflatten(-1, (32, 2)).norm(dim=-1)
     peak = (error / magnitude.clamp_min(1e-30)).max().item()
     print(f"{inverse=} {peak=}")
+    # Blackhole d14185cbfeb, run device-1797450861, maxima across both rotation directions.
+    # Synthetic plain / YaRN (6144 pairs each) peaked at 0.01264 / 0.01163. Frozen chunk 10
+    # layers 0 / 2 (327680 pairs each) peaked at 0.01498 / 0.01480 including BF16 reconstruction.
     assert peak < 0.02
 
 
