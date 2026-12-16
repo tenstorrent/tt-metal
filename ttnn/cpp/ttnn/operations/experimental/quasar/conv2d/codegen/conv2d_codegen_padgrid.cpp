@@ -774,7 +774,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         if (stair) {
             pad_set_args(
                 writer.compile_time_args,
-                {{"stair_len", plan.stair_len()}, {"stair_row_pieces", cg::kPadgridStairRowPieces}});
+                {{"stair_len", plan.stair_len()},
+                 {"stair_max_len", plan.stair_len_cap()},
+                 {"stair_passes", plan.stair_passes()},
+                 {"stair_row_pieces", cg::kPadgridStairRowPieces}});
         }
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "col_start"};
         return writer;

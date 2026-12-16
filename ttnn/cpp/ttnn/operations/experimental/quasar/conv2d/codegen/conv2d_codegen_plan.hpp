@@ -302,10 +302,11 @@ struct Plan {
     // The most pieces of the compaction a padded tile-row of the plan has (the writer's piece table a tile-row)
     i64 row_pieces() const;
     // STAIR: a whole group's path of group_tile_rows() x n_b() tiles in passes of stair_len() tiles, dealt to the NEOs
-    // in turn (NEO t's pass u is the path's pass u * C() + t). stair_len: the length, at most DEST's tiles, that costs
-    // the busiest NEO least, a pass's fixed work included. The busiest NEO is the first: its passes (stair_passes), the
-    // tiles of its last pass (stair_last) and of all its passes (stair_tiles). stair_group_passes: the passes of M
-    // group m's NEOs.
+    // in turn (NEO t's pass u is the path's pass u * C() + t). stair_len: the length, at most DEST's tiles
+    // (stair_len_cap), that costs the busiest NEO least, a pass's fixed work included. The busiest NEO is the first:
+    // its passes (stair_passes), the tiles of its last pass (stair_last) and of all its passes (stair_tiles).
+    // stair_group_passes: the passes of M group m's NEOs.
+    i64 stair_len_cap() const;
     i64 stair_len() const;
     i64 stair_passes() const;
     i64 stair_last() const;
