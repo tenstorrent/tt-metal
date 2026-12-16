@@ -50,7 +50,26 @@ RECIPE = {
     K + "LOWRES_STEPS": "3",
     K + "REFINE_STEPS": "1",
 }
-ARMS = {"a": (4, RECIPE, 90), "a2": (4, RECIPE, 90), "b": (4, RECIPE, 90)}
+# The other served two-pass recipes (task 1990's widening): TWO_PASS_ENV of serving's h3.py (LCM, 2/3, learned upscale), small + refine forwards.
+# w = web default 8+3, p = picker 4+3, s = split 3+2; a = first pass's sound, b = the refine pass's sound kept.
+LCM = {**RECIPE, K + "SAMPLER": "lcm"}
+
+
+def _lcm(small, refine):
+    return {**LCM, K + "LOWRES_STEPS": str(small), K + "REFINE_STEPS": str(refine)}
+
+
+ARMS = {
+    "a": (4, RECIPE, 90),
+    "a2": (4, RECIPE, 90),
+    "b": (4, RECIPE, 90),
+    "wa": (11, _lcm(8, 3), 90),
+    "wb": (11, _lcm(8, 3), 90),
+    "pa": (7, _lcm(4, 3), 90),
+    "pb": (7, _lcm(4, 3), 90),
+    "sa": (5, _lcm(3, 2), 90),
+    "sb": (5, _lcm(3, 2), 90),
+}
 ARM_KEYS = sorted({k for _, env, _ in ARMS.values() for k in env})
 # task 1940's device job a1 on yyz2-c21u08 (index.json of base-s42-f243-ja1-c1): what the authors' run was fed
 T1940 = {
@@ -149,7 +168,7 @@ def _clip(pipeline, scene, prompt, pictures, arm, seed):
     tag = f"{scene}-{arm}-s{seed}"
     LABEL[0] = tag + "-"
     VARIANT.clear()
-    if arm == "b":
+    if arm.endswith("b"):
         VARIANT["_denoise_refine"] = _refined_sound(pipeline)
     host0 = _host()
     for k in ARM_KEYS:

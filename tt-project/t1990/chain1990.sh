@@ -11,7 +11,7 @@ L=R; REASON="the ErosMax files, task 1986's kit and its tree are on blx04 only"
 export FASTH3_BLX04_REASON="$REASON"
 SPEC=$D/job-$L-1.spec; CHAIN_STATE=$Q/$L.state
 printf '%s\n' "ID=audio-t1990-$L-1" TASK=t1990 "CONFIG=audio-t1990-$L-1" TIMEOUT=500 WORKDIR=$Q ENV=$D/env1990.yaml \
-  "CMD=bash $D/run1990.sh 460 $L v1t:momo.a.42,momo.b.42,hedge.a.44,hedge.b.44,momo.a2.42" "# blx04 reason: $REASON" "# blx04 due: 12:15" > $SPEC
+  "CMD=bash $D/run1990.sh 460 $L v1t:momo.a.42,momo.b.42,hedge.a.44,hedge.b.44,momo.wa.42,momo.wb.42,momo.pa.42,momo.pb.42,momo.sa.42,momo.sb.42,momo.a2.42" "# blx04 reason: $REASON" "# blx04 due: 12:15" > $SPEC
 chain_job $L.1 $D/blx04-submit.sh $SPEC || true
 ok=${CHAIN_JOB_EXIT:-6}
 echo "$(TZ=America/Los_Angeles date +%H:%M:%S) PST $L try 1: job ${CHAIN_JOB_ID:-none} exit $ok" | tee -a $Q/chain-steps.log

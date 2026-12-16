@@ -1,7 +1,7 @@
 #!/bin/bash
 # Task 1990: the one blx04 broker job = the stage named, one model load (one process). A copy of task 1981's run script:
 # the warm cache of task 1981 is read in place, the inputs are task 1940's (prompt.txt, home.png).
-# usage: run1990.sh <budget s, 150..570> <label> <model:scene.arm.seed,scene.arm.seed,...>   (model: v1t; scene: momo | hedge; arm: a | a2 | b)
+# usage: run1990.sh <budget s, 150..570> <label> <model:scene.arm.seed,scene.arm.seed,...>   (model: v1t; scene: momo | hedge; arm: a | a2 | b | wa | wb | pa | pb | sa | sb)
 # exit: 0 all stages done, 7 a stage stopped or out of time, 6 a stage failed, 3 a file is missing, 2 usage
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; shift 2
