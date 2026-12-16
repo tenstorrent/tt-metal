@@ -24,10 +24,22 @@ Run 8135, started 15:00 PST 12-16. No code branch (no_push).
   (public MiniMax-H3 parts), not evidence; task 1895's `author/box-yyz2-d26u08.env` also names the venv and
   src-flash of t1841. A new author render on this box would need them fetched and built again.
 
-## Next
+## Done 15:12 PST 12-16
 
-1. Step 3: sha256 of t1870's 169 files against the project-host copies; pull what is missing; if all there,
-   remove t1870 and close 10312.
-2. Step 4: unlink `venv/bin/python`, structure check again (0 / 0 / 0).
-3. Fresh use check, df, `rm -rf --one-file-system /home/smarton/fasth3-t1841`, df.
-4. `ttp machines change close 10276` with the freed size.
+- Task 1870's folder: 126 of its 169 files were already on the project host by sha256; the other 43 (99 MB: logs,
+  markers, scripts, 8 decode-split frames `dsplit/out/v6/auth-f*-{rgb,vae}.npy`, `rows-flv.txt`) pulled with
+  `ttp copy rsync` to `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/box-yyz2-d26u08-t1870` (blx04 ledger 11213,
+  ends 01-14); second compare: 169 of 169 on the host (`match1945.py`; `BOX-FILES.sha256` and `WHERE-ON-HOST.json`
+  in that folder).
+- 15:11 PST `/home/smarton/fasth3-t1870` removed with `rm1945.sh go` (its 15 links into t1841 unlinked first;
+  check: 0 not owned, 0 mounts, 0 outside links, use=0). 475 MiB freed. Ledger 10312 closed.
+- 15:12 PST `/home/smarton/fasth3-t1841` removed with `rm1945.sh go` (`venv/bin/python` unlinked first; check:
+  48068 files, 0 not owned by smarton, 0 mounts, 0 outside links, use=0 of 1190 processes). rm rc 0, folder gone.
+  df of / before: 879G size, 480G used, 355G free, 58% (514,461,106,176 bytes used); after: 441G used, 394G free,
+  53% (473,203,433,472 bytes). Freed 41,257,672,704 bytes = 38.4 GiB. Ledger 10276 closed.
+- Logs: `tmp/rm-t1870.log`, `tmp/rm-t1841.log`, `tmp/t1870-box.sha256`.
+- Left dead by the removal: the 7 `model/*` links in `/mnt/raid/smarton/fasth3-t1895` (ledger 10481, follow-up
+  24248 removes that folder; `rm -rf` needs nothing from them). Task 1895's `author/box-yyz2-d26u08.env` names a
+  venv, source and model parts that no longer exist on this box.
+- Limit of the use check: without sudo, cwd, exe, open files and maps are readable only for account smarton's
+  processes; of every other account only the command lines were read (none names either folder).

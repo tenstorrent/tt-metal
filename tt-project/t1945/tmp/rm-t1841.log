@@ -1,0 +1,9 @@
+host=bh-glx-803-d26u08 2026-12-16T23:12:09Z mode=go folder=/home/smarton/fasth3-t1841 load=28.78 46.10 29.89
+link venv/bin/python -> /usr/bin/python3.10
+CHECK /home/smarton/fasth3-t1841: files=48068 symlinks=71 not-owned=0 unreadable-dirs=0 mounts=0 other-device-dirs=0 outside-links=0 use=0 procs=1190
+DF_BEFORE 943432929280 514461106176 380972630016  58% /
+/dev/mapper/vgroot-lvroot  879G  480G  355G  58% /
+RM rc=0 exists=no 2026-12-16T23:12:17Z
+DF_AFTER 943432929280 473203433472 422230302720  53% /
+/dev/mapper/vgroot-lvroot  879G  441G  394G  53% /
+== end

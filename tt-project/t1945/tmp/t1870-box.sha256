@@ -1,0 +1,188 @@
+0e0a9d0beef4ef7594c15d7471dacd1335682a03d112148fc45f269dae611af1  ./BIN-match.sha256
+57de8cdeb949c94db0c4b647ab61dc2b6c8704b12897ea95e2c85fdaf175238a  ./CLAIM.txt
+3bc419504e687846144f66dc046561b97bce73c5a3e0bc3e9c49e72b5f85a257  ./MANIFEST.sha256
+64843471633412eb6ca4c145d1164bb24baf877b3a45a87fe66a96e69a0d3e9e  ./SEED.sha256
+18cccfc37cbeb3b7318188f61b6a8751103dcbd130c1b1d8bb152366a2cb7dcb  ./bin/SHA256SUMS.h3-parts
+cf06f4186cd09b1c10ea5ce0e0a103a18dd9d80693d909b7fad4210720ea3e66  ./bin/SHA256SUMS.ref2va_bf16
+e603c9a7c6992b127410c822b760ae044c32f3c4b9901b5333450e8a0ab4748f  ./bin/cmp1870.py
+bf29dc34a99800ec731966c6fa027f20e586a8f029340ce66ee16c3db5c31483  ./bin/cpujob1870.sh
+a1fd31fe6bafc9d6f90ebfb26dd500570dbdee0f1bf549018f641702220bbc76  ./bin/guard1870.sh
+a2b6a210e482ffb78e613b553f570c44e101afce6741bd4ed91429d0559af031  ./bin/modular_model_index.json
+3751684be56ccf4fb3dc847496b0bfbfbcc7153983692b998658ed976dea7876  ./bin/promptrows1870.py
+423f3caad72c2936e2400673d2d57ac34343da37c90d0bccc7748e940f04d047  ./bin/ref1870.py
+6ed21699f7d5fa44b5c0321c22e1bb0d4672d209cb59d97d37cf02c147b92c0c  ./bin/upd26-1870.sh
+e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8  ./bin/wpy/hyperflow_h3_flash_transformer.py
+0e872612ebb974c418adec9c87f521c25f2d2e590c62552bd3333674859c5de8  ./detach/dsplit1870.boot
+6032005017ac27af8ec8b2d6b7cbaa1a9871eb21c5f69f815dff11d306d19437  ./detach/dsplit1870.log
+c48a40a8c1ca57c8639c38c9999752a9eef324883f114ddd0ca9a34656e299ce  ./detach/dsplit1870.pid
+9d9b18720961e9b4689fd763b85e7b6f36160ccd3a8a1c9ddc5103bb0f66c396  ./detach/dsplit1870.rc
+d1ea8cb869d8f8e9637db2d3850031d02fd18b6af9e60c071c4caaeb47e3fa5f  ./detach/dsplit1870.start
+0e872612ebb974c418adec9c87f521c25f2d2e590c62552bd3333674859c5de8  ./detach/match1870.boot
+c4575274cfdb72b6405aafc10434bbaa8d6009670deccefd4adb7911d1ed4446  ./detach/match1870.log
+5e28c7b6becb7be1d05468ef86822e7f654b8d12ad0072fba54c8588e1b6cf79  ./detach/match1870.pid
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ./detach/match1870.rc
+aa513049f9970a35badec371cddbf3b22fb524dd2d98f5f959f71ce63fda3965  ./detach/match1870.start
+0e872612ebb974c418adec9c87f521c25f2d2e590c62552bd3333674859c5de8  ./detach/setup1870.boot
+5f9c551e91325f795a4c6f0d976cf736d693e422d327cf8ebec1a46706d85f38  ./detach/setup1870.log
+0a8403e1967d20929ba20b69a0914fe43c8f73ccce238f76a5d547d9ef657efb  ./detach/setup1870.pid
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ./detach/setup1870.rc
+ae1405dd38118534b01f7b1f00ed1b3ae885271cb24c2cb774aae811c0a3b29a  ./detach/setup1870.start
+0e872612ebb974c418adec9c87f521c25f2d2e590c62552bd3333674859c5de8  ./detach/upd1870.boot
+b2f18eab1747684c541fafded73630a662fa5eba6641db3ffe8166c7f5945c90  ./detach/upd1870.log
+fa0a02c61aa96e0d015abed9143b17225a511555a9c9594fa5f96ce6c21cdd84  ./detach/upd1870.pid
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ./detach/upd1870.rc
+d1467b18af1557aa944ca86c1e28e241332eddd89dbadedc73cd6c3f46d791b5  ./detach/upd1870.start
+516909f665dda85debe57a3fe2b18b65903b19be75434711a5dfa42757f97bb2  ./dev/meta.json
+cb668f2c107038c11402e5cb193eb1ea302d121b869c693a4f76c30c3a95517e  ./dsplit/bin/dsplit1870.py
+7e52ca6c05907a0735a2b1caa0952884dc8ba33b072fe12b41dab39a82a78501  ./dsplit/bin/dsplit26-1870.sh
+ef7be4e48c02cc6032fe68bbeaf531853e463a9e081cd49cc6f47e6c26b5d3c5  ./dsplit/in/v6/vae-latent.npy
+d0225cdb9f6663153aca4c23189b4a2a0504f65432d53d87d6f01858d8c960ca  ./dsplit/out/v6/FRAMES-DONE
+bdc068d266fa327a6bb4c9447809fc030a2b38e824efdef9bb0d4c16d8d4dda1  ./dsplit/out/v6/auth-f000-preclamp.npy
+768426601bf6bf620bc5b962ac40c5d8100f29605efab78efcc689f8245a2e8b  ./dsplit/out/v6/auth-f000-rgb.npy
+4795751ef0d96768746c7eea1cfb967051d997c9a8ee646d19a61a4f8fc45635  ./dsplit/out/v6/auth-f000-vae.npy
+322a37bae20c1ba7d550945b3bfef86d3b6fe6519d3e6c647a82a7e84e58a65f  ./dsplit/out/v6/auth-f008-preclamp.npy
+de9673de31d87e67feca61dc05dde585db9a71b1cfbbbee641eb04426a368141  ./dsplit/out/v6/auth-f008-rgb.npy
+97fdbe8a5261158070e1e3c60fa3be31194332a844af1e14e5a956aeb35a4f23  ./dsplit/out/v6/auth-f008-vae.npy
+77bc03843dc076105bad78a4a44d1fb17db573359356eb01e4da153e0e27995d  ./dsplit/out/v6/auth-f024-preclamp.npy
+bf32a39a12f54618d279a8b9ee6739debf68ea2874f6c50d8747cdf767d517af  ./dsplit/out/v6/auth-f024-rgb.npy
+bbe3a21c32a405ca1ecba022c6cce9587f14a8bea5a9c75ead8ecd08b1c1687c  ./dsplit/out/v6/auth-f024-vae.npy
+a1a64ef13651648c556537d8a6d07b1180566681872d91e6cd0c702e0f957bb1  ./dsplit/out/v6/auth-f120-preclamp.npy
+773dadb27f105110f8ca6bdc0bae69dd7c6bbe0d76790dc6c80f50cc114fa55d  ./dsplit/out/v6/auth-f120-rgb.npy
+3e3ac76b041b9a7bdabd437ea71edeab8a6db95d414eb26a80b954221e6e5fde  ./dsplit/out/v6/auth-f120-vae.npy
+60491f3f1735a1d999f1be0c3868cbeb00044f4a348a31fbf814840b61cc1ebc  ./dsplit/out/v6/progress.jsonl
+183f93bc0342c7f5353549f77e8a8641b75164e32e0b67a90398dbb89a85fec0  ./dsplit/out/v6/weights.sha256
+18fd3dee06d7d5a8d85639a5bbdf30f6d5f53ae4a7460e604c74bfc825673584  ./guard-flv.log
+b51b5ab3b1400043773f7cf21a36c74bdfc4ffcff35d7f393a84531244f25e54  ./guard-match-R.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./hash-flash.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./hash-h3.log
+839dae29f755e422b36a287a4bcd7e757e274d355c6b4420fe39c0284da760f2  ./in/SHA256SUMS
+ddf36130f52ada1779dc04408f4f3afb0e76dda7626cdb587046048c8f528b09  ./in/first.png
+049fa3e5ff86617d4e222b9ed82dcef0bd5e95f528959837b2709008ee8ff101  ./in/last.png
+f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085  ./in/prompt.txt
+e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888  ./in/voice.wav
+a2b6a210e482ffb78e613b553f570c44e101afce6741bd4ed91429d0559af031  ./model/modular_model_index.json
+eadd3481d78b738c052062f202004641a3fc750ca3f1b61a2ce4df3d7b478182  ./noise-s42/audio.pt
+0376575007d1a064f396ccea35f2687a488f54910109c01e07f198aef4ee842a  ./noise-s42/condition.pt
+d59ec2ea035fad19600f96657d0e5776f94237541c2167754707bfa3e18d7bc4  ./noise-s42/condition2.pt
+7447de8a2f3dd800821d19cd324f729afb80d09cb1429436886f45031fb96cf4  ./noise-s42/noise.json
+c73f84e64bb3bb95b32c4bb7107e03350c75c0f0a7ce259bf6c5f91f9e715feb  ./noise-s42/video.pt
+774d85d7eccd995b338d98ed0b5122700b2b0ce4ee41cef1131fdb0ea50e8019  ./prompt-rows-p1.json
+e480d7e361410663291d63ed133472438bbfdb69b54ba90cb0d0c62d5db7e087  ./ref-flv-s42/FORWARDS-DONE
+794e7f20c3d5c93b682fc7427806903a95fffd189f139623cbd78b08a8fc4021  ./ref-flv-s42/FORWARDS.sha256
+74beb190aa3f48b0e74a73e4a2baa37ce386b1d9c490e65a7725343b38464713  ./ref-flv-s42/forward00.pt
+6d4996a53814c58b24810bb2e51a8b9c37cb7a028185363f02185b07ae60c7f6  ./ref-flv-s42/forward01.pt
+0b1d1c69c8bdc312a590d144a38fea4271bd2a796f0ccd406674b673949ef021  ./ref-flv-s42/layout.json
+3ffd07f5b0ee49758b809ce8b0cdd546ae86ea8691713fe6a2952de51865d5ba  ./ref-flv-s42/node
+8b51e3bcf2d4610827bd103201dd2844b271997628290f660418bd369c7d6edf  ./ref-flv-s42/noise-audio.pt
+a3345d58bbea6d7ed5316d492c3abac1c7aae8ec42bb9883cb67022a57443651  ./ref-flv-s42/noise-condition.pt
+d111583f1ec94a7d7b9e915df03db2e3894bf3cdeea5693426128562c4518f88  ./ref-flv-s42/noise-condition2.pt
+189be848f6eb580bb532487fa03ccf7ace3ce99d74bf1c0d837c4792e5256747  ./ref-flv-s42/noise-video.pt
+ed5344353ad3c5ef85cf6aecadd5f71fecafcba0a8e9e501f09857b29d97b930  ./ref-flv-s42/pid
+f4f5a4008dc110b931d6645a293aaa348094360300ef0058de09503af81de7b2  ./ref-flv-s42/progress.jsonl
+b60e8c402a51c9c8c2a955f684fe4de3b13802d33846fd4fc8c2f2a27e7fd80b  ./ref-flv-s42/run.log
+e499500eaaf96f7040f1bb4d85fa7c4cdb4556677533548cd90cc311f61ca3af  ./ref-flv-s42/start-rows.pt
+57f8acef148626e77375ae7c18d4ac84b38b25386d78ef4a232fd0febf22cace  ./ref-flv-s42/text-state.json
+1e30de7f389ec181c88b839b3d69f0e1b19ae9b2ea2e987357ea62dc86463d5c  ./ref-flv-s42/text-state.pt
+7ae325dac76c2f1ba4eb5a2ba594017de0fdd327f94d5aa7ce8c951c27229ab2  ./rows-flv.txt
+57f8acef148626e77375ae7c18d4ac84b38b25386d78ef4a232fd0febf22cace  ./seed/text-state.json
+1e30de7f389ec181c88b839b3d69f0e1b19ae9b2ea2e987357ea62dc86463d5c  ./seed/text-state.pt
+d2cb2b04dd25ed3f63f9bc043c7b0f600617f2d3cf13db53363bc7000d06a241  ./setup.ok
+da3489a30ec67f2625ad37a4235fb903df33005feac6fc033a213242a3a6f53e  ./smoke/layout-only.json
+0b1d1c69c8bdc312a590d144a38fea4271bd2a796f0ccd406674b673949ef021  ./smoke/layout.json
+173d46799ef38f2f49f2ff3a6c156d8b54afa3c49c6169e56138a90dd9730cec  ./smoke/run.log
+fdd917cc662ca31c6d529e2ba7363e1c7fc40f6c3e9991dee3c0133d0d85c07e  ./src-flash.commit
+b5a898f6f1dc6a8e0fea681579287f9a2bf1f6180ea0bd7a1b4eba5ad6b00745  ./src-flash/repo/.gitignore
+cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  ./src-flash/repo/LICENSE
+a4d5f4fed2d9aca2a7e7ee1151458f4702cf0e80a6100ec2540873c10f497f5f  ./src-flash/repo/Makefile
+23c7ce900fa0ef2312eaa36419373b4a39441bffe2dfcef42072c735b1810cb1  ./src-flash/repo/README.md
+fa9c581ac649a0009cbe6dbcef8057735fdc2aadef21ac7bbc48b0e6e857c652  ./src-flash/repo/THIRD_PARTY_NOTICES.md
+d71e3862c6db0529e9b79ef17679e0973c77f39980594ad0fdf9384c9e805d1a  ./src-flash/repo/assets/hacker-news-badge.svg
+9c184201dd13f3b59c5db327eeef922752102c4458014f3d947e4fe6a71e3d25  ./src-flash/repo/examples/benchmark.py
+7f70a6befb48ebd5e72fd7aaf35e9a01f42e3b64a4770ab7b42803564e50bdba  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/.github/workflows/publish.yml
+862263fa1f46c20f0d1e4dac5ffcc75abd55c08211b2c3864c5f8764b9d87793  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/.gitignore
+3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/LICENSE
+509f22a723b0a6abd37f4e6cafaa5dec6a272da9047047d03f61848f6c6e8b4d  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/README.md
+be84577a160bc04517dd01e6fce49e98b57a110d12ca48006ac587e233200653  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/__init__.py
+c476333b05b9696bda702436ef744cd7fae0120f9f7f0ff99ddca786f6a62c12  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_flf2v_api.json
+928cb591bbe3fadf0444df04f41463685771833ff72f84c3972b3499ee693bf2  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_flf2v_int8_api.json
+9531c0524a531bd8fc950f7d3f6972c8a51c1d01d51faf4a5f04a055a4fc1d42  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_i2v_api.json
+aebfb7a8aa9a61aa5c622821d709b0afd9b106283104d1c76dfe950fdbf1f02f  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_i2v_int8_api.json
+fd0d30f76293259eec5b9a7ba30c9aab75b55fa3576af3b9b94531d8be0ce697  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_ref2v_api.json
+1d1aa2c462b0718611508e951501b90bc10a8636b45abb8fbe3c4de02f972fbc  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_ref2v_int8_api.json
+0d85dc83d4de4ef2561f2a7113aa956829615f7e339862ae1e052e35f5e14f83  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_t2v_api.json
+32bbd0a8b9cd966615a6ec1029ec08c05111381aebe1a2af0ebe37c2d9ff0daf  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/api/hyperflow_t2v_int8_api.json
+07dca8148edfece91755821bdb4bb6659a9bcadeb69d46bc0aaca13827b79db1  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_flf2v.jpg
+38ed63e1a707388cbd196beabad8f0e37d0287ffe661e3004e5ee7df6590be3f  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_flf2v.json
+07dca8148edfece91755821bdb4bb6659a9bcadeb69d46bc0aaca13827b79db1  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_flf2v_int8.jpg
+465947b9824debac702854abde044393739c2e32945f971c7053637e37579f07  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_flf2v_int8.json
+df17985932c6fd6e795c29b1548576be25d3a21a14da0214ee13de60a69c8f19  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_i2v.jpg
+463bcc401ef8d166eb0f95469d3e1fc85665e4219f2f09cdf28d628edd7ed13e  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_i2v.json
+df17985932c6fd6e795c29b1548576be25d3a21a14da0214ee13de60a69c8f19  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_i2v_int8.jpg
+89cf9c17d0de33b1cfc5cc2dc93627f0e18647ebf61892957c651ae29235bebb  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_i2v_int8.json
+1c87d5d8d99c636c09a4564b51817dcc21eefce1febdf9e1887dfe84310a4856  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_ref2v.jpg
+8e7aeef27d686f75ef3a7b61069707e58324f16a017a38787a3de7a4b1408d83  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_ref2v.json
+1c87d5d8d99c636c09a4564b51817dcc21eefce1febdf9e1887dfe84310a4856  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_ref2v_int8.jpg
+2ea382f2a7b6157e3dd642d0a4b35a0835f3e6f029d3b0880c43cf35bccde324  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_ref2v_int8.json
+6e90f83dcf8c8045cdc49efc2df18623d787f96fdfd0f67f5bb2627eb7e4ec42  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_t2v.jpg
+1359d04f14d2c496a5045e3650b119bf6388b59a6f68b26a0002f58a48fde6e7  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_t2v.json
+6e90f83dcf8c8045cdc49efc2df18623d787f96fdfd0f67f5bb2627eb7e4ec42  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_t2v_int8.jpg
+68ec9d05bb5a37aa5b3d5b2db1aff149cb4ede5f4b2256b5844be151a96dbfbe  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/example_workflows/hyperflow_t2v_int8.json
+f3334158ae47849079ea559a4114b9aef20e4d78378d051004aee8474922c37f  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/gguf_io.py
+38229f4a604323a8bcd6091ef52f7174418235c4652d9189e0d5787c49d1f7f0  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/loader_nodes.py
+b3285e7b2784fe4d62ab5830f8fba8b69177d0c4b1ffdd35ab1eeaf610472fc6  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/model_patch.py
+bc70781ae3e67f74ea2e92474185e018344ee819859904668473b952e3cbe4d8  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/pyproject.toml
+71cf6792de6e39dd6d785daf770ce700d0bdd63139b386c6c9fb413a29cc2a6c  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/requirements.txt
+f36ff8170d1453b641fbe315e3f1d0bf739e9d37bab0e1452feb6c3878ba4244  ./src-flash/repo/integrations/ComfyUI-HyperFlow-Flash/safetensors_io.py
+79088d48620a7623c066c6587144d5e27b686ca2b2f2c3766deef96a5ee2f303  ./src-flash/repo/integrations/README.md
+429f3252946c30e6e3f97eef9ad6354497b99bc458bf02dc8a3d3256d56b5ad1  ./src-flash/repo/integrations/stable-diffusion.cpp/LICENSE
+607f1a5b43cf8f34c4319c255961b560f1ea740bea4857202b978dcb49d866fd  ./src-flash/repo/integrations/stable-diffusion.cpp/hyperflow-two-time.patch
+d2a345501a19de9661b48bfd26ff2442de618937881df98a13b49d0ff3a5a663  ./src-flash/repo/pyproject.toml
+559e1aee2f3468cae9634d9df1392e13c4f402f09a89861efae30dc50159d744  ./src-flash/repo/src/hyperflow_h3_flash/__init__.py
+13a1a5b340cdcfc1902b62be90e508c7c71886000d5bf087e7854aadf09fb35e  ./src-flash/repo/src/hyperflow_h3_flash/__main__.py
+1f9a1f9e3274e51f4262efe584f43a96c34a8e2ca56528be9519230d194d0b91  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/__init__.cpython-310.pyc
+609888e85aa61c8b3d60567f021638058a73df19708fdf1f5ea7f025d5054a3c  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/blocks.cpython-310.pyc
+8934f2275476dc12db71717d8688c852d1929b1c3674bac32b66dd3333c11d0d  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/distributed.cpython-310.pyc
+27f6615ae10b129ffa08e6154b8cd486803cd1dd19075f84e9332b7b225f1835  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/int8.cpython-310.pyc
+a16d20bd086c2021ec080c6041e34a061750e44cca4a3a43cb19d851587583dc  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/offload.cpython-310.pyc
+00b4c4b09cf68392d4f137ccf76e6b65d5b27e48ed322499feaccb924d05eab8  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/pipeline.cpython-310.pyc
+5c3260bd5f7dbd60fb57d6a137ba9feea171fa41665ef476bfec29899d6fcf2b  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/schedule.cpython-310.pyc
+4a2efef45ab8f5e6228191bfdc7e44bd0368b44e010f77e108cce561ef29b089  ./src-flash/repo/src/hyperflow_h3_flash/__pycache__/transformer.cpython-310.pyc
+9baef991e7e162c970a8f47b2e1e28d8a273db19b37d9ac70587a8822051112c  ./src-flash/repo/src/hyperflow_h3_flash/blocks.py
+060c69e479d6fe433097fafc4c97e719a29610ea15d75f7cb91dfe1c06304b3e  ./src-flash/repo/src/hyperflow_h3_flash/cli.py
+7c97d450a3c42e34a32e8c3f245e786a6bb2b3bccaf0acaadf52aad5cb8aea00  ./src-flash/repo/src/hyperflow_h3_flash/distributed.py
+b49e28f70ff602ac709d0de23a205971e8ecc6193945fb05d95d983e5a509492  ./src-flash/repo/src/hyperflow_h3_flash/hostmem.py
+ad4ca921ebdc71d54780e8f36e6a4a0ddbf29e415b037a828141ea955e1cc049  ./src-flash/repo/src/hyperflow_h3_flash/int8.py
+e309d89ee99d56158032e149a0ec7f62461d10d98fef8eb30ed2d368480e94cc  ./src-flash/repo/src/hyperflow_h3_flash/offload.py
+36063711e0017a98b6019ef497e2413209251fb864fdc7006fbb4e1d95532c81  ./src-flash/repo/src/hyperflow_h3_flash/pipeline.py
+6dc16c0dae327643c96c97470de9a694a9b3d92b7058f65919ca28dc246dceca  ./src-flash/repo/src/hyperflow_h3_flash/schedule.py
+0c9e6c34c4cf5170a03c41bbff61923fb82bd1fb4ab85cd48f4032d196685449  ./src-flash/repo/src/hyperflow_h3_flash/transformer.py
+1518d88caeb44bcb4195545564b0cce6260b7f626f2d954aee8d996eacfb0d29  ./src-flash/repo/tests/conftest.py
+ceb2aec8579eeb61f52086f2a90570de7a54fdc215838e6b46541c344aee4556  ./src-flash/repo/tests/test_blocks.py
+c87ed48d78cdd6714ac0a7d07cfc0fa914a7330970443b7826f434e174626691  ./src-flash/repo/tests/test_distributed.py
+bbee0eb910864d4ed8df652cf5bf1c266ab9c769de9bdc36300468843ed76c21  ./src-flash/repo/tests/test_hostmem.py
+6ff7fd36166d30fb74d4b8e8c7175e5a4e445b8aa1aa86e19f7295065b9f521a  ./src-flash/repo/tests/test_int8.py
+5763eea28d0af8603f4a38e7a96ed8b8112c5af8c1b7e52744d54d752a04042a  ./src-flash/repo/tests/test_offload.py
+1a37cc0da8d23a7c491abd3b369263b11e2ea018fdac3719cfa95746875633bc  ./src-flash/repo/tests/test_pipeline.py
+e49c41cbbd753566d6ad1526241e2bd06a40d0d5398553f7e39e995befd5f1f2  ./src-flash/repo/tests/test_schedule.py
+24ff854402d9d2e4300a88ba8fc5e1b1adcb358f3d71ce934f9bf2d834baac8c  ./src-flash/repo/tests/test_transformer.py
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ./upd.rc
+e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8  ./weights/hyperflow_h3_flash_transformer.py
+SHA_DONE 169 files
+LINK ./model/audio_scheduler -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/audio_scheduler
+LINK ./model/audio_vae -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/audio_vae
+LINK ./model/model_index.json -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/model_index.json
+LINK ./model/processor -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/processor
+LINK ./model/scheduler -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/scheduler
+LINK ./model/tokenizer -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/tokenizer
+LINK ./model/vae -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/vae
+LINK ./smoke/text-state.json -> /home/smarton/fasth3-t1870/seed/text-state.json
+LINK ./smoke/text-state.pt -> /home/smarton/fasth3-t1870/seed/text-state.pt
+LINK ./wchk/ref2va_bf16 -> /home/smarton/fasth3-t1870/bin/wpy
+LINK ./weights/config.json -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/config.json
+LINK ./weights/diffusion_pytorch_model-00001-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model-00002-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model-00003-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model-00004-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model-00005-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model-00006-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors
+LINK ./weights/diffusion_pytorch_model.safetensors.index.json -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model.safetensors.index.json

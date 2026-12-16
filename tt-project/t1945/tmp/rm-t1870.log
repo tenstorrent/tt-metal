@@ -1,0 +1,23 @@
+host=bh-glx-803-d26u08 2026-12-16T23:11:48Z mode=go folder=/home/smarton/fasth3-t1870 load=39.40 49.39 30.47
+link model/audio_scheduler -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/audio_scheduler
+link model/audio_vae -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/audio_vae
+link model/model_index.json -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/model_index.json
+link model/processor -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/processor
+link model/scheduler -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/scheduler
+link model/tokenizer -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/tokenizer
+link model/vae -> /home/smarton/fasth3-t1841/lane/models/minimax-h3/vae
+link weights/config.json -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/config.json
+link weights/diffusion_pytorch_model-00001-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors
+link weights/diffusion_pytorch_model-00002-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors
+link weights/diffusion_pytorch_model-00003-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors
+link weights/diffusion_pytorch_model-00004-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors
+link weights/diffusion_pytorch_model-00005-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors
+link weights/diffusion_pytorch_model-00006-of-00006.safetensors -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors
+link weights/diffusion_pytorch_model.safetensors.index.json -> /home/smarton/fasth3-t1841/q/flash/ref2va_bf16/diffusion_pytorch_model.safetensors.index.json
+CHECK /home/smarton/fasth3-t1870: files=169 symlinks=3 not-owned=0 unreadable-dirs=0 mounts=0 other-device-dirs=0 outside-links=0 use=0 procs=1291
+DF_BEFORE 943432929280 514958340096 380475396096  58% /
+/dev/mapper/vgroot-lvroot  879G  480G  355G  58% /
+RM rc=0 exists=no 2026-12-16T23:11:55Z
+DF_AFTER 943432929280 514460753920 380972982272  58% /
+/dev/mapper/vgroot-lvroot  879G  480G  355G  58% /
+== end
