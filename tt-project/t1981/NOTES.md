@@ -58,3 +58,11 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
 - Record read done (/home/smarton/fasth3/data/t1981/reads/rec/read.jsonl): ErosMax fast s42-44, one pass 4 s44 (task 1422, tree 74d30a3909cd), old 10Eros s44 (task 1315): LUFS -16.1..-18.0, peak -1.4..0.0 dBFS (1 clipped sample on fast s43), above 4 kHz -14.7..-15.5 dB, above 8 kHz -19.5..-22.1 dB, above 12 kHz -32.1..-34.4 dB against the 300-3400 Hz band, flatness 0.3-8 kHz 0.0010..0.0024, Whisper word error 0..0.043, mean word probability 0.977..0.986.
 - Cards (subagent read): base H3 README: 32 kHz stereo, shift 12 video / 3 audio, CFG-distilled, no step count or sampler given; ErosMax card (tt-project/t1422/CARD.md): Euler/simple 4-8 steps, two-pass LCM 8 + 3; old Eros: 8 steps Euler, shift 12/3 (t1315/NOTES.md:33); none says anything about sound quality.
 - Next: when the chain ends, `bash tt-project/t1981/final1981.sh`, read rows, ROWS note, obligation receipt, result.json.
+
+## 09:36 PST: both jobs done, final read running
+- Job B = broker job 095 (177 s on the device): v1t p31 + p4 at seed 44, q7a q4 at seed 44. Job A = broker job 099 (364 s): base full50 at seeds 44 and 42 (49 forwards at 2.56 s). Both exit 0, booked in box-hours. Chain ended rc 0.
+- Raw vocoder output of all in /home/smarton/fasth3/data/t1981/out/{v1t,q7a,base}/audio-*.npy (32 kHz, 2 x 324000). Peaks: ErosMax 0.987, full H3 s44 0.730. The vocoder ends in clamp(-1, 1) (decoder_minimax_h3_audio.py:11), no tanh.
+- Today's ErosMax fast / one pass 4 / old 10Eros rows at seed 44 equal the record rows (tasks 1422 and 1315) to the printed digits.
+- Reader now also gives over_0p9, over_0p7, crest_db, and reads real recordings (LibriSpeech, 16 kHz) at 32 kHz as calibration rows.
+- Final read started 09:35 PST: `ttp detach t1981-read2` = final1981.sh (rc file tt-project/state/runs/7966/t1981-read2.rc); table: `python3 tt-project/t1981/tab1981.py /home/smarton/fasth3/private/audio-artifacts/model/rows.jsonl text`.
+- Next: read the table, ROWS note, obligation receipt o1043, result.json (cells erosmax-fast, old-10eros, full-h3).

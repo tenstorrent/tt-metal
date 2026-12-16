@@ -106,7 +106,9 @@ def main():
             X[label] = x; m = x.mean(axis=0); l = lufs(m, fs)
             r = {"label": label, "file": f, "rate": fs, "channels": int(x.shape[0]), "dur_s": round(x.shape[1] / fs, 2),
                  "lufs": None if l is None else round(l, 2), "peak_dbfs": round(float(20 * np.log10(np.abs(x).max() + 1e-12)), 2),
-                 "clipped": int((np.abs(x) >= 0.999).any(axis=0).sum()), "rms_db": db(np.mean(m ** 2))}
+                 "clipped": int((np.abs(x) >= 0.999).any(axis=0).sum()), "over_0p9": int((np.abs(x) >= 0.9).any(axis=0).sum()),
+                 "over_0p7": int((np.abs(x) >= 0.7).any(axis=0).sum()), "rms_db": db(np.mean(m ** 2)),
+                 "crest_db": round(float(20 * np.log10(np.abs(x).max() + 1e-12)) - db(np.mean(x ** 2)), 2)}
             if x.shape[0] == 2:
                 r["lr_corr"] = round(float(np.corrcoef(x[0], x[1])[0, 1]), 4)
                 r["mono_loss_db"] = round(db(np.mean(m ** 2)) - db(np.mean(x ** 2)), 2)

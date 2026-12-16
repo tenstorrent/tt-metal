@@ -3,7 +3,7 @@ import json, sys
 rows = {}
 for l in open(sys.argv[1]):
     r = json.loads(l); rows[r["label"]] = r
-k = ["lufs", "peak_dbfs", "clipped", "above4k_db", "above8k_db", "above12k_db", "flat_03_8k", "flat_4_16k", "rolloff95_hz", "centroid_hz", "lr_corr", "word_err", "word_prob", "min_word_prob", "seg_logprob"]
+k = ["lufs", "peak_dbfs", "clipped", "over_0p9", "over_0p7", "crest_db", "above4k_db", "above8k_db", "above12k_db", "flat_03_8k", "flat_4_16k", "rolloff95_hz", "centroid_hz", "lr_corr", "word_err", "word_prob", "min_word_prob", "seg_logprob"]
 print("label|" + "|".join(k))
 for r in rows.values():
     print(r["label"] + "|" + "|".join(str(r.get(x)) for x in k))
