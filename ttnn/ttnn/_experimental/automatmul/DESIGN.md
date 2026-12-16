@@ -8356,6 +8356,60 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   Galaxy 285976 glxmesh 70 failed / 84 passed, stopped by the stop file) failed to JIT xfu_in0_sender without XRS:
   amm_dram_read came only through xrs_resid.h under #ifdef XRS. xfu_in0_sender.cpp now includes amm_rd1.h always.
   Resubmitted as QB2 286844 / Galaxy 286845.
+- **The fence's cost: fence-early (KRN, 092b064748b; device check pending).** The 1D writer (amm_out_r1.h) and the
+  BANDS / ROWS writer (astream_out.cpp, fused MLP phase B through `AMMB_FENCE_EARLY`) no longer wait for the posted flush
+  before the fence reads, and barrier once at exit (`amm_ow_fence.h` `issue()` / `close()`, kernel define
+  `AMM_FENCE_EARLY`). 1D: the banks written so far get their reads just before the writer waits for its last subblock
+  (the compute is packing it); the last subblock's banks right behind its writes; then the flush, the pops, and one read
+  barrier. BANDS / ROWS: the same before the last tile. Each read polls the command buffer once (`noc_cmd_buf_ready`,
+  the static VC into NOC_CTRL, `ncrisc_noc_fast_read`) where set_state + with_state polled twice. 2D, GATHER and the
+  collectives keep the flush-first `finish()`.
+  - Ordering argument for issuing the read before the flush completes. The flush (`noc_async_posted_writes_flushed`: the
+    NIU's posted-write "sent" counter) was never part of the argument above; it only made the L1 source reusable. Both
+    the posted write and the fence read carry `NOC_CMD_VC_STATIC` with the bank's VC (ncrisc_noc_fast_write's
+    `NOC_CMD_STATIC_VC(vc)`; the read's NOC_CTRL), go from this NIU to the same door, and are issued in program order
+    by one RISC. Requests that get the same VC number leave an NIU in the order software wrote their NOC_CMD_CTRL
+    (tt-isa-documentation NoC/Ordering.md, "Ordering properties of two packets", VC assignment item 3, which covers
+    the NIU request initiators, i.e. all of one NIU's command buffers). From the first hop on, a packet that enters
+    first leaves entirely first (same section), so the read reaches the door's NIU after every byte of each earlier
+    write to that door. Steps 1-3 above (NIU write-before-read commit, AXI §5.5, GDDR6 §9.2.4) then hold unchanged. A
+    write still in the command buffer when the read is issued cannot be overtaken: its CMD_CTRL write came first.
+  - Landing. The read for bank b lands on the last 64 B of the L1 source of that bank's last landable write (`land[b]`).
+    That write is on the same VC, so it has left the NIU before the read does, and the response arrives later still.
+    Nothing may write or send those bytes before `close()` returns. 1D: the out CB holds the core's whole block
+    (Mt x pcno tiles, mode1d_program.cpp) and is never refilled in a run. BANDS / ROWS: cb_out is popped after
+    `close()`. ROWS_HALF_ZERO's zero halves (`write_keep_land`) never move the landing onto MEM_ZEROS.
+  - Price (`noc::fence_cyc`, unchanged form): after the last write, only the banks of the last subblock (1D:
+    last_h x last_w pages, at most 8) or of the last tile (BANDS / ROWS: 1) are read. The early round's issue
+    (at most 8 x C_ISS_FLOOR) overlaps the compute of the last subblock or tile. Debug hook `FENCE_EARLY=0` restores
+    22c9168b6ff's kernels and prices (the one-tree A / B). Offline (`krn/out_p/f2` against `m5_5291`, 830 runs): 2D and
+    native unchanged; BANDS median 0.9988 (min 0.9931); 1D median 1.0000 (min 0.9967); 1 pick changes (glx
+    dt_up_bf16_bf4_m32 inplace, BANDS config). Identities: `f2_off` (hook 0) = m5 and f2 = f1 on all 830. Audit (krn_audit,
+    `krn/out/f3_rel`, `f3_cov`, scratchpad bat_f2): 858 release programs clean, coverage 268 clean + the 12 GCL
+    refusals, batched 420 clean. The first cov run caught the fused MLP's phase-B define check (`AMM_FENCE_EARLY` is
+    mapped to `AMMB_FENCE_EARLY` like `AMM_OUT_POSTED`). Host build -Werror (krn_build2.sh): 0 warnings in our code.
+  - Expectation: the model moves only the issue term. The rest of the fence's measured 1.5-3.5 % on these small cells
+    is the read-back's DRAM service and return trip, which every scheme that keeps the read-back pays. So sub84_m32
+    inplace (QB2 1.0087 over tt) is not expected to drop under tt from this alone. Device check: krn/jobb/krn_f.sh (the
+    race on the new kernels, then the A / B of the fence-cost cells, new vs FENCE_EARLY=0 vs tt).
+    QB2 287787 (afterany:287764, 4 h). The Galaxy half waits with the suite's Galaxy resubmit (below).
+- **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
+  ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
+  the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with
+  AMM_NWT3 unset (the lifted interleaved batched-L1 path), then every test_automatmul*.py file (15), one pytest process
+  each, under timeout -s KILL. A kill triggers a host-served reset; two kills mean DEAD. The stop file is checked
+  before every file. test_automatmul_ccl.py runs on QB2's (1, 4) ring only and test_automatmul_glxmesh.py on Galaxy only
+  (each skips itself elsewhere).
+  - Galaxy 287762 (bh-glx-110-a09u02): reset rc 0, health ok, io -k batched 13 passed / 1 skipped, test_automatmul_use 11
+    passed. Then **cancelled at 21:22:09 by SIGTERM from outside** (not by KRN or the coordinator; cause unknown, the
+    user is asked). The job log ends at slurm's cancel line, with no "host reset on exit", container removal or
+    output sync, so the EXIT trap probably did not complete: a09u02's chips were likely left unreset. The container is
+    heartbeat-bounded, so it exited within about 90 s. Another user's job started on a09u02 at once; it was not touched.
+    The resubmit is held until the user answers.
+  - QB2 287764 (exabox bh_qb2, fallback while TTOP is blocked by the sandbox's expired az login): pending; every
+    bh_qb2 node is held by long jobs.
+  - The sandbox pod's /tmp was wiped on 2026-12-16 (/tmp/tcheda_krn and the shared /tmp/tcheda_nat4/tt). KRN builds in
+    its own clone since then (`krn/krn_build2.sh`: a git clone at /tmp/tcheda_krn/tt, the same cmake / -Werror flags).
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
