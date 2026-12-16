@@ -205,5 +205,5 @@ def test_more_than_64_channel_tiles(device, shape, num_groups, affine_dtype, aff
     bq = ttnn.to_torch(beta).float().reshape(1, 1, 1, C)
     ref = torch.nn.functional.group_norm(xq.permute(0, 3, 1, 2), num_groups, eps=EPS).permute(0, 2, 3, 1) * gq + bq
     per_tile = (out - ref).abs().reshape(-1, C // 32, 32).mean(dim=(0, 2))
-    bad = [t for t, e in enumerate(per_tile.tolist()) if e > 0.05]
+    bad = [t for t, e in enumerate(per_tile.tolist()) if not e <= 0.05]
     assert not bad, f"channel tiles with mean abs error > 0.05: {bad}"
