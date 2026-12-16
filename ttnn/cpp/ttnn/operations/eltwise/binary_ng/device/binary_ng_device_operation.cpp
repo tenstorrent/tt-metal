@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <bit>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -1055,6 +1056,10 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::BIAS_GELU) {
         operation_attributes.op_params =
             ttnn::operations::binary::BiasGeluParams{.fast_and_approximate = fast_and_approximate_mode.value_or(false)};
+    }
+    if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
+        const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
+        operation_attributes.ldexp_fp32_exponent = (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0;
     }
 
     auto tensor_args = OperationType::tensor_args_t{tensor_a, std::nullopt, output_tensor};
