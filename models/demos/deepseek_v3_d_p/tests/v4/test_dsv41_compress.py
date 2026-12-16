@@ -10,7 +10,7 @@ import torch
 from safetensors import safe_open
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_compress import pool_compression
 from models.demos.deepseek_v3_d_p.tt.v4.weights import load_checkpoint_tensors
 
@@ -26,11 +26,11 @@ def _check(device, values, gates):
     assert whole.partial is None
     assert whole.positions == range(start, start + len(values), 2)
     expected = torch.stack([(v * g.softmax(dim=0)).sum(dim=0) for v, g in zip(values.split(2), gates.split(2))])
-    result = measure_accuracy(
-        expected, actual, name="pair", slice_dim=0, pcc_threshold=0.9999, nrmse_threshold=0.01, linf_threshold=0.05
+    # Blackhole bcd02079279, logs/compress/{pair.0CwoLz,checkpoint.tuBiiJ}, 33 rows x 512 each.
+    # Worst per-row PCC 0.999999999999999, NRMSE 4.367e-8, relative Linf 6.185e-7.
+    assert_accurate(
+        expected, actual, name="pair", slice_dim=0, pcc_threshold=0.99999999, nrmse_threshold=2e-7, linf_threshold=3e-6
     )
-    print(result)
-    assert result.ok, result.failures
 
     partial = None
     rows = []
