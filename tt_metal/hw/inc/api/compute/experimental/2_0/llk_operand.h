@@ -107,6 +107,17 @@ ALWI std::uint32_t tile_address(LLKOperand<Format, Shape> op, std::uint32_t tile
     return op.l1_address + tile_index * stride;
 #endif
 }
+
+// True iff consecutive tiles of `op` are adjacent in L1 (Quasar: stride_tiles == 1; Blackhole always addresses tiles
+// at base + i * stride, so they always are).
+template <DataFormat Format, TensorShape Shape>
+ALWI bool contiguous([[maybe_unused]] LLKOperand<Format, Shape> op) {
+#ifdef ARCH_QUASAR
+    return op.stride_tiles == 1;
+#else
+    return true;
+#endif
+}
 }  // namespace detail
 
 }  // namespace experimental

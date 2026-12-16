@@ -66,6 +66,12 @@ constexpr bool llk_block_fits_dest() {
     return ntiles <= trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>();
 }
 
+// Matmul in0 / in1 tile-shape pair and output block the LLK supports.
+template <TensorShape S0, TensorShape S1, std::uint32_t ct_dim, std::uint32_t rt_dim, std::uint32_t kt_dim>
+constexpr bool llk_matmul_supported() {
+    return ckernel::validate_matmul_tensor_shapes_(S0, S1) && (rt_dim <= ct_dim || kt_dim < 256);
+}
+
 namespace llk_detail {
 /** @brief SrcA/SrcB register format an FPU operand's L1 format unpacks to (the host format table's rule): Float32
  * narrows to Tf32 at a 32-bit Dest, else to Float16_b; MX block floats expand to Float16_b. */

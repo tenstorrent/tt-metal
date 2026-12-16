@@ -28,6 +28,7 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
 #include "api/compute/experimental/2_0/tile_move_copy.h"
+#include "tests/tt_metal/tt_metal/test_kernels/compute/compute_api_2_0_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/scratchpad.h"
@@ -37,31 +38,6 @@
 namespace ex = ckernel::experimental;
 
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
-
-// Float32 L1 takes the direct path (the gtest runs it at 32-bit Dest only); the 16-bit formats go through SrcA.
-template <typename In>
-constexpr bool DIRECT = In::descriptor.format == DataFormat::Float32;
-
-template <typename In>
-void copy_init(In in) {
-    if constexpr (DIRECT<In>) {
-        ex::copy_direct_to_dest_init(in);
-    } else {
-        ex::copy_src_to_dest_init(in);
-    }
-}
-
-template <std::uint32_t N, typename In>
-void copy_block(In in, std::uint32_t start_itile) {
-    if constexpr (DIRECT<In>) {
-        // One Dest loan for the whole block; the copies do not borrow.
-        ckernel::experimental::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-        ex::copy_direct_to_dest_block<N, 1>(in, start_itile);
-        ckernel::experimental::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-    } else {
-        ex::copy_src_to_dest_block<N, 1>(in, start_itile);
-    }
-}
 
 // One Dest section of N tiles: in DFB -> copy -> Dest -> pack -> out DFB. L1_ACC: pack it again, accumulating.
 template <std::uint32_t N, typename In, typename Out, bool L1_ACC = false, typename DfbIn, typename DfbOut>
