@@ -5541,12 +5541,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                         ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
                         ttnn.add_(self._tt_audio.value, audio_velocity)
                     else:
-                        for rows, velocity, schedule, held, capacity in (
-                            (lcm_rows[0], video_velocity, scheduler, self._tt_video, caps.video_rows),
-                            (lcm_rows[1], audio_velocity, audio_scheduler, self._tt_audio, caps.audio_rows),
+                        # The step's noise needs no model output: drawn here, video then audio as the step
+                        # draws them, it costs no clip time while the device still computes the forward.
+                        drawn = (
+                            scheduler.lcm_noise(i, lcm_rows[0], sampler_noise),
+                            audio_scheduler.lcm_noise(i, lcm_rows[1], sampler_noise),
+                        )
+                        for rows, velocity, schedule, noise, held, capacity in (
+                            (lcm_rows[0], video_velocity, scheduler, drawn[0], self._tt_video, caps.video_rows),
+                            (lcm_rows[1], audio_velocity, audio_scheduler, drawn[1], self._tt_audio, caps.audio_rows),
                         ):
                             output = local_device_to_torch(velocity).float().reshape(-1, rows.shape[-1])
-                            rows.copy_(schedule.lcm_step(i, rows, output[: rows.shape[0]], sampler_noise))
+                            rows.copy_(schedule.lcm_step(i, rows, output[: rows.shape[0]], sampler_noise, noise))
                             if i + 1 < len(timesteps):
                                 held.update(
                                     self._pad_host_rows(rows, capacity).reshape(1, 1, capacity, -1),

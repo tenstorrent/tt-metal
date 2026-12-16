@@ -182,18 +182,34 @@ class MiniMaxH3Scheduler:
         """
         return float(self.sigmas[i] - self.sigmas[i + 1])
 
+    def lcm_noise(self, i: int, sample: torch.Tensor, generator: torch.Generator) -> torch.Tensor | None:
+        """The unit noise ``lcm_step(i, sample, ...)`` adds back, drawn off ``generator``; None when step ``i``
+        lands on sigma 0 and draws nothing. It needs no model output, so a caller can draw it while the
+        device still computes the forward and hand it to ``lcm_step`` as ``noise``.
+        """
+        if float(self.sigmas[i + 1]) <= 0.0:
+            return None
+        return torch.randn(sample.shape, generator=generator, dtype=sample.dtype)
+
     def lcm_step(
-        self, i: int, sample: torch.Tensor, model_output: torch.Tensor, generator: torch.Generator
+        self,
+        i: int,
+        sample: torch.Tensor,
+        model_output: torch.Tensor,
+        generator: torch.Generator,
+        noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Step ``i`` of the LCM sampler, ComfyUI's ``sample_lcm`` on this flow model: the clean latent
-        ``sample + sigma * model_output``, noised again to ``sigma_next`` with unit noise freshly drawn off
-        ``generator``. A step that lands on sigma 0 returns the clean latent and draws nothing.
+        ``sample + sigma * model_output``, noised again to ``sigma_next`` with unit noise: ``noise`` when the
+        caller drew it ahead with ``lcm_noise``, else freshly drawn off ``generator``. A step that lands on
+        sigma 0 returns the clean latent and draws nothing.
         """
         sigma, sigma_next = float(self.sigmas[i]), float(self.sigmas[i + 1])
         clean = sample + sigma * model_output
         if sigma_next <= 0.0:
             return clean
-        noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
+        if noise is None:
+            noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
         return (1.0 - sigma_next) * clean + sigma_next * noise
 
     @staticmethod
