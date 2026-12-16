@@ -1,13 +1,12 @@
 # Task 1942 box driver: ErosMax (v1t) first + last clips, 10 s 1344x768, every arm from the same start noise.
 # Two processes (a pipeline's task is a load-time property, run1942.sh starts one per PROC):
 #   plain (task t2va, pictures as image/last_image, no voice):
-#     p83  8 small + 3 full, LCM: the plain cell serving sends today (h3.py TWO_PASS_ENV, f302's 15.2 s)
+#     p83  8 small + 3 full, LCM: serving's two-pass recipe (h3.py TWO_PASS_ENV)
 #     p32  3 small + 2 full, LCM: the plain twin on the split recipe (h3.py split_recipe 3+2)
 #   voice (task ref2va, first + last pictures as anchored references plus the voice clip):
 #     v1   one pass, 8 full forwards, Euler (what a voice job runs today: lcm_job is off for ref2v)
 #     vs   3 small + 2 full, LCM, the split keys exactly as h3.py sends them with SPLIT_VOICE on; the load carries
 #          MINIMAX_H3_WARMUP_SPLIT_VOICE with the same keys and the driver calls warm_split_voice() as serving does
-#     vs2  2 small + 2 full (the 2+2 split), when asked for
 # Order: arm blocks (an arm's step schedule needs its own AdaLN rows: 117+ rows over all arms is over 128), each
 # block seed 42, 43, 44; an arm's first clip of the process is not timed. A saved clip is skipped by a resend.
 # T1942_PLAN (the timing job): one block per arm, a clip per letter, seeds 42 upward, so that a timed clip pays the
@@ -16,14 +15,12 @@
 #   a  first and last pictures and a voice this process has not seen
 #   b  new pictures, the job's voice again from a new file with the same bytes (how serving stores the voice a
 #      stream repeats on every clip)
-#   r  the inputs of the clip before again
 import hashlib
 import json
 import os
 import shutil
 import signal
 import socket
-import subprocess
 import time
 import traceback
 from glob import glob
@@ -69,12 +66,10 @@ ARMS = {
     "p32": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
     "v1": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
-    "vs2": (3, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "2"}),
 }
 # vs8: the keys of vs in a process whose voice encoder was built with its time split (MINIMAX_H3_AUDIO_T_SHARD=1, a
 # load-time key, so run1942.sh gives the arm a process of its own; vs runs with the key at 0, as serving pins it).
 ARMS["vs8"] = ARMS["vs"]
-QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
 KEEP = (
     "low-res first stage",
@@ -254,31 +249,15 @@ def _stored_again(i):
     return decode_reference_audio(str(copy))
 
 
-def _quiet(*args):
-    if QSH:
-        subprocess.run(["bash", QSH, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-
 def _timing(pipeline, prompt, picture, voice):
-    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own.
-    Out of time with two timed new-input clips of the arm saved: the arm ends there (a `cut` row, repetitions cut)."""
-    gated = False
+    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own."""
     for arm in ARMS_ON:
-        pictures, wave, timed_a = (picture, picture), voice, 0
+        pictures, wave = (picture, picture), voice
         for i, letter in enumerate(PLAN):
             if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if not i else 25)):
-                left = round(DEADLINE - time.time(), 1)
-                if timed_a >= 2 and not (ROOT / "stop").exists():
-                    _append({"kind": "cut", "before": f"{arm}-{i}{letter}", "left_s": left, "timed_a": timed_a})
-                    break
-                _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": left})
+                _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": round(DEADLINE - time.time(), 1)})
                 (ROOT / "stopped").touch()
                 return False
-            if letter != "w" and not gated:
-                _quiet("gate")
-                gated = True
-            if letter != "w":
-                _quiet("mark", "start")
             heard = {}
             if letter in "ab":
                 pictures, new_wave = _new_inputs(picture, voice, i)
@@ -286,9 +265,6 @@ def _timing(pipeline, prompt, picture, voice):
                 wave = new_wave if letter == "a" else voice and _stored_again(i)
                 heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
             _, result, row = _clip(pipeline, prompt, pictures, wave, arm, 42 + i, letter != "w")
-            if letter != "w":
-                _quiet("mark", "end")
-            timed_a += letter == "a"
             heard |= {"voice_sha": _sha(wave[0])} if wave else {}
             _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, 42 + i)})
     return True
@@ -308,9 +284,8 @@ def _run(mesh_device):
     )
     if PROC == "plain":
         pipeline._prepare_transformer()
-    else:  # as tt-project/t1905/drive1905.py: no audio trace without the tree's own warm-up, serving's 2048-row ladder
-        pipeline._warming_audio_trace, pipeline.trace_audio = pipeline.trace_audio, False
-        _serve_ladder(pipeline)
+    # every process: serving's ladder and the preset's sound trace, so an arm's seconds compare with its twin's
+    ladder = _serve_ladder(pipeline)
     load_s = round(time.perf_counter() - t0, 1)
     shard = bool(getattr(pipeline, "audio_t_shard", False))
     if PROC == "voice":  # the arm's name says how the voice encoder is built: never time the other form under it
@@ -345,7 +320,8 @@ def _run(mesh_device):
             "box": socket.gethostname().split(".")[0],
             "audio_t_shard_key": os.environ.get("MINIMAX_H3_AUDIO_T_SHARD"),
             "audio_t_shard": shard,
-            "quiet": bool(QSH),
+            "ladder": ladder,
+            "trace_audio": bool(pipeline.trace_audio),
             "load_s": load_s,
             "warm_split_voice_s": warm_s,
             "warm_lines": warm_lines,

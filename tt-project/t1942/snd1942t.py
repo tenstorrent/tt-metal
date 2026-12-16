@@ -1,13 +1,13 @@
 # Task 1942 sound check of the voice encoder's time split, on (vs8) against off (vs), same seed and voice, on the clips of
-# the timing job (message id 6481).
+# the timing job.
 #   snd1942t.py prep <job folder with voice/ and voice8/> <rows dir> <voice wav>
 #   (then: rows1886.py ecapa <rows dir> <ecapa model dir>)   snd1942t.py table <rows dir> [plan letters]
 # The measures are task 1905's, unchanged (rows1886 functions through rows1942.prep): level, peak, clipped samples, noise
 # floor, speech share, and the ECAPA cosine of each clip against the sent voice (loud span / whole track). A second pair
-# per seed sets the on arm's track against the off arm's. A low cosine against the voice on both arms is task 1946's open
-# bug, not a miss of the split; a drop from off to on is.
-# Holds (stated before the rows were read): mean span cosine of the on arm not more than 0.05 under the off arm's, no more
-# clipped samples, level within 1 dB, noise floor within 3 dB.
+# per seed sets the on arm's track against the off arm's.
+# Holds: each arm's mean span cosine against the sent voice at or over rows1886's keep line (a clip that does not follow
+# the voice cannot show the split keeps it), the on arm's not more than 0.05 under the off arm's, no more clipped
+# samples, level within 1 dB, noise floor within 3 dB.
 import importlib.util
 import json
 import os
@@ -70,17 +70,24 @@ def table(rows, plan="w,w,a,a,a,b"):
         worst["clipped"] = max(worst["clipped"], a["clipped_samples"] - b["clipped_samples"])
     mean = {k: (sum(v) / len(v) if v else None) for k, v in m.items()}
     drop = None if None in mean.values() else mean["vs"] - mean["vs8"]
+    keep = r42.r86.PASS
     holds = (
-        drop is not None and drop <= 0.05 and worst["clipped"] <= 0 and worst["level"] <= 1.0 and worst["noise"] <= 3.0
+        drop is not None
+        and min(mean.values()) >= keep
+        and drop <= 0.05
+        and worst["clipped"] <= 0
+        and worst["level"] <= 1.0
+        and worst["noise"] <= 3.0
     )
     line = (
-        "sound check, encoder split on against off, %d seeds: mean span cosine against the voice off %s, on %s (drop %s; 0.68 keeps "
-        "the voice, task 1946's bug when both are low); largest level gap %.1f dB, noise floor gap %.1f dB, clipped samples added %d: %s"
+        "sound check, encoder split on against off, %d seeds: mean span cosine against the voice off %s, on %s (drop %s; %.2f keeps "
+        "the voice); largest level gap %.1f dB, noise floor gap %.1f dB, clipped samples added %d: %s"
         % (
             len(seeds),
             f(mean["vs"]),
             f(mean["vs8"]),
             f(drop),
+            keep,
             worst["level"],
             worst["noise"],
             worst["clipped"],

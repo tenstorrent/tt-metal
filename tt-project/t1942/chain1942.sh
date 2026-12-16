@@ -13,9 +13,6 @@ CHAIN_STATE=$Q/$NAME.state; CHAIN_LOG=$Q/chain.log; CHAIN_SSH=
 CHAIN_BOX=blx04; CHAIN_TASK=1942
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 R=0; trap 'echo $R > "$M"' EXIT
-# T1942_HEAD_START=<s>: wait this long before the first job, so that another FastH3 task that waited for the box too
-# (task 1946, which goes first: coordinator update 22:17 PST 12-15) has its job in the broker before this one asks
-sleep "${T1942_HEAD_START:-0}"
 for step in "$@"; do
   IFS=: read -r L PARMS VARMS TRIES VF MODE <<< "$step"
   ok=6
