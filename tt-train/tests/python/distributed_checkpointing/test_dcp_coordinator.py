@@ -64,6 +64,7 @@ from ttml.distributed_checkpointing._index import (
     read_header_json,
     read_index,
     write_header,
+    write_index,
 )
 from ttml.distributed_checkpointing._layouts import Identity, Pad
 from ttml.distributed_checkpointing._planner import TensorInfo, create_save_plan
@@ -1197,6 +1198,19 @@ def test_rank_0_alone_warns_of_another_group_size(tmp_path, monkeypatch):
         4, lambda group, fake: body(group, fake, dataloader=Loader() if group.rank == 2 else None, strict=False)
     )
     assert errors == {} and calls == [(1, 4, {"rng": True, "dataloader": True})], (errors, calls)
+
+
+def test_a_group_of_the_saving_size_skips_the_size_check_and_its_exchange(tmp_path, monkeypatch):
+    """Four ranks load a checkpoint four ranks saved: with nothing to warn of, no rank runs the size check, so the load
+    makes no exchange for it."""
+    ckpt, path, _, _, _, body = _four_rank_load(tmp_path, monkeypatch)
+    write_index(path, dataclasses.replace(ckpt.index, world={"group_size": 4}))
+    phases = []
+    phase = Group.phase
+    monkeypatch.setattr(Group, "phase", lambda self, name, *args, **kw: phases.append(name) or phase(self, name, *args, **kw))
+    _, errors = _run_ranks(4, body)
+    assert errors == {} and "reading the index and the train state" in phases, (errors, phases)
+    assert "checking the size of the saving group" not in phases
 
 
 def test_the_group_size_warning_raised_as_an_error_stops_every_rank(tmp_path, monkeypatch):

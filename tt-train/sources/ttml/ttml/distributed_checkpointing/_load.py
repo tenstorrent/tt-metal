@@ -665,14 +665,17 @@ def load(
                 f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}{hint}"
             )
 
+        saved_size = int(index.world["group_size"])
+
         def warn_group_size() -> None:
             if group.is_coordinator:
-                saved_size = int(index.world["group_size"])
                 warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
 
-        # By rank 0 alone, so once per load, and after every check, so a refused load does not warn first. In a phase:
-        # a warning raised as an error (python -W error) then stops every rank instead of leaving the others waiting.
-        group.phase("checking the size of the saving group", warn_group_size)
+        # Only when the sizes differ, which every rank reads alike from the index they agreed on. By rank 0 alone, so
+        # once per load, and after every check, so a refused load does not warn first. In a phase: a warning raised as
+        # an error (python -W error) then stops every rank instead of leaving the others waiting.
+        if saved_size != group.size:
+            group.phase("checking the size of the saving group", warn_group_size)
         stats: dict[str, float] = {"plan_s": time.perf_counter() - t0}
 
         t1 = time.perf_counter()
