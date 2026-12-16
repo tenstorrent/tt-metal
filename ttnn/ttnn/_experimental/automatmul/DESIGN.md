@@ -7690,7 +7690,29 @@ Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DR
   once per process and reset_caches() does not re-read it: documented, not changed, since it lives in cost2d.cpp,
   the prv agent's file). SUPPORT_MATRIX: "Not yet a drop-in" rewritten, the stale paragraphs and rows, Validation
   marked as predating the tree. The automatmul_matmul binding docstring (bias, trace, plan cache).
-- **Device results:** pending (job plan sent to the coordinator).
+- **Device results (exabox 285769, qb2-120-p03t06 die 0, tree bb9782cb450, 2026-12-16; reset first, completed, host
+  reset on exit).**
+  - Suite, one pytest process per file, all green: use 11 passed; io 594 passed, 1 skipped; raw 130 passed, 1 skipped;
+    act 127; act_fast 242; epi 118; guard 5; 1d 82; l1room 11; l1s 81 passed, 2 skipped; mlp 17; int_combos 18;
+    test_automatmul 177 passed, 2 skipped; ccl 49 (one process, 1 x 4 mesh). glxmesh not run (Galaxy only).
+  - First-call cost (firstcall.py; the base is cd20e9280f3, 0a122751070's code; same die, same process order; per
+    call the first call's wall time, device synchronized; "warm" = a second process on the same JIT cache):
+    - A new M inside an already planned tile bucket (M 100 / 110 / 120 after M 128): base 16-23 ms per call (a plan:
+      w.plan alone 17-29 ms for BANDS at those Ms), USE 0.75-1.2 ms (no plan; one 0.27 ms table write and the program build
+      from the JIT cache). Over the three weights x three Ms: base 175 ms, USE 9.5 ms.
+    - Decode M 1 / 4 / 8 / 16 (four signatures before, one class now): warm process, base 29 / 64 / 29 ms per weight,
+      USE 11 / 21 / 11 ms. Bucket M 1000-1024: base 12-29 ms, USE 9-14 ms (warm).
+    - New Mt (32 / 128 / 512 / 2048): unchanged, as it must be (warm 50-69 ms for four signatures; plan 35-51 ms of
+      it, tables 3.8-4.2 ms for 14-15 writes, 0.27 ms each). With a cold JIT cache every new kernel variant compiles:
+      ~280-390 ms per first call, the same in both trees; that is the dominant first-call cost, and warmup() or a
+      warm disk cache is its only cure.
+    - In the test (`test_use_plan_cache_tiles`, BANDS 1024 x 1024): M 33 12.7 ms (plan 5.6, 3 table writes 0.8), M 64 /
+      40 then 1.2 ms (no plan, 1 table write 0.27 ms).
+  - The store across the suite (1668 tests, the plugin reads it after each test; a fresh device per test): matmul
+    tests hold 16 KB per core and use at most 1.4 KB (test_use_plan_cache_tiles); collective tests hold 32 KB (their
+    reserve) and use at most 7.4 KB (ccl matmul_reduce_scatter_multichunk); 0 growth chunks, 0 N13 refusals, 0 full.
+    With the earlier multi-shape measurements (§2.16 store sizing: 6-10 KB for a process with several large shapes),
+    16 KB holds a model's tables without growth.
 
 ## 3. Rejected or removed: do not retry
 

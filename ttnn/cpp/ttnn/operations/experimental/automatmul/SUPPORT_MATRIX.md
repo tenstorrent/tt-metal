@@ -101,6 +101,11 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 * **Not on record for the current tree.** The last full single-die and Galaxy suites below are NAT round 4 (trees
   771ebed044b / 08f9b1c4185 / 9fe0a5f2a3d). The tree has since changed the call path (NPY: C++ only; P7 / P8 planner;
   INT4: ILNOC1 and IN0_PFWAIT on by default; DBK rounds 13-19; USE, DESIGN §2.40). The USE runs are listed first.
+* USE QB2 single-die suite, one pytest process per file, reset first; test_automatmul_ccl in one process on the 1 x 4
+  mesh (exabox 285769, qb2-120-p03t06, tree bb9782cb450 = tcheda/automatmul 0a122751070 + USE): use 11 passed; io 594
+  passed, 1 skipped; raw 130 passed, 1 skipped; act 127 passed; act_fast 242 passed; epi 118 passed; guard 5 passed;
+  1d 82 passed; l1room 11 passed; l1s 81 passed, 2 skipped; mlp 17 passed; int_combos 18 passed; test_automatmul 177
+  passed, 2 skipped; ccl 49 passed. No Galaxy run of this tree.
 
 * Round 4 QB2 single-die suite, one pytest process per file, reset first; test_automatmul_ccl one process per case (qb2-120-p06t01, tree 771ebed044b): test_automatmul 170 passed, 2 skipped; 1d 82 passed; act 127 passed; act_fast 242 passed; epi 118 passed; guard 22 passed; io 589 passed, 1 skipped; l1room 11 passed; l1s 81 passed, 2 skipped; mlp 17 passed; raw 114 passed, 1 skipped; ccl 49 / 49 cases passed, one process each
 * Round 4 Galaxy: the sub-device tests on the NAT-17 price (bh-glx-110-a08u02, tree 1b081c938ad): io_sub_device 22 passed, 564 deselected
