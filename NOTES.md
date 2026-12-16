@@ -21,3 +21,9 @@
 ## 11:33 PST status
 - st5 landed 43af2ee2c2d5. tx5: device check passed 11:19 PST (unset==on byte-identical, 0 misses; 6.171/6.158/7.055 s), ttp checks pass on land branch ttp/t1991-land-tx5 (head b8e76868a126, worktrees/t1991-land). Waiting for tx5 CPU rescore line in runs/7999/progress.md, else push at 11:49 PST noting CPU rescore open. Probe: tt-project/t1991/wait-tx5.sh.
 - Next on wake: if CPU line under bar -> do not land, hand back; else `ttp push --detach` in worktrees/t1991-land, note landed, then j2 (fl10p4, st6, c4) and j3 (fl15, c5) when blx04 frees (rows out/j2, out/j3), land each alone, note to sulphur (landed cells only), ROWS note, box-hours, ledger entry for data/t1991, result.json with message.
+
+## 11:55 PST status
+- tx5 push started 11:52 PST from worktrees/t1991-land (head b8e76868a126): marker state/pushes/t1991-20261216-195249-2589416.json; probe `ttp push --result <marker>`. No tx5 CPU line by 11:49 PST; tx5 not within 0.002 of a bar: pushed, CPU rescore open.
+- j2 PASSED (job 150, data/t1991/out/j2): fl10p4 11.037 / 10.901 / 11.345 s unset / =1 / =0, byte-identical yes, 0 misses; st6 7.971 / 7.961 / 8.861 s, byte-identical yes, 0 misses; aiclk 1350, load1 38-45. fl10p4 has a background/motion line within 0.002 of bar (CPU rescore decides: wait up to 15 min for that line, else push and say open); st6 motion near bar.
+- j3 (fl15, c5) still waiting for blx04 (try 45 at 11:52 PST).
+- Next on wake: after tx5 push result: `ttp note "landed: <sha> tx5 <time PST>"`; then new land branch from origin/ltx-rt in worktrees/t1991-land: cherry-pick 5313db927fb9 (fl10p4) -> ttp checks -> push; then 393ca9623532 (st6), then 8cd2ea22cf38 (fl15 after j3). Then sulphur note (landed cells only), ROWS note, box-hours add blx04 t1991, ledger entry for data/t1991, result.json message.
