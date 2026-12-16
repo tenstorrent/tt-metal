@@ -33,3 +33,30 @@ it is reported with its bar and ratio and does not turn the arm's lines to misse
 or a look miss on any seed, is a miss whatever the other lines say.
 Each miss is reported with its bar and its ratio. Luma lines are read on raw clips; the serving host corrects them for users.
 This task gives rows and pairs only: no verdict here lands anything.
+
+## State (append only)
+
+- 11:52 PST 12-16: the rule above is commit 4acc745f0d97 (the header's 11:54 is a typing slip; the commit time stands). No job
+  had been sent and no clip existed.
+- 11:55 PST: order 6745 (owner's agent): run as planned, behind the landings; every Sol arm carries the still-background flicker
+  row (arm against as served, same noise, per seed, grey levels a frame; /home/smarton/fasth3/private/background-stability/TOOL)
+  in the same table line as its seconds, with its difference video under the colour video. A Sol arm without it is no candidate.
+  Other arms get the row where it costs no device time. Nothing lands.
+- 12:10 PST: settled from code and records (tree /home/smarton/fasth3/data/t1971/tree-02551066d492, ltx-rt 02551066d492):
+  - Sol (arm sol3): per request H3_SOL_ATTN=1 + H3_SOL_DENSE_STEPS=0 (policy.py:382-401; preset 10eros-max tau 1.13). The small
+    pass always runs dense; the full stage counts its steps from 0, so all 3 full forwards run sparse. A change of schedule
+    releases the denoise traces: the block's first clip recompiles and is untimed. Card (10Eros-Max, v1.0): 'LCM/simple, 8-12
+    steps with 10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2': 13% SLA = tau 1.13; start 0.2 of 11
+    forwards = 2 dense forwards, both in the small pass. So the arm is the card's recipe.
+  - to_qkv lofi (arms qkv, sol3qkv): load-time (MINIMAX_H3_QKV_MM_FIDELITY, transformer_block_minimax_h3.py:172): a second
+    model load in the same job. Served value hifi2: /home/sulphur/ltx-server/ltx_server/h3.py:250 BASE_MATMUL_ENV (read only).
+  - bf8 linears: no switch in the tree (only the constructor argument ff1_output_dtype; layers/linear.py has no fidelity entry
+    for a quantized dtype; the weight cache is bf16). Cell bf8 unrunnable. Needs: an env switch to ff1_output_dtype, a dtype
+    per Linear parameter with its fidelity entry, a bf8 weight cache of v1t, then a same-noise job.
+  - smaller first pass (0.3 MP at 1.83x = 736x416, latent 46x26): MINIMAX_H3_LOWRES_SCALE is one fraction for both axes
+    (pipeline 4779-4817) and 46/84 != 26/48: no value reaches it. Cell small03 unrunnable. Needs: a per-axis low-res size with
+    the pictures' low-res rows and a denoise shape for it. The learned upscaler itself takes any low size.
+- Plan: j1 (one load, hifi2): srv x2 rounds, sol3 x2 rounds, srv2 seconds only. j2 (two loads in one job): srv | qkv, sol3qkv
+  (sol3qkv dropped if j1 rules Sol out on the background). j3 only if useful.
+- Kit copied from tt-project/t1994 (names changed only); next: edit drive1998.py / run1998.sh for these arms, stage in
+  /home/smarton/fasth3/data/t1998/job, plan + collect check, scale note, chain c1 j1.
