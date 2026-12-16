@@ -47,6 +47,7 @@ ELEMENTS_PER_FACE = FACE_DIM * FACE_DIM
 NEG_INF_WORD = 0xFF800000
 FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.UInt32)
 CORE_ID_SHIFT = 11
+NEG_ZERO_BF16 = 0x8000
 
 
 def _chunking(mode, k, num_chunks):
@@ -85,11 +86,14 @@ def _as_fp32(word):
 
 def _values_hi16(n, seed, stimulus):
     """
-    n bf16 bit patterns, as ints. None is +-0, NaN or Inf.
+    n bf16 bit patterns, as ints. None is NaN or Inf; only "zeros" has +-0.
 
     "signed":     distinct, half of them negative, so the sort order is the value order.
     "duplicates": eight distinct values of both signs, repeated, so almost every
                   compare is decided by the index half of the word.
+    "zeros":      "signed" with half of the values replaced by +0 or -0. A zero value
+                  makes the fused word an fp32 denormal (0x0000xxxx), so these words
+                  are ordered by their index bits alone, which must survive.
     """
     gen = torch.Generator().manual_seed(seed)
     if stimulus == "signed":
@@ -102,6 +106,13 @@ def _values_hi16(n, seed, stimulus):
             [0x3F80, 0x4000, 0x4040, 0x4120, 0xBF80, 0xC000, 0xC040, 0xC120]
         )
         return palette[torch.randint(0, len(palette), (n,), generator=gen)].tolist()
+    if stimulus == "zeros":
+        values = torch.tensor(_values_hi16(n, seed, "signed"))
+        zero_at = torch.randperm(n, generator=gen)[: n // 2]
+        values[zero_at] = torch.tensor([0x0000, NEG_ZERO_BF16])[
+            torch.randint(0, 2, (len(zero_at),), generator=gen)
+        ]
+        return values.tolist()
     raise ValueError(f"unknown stimulus {stimulus}")
 
 
@@ -160,8 +171,10 @@ def _variant_kwargs(
         dest_acc=DestAccumulation.Yes,  # 32-bit fused value|index words in Dest.
         unpack_to_dest=False,
     )
+    # The bf16 copy into Dest turns -0 into +0 before anything is stamped or sorted,
+    # so a -0 input becomes the positive denormal word 0x0000xxxx.
     words = [
-        (h << 16) | (core_id << CORE_ID_SHIFT) | position
+        ((0 if h == NEG_ZERO_BF16 else h) << 16) | (core_id << CORE_ID_SHIFT) | position
         for position, h in enumerate(hi16)
     ]
     return config_kwargs, words, chunk_k
@@ -227,7 +240,7 @@ def _run(
 @parametrize(
     K=[512, 1024],
     first_ascending=[True, False],
-    stimulus=["signed", "duplicates"],
+    stimulus=["signed", "duplicates", "zeros"],
 )
 def test_topk_xl_halves_local_sort(K, first_ascending, stimulus):
     """`_topk_xl_local_sort_ool_<K>` on two tiles, one per direction."""
@@ -244,7 +257,7 @@ def test_topk_xl_halves_local_sort(K, first_ascending, stimulus):
 @parametrize(
     first_ascending=[True, False],
     ascending=[True, False],
-    stimulus=["signed", "duplicates"],
+    stimulus=["signed", "duplicates", "zeros"],
     core_id=lambda stimulus: [0, 31] if stimulus == "signed" else [7],
 )
 def test_topk_xl_combine_halves(first_ascending, ascending, stimulus, core_id):
@@ -263,7 +276,7 @@ def test_topk_xl_combine_halves(first_ascending, ascending, stimulus, core_id):
     half_first_ascending=[True, False],
     ascending=[True, False],
     stimulus=lambda first_ascending, half_first_ascending, ascending: (
-        ["signed", "duplicates"]
+        ["signed", "duplicates", "zeros"]
         if first_ascending and half_first_ascending and ascending
         else ["signed"]
     ),

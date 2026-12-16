@@ -45,7 +45,9 @@ constexpr std::uint32_t CHUNK_K    = MODE_HALVES ? 1024 : MODE_QUARTERS ? 512 : 
 constexpr std::uint32_t NUM_CHUNKS = MODE_HALVES ? 2 : MODE_QUARTERS ? 4 : TOPK_XL_HALVES_NUM_CHUNKS;
 static_assert(CHUNK_K == 512 || CHUNK_K == 1024, "a chunk is one 512 or 1024 local sort");
 static_assert(!MODE_LOCAL_SORT || (NUM_CHUNKS >= 1 && NUM_CHUNKS <= 8), "fp32 SyncFull Dest holds 8 tiles");
-static_assert((TOPK_XL_HALVES_CORE_ID << 11) + NUM_CHUNKS * CHUNK_K <= (1u << 16), "the stamp must fit the u16 index");
+// The stamp is OR-packed: a position must stay below bit 11, or it spills into the core id field [15:11].
+static_assert(TOPK_XL_HALVES_CORE_ID < 32, "the core id field is 5 bits, [15:11]");
+static_assert(NUM_CHUNKS * CHUNK_K <= (1u << 11), "positions must fit bits [10:0] below the core id");
 
 // Dest tile of chunk c, and of the packed result.
 constexpr std::uint32_t FIRST_CHUNK_TILE = MODE_HALVES ? 2 : MODE_QUARTERS ? 4 : 0;
@@ -98,10 +100,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t c = 0; c < NUM_CHUNKS; c++)
                 {
-                    TT_SETADCXX(p_setadc::UNP_A, CHUNK_K - 1, 0x0);
+                    TT_SETADCXX(p_setadc::UNP_A, CHUNK_K - 1 /* x_end2 */, 0x0 /* x_start */);
                     ckernel::_llk_unpack_topk_xl_copy_(L1_ADDRESS(buffer_A[c]), src_format, dst_format, CHUNK_K);
                 }
-                TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+                TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1 /* x_end2 */, 0x0 /* x_start */);
                 for (std::uint32_t i = 0; i < NUM_DUMMY_VALIDS; i++)
                 {
                     _llk_unpack_set_srcb_dummy_valid_();
@@ -155,13 +157,14 @@ __attribute__((noinline)) void half_prep(const std::uint32_t tile)
 
 __attribute__((noinline)) void combine_halves()
 {
-    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_topk_xl_combine_halves_, 0, VectorMode::RC_custom, 0u, TOPK_XL_HALVES_ASCENDING);
+    _llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::_topk_xl_combine_halves_, 0 /* dst_index */, VectorMode::RC_custom, 0u /* dst_out */, TOPK_XL_HALVES_ASCENDING);
 }
 
 template <std::uint32_t in_tile, std::uint32_t out_tile>
 __attribute__((noinline)) void combine_quarters(const bool ascending)
 {
-    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_topk_xl_combine_quarters_<in_tile, out_tile>, 0, VectorMode::RC_custom, ascending);
+    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_topk_xl_combine_quarters_<in_tile, out_tile>, 0 /* dst_index */, VectorMode::RC_custom, ascending);
 }
 
 __attribute__((noinline)) void topk_xl_halves_flow(const std::uint32_t math_format)
