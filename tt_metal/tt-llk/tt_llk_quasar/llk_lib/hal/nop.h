@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_ops.h"
-#include "unpack.h"
+#include "unpack/types.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
 

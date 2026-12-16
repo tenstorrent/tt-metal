@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "../unpack.h"
+#include "../unpack/types.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "../utils/validate.h"
@@ -18,8 +18,9 @@
  *
  * Encodes and issues SET_{SRC,DST}_TILE_FACE_ROW_IDX and INC_{SRC,DST}_TILE_FACE_ROW_IDX.
  *
- * All operations accept either @ref Target or @ref hal::unpack::Engine directly as the `TargetEng`
- * template parameter so templated unpacker code needs no explicit conversion.
+ * All operations accept @ref Target, @ref hal::unpack::Engine, or @ref hal::unpack::Destination
+ * directly as the `TargetEng` template parameter so templated unpacker code needs no explicit
+ * conversion (`hal::unpack::Destination::Dest` routes to `Target::Unpacker0`, never `Packer0`).
  *
  * Hardware counter widths and encoding constraints:
  * - @ref Field::Tile: 18-bit unsigned wrapping counter (`0..TILE_IDX_MAX`).
@@ -115,11 +116,16 @@ constexpr std::uint32_t target_bits()
         static_assert(hal::unpack::detail::is_valid(TargetEng), "Unpack Engine must be Unpacker0, Unpacker1, or Unpacker2");
         return hal::to_underlying(TargetEng);
     }
+    else if constexpr (std::is_same_v<T, hal::unpack::Destination>)
+    {
+        static_assert(hal::unpack::detail::is_valid(TargetEng), "Unpack Destination must be SrcA, SrcB, SrcS, or Dest");
+        return hal::to_underlying(hal::unpack::engine_of(TargetEng));
+    }
     else
     {
         static_assert(
-            std::is_same_v<T, Target> || std::is_same_v<T, hal::unpack::Engine>,
-            "TDMA counter target must be hal::tdma::counters::Target or hal::unpack::Engine");
+            std::is_same_v<T, Target> || std::is_same_v<T, hal::unpack::Engine> || std::is_same_v<T, hal::unpack::Destination>,
+            "TDMA counter target must be hal::tdma::counters::Target, hal::unpack::Engine, or hal::unpack::Destination");
         return 0u;
     }
 }
