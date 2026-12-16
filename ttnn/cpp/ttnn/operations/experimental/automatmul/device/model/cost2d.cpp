@@ -798,6 +798,19 @@ bool resp_enabled() {
     }
     return on;
 }
+// PRVB2 (DESIGN §2.45): an L1-sharded output's writes on their routes. Debug hook 2D_OWL1 (_debug.py): "1" prices the
+// output phase by out_l1_link_cycles (the busiest write link / ejection port from the first packed subblock, as a DRAM
+// output's out_write_cycles) beside the writer table; default off until its pick moves are measured. Read once per
+// debug::set generation, per thread.
+bool owl1_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_OWL1", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 // PRV-3 (DESIGN §2.45): Q_RD per request path. Debug hook 2D_QPATH (_debug.py): "1" derives Q per request path instead
 // of the lumped Q_RD 48; default off until its pick moves are measured (§2.45). Read once per debug::set generation,
 // per thread.
@@ -1307,6 +1320,14 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // ISR-7 (DESIGN §2.25): a DRAM output with a known core geometry is priced on its routes: per subblock the write
     // issue (C_WPG per page) + the idle round trip (RTT_W_DRAM_CYC; none with the in-place weight's flush-only writer,
     // out_perm), and the output phase = the busiest door / link (out_write_cycles) from the first packed subblock
+    // PRVB2 (DESIGN §2.45): an L1-sharded output with a known shard geometry: the writes' busiest link / ejection port
+    // paces the output phase (the writer table keeps the per-subblock issue). The bounds (LbGrid) leave it out: smaller,
+    // so they stay bounds
+    if (!dout && nob == 1 && io.out_sg && !cfg.out_px.empty() && owl1_enabled()) {
+        p.odc = out_l1_link_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                   cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, io.out_sg,
+                                   2048.0 * b.osc);
+    }
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
@@ -4456,6 +4477,102 @@ int64_t out_write_pages(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
     return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).pages;
+}
+
+// PRVB2 (DESIGN §2.45): every output page (row m, computed column c) goes from its writer (program_2d's core of block
+// (by, bx): untransposed (phys_x[bx], by + 2), on NoC0 in row 0 and column 0, else NoC1; transposed (phys_x[by], bx + 2),
+// NoC1) to its shard core: output column o = c, or with the in-place weight's permutation (c mod perm) x 8 + c / perm
+// (AMM_OUT_PERM_WB), shard (m / mh, o / nw) on its core of the shard grid (out_sg_pack), physical (phys_x[cx], cy + 2).
+// Routes in dimension order on the torus (NoC0 +x then +y, NoC1 -y then -x); a page is noc::wr_flits(page_bytes) flits
+// on every link it crosses and into its core's ejection port (one flit a cycle each, noc::LINK_B). Pages are counted per
+// (writer, shard core) pair and routed once. No constant: the max over links and ports of the flits.
+double out_l1_link_cycles(uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out,
+                          uint32_t perm, const std::vector<int>& phys_x, uint64_t out_sg, double page_bytes) {
+    const uint32_t mh = uint32_t(out_sg & 0xffff), nw = uint32_t((out_sg >> 16) & 0xffff),
+                   gw = uint32_t((out_sg >> 32) & 0xff);
+    const bool cm = ((out_sg >> 40) & 1) != 0;
+    if (!mh || !nw || !gw || !pcm || !pcn || phys_x.empty()) {
+        return 0.0;
+    }
+    struct K {
+        uint64_t a, b, c;
+        bool operator==(const K&) const = default;
+    };
+    struct H {
+        size_t operator()(const K& x) const noexcept {
+            return size_t(OwHash::mix(x.a ^ OwHash::mix(x.b ^ OwHash::mix(x.c))));
+        }
+    };
+    thread_local std::unordered_map<K, double, H> cache;
+    const K key{uint64_t(Mt) | uint64_t(Nt) << 16 | uint64_t(pcm) << 32 | uint64_t(pcn) << 48,
+                uint64_t(nt0) | uint64_t(Nt_out) << 16 | uint64_t(perm) << 32 |
+                    (uint64_t(geometry_id(phys_x)) << 1 | uint64_t(tr)) << 48,
+                out_sg ^ (uint64_t(page_bytes) << 42)};
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    constexpr int GX = noc::GX, GY = noc::GY;
+    const int64_t fl = int64_t(noc::wr_flits(page_bytes));
+    const uint32_t ncb = (Nt_out + nw - 1) / nw;
+    const size_t npx = phys_x.size();
+    std::vector<int64_t> lk(size_t(4 * GX * GY), 0), ej(size_t(2 * GX * GY), 0);
+    const uint32_t nbx = uint32_t(cdiv(Nt, pcn)), nby = uint32_t(cdiv(Mt, pcm));
+    std::map<std::pair<int, int>, int64_t> pages;  // one writer's pages per shard core (physical)
+    bool ok = true;
+    for (uint32_t by = 0; by < nby && ok; ++by) {
+        for (uint32_t bx = 0; bx < nbx && ok; ++bx) {
+            const size_t wx = tr ? by : bx;
+            if (wx >= npx) {
+                ok = false;
+                break;
+            }
+            pages.clear();
+            const uint32_t m0 = by * pcm, m1 = std::min(Mt, m0 + pcm);
+            const uint32_t c0 = nt0 + bx * pcn, c1 = nt0 + std::min(Nt, (bx + 1) * pcn);
+            for (uint32_t c = c0; c < c1 && ok; ++c) {
+                const uint32_t o = perm ? (c % perm) * 8 + c / perm : c;
+                const uint32_t cb = o / nw;
+                for (uint32_t rb = m0 / mh; rb * mh < m1; ++rb) {
+                    const int64_t n = int64_t(std::min(m1, (rb + 1) * mh)) - int64_t(std::max(m0, rb * mh));
+                    const uint32_t sidx = rb * ncb + cb;
+                    const uint32_t cx = cm ? rb : sidx % gw, cy = cm ? cb : sidx / gw;
+                    if (cx >= npx || int(cy) + 2 >= GY) {
+                        ok = false;
+                        break;
+                    }
+                    pages[{phys_x[cx], int(cy) + 2}] += n;
+                }
+            }
+            const int sx = phys_x[wx], sy = int(tr ? bx : by) + 2;
+            const int nc = tr ? 1 : ((bx == 0 || by == 0) ? 0 : 1);
+            for (const auto& [d, n] : pages) {
+                const int64_t w = n * fl;
+                int X = sx, Y = sy;
+                if (nc == 0) {
+                    for (; X != d.first; X = (X + 1) % GX) {
+                        lk[size_t((0 * GY + Y) * GX + X)] += w;
+                    }
+                    for (; Y != d.second; Y = (Y + 1) % GY) {
+                        lk[size_t((1 * GY + Y) * GX + X)] += w;
+                    }
+                } else {
+                    for (; Y != d.second; Y = (Y - 1 + GY) % GY) {
+                        lk[size_t((3 * GY + Y) * GX + X)] += w;
+                    }
+                    for (; X != d.first; X = (X - 1 + GX) % GX) {
+                        lk[size_t((2 * GY + Y) * GX + X)] += w;
+                    }
+                }
+                ej[size_t((nc * GY + d.second) * GX + d.first)] += w;
+            }
+        }
+    }
+    double cyc = 0.0;
+    if (ok) {
+        const int64_t m = std::max(*std::max_element(lk.begin(), lk.end()), *std::max_element(ej.begin(), ej.end()));
+        cyc = double(m) * noc::FLIT / noc::LINK_B;
+    }
+    return cache.emplace(key, cyc).first->second;
 }
 
 double out_write_cycles(
