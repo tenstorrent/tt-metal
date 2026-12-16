@@ -60,8 +60,8 @@
 - Head 5019a4faa124 (+ this notes commit). Addendum 23:06 PST (serving's facts, note 10446300142437aa): each stream clip is its own create
   with its own references; a voice sent inline is stored as a new file per clip; the reference client repeats the references; cs04 had 0 of
   9,338 stream clips with an audio reference in 14 days.
-- Read, no device job: the voice encode cache is keyed by CONTENT, not by path. references.py:236-241 `reference_media_key` = (shape, dtype,
-  sha256 of the prepared waveform); :332-334 key ("audio", audio_pad_to_max_duration, that key); kept per pipeline object
+- Read, no device job: the voice encode cache is keyed by CONTENT, not by path. references.py:238-241 `reference_media_key` = (shape, dtype,
+  sha256 of the prepared waveform); :333 key ("audio", audio_pad_to_max_duration, that key); kept per pipeline object
   (pipeline_minimax_h3.py:1147 `_reference_rows`, passed at :3266), last 32 pictures and soundtracks (references.py:235, 346-347).
   Serving's worker hands us the decoded waveform, never the path (/home/sulphur... ltx_server/worker.py:1037-1039, read only).
   CPU check (fasth3-cpu, build 91b739f8f40b): voiceB-ref.wav under two paths -> the same key ae20cdd22289de6c; decode 0.165 s first, 0.023 s second.
