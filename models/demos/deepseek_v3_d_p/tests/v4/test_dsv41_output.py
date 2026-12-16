@@ -34,25 +34,29 @@ def _check(device, x, wo_a, wo_b, groups, positions, golden=None):
         for h, w in zip(heads[0].chunk(groups), wo_a.chunk(groups), strict=True)
     ]
     expected = F.linear(torch.cat(parts, dim=1), wo_b)
+    # Worst per-token PCC / NRMSE / relative Linf on Blackhole e5fa9f9db3a (device.xcfKpn).
+    # Synthetic: 0.999993 / 0.00365 / 0.0117. Frozen L0 chunk 10: 0.999992 / 0.00397 / 0.0389.
+    # Allow about 2x the observed error, including rounding in the rotary tail and both GEMMs.
     result = measure_accuracy(
         expected,
         actual[0, 0].float(),
         name="output",
-        pcc_threshold=0.9999,
-        nrmse_threshold=0.015,
-        linf_threshold=0.15,
+        pcc_threshold=0.99995,
+        nrmse_threshold=0.008,
+        linf_threshold=0.08,
         slice_dim=0,
     )
     print(result)
     assert result.ok, result.failures
     if golden is not None:
+        # Including sparse attention, Frozen L0 measured 0.999923 / 0.01281 / 0.0599.
         result = measure_accuracy(
             golden,
             actual[0, 0].float(),
             name="attn_out",
-            pcc_threshold=0.998,
-            nrmse_threshold=0.06,
-            linf_threshold=0.35,
+            pcc_threshold=0.9997,
+            nrmse_threshold=0.026,
+            linf_threshold=0.12,
             slice_dim=0,
         )
         print(result)
