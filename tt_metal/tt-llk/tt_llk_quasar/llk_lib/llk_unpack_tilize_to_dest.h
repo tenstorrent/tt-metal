@@ -60,7 +60,8 @@ inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t buf_desc_
  *
  * @param buf_desc_id: Buffer descriptor id, the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param full_ct_dim: Tiles in a row of the row-major input tensor
- * @param block_ct_dim: Tiles per @ref _llk_unpack_tilize_to_dest_ run. Must divide full_ct_dim and fit in the DEST section.
+ * @param block_ct_dim: Tiles per @ref _llk_unpack_tilize_to_dest_ run, one MOP run. At most full_ct_dim and the DEST section
+ *        capacity. A row that block_ct_dim does not divide ends with a shorter run, @ref _llk_unpack_tilize_to_dest_partial_.
  * @param tensor_shape: Tile shape. Only 32x32 tiles are supported.
  * @note Both threads must call _llk_tile_regs_borrow_ before the runs and _llk_tile_regs_return_ afterward.
  *       The lender provides the bank base. Do not advance the unpack bank on return.
@@ -72,7 +73,7 @@ inline void _llk_unpack_tilize_to_dest_init_(
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM, "unpack-tilize to DEST supports 32x32 tiles only");
-    LLK_ASSERT(block_ct_dim >= 1 && full_ct_dim % block_ct_dim == 0, "block_ct_dim must divide full_ct_dim");
+    LLK_ASSERT(block_ct_dim >= 1 && block_ct_dim <= full_ct_dim, "block_ct_dim must be 1 .. full_ct_dim");
 
     ckernel::unpack::unpack_tilize_cfg_u unpk_cfg = {};
     unpk_cfg.f.src_z_stride                       = tensor_shape.num_faces_c_dim;                             // one tile in L1, in faces
@@ -141,4 +142,33 @@ inline void _llk_unpack_tilize_to_dest_(const std::uint32_t l1_tile_idx, const s
     // Clear the face index the run addressed through (see the @note above).
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
+}
+
+/**
+ * @brief Unpack-tilizes num_tiles tiles of the current row, fewer than the init's block_ct_dim, into DEST tiles
+ *        [dst_tile_idx, dst_tile_idx + num_tiles) of the current section, in one MOP run.
+ *
+ * The MOP loop length is the init's block_ct_dim, so this reprograms the MOP for num_tiles, runs it, and programs
+ * block_ct_dim again: a later @ref _llk_unpack_tilize_to_dest_ finds the MOP as the init left it. Use it for the last,
+ * shorter run of a row that block_ct_dim does not divide.
+ *
+ * @param buf_desc_id: Buffer descriptor id passed to @ref _llk_unpack_tilize_to_dest_init_
+ * @param block_ct_dim: The block_ct_dim passed to @ref _llk_unpack_tilize_to_dest_init_
+ * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
+ * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must
+ *        not exceed the section capacity (@ref get_dest_max_tiles).
+ * @param num_tiles: Tiles to unpack, 1 .. block_ct_dim
+ * @note Same synchronization and counter rules as @ref _llk_unpack_tilize_to_dest_.
+ */
+inline void _llk_unpack_tilize_to_dest_partial_(
+    const std::uint32_t buf_desc_id,
+    const std::uint32_t block_ct_dim,
+    const std::uint32_t l1_tile_idx,
+    const std::uint32_t dst_tile_idx,
+    const std::uint32_t num_tiles)
+{
+    LLK_ASSERT(num_tiles >= 1 && num_tiles <= block_ct_dim, "num_tiles must be 1 .. block_ct_dim");
+    _llk_unpack_tilize_to_dest_mop_config_(buf_desc_id, num_tiles);
+    _llk_unpack_tilize_to_dest_(l1_tile_idx, dst_tile_idx);
+    _llk_unpack_tilize_to_dest_mop_config_(buf_desc_id, block_ct_dim);
 }

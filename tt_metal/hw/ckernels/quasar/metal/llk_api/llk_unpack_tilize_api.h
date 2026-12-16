@@ -40,7 +40,11 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
             tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
         llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
         constexpr std::uint8_t bfd_id = ckernel::trisc::BFD_ID_UNP0;
-        _llk_unpack_tilize_to_dest_init_(bfd_id, full_ct_dim, 1 /*block_ct_dim*/, tensor_shape);
+        // One MOP run unpacks a whole chunk: the row, or a section's worth of it if the row is longer.
+        constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
+            get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+        const std::uint32_t chunk_tiles = full_ct_dim < dest_section_tiles ? full_ct_dim : dest_section_tiles;
+        _llk_unpack_tilize_to_dest_init_(bfd_id, full_ct_dim, chunk_tiles /*block_ct_dim*/, tensor_shape);
     } else {
         // Tiles other than 32x32 need a strided buffer descriptor.
         if (_llk_unpack_tilize_is_strided_(tensor_shape)) {
@@ -54,26 +58,34 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
 }
 
 /**
- * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout.
+ * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout, or with UnpackToDestEn one chunk of it.
  *
  * Computes the L1 face index from the DFB read position and the input tile index. Into SrcA the row is one MOP run,
- * sized to full_ct_dim by llk_unpack_tilize_init, or one tile per run past the MOP loop length. With UnpackToDestEn
- * the MOP is one tile, and the tiles go to DEST in chunks of dest_chunk_tiles: one Dest loan per chunk, the tiles of
- * a chunk at DEST tiles 0 .. chunk - 1 of the lent section. The chunks must be those of the math and pack loops of
+ * sized to full_ct_dim by llk_unpack_tilize_init, or one tile per run past the MOP loop length.
+ *
+ * With UnpackToDestEn the call unpacks one chunk of dest_chunk_tiles tiles, starting at tile chunk_first_tile of the
+ * row, into DEST tiles 0 .. dest_chunk_tiles - 1 of the section the caller has borrowed: one MOP run, whose loop
+ * length llk_unpack_tilize_init set to the chunk length (the row, or the section capacity if the row is longer; a
+ * shorter last chunk reprograms the MOP for the run). This call does not borrow: the caller wraps it in
+ * tile_regs_borrow / tile_regs_return, one loan per chunk, and the chunks must be those of the math and pack loops of
  * tilize_block, which lend and release one section per chunk.
  *
  * @param operand          The input dataflow buffer identifier.
  * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim, which sizes the MOP run;
  *                         unlike WH/BH, where the init width only sets the row stride, a narrower block won't work.
  * @param input_tile_index Starting tile index (encodes row offset via block_c_tiles stride).
- * @param dest_chunk_tiles Tiles per DEST section, as tilize_block chunks them. Only used with UnpackToDestEn.
- *                         The default of 1 is the one-tile-per-section cadence of the 2- and 3-argument forms.
+ * @param dest_chunk_tiles With UnpackToDestEn: tiles to unpack in this call, 1 .. the DEST section capacity. Unused
+ *                         otherwise.
+ * @param chunk_first_tile With UnpackToDestEn: first tile of the chunk within the row, added to the column of
+ *                         input_tile_index; chunk_first_tile + dest_chunk_tiles must not exceed block_c_tiles. Unused
+ *                         otherwise.
  */
 inline void llk_unpack_tilize_block(
     const std::uint32_t operand,
     const std::uint32_t block_c_tiles,
     const std::uint32_t input_tile_index = 0,
-    [[maybe_unused]] const std::uint32_t dest_chunk_tiles = 1) {
+    [[maybe_unused]] const std::uint32_t dest_chunk_tiles = 1,
+    [[maybe_unused]] const std::uint32_t chunk_first_tile = 0) {
     LLK_TDMA_GUARD_NOTE_TDMA(operand);  // TEN-4746: real unpack (UNPACR) disarms this dfb
     LLK_REINIT_GUARD_ASSERT_MATCHES(
         ckernel::trisc::BFD_ID_UNP0,
@@ -102,20 +114,27 @@ inline void llk_unpack_tilize_block(
     if constexpr (UnpackToDestEn) {
         // A chunk past the section capacity would write tiles into the other SyncHalf bank while pack may still be
         // draining it; a chunk of 0 would never advance.
-        [[maybe_unused]] constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
+        constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
             get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
         LLK_ASSERT(
             dest_chunk_tiles >= 1 && dest_chunk_tiles <= dest_section_tiles,
             "unpack tilize to dest: dest_chunk_tiles must be 1 .. the DEST section capacity for this sync mode and "
             "DEST width");
+        LLK_ASSERT(
+            chunk_first_tile + dest_chunk_tiles <= block_c_tiles,
+            "unpack tilize to dest: the chunk must lie within the block row");
+        // The MOP loop length the init set: the whole row, or a section's worth of it.
+        const std::uint32_t mop_tiles = block_c_tiles < dest_section_tiles ? block_c_tiles : dest_section_tiles;
         _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, l1_base_idx);
-        for (std::uint32_t t = 0; t < block_c_tiles; t += dest_chunk_tiles) {
-            const std::uint32_t chunk = (block_c_tiles - t < dest_chunk_tiles) ? block_c_tiles - t : dest_chunk_tiles;
-            _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-            for (std::uint32_t i = 0; i < chunk; i++) {
-                _llk_unpack_tilize_to_dest_(t + i + offset, i /*dst_tile_idx*/);
-            }
-            _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        if (dest_chunk_tiles == mop_tiles) {
+            _llk_unpack_tilize_to_dest_(chunk_first_tile + offset, 0 /*dst_tile_idx*/);
+        } else {
+            _llk_unpack_tilize_to_dest_partial_(
+                ckernel::trisc::BFD_ID_UNP0,
+                mop_tiles,
+                chunk_first_tile + offset,
+                0 /*dst_tile_idx*/,
+                dest_chunk_tiles);
         }
     } else {
         _llk_unpack_tilize_<p_unpacr::UNP_A>(l1_base_idx + offset, block_c_tiles, tensor_shape);
