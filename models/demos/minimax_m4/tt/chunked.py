@@ -68,7 +68,7 @@ class M4Caches(KvCaches):
     # 1-element device user-id tensors the gather reads its slot from (P12: no program depends on the slot).
     gather_bufs: dict = field(default_factory=dict, repr=False)
     user_ids: dict = field(default_factory=dict, repr=False)
-    # Open index-group hand-off (runners/kv_chunk_table.py configs 02..09): ROW_MAJOR bf16 [users*layers, 1, 1, 512]
+    # Open index-group hand-off (runners/kv_chunk_table.py config 02 Snapshot): ROW_MAJOR bf16 [users*layers, 1, 1, 512]
     # interleaved, one 1 KiB page per fold slot; replicated, only SP chip 0's copy is exported. None = not migrated.
     pool_window: ttnn.Tensor | None = field(default=None, repr=False)
 

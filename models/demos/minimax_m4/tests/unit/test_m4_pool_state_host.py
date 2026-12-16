@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-only: prefill's side of the open index-group hand-off (configs "02".."09" pool_state_cp0..7,
-reports/1m/open_group_handoff_scope_1216.md). No device.
+"""Host-only: prefill's side of the open index-group hand-off (config "02" pool_state, a Snapshot; decode's
+reports/1m/pool_state). No device.
 
-Pins: the 1 KiB window byte order [shard 0-3][face 0-1][row 0-3][16 ch] BF16 (RNE from fp32, rows >= k zero), the
-open group of an n-token hand-off, the interleaved page walk, and the table: 00/01 unchanged, 02..09 appended, each
-one [0, max_seq_len) chunk of 1024 B per (layer, slot), all eight at the same address on SP chip 0.
+Pins: the 1 KiB window byte order [shard 0-3][face 0-1][row 0-3][16 ch] BF16 (RNE from fp32, rows >= k zero) against
+decode's test vectors (data/pool_state_vectors.pt = reports/1m/pool_state/vectors.pt, from its
+pool_state_cache_rows), the open group of an n-token hand-off, the interleaved page walk, and the table: 00/01
+unchanged, 02 appended as a Snapshot (extent 128, 16-token chunks of 1024 B), its 8 chunks per (layer, slot) all at
+the same address on SP chip 0.
 """
 
 from __future__ import annotations
@@ -51,6 +53,19 @@ def test_window_byte_order():
     back = kt.unpack_pool_window(flat)
     assert torch.equal(back[:3], bf) and not back[3].any()
     assert torch.equal(kt.unpack_pool_window(kt.pack_pool_window(raw)).float()[:3], raw.to(torch.bfloat16).float())
+
+
+def test_decode_vectors():
+    """Decode's vectors (pool_state_cache_rows): window [4,128] bf16 with rows >= k zero -> the 1024-byte chunk."""
+    from pathlib import Path
+
+    vec = torch.load(Path(__file__).parent / "data/pool_state_vectors.pt")
+    assert sorted(vec) == [0, 1, 2, 3]
+    for k, v in vec.items():
+        win = v["window"]
+        assert not win[k:].any()
+        got = kt.pack_pool_window(win[:k].float()).contiguous().view(torch.uint8)
+        assert torch.equal(got, v["chunk"]), f"k={k}"
 
 
 def test_window_rne_and_zero_rows():
@@ -113,20 +128,20 @@ def _rows(table, cid, layers, users, seq):
     return out
 
 
-def test_table_appends_eight_pool_state_configs(tmp_path):
+def test_table_appends_pool_state_snapshot(tmp_path):
     t, users, seq = _build(tmp_path, "pool", True)
     ref, _, _ = _build(tmp_path, "ref", False)
-    assert [t.config_name(i) for i in range(t.num_configs())] == [f"{i:02d}" for i in range(10)]
-    for cid in (0, 1):  # 00 / 01 untouched by the extra configs
+    assert [t.config_name(i) for i in range(t.num_configs())] == ["00", "01", "02"]
+    for cid in (0, 1):  # 00 / 01 untouched by the extra config
         assert _rows(t, cid, 5, users, seq) == _rows(ref, cid, 5, users, seq)
-    first = _rows(t, 2, 5, users, seq)
-    for cid in range(2, 10):
-        c = t.config(cid)
-        assert (c.num_layers, c.max_sequence_length, c.num_slots, c.chunk_n_tokens, c.chunk_size_bytes) == (
-            5, seq, users, seq, 1024)
-        assert _rows(t, cid, 5, users, seq) == first, f"config {cid:02d} must alias config 02"
-    for (layer, slot), locs in first.items():
-        assert len(locs) == 1, (layer, slot, locs)
+    kind = ttnn.experimental.disaggregation.KvChunkTensorType
+    assert [t.config(i).tensor_type for i in range(3)] == [kind.Kv, kind.Kv, kind.Snapshot]
+    c = t.config(2)
+    assert (c.num_layers, c.max_sequence_length, c.num_slots, c.chunk_n_tokens, c.chunk_size_bytes) == (
+        5, 128, users, 16, 1024)
+    rows = _rows(t, 2, 5, users, 128)
+    for (layer, slot), locs in rows.items():
+        assert len(locs) == 8 and len(set(locs)) == 1, (layer, slot, locs)  # 8 CP-rank chunks, one window
         addr, size, fids = locs[0]
         rank, local = (0, layer) if layer < 3 else (1, layer - 3)
         count = 3 if rank == 0 else 2
