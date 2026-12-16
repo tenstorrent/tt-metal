@@ -3,14 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Metal 2.0 port of pad's RM multicore-default reader (private to
-// PadRmReaderWriterMultiCoreDefaultProgramFactory). The device-side NoC + TensorAccessor logic is
-// unchanged; only the resource access is migrated to the Metal 2.0 named handles (dfb::/tensor::/args::).
+// PadRmReaderWriterMultiCoreDefaultProgramFactory).
 //   - c_0 input stream  -> dfb::cb_in0       (PRODUCER)
 //   - c_1 pad scratch    -> dfb::cb_pad        (PRODUCER+CONSUMER self-loop)
 //   - c_2 pad-align scratch -> dfb::cb_pad_align (PRODUCER+CONSUMER self-loop, only when HAS_PAD_ALIGN)
 //   - the per-stick start dim offset array (legacy get_arg_addr(7)) is read by constant indices, so
 //     it becomes three named scalar RTAs (start_dim_h / start_dim_c / start_dim_n).
 #include <stdint.h>
+#include <algorithm>
 #include <cstring>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -33,37 +33,27 @@ inline __attribute__((always_inline)) void fill_pad_dfb_with_val(
     }
 }
 
-// Read multiple input pages for a single stick into L1: (num_pages - 1) full pages followed by a
-// final partially filled page; advances i_page accordingly.
+// Read a logical stick from consecutive input pages into L1.
 template <typename StreamState>
 inline __attribute__((always_inline)) void read_input_pages_into_l1(
     Noc& noc,
     const StreamState& s,
-    uint32_t& i_page,
+    uint32_t page_id,
     uint32_t l1_write_addr,
-    const uint32_t num_input_pages_in_row,
     const uint32_t input_page_size,
-    const uint32_t size_of_valid_data_in_last_input_page_in_row) {
-    uint32_t write_addr = l1_write_addr;
-    for (uint32_t p = 0; p < num_input_pages_in_row - 1; ++p) {
-        CoreLocalMem<uint32_t> dst(write_addr);
-        noc.async_read(s, dst, input_page_size, {.page_id = i_page + p, .offset_bytes = 0}, {.offset_bytes = 0});
-        write_addr += input_page_size;
+    const uint32_t stick_size_bytes) {
+    for (uint32_t remaining = stick_size_bytes; remaining > 0; ++page_id) {
+        const uint32_t read_size = std::min(remaining, input_page_size);
+        CoreLocalMem<uint32_t> dst(l1_write_addr);
+        noc.async_read(s, dst, read_size, {.page_id = page_id, .offset_bytes = 0}, {.offset_bytes = 0});
+        l1_write_addr += read_size;
+        remaining -= read_size;
     }
-    CoreLocalMem<uint32_t> dst(write_addr);
-    noc.async_read(
-        s,
-        dst,
-        size_of_valid_data_in_last_input_page_in_row,
-        {.page_id = i_page + num_input_pages_in_row - 1, .offset_bytes = 0},
-        {.offset_bytes = 0});
-    i_page += num_input_pages_in_row;
 }
 
 void kernel_main() {
     const uint32_t num_sticks_per_core = get_arg(args::num_sticks_per_core);
     const uint32_t num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
-    const uint32_t start_page_id = get_arg(args::start_page_id);
     const uint32_t front_pad_n = get_arg(args::front_pad_n);
     const uint32_t front_pad_c = get_arg(args::front_pad_c);
     const uint32_t front_pad_h = get_arg(args::front_pad_h);
@@ -89,10 +79,10 @@ void kernel_main() {
     constexpr uint32_t front_padding = get_arg(args::stick_size_padded_front);
     constexpr bool unaligned = get_arg(args::unaligned) == 1;
 
-    constexpr uint32_t num_input_pages_in_row = get_arg(args::num_input_pages_in_row);
+    constexpr uint32_t input_channel_stride = get_arg(args::input_channel_stride);
+    constexpr uint32_t input_batch_stride = get_arg(args::input_batch_stride);
     constexpr uint32_t input_page_size = get_arg(args::input_page_size);
-    constexpr uint32_t size_of_valid_data_in_last_input_page_in_row =
-        get_arg(args::size_of_valid_data_in_last_input_page_in_row);
+    constexpr uint32_t input_pages_per_row = get_arg(args::input_pages_per_row);
 
     uint32_t packed_pad_value = 0;
     if constexpr (not_pad_by_zero) {
@@ -112,7 +102,6 @@ void kernel_main() {
 
     fill_pad_dfb_with_val(cb_pad, stick_size_padded, packed_pad_value);
 
-    uint32_t i_page = start_page_id;
     uint32_t curr_c = start_dim_c, curr_h = start_dim_h, curr_n = start_dim_n;
     for (uint32_t iter = 0; iter < num_sticks_per_core;) {
         cb_in0.reserve_back(num_sticks_per_barrier);
@@ -134,17 +123,15 @@ void kernel_main() {
                 noc.async_read_barrier();
             }
             if (read_stick) {
+                const uint32_t input_n = curr_n - front_pad_n;
+                const uint32_t input_c = curr_c - front_pad_c;
+                const uint32_t input_h = curr_h - front_pad_h;
+                const uint32_t stick_id = input_n * input_batch_stride + input_c * input_channel_stride + input_h;
+                const uint32_t page_id = stick_id * input_pages_per_row;
 #ifdef HAS_PAD_ALIGN
                 if constexpr (front_padding) {  // Read noc into cb_pad_align l1
                     uint32_t temp_addr = cb_pad_align.get_write_ptr();
-                    read_input_pages_into_l1(
-                        noc,
-                        s,
-                        i_page,
-                        temp_addr,
-                        num_input_pages_in_row,
-                        input_page_size,
-                        size_of_valid_data_in_last_input_page_in_row);
+                    read_input_pages_into_l1(noc, s, page_id, temp_addr, input_page_size, stick_size_bytes);
                     noc.async_read_barrier();
                     // [#48552] invalidate_l1_cache() is a no-op on Quasar DM; the memmove below CPU-reads the
                     // cb_pad_align slot just NOC-written (reused self-loop scratch) -> discard the stale L2 line.
@@ -155,14 +142,7 @@ void kernel_main() {
                         (size_t)(stick_size_bytes));
                 } else if constexpr (unaligned) {
                     uint32_t temp_addr = cb_pad_align.get_write_ptr();
-                    read_input_pages_into_l1(
-                        noc,
-                        s,
-                        i_page,
-                        temp_addr,
-                        num_input_pages_in_row,
-                        input_page_size,
-                        size_of_valid_data_in_last_input_page_in_row);
+                    read_input_pages_into_l1(noc, s, page_id, temp_addr, input_page_size, stick_size_bytes);
                     noc.async_read_barrier();
                     CoreLocalMem<uint32_t> dst(l1_write_addr);
                     noc.async_read(
@@ -173,26 +153,11 @@ void kernel_main() {
                          .noc_y = (uint32_t)my_y[noc.get_noc_id()],
                          .addr = pad_align_addr},
                         {.offset_bytes = 0});
-                } else {
-                    read_input_pages_into_l1(
-                        noc,
-                        s,
-                        i_page,
-                        l1_write_addr,
-                        num_input_pages_in_row,
-                        input_page_size,
-                        size_of_valid_data_in_last_input_page_in_row);
-                }
-#else
-                read_input_pages_into_l1(
-                    noc,
-                    s,
-                    i_page,
-                    l1_write_addr,
-                    num_input_pages_in_row,
-                    input_page_size,
-                    size_of_valid_data_in_last_input_page_in_row);
+                } else
 #endif
+                {
+                    read_input_pages_into_l1(noc, s, page_id, l1_write_addr, input_page_size, stick_size_bytes);
+                }
             }
             l1_write_addr += stick_size_padded_aligned;
             curr_h++;
