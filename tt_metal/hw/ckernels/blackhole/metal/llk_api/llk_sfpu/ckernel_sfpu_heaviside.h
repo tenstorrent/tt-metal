@@ -15,9 +15,9 @@ namespace sfpu {
 
 inline void heaviside_init() {
     // The row's last SFPSTORE steps dest by one SFPU row (SFP_DESTREG_STRIDE counter rows, the step
-    // sfpi's dst_reg++ takes), so the body needs no TTINCRWC. This is main's ADDR_MOD_6 invariant (dest += 2),
-    // re-asserted here. Blackhole has no addr_mod base: the body names ADDR_MOD_7 (no increment) and ADDR_MOD_6
-    // directly.
+    // sfpi's dst_reg++ takes), so the body needs no TTINCRWC. Same ADDR_MOD_6 value as typecast_init and
+    // the comp *_init. Blackhole has no addr_mod base: the body names ADDR_MOD_7 (no increment) and
+    // ADDR_MOD_6 directly.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = sfpi::SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
@@ -33,9 +33,8 @@ inline void calculate_heaviside(std::uint32_t value) {
     // so -0.0 keeps `value`; then 0.0 to those of them that SFPSETCC LT0 leaves enabled, the ones
     // whose sign bit is set (SFPSETCC only writes the flags of enabled lanes). It dispatches on the
     // sign bit rather than a float compare: a NaN with a clear sign bit is 1.0, with a set one 0.0.
-    // SFPENCC sets UseLaneFlagsForLaneEnable; it is false after reset, and the row's SFPLZ/SFPSETCC
-    // predicate the stores only while it is true.
-    TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0 /*lreg_c*/, 0 /*lreg_dest*/, sfpi::SFPENCC_MOD1_EI_RI);
+    // The row's SFPLZ/SFPSETCC predicate the stores only while lane flags are enabled; BRISC enables
+    // them at boot and the SFPENCC closing each row restores that.
     _sfpu_load_imm32_(p_sfpu::LREG4, value);
 
 #pragma GCC unroll 8
