@@ -75,3 +75,10 @@ the clip is > 0.05 s slower.
 - ttp push: 3f5bd8629a95 (web 8+3) and 8f14ca6224ce (picker 4+3) on ltx-rt; `landed:` note and sulphur note bd5332aed8a37db2 sent (3 points: serve line c3aa12b56948 and tree 3159993419c8 lack c378b3b31b80; off key MINIMAX_H3_REFINE_SOUND=off, 0 raises).
 - Job H1 = broker job 185 (LightX2V 4, HyperFlow 8) running since 12:57 PST; H2 (Mystic md/mo/mb, old 10Eros) follows via chain1990h.sh. Probe: data/t1990/chain.done or no chain process.
 - Next: read T1990PROOF lines in data/t1990/out/h-*/proof.txt, final ROWS note by 14:00 PST (which pass's sound per recipe and card reference), result message.
+
+## 13:40 PST 12-16: job H read, Mystic passes, landing head c24324150f4f
+- Job H (blx04 job 190): proof lines: LightX2V 4, HyperFlow 8, old 10Eros are one pass (no refine stage); Mystic 8+3 LCM default and off give the first pass's sound, patched gives refine's.
+- Mystic momo s42 (md first pass -> mb refine), read t1990-rh: side/mid whole -17.40 -> -18.27 (same), 1-2k -16.13 -> -15.37, 2-4k -12.26 -> -12.50; peak -0.90 -> -3.69, over 0.9 1 -> 0, noise above 4k -18.52 -> -20.65, words same (0.957), onset 1.10 -> 1.08 s, length 10.125 s both, clip 15.4 (mo) vs 15.1 s (mb). Video stream md5 identical (4486966f...). Rule: LAND.
+- Code: t1990-land c24324150f4f adds EROS_MAX_V1_TURBO_MYSTIC_025 (8,8,3,lcm) + the three wording cuts (12 lines net). CPU tests `ttp checks --tests` running (t1990-tests). Pair 08 in private/audio-pass2, INDEX updated.
+- Next: tests pass -> plain `ttp checks` -> ponytail review -> ttp push --detach -> landed note -> sulphur note -> final ROWS note by 14:00 PST.
+- 13:55 PST: final ROWS note posted (Mystic marked landing-pending). CPU tests 57 passed (direct, build 0427085a3a1a; `ttp checks --tests` failed on host python without numpy). ponytail pass on c24324150f4f. t1990-checks (plain ttp checks) running; rc state/runs/8080/t1990-checks.rc. Next: rc 0 -> push.sh (ttp push --detach in t1990-land) -> `landed:` note -> sulphur note (3 points, commit, off key) -> result.json.
