@@ -83,7 +83,18 @@ struct Io {
     // (0: interleaved). The in0 senders whose rows lie in one shard read its pages from that one core: their responses
     // share its NoC port (LINK_B_CLK per cycle), split over the shard columns a K block spans (in0_shard_cap).
     uint32_t in_mh = 0, in_kw = 0;
+    // PRVB2 (DESIGN §2.45): an L1-sharded output's shard geometry (out_sg_pack; 0: interleaved or unknown), for its
+    // routed writes (out_l1_link_cycles, debug hook 2D_OWL1)
+    uint64_t out_sg = 0;
 };
+// PRVB2: pack an L1-sharded output's shard [mh, nw] tiles, the shard grid's width gw (cores per row of the bounding box
+// from (0, 0)) and its orientation (cm: shard (rb, cb) on core (rb, cb); else shard s = rb x ncb + cb on core
+// (s mod gw, s / gw), ROW_MAJOR)
+inline uint64_t out_sg_pack(uint32_t mh, uint32_t nw, uint32_t gw, bool cm) {
+    return (mh && nw && gw && mh < 65536 && nw < 65536 && gw < 256)
+               ? uint64_t(mh) | uint64_t(nw) << 16 | uint64_t(gw) << 32 | uint64_t(cm) << 40 | uint64_t(1) << 41
+               : 0;
+}
 
 // candidate filters and output pricing (_mm2d._cand_kw + AutoMatmulWeight.epi_kw)
 struct CandKw {
@@ -119,6 +130,10 @@ int64_t out_write_pages(
 const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x);
+// PRVB2 (DESIGN §2.45): an L1-sharded output's writes on their routes: the busiest link or ejection port in flits (one a
+// cycle) over every output page from its writer to its shard core (in place: out_perm's column map), cycles
+double out_l1_link_cycles(uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out,
+                          uint32_t perm, const std::vector<int>& phys_x, uint64_t out_sg, double page_bytes);
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x, double page_bytes);  // PWR: pages of page_bytes (noc::wr_door_cyc / wr_flits)

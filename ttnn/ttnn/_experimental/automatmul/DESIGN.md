@@ -8426,6 +8426,81 @@ unchanged (median 5.7 ms, max 79 ms).
   the in1 sender's block barrier in ws_p512 QB2 in place vs prep. Land each hook only where its moves measure new <=
   old within noise and <= tt.
 
+- **PRVB2 (branch `tcheda/automatmul-prvb2`, from 1ab15d57b4d; tools `qwen38-mm-bw/fp_model/prvb2/`: `device/` the job
+  scripts and analysers, `sim/` the offline simulators).** Device method: a hook changes only prices, so old = the
+  default pick and new = the pick under `AMM_DEBUG=<hook>=1`, same tree, same chip, every arm its own process (tt a,
+  old a, new a, new b, old b, tt b; AMM_CKC=1; cmp4r.py's AICLK stamp per arm; each arm's recorded plan and price
+  confirm that the plan changed). Jobs: QB2 286144 (qb2-120-p03t06, die 0) and Galaxy 286143.
+  - QB2, 2D_RESP, q27_qkvg_p2k in place (the 2-chunk plan, chunk 2 tt -> amm in0): old 250.21 / 250.25 us, new
+    250.22 / 250.22 (clocks 0.973-0.976 GHz): equal; tt 307.5 (2d g10x10 ibw8). Passes.
+  - QB2, 2D_QPATH, tra_m128_k4096 prep, 1x3 pad -> 1x1: old 22.726 / 22.726, new 22.820 / 22.819 (all at 1.350 GHz):
+    **+0.41 %, fails** (tt 28.3). Not a Q mechanism: at a fixed 1.35 GHz both builds price 1x1 below 1x3 (default
+    29090 vs 29115 cycles, QPATH 29262 vs 29313); QPATH's +170-200 cycles on both widen that 25-cycle lead to 51 and
+    flip the near-tie pick. The miss is the 1x1 vs 1x3-pad subblock cost (the device has 1x3 pad ~125 cycles faster).
+    2D_QPATH stays off.
+  - **The untransposed in-place gap is in the output writes, not the in1 read (zones, QB2 286144, ws_p512, the default
+    pick 2/6/16 1x3 for both layouts).** `device/prvb2_zones.py` (the container tree only) zones the in1 sender (I1_RSV,
+    R_ISS0 / R_ISS, R_BAR, I1_SLOT, I1_RECV, I1_MC), the receivers (R_WT) and every writer (W_WT, W_WR); `zan.py`.
+    In place and prepared run the same read and multicast: R_BAR's median is 50 cycles in every block of both, I1_MC
+    ends at 21.2-21.6k (max 23.2-23.6k) in place and 20.9-21.2k (max 23.3-23.4k) prepared, R_WT and C_WAIT1 alike. The
+    kernel spans differ by 16.4-16.8k cycles (56971 / 56282 in place, 40161 / 40525 prepared), and the gap sits after
+    the K loop: the writes run from the first packed subblock (W_WT k0 end, ~34k in place / ~30.4k prepared) to 56.7k
+    / 40.0k, i.e. 22.3k vs 9.6k cycles (W_WR per core 9.5k vs 2.9k median); compute's last block also starts ~4.4k
+    later in place (C_WAIT0 k2 max 6.9k vs 44, an in0 delay not located here). Mechanism: the output is L1
+    width-sharded on 8 cores of logical row 0 (shard [512, 256], tt's own output config for this input). With the
+    in-place weight's permuted columns (AMM_OUT_PERM_WB: computed column c = b Wb + j is output column b + 8 j, shard
+    core j) every writer's subblock scatters over 6 of the 8 shard cores, so the row-0 links carry nearly every
+    writer's pages: the busiest write link (writers on mm2d_program's NoCs: row 0 / column 0 NoC0 +x then +y, the rest
+    NoC1 -y then -x; 33 flits a 2 KB page) is 14784 flits in place vs 7392 prepared (the NoC1 westbound link out of x =
+    12 on row 2, both layouts; ejection 3696 per core and NoC in both; `sim/wlink.py`). The link carries 2.0 of the
+    measured 2.3 x and 7.4k of the 12.7k-cycle write difference; both phases sit 1.3-1.5 x above it (the same class of
+    merge loss as the reads below). The 2D price has no such term: an L1 output is priced by the writer table
+    (writer_cycles("l1"), no routes, no permutation); out_write_cycles routes DRAM outputs only. The Galaxy shows the
+    same loss in cycles (ws_p512 in place 52.4 us at 1.00 GHz = 52.4k cycles vs prep 50.0 us at 0.817 GHz = 40.9k):
+    in place the chip idles through the write phase, so under the Galaxy's 75 W cap its AICLK rises and hides the
+    loss in time. That, not a different mechanism, is the QB2 / Galaxy split of §2.45 PRV-2.
+  - **The transposed in-place residual: K_RESP with 120-flit packets, simulated, does not explain it.** `sim/psim.py`
+    is a flit-level offline simulation of one K block's in1 responses: each door serves its FIFO KR responses at a time
+    at min(1, ch_bclk / 64) flits a cycle out of one NIU; wormhole routers with the ISA's VC rules (responses in class
+    0b11, the dateline bit flipping at the wrap, the buddy bit free per hop: BlackholeA0/NoC/README.md "Virtual
+    channels"), 16-flit VC buffers, one flit per link and per input port a cycle, ejection one a cycle. On the m1024
+    3/7/16 tr cluster (Galaxy notra / bs_cm / dt_dn: implied in place 8054-8321, prepared 5736-6163; busiest link 7344 /
+    6256) KR 2 gives 8345 / 6613 and KR 1 7607 / 6517: KR 2 reproduces the in-place point (the second door column's
+    links idle 40-50 % of the first half of the block, their doors held behind the first column's VCs). Over all 29
+    transposed pairs with an implied read, though, it predicts log(in place / prep) worse than the busiest link alone
+    (rms 0.240 KR 2, 0.224 KR 1, 0.177 link) and over-prices the prepared 3/13/x arms by 25-40 % (dt_up_bf16_bf8 9097
+    vs 6854). So the candidate is not supported as the general mechanism, and no closed form is derived from it; the
+    700-1000 cycles stay open. The fixed-buddy variant (buddy chosen at injection, the K_RESP-2 form of §2.18 N14) is
+    worse still (8325 / 7462).
+  - **2D_OWL1 (c0a55d9f71f, debug hook, default off: picks and prices bit-identical, 332 + 498).** The mechanism above in
+    closed form: `cost2d::out_l1_link_cycles`, every output page from its writer (program_2d's core and NoC) to its
+    shard core (output column o = c, in place (c mod Wb) x 8 + c / Wb; shard (m / mh, o / nw) on the shard grid,
+    row-major or COL_MAJOR), routed in dimension order; the max over links and ejection ports of the flits (noc::
+    wr_flits per page) paces the output phase from the first packed subblock (the DRAM output's out_door term in
+    simple_span; the writer table keeps the per-subblock issue; the bounds leave it out, so they stay bounds). The
+    shard geometry reaches the planner as `cost2d::Io::out_sg` (packed [mh, nw] tiles, the grid width, COL_MAJOR) from
+    the call's output memory config (native_matmul plan_entry -> l1s_choice -> Planner::out_sg); a grid not anchored at
+    (0, 0) gets none. No constant. Offline (the PRVB harness, pharn passes cmp4r.py's output shards; `pharn` now forces
+    the native 2D for force=2D records, so a sharded record is priced as the 2D it measured, not GATHER): QB2
+    ws_p512 in place 33.9 -> 38.4 us (measured 41.65 at 1.344 GHz), prepared 33.9 -> 34.1 (34.0 at 1.22). 547-config
+    set (551 records after the force fix): stamped -0.011 / 0.067 -> -0.009 / 0.062, solved +0.002 / 0.057 -> +0.004 /
+    0.055; 2D -0.005 / 0.062 -> -0.001 / 0.050 (solved 0.047 -> 0.043); in place (all modes) 0.079 -> 0.073. With
+    2D_RESP as well: stamped 0.062, 2D 0.050. Release picks with 2D_OWL1=1 (7 of 332; per-die 12 of 498): glx
+    bs_cm_m256 prep ibw 8 -> 16 (+1.95 % priced), glx bs_rm_m1024 inplace and prep 3/7/16 1x4 tr -> 4/6/8 1x3 pad
+    (+1.41 %), qb2 bs_cm_m1024 prep ibw 8 -> 16 (+1.46 %), qb2 bs_cm_m256 prep 2D -> GATHER, qb2 ws_p512 inplace and prep
+    1x3 pad -> 1x2 (+13.4 % / +0.6 %). Planning time unchanged (median 5.7-5.9 ms, max 80-83 ms under 12 parallel
+    runs). Device check: Galaxy 286143 (its staged tree.tar at /data/tcheda/prvb2x/w_1ab15d57b4d/ was swapped for
+    c0a55d9f71f before the job started, NOTE file there; the hooks are default off, so the earlier groups run the same
+    code) and QB2 286188 (the OWL1 group only, scripts_prvb2o).
+  - **2D_QPATH's failed move, read further (open).** tra_m128_k4096 prep (1/3/16, 11 x 4, ra 1, 3 slots), at 1.35 GHz:
+    1x3 pad tb 2823 cycles a block, 1x1 2965 (8 blocks: 1x3 ahead by 1136 in compute), but the model has 1x3 waiting
+    on in1 (exp1 674 cycles; rd1 2832 = rd1_own: the issue of 48 requests 1710 + 1122) and a longer tail (span - C_last
+    924 vs 437), so it prices 1x1 25 cycles cheaper; the device has 1x3 pad 127 cycles faster. The implied prepared
+    read of this pair is 649 cycles a block (implied_0.json), far below rd1_own 2832: the in1 sender's own issue path
+    looks over-priced for small-pcn read-ahead blocks (the issue of block k + 1 overlaps block k's barrier under
+    AMM_IN1_EARLY), and QPATH's q1 0.875 adds to the same term. Next: zone the R_ISS / R_BAR of this config (the
+    prvb2_zones.py patch applies unchanged) and price the overlapped issue; QPATH is retried on top of it.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -10329,6 +10404,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   **Update (PRVB, §2.45):** derived behind 2D_QPATH=1 (Q = NIU_Q 20 + (DOOR_RD 8 + 16 hops) / senders per door, min
   over a sender's doors): 3 release picks, 2D rms 0.0620 -> 0.0616, but the pairs worsen (0.0558 -> 0.0590); most paths
   give Q > 48, so the 24 sensitivity was a refit. Held off until its moves are measured.
+  **Update (PRVB2, §2.45):** QB2 286144: tra_m128_k4096 prep 1x3 pad -> 1x1 measured +0.41 % (fails). A near-tie
+  flip carried by the in1 sender's own issue price (rd1_own 2832 vs an implied read of 649 a block), not by Q: that
+  term first, then QPATH again.
+- **PRVB2-1 (§2.45): L1-sharded output writes.** The untransposed in-place gap (QB2 ws_p512 41.65 vs 34.0 us) is the
+  output phase: writes 22.3k vs 9.6k cycles (zones, 286144), busiest write link 14784 vs 7392 flits. Priced behind
+  2D_OWL1 (stamped 2D rms 0.062 -> 0.050); lands when 286143 / 286188 measure its 7 pick moves new <= old and <= tt.
+  Left: both write phases sit 1.3-1.5 x above their busiest link (the merge loss class of the transposed read), and
+  compute's last block starts ~4.4k cycles later in place (C_WAIT0, an in0 delay).
+- **PRVB2-2, kernel item for krn: the in-place writer's shard scatter.** With AMM_OUT_PERM_WB the computed column c =
+  b Wb + j is output column b + 8 j, so a writer's pcn consecutive computed columns land on pcn different shards of a
+  width-sharded output (ws_p512: each 1x3 subblock on 3 of the 8 shard cores, a writer's 6 columns on 6), and the row-0
+  links carry nearly every writer's pages: 14784 flits on the busiest link vs 7392 for the same output written
+  unpermuted, 22.3k vs 9.6k cycles of write phase, 41.65 vs 34.0 us end to end on QB2 (Galaxy: 52.4k vs 40.9k cycles,
+  hidden in time by its clock). Choosing the writer-to-column map so that each writer's columns (or at least each
+  subblock) map to one shard core (e.g. assign computed columns to cores so that a core's pcn columns share j, i.e.
+  read the same within-bank offset from pcn banks instead of pcn offsets from one bank, or permute the shard
+  assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
+  (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
 
 ## 5. Contradictions between sources (latest state)
 

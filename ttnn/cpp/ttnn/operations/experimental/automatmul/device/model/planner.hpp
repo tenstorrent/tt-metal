@@ -69,6 +69,9 @@ public:
     // optional replacement of the 1D candidate in plan_others: (M, in_l1, out_l1, bound) -> plan or nullopt
     std::function<std::optional<PlanC>(uint32_t, bool, bool, std::optional<double>)> one_d;
     BandsPlanner& bands() { return bp_; }
+    // PRVB2 (DESIGN §2.45): the call's L1-sharded output geometry (cost2d::out_sg_pack; 0: none), set by l1s_choice for
+    // its 2D plans' Io (one Planner per call)
+    uint64_t out_sg = 0;
 
 private:
     std::vector<PlanC> plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound);
