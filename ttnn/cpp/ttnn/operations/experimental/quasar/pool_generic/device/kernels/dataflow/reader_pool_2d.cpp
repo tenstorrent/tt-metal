@@ -266,26 +266,25 @@ void kernel_main() {
     DataflowBuffer config_cb(config_cb_id);
 #endif
 
-    // QSR max_pool fix: for a partial-face window (face_r_dim < 16, e.g. 3x3 -> 9), need_to_initialize_in_cb
-    // is false, but the quasar reduce reads the FULL 16-row face while the reader fills only the populated
-    // rows -> the unwritten face rows leak stale L1 into the max (value inflation; masked only when the L1
-    // residue happens to be <= the data). Force the -inf pre-clear for MAX pool. -inf is the max identity,
-    // so pre-clearing can never change a correct max; the once-at-init clear persists across the in_cb ring
-    // because the reader never overwrites those rows. (Real fix: make the quasar reduce respect face_r_dim.)
+    // Max pool: the reduce reads the whole in_cb page, but parts of it are never written with data (the
+    // columns past a c-block narrower than its tiles, and the tail rows of a large window's partial chunk).
+    // They must hold -inf (the max identity) or stale L1 leaks into the max, so always pre-clear the ring for
+    // MAX pool; need_to_initialize_in_cb does not cover every such case.
     constexpr bool force_max_clear = !is_avg_pool;
     // fill the clear cb (every reader thread fills and reads back its own lane's copy at its write
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
         fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-        // for average pool the boundary fill in the large-kernel loop covers it, no need to initialize here
-        if constexpr (!is_avg_pool || !is_large_kernel) {
-            // Clear the WHOLE in_cb ring with the pool identity (-inf for max, 0 for avg — a zero
-            // fill is only valid for non-negative inputs). A thread's ring entries are strided, so
-            // every thread recovers the ring base and idempotently fills it all. Direct CPU fill:
-            // clear_out_tiles' NoC self-loopback read is unreliable on the Quasar sim.
-            const uint32_t icb_base = in_cb.get_write_ptr() - get_my_thread_id() * in_cb.get_entry_size();
-            const uint32_t clear_bytes = in_cb.get_entry_size() * multi_buffering_factor * get_num_threads();
-            fill_with_val(icb_base, clear_bytes / 2, bf16_init_value);
+        // Clear this thread's in_cb ring entries with the pool identity (-inf for max, 0 for avg — a zero
+        // fill is only valid for non-negative inputs). The ring is STRIDED: a thread owns every
+        // num_threads-th entry, starting at its write pointer, so each thread fills only its own entries and
+        // never races another thread that has started writing data. Direct CPU fill: clear_out_tiles' NoC
+        // self-loopback read is unreliable on the Quasar sim. Large avg windows need this too: when the c-block
+        // is narrower than its tiles (e.g. 16 channels in a 32-wide tile), a full chunk writes only part of the
+        // entry, and the rest would keep the previous op's data.
+        const uint32_t own_base = in_cb.get_write_ptr();
+        for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
+            fill_with_val(own_base + k * in_cb.get_stride_size(), in_cb.get_entry_size() / 2, bf16_init_value);
         }
     }
 

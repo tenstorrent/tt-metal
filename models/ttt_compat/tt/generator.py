@@ -2186,7 +2186,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
 
             if use_chunked_prefill:
                 # If chunked prefill (more than one chunk is needed), we want to use the maximum chunk size.
-                chunk_size = get_max_prefill_chunk_size(seq_len, self.model_args[model_id].max_prefill_chunk_size)
+                min_chunk_size = getattr(self.model_args[model_id], "min_prefill_chunk_size", 2048)
+                chunk_size = get_max_prefill_chunk_size(
+                    seq_len, self.model_args[model_id].max_prefill_chunk_size, min_chunk_size=min_chunk_size
+                )
             else:
                 # Otherwise we only have one chunk.
                 chunk_size = seq_len

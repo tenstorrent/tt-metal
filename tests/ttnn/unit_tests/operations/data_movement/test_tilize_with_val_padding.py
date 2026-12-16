@@ -1381,10 +1381,7 @@ def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_ty
     assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
 
 
-@pytest.mark.skipif(
-    not is_blackhole() or bool(os.environ.get("TT_METAL_SIMULATOR")),
-    reason="FP8_E4M3 tilize runs only on Blackhole hardware (not implemented in the simulator)",
-)
+@pytest.mark.skipif(not is_blackhole(), reason="FP8_E4M3 tilize runs only on Blackhole")
 def test_tilize_empty_fp8_defaults_to_float32(device):
     """An empty FP8_E4M3 input tilizes to FLOAT32 on every entry point, as the non-empty path does."""
     shape = (2, 0, 3)
