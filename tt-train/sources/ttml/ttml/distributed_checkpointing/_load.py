@@ -525,9 +525,6 @@ def load(
     # before the live tensors are collected: a check that fails on one rank alone (the train state it asks for, an
     # index a stale NFS view hides) must stop every rank before any rank reshards its FSDP modules.
     index, header, train_state, missing_state = group.phase("reading the index and the train state", open_and_check)
-    if group.is_coordinator:  # once every rank's checks have passed, so a refused load does not warn first
-        saved_size = int(index.world["group_size"])
-        warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
     # Hosts holding their own copies at one path (a relative path into per-host clones, say) agree on the directory
     # string but read different checkpoints: the ranks also agree on the index's id and creation time.
     group.agree(
@@ -602,6 +599,15 @@ def load(
             raise UnexpectedKeyError(
                 f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}"
             )
+
+        def warn_group_size() -> None:
+            if group.is_coordinator:
+                saved_size = int(index.world["group_size"])
+                warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
+
+        # By rank 0 alone, so once per load, and after every check, so a refused load does not warn first. In a phase:
+        # a warning raised as an error (python -W error) then stops every rank instead of leaving the others waiting.
+        group.phase("checking the size of the saving group", warn_group_size)
         stats: dict[str, float] = {"plan_s": time.perf_counter() - t0}
 
         t1 = time.perf_counter()

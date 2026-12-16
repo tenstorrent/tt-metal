@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -50,7 +51,14 @@ from ttml.distributed_checkpointing._errors import (
     IncompleteCheckpointError,
     MissingKeyError,
 )
-from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name
+from ttml.distributed_checkpointing._index import (
+    ChunkRecord,
+    Entry,
+    FileRecord,
+    data_file_name,
+    read_header_json,
+    write_header,
+)
 from ttml.distributed_checkpointing._layouts import Identity, Pad
 from ttml.distributed_checkpointing._planner import TensorInfo, create_save_plan
 from ttml.distributed_checkpointing._state_dict import (
@@ -1167,13 +1175,34 @@ def test_a_load_over_four_ranks_has_one_reader_check_each_chunk_they_all_read_in
 
 
 def test_rank_0_alone_warns_of_another_group_size(tmp_path, monkeypatch):
-    """Four ranks load a checkpoint one rank saved: the warning that the group sizes differ is given once, by rank 0,
-    not by every rank."""
+    """Four ranks load a checkpoint one rank saved, rank 2 alone passing a dataloader: the warning that the group sizes
+    differ is given once, by rank 0, not by every rank, and covers the generators and the per-rank dataloader state
+    because some rank passes a dataloader, though rank 0 does not."""
     body = _four_rank_load(tmp_path, monkeypatch)[-1]
     calls = []
-    monkeypatch.setattr(_load, "warn_other_group_size", lambda state, saved, size, **kw: calls.append((saved, size)))
-    _, errors = _run_ranks(4, body)
-    assert errors == {} and calls == [(1, 4)], (errors, calls)
+    monkeypatch.setattr(
+        _load, "warn_other_group_size", lambda state, saved, size, **kw: calls.append((saved, size, kw))
+    )
+    _, errors = _run_ranks(
+        4, lambda group, fake: body(group, fake, dataloader=Loader() if group.rank == 2 else None, strict=False)
+    )
+    assert errors == {} and calls == [(1, 4, {"rng": True, "dataloader": True})], (errors, calls)
+
+
+def test_the_group_size_warning_raised_as_an_error_stops_every_rank(tmp_path, monkeypatch):
+    """Under a filter that raises the warning that the group sizes differ (python -W error, say), rank 0's warning
+    stops every rank, as any failure of one rank does, instead of leaving the others waiting for rank 0."""
+    _, path, _, _, _, body = _four_rank_load(tmp_path, monkeypatch)
+    header = read_header_json(path)
+    header["train_state"] = {"dataloader_ranks": {"0": {"position": 7}}}
+    write_header(path, header)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="the checkpoint was saved by 1 rank", category=UserWarning)
+        _, errors = _run_ranks(4, lambda group, fake: body(group, fake, dataloader=Loader(), strict=False, rng=False))
+    assert sorted(errors) == [0, 1, 2, 3], errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, repr(err))
+        assert str(err).startswith("checking the size of the saving group failed on rank(s) [0] of 4"), (rank, str(err))
 
 
 def test_a_failure_while_placing_the_first_tensor_on_a_shared_mesh_says_to_restart(tmp_path, monkeypatch):
