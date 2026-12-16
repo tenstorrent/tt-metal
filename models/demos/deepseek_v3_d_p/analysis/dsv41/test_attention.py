@@ -31,3 +31,8 @@ def test_short_window_and_geometry() -> None:
     assert times_ns(1024)["sdpa"] == 136400
     with pytest.raises(ValueError):
         times_ns(2048, lanes=4, tp=8, cut=14)
+
+
+def test_packed_slot_tail() -> None:
+    # 4096 positions remain in a 1 Mi-token slot. Limit the score to 524288 keys.
+    assert times_ns(2048, 1044480, lanes=4)["ring_indexer_score"] == pytest.approx(5318508.16)

@@ -40,8 +40,13 @@ def times_ns(
 
     # IX.5 WD.6 fit, per 256 query rows. Probe uses the full chunk extent.
     # Scale variable work with score tiles, including one partial tile at a tail.
-    keys = (prefix + tokens * lanes) // 2
-    score_ns = 170000 + 9.82 * (32 * ceil(keys / 32)) * ceil(rows / 32) / 8
+    chunk = tokens * lanes
+    # Match layouts.scenario slot rounding and packed_glued.py:1087 lane cap.
+    capacity = ((prefix + tokens + chunk - 1) // chunk) * chunk // 2
+    keys = 32 * ceil((prefix + chunk) / 64)
+    if lanes > 1:
+        keys = min(capacity, keys)
+    score_ns = 170000 + 9.82 * keys * ceil(rows / 32) / 8
     return {
         "sdpa": max(wave_ns, cluster_ns, traffic.bounds().dram_ns, sdpa.bounds().ideal_ns),
         "ring_indexer_score": max(score_ns, source["ring_indexer_score"].bounds().ideal_ns),
