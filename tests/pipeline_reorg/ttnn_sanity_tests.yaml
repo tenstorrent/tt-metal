@@ -476,7 +476,7 @@
     TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/vad_variant_ops/
   skus:
     sim_quasar:
-      timeout: 12
+      timeout: 9
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -486,7 +486,7 @@
     TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/oft_ops/
   skus:
     sim_quasar:
-      timeout: 18
+      timeout: 19
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -498,7 +498,7 @@
     pytest --timeout 600 -v -n 0 models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
-      timeout: 35
+      timeout: 37
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
