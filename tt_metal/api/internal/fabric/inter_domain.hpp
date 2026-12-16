@@ -68,15 +68,29 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // Packets the sender could not split to fit the peer's slots since its last connect attempt.
 uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 
-// Both sides must connect. Throws on a failed connect, leaving the router in DRAIN: among others, when the peer's
-// receiver has too few slots for the pieces of one of this router's packets and the slots its senders keep free.
+// Serialize commands on this port. Both hosts must confirm success before sending traffic. If one end connects
+// and the other fails, disconnect the connected end.
+//
+// Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
+// A failed precondition throws std::runtime_error without modifying the port.
+//
+// On timeout the call requests ABORT and waits up to 5 s for acknowledgment. If the router does not acknowledge it,
+// the call throws std::runtime_error with the outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success
+// even if ABORT was requested. Success enables any auxiliary split. If the router ends in DRAIN, the call restores
+// the previous peer ID and throws std::runtime_error: among others, when the peer's receiver has too few slots for the
+// pieces of one of this router's packets and the slots its senders keep free.
 void connect_inter_domain(
     const InterDomainPort& port,
     uint32_t domain_id,
     const InterDomainMetadata& peer,
     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Waits for the peer's disconnect unless `force` or past the timeout. Returns with the router in DRAIN.
+// Serialize commands on this port. Requires a live router. Disables splitting onto an auxiliary port.
+// Returns in DRAIN with no pending request. If already in DRAIN with no pending request, issues no request.
+//
+// With force=false, waits up to timeout for the peer's marker. If that wait expires, logs a warning and forces the
+// disconnect. With force=true, requests a forced disconnect immediately. Throws std::runtime_error if the router
+// still has not settled in DRAIN 5 s after the fallback request.
 void disconnect_inter_domain(
     const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 

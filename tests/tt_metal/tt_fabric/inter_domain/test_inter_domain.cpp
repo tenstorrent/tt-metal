@@ -2243,6 +2243,36 @@ private:
 
 TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
 
+TEST_F(InterDomain, ConnectTimeoutRestoresPeer) {
+    run(Mode::Sanity, 1);
+    for (uint32_t caller : {0u, 1u}) {
+        protocol_.begin_attempt();
+        if (domain_ == caller) {
+            for (const auto& [_, cable] : cables_) {
+                if (!cable.port) {
+                    continue;
+                }
+                const auto& port = *cable.port;
+                const auto idle = get_inter_domain_control(port);
+                disconnect_inter_domain(port);
+                EXPECT_EQ(get_inter_domain_control(port).command, idle.command) << port.node;
+
+                auto missing = cable.peer.md;
+                missing.domain_id = 2;  // the two live domains are 0 and 1
+                EXPECT_THROW(connect_inter_domain(port, domain_, missing, std::chrono::seconds(2)), std::runtime_error);
+                const auto after = get_inter_domain_control(port);
+                EXPECT_EQ(after.state, InterDomainState::DRAIN) << port.node;
+                EXPECT_EQ(after.peer_domain_id, peer_domain_) << port.node;
+                const auto connect = next_inter_domain_request(idle.command, InterDomainCommand::CONNECT);
+                EXPECT_EQ(after.command, next_inter_domain_request(connect, InterDomainCommand::ABORT)) << port.node;
+                EXPECT_EQ(after.command_ack, after.command) << port.node;
+            }
+        }
+        protocol_.world->barrier();
+    }
+    run(Mode::Sanity, 1);
+}
+
 TEST_F(InterDomain, RepeatedReconnect) {
     run(Mode::Sanity, 3);
     EXPECT_EQ(protocol_.sequence, 3u);

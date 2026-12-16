@@ -116,7 +116,7 @@ enum class InterDomainState : uint32_t {
 };
 
 struct InterDomainRouterControl {
-    InterDomainCommand command;
+    uint32_t command;  // Host-owned request word.
     InterDomainState state;
     uint32_t local_domain_id;
     uint32_t peer_domain_id;
@@ -126,13 +126,21 @@ struct InterDomainRouterControl {
     uint32_t connect_failures;
     uint32_t drained_packets;
     uint32_t connects;
-    // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
-    // which the host sets when the aux router connects and clears before it disconnects
-    uint32_t split_enabled;
     uint32_t padding0;
+    uint32_t command_ack;  // The teardown master owns acknowledgments.
     uint32_t peer_marker;
     uint32_t padding1[3];
     uint32_t marker[4];
+    // The peer transmits its entire marker line. Only the second word carries the flag.
+    uint32_t peer_flag_reserved;  // Reserved for the peer's marker[0].
+    // Bits 15..0 encode the echoed local attempt and bits 31..16 the peer's attempt. Each half holds
+    // (attempt % 65535) + 1. A zero word means no flag.
+    uint32_t peer_flag;
+    uint32_t padding2[2];
+    // A plane owner can split traffic onto a same-side auxiliary router. The host owns this line independently
+    // of the peer's flag writes.
+    uint32_t split_enabled;
+    uint32_t padding3[3];
     uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;

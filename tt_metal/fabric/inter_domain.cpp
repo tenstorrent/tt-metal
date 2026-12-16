@@ -4,6 +4,9 @@
 
 #include <internal/fabric/inter_domain.hpp>
 
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
 #include <thread>
 
 #include <enchantum/enchantum.hpp>
@@ -87,8 +90,15 @@ void set_split(const InterDomainPort& port, bool enabled) {
         port.eth_chan);
 }
 
-void send_command(const InterDomainPort& port, InterDomainCommand command) {
-    write_word(port, control_offset(port, ControlBlock::Field::command), static_cast<uint32_t>(command));
+// Request numbering relies on a single host writer per port.
+uint32_t send_command(const InterDomainPort& port, uint32_t replaced, InterDomainCommand command) {
+    const uint32_t request = next_inter_domain_request(replaced, command);
+    write_word(port, control_offset(port, ControlBlock::Field::command), request);
+    return request;
+}
+
+bool request_pending(const InterDomainRouterControl& c) {
+    return inter_domain_request_pending(c.command, c.command_ack);
 }
 
 template <typename Done>
@@ -105,10 +115,45 @@ std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Cl
     }
 }
 
+// Whether `request` finished by `deadline` with the router in one of the states `settled` (any state if empty).
+// A control block read can span a state transition. Callers that need the outcome must sample the state
+// again after observing the acknowledgment.
+bool wait_finished(
+    const InterDomainPort& port,
+    uint32_t request,
+    Clock::time_point deadline,
+    std::initializer_list<InterDomainState> settled) {
+    return wait_for(
+               port,
+               deadline,
+               [request, settled](const InterDomainRouterControl& c) {
+                   return c.command_ack == request &&
+                          (settled.size() == 0 || std::find(settled.begin(), settled.end(), c.state) != settled.end());
+               })
+        .has_value();
+}
+
+// The time a router takes to finish a request that waits on nothing but itself.
+constexpr auto kRouterAnswer = std::chrono::seconds(5);
+
 const RouterChannelLayout& layout_of(const InterDomainPort& port) {
     const auto* layout = fabric_context(port).get_builder_context().find_router_channel_layout(port.node, port.eth_chan);
     TT_FATAL(layout != nullptr, "inter-domain: no router on {} eth channel {}", port.node, port.eth_chan);
     return *layout;
+}
+
+// The peer increments this stream directly, so its ID must agree across both router layouts.
+uint32_t vc2_packets_received_stream(const InterDomainPort& port) {
+    // VC2 follows VC0 directly on routers without VC1, as in VC2_RECEIVER_CHANNEL.
+    const uint32_t channel = layout_of(port).senders[1].empty() ? 1 : 2;
+    const auto& streams = fabric_context(port).get_builder_context().get_stream_assignment(port.node.mesh_id);
+    TT_FATAL(
+        streams.has(StreamRole::RECEIVER_PKTS_SENT, channel, 0),
+        "inter-domain: {} eth channel {}: no packets-received stream for VC2's receiver channel {}",
+        port.node,
+        port.eth_chan,
+        channel);
+    return streams.id(StreamRole::RECEIVER_PKTS_SENT, channel, 0);
 }
 
 uint32_t layout_fingerprint(const InterDomainPort& port) {
@@ -118,16 +163,29 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
          {config.handshake_addr,
           config.inter_domain_ctrl_address,
           control_layout(port).size_of<ControlBlock>(),
+          control_offset(port, ControlBlock::Field::command_ack),
           control_offset(port, ControlBlock::Field::peer_marker),
           control_offset(port, ControlBlock::Field::marker),
           control_offset(port, ControlBlock::Field::refused_packets),
           control_offset(port, ControlBlock::Field::oversized_drops),
+          control_offset(port, ControlBlock::Field::peer_flag_reserved),
+          control_offset(port, ControlBlock::Field::peer_flag),
+          // the peer's credit frames copy its receiver's counter block over this sender's
+          config.to_sender_channel_remote_ack_counters_base_addr,
+          config.to_sender_channel_remote_completion_counters_base_addr,
+          config.receiver_channel_remote_ack_counters_base_addr,
+          config.receiver_channel_remote_completion_counters_base_addr,
+          size_t{vc2_packets_received_stream(port)},
+          // the receiver indexes its per-sender-channel credit arrays (NUM_SENDER_CHANNELS) by the peer's channel id
+          config.num_used_sender_channels,
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
           fabric_context(port).get_fabric_packet_header_size_bytes()}) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
     }
     return h;
 }
+
+bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
 
 }  // namespace
 
@@ -192,6 +250,13 @@ void connect_inter_domain(
         port.node,
         port.eth_chan);
     TT_FATAL(
+        timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
+        "inter-domain: {} eth channel {}: connect timeout {} ms is not in 1..{} ms",
+        port.node,
+        port.eth_chan,
+        timeout.count(),
+        std::numeric_limits<uint32_t>::max());
+    TT_FATAL(
         peer.layout_fingerprint == layout_fingerprint(port),
         "inter-domain: {} eth channel {}: domain {}'s router L1 layout differs from this one's",
         port.node,
@@ -199,11 +264,18 @@ void connect_inter_domain(
         peer.domain_id);
     const auto before = get_inter_domain_control(port);
     TT_FATAL(
-        before.state == InterDomainState::DRAIN && before.command == InterDomainCommand::NONE,
+        before.state == InterDomainState::DRAIN,
         "inter-domain: {} eth channel {} is {}, not DRAIN",
         port.node,
         port.eth_chan,
         enchantum::to_string(before.state));
+    TT_FATAL(
+        !request_pending(before),
+        "inter-domain: {} eth channel {} has an unfinished request {:#x} (finished {:#x})",
+        port.node,
+        port.eth_chan,
+        before.command,
+        before.command_ack);
     // the peer's slots may be smaller than this router's (its packets too large for one go as pieces) or larger
     const auto header_size = static_cast<uint32_t>(fabric_context(port).get_fabric_packet_header_size_bytes());
     const auto slot_size = static_cast<uint32_t>(router_config(port).channel_buffer_size_bytes);
@@ -255,21 +327,42 @@ void connect_inter_domain(
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_addr), peer.vc2_receiver_channel_addr);
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_slots), peer.vc2_receiver_channel_slots);
     write_word(port, control_offset(port, ControlBlock::Field::peer_max_packet_size_bytes), peer.max_packet_size_bytes);
-    send_command(port, InterDomainCommand::CONNECT);
+    const uint32_t request = send_command(port, before.command, InterDomainCommand::CONNECT);
 
-    auto settled = [](const InterDomainRouterControl& c) { return c.command == InterDomainCommand::NONE; };
-    auto c = wait_for(port, Clock::now() + timeout, settled);
-    if (!c) {
-        send_command(port, InterDomainCommand::ABORT);
-        (void)wait_for(port, Clock::now() + std::chrono::seconds(5), settled);
-        TT_THROW("inter-domain: {} eth channel {}: no peer within {} ms", port.node, port.eth_chan, timeout.count());
+    const bool aborted = !wait_finished(port, request, Clock::now() + timeout, {});
+    if (aborted) {
+        const uint32_t abort = send_command(port, request, InterDomainCommand::ABORT);
+        if (!wait_finished(port, abort, Clock::now() + kRouterAnswer, {})) {
+            const auto now = get_inter_domain_control(port);
+            TT_THROW(
+                "inter-domain: {} eth channel {}: router did not answer: connect {:#x} and abort {:#x} unfinished "
+                "(finished {:#x}), state {}",
+                port.node,
+                port.eth_chan,
+                request,
+                abort,
+                now.command_ack,
+                enchantum::to_string(now.state));
+        }
     }
-    TT_FATAL(
-        c->state == InterDomainState::SERVICE_TRAFFIC,
-        "inter-domain: {} eth channel {}: connect to domain {} failed (peer metadata doesn't match this router)",
-        port.node,
-        port.eth_chan,
-        peer.domain_id);
+    const auto c = get_inter_domain_control(port);
+    if (c.state != InterDomainState::SERVICE_TRAFFIC) {
+        TT_FATAL(
+            c.state == InterDomainState::DRAIN,
+            "inter-domain: {} eth channel {}: connect to domain {} left the router in {}",
+            port.node,
+            port.eth_chan,
+            peer.domain_id,
+            enchantum::to_string(c.state));
+        write_word(port, control_offset(port, ControlBlock::Field::peer_domain_id), before.peer_domain_id);
+        TT_THROW(
+            "inter-domain: {} eth channel {}: {}",
+            port.node,
+            port.eth_chan,
+            aborted
+                ? fmt::format("no peer within {} ms", timeout.count())
+                : fmt::format("connect to domain {} failed (peer metadata doesn't match this router)", peer.domain_id));
+    }
     log_info(
         tt::LogFabric,
         "inter-domain: {} eth channel {} connected, domain {} -> {}",
@@ -288,35 +381,39 @@ void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chron
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
-    auto drained = [](const InterDomainRouterControl& c) {
-        return c.command == InterDomainCommand::NONE && c.state == InterDomainState::DRAIN;
+    const auto warn_oversized_drops = [&port](uint32_t drops) {
+        if (drops != 0) {
+            log_warning(
+                tt::LogFabric,
+                "inter-domain: {} eth channel {}: dropped {} packets too large for the peer's slots (only unicast "
+                "writes, fused with an atomic increment or not, are split)",
+                port.node,
+                port.eth_chan,
+                drops);
+        }
     };
-    // nothing more splits onto it: what already did drains with the rest of its traffic
     set_split(port, false);
-    send_command(port, force ? InterDomainCommand::FORCE_DISCONNECT : InterDomainCommand::DISCONNECT);
-    if (!wait_for(port, Clock::now() + timeout, drained)) {
+    const auto before = get_inter_domain_control(port);
+    if (drained(before)) {
+        warn_oversized_drops(before.oversized_drops);
+        return;
+    }
+    const uint32_t request =
+        send_command(port, before.command, force ? InterDomainCommand::FORCE_DISCONNECT : InterDomainCommand::DISCONNECT);
+    if (!wait_finished(port, request, Clock::now() + timeout, {InterDomainState::DRAIN})) {
         log_warning(
             tt::LogFabric,
             "inter-domain: {} eth channel {}: no disconnect from the peer, forcing",
             port.node,
             port.eth_chan);
-        send_command(port, InterDomainCommand::FORCE_DISCONNECT);
+        const uint32_t fallback = send_command(port, request, InterDomainCommand::FORCE_DISCONNECT);
         TT_FATAL(
-            wait_for(port, Clock::now() + std::chrono::seconds(5), drained),
+            wait_finished(port, fallback, Clock::now() + kRouterAnswer, {InterDomainState::DRAIN}),
             "inter-domain: {} eth channel {}: router did not go back to DRAIN",
             port.node,
             port.eth_chan);
     }
-    const uint32_t drops = get_inter_domain_oversized_drops(port);
-    if (drops != 0) {
-        log_warning(
-            tt::LogFabric,
-            "inter-domain: {} eth channel {}: dropped {} packets too large for the peer's slots (only unicast writes, "
-            "fused with an atomic increment or not, are split)",
-            port.node,
-            port.eth_chan,
-            drops);
-    }
+    warn_oversized_drops(get_inter_domain_oversized_drops(port));
 }
 
 void append_inter_domain_connection_rt_args(
