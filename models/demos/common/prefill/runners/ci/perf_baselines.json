@@ -921,7 +921,7 @@
           "@252k": {
             "throughput_tok_s": 61655,
             "ttft_s": 4.24,
-            "chunk_time_ms": 80
+            "chunk_time_ms": 76
           },
           "@512k": {
             "throughput_tok_s": 55856,
@@ -931,7 +931,7 @@
           "@1M": {
             "throughput_tok_s": 47492,
             "ttft_s": 18.34,
-            "chunk_time_ms": 102
+            "chunk_time_ms": 96
           }
         }
       },
