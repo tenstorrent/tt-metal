@@ -316,6 +316,18 @@ if MTP_LEVELS:
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
 # Hybrid page pool v2: the engine finds each rank's D2D receiver from the exported pipeline descriptor.
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
+
+# Migration copies native index keys. Configure the same cache format on every rank and on decode.
+INDEXER_CACHE_DTYPE = None
+if "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
+    _indexer_dtype_name = os.environ["PREFILL_INDEXER_CACHE_DTYPE"]
+    INDEXER_CACHE_DTYPE = ADAPTER.indexer_cache_dtypes.get(_indexer_dtype_name)
+    if INDEXER_CACHE_DTYPE is None:
+        raise ValueError(
+            f"{ADAPTER.name} does not support PREFILL_INDEXER_CACHE_DTYPE={_indexer_dtype_name!r}. "
+            f"Supported overrides: {list(ADAPTER.indexer_cache_dtypes)}"
+        )
+
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
 # boundary links free again (free); see _D2DStageClock for what each costs. The CI summary (ci/summarize_ci_run.py)
@@ -1555,6 +1567,7 @@ def _print_config() -> None:
         ("PREFILL_MEDIA_MAX_REFS", f"{MEDIA_MAX_REFS} (H2D metadata {H2D_METADATA_SIZE_BYTES} B)"),
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
+        ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
         ("PREFILL_HYBRID_PAGE_POOL_V2", str(int(HYBRID_PAGE_POOL_V2))),
         ("PREFILL_LAYER_ACK_D2H", os.environ.get("PREFILL_LAYER_ACK_D2H", "0")),
         ("PREFILL_D2D_TIMING", str(int(D2D_TIMING))),
@@ -1623,6 +1636,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "mtp_levels": MTP_LEVELS,
         "mtp_decode_levels": MTP_DECODE_LEVELS,
         "sparse_kv_cache_format": _sparse_kv_cache_format(),
+        "indexer_cache_dtype": INDEXER_CACHE_DTYPE,
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
@@ -1765,6 +1779,7 @@ def main() -> None:
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         sparse_kv_cache_format=_sparse_kv_cache_format(),
+        indexer_cache_dtype=INDEXER_CACHE_DTYPE,
         use_trace=USE_TRACE,
         overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
         loop_passes=loop_passes,

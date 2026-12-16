@@ -23,11 +23,14 @@ semaphores go to L1_SMALL (needs the L1_SMALL carve-out at mesh-open).
 from __future__ import annotations
 
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+
+if TYPE_CHECKING:
+    import ttnn
 
 
 class GLM53Adapter(MLAPrefillAdapter):
@@ -104,6 +107,15 @@ class GLM53Adapter(MLAPrefillAdapter):
             "up": t[sp + "up_proj.weight"].float(),
             "down": t[sp + "down_proj.weight"].float(),
         }
+
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        import ttnn
+
+        # GLM-5.2 and GLM-5.4 inherit the allocator but retain their fixed cache format.
+        if self.name != GLM53Adapter.name:
+            return {}
+        return {"bfloat8_b": ttnn.bfloat8_b, "bfloat4_b": ttnn.bfloat4_b}
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches): the scaled-FP8 (or bf16) KVPE cache and the

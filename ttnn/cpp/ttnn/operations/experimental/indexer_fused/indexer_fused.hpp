@@ -27,7 +27,7 @@ namespace ttnn::experimental {
 using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 
 // The fused DSA indexer stem. Per device (s, t), D = 128, r = S / G:
-//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
+//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8 or bf4)
 //   weights = (sum_t' hidden @ weights_proj)[t * r : (t + 1) * r]               (1, 1, r, H) bf16
 //   q       = heads(qr @ wq_b)                                                  (1, H, r, 128) bf8
 // With projected_q, qr and wq_b are the two-column position terms and two-row SSMax coefficients.

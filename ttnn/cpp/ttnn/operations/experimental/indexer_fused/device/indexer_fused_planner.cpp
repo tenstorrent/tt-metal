@@ -51,6 +51,7 @@ std::vector<uint32_t> inputs_key(const PlanInputs& in) {
         static_cast<uint32_t>(in.dtypes.weight),
         static_cast<uint32_t>(in.dtypes.wp),
         static_cast<uint32_t>(in.dtypes.affine),
+        static_cast<uint32_t>(in.dtypes.cache),
         static_cast<uint32_t>(in.rope),
         static_cast<uint32_t>(in.ssmax)};
 }
@@ -302,7 +303,7 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         // + beta). K_PARTIAL / W_PARTIAL / RELAY_ACC unpack to DEST (UnpackToDestFp32): configured from one of them,
         // the move would run at bf16 precision.
         {cb::FP32_SRCA_FMT, f32, 1, 0},
-        {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
+        {cb::K_CACHE, p.in.dtypes.cache, Rp * kTileRowTiles, 0},
         {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
         {cb::META_WRITER, DataType::UINT32, 1, (3 * kMetaStride) + ::indexer_fused::writer_tables_bytes(Rp)},
         {cb::RELAY_ACC, f32, kTileRowTiles, 0},

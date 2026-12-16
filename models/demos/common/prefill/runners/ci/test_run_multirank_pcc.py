@@ -132,7 +132,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE"):
+    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -863,9 +863,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotIn("has no baseline", result.stdout + result.stderr)
 
     def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
-        """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
+        """The split, eager run and cache format overrides reach every runner rank (tt-run
         forwards no PREFILL_*), and the config's other settings stay."""
-        knobs = {"PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10", "PREFILL_USE_TRACE": "0"}
+        knobs = {
+            "PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10",
+            "PREFILL_USE_TRACE": "0",
+            "PREFILL_INDEXER_CACHE_DTYPE": "bfloat4_b",
+        }
         result, records = self.run_harness(
             "glm53", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env=knobs, args=["--variant", "mtp_kv_share"]
         )
@@ -891,6 +895,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             ("PREFILL_PP_LAYER_COUNTS", "8,10,,10"),
             ("PREFILL_PP_LAYER_COUNTS", "8 10"),
             ("PREFILL_PP_LAYER_COUNTS", "0,78"),
+            ("PREFILL_INDEXER_CACHE_DTYPE", "bfloat4_b; false"),
             ("PREFILL_USE_TRACE", "yes"),
             ("PREFILL_USE_TRACE", "1; rm -rf x"),
         ):

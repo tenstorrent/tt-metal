@@ -152,7 +152,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             (resolve_sparse_kv_cache_format); never the dense bf8/TILE cache. One slot per layer, a layer that
             attends to another layer's KV (kv_source_layers, utils/kv_sharing.py) included: it writes the
             source's record into its own slot.
-          * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 TILE, ``index_head_dim``
+          * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 or bfp4 TILE, ``index_head_dim``
             wide). Cross-layer indexer reuse (``indexer_types``): only ``full`` layers own an indexer and write
             this cache (``shared`` layers reuse a prior full layer's top-k and never write), so it is sized to the
             FULL-layer count, not all layers — each full layer writes its compacted rank slot (see
@@ -167,6 +167,12 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
         from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+
+        index_dtype = params.indexer_cache_dtype
+        if index_dtype is None:
+            index_dtype = ttnn.bfloat8_b
+        elif index_dtype not in self.indexer_cache_dtypes.values():
+            raise ValueError(f"{self.name} does not support indexer_cache_dtype={index_dtype}")
 
         # KV dedup: seq_len/(sp*tp) rows per device instead of seq_len/sp. Both caches must use the same
         # tp_axis as the write op and the migration table.
@@ -203,7 +209,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
                 sp_axis=params.sp_axis,
                 num_kvpe_cache_layers=num_index_layers,
                 num_users=self.kv_cache_slots(params),
-                dtype=ttnn.bfloat8_b,
+                dtype=index_dtype,
                 tp_axis=kv_tp_axis,
                 bank_aligned=bank_aligned,
             )
