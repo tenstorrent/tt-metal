@@ -133,6 +133,7 @@ def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extr
     }
 
 
+NINE = (42, 43, 44, 45, 46, 47, 48, 49, 50)
 JOBS = {
     "j1": [
         _cell("es10", 10, "e31", "fl", "0", pair=False, rounds=2, export=False),  # a stream's clip
@@ -221,9 +222,12 @@ JOBS = {
     # update of 11:22 PST: fl5p4 at seeds 45-50, the job right behind j14 when j14 rendered fl6n
     "j16": [_cell("fl5p4n", 5, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
     # update of 12:42 PST (follow-up 24108): the sound rows again on the head with task 1990's second-pass sound for
-    # the web default 8 + 3: the default-on cells and fl6 (its seeds 44, 49, 50: lamp and loudness), off then on.
+    # the web default 8 + 3: the default-on cells, the two 8 + 3 cells whose landing waits (st6, fl15) and fl6 (its seeds 44, 49, 50: lamp
+    # and loudness), off then on.
     # On that head the table turns these cells on, so the off arm sends the switch as 0 (OFF_ZERO).
     "j17": [
+        _cell("st6s", 6, "l83", "st", "0"),
+        _cell("fl15s", 15, "l83", "fl", "1"),
         _cell("fl10s", 10, "l83", "fl", "1"),
         _cell("fl6s", 6, "l83", "fl", "1", seeds=(44, 49, 50)),
         _cell("st10s", 10, "l83", "st", "0"),
@@ -231,8 +235,18 @@ JOBS = {
         _cell("st5s", 5, "l83", "st", "0"),
         _cell("tx5s", 5, "l83", "tx", "1"),
     ],
+    # update of 13:02 PST: the loudness lines of the picker cells (4 + 3) again on the head with task 1990's second-pass
+    # sound for 4 + 3 (8f14ca6224ce), off then on: j18 the cell whose landing waits (fl10p4), j19 the four cells that
+    # went to nine seeds, on all nine.
+    "j18": [_cell("fl10p4s", 10, "l43", "fl", "1")],
+    "j19": [
+        _cell("fl5p4s", 5, "l43", "fl", "1", seeds=NINE),
+        _cell("st5p4s", 5, "l43", "st", "1", seeds=NINE),
+        _cell("st10p4s", 10, "l43", "st", "1", seeds=NINE),
+        _cell("tx10p4s", 10, "l43", "tx", "1", seeds=NINE),
+    ],
 }
-OFF_ZERO = JOB == "j17"  # the off arm sets the switch to 0, the off switch of the default-on table
+OFF_ZERO = JOB in ("j17", "j18", "j19")  # the off arm sets the switch to 0, the off switch of the default-on table
 
 
 def request_env(cell):
@@ -603,6 +617,9 @@ def _run(mesh_device):
 
             named = policy.LCM_DEVICE_STEP_ENV
         assert named == DEVICE_STEP, named
+        from models.tt_dit.pipelines.minimax_h3 import policy as _pol
+
+        refine_sound = {k: [list(r) for r in v] for k, v in getattr(_pol, "REFINE_SOUND_ON", {}).items()}
         assert isinstance(pipeline._prompt_reuse, dict) and isinstance(pipeline._keyframe_reuse, dict)
         prompt = (IN / "prompt.txt").read_text().strip() + TAIL
         picture = Image.open(IN / "home.png").convert("RGB")
@@ -614,6 +631,7 @@ def _run(mesh_device):
                 "skipped": [c["name"] for c in cells if c not in todo],
                 "ladder_near": [r for r in ladder if 75000 <= r <= 84000],
                 "ladder_len": len(ladder),
+                "refine_sound": refine_sound,  # the recipes whose refine pass gives the sound on this tree
                 "load_s": round(time.perf_counter() - t0, 2),
                 "host": socket.gethostname(),
                 "torch_threads": torch.get_num_threads(),
