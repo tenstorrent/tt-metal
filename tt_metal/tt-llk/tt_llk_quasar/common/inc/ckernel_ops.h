@@ -1112,7 +1112,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         TT_IP_FLAGS(0x94, (instr_mod1), false, false, false, false),                                                                \
         (TT_IP_IF(instr_mod1, 0x7) ? 0xfu : TT_IP_REG(lreg_dest)) /*DST_MASK*/,                                                     \
         ((TT_IP_IF(instr_mod1, 0x1) ? 0xeu : 0) | (TT_IP_IF(instr_mod1, 0x2) ? 0xfu : 0) | (TT_IP_IF(instr_mod1, 0x4) ? 0xeu : 0) | \
-         TT_IP_REG_IF(lreg_c, (instr_mod1), 0x003c) | TT_IP_REG_IF((imm12_math) & 15, (instr_mod1), 0x0060)) /*SRC_MASK*/)
+         TT_IP_REG_IF(lreg_c, (instr_mod1), 0x003c) | TT_IP_REG_IF(lreg_dest, (instr_mod1), 0x0060)) /*SRC_MASK*/)
 #define TT_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSHFT2(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSHFT2(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
