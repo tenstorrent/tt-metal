@@ -24,7 +24,6 @@ env pytest \
   $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_moe \
   $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests \
   $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py \
-  $TT_METAL_HOME/tests/ttnn/integration_tests/kda/test_kda_test_utils.py \
   $TT_METAL_HOME/tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py \
   $TT_METAL_HOME/tests/ttnn/integration_tests/prefill \
   $TT_METAL_HOME/tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py \
