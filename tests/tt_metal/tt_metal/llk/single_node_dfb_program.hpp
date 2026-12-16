@@ -46,6 +46,8 @@ struct Config {
     std::string compute_kernel;
     KernelSpec::CompileTimeArgs compile_time_args;
     ComputeHardwareConfig hw_config;
+    // Preprocessor defines of the compute kernel.
+    KernelSpec::CompilerOptions::Defines defines;
 };
 
 // Name of the DFB that input i streams through, for ComputeHardwareConfig::unpack_modes.
@@ -73,6 +75,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
         .unique_id = COMPUTE,
         .source = p.compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = p.defines},
         .compile_time_args = p.compile_time_args,
         .hw_config = p.hw_config,
     };
