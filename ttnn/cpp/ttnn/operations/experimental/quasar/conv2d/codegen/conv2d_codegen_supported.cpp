@@ -90,10 +90,17 @@ i64 tile_bytes_of(DataType dtype) {
 }
 
 // The rows a weight prepared for the call has in each of the window's forms: tap-major dense, and every tap padded
-// to whole tiles (TAPS).
+// to whole tiles (TAPS). TAPS with spans has both, the dense rows first.
 std::pair<i64, i64> prepared_rows(const Conv2dCall& c) {
     const i64 taps = static_cast<i64>(c.kernel[0]) * c.kernel[1];
     return {route_ceil32(taps * c.in_channels), taps * route_ceil32(c.in_channels)};
+}
+
+// Whether `rows` is the row count of a weight prepared for the call in one of the window's forms (plan_of tells
+// whether the call's window has the form).
+bool is_prepared_rows(const Conv2dCall& c, i64 rows) {
+    const auto [dense_rows, tap_rows] = prepared_rows(c);
+    return rows == dense_rows || rows == tap_rows || rows == dense_rows + tap_rows;
 }
 
 bool device_tensor_in_dram_interleaved(const Tensor& t) {
@@ -197,20 +204,32 @@ std::pair<i64, i64> l1_budgets(tt::tt_metal::distributed::MeshDevice* device) {
 
 // The weight prepared: [C_out, C_in, kH, kW] on the host -> [1, 1, K_pad, C_out_pad] in tile layout, interleaved
 // in DRAM, row (a * kW + b) * C_in + c holding weight[:, c, a, b] (with every tap padded to ceil32(C_in) rows for
-// TAPS), zeros in the padding.
-Tensor prepare_weight(const Conv2dCall& c, bool padded_taps, tt::tt_metal::distributed::MeshDevice* device) {
+// TAPS), zeros in the padding. TAPS with spans (`span_rows`, the plan's dense K tiles' rows): those rows unpadded
+// first, then the padded taps.
+Tensor prepare_weight(
+    const Conv2dCall& c, bool padded_taps, i64 span_rows, tt::tt_metal::distributed::MeshDevice* device) {
     const std::vector<bfloat16> w = c.weight.to_vector<bfloat16>();
     const i64 c_out = c.out_channels, c_in = c.in_channels, kh = c.kernel[0], kw = c.kernel[1];
     const i64 tap_rows = padded_taps ? route_ceil32(c_in) : c_in;
-    const i64 k_pad = route_ceil32(kh * kw * tap_rows);
+    TT_FATAL(
+        span_rows == 0 || (padded_taps && span_rows == kh * kw * c_in && span_rows % kTile == 0),
+        "conv2d: the spans' weight rows are {}, the window's {} unpadded rows in whole tiles",
+        span_rows,
+        kh * kw * c_in);
+    const i64 k_pad = route_ceil32(span_rows + kh * kw * tap_rows);
     const i64 c_pad = route_ceil32(c_out);
     std::vector<bfloat16> matrix(static_cast<std::size_t>(k_pad * c_pad), bfloat16(0.0f));
     for (i64 a = 0; a < kh; ++a) {
         for (i64 b = 0; b < kw; ++b) {
             for (i64 ci = 0; ci < c_in; ++ci) {
-                const i64 row = (a * kw + b) * tap_rows + ci;
+                const i64 row = span_rows + (a * kw + b) * tap_rows + ci;
+                const i64 span_row = (a * kw + b) * c_in + ci;
                 for (i64 o = 0; o < c_out; ++o) {
-                    matrix[row * c_pad + o] = w[((o * c_in + ci) * kh + a) * kw + b];
+                    const bfloat16 value = w[((o * c_in + ci) * kh + a) * kw + b];
+                    matrix[row * c_pad + o] = value;
+                    if (span_rows != 0) {
+                        matrix[span_row * c_pad + o] = value;
+                    }
                 }
             }
         }
@@ -431,10 +450,9 @@ std::string scope_refusal(const Conv2dCall& c) {
         // (a * kW + b) * C_in + c, which is this route's DENSE layout, and the call takes it as such (plan_of reads
         // the form from the rows). A native layout with the same shape and another row
         // order would be read wrongly.
-        const auto [dense_rows, tap_rows] = prepared_rows(c);
         if (c.weight.layout() != Layout::TILE || !tiles_32x32(c.weight) || c.weight.dtype() != DataType::BFLOAT16 ||
             !device_tensor_in_dram_interleaved(c.weight) || w_shape.rank() != 4 || w_shape[0] != 1 || w_shape[1] != 1 ||
-            (w_shape[2] != dense_rows && w_shape[2] != tap_rows) || w_shape[3] != route_ceil32(c.out_channels) ||
+            !is_prepared_rows(c, static_cast<i64>(w_shape[2])) || w_shape[3] != route_ceil32(c.out_channels) ||
             c.weight.padded_shape() != w_shape) {
             return "weight_form: a device weight not prepared by this route";
         }
@@ -517,8 +535,7 @@ bool weight_in_codegen_layout_only(const Conv2dCall& c) {
         return false;
     }
     const auto& shape = c.weight.logical_shape();
-    const auto [dense_rows, tap_rows] = prepared_rows(c);
-    if (shape.rank() != 4 || shape[0] != 1 || shape[1] != 1 || (shape[2] != dense_rows && shape[2] != tap_rows) ||
+    if (shape.rank() != 4 || shape[0] != 1 || shape[1] != 1 || !is_prepared_rows(c, static_cast<i64>(shape[2])) ||
         shape[3] != route_ceil32(c.out_channels) || c.weight.padded_shape() != shape) {
         return false;
     }
@@ -589,7 +606,8 @@ Conv2dCodegenResult run(const Conv2dCall& c) {
                 plan.geo.in_pitch);
         }
     }
-    const Tensor weight = on_host(c.weight) ? prepare_weight(c, plan.geo.taps_regime, device) : c.weight;
+    const Tensor weight =
+        on_host(c.weight) ? prepare_weight(c, plan.geo.taps_regime, plan.geo.span_tiles() * kTile, device) : c.weight;
     const Tensor bias = on_host(*c.bias) ? prepare_bias(*c.bias, c.out_channels, device) : *c.bias;
 
     const DeviceComputeKernelConfig config = resolved_compute_config(c);

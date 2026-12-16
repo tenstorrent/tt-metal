@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// conv2d, base design, regime TAPS with spans (the host's Geometry::spans_regime; CONV2D_SPANS in the kernels): which
+// units are gathered as spans and where a span's K tiles lie in an entry. One definition for the host (the plan rule,
+// conv2d_codegen_plan.cpp) and for the cluster's kernels (conv2d_reader.cpp, conv2d_compute.cpp), which must agree on
+// every unit.
+//
+// A span is what one window row reads for a whole tile-row: where the tile-row's 32 positions are consecutive
+// positions of one output row (unit stride, no padding, no dilation along the row), window row a of position q is the
+// kernel_w input sticks from stick q of the span on, so the 32 positions' window rows are 32 + kernel_w - 1 consecutive
+// sticks of one input row. The gather reader copies each of the kernel_h spans once, and the compute kernel unpacks
+// the window row's K tiles from it at the stick's pitch: tile row q of K tile j of the window row is the 32 values
+// from value 32 j of stick q on. With kernel_w * C_in a multiple of 32 a window row is whole K tiles, which hold
+// values (b * C_in + c) of the window row in order: the rows of a weight prepared tap-major without padding.
+//
+// A tile-row that crosses from one output row to the next (or holds the output's last positions) has no such span:
+// its positions are gathered tap by tap, as TAPS gathers them, and multiplied with the weight's padded taps. A unit is
+// gathered as spans where all its tile-rows have one (the fused unit's products of a K tile share the weight tile
+// across the unit's tile-rows).
+
+#include <cstdint>
+
+namespace conv2d_spans {
+
+constexpr uint32_t TILE = 32;  // positions of a tile-row, values of a tile's row
+
+// The K tiles of one window row.
+constexpr uint32_t row_tiles(uint32_t kernel_w, uint32_t in_c) { return kernel_w * in_c / TILE; }
+
+// The sticks of a span.
+constexpr uint32_t span_sticks(uint32_t kernel_w) { return TILE - 1 + kernel_w; }
+
+// From one window row's span to the next in an entry, in L1 rows one tile wide (32 values): the span, up to a whole
+// row.
+constexpr uint32_t span_rows(uint32_t kernel_w, uint32_t in_c) {
+    return (span_sticks(kernel_w) * in_c + TILE - 1) / TILE;
+}
+
+// Whether a regime can have spans at all: a window row is whole K tiles and a stick is whole face rows of 16 values.
+constexpr bool window_rows_are_tiles(uint32_t kernel_w, uint32_t in_c) {
+    return in_c % (TILE / 2) == 0 && (kernel_w * in_c) % TILE == 0;
+}
+
+// The first tile-row of the unit thread `thread` of `threads` takes in round `round`, as the gather reader gathers it:
+// a thread without a unit in the last round takes the round's first unit again.
+constexpr uint32_t unit_first_tile_row(
+    uint32_t round, uint32_t thread, uint32_t threads, uint32_t unit_tile_rows, uint32_t m_tiles) {
+    const uint32_t unit = round * threads + thread;
+    return (unit * unit_tile_rows >= m_tiles ? round * threads : unit) * unit_tile_rows;
+}
+
+// Whether the unit of `unit_tile_rows` tile-rows from `first_tile_row` on is gathered as spans: each of its tile-rows
+// (a tile-row past the output's last is the last one again) is 32 consecutive positions of one output row.
+constexpr bool unit_as_spans(
+    uint32_t first_tile_row, uint32_t unit_tile_rows, uint32_t m_tiles, uint32_t positions, uint32_t out_w) {
+    for (uint32_t i = 0; i < unit_tile_rows; ++i) {
+        const uint32_t row = first_tile_row + i < m_tiles ? first_tile_row + i : m_tiles - 1;
+        const uint32_t p0 = row * TILE;
+        if (p0 + TILE > positions || p0 % out_w + TILE > out_w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace conv2d_spans
