@@ -35,3 +35,10 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - Not hot: Steve's voice clip (ref2va) is -12.4 LUFS, peak 1.0, 90 samples at full scale. The hot level comes with the voice form.
 - Files: /home/smarton/fasth3/data/t2003/default/. Words/likeness: still to read (CPU).
 - fast: c21u08 job 308 queued 21:11 UTC. voice: blx04 chain retrying (blx04 busy with other owners' jobs); c21u08 has no ref2va_bf16.
+
+## 13:35 PST 12-16 (run 8079)
+- Fast form rows (c21u08 job 308, 68 s, seed 42, 4 fw): audio stepped at all 4, returned == last forward (diff 0.0), a == b (sha e6fa1571feb6ddf3), no dropped pass; LUFS -16.9, peak 0.918 (-0.74 dBFS), 0 clipped, side/mid -22.7 whole / -16.8 (1-2k) / -16.1 (2-4k), noise floor -61 dBFS (default form -78).
+- Words (faster-whisper, c31u02, read2003.py): default 11/11, fast 11/11 (words understood 1.0 both). Steve's old a2 s42 raw: 11/11, voice likeness 0.53. Prompt-only forms have no voice so their likeness is meaningless (-0.13, -0.04).
+- Serving read (subagent, /home/sulphur/ltx-server/ltx_server, read only): Flash ids h3-hyperflow-flash (fl2va_bf16) and -r2v (ref2va_bf16), both 6 steps; no stream/realtime Flash form. Fast sends MINIMAX_H3_FLASH_STEPS_JOB=4, H3_SOL_DENSE_JOB=1, MINIMAX_H3_LOWRES_STEPS=0 (text t2v adds LOWRES_STEPS=1 scale 2/3). High sends no Flash keys. -r2v worker env: LOWRES_STEPS=0, H3_SOL_ATTN=0. LoFi, table-floor and floor-every-canvas keys appear nowhere in serving (tree defaults: floor on, LoFi off).
+- Serving export (h3.py _pcm 1963-1982): Flash has no level entry; stereo step off; audio_limit.lift to -18 LUFS (max +15 dB, never down); audio_limit.limit ceiling -2 dBFS (5 ms ramp); then clip +-1, int16. So the heard Steve clip's -3 dB raw->served is this limiter.
+- c21u08 route down at 13:3x (loopback refused): text arms go to blx04 (chain-arms2003.sh card nofloor lofi6 lowres0, after the voice job). Voice job 197 failed in 3 s (pytest conftest clash from running the drive inside the tree); fixed in b5c4add3ed72 (drive copied to data/t2003/job); job 199 running.
