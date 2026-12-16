@@ -75,22 +75,30 @@ constexpr const char* kNeoChannelsKernelDir =
 // Harts: one band reader, the op's one weight reader, and the writers that return the credits of the borrowed output.
 // A writer hart returns one block's credit at a time and a NEO pushes a block a tile-row. One hart keeps up with NEOs
 // whose block is kNeoChannelsWriterBlockProducts products or more. Where a block is fewer, a single hart would still
-// be returning credits after the cluster's last product, and the cluster has a hart for every two NEOs. Every further
-// hart starts the cluster's kernels later, so a plan has no more of them than it needs.
+// be returning credits after the cluster's last product, and the cluster has a hart for every two NEOs. So has a
+// cluster that runs its tile-rows as one pass (Plan::dest_whole), whose blocks are all pushed at the pass's end. Every
+// further hart starts the cluster's kernels later, so a plan has no more of them than it needs.
 constexpr i64 kNeoChannelsBandReaders = 1;
 constexpr i64 kNeoChannelsWriters = 1;
 constexpr i64 kNeoChannelsShortBlockWriters = 2;
 constexpr i64 kNeoChannelsWriterBlockProducts = 8;
+constexpr i64 kNeoChannelsOnePassWriters = 2;
 // With several N groups the regime's own writer takes every block of the ring in order: one hart.
 constexpr i64 kNeoChannelsGroupWriters = 1;
 static_assert(
-    cg::kCompute % kNeoChannelsWriters == 0 && cg::kCompute % kNeoChannelsShortBlockWriters == 0,
+    cg::kCompute % kNeoChannelsWriters == 0 && cg::kCompute % kNeoChannelsShortBlockWriters == 0 &&
+        cg::kCompute % kNeoChannelsOnePassWriters == 0,
     "a writer hart returns the credits of whole NEOs");
 
 // The plan's writer harts: the factory's count for the kernel spec and the kernel's `writer_threads`.
 i64 neo_channels_writers(const cg::Plan& plan) {
     if (plan.g_n > 1) {
         return kNeoChannelsGroupWriters;
+    }
+    // A cluster that runs its tile-rows as one pass (Plan::dest_whole) pushes every block at the pass's end, one
+    // after another: two harts return those credits side by side.
+    if (plan.dest_whole()) {
+        return kNeoChannelsOnePassWriters;
     }
     const i64 block_products = plan.geo.k_t() * plan.n_neo();
     return block_products < kNeoChannelsWriterBlockProducts ? kNeoChannelsShortBlockWriters : kNeoChannelsWriters;
