@@ -478,8 +478,8 @@ ComputeActivations get_compute_activations(
     const bool int8_wrapping = binary::utils::is_8bit_wrapping_op(op_type, a_dtype);
     const bool is_integer_division =
         (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
-    // The post activations read DST as the binary LLK leaves it: 8-bit sub and mul work in an int32 lane, and int32
-    // division writes fp32.
+    // The post activations read DST as the binary LLK leaves it: 8-bit add, sub and mul work in an int32 lane, and
+    // int32 division writes fp32.
     std::optional<DataType> post_dtype = operation_attributes.input_dtype;
     if (int8_wrapping) {
         post_dtype = DataType::INT32;
@@ -547,12 +547,12 @@ ComputeActivations get_compute_activations(
         post_activations.insert(post_activations.begin(), *op_config.postprocess);
     }
 
-    // Subtract and multiply run in an int32 lane. The UInt8 packer clamps a lane outside 0..255 to 255
-    // and does not keep its low byte. Since Torch wraps these results modulo 256, we mask the lane to its
-    // low byte before the pack. Post activations should see this wrapped result. So we wrap the lane before
-    // the first activation and after every activation except the last. The mask after the last activation is the wrap
-    // for the pack. After a cast to a floating-point dtype the lane holds float bits. We skip the wrap until a later
-    // cast brings the lane back to an integer dtype.
+    // Add, subtract and multiply run in an int32 lane. The UInt8 packer clamps a lane outside 0..255 to 255
+    // and does not keep its low byte. A sum of two bytes can reach 510. Since Torch wraps these results modulo 256,
+    // we mask the lane to its low byte before the pack. Post activations should see this wrapped result. So we wrap
+    // the lane before the first activation and after every activation except the last. The mask after the last
+    // activation is the wrap for the pack. After a cast to a floating-point dtype the lane holds float bits. We skip
+    // the wrap until a later cast brings the lane back to an integer dtype.
     //   uint8: (d & 0xFF)
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
     // A cast from INT8 reads the lane as a byte, but the int8 wrap leaves the lane sign extended. So we mask the lane
@@ -628,7 +628,7 @@ std::vector<uint32_t> get_activation_scalar_values(
     const auto takes_runtime_scalars = [](const unary::EltwiseUnaryWithParam& op) {
         return unary::utils::takes_runtime_scalars(op.type());
     };
-    // Runs on every dispatch. Of the activations get_compute_activations adds, only the 8-bit sub/mul wrap takes
+    // Runs on every dispatch. Of the activations get_compute_activations adds, only the 8-bit add/sub/mul wrap takes
     // runtime scalars; create_descriptor checks this against the defines it generates.
     if (!binary::utils::is_8bit_wrapping_op(op_type, a_dtype) &&
         std::ranges::none_of(operation_attributes.lhs_activations, takes_runtime_scalars) &&
@@ -921,12 +921,14 @@ void for_each_core_runtime_args(
         }
     }
     // Scalar operand (no b): goes to the writer (tile path) or reader (row-major path); 0 when b is a tensor.
-    // An 8-bit sub or mul packs its scalar as INT32 and reads the 8-bit tensor as a zero-extended byte since the
+    // An 8-bit add, sub or mul packs its scalar as INT32 and reads the 8-bit tensor as a zero-extended byte since the
     // result is masked with & 0xFF. For example, int8 -5 - (-5):
     //   1. The scalar -5 is packed as 0xFFFFFFFB.
     //   2. The tensor value -5 is read as the byte 0xFB, which is 251.
     //   3. The sub computes 251 - (-5) = 256.
     //   4. The mask & 0xFF turns 256 into 0.
+    // An add follows the same steps. For int8 -5 + (-5), step 3 computes 251 + (-5) = 246 and step 4 keeps 246,
+    // which is the int8 value -10.
     // A mul follows the same steps. For int8 -5 * (-5), step 3 computes 251 * (-5) = -1255.
     // The low byte of -1255 is 0x19 and step 4 keeps it (int8 value 25).
     const uint32_t packed_scalar =
