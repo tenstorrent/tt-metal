@@ -1431,13 +1431,11 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
 // default on
 bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
 // PRV-10 (DESIGN §2.42): ILCF2's third read bound from the measured door (noc::door_read_floor) instead of the
-// unloaded slot loop at DOOR_LAT 162. PRVA (DESIGN §2.44): held behind this hook, on only together with the latest row's
-// block landing in DBK (a)'s chains (1D_ILLATE=1), never alone (alone it moves picks toward deeper blocks, measured slower:
+// unloaded slot loop at DOOR_LAT 162. Default since PRVA (DESIGN §2.44), landed together with the latest row's block
+// landing in DBK (a)'s chains (il_late_enabled), never alone (alone it moves picks toward deeper blocks, measured slower:
 // Galaxy q27_inproj_p128 2 / 32, 285764).
-// Held (PRVA landing rule, §2.44: the il set's rms grows 0.001 / 0.002 and the Galaxy move is unmeasured; the deep
-// il-bound loss of §4 PRV-1 is not priced). Debug hook 1D_ILDOOR (_debug.py): "1" prices the measured door (with
-// 1D_ILLATE=1); default off (the 162 loop)
-bool il_door_measured() { return debug::get_or("1D_ILDOOR", "") == "1"; }
+// Debug hook 1D_ILDOOR (_debug.py): "0" prices the unloaded slot loop at 162 instead (A / B only); default on
+bool il_door_measured() { return debug::get_or("1D_ILDOOR", "") != "0"; }
 // PRVA (DESIGN §2.44): DBK (a)'s in1 block, from in0 block k's delivery to in1 block k + 1 landed on the latest row, is
 // the later of one unloaded reader block (T1) and the busiest door's block: in order 0 every row issues block k + 1 only
 // after in0 block k (edge (a)), so the rows' requests of a block reach the door together; the door serves them first in,
@@ -1446,9 +1444,8 @@ bool il_door_measured() { return debug::get_or("1D_ILDOOR", "") == "1"; }
 // or link's work; nb blocks). That row's landing, its compute and the in0 credit, multicast and flag of block
 // k + 1 + nslot0 form the slot loop of nslot0 + 1 blocks (and the fill and the drain) priced in IL0's closed form; the
 // slot count nslot0 is a parameter there. Derived: no new constant (IL_ISS0, IL_RT and Rb exist).
-// Held with 1D_ILDOOR (§2.44). Debug hook 1D_ILLATE (_debug.py): "1" takes the latest row's landing; default off (T1,
-// the unloaded reader block)
-bool il_late_enabled() { return debug::get_or("1D_ILLATE", "") == "1"; }
+// Debug hook 1D_ILLATE (_debug.py): "0" keeps T1 alone (the unloaded reader block; A / B only); default on
+bool il_late_enabled() { return debug::get_or("1D_ILLATE", "") != "0"; }
 thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
 
 // one request stream on a link into a door: its length and each reader's last request index
@@ -2397,7 +2394,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // door_lat = IL_RT - 29 HOP - DELIVER = 162: FITTED in effect. PRV-10 (DESIGN §2.42): 285773 measured DOOR_LAT
         // = 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows, so the unloaded
         // loop is no bound; 162 stands in for a door's slots held longer while its responses wait on a shared link
-        // (§4 PRV-1). PRVA (§2.44): the measured door floor is held behind 1D_ILDOOR=1 (with 1D_ILLATE=1).
+        // (§4 PRV-1). PRVA (§2.44): the measured door floor is the default (1D_ILDOOR=0: the 162 loop, A / B only).
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
