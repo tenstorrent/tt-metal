@@ -1,0 +1,26 @@
+# Task 1971 notes (LCM device step on the other served LCM cells)
+
+State 2026-12-16 07:00 PST (run 7911):
+- Part A read done: SERVED-RECIPES.md. 'FIRST: served recipes' note: see below (posted or not).
+- No device job yet. No /home/smarton/fasth3/data/t1971 yet.
+
+## Pass/miss rules (written before any clip is opened; not to be rewritten)
+Per cell, on switched on against off from the same noise, seeds 42-44:
+- VBench: pass when on's mean of each dimension is not below off's mean by more than off's own seed SD (3 seeds) of that dimension; a line within 0.002 of its bar is rescored on CPU.
+- Background stability: pass when the swim ratio on / off of each seed is inside 1 +- twice off's seed-to-seed spread (SD / mean), and never over 1.25.
+- Look: side-by-side of the worst frame of each pair (lowest frame PSNR): no seam, tile edge, banding or artifact in on that off lacks.
+- Sound: its own quality (loudness, clipping, silence share) alike in both arms: loudness within 1 LU, no new clipping.
+- Model-free clip measures (still-pixel flicker; first-frames luma and detail at frames 0, 8, 24, 120 against the start picture): on within off's seed spread; luma lines are read on raw clips.
+- PSNR, PCC, audio cosine: a first pass only; a miss is reported, never a drop.
+- Seconds: saving = off - on of the steady clips; reported with stage split, load and chip clock. A cell passes only if all the above pass; a cell that swims does not land.
+
+## Plan (jobs on blx04 through its broker, 570 s budget each, one model load a job)
+- J1: ErosMax 10 s first + last: 3 + 1 Euler stream form (1 untimed + 6 timed), 8 + 3 LCM off (1 + 6), 8 + 3 LCM on (1 + 6). About 60 load + 35 cold + 7 x 6.5 + 7 x 14 + 7 x 13.3 = 330 s.
+- J2: ErosMax 8 + 3 10 s start picture (off 1 + 3, on 1 + 3) and text (same): 16 clips x 14 = 225 s + load and cold 110 = 335 s.
+- J3: ErosMax 8 + 3 at 5 s, three kinds, off / on 1 + 3 each: 24 clips x 7.5 = 180 s + cold shapes.
+- J4: ErosMax 4 + 3 at 10 s and 5 s (picker 4), first + last and start picture.
+- J5: 8 + 3 at 6 s and 15 s if a job has room; Mystic adapter 4 + 3 and the test splits last, only with room.
+- Count: 4 jobs sure, 5 at most: about 6-7 box-minutes each, 35 box-minutes; under 8 jobs and 2 box-hours.
+
+## Next step
+Post the FIRST note, obligation progress, then build the kit from tt-project/t1965 (branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l).
