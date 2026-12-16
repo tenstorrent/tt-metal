@@ -57,6 +57,9 @@ NUM_LAYERS = 30
 # configs/magi2_refiner.json attn_config: 8x4x4 window blocks, grid mode, radius 2 on each axis.
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
 K_CHUNK = 256
+# Fabric buffers per channel of the all-gather matmuls' muxes (the last core row): 16 keeps their circular buffers
+# (6 channels x 16 x 8 KB) below the window attention's L1 semaphores on that row; 24 reaches past them.
+AG_MUX_BUFFERS = 16
 WORKER_GRID = (11, 10)  # the window attention's cores: all but the CCL column
 
 
@@ -238,7 +241,7 @@ class RefinerMLP(Module):
         lay, lin = self.layout, self.up_gate_proj
         xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
         if self.num_modality == 1:
-            u = lay.ag_matmul(xn, lin.weight.data, lin.compute)
+            u = lay.ag_matmul(xn, lin.weight.data, lin.compute, AG_MUX_BUFFERS)
         else:
             x = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
             u = _mm_linear(lin, x, seq.head_masks, seq.text_rows)
@@ -267,7 +270,7 @@ class RefinerLayer(Module):
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
         xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
         if att.num_modality == 1:
-            qkv = lay.ag_matmul(xn, lq.weight.data, lq.compute)
+            qkv = lay.ag_matmul(xn, lq.weight.data, lq.compute, AG_MUX_BUFFERS)
             g = _gate(lg, xn)
         else:
             x_full = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
@@ -433,8 +436,8 @@ class Magi2RefinerTransformer(Module):
                 lin.compute = cfg
                 if lin.weight.dtype == ttnn.bfloat16:
                     w = lin.weight.data
-                    lin.weight.data = ttnn.typecast(w, ttnn.bfloat8_b)
                     lin.weight.dtype = ttnn.bfloat8_b
+                    lin.weight.data = ttnn.typecast(w, ttnn.bfloat8_b)
                     ttnn.deallocate(w)
                     lin._release_derived()
             att.sdpa_compute = sdpa_cfg

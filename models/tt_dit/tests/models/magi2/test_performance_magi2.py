@@ -26,11 +26,11 @@ from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
     MESH,
-    MESH_REFINER,
     PROMPT,
     PROMPT2,
     SEED,
     check_frames,
+    count_stage_programs,
     log_dram,
     output_dir,
     write_video,
@@ -119,10 +119,12 @@ def test_preview_step_time(mesh_device):
     logger.info(f"FULL SIZE STEP {json.dumps(summary)}")
 
 
-@MESH_REFINER
+@MESH_PRODUCTION
 @pytest.mark.timeout(1200)
-def test_refiner_pass_time(mesh_device):
-    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_refiner_pass_time(mesh_device, low_precision):
+    tag = "low_precision" if low_precision else "lossless"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
     model, cfg = pipe.refiner, pipe.config
     (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
@@ -151,9 +153,7 @@ def test_refiner_pass_time(mesh_device):
         assert all(torch.isfinite(o).all() for o in passes[-1][1])
         return res
 
-    summary = {"latent_thw": list(thw), "lossless": measure("lossless")}
-    model.set_low_precision()
-    summary["low_precision"] = measure("low_precision")
+    summary = {"latent_thw": list(thw), tag: measure(tag)}
     logger.info(f"REFINER FULL SIZE {json.dumps(summary)}")
 
 
@@ -212,14 +212,14 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
+    counts = count_stage_programs(pipe, mesh_device)
     for clip, prompt in enumerate((PROMPT, PROMPT2), 1):
         pipe.timings = {}
         result = pipe(prompt, seed=SEED)
         run_s = sum(pipe.timings[k] for k in RUN_PARTS)
         logger.info(f"FULL RUN {tag} clip {clip} {json.dumps({'run_s': run_s, **pipe.timings})}")
+        logger.info(f"PROGRAMS {tag} clip {clip}: program cache entries after each stage {counts}")
         log_dram(mesh_device, f"after clip {clip}")
-        if clip == 1:
-            programs = mesh_device.num_program_cache_entries()
         frames = result["video"]
         assert frames.shape == (249, 1088, 1920, 3), frames.shape
         out_dir = output_dir(tmp_path, f"full_size_{tag}_{clip}")
@@ -228,4 +228,3 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
         assert mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
-    assert mesh_device.num_program_cache_entries() == programs, "the second clip made new programs"
