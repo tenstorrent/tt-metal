@@ -4,6 +4,7 @@
 
 #include "single_host_context.hpp"
 #include "dtype_size.hpp"
+#include "sub_context_checks.hpp"
 #include <tt_stl/assert.hpp>
 #include <algorithm>
 #include <cstring>
@@ -163,12 +164,11 @@ ContextPtr SingleHostContext::split(Color color [[maybe_unused]], Key key [[mayb
 }
 
 ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks) const {
-    TT_FATAL(
-        ranks.size() == 1 && ranks[0] == 0,
-        "create_sub_context: a single-host context only has rank 0, got {} ranks",
-        ranks.size());
+    check_sub_context_ranks(ranks, size(), rank());
     return std::make_shared<SingleHostContext>();
 }
+
+bool SingleHostContext::supports_tagged_sub_context() const { return true; }
 
 void SingleHostContext::revoke_and_shrink() {
     TT_THROW("method revoke_and_shrink is unsupported for single-host distributed contexts.");

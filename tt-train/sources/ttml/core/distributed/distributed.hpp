@@ -53,6 +53,13 @@ ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> placem
 // Whether `value` is sharded on mesh axis `axis`, as placements_per_axis reads it.
 bool is_sharded_on_axis(const ttnn::Tensor& value, uint32_t axis);
 
+// Whether a mesh of shape `shape` has devices on another host, given the box this host's devices span
+// (MeshDeviceView::get_local_mesh_coord_range). Each host holds a box of a multi-host mesh (its descriptor's
+// host_topology), so this host's box is the whole mesh only when it holds every device.
+bool spans_several_hosts(
+    const tt::tt_metal::distributed::MeshShape& shape,
+    const tt::tt_metal::distributed::MeshCoordinateRange& local_devices);
+
 // The dim of a rank-`rank` tensor that `placement` shards along, a negative dim counted from the end, or nullopt where
 // it replicates.
 std::optional<int> shard_dim(const tt::tt_metal::distributed::MeshMapperConfig::Placement& placement, int rank);

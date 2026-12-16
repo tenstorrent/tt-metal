@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 import ttml
 from ttml.common.profiler_utils import profiler_marker
 from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
-from ttml.common.utils import apply_precision, no_grad, validate_clip_grad_norm
+from ttml.common.utils import apply_precision, no_grad
 from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
 
@@ -210,8 +210,6 @@ class SFTTrainer:
         self.eval_dataloader = eval_dataloader
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
-        if self.config.max_grad_norm > 0:
-            validate_clip_grad_norm(self.model)
 
         self._optimizer = self._build_optimizer(optimizer, precision)
         self._warn_about_fp32_frozen_parameters()
@@ -307,6 +305,8 @@ class SFTTrainer:
             for cb in list(self._callbacks):
                 cb.on_before_optimizer_step(self)
 
+            # After the sync: the norm adds up a sharded gradient's pieces over its sharded axes and counts a
+            # replicated one once, so replicated copies must already match (DDP mean, partial gradients summed).
             if cfg.max_grad_norm > 0:
                 ttml.core.clip_grad_norm(self.model.parameters(), cfg.max_grad_norm, 2.0, False)
 

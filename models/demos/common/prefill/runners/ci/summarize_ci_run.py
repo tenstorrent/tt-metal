@@ -57,9 +57,9 @@ _RANK_READY = re.compile(r"\[pp rank (\d+)\] setup complete, entering request lo
 # The last rank's output check on a perf-only leg (deepseek_v3_d_p/tt/runners/output_check.py).
 _OUTPUT_CHECK = re.compile(r"\[pp rank (\d+)\] OUTPUT_FINITE_CHECK (ok|FAIL)")
 
-# Chunks spanned by a throughput probe. A single chunk can run half again as long as its neighbours,
-# so one interval is too noisy to be a rate; eight is still under 5% of the shortest measured request.
+# Count retire intervals in forwards because a packed forward retires all its chunks together.
 _TPUT_WINDOW = 8
+_PACKED_START_WINDOW = 6
 
 
 def _log_files(root):
@@ -575,46 +575,51 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
             rec["ttft_s"][lbl] = end[d] - t0
             out.append(f"  ttft       {lbl:>14} (chunk {d:>3}): {rec['ttft_s'][lbl]:>12.3f} s")
 
-    out.append(f"throughput = tokens / wall time across up to {_TPUT_WINDOW} chunk retires centred on the probe")
-    if cpf > 1:
-        out.append("  (a packed forward's chunks retire together: windows span whole forwards)")
-    # A packed forward retires all its chunks at once, so only the last chunk of a forward (or the
-    # request's last chunk, which closes a short final forward) marks a point where the rate is known.
-    # A short final forward counts: whatever it costs beyond its share is time the request really spends.
-    forward_ends = [i for i in range(n) if (i + 1) % cpf == 0 or i == n - 1]
-    for lbl, d in probes((0, 50000, max_seq // 2, max_seq)):
-        # The rate is the retire cadence. A chunk's own latency covers every stage at once and so
-        # carries no information about how many chunks are in flight; only the interval between
-        # retires does. The window absorbs one slow chunk while staying short enough that the
-        # attention cost, which grows with depth, barely drifts across it.
-        lo, hi = max(0, d - _TPUT_WINDOW // 2), min(n - 1, d + _TPUT_WINDOW // 2)
-        # Snap to forward ends: credit exactly the chunks retired in (end[lo], end[hi]]. Otherwise a
-        # window edge inside a forward counts chunks that retired at the window's start, e.g. 4 chunks
-        # against the time of a 2-chunk tail forward. One chunk per forward leaves lo and hi as they are.
-        lo = max((i for i in forward_ends if i <= lo), default=forward_ends[0])
-        hi = min((i for i in forward_ends if i >= hi), default=forward_ends[-1])
-        # Every window must hold at least min_fwds retire intervals. Unpacked, one interval is a chunk and a
-        # window clipped at the request's edge still holds four. Packed, a clipped window can hold a single
-        # forward (the first probe: chunks 3 -> 7; the last: 403 -> 407 at 4 a forward), so one slow
-        # interval, such as the first forward after pipeline fill, sets the probe. Widen it away from the
-        # edge to two forwards, as many as an interior window holds at up to 4 chunks a forward (wider packing
-        # can widen interior windows too). A request of two forwards has one interval, and reports it.
-        min_fwds = 2 if cpf > 1 else 1
-        while sum(1 for i in forward_ends if lo < i <= hi) < min_fwds:
-            later = [i for i in forward_ends if i > hi]
-            earlier = [i for i in forward_ends if i < lo]
-            if later:
-                hi = later[0]
-            elif earlier:
-                lo = earlier[-1]
-            else:
-                break
-        if hi - lo < 1 or end[hi] <= end[lo]:
+    out.append(f"throughput = tokens / wall time across up to {_TPUT_WINDOW} forward retire intervals")
+    # A forward end is the last chunk that retires with that forward, including a short final forward.
+    forward_ends = [min(start + cpf, n) - 1 for start in range(0, n, cpf)]
+    last = len(forward_ends) - 1
+
+    def rate(left, right):
+        lo, hi = forward_ends[left], forward_ends[right]
+        # Count only tokens retired in (end[lo], end[hi]], excluding the starting forward.
+        if end[hi] <= end[lo]:
+            return None
+        return (hi - lo) * chunk_size / (end[hi] - end[lo])
+
+    tps_probes = probes((0, 50000, max_seq // 2, max_seq))
+    # An early probe such as @50k can shift back to the same window as the first chunk.
+    # Decide from the actual probe positions so this also works with other packing sizes.
+    shared_start = any(0 < d and d // cpf <= _TPUT_WINDOW // 2 for _, d in tps_probes)
+    for lbl, d in tps_probes:
+        at = d // cpf
+        left = max(0, at - _TPUT_WINDOW // 2)
+        if cpf > 1:
+            width = _PACKED_START_WINDOW if d == 0 and shared_start else _TPUT_WINDOW
+            left = min(left, max(0, last - width))
+            right = min(last, left + width)
+        else:
+            right = min(last, at + _TPUT_WINDOW // 2)
+        tput = rate(left, right)
+        if tput is None:
             out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {'-':>12}")
             continue
-        tput = (hi - lo) * chunk_size / (end[hi] - end[lo])
-        out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {tput:>12,.1f} tok/s")
+        window = f" (forwards {left + 1}-{right}, zero-based)" if cpf > 1 else ""
+        out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {tput:>12,.1f} tok/s{window}")
         rec["throughput_tok_s"][lbl] = tput
+
+    if cpf > 1 and not whole_chunk_acks:
+        # Use the first layer ack of the last forward as the observed start of drain. Only
+        # compare full windows here. The gated tail probe above still includes the entire request tail.
+        cutoff = spans[last * cpf][0]
+        before_drain = max((i for i, chunk in enumerate(forward_ends) if end[chunk] <= cutoff), default=-1)
+        if before_drain >= _TPUT_WINDOW:
+            sustained = rate(before_drain - _TPUT_WINDOW, before_drain)
+            if sustained is not None:
+                rec["pre_drain_throughput_tok_s"] = sustained
+                out.append(
+                    f"  pre-drain throughput (through chunk {forward_ends[before_drain]}): {sustained:,.1f} tok/s"
+                )
     return out, rec
 
 

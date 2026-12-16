@@ -284,11 +284,53 @@ def test_packed_throughput_without_forward_grouping_overcounts_the_tail():
 def test_packed_tail_probe_includes_the_short_final_forward():
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
 
-    # A padded 2-chunk final forward costing a full forward: @1M spans the last full forward and the tail,
-    # 6 chunks over 2 forwards' time, so the padding shows up in the number.
+    # Seven full forwards and a padded two-chunk tail cost eight full intervals.
     spans = _packed_spans(410, 4, 0.2, tail_s=0.2)
     _, rec = _perf_metrics(spans, 2560, 2, {409}, chunks_per_forward=4)
-    assert abs(rec["throughput_tok_s"]["@1M"] - 6 * 2560 / 0.4) < 1e-6
+    assert rec["throughput_tok_s"]["@1M"] == pytest.approx(30 * 2560 / 1.6)
+
+
+@pytest.mark.parametrize("cpf", [2, 4, 8])
+def test_packed_tps_forward_windows(cpf):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    # Uneven retires make the exact endpoints observable, including near either edge.
+    spans = [(i, i**2 + 1, 24) for i in range(21) for _ in range(cpf)]
+    probes = {0, 10 * cpf + 1, 21 * cpf - 1}
+    _, rec = _perf_metrics(spans, 2560, 2, probes, chunks_per_forward=cpf)
+    windows = [(0, 8), (6, 14), (12, 20)]
+    expected = [(hi - lo) * cpf * 2560 / (hi**2 - lo**2) for lo, hi in windows]
+    assert list(rec["throughput_tok_s"].values()) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("cpf, chunk_size, probe", [(4, 2560, 19), (8, 2560, 19), (2, 5120, 9)])
+def test_packed_first_probe_excludes_the_last_two_intervals_of_50k(cpf, chunk_size, probe):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    # The last two intervals take twice as long. Only the 50k probe should include them.
+    spans = [(i, i + 1 + max(0, i - 6), 24) for i in range(12) for _ in range(cpf)]
+    _, rec = _perf_metrics(spans, chunk_size, 2, {0, probe}, chunks_per_forward=cpf)
+    tokens = cpf * chunk_size
+    assert list(rec["throughput_tok_s"].values()) == [tokens, 8 * tokens / 10]
+
+
+def test_packed_tps_separates_pipeline_drain():
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    # The final forward starts at 10. Its first ack precedes the last two retires.
+    spans = [(i, i + 2 if i < 10 else 14, 24) for i in range(11) for _ in range(4)]
+    _, rec = _perf_metrics(spans, 2560, 2, {43}, chunks_per_forward=4)
+    assert rec["pre_drain_throughput_tok_s"] == 4 * 2560
+    assert list(rec["throughput_tok_s"].values()) == [32 * 2560 / 10]
+
+
+def test_short_packed_request_uses_available_intervals():
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    spans = _packed_spans(6, 4, 0.2, tail_s=0.1)
+    _, rec = _perf_metrics(spans, 2560, 2, {0, 5}, chunks_per_forward=4)
+    assert list(rec["throughput_tok_s"].values()) == pytest.approx([51200, 51200])
+    assert "pre_drain_throughput_tok_s" not in rec
 
 
 def test_packed_request_of_one_forward_reports_no_rate():

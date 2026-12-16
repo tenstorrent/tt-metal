@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "metal/common/program_utils.hpp"
+#include "metal/common/sdpa_work_split.hpp"
 #include "sdpa_bw_kv_device_operation.hpp"
 
 namespace {
@@ -72,35 +73,6 @@ const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 const std::string kComputeGradKeyDefKey = "COMPUTE_GRAD_KEY";
 const std::string kComputeGradValueDefKey = "COMPUTE_GRAD_VALUE";
 
-/**
- * Calculate work-balanced pair distribution for causal SDPA backward KV.
- *
- * For causal attention, K/V row k processes (Ht-k) Q tiles.
- * By pairing row k with row (Ht-1-k), each pair has constant work = Ht+1.
- *
- * @param total_pairs Total number of pairs = NC * St / 2
- * @param num_cores Number of cores to distribute across
- * @return Vector of (start_pair_idx, num_pairs) for each core
- */
-std::vector<std::pair<uint32_t, uint32_t>> calculate_balanced_pair_distribution(
-    uint32_t total_pairs, uint32_t num_cores) {
-    TT_FATAL(num_cores > 0, "calculate_balanced_pair_distribution: num_cores must be > 0");
-    std::vector<std::pair<uint32_t, uint32_t>> distribution;
-    distribution.reserve(num_cores);
-
-    const uint32_t pairs_per_core = total_pairs / num_cores;
-    const uint32_t remainder = total_pairs % num_cores;
-
-    uint32_t current_pair = 0;
-    for (uint32_t core = 0; core < num_cores; ++core) {
-        const uint32_t pairs_for_this_core = pairs_per_core + (core < remainder ? 1 : 0);
-        distribution.emplace_back(current_pair, pairs_for_this_core);
-        current_pair += pairs_for_this_core;
-    }
-
-    return distribution;
-}
-
 // How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
 // cores, pairs of a light and a heavy row (balanced parallelism), else split_work_to_cores' row split. Either way the
 // cores with work are the first `num_cores` of the walk, core i being {i / num_cores_y, i % num_cores_y}.
@@ -146,10 +118,10 @@ void assign_per_core_runtime_args_balanced(
     tt::tt_metal::Buffer* grad_value_buffer,
     const uint32_t num_cores,
     const uint32_t num_cores_y,
-    const std::vector<std::pair<uint32_t, uint32_t>>& pair_distribution) {
+    const std::vector<CoreItemRuns>& pair_distribution) {
     for (uint32_t i = 0; i < num_cores; i++) {
         const tt::tt_metal::CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        const auto& [start_pair_idx, num_pairs] = pair_distribution[i];
+        const auto [start_pair_idx, num_pairs] = pair_distribution[i].front();
 
         tt::tt_metal::KernelDescriptor::RTArgList reader_args;
         reader_args.push_back(grad_output_buffer);
@@ -240,15 +212,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     tt::tt_metal::CoreRangeSet core_group_2{};
     uint32_t num_rows_per_core_group_1 = 0;
     uint32_t num_rows_per_core_group_2 = 0;
-    std::vector<std::pair<uint32_t, uint32_t>> pair_distribution;
+    std::vector<CoreItemRuns> pair_distribution;
 
     if (use_balanced_parallelism) {
         num_cores = std::min(num_available_cores, total_pairs);
         all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_with_storage_grid_size, false);
         core_group_1 = all_cores;
 
-        pair_distribution = calculate_balanced_pair_distribution(total_pairs, num_cores);
-        num_rows_per_core_group_1 = pair_distribution.empty() ? 0 : pair_distribution[0].second * 2;
+        // Light/heavy pairs go out as contiguous blocks, the same rule as the forward work split.
+        pair_distribution = split_items_contiguous(total_pairs, num_cores);
+        num_rows_per_core_group_1 = pair_distribution.empty() ? 0 : pair_distribution[0].front().num_items * 2;
     } else {
         auto work_split = tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_rows_to_process);
         num_cores = std::get<0>(work_split);
@@ -460,7 +433,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     };
 
     if (use_balanced_parallelism) {
-        const uint32_t max_pairs_per_core = pair_distribution.empty() ? 0 : pair_distribution[0].second;
+        const uint32_t max_pairs_per_core = pair_distribution.empty() ? 0 : pair_distribution[0].front().num_items;
 
         std::vector<uint32_t> compute_args = {
             max_pairs_per_core,  // 0: num_pairs (max pairs per core)

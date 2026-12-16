@@ -31,9 +31,15 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
+from models.common.utility_functions import is_quasar, is_wormhole_b0
 
 
+@pytest.mark.xfail(
+    condition=is_quasar(),
+    reason="Debug probe, not expected to pass: the stem-sized input needs 3.67 MB per core and runs out of L1 "
+    "on the 2-core grid",
+    strict=False,
+)
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_conv2d_unpack_tilize_probe(mesh_device):
@@ -50,7 +56,7 @@ def test_quasar_conv2d_unpack_tilize_probe(mesh_device):
         pytest.xfail(
             "WH: the unpack-tilize probe kernel is Quasar-only; on WH the conv falls through to the fused "
             "conv_bmm_tilize, hitting the fast_tilize->matmul cadence race (kRaceGuardSpin family). Quasar-only "
-            "diagnostic; not the WH model path."
+            "diagnostic; not the WH model path. (#69464)"
         )
 
     # Folded-stem conv1 params (verbatim from the model / test_conv2d_stem.py). Shape unchanged so the probe

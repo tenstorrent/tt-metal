@@ -10,6 +10,9 @@ import os
 from dataclasses import dataclass
 
 import ttnn
+from models.demos.blackhole.qwen36.tt.prefill_matmul import SWIGLU_ROWS_MIN
+from models.demos.blackhole.qwen36.tt.prefill_matmul import enabled as prefill_matmul_enabled
+from models.demos.blackhole.qwen36.tt.prefill_matmul import fuses_silu, prefill_linear, prefill_swiglu, swiglu_enabled
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,13 @@ def load_mlp_weights(
     )
 
 
+def _rows(x):
+    m = 1
+    for d in list(x.shape)[:-1]:
+        m *= d
+    return m
+
+
 class Qwen36MLP:
     """SwiGLU feed-forward network for Qwen3.5."""
 
@@ -212,6 +222,27 @@ class Qwen36MLP:
             math_fidelity=fid, fp32_dest_acc_en=True, packer_l1_acc=True
         )
 
+    def _gate_up_fused(self):
+        """Tile-pair-interleaved [gate|up] weight for the fused SwiGLU prefill matmul (single chip); built once.
+        Call it before a trace capture: the first call allocates the weight."""
+        if getattr(self, "_gate_up_fused_w", None) is None:
+            import torch
+
+            from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
+
+            w = self.weights
+            gate = ttnn.to_torch(w.w1)
+            up = ttnn.to_torch(w.w3)
+            packed = prepare_for_fused_swiglu(torch.cat([gate, up], dim=-1), 1, gate_is_first=True)
+            self._gate_up_fused_w = ttnn.from_torch(
+                packed,
+                dtype=w.w1.dtype,
+                layout=w.w1.layout,
+                device=self.device,
+                memory_config=w.w1.memory_config(),
+            )
+        return self._gate_up_fused_w
+
     def forward(self, x, mode=None, decode_ar=None):
         # mode is unused (accepted only for a uniform signature with Qwen36MoE, which needs an
         # explicit decode/prefill mode); the dense MLP still infers its path from the input shape.
@@ -223,11 +254,27 @@ class Qwen36MLP:
         T = x.shape[1] if len(x.shape) >= 3 else 1
         ckc = self.compute_kernel_config_decode if T <= 1 else self.compute_kernel_config
         mc = ttnn.L1_MEMORY_CONFIG if T <= 512 else ttnn.DRAM_MEMORY_CONFIG
-        w1_out = ttnn.linear(x, w.w1, activation="silu", compute_kernel_config=ckc, memory_config=mc)
-        w3_out = ttnn.linear(x, w.w3, compute_kernel_config=ckc, memory_config=mc)
-        hidden = ttnn.mul(w1_out, w3_out, memory_config=mc)
+        silu_in_mul = False
+        if T > 1 and swiglu_enabled() and _rows(x) >= SWIGLU_ROWS_MIN:
+            hidden = prefill_swiglu(x, self._gate_up_fused(), ckc, memory_config=mc)
+            return self._down(hidden, T, ckc, mc)
+        if T > 1:
+            silu_in_mul = not fuses_silu(x, w.w1)
+            w1_out = prefill_linear(x, w.w1, ckc, activation=None if silu_in_mul else "silu", memory_config=mc)
+            w3_out = prefill_linear(x, w.w3, ckc, memory_config=mc)
+        else:
+            w1_out = ttnn.linear(x, w.w1, activation="silu", compute_kernel_config=ckc, memory_config=mc)
+            w3_out = ttnn.linear(x, w.w3, compute_kernel_config=ckc, memory_config=mc)
+        if silu_in_mul:
+            hidden = ttnn.mul(w1_out, w3_out, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mc)
+        else:
+            hidden = ttnn.mul(w1_out, w3_out, memory_config=mc)
         ttnn.deallocate(w1_out)
         ttnn.deallocate(w3_out)
+        return self._down(hidden, T, ckc, mc)
+
+    def _down(self, hidden, T, ckc, mc):
+        w = self.weights
         down_pc = None
         if (
             T > 1
@@ -235,7 +282,10 @@ class Qwen36MLP:
             and os.environ.get("QWEN9B_MLP_DOWN_AUTO") != "1"
         ):
             down_pc = self.args.prefill_progcfg(T, hidden.shape[-1], w.w2.shape[-1])
-        output = ttnn.linear(hidden, w.w2, compute_kernel_config=ckc, memory_config=mc, program_config=down_pc)
+        if T > 1 and (down_pc is None or prefill_matmul_enabled()):
+            output = prefill_linear(hidden, w.w2, ckc, memory_config=mc)
+        else:
+            output = ttnn.linear(hidden, w.w2, compute_kernel_config=ckc, memory_config=mc, program_config=down_pc)
         ttnn.deallocate(hidden)
         return output
 

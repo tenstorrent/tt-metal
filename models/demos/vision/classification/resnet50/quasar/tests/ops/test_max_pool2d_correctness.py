@@ -36,6 +36,7 @@ import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 # (in_h, in_w, channels, kernel, stride, padding) — all sizes chosen so N*H*W is tile-aligned (multiple
@@ -155,6 +156,7 @@ def _run_pool(mesh_device, is_max, in_h, in_w, channels, kernel, stride, padding
 # for the reduce-col strided tilize, at which point the op can describe the input as a single-face tiny-tile
 # and these pass (strict=False so the eventual XPASS is visible, not a failure).
 _QSR_2X2_XFAIL = pytest.mark.xfail(
+    condition=is_quasar(),
     reason="face_r_dim=4/num_faces=4 (2x2 window) unsupported on Quasar; awaiting LLK tiny-tile reduce support",
     strict=False,
 )
