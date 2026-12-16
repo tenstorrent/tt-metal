@@ -2007,6 +2007,15 @@ class TestLoad:
                 hf_format.load(model, ckpt, spec=tied_i8_spec)
         assert reshard_calls[0] == 0 and cached_shards and not placed
 
+        d_fused_i8 = tmp_path / "fused_i8"
+        d_fused_i8.mkdir()
+        save_checkpoint(d_fused_i8, {"f0": np.ones((2, 2), np.float32), "f1": np.zeros((2, 2), np.int8)})
+        fused_i8_spec = HfSpec(rules=(WeightRule.fuse("p1", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),))
+        with HfCheckpoint(d_fused_i8, allowed_dtypes=None) as ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, ckpt, spec=fused_i8_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
         # Direct checkpoint hit wins over aliases, and tied aliases work in allow_row_padding / slice_rows.
         d_alias_prio = tmp_path / "alias_prio"
         d_alias_prio.mkdir()
@@ -2102,11 +2111,11 @@ class TestLoad:
         )
         monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
 
-        def run_two(dirs, *, override_spec=None):
+        def run_two(dirs):
             def body(group, _fake):
                 tls.rank = group.rank
                 tls.group = group
-                return hf_format.load(model, dirs[group.rank], spec=override_spec)
+                return hf_format.load(model, dirs[group.rank])
 
             return run_ranks(2, body)
 
@@ -2201,6 +2210,40 @@ class TestLoad:
         big2 = big1.copy()
         big2[1000] = 999.0
         assert reader_mod._arg_sig(big1) != reader_mod._arg_sig(big2)
+
+        @dataclasses.dataclass(frozen=True)
+        class _CallableScale:
+            factor: float
+
+            def __call__(self, x):
+                return x * self.factor
+
+            def inv(self, x):
+                return x / self.factor
+
+        assert reader_mod._callable_sig(_CallableScale(2.0)) != reader_mod._callable_sig(_CallableScale(3.0))
+        assert reader_mod._callable_sig(_CallableScale(2.0).inv) != reader_mod._callable_sig(_CallableScale(3.0).inv)
+
+        reshards[:] = [0, 0]
+
+        def run_two_divergent_callable_dc(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            sc = _CallableScale(2.0 if group.rank == 0 else 3.0)
+            ct_spec = HfSpec(
+                rules=(
+                    WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(sc, sc.inv),)),
+                    WeightRule.one_to_one("p2", "b", (4, 2)),
+                )
+            )
+            return hf_format.load(model, d1, spec=ct_spec)
+
+        _, dc_dis_err = run_ranks(2, run_two_divergent_callable_dc)
+        assert set(dc_dis_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "the HF checkpoint and load options" in str(v)
+            for v in dc_dis_err.values()
+        ), dc_dis_err
+        assert reshards == [0, 0], "divergent callable dataclass must fail BEFORE FSDP reshard"
 
         def run_two_custom(group, _fake):
             tls.rank = group.rank
