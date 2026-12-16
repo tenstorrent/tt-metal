@@ -1166,9 +1166,7 @@ SCAN_SWEEP = dict(
         formats, [DestAccumulation.No, DestAccumulation.Yes]
     ),
     scan_chain=[False, True],
-    cumsum_compensated=lambda mathop, formats: cumsum_compensated_modes(
-        mathop, formats
-    ),
+    cumsum_compensated=cumsum_compensated_modes,
     input_dimensions=_SCAN_RAND_DIMENSIONS,
 )
 
@@ -2266,17 +2264,6 @@ _UNARY_PARTIAL_FACES = {
 }
 
 
-def _processed_face_mask(vector_mode, num_elements):
-    """Bool mask over the flat, tile- and face-ordered result: True where *vector_mode* runs the op."""
-    face = (torch.arange(num_elements) % MAX_TILE_ELEMENTS) // MAX_FACE_ELEMENTS
-    return torch.isin(face, torch.tensor(_UNARY_PARTIAL_FACES[vector_mode]))
-
-
-def unary_sfpu_iterations(vector_mode):
-    """One call over the whole tile walks its 32 rows; a per-face call walks one face's 8."""
-    return [32] if vector_mode == VectorMode.None_ else [8]
-
-
 # Shared with perf_eltwise_unary_sfpu.py. Float16_b only and approximation off: the vector
 # mode changes the dispatch around the op, not its format handling. Approximate Exp in
 # particular is left out: its clamped path (production's default) always runs RC, and the
@@ -2292,7 +2279,7 @@ UNARY_VECTOR_MODE_SWEEP = dict(
     ),
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     vector_mode=lambda mathop: _UNARY_VECTOR_MODES[mathop],
-    iterations=lambda vector_mode: unary_sfpu_iterations(vector_mode),
+    iterations=[8],  # a per-face call walks one face's 8 rows
     input_dimensions=[[64, 64]],
 )
 
@@ -2471,7 +2458,10 @@ def eltwise_unary_sfpu(
         )
         if vector_mode in _UNARY_PARTIAL_FACES:
             # The faces the vector mode skips keep the datacopied input (exact at Float16_b).
-            skipped = ~_processed_face_mask(vector_mode, golden_tensor.numel())
+            face = (
+                torch.arange(golden_tensor.numel()) % MAX_TILE_ELEMENTS
+            ) // MAX_FACE_ELEMENTS
+            skipped = ~torch.isin(face, torch.tensor(_UNARY_PARTIAL_FACES[vector_mode]))
             golden_tensor[skipped] = src_A.flatten().to(golden_tensor.dtype)[skipped]
 
     configuration = build_eltwise_unary_sfpu_config(

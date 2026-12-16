@@ -380,6 +380,7 @@ def _extra_slice_run(
     input_dimensions,
     approx_mode=ApproximationMode.No,
     clamp_negative=False,
+    **kwargs,
 ):
     eltwise_unary_sfpu(
         formats=formats,
@@ -396,6 +397,7 @@ def _extra_slice_run(
         run_types=ALL_PERF_RUN_TYPES,
         check_golden=False,
         loop_factor=16,
+        **kwargs,
     )
 
 
@@ -502,21 +504,13 @@ def test_perf_eltwise_unary_sfpu_column_scan(
     cumsum_compensated,
     input_dimensions,
 ):
-    eltwise_unary_sfpu(
-        formats=formats,
-        dest_acc=dest_acc,
-        approx_mode=ApproximationMode.No,
-        mathop=mathop,
-        fast_mode=FastMode.No,
-        input_dimensions=input_dimensions,
-        dest_sync=DestSync.Half,
-        clamp_negative=False,
-        unpack_to_dest=unpacks_to_dest(formats.input_format, dest_acc),
-        is_perf=True,
-        perf_report=perf_report,
-        run_types=ALL_PERF_RUN_TYPES,
-        check_golden=False,
-        loop_factor=16,
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        unpacks_to_dest(formats.input_format, dest_acc),
+        input_dimensions,
         scan_chain=scan_chain,
         cumsum_compensated=cumsum_compensated,
     )
