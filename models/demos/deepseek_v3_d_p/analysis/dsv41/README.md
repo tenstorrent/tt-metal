@@ -1,5 +1,10 @@
 # DeepSeek V4.1 Flash prefill on one Blackhole Galaxy
 
+**Replicated KV reads can reverse the baseline ranking.** The
+[implementation sensitivities](scaling.md) put TP1 ahead for 5,120 tokens
+if TP2 adds over 87.6 µs per sparse attention call. The figures below use
+the ideal baseline.
+
 **Test one-stage TP1 and TP2 together for 5,120-token requests.** At 131,072
 prior tokens TP2 leads at 25.57 ms of partial device service. TP1 wins
 when effective fabric bandwidth halves. See [ranking sensitivity](uncertainty.md),
