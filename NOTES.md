@@ -38,3 +38,26 @@
 - Next: write `drive1957.py` + `run1957.sh` (one voice process, split on, 4 forwards, arms off/on by the env key,
   blocks: off w+3 timed, on first+3 timed, on with off's inputs and seeds for the byte pairs), device-lint,
   submit one blx04 broker job (`-t 600`, preemptable), hand off `waiting` on it.
+
+### 04:42 PST 12-16 (run 7861, after the 4th compaction): device job design
+
+- `trace_denoise` is quad-only (pipeline_minimax_h3.py line 632), so the blx04 4x8 job has no trace release.
+- Kit to write in `tt-project/t1957/` from task 1949's copies (branch head 2aa0598cb038): `drive1957.py`,
+  `run1957.sh`, `blx04-submit.sh`, spec, env yaml, `unset.inc` (+ `MINIMAX_H3_CONDITION_SHORT_ROWS`), a table script.
+- Arms: `off` = `MINIMAX_H3_CONDITION_SHORT_ROWS=0`, `on` = key unset; both with `MINIMAX_H3_PROMPT_KEYFRAMES=1`.
+  One step list `(arm, letter, shift, seed)`, the input shift counted across arms (coordinator update 04:20 PST).
+- Voice process (ErosMax v1t, base pipeline, ref2va, `MINIMAX_H3_AUDIO_T_SHARD=1`, 4 forwards, rung 79872):
+  off w 0 40, off w 0 41, off a 2..4 seeds 42..44 (timed), on f 0 41 (first request on the short buffer; byte pair
+  with off w 41), on a 5..7 seeds 42..44 (timed, new inputs), on p 2..4 seeds 42..44 (the off arm's inputs: byte
+  pairs, not in the seconds table), then off a 8..10 if time is left (drift).
+- LightX2V process (Turbo pipeline + adapter `minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16`, sheet + first + last from
+  `/home/smarton/fasth3/data/t1857/in-B`, cache `/home/smarton/fasth3/data/t1707/dit_cache`, none of the ErosMax
+  keys): off w 41, off r 42, off r 43, on f 41, on r 42, on r 43. Runs last, cut first by the deadline.
+- Rows: unique tag per step, `sha` (pictures) and `audio_sha` (sound), set-up = first step end minus the median
+  forward, wall, sections, host load.
+- Tree for the job: `/home/smarton/fasth3/data/t1957/tree` = hard-link copy of `/home/smarton/fasth3/data/t1936/tree`
+  (commit c43101b15110) with the files that differ from my head copied over (`cp --remove-destination`); build
+  `/home/smarton/fasth3/data/builds/91b739f8f40b` (same key as my head's inputs: only models/ files differ).
+- Estimate on blx04: voice 45 s load + 48 s first clip + 14 clips x 10.5 s = 245 s; LightX2V about 145 s; budget 570 s.
+- Next: write the kit, stage, collect-only check, device-lint, occupancy, submit through `chain_job` under
+  `ttp detach`, hand off `waiting` (light wake) unless the job ends quickly.
