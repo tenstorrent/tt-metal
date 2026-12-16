@@ -1996,6 +1996,144 @@
   },
   "waiting": null
  },
+ "IX.6": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "bd004299-a011-4ade-a0b4-c6862d60e9be"
+  },
+  "attempt": 1,
+  "history": [
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-16T04:38:39"
+   }
+  ],
+  "role": "perf",
+  "started": "2026-12-16T01:28:40",
+  "status": "TODO",
+  "waiting": null
+ },
+ "IX.7": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "6b91e04e-dbff-45a1-b190-d4ebb69d1372"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 3.2,
+  "history": [
+   {
+    "reused": [
+     "IX.7#test_determinism",
+     "IX.7#test_chunk8192_reference",
+     "IX.7#test_packed_fast_tier",
+     "IX.7#test_packed_deep_sweep",
+     "IX.7#test_no_rebuild",
+     "IX.7#test_packed_walls",
+     "IX.7#test_packed_walls.6.0",
+     "IX.7#test_packed_walls.7.0",
+     "IX.7#test_packed_walls.8.0",
+     "IX.7#test_skip_positions",
+     "IX.7#test_served_isolation",
+     "IX.7#test_ix4_block_topk_isolation",
+     "IX.7#test_long_paths_forced_reference",
+     "IX.7#test_long_paths_consistency"
+    ],
+    "s": 3.2,
+    "status": "PASS",
+    "t": "2026-12-16T06:32:26"
+   }
+  ],
+  "last_run": "2026-12-16T06:32:24",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/IX.7.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "IX.7#test_determinism",
+    "IX.7#test_chunk8192_reference",
+    "IX.7#test_packed_fast_tier",
+    "IX.7#test_packed_deep_sweep",
+    "IX.7#test_no_rebuild",
+    "IX.7#test_packed_walls",
+    "IX.7#test_packed_walls.6.0",
+    "IX.7#test_packed_walls.7.0",
+    "IX.7#test_packed_walls.8.0",
+    "IX.7#test_skip_positions",
+    "IX.7#test_served_isolation",
+    "IX.7#test_ix4_block_topk_isolation",
+    "IX.7#test_long_paths_forced_reference",
+    "IX.7#test_long_paths_consistency"
+   ],
+   "units": {
+    "IX.7#test_chunk8192_reference": "fe77fdf0a329f094",
+    "IX.7#test_determinism": "fa241df2a0155f1c",
+    "IX.7#test_ix4_block_topk_isolation": "1fd0f721de760cae",
+    "IX.7#test_long_paths_consistency": "49cb0616e88bc980",
+    "IX.7#test_long_paths_forced_reference": "65e6ba70633952d5",
+    "IX.7#test_no_rebuild": "e51db8bc77be2186",
+    "IX.7#test_packed_deep_sweep": "7ff0c2ca6425bc7e",
+    "IX.7#test_packed_fast_tier": "8d68e21f85c589c4",
+    "IX.7#test_packed_walls": "3b0c6b6dd5a1aa09",
+    "IX.7#test_packed_walls.6.0": "d7a7fc8d63c006ac",
+    "IX.7#test_packed_walls.7.0": "9f031870ea3b6062",
+    "IX.7#test_packed_walls.8.0": "ebfe420a07de7996",
+    "IX.7#test_served_isolation": "e2797c3a3c6de435",
+    "IX.7#test_skip_positions": "93dcc5e56afb9d3a"
+   }
+  },
+  "started": "2026-12-16T06:32:20",
+  "status": "PASS",
+  "units": {
+   "IX.7#test_chunk8192_reference": "PASS",
+   "IX.7#test_determinism": "PASS",
+   "IX.7#test_ix4_block_topk_isolation": "PASS",
+   "IX.7#test_long_paths_consistency": "PASS",
+   "IX.7#test_long_paths_forced_reference": "PASS",
+   "IX.7#test_no_rebuild": "PASS",
+   "IX.7#test_packed_deep_sweep": "PASS",
+   "IX.7#test_packed_fast_tier": "PASS",
+   "IX.7#test_packed_walls": "PASS",
+   "IX.7#test_packed_walls.6.0": "PASS",
+   "IX.7#test_packed_walls.7.0": "PASS",
+   "IX.7#test_packed_walls.8.0": "PASS",
+   "IX.7#test_served_isolation": "PASS",
+   "IX.7#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "IZ.1": {
   "agent": {
    "defs": {

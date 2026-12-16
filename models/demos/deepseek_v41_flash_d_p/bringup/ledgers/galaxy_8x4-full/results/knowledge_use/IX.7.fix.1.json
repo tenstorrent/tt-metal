@@ -1,0 +1,65 @@
+{
+ "used": [
+  {
+   "id": "DS41-586",
+   "how": "IX.6's measured effect (-2.3/-1.5 % at 1M, 0 <= 262k, exact) quoted in CHANGELOG/README instead of re-probing; entry updated: the blocked MAC now ships (IX.7)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-585",
+   "how": "IX.5's ship / resumed call form (dynamic glued, 256 rows, q 128, keys_gathered + lane_ranges) reused for the byte-identity test via test_indexer_score_probe._words",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-586",
+   "evidence": "its Fix said 'none kept'; IX.7 ships the blocked MAC unconditionally (compute_indexer_score.cpp mul_accum_chunk under INDEXER_SCORE_QK_T); entry rewritten",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the ring indexer score leaves its output columns past kv unwritten: a full-tensor byte compare across processes differs (now DS41-587)",
+  "a kernel-only A/B against HEAD costs one process (device open) per side: kernel sources are built once a process (resident restarts)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the change removes per-head unpack calls, same ELWMULs"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "byte identity checked on both steady (ship) and resumed (write_start p+128) calls at 131k and 1M; IX.6's timing quoted for both paths (-2.3 steady / -1.5 resumed % at 1M)"
+  }
+ ],
+ "cited_only": [
+  "DS41-587"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.7",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T06:32:17",
+  "head": "98fa1210589",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.6_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.7.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.7.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix7_score_bytes.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_gate_mac_rows.hpp"
+  ]
+ }
+}

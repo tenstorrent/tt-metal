@@ -31,6 +31,9 @@
 #include "block_maxima_pool.hpp"
 #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
 #include "indexer_score_zones.hpp"   // diagnostic phase timers (IZ.1; off unless INDEXER_SCORE_ZONES)
+#ifdef INDEXER_SCORE_QK_T
+#include "indexer_gate_mac_rows.hpp"  // bring-up fork (IX.7): the S^T gate MAC as one blocked call
+#endif
 
 // qk subblock height (head rows per DEST pass).
 constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
@@ -224,6 +227,7 @@ inline void set_mul_mode() {
     MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::ROW, MATH_FIDELITY>(
         qk_cb, w_cb, 1 /*acc_to_dest*/)));
     UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(qk_cb, w_cb)));
+    UNPACK((indexer_gate_mac_rows::unpack_init()));  // IX.7: whole-tile SrcA / first-row-of-faces SrcB unpacks
     return;
 #endif
     set_mul_reconfig<qk_cb, w_cb, acc_cb>();
@@ -241,13 +245,16 @@ void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t
     CircularBuffer qk(qk_cb);
     qk.wait_front(chunk_heads);
     tile_regs_acquire();
-    for (uint32_t head = 0; head < chunk_heads; ++head) {
 #ifdef INDEXER_SCORE_QK_T
-        mul_tiles_bcast_rows(qk_cb, w_cb, head, w_base + head, 0);  // IL.1: S^T x the gate row
+    // IL.1 S^T x the gate row; IX.7: the row-broadcast MACs of heads 0.. in order as one unpack context and one math
+    // call for the chunk (the bytes of a mul_tiles_bcast_rows a head)
+    UNPACK((indexer_gate_mac_rows::unpack(qk_cb, w_cb, 0, w_base, chunk_heads)));
+    MATH((indexer_gate_mac_rows::math<MATH_FIDELITY>(chunk_heads)));
 #else
+    for (uint32_t head = 0; head < chunk_heads; ++head) {
         mul_tiles_bcast_cols(qk_cb, w_cb, head, w_base + head, 0);
-#endif
     }
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_l1_acc(first ? 0 : 1);  // first chunk overwrites, later chunks accumulate

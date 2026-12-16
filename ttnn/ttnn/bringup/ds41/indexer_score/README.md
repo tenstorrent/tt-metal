@@ -144,6 +144,9 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   The writer's block epilogues (block_keys 8: block_max_out fp32 + block_max_pin, block_bias) work unchanged on it:
   they read the untilized strip of the transposed-back bf16 tiles (deepseek_v41_flash_d_p IL.2: the candidate source
   and the re-index layers; tests/unit/test_qk_transposed.py case 6).
+  Under `qk_transposed` each score tile's gate MAC is one blocked call (kernels/indexer_gate_mac_rows.hpp: one unpack
+  context for all heads, whole-tile SrcA / first-row-of-faces SrcB unpacks, the same ELWMULs in the same order; the same
+  bytes; deepseek_v41_flash_d_p IX.6 / IX.7): -2 % a call at 1M, 0 at <= 262k (the gate MAC is FPU-bound).
 
 ## Diagnostics
 - Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program

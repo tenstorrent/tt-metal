@@ -144,3 +144,15 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
   device/kernels/indexer_score_common.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
   device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, indexer_score_nanobind.cpp, README.md,
   tests/unit/{test_block_max_compute.py (deleted), test_qk_transposed.py, test_held_mesh.py, test_block_max_output.py}.
+
+### The transposed score's gate MAC as one blocked call a score tile (IX.7; from IX.6)
+- What: with `qk_transposed` (define INDEXER_SCORE_QK_T) the compute kernel's `mul_accum_chunk` does a score tile's gate
+  MAC through `device/kernels/indexer_gate_mac_rows.hpp` instead of one `mul_tiles_bcast_rows` a head: one unpack context
+  for every head, a head's fp32 relu tile unpacked whole into SrcA, the gate tile's first row of faces into SrcB, and the
+  same ELWMUL row-broadcast instructions in the same head and fidelity order. Always on (no option, no attribute, no
+  hash entry); the non-transposed path is unchanged.
+- Why: OWNER 2026-12-16 (deepseek_v41_flash_d_p IX.7): removes work by construction with identical bytes.
+- Measured (IX.6, 8x4, the model's dynamic glued call, 256 rows, q 128): 0 score / block-maxima bytes differ on every
+  chip; -2.3 / -1.5 % a call at 1M (steady / resumed), 0 at 131k / 262k (the gate MAC is FPU-bound).
+- Needed by: deepseek_v41_flash_d_p IX.7.
+- Files: device/kernels/indexer_gate_mac_rows.hpp (new), device/kernels/compute_indexer_score.cpp, README.md.

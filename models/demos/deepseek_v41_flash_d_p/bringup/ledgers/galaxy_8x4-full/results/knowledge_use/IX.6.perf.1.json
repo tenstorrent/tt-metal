@@ -1,0 +1,93 @@
+{
+ "used": [
+  {
+   "id": "DS41-585",
+   "how": "picked the change (IX.5 option 1) and the positions / form of the probe from it; the probe reuses IX.5's ship form",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-542",
+   "how": "IL.1's zones (gate MAC ~1500-1558 unpacker cycles a tile) set the target; its note 'bf16 relu = no gain' meant the relu packs were not touched",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "K-52",
+   "how": "ran the IZ.1 zones probe with --no-precompile after its first run died in the collect pass",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "judged by the median of several windows / rounds a side, not one profiled run; looked at the slowest core, not the median core",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "K-30",
+   "how": "kept the gate MAC at the compute config's HiFi2 with the same operand order (qk in srcA, the gate in srcB): changing either changes the bytes",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-585",
+   "evidence": "IX.6 (2026-12-16): the gate MAC's per-head 'call overhead' is mostly the unpacker waiting on the FPU. IL.1's own zones (/scratch/dnijemcevic/il1/zones1.json, on+xt+qc128 @1M) give the math thread 1233 cycles a tile in the gate MAC (32 heads x 2 HiFi2 phases), and the relu packs are already one 4-tile pack_block a DEST pass (compute_indexer_score.cpp matmul_relu_pass). Cutting the gate MAC's unpacks to 2 whole-tile UNPACRs a head in one context (unpacker 1561 -> 950 cycles a tile, math 1308 -> 1084; IX.6 zones /scratch/dnijemcevic/ix6/zones_pair.json) moved the op -2.3 / -1.5 % at 1M and 0 at 131k / 262k (op probe, 0 bytes differ), the 3-layer model cells within +-0.2 ms. Halving the mode switches (2 q rows a switch) gives another -3.5 % at 1M but +2..5 % at 262k (the slowest core). The estimate -2.4..-4.7 ms a chunk at 1M does not hold: about -0.3 ms (blocked MAC) to -0.8 ms (with pairs).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the per-thread split of the shipped indexer score zones (math / pack, not only the unpacker) was in /scratch/dnijemcevic/il1/zones1.json but not in any knowledge entry: the gate MAC is at the FPU's floor on the math thread",
+  "tests/perf/test_iz1_score_zones.py's cleanup still used the pre-MW.1 key block_max_out (KeyError on every block case): fixed in IX.6"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated: the blocked MAC unpacks only the gate tile's first row of faces (512 values, not the 1024 of the standard row-broadcast unpack)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every op and model probe row is measured steady and resumed (write_start = p + 128): results/IX.6_report.md, results/probes/IX.6.json"
+  }
+ ],
+ "cited_only": [
+  "DS41-586"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.6",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T01:28:38",
+  "head": "bd2751bf82e",
+  "touched": [
+   "models/demos/common/bringup/knowledge/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.6_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.6.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/IX.6.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix6_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix6_score_blocked_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_gate_mac_rows.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp"
+  ]
+ }
+}

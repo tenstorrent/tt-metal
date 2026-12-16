@@ -1027,3 +1027,25 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   - A kernel-source edit makes the resident runner restart its process: a fresh open and load.
 - Per-chunk values (rule 20): none (a compile-time option; no new runtime argument). NON-MODEL CHANGES: none.
 - Re-run: see results/IX.6_report.md "Re-run".
+
+## IX.7 (fix role, OWNER 2026-12-16): the indexer score's blocked gate MAC as the only S^T path
+- What: IX.6's kernel only (results/IX.6_rejected.patch, kernel parts): ds41/indexer_score
+  device/kernels/indexer_gate_mac_rows.hpp (new, from results/IX.6_indexer_gate_mac_rows.hpp) and
+  compute_indexer_score.cpp: under INDEXER_SCORE_QK_T (qk_transposed) `set_mul_mode` adds the blocked unpack init and
+  `mul_accum_chunk` runs one blocked unpack + one math call a score tile instead of 32 mul_tiles_bcast_rows. No option,
+  attribute, hash entry, nanobind arg, setting or A/B test code (owner: small fork delta); no row-pair schedule.
+- Fork diff vs main (rule 24): the S^T path is the fork's own (IL.1), so this is one fork-only delta: +1 header
+  (117 lines), compute kernel +10 / -3 lines. Effect (IX.6): -2.3 / -1.5 % a call at 1M (steady / resumed), 0 at 131k / 262k.
+- Core map: unchanged (the same compute cores of the score program; matmul cores stay at the 110 cap; rule 18).
+- Byte identity vs HEAD (brief): tests/perf/test_ix7_score_bytes.py, layers 0-2 (no full load: layer 2 holds the first
+  plain TtIndexer, enough for the op at the model's shapes), seeded inputs, the model's ship / resumed call at 131k and
+  1M, each call twice: 0 of 384 per-chip hashes (score [..., :kv], block maxima) differ HEAD vs new; repeats identical.
+  Gotcha DS41-587: hash only [..., :kv] (the tail is unwritten memory: the first full-tensor attempt "differed").
+  HEAD's side needs HEAD's kernel in a separate process (kernel sources are built once a process): 3 extra opens here
+  (one wasted by the full-tensor hash).
+- Per-chunk values (rule 20): none touched (compile-time kernel path; no new runtime argument).
+- NON-MODEL CHANGES: none. Rebuild: ./build_metal.sh (new kernel header, GLOB'd).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IX.7 --spec $BRINGUP_SPEC --check`;
+  bytes: `<packed env> IX7_LAYERS=0,1,2 IX7_REPEAT=2 IX7_OUT=<file> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix7_score_bytes.py` (resident submit) on each side, then
+  `test_ix7_score_bytes.compare(a, b)`.
