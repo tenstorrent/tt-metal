@@ -99,19 +99,19 @@ def test_row_runs(rows, expected):
     assert _row_runs(torch.tensor(rows)) == expected
 
 
-@pytest.mark.parametrize(("raw", "expected"), [(None, "prefix"), ("prefix", "prefix"), ("text_audio", "text_audio")])
-def test_config_reads_the_sink_mode(monkeypatch, raw, expected):
+@pytest.mark.parametrize(("raw", "expected"), [(None, True), ("1", True), ("0", False)])
+def test_config_reads_whether_the_reference_media_stay_dense(monkeypatch, raw, expected):
     monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
-    monkeypatch.delenv("MINIMAX_H3_SOL_SINK", raising=False)
+    monkeypatch.delenv("MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE", raising=False)
     if raw is not None:
-        monkeypatch.setenv("MINIMAX_H3_SOL_SINK", raw)
-    assert MiniMaxH3SolConfig.from_env().sink == expected
+        monkeypatch.setenv("MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE", raw)
+    assert MiniMaxH3SolConfig.from_env().keep_video_reference_dense is expected
 
 
-def test_config_rejects_an_unknown_sink(monkeypatch, expect_error):
+def test_config_rejects_a_non_boolean_reference_switch(monkeypatch, expect_error):
     monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
-    monkeypatch.setenv("MINIMAX_H3_SOL_SINK", "everything")
-    with expect_error(ValueError, "MINIMAX_H3_SOL_SINK"):
+    monkeypatch.setenv("MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE", "everything")
+    with expect_error(ValueError, "MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE"):
         MiniMaxH3SolConfig.from_env()
 
 

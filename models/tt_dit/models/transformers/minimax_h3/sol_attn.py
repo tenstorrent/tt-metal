@@ -25,7 +25,7 @@ SOL_ATTN_ENV = "MINIMAX_H3_SOL_ATTN"
 SOL_TAU_ENV = "MINIMAX_H3_SOL_TAU"
 SOL_K_CHUNK_ENV = "MINIMAX_H3_SOL_K_CHUNK"
 SOL_PREFIX_ENV = "MINIMAX_H3_SOL_PREFIX"
-SOL_SINK_ENV = "MINIMAX_H3_SOL_SINK"
+SOL_KEEP_REFERENCE_DENSE_ENV = "MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE"
 SOL_LENGTH_TENSOR_ENV = "MINIMAX_H3_SOL_LENGTH_TENSOR"
 
 # The sparse op holds at most this many K pieces per shard.
@@ -42,9 +42,10 @@ class MiniMaxH3SolConfig:
     # Prefix query rows (everything before the video rows) attend densely inside the sparse op's mask.
     dense_prefix_queries: bool = False
     band: int = 1
-    # Exact sink: "prefix" pins every row before the video rows (the paper's sink); "text_audio" pins only the text and
-    # audio rows when the request supplies them as ranges (ref2va), so reference media is routed like the video rows.
-    sink: str = "prefix"
+    # The exact sink is every row before the video rows (the paper's sink), reference media included. False keeps only
+    # the text and audio rows exact when the request supplies them as ranges (ref2va), and routes the reference media
+    # like the video rows.
+    keep_video_reference_dense: bool = True
     # The sparse op reads the packed length from the dense ring op's device tensor, so one program serves a whole rung.
     length_tensor: bool = False
     # Diagnostics: read every routed mask back to the host for its kept fraction (`SolPrepass.last_density`).
@@ -61,14 +62,14 @@ class MiniMaxH3SolConfig:
         prefix = os.environ.get(SOL_PREFIX_ENV, "off")
         if prefix not in ("fused", "off"):
             raise ValueError(f"{SOL_PREFIX_ENV}={prefix!r} must be 'fused' or 'off'")
-        sink = os.environ.get(SOL_SINK_ENV, cls.sink)
-        if sink not in ("prefix", "text_audio"):
-            raise ValueError(f"{SOL_SINK_ENV}={sink!r} must be 'prefix' or 'text_audio'")
+        keep_reference = os.environ.get(SOL_KEEP_REFERENCE_DENSE_ENV, "1")
+        if keep_reference not in ("0", "1"):
+            raise ValueError(f"{SOL_KEEP_REFERENCE_DENSE_ENV}={keep_reference!r} must be '0' or '1'")
         length_tensor = os.environ.get(SOL_LENGTH_TENSOR_ENV, "0")
         if length_tensor not in ("0", "1"):
             raise ValueError(f"{SOL_LENGTH_TENSOR_ENV}={length_tensor!r} must be '0' or '1'")
         return cls(
-            sink=sink,
+            keep_video_reference_dense=keep_reference == "1",
             length_tensor=length_tensor == "1",
             tau=float(os.environ.get(SOL_TAU_ENV, cls.tau)),
             k_chunk=int(os.environ.get(SOL_K_CHUNK_ENV, cls.k_chunk)),
