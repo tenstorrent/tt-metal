@@ -63,7 +63,6 @@ def test_text_encoder_magi2(mesh_device, rows, tp, tmp_path, monkeypatch, reset_
         skip_layer=SKIP_LAYER,
         max_seq_len=2 * SEQ_LEN,
         hf_state_dict=hf_state_dict,
-        cache_dir=tmp_path / "weight_cache",
     )
     del hf_state_dict
     out = encoder.encode(ids)

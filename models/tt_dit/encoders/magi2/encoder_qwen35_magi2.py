@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Sequence
-from pathlib import Path
 
 import torch
 
@@ -81,12 +80,10 @@ class Qwen35TextEncoderMagi2:
         max_seq_len: int = 8192,
         sequence_length_buckets: Sequence[int] = SEQUENCE_LENGTH_BUCKETS,
         hf_state_dict=None,
-        cache_dir=None,
     ):
         """Config and weights from the checkpoint dir in HF_MODEL (MAGI-2 `text_encoder`). `hf_state_dict`
-        (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and then needs a fresh
-        `cache_dir` (qwen36 always writes a weight cache). Needs a 1xN or RxN mesh: TP along axis 1, the rows
-        replicas. Prompts are right-padded to the smallest of `sequence_length_buckets` (below `max_seq_len`) and
+        (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and is not cached. Needs a 1xN
+        or RxN mesh: TP along axis 1, the rows replicas. Prompts are right-padded to the smallest of `sequence_length_buckets` (below `max_seq_len`) and
         `max_seq_len` that holds them."""
         assert mesh_device.get_num_devices() > 1, "runs the qwen36 TP prefill path"
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
@@ -99,9 +96,9 @@ class Qwen35TextEncoderMagi2:
         if hf_state_dict is None:
             state_dict, cache_path = args.load_state_dict(), args.weight_cache_path()
         else:
-            assert cache_dir is not None, "hf_state_dict needs its own cache_dir"
-            state_dict, cache_path = remap_qwen36_state_dict(hf_state_dict), Path(cache_dir)
-            cache_path.mkdir(parents=True, exist_ok=True)
+            state_dict, cache_path = remap_qwen36_state_dict(hf_state_dict), None
+            # The embedding (models.ttt_compat Embedding) skips its cache only for dummy weights.
+            args.dummy_weights = True
         # Qwen36Model always builds an LM head; the encoder never runs it.
         state_dict.setdefault("output.weight", torch.zeros(args.vocab_size, args.dim, dtype=torch.bfloat16))
         self.mesh_device = mesh_device
