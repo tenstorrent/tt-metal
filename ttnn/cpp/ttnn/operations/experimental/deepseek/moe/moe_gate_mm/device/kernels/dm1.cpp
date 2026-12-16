@@ -84,20 +84,9 @@ void kernel_main() {
     // This kernel issues everything on NoC 1 (the writer NoC on Wormhole).
     Noc noc_obj(1);
     Semaphore<> partial_sem(partial_semaphore);
-    // The raw address is still needed for the remote partial-ready signal below.
-    const uint32_t semaphore_addr = get_semaphore(partial_semaphore);
-
-    const uint64_t partial_semaphore_noc_addr1 =
-        get_noc_addr(neighbor1_physical_x, neighbor1_physical_y, semaphore_addr);
-
-    const uint64_t partial_semaphore_noc_addr2 =
-        get_noc_addr(neighbor2_physical_x, neighbor2_physical_y, semaphore_addr);
 
     const uint32_t local_src_addr = cb_s2c_out.get_write_ptr();
     const uint32_t local_dst_addr = cb_w2c_in2.get_write_ptr();
-
-    // Use semaphore_inc<posted=true> with 1 transaction ID and flush barrier for trids
-    constexpr uint32_t semaphore_trid = 0x4;
 
     //-------------------------------------------------------------------------
     // Collector core
@@ -125,12 +114,8 @@ void kernel_main() {
     const uint32_t local_group_scores_dst_addr2 = local_group_scores_dst_addr1 + 8 * group_score_size;
 
     // The collector counts group-score and top8 arrivals on its own semaphore. Sharing the partial
-    // semaphore let an early increment satisfy the collector's partial wait and get zeroed, and the
-    // neighbor's partial write (a set to 1) overwrite increments that had already landed.
+    // semaphore let an early increment satisfy the collector's partial wait and get zeroed.
     Semaphore<> collector_sem(collector_semaphore);
-    const uint32_t collector_semaphore_addr = get_semaphore(collector_semaphore);
-    const uint64_t collector_semaphore_noc_addr =
-        get_noc_addr(collector_physical_x, collector_physical_y, collector_semaphore_addr);
 
     //-------------------------------------------------------------------------
     // Group masks (1 collector core -> 7 cores)
@@ -171,16 +156,9 @@ void kernel_main() {
             {.noc_x = neighbor2_physical_x, .noc_y = neighbor2_physical_y, .addr = local_dst_addr});
 
         // Signal neighbor2 that data is ready (increment their semaphore)
-        noc_inline_dw_write_set_state</*posted=*/true, /*set_val=*/true>(
-            partial_semaphore_noc_addr2, /*val=*/1, /*be=*/0xF, /*cmd_buf=*/write_at_cmd_buf, /*noc=*/1, vchannel);
-        noc_inline_dw_write_with_state<
-            /*update_addr_lo=*/false,
-            /*update_counter=*/true,
-            /*posted=*/true,
-            /*update_addr_hi=*/false,
-            /*update_val=*/false>(/*val=*/1);
+        partial_sem.up(noc_obj, neighbor2_physical_x, neighbor2_physical_y, 1, vchannel);
 
-        // Ensure write and semaphore have left the core before continuing
+        // Ensure the write has left the core before compute reuses its source
         noc_obj.async_writes_flushed<NocOptions::POSTED>();
 
         cb_c2w_rdy.pop_front(1);
@@ -203,20 +181,14 @@ void kernel_main() {
             {.noc_x = neighbor1_physical_x, .noc_y = neighbor1_physical_y, .addr = local_dst_addr});
 
         // Signal neighbor1 that data is ready (increment their semaphore)
-        noc_inline_dw_write_set_state</*posted=*/true, /*set_val=*/true>(
-            partial_semaphore_noc_addr1, /*val=*/1, /*be=*/0xF, /*cmd_buf=*/write_at_cmd_buf, /*noc=*/1, vchannel);
-        noc_inline_dw_write_with_state<
-            /*update_addr_lo=*/false,
-            /*update_counter=*/true,
-            /*posted=*/true,
-            /*update_addr_hi=*/false,
-            /*update_val=*/false>(/*val=*/1);
+        partial_sem.up(noc_obj, neighbor1_physical_x, neighbor1_physical_y, 1, vchannel);
 
-        // Ensure write and semaphore have left the core before continuing
+        // Ensure the write has left the core before compute reuses its source
         noc_obj.async_writes_flushed<NocOptions::POSTED>();
 
         cb_c2w_rdy.pop_front(1);
 
+        noc_obj.async_atomic_barrier();
         return;
     }
 
@@ -258,10 +230,8 @@ void kernel_main() {
             {.noc_x = collector_physical_x, .noc_y = collector_physical_y, .addr = local_group_scores_dst_addr2});
 
         // Signal the collector core that data is ready (increment their semaphore)
-        noc_async_write_set_trid(semaphore_trid, /*noc=*/1);
-        noc_semaphore_inc</*posted=*/true>(collector_semaphore_noc_addr, /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
-        noc_async_write_flushed_with_trid(semaphore_trid, /*noc=*/1);
-        noc_async_write_set_trid(0, /*noc=*/1);
+        collector_sem.up(noc_obj, collector_physical_x, collector_physical_y, 1, vchannel);
+        noc_obj.async_writes_flushed<NocOptions::POSTED>();
 
         // We are done with the group scores
         cb_c2w_rdy.pop_front(1);
@@ -293,12 +263,11 @@ void kernel_main() {
             {.noc_x = collector_physical_x, .noc_y = collector_physical_y, .addr = local_top8_dst_addr});
 
         // Signal the collector core that data is ready (increment their semaphore)
-        noc_async_write_set_trid(semaphore_trid, /*noc=*/1);
-        noc_semaphore_inc</*posted=*/true>(collector_semaphore_noc_addr, /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
-        noc_async_write_flushed_with_trid(semaphore_trid, /*noc=*/1);
-        noc_async_write_set_trid(0, /*noc=*/1);
+        collector_sem.up(noc_obj, collector_physical_x, collector_physical_y, 1, vchannel);
+        noc_obj.async_writes_flushed<NocOptions::POSTED>();
 
         cb_w2c_in8.pop_front(1);
+        noc_obj.async_atomic_barrier();
     }
 
     //-------------------------------------------------------------------------
