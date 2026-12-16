@@ -9,7 +9,8 @@ allocate_kv_cache for n = 1, 2, ... (global layers at full depth, local layers' 
 fails. Then, for 1, 2, ... up to that n, the caches are allocated, warmed up as the runner does, and one chunk of real
 tokens runs at the deepest position on the last slot, so weights, caches and a chunk's activations are all resident.
 The count climbs because a chunk that runs out of memory leaves the command queue unusable, so the first failure ends
-the search. Each depth runs untraced and with the tests' trace region reserved, as a traced runner opens the mesh.
+the search; a count whose caches no longer allocate after a chunk has run (the runtime's buffers stay resident) also
+ends it. Each depth runs untraced and with the tests' trace region reserved, as a traced runner opens the mesh.
 
 At 1,049,600, if ERGO_DOC_1M names a prompt, it then prefills chunk by chunk into the last slot, timed per chunk;
 the last chunk's layer inputs and outputs of one local and one global layer are saved, the next-token top-5 is
@@ -195,15 +196,21 @@ def test_prefill_capacity(mesh_device, device_params, depth):
         round(result["after_weights"]["free_mib"] - one["free_mib"], 1) if one["fits"] else None
     )
     tokens = json.loads(TTFT_DOC.read_text())["ids"][:CHUNK_SIZE]
-    fit, fit_kv = None, None
+    fit, kv = None, None
     for n in range(1, n_static + 1):
         logger.info(f"[ergo-cap] depth={depth} allocating {n} users with the adapter")
-        if fit_kv is not None:
-            _free(fit_kv)
+        if kv is not None:
+            _free(kv)
+            kv = None
         t = time.perf_counter()
-        kv = adapter.allocate_kv_cache(
-            mesh_device=mesh_device, hf_config=hf_config, params=replace(params, num_users=n)
-        )
+        try:
+            kv = adapter.allocate_kv_cache(
+                mesh_device=mesh_device, hf_config=hf_config, params=replace(params, num_users=n)
+            )
+        except RuntimeError as error:
+            logger.info(f"[ergo-cap] depth={depth} users={n} caches FAILED: {str(error).splitlines()[0][:300]}")
+            result["alloc_failure"] = {"users": n, "error": str(error).splitlines()[0][:300], **_dram(mesh_device)}
+            break
         alloc_s = time.perf_counter() - t
         after_kv = _dram(mesh_device)
         try:
@@ -215,8 +222,6 @@ def test_prefill_capacity(mesh_device, device_params, depth):
             result["chunk_failure"] = {"users": n, "error": str(error).splitlines()[0][:300]}
             break
         fit = {"users": n, "alloc_s": round(alloc_s, 1), "after_kv": after_kv, "after_chunk": _dram(mesh_device)}
-        fit_kv = kv
-    kv = fit_kv
     result["fit"] = fit
     logger.info(
         f"[ergo-cap] depth={depth} trace={trace_mib} MiB RESULT max users {fit and fit['users']} "
@@ -225,6 +230,11 @@ def test_prefill_capacity(mesh_device, device_params, depth):
     (RESULTS / f"capacity-{depth}-trace-{trace_mib}.json").write_text(json.dumps(result, indent=1))
     assert fit is not None, "no user count fits a chunk at the deepest position"
     if depth == DOC_DEPTH and DOC and not trace_mib and "chunk_failure" not in result:
+        if kv is None:
+            kv = adapter.allocate_kv_cache(
+                mesh_device=mesh_device, hf_config=hf_config, params=replace(params, num_users=fit["users"])
+            )
+            runtime.compile(kv)
         _document(mesh_device, runtime, kv, fit["users"] - 1, depth)
 
 
