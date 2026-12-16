@@ -65,24 +65,59 @@ The last step skips the noise draw and the re-upload of latents and levels. It i
 
 Stop condition not met: A is a host step off the recipe's needs, C and D need a profile.
 
-## Plan
+## State (03:50 PST, 7th compaction)
 
-1. Job 1 on yyz2-c21u08: warm-up + profile with host timers wrapped in my driver (staged tree unchanged).
-2. Cut A in the tree behind a default-on switch, CPU test for byte-identical output.
-3. Job 2: A/B in one process, arms as blocks, seeds 42-44, 2 untimed + 3 timed clips an arm, quiet.
-4. Land A alone if it passes. Limit: 4 device jobs, 40 box-minutes.
+Commits on the branch: 69838b46eec4 (code, cut A: scheduler `lcm_noise(i, sample, generator)` and
+`lcm_step(..., noise=None)`, the pipeline draws both noises after the forward's dispatch and before the first
+read-back; no switch; CPU test `test_lcm_noise_drawn_ahead_steps_to_the_same_bytes`, file 43 passed 1 skipped on
+the box's host cores), 7bbc19fe298b (kit in `tt-project/t1954/`), notes commits. Committed with
+`SKIP=check-models-do-not-import-tests` (the hook fails on untouched `models/tt_dit/tools/diffvae_bench.py:756`).
+Nothing landed yet.
 
-## State (03:32 PST, 4th compaction)
+Box yyz2-c21u08, my folder `/mnt/raid/smarton/fasth3-c21u08/t1954` (ledger 10971): `job.env`, `job/`, `cache/`,
+`tree-69838b46eec4` (hard links to the staged tree, my 5 changed files own inodes). SLIP, undone: writing my
+tree's COMMIT file went through the hard link into task 1946's staged tree's COMMIT (wrong 03:44:41-03:45:26 PST);
+restored to `c43101b15110`, ledger 10979, told in the 03:47 PST note. In a hard-linked copy: `rm` before writing.
 
-- Kit copied (sed 1951 -> 1954) to `tt-project/t1954/{send1954.sh,job1954.sh,drive1954.py}`, not yet adapted.
-- No box folder, no ledger entry, no device job, no code change yet.
+Device jobs (limit 4, 40 box-minutes): job 1 `p1` (profile, 135 s, done), job 2 `a1` (A/B of cut A, quiet,
+sent 03:46 PST, detached as `t1954-a1`; check
+`ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7846/t1954-a1.rc`).
+Outputs: `/home/smarton/fasth3/data/t1954/out/<tag>/` (rows.jsonl, run.log, RESULT, QUIET, clips, key planes),
+steps `/home/smarton/fasth3/data/t1954/chain-steps.log`, send log `c21-send.log`, broker records `broker/<tag>.rec`.
+
+## Job 1 (profile, tag p1; not clean: load 17-25, 1350 MHz; cache misses 0 after the first clip)
+
+Clip walls 8.80 / 8.87 / 8.80 s (timers on), timer overhead 1.84 us a call (under 1 ms a clip).
+Per clip (mean of seeds 42-44): low-res stage 2.764, refine stage 4.101; read-back waits 4.556 over 10 calls
+(the device computing), forward dispatch 1.220 over 5, uploads (`from_torch`) 0.410 over 41, `update` 0.347
+over 40, learned upscale 0.387, `randn` 0.127, `draw_request_latents` 0.094, `lcm_step` 0.089,
+`lowres_noise_rows` 0.066.
+
+Seed 43 timeline: text encode 0.36; `draw_request_latents` 0.032 on the main thread between the encodes;
+picture encode 0.28 (0.078 of it the read-back of the wave); `lowres_noise_rows` 0.066 on the main thread at
+the denoise start; small preamble 0.168; small forwards 0.654 / 0.673 / 0.650 (dispatch 0.15-0.26 + wait
+0.39-0.51); host part after non-last small steps 0.124 and 0.092; upscale 0.449 (dispatch 0.21 + read-back wait
+0.22); refine preamble 0.100; full forwards 1.907 / 1.906 (dispatch 0.30 + wait 1.61); host part after full
+step 1 0.143; audio 0.056; decode 1.20 (0.58 waiting on read-back threads, rest dispatch).
+
+Non-last LCM steps' host time on the critical path: 0.359 s a clip = noise draws 0.065 (cut A) + latent
+uploads 0.182 + rest 0.112.
+
+## Ranked candidates after the profile (s a clip)
+
+- B. LCM step on the device (no velocity read-back and latent re-upload on non-last steps): est. 0.2-0.3;
+  not byte-identical; follow-up.
+- G. The request's start noise drawn off the main thread under the text encode (`draw_request_latents` 0.032
+  + `lowres_noise_rows` 0.066): est. up to 0.098; byte-identical if the generators' order is kept; follow-up.
+- A. LCM noise drawn under the forward: est. 0.065-0.079; coded; job a1 measures it.
+- C. Learned upscale: half dispatch, half read-back wait; open whether host or device bounds it; follow-up.
+- D. Stage set-ups: needed uploads; no cut beyond G. E. Decode: device-bound. F. Encodes: compute.
 
 ## Next step
 
-1. Adapt the kit: modes prof (warm-up + host timers) and ab (blocks off/on/off/on), one process, no
-   private lock, `fasth3_ab.py` beside the driver. Data folder `/home/smarton/fasth3/data/t1954/`.
-2. Ledger entry, `/mnt/raid/smarton/fasth3-c21u08/t1954` (job.env, job/, jit cache copy of task 1951's),
-   device-lint, `ttp occupancy`, send job 1 with `ttp detach`.
-3. Code cut A: scheduler `lcm_noise(i, shape, dtype, generator)` + `lcm_step(..., noise=)`; pipeline draws
-   both noises after `transformer(**inputs)` and before the first readback. CPU test: byte-identical.
-4. Job 2 (A/B, quiet), ROWS note, land if it passes, final table.
+1. ROWS note for job 1 (if not yet posted). When `t1954-a1` ends: read `out/a1/` (rows.jsonl, RESULT, QUIET);
+   per-arm means of the timed clips, `sha`/`audio_sha` equal across arms per round and seed; ROWS note.
+2. If A passes (0.05 s or more on clean clips, byte-identical) or my go-ahead under message 3135: land branch
+   from origin/ltx-rt with 69838b46eec4 cherry-picked, `ttp checks --tests <test file> --base origin/ltx-rt`,
+   `ttp checks --target origin/ltx-rt`, ponytail lane, `ttp push --detach`, landed note, `bin/fasth3-gap-row`.
+3. Final table, result.json (`message`), follow-ups G, B, C.
