@@ -29,6 +29,25 @@ def configure_fabric(*, payload_bytes=8192):
     )
 
 
+def sampling_args(vocab_size, *, sampling_strategy="split"):
+    """Arguments of the TP4 decode sampler, shared with its device tests."""
+    if sampling_strategy not in ("split", "argmax"):
+        raise ValueError("Unknown common sampling strategy")
+    return SimpleNamespace(
+        vocab_size=vocab_size,
+        padded_vocab_size=vocab_size,
+        cluster_shape=(1, 4),
+        max_batch_size=32,
+        max_top_k=32,
+        pad_logits_to_power_of_2=False,
+        model_config={
+            "SAMPLING_AG_CONFIG": dict(
+                allow_force_argmax=sampling_strategy == "argmax", num_links=2, topology=ttnn.Topology.Ring
+            )
+        },
+    )
+
+
 class Qwen38Generator:
     def __init__(self, model, *, host_sampling=False, sampling_strategy="split"):
         self.model, self.mesh = model, model.mesh
@@ -37,21 +56,7 @@ class Qwen38Generator:
         self.batched_prefill = os.getenv("QWEN_BATCHED_PREFILL", "0") == "1"
         self.skip_intermediate_prefill_head = os.getenv("QWEN_PREFILL_SKIP_INTERMEDIATE_HEAD", "0") == "1"
         self.seed = 0
-        args = SimpleNamespace(
-            vocab_size=model.config.vocab_size,
-            padded_vocab_size=model.config.vocab_size,
-            cluster_shape=(1, 4),
-            max_batch_size=32,
-            max_top_k=32,
-            pad_logits_to_power_of_2=False,
-        )
-        if sampling_strategy not in ("split", "argmax"):
-            raise ValueError("Unknown common sampling strategy")
-        args.model_config = {
-            "SAMPLING_AG_CONFIG": dict(
-                allow_force_argmax=sampling_strategy == "argmax", num_links=2, topology=ttnn.Topology.Ring
-            )
-        }
+        args = sampling_args(model.config.vocab_size, sampling_strategy=sampling_strategy)
         self.sampling_strategy = sampling_strategy
         self.active_slots = None
         self.reset_active_slots = False
