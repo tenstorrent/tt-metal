@@ -23,9 +23,8 @@ namespace ttnn::operations::conv::conv_transpose2d {
 
 void bind_conv_transpose2d(nb::module_& mod) {
     const auto* doc = R"doc(
-        Applies a 2D transposed convolution over an input made of several input planes, as
-        ``torch.nn.functional.conv_transpose2d`` does, with the input in [N, H, W, C] order. It is also known as a
-        fractionally-strided convolution or a deconvolution.
+        Applies a 2D transposed convolution over an input made of several input planes, with the input in [N, H, W, C]
+        order. It is also known as a fractionally-strided convolution or a deconvolution.
 
         The output height and width are:
 
@@ -40,7 +39,7 @@ void bind_conv_transpose2d(nb::module_& mod) {
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, H, W, C] or [1, 1, N * H * W, C] format, on the host or on the device.
-            weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout, as in ``torch.nn.ConvTranspose2d``; or weights already prepared on the device by ``ttnn.prepare_conv_transpose2d_weights``, or returned by an earlier call with `return_weights_and_bias`.
+            weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout; or weights already prepared on the device by ``ttnn.prepare_conv_transpose2d_weights``, or returned by an earlier call with `return_weights_and_bias`.
             device (ttnn.MeshDevice): the device that runs the convolution.
             in_channels (int): the number of input channels.
             out_channels (int): the number of output channels.
@@ -59,7 +58,7 @@ void bind_conv_transpose2d(nb::module_& mod) {
             compute_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration. Defaults to `None`, which picks one from the device and the input and weights data types.
             memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output when the convolution runs in L1 or as a matmul. Defaults to `None`, which keeps the output where the convolution puts it.
             dram_slice_config (ttnn.Conv2dSliceConfig, optional): where the convolution runs: ``ttnn.Conv2dL1FullSliceConfig`` runs it in L1, and ``ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=n)`` or ``ttnn.Conv2dDRAMSliceWidth`` slices it through DRAM in `n` slices, with 0 choosing the count. Defaults to `None`, which runs in L1 for an input in L1, and otherwise slices through DRAM with an automatically chosen slice type and count.
-            mirror_kernel (bool, optional): whether the op flips the kernel along its height and width, which turns weights in the ``torch.nn.ConvTranspose2d`` orientation into the kernel the convolution needs. Pass `False` for host weights that are already flipped. Defaults to `True`.
+            mirror_kernel (bool, optional): whether the op flips the kernel along its height and width, as a transposed convolution of `weight_tensor` needs. Pass `False` for host weights that are already flipped. Defaults to `True`.
             return_output_dim (bool, optional): whether to also return the output height and width. Defaults to `False`.
             return_weights_and_bias (bool, optional): whether to also return the weights and bias as prepared on the device, to pass to later calls with the same arguments. Defaults to `False`.
 
