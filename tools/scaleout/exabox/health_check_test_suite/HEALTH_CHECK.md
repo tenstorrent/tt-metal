@@ -1072,7 +1072,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--tt-metal-path PATH` | `$TT_METAL_HOME` | tt-metal repo root. The deployment-test binary is looked up under `build_Release/`, `build/`, `build_Debug/` and `build_RelWithDebInfo/`, in that order (`DEPLOYMENT_BIN_CANDIDATES`). |
 | `--hsc-clear` | off | After a loaded run, PMBus CLEAR_FAULTS once per HSC, none when any reads OFF |
 | `--output PATH` | `./diag_report.json` | Where to write the JSON report. Gtest logs go to `<output_dir>/logs/`. |
-| `--snapshot-out PATH` | `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
+| `--snapshot-out PATH` | `$TMPDIR/diag_snapshot.json`, else `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
 
 ## Checks (grouped by IP)
 

@@ -93,6 +93,9 @@ from diag.stage_config import stage_config, with_trays  # noqa: E402
 from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_stages, smoke_cut  # noqa: E402
 
 
+SNAPSHOT_OUT = Path(os.environ.get("TMPDIR") or "/tmp") / "diag_snapshot.json"  # a full /tmp: TMPDIR names another disk
+
+
 def _positive_int(value: str) -> int:
     n = int(value)
     if n <= 0:
@@ -258,7 +261,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "busbar_steps.",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
-    ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
+    ap.add_argument("--snapshot-out", type=Path, default=SNAPSHOT_OUT)
     return ap
 
 
@@ -415,7 +418,7 @@ def run_diag(
     skip_erisc_debug: bool = False,
     erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
-    snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
+    snapshot_out: Path = SNAPSHOT_OUT,
 ) -> tuple[int, dict]:
     """Run the full pipeline (snapshot → resets → tests → retest → bus-bar → links → triage → ETH status → QSFP tests
     → sys-triage → ERISC debug → AER).
