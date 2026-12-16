@@ -225,7 +225,7 @@ Nothing needs setting. Every switch below is read where noted; those read when a
 | `AMM_1D_PCN` | unset | only this 1D slice width (forced-config A / B runs) | when a signature is planned |
 | `AMM_2D_FORCE` | unset | `pcm:pcn:ibw:sh:sw:gx:gy:in0:rem` (`-` = any; in0 `amm` / `tt`): only matching 2D configurations (to time a given 2D pick) | when a signature is planned |
 | `AMM_BATCHED` | unset | `pcn:G:ibw` (0 = any): only those batched-mode configurations (measurement probes) | when a signature is planned |
-| `AMM_2D_OUT_LINKS` | on | `0`: the 2D DRAM output writes priced by the writer table instead of their links (A / B hook, DESIGN §2.25) | **once per process**: `reset_caches()` does not re-read it; set it before the first call |
+| `AMM_2D_OUT_LINKS` | on | `0`: the 2D DRAM output writes priced by the writer table instead of their links (A / B hook, DESIGN §2.25) | when a signature is planned (re-read after `reset_caches()`, DESIGN §2.42) |
 
 All but `AMM_FALLBACK`, `AMM_CACHE_DIR` and `AMM_DIE_CONTOUR` are experiment switches: they force or exclude choices the
 planner already prices and are never needed for speed or correctness.

@@ -105,7 +105,9 @@ constexpr double MC_2S = 160.0;
 // W11. Both are model switches at their defaults
 constexpr bool IN0_OWNSLOT = true, IN1_CH_SHARE = true;
 // C_NOCW: compute cycles lost per K block while NoC writes land in the core's L1 (unpack / pack share the L1 port with
-// the landing in0 and in1 data). FITTED: CP s4 (+90 one stream, 100-110 two; COMP)
+// the landing in0 and in1 data). Measured: CP s4's direct probe (8 cores computing, unpaced 16 KB writes landing in
+// their L1): +90 cycles per K block with one stream, 95-113 with two (ibw 4 / 8 / 16 alike); 100 = two streams (in0
+// and in1 both land). PRV (DESIGN §2.42): was tagged FITTED (register class COMP); the probe isolates this quantity
 constexpr double C_NOCW = 100.0;
 // RTT_W_*_CYC: the idle write round trip of a subblock (DRAM / L1), C_WPG: write issue per 2 KB page; together the
 // writer's closing ack after its last subblock (span_of). Measured: DM s1 (389 + 47.4 / page, 373 + 50.1; MECH); in
@@ -1251,8 +1253,7 @@ IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
 
 // ILCF2 (DESIGN.md 2.33 round 13): the il price in closed form (default); debug hook 1D_ILCF=0: the fluid il read and
 // the request-level refine (1D_ILR) as before
-// Debug hook 1D_ILCF: "0" switches ILCF2 off. Note: 1D_ILCF is not in _debug.py's KNOWN set, so the package refuses
-// it (force() / AMM_DEBUG raise); only a direct debug::set (offline harness) reaches it
+// Debug hook 1D_ILCF (_debug.py): "0" switches ILCF2 off (A / B only)
 bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
 // IL0 (DESIGN.md 2.33 round 15): the in0 sender's chain in the il closed form (default); debug hook 1D_IL0=0: without it
 // Debug hook 1D_IL0 (_debug.py): "0" drops the in0 sender's chain from the il closed form; default on
@@ -1385,6 +1386,11 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
 // Debug hook 1D_ILTAIL (_debug.py): "0" leaves the barrier tail out of the il price (= il0's / 82382fe08e4's picks);
 // default on
 bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
+// PRV-10 (DESIGN §2.42): ILCF2's third read bound from the measured door (noc::door_read_floor) instead of the
+// unloaded slot loop at DOOR_LAT 162. Off by default until PRV-1's closed form lands (one of its 3 pick moves measured
+// slower, 285764): 162 is held only until then, never for fit.
+// Debug hook 1D_ILDOOR (_debug.py): "1" prices the measured door floor; default "0" (the slot loop at 162)
+bool il_door_measured() { return debug::get_or("1D_ILDOOR", "0") == "1"; }
 thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
 
 // one request stream on a link into a door: its length and each reader's last request index
@@ -2159,8 +2165,7 @@ double blk_fixed_cycles(const std::string& dtype, int64_t Mt, int64_t pcn, int64
 namespace {
 // P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
 // debug::set generation, per thread)
-// Debug hook 1D_SIM: "1" selects the block loop; default the closed form (DESIGN §2.39 step a2). Note: 1D_SIM is not
-// in _debug.py's KNOWN set (the package refuses it); only a direct debug::set (offline harness) reaches it
+// Debug hook 1D_SIM (_debug.py): "1" selects the block loop; default the closed form (DESIGN §2.39 step a2)
 bool sim_1d() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -2310,15 +2315,18 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the door channel's time per read: w_tb bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
         const double door_cyc = double(w_tb) / (noc::CH_GBPS / f);
         const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
-        // DOOR_LAT: accept to response start = the unloaded round trip less the hops (a request and its response cross
-        // one x ring (17) and one y ring (12): 29 hops of il_req::HOP) and DELIVER (437 - 261 - 14 = 162). DESIGN §4
-        // IBW-1 round 9 (DOOR_LAT); il_req::DELIVER's own source: see il_req.hpp
-        const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
         // door's reads x its channel time; the door slot loop: DOOR_RD slots, each held from accept until the response
-        // tail leaves (door_lat + FL), so at most DOOR_RD reads per (door_lat + FL). DESIGN §2.33 round 12 / 13
-        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
+        // tail leaves (door_lat + FL), so at most DOOR_RD reads per (door_lat + FL) (DESIGN §2.33 round 12 / 13).
+        // door_lat = IL_RT - 29 HOP - DELIVER = 162: FITTED in effect. PRV-10 (DESIGN §2.42): 285773 measured DOOR_LAT
+        // = 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows, so the unloaded
+        // loop is no bound; 162 stands in for a door's slots held longer while its responses wait on a shared link
+        // (§4 PRV-1) and is held only until that closed form lands. 1D_ILDOOR=1: the measured door floor instead.
+        const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
+        const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
+                                                : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
+        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
@@ -2897,8 +2905,8 @@ std::vector<ReqPick> il_req_refine(int64_t Mt, int64_t Kt, int64_t Nt, const std
                                    const std::vector<const Cfg*>& ils, double seed, double lim, double tie) {
     const size_t m = ils.size();
     unsigned nth = std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
-    // Debug hook 1D_ILR_THREADS: the refine's worker count (measurement only; default min(16, cores)). Not in
-    // _debug.py's KNOWN set (the package refuses it); only a direct debug::set reaches it. 1D_ILCF=0 path only
+    // Debug hook 1D_ILR_THREADS (_debug.py): the refine's worker count (measurement only; default min(16, cores)).
+    // 1D_ILCF=0 path only
     if (const auto th = debug::get_or("1D_ILR_THREADS", ""); !th.empty()) {  // measurement only: the worker count
         nth = std::max(1U, unsigned(std::stoul(th)));
     }

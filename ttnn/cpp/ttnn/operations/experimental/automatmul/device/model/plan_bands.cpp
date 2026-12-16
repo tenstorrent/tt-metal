@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <limits>
 
+#include <tt_stl/assert.hpp>
+
 #include "../amm_guard.hpp"
 #include "../bands/bands_geometry.hpp"
 
@@ -203,6 +205,8 @@ std::optional<BandsCand> BandsPlanner::estimate5(
             break;
         }
         const auto [t, det] = estimate_plan(w_, epi_, c.pl);
+        // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
+        TT_ASSERT(c.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", c.lb, t);
         const bool sf =
             l1b_tie(M, P, th, cs, ks) || (best && wr_tie(det, c.v, std::get<1>(*best), std::get<2>(*best)));
         if (!best || t < std::get<0>(*best) / (1 + TIE) ||
@@ -285,6 +289,8 @@ std::pair<int, std::vector<BandsCand>> BandsPlanner::plan_bands(
             break;
         }
         const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
+        TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);
         auto it = st.find(key);
         const bool sf = l1b_tie(M, j.P, th, j.cs, j.ks) ||
