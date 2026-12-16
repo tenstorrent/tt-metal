@@ -21,7 +21,8 @@ using namespace tt::tt_metal;
 
 namespace {
 std::mt19937 rng(std::time(nullptr));
-std::uniform_int_distribution<uint32_t> dist(1, 1 << 20);
+// Every nonzero 32-bit seed: one seed keys the whole output, so a narrow range would repeat whole masks.
+std::uniform_int_distribution<uint32_t> dist(1);
 uint32_t get_random_seed() { return dist(rng); }
 
 // Work split used by create_descriptor (cache miss) and override_runtime_arguments (cache hit).
