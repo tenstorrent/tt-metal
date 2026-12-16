@@ -34,3 +34,12 @@ Order: owner's agent, message id 6650 (08:41 PST 12-16), chat c3897f6. Obligatio
 
 ## Next step
 Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once the grep passes, submit.
+
+## 09:08 PST state (after compaction 4)
+- Charter has the msg-6650 exceptions since 09:04 PST (grep -c 6650 harness/CHARTER.md = 5): device jobs and
+  ErosMax / old 10Eros sound reads for this check are open.
+- Next step (exact): write the kit in tt-project/t1981/ (drive1981.py, run1981.sh, blx04-submit.sh, env1981.yaml,
+  unset.inc, chain1981.sh) from the t1966 kit, stage /home/smarton/fasth3/data/t1981/{job,cwd,tmp,in,out}, commit,
+  `ttp note "scale: ..."`, then `ttp detach t1981-chain --idle-ok "waits on the blx04 broker" -- bash chain1981.sh`
+  with FASTH3_BLX04_DUE=10:15. Job B: v1t arm p31 seed 44 + q7a arm q4 seed 44 (one clip). Job A: base H3 arm full50
+  seed 44 (then 42, 43 if the budget allows). Then reads on yyz2-c31u02, pairs, ROWS note, obligation o1043 receipt.
