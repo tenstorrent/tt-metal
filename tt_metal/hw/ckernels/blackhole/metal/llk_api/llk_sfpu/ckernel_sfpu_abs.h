@@ -45,7 +45,7 @@ inline void calculate_abs_int32() {
     // Raw TTI: SFPABS computes the int32 abs in one SFPU op; the store advances dest by one row (two
     // dest counter steps) through ADDR_MOD_6. INT32 load/store is the two's-complement layout.
 #if defined(ENABLE_GATHERING)
-    // Gathering is incompatible with recording, so the rows are issued unrolled, without replay.
+    // Gathering is incompatible with recording, so each row is issued directly, without replay.
     for (int d = 0; d < ITERATIONS; d++) {
         TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 0 /*dest_reg_addr*/);
         TTI_SFPABS(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, sfpi::SFPABS_MOD1_INT);
