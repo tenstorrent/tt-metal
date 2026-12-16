@@ -101,7 +101,7 @@ class TtV41LocalBlock:
         return ttnn.from_torch(x.contiguous(), device=self.device, layout=ttnn.TILE_LAYOUT)
 
     def _ffn(self, h: ttnn.Tensor) -> ttnn.Tensor:
-        x = self.ffn_norm(ttnn.typecast(ttnn.reshape(h, tuple(h.shape[-2:])), ttnn.bfloat16))
+        x = self.ffn_norm(ttnn.typecast(ttnn.reshape(h, tuple(h.shape)[-2:]), ttnn.bfloat16))
         weights, ids = (ttnn.to_torch(t) for t in self.router(x))
         ids = ids.long()
         combine = TtV41Combine(self.device, ids)
@@ -174,7 +174,7 @@ class TtV41LocalBlock:
         def normalize(h: ttnn.Tensor) -> ttnn.Tensor:
             norm = self.attn_norm(ttnn.typecast(h, ttnn.bfloat16))
             if role.writes_compressed_kv:
-                fragment = self.compressor.forward(ttnn.reshape(norm, tuple(norm.shape[-2:])), start=start)
+                fragment = self.compressor.forward(ttnn.reshape(norm, tuple(norm.shape)[-2:]), start=start)
                 out.compressed = ttnn.to_torch(fragment.kv)
                 out.keys = ttnn.to_torch(self.index_key.forward(fragment))
             return norm
