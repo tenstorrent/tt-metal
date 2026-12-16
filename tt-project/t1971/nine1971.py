@@ -52,7 +52,24 @@ for label, v, idx in (("nine-seed band", sw, range(9)), ("band of seeds 42-44", 
     res.append(not bad)
     print("  %s %.3f-%.3f (off SD/mean %.3f): over %s, under %s" % (label, lo, hi, spread, ",".join(bad) or "none", ",".join(low) or "none"))
 print("  line: %s" % ("pass" if all(res) else "MISS"))
-if cell.startswith("st"):
+if cell == "fl6":
+    # message id 6722: still-pixel flicker on minus off, fixed bar 0.22: mean within it, at most 2 of 9 seeds over it,
+    # no seed over 0.44 (twice the bar)
+    lv, rv = [r[L]["flicker"] for r in rows], [r[R]["flicker"] for r in rows]
+    d = [y - x for x, y in zip(lv, rv)]
+    over = [s for s, x in zip(seeds, d) if x > 0.22]
+    twice = [s for s, x in zip(seeds, d) if x > 0.44]
+    m = st.mean(d)
+    print("still-pixel flicker (h3, own mask) off by seed 42-50: %s" % " ".join("%.3f" % x for x in lv))
+    print("still-pixel flicker (h3, own mask) on  by seed 42-50: %s" % " ".join("%.3f" % x for x in rv))
+    print("  on - off: %s | mean %+.3f (bar 0.22: %s)" % (fmt(d, 3), m, "within" if m <= 0.22 else "PAST"))
+    print("  over 0.22: %d of 9 (%s; at most 2) | over 0.44: %s (none allowed)" % (
+        len(over), ",".join("s" + s for s in over) or "none", ",".join("s" + s for s in twice) or "none"))
+    print("  line: %s" % ("pass" if m <= 0.22 and len(over) <= 2 and not twice else "MISS"))
+    lu = [r[R]["sound"]["lufs"] - r[L]["sound"]["lufs"] for r in rows]
+    print("loudness on - off (LU) by seed 42-50: %s | over 1 LU: %s" % (
+        fmt(lu), ",".join("s" + s for s, x in zip(seeds, lu) if abs(x) > 1) or "none"))
+elif cell.startswith("st"):
     rule("head shift f1-8", hs, +1, 2)
 else:
     rule("detail (lap) f24", lambda x: x["lap"]["24"], -1, 3, 1)
