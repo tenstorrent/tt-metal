@@ -10,20 +10,8 @@ import torch
 from safetensors import safe_open
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.v4.dsv41_rope import rotated_tail
 from models.demos.deepseek_v3_d_p.tt.v4.rope import TtV41RoPE
-
-
-def _oracle(x: torch.Tensor, positions: torch.Tensor, compressed: bool, inverse: bool) -> torch.Tensor:
-    # Frozen 554541d6bae ds41_ref.py yarn_freqs: correction bounds floor(15.45), ceil(24.71).
-    # Evaluate the known interpolation weights directly, independent of the YaRN helpers.
-    theta = 160000 if compressed else 10000
-    frequencies = torch.pow(float(theta), torch.arange(32).float() / 32).reciprocal()
-    if compressed:
-        frequencies *= torch.tensor([1.0] * 16 + [1 - i * 15 / 160 for i in range(1, 10)] + [1 / 16] * 7)
-    angles = torch.outer(positions.float(), frequencies)
-    rotation = torch.polar(torch.ones_like(angles), -angles if inverse else angles)
-    pairs = torch.view_as_complex(x[..., -64:].float().unflatten(-1, (32, 2)))
-    return torch.view_as_real(pairs * rotation).flatten(-2)
 
 
 def _check(device, rope: TtV41RoPE, x: torch.Tensor, expected: torch.Tensor, *, inverse: bool) -> None:
@@ -51,7 +39,7 @@ def test_rope(device, compressed: bool, width: int) -> None:
     rope = TtV41RoPE(device, positions, theta=160000 if compressed else 10000, scaling=scaling if compressed else None)
     x = torch.randn(1, 3, len(positions), width, generator=torch.Generator().manual_seed(41)).bfloat16()
     for inverse in (False, True):
-        _check(device, rope, x, _oracle(x, positions, compressed, inverse), inverse=inverse)
+        _check(device, rope, x, rotated_tail(x, positions, compressed, inverse), inverse=inverse)
 
 
 @pytest.mark.parametrize("layer", [0, 2])
@@ -71,7 +59,7 @@ def test_rope_frozen_kv(device, layer: int) -> None:
         theta=config["compress_rope_theta" if compressed else "rope_theta"],
         scaling=config["rope_scaling"] if compressed else None,
     )
-    tail = _oracle(kv, positions, compressed, inverse=True)
+    tail = rotated_tail(kv, positions, compressed, inverse=True)
     _check(device, rope, kv, tail, inverse=True)
     unrotated = torch.cat((kv[..., :-64], tail.bfloat16()), dim=-1)
     _check(device, rope, unrotated, kv[..., -64:].float(), inverse=False)
