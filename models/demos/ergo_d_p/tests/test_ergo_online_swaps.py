@@ -18,6 +18,7 @@ a forced replica must serve rows, and the traced pass must not build a program a
 """
 
 import json
+from functools import partial
 
 import pytest
 import torch
@@ -39,6 +40,7 @@ from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.expert_placement import OnlineExpertSwaps, expert_counts, label_rows, owners
 from models.demos.ergo_d_p.tt.kv_export import read_layer_kv
 from models.demos.ergo_d_p.tt.model import LABEL_SLICES, ErgoModel
+from models.demos.ergo_d_p.tt.moe import label_slot
 
 LAYER_IDS = [0, 1, 3]
 N_TOKENS = 4 * CHUNK_SIZE
@@ -163,3 +165,72 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
     for i, ((start, end), counts) in enumerate(zip(prefill.chunks(N_TOKENS), reference_counts)):
         expected = config.num_experts_per_tok * (end - start)
         assert torch.all(counts.sum(-1) == expected), f"chunk {i} counts total {counts.sum(-1)}, not {expected}"
+
+
+def sham_moves(model, scratch, sync, moves, labels) -> None:
+    """Runs the move programs of ``moves`` on the same chips in the same order between scratch tensors only."""
+    shape = tuple(model.mesh_device.shape)
+    epc = model.moes[0].experts_per_chip
+    for _, kind, label_a, label_b in moves:
+        coord_a, _ = label_slot(label_a, shape, epc)
+        coord_b, _ = label_slot(label_b, shape, epc)
+        for x, y in zip(model.move_temps, scratch):
+            if kind == "copy":
+                model.move(x, y, coord_a, coord_b)
+            elif coord_a == coord_b:
+                model.move(x, y, coord_a, coord_a)
+                model.move(y, x, coord_a, coord_a)
+                model.move(x, y, coord_a, coord_a)
+            else:
+                model.move(x, y, coord_a, coord_b)
+                model.move(x, y, coord_b, coord_a)
+                model.move(y, x, coord_b, coord_b)
+                model.move(y, x, coord_a, coord_a)
+    if sync:
+        ttnn.synchronize_device(model.mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
+@pytest.mark.timeout(1500)
+def test_sham_moves_match_swaps_off(mesh_device, device_params):
+    config = ErgoConfig.from_model_dir(MODEL_DIR)
+    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:N_TOKENS])
+    prefill = Prefill(mesh_device, config, N_TOKENS, cache_layers=len(LAYER_IDS), num_users=3)
+    model = ErgoModel(
+        mesh_device,
+        config,
+        ErgoCheckpoint(MODEL_DIR),
+        prefill.ccl,
+        prefill.chunk_size,
+        CACHE_ROOT,
+        layer_ids=LAYER_IDS,
+        with_head=False,
+        movable_experts=True,
+        expert_replicas=False,
+    )
+    reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
+    model.warm_expert_moves()
+    scratch = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in model.move_temps]
+
+    mismatched, planned = {}, {}
+    for name, slot, sync in (("sham", EAGER_SLOT, False), ("sham+sync", TRACED_SLOT, True)):
+        model.move_experts = partial(sham_moves, model, scratch, sync)
+        swaps = OnlineExpertSwaps(model)
+        output, counts, _ = run_chunks(model, prefill, ids, slot, swaps)
+        planned[name] = swaps.totals()
+        pairs = [("output", reference, output)]
+        pairs += [(f"chunk {i} counts", e, g) for i, (e, g) in enumerate(zip(reference_counts, counts))]
+        for cache_layer, layer_idx in enumerate(LAYER_IDS):
+            expected_kv, got_kv = (
+                read_layer_kv(mesh_device, prefill.kv, s, cache_layer, N_TOKENS, prefill.chunk_size)
+                for s in (OFF_SLOT, slot)
+            )
+            pairs += [(f"L{layer_idx} {kv}", e, g) for kv, e, g in zip(("k", "v"), expected_kv, got_kv)]
+        mismatched[name] = []
+        for stream, expected, got in pairs:
+            pcc(f"{name} vs off {stream}", expected, got)
+            if not torch.equal(expected, got):
+                mismatched[name].append((stream, int((expected != got).sum())))
+    assert all(p["swaps"] for p in planned.values()), f"the sham passes moved nothing: {planned}"
+    assert not any(mismatched.values()), f"sham moves differ from moves off: {mismatched}"
