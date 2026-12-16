@@ -90,11 +90,31 @@ Hand-over of step 4 (task 1965 a2 log + task 1954 profile):
   request with pictures and a low-res first stage (3 + 1 Euler too).
 - Piece 2: leaning stop (under 0.05 s reachable). To do: ab-check with fasth3-reconcile bucket.
 
+## Piece 1: job 057 (blx04, 07:20-07:27 PST, AICLK 1350, ltx-rt 02551066d492 first, head 90c025da513e second)
+
+Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/out/p1-1/rows.jsonl`).
+- Byte-equality: 15 of 15 pairs equal, picture and sound (3 + 1 Euler: 2 warm, 3 fresh, 3 kept; 3 + 2 LCM: 1 warm,
+  3 fresh, 3 kept).
+- The part the change acts on (encoder + vae_encode), after minus before: Euler fresh -0.006, Euler kept -0.016,
+  LCM fresh +0.013, LCM kept -0.023 s. Kept pictures: vae_encode 0.041 -> 0.002 s, but the encoder section grows
+  by about 0.02 s (the thread shares the host with the prompt encode). Mean -0.008 s: no gain outside the noise.
+- Wall, after minus before: Euler fresh -0.012 (6.472 -> 6.460), Euler kept +0.065 (6.235 -> 6.300), LCM fresh
+  +0.126 (8.287 -> 8.413), LCM kept +0.023 (8.164 -> 8.186). The plus sits at step 4 (learned upscale + hand-over
+  + first full forward): +0.09, +0.07, +0.03 s; steps 1-3 and LCM's step 5 are equal within 0.01 s. That code is
+  untouched and runs 2 s after the thread has ended; host load 31-33 in the after LCM block against 25-27.
+- One job cannot tell the tree from the place in the job, so a second job with the order swapped (head first) was
+  sent 07:29 PST: chain `chain1970b` (name c2, label folder `out/p1s-1`). Rule, written before it is read:
+  if the step 4 plus follows the place (the second process is the slower one again), the trees are equal there
+  and piece 1 is 'not slower' on its acted part: land. If it follows the head (the head is slower at step 4 in
+  both orders): do not land; report.
+
 ## Next step
 
-1. Job 057 ends about 07:29 PST: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7914/chain1970.rc`.
-2. `python tt-project/t1970/gate1970.py /home/smarton/fasth3/data/t1970/out/p1-1`, then
-   `fasth3_ab.py table out/p1-1/rows.jsonl --reconcile before-euler after-euler encoder,vae_encode | fasth3-reconcile`.
-3. Byte-equal and not slower: `git switch ttp/t1970-piece1-land`, `ttp push --detach`, switch back; `landed:` note;
-   `fasth3-gap-row beyond-list`; owners file with tp-commit; sulphur note. Else: do not land; report.
-4. Hand-off in run 7914's result.json.
+1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7914/chain1970b.rc`; then
+   `python /home/smarton/fasth3/data/t1970/job/gate1970.py /home/smarton/fasth3/data/t1970/out/p1s-1`.
+2. Apply the rule above. Land: `git switch ttp/t1970-piece1-land`, `ttp push --detach` (head fb5b7d3cc671, ponytail
+   pass in run 7914; a later run copies or reruns the lane), switch back; `ttp note "landed: <sha> ..."`;
+   `fasth3-gap-row beyond-list <measured s> <sha> 1970`; add 1970 to beyond-list's owners in
+   `tt-project/harness/bin/fasth3-rows-owners.json` (project root, tp-commit); `ttp note --to sulphur` (commit, rows,
+   serve line c43101b15110 does not contain it; no key to set; ends `[Authored by AI]`); `sulphur note <id>` here.
+3. Hand-off in the run's result.json.
