@@ -1,0 +1,11 @@
+ROWS extra words: the cause, task #1973. Yes: it is the model filling the 10 s clip after the line.
+- The 11-word line takes 3.8-5.0 s of the 10.1 s clip (median by group: voice clips 4.5-5.0 s, plain twins 3.8-4.3 s). The rest is filled with speech-like sound in the same voice, at the line's own loudness (within about 4 dB): 1.4-4.1 s a clip.
+- Count over the 36 clips (18 voice, 18 plain twins): 33 hold that sound in a stretch of its own, set off by a pause; 1 runs from the line straight into 10 made-up words (plain twin, short prompt, seed 43); 2 start the line, drop it and say it again (voice clip, short-sound prompt, seed 46; plain twin, short prompt, seed 45). No clip of the 36 has only the line.
+- It does not need the voice reference: 18 of 18 plain twins have it.
+- It does not depend on the step count: 4 and 8 forwards hold the same seconds of it (voice clips: 2.6-3.8 s at 4 forwards, 1.8-4.1 s at 8). Whisper medium writes words for it less often at 4 forwards (2 of 6 voice clips against 10 of 12 at 8), so a word count alone makes 4 forwards look cleaner than it sounds.
+- It is not the hybrid file alone: the card's file adds words too (task #1966's rows, Whisper medium: 4 of 6 clips at 8 forwards and 4 of 6 at 4 forwards).
+- It is not the prompt leaking and not the reference sample: of the 202 extra words Whisper medium wrote, 146 match nothing, 44 are small words ('the', 'on'), 9 are words of the line, 2 are prompt text and 1 is a word of the sample.
+- Where it sits follows the prompt: with the long prompt the line comes first (from 0.7-1.4 s) and the filler after; with the short prompt the filler comes first on 12 of 15 clips and the line ends the clip (at 9.5-9.8 s).
+- A caution on counting: Whisper medium alone undercounts. It wrote extra words in 27 of 36 clips. In the other 9 a speech detector still marks speech there, and the small Whisper models (base, tiny) write words in all 36.
+Correction to note 3 of 3, its header only (the rows are right): of the 18 plain twins 16 hold the sound in a stretch of its own (in one of them, short prompt seed 44, that stretch is the line begun once and dropped), seed 45 starts the line twice, and seed 43 runs on with no pause.
+Stop options with their cost follow.

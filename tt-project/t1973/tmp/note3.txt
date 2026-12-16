@@ -1,0 +1,25 @@
+ROWS extra words (3 of 3), task #1973, 07:29 PST: the plain twin. Yes, it adds words too. 18 plain clips on record (the line in the prompt, no voice reference, same hybrid file, 10 s, first + last pictures; seeds 42-47; from the runs of task #1949, task #1956 and task #1959). Every clip says the full line, and 18 of 18 have sound the user did not write: 16 hold 1.4-3.6 s of speech-like sound outside the line and 2 start the line, drop it and say it again. Whisper medium writes words in 15 (117 words: 81 match nothing, 26 are small words like 'the' and 'on', 9 are words of the line, 1 is prompt text). So the voice reference is not the cause. Caveat: these twins have their pictures shifted by a few pixels against job 033's voice clips, so they are near twins; the exact twin at 4 forwards is job P of task #1966, which has not run. Times in seconds; (n) = words in the full read.
+
+long prompt, 4 forwards:
+- seed 42: line 1.0-4.8 s; after, 5.8-9.2 s: 'im chaj barristanar setkug do my ladle to dininghir' (9)
+- seed 43: line 0.9-4.7 s; after, 5.8-7.6 s: 'did david tom searching lines' (5)
+- seed 44: line 1.4-6.0 s; after, 6.7-8.7 s: 'reclaid m frappem leifsdouter' (4)
+- seed 45: line 0.9-4.9 s; after, 6.0-9.0 s: 'the related smart house to feren laguz roe is now open' (11)
+- seed 46: line 0.8-4.5 s; after, 5.3-8.9 s: 'a clamor image here at sattvik and on rhein rhein wenkraalschrand' (11)
+- seed 47: line 1.3-5.2 s; after, 6.0-7.8 s: 'in fageting were done transforming it' (6)
+long prompt, 8 forwards:
+- seed 42: line 1.0-4.9 s; after, 5.9-9.2 s: 'and shalaj dardis than arsakrid you might hon want to dinner here' (12)
+- seed 43: line 0.9-4.7 s; after, 5.3-7.7 s: 'as quicked dives toms mornings' (5)
+- seed 44: line 1.4-6.0 s (a pause inside it at 4.4-4.6 s); after, 6.7-8.5 s: 'the klie cham fra pim leistend' (6)
+- seed 45: line 0.9-5.0 s; after, 6.0-9.5 s: 'their legs march less different on this robe and tetraprene moment' (11)
+- seed 46: line 0.8-4.5 s; after, 5.3-8.9 s: 'the clamor meant here at some vague and on rhine rhingham cautions' (12)
+- seed 47: line 1.2-5.2 s; after, 6.0-7.4 s: 'intacting redundance' (2)
+short prompt, 4 forwards:
+- seed 42: line 5.5-9.8 s; before, 0.8-4.4 s: 0 words in the full read; read alone: 'i got caught kapluck kapla night zeta kabarish and ginjoli remote'
+- seed 43: line 0.9-5.5 s; after with no clean pause, 6.1-9.4 s: 'latte turin special ladies time without peers to shop hoarding' (10)
+- seed 44: line 5.1-9.5 s; before, 1.6-4.3 s: 'the quick delivery arrives on tuesday' (6; the line begun once, dropped and said again)
+- seed 45: line 5.6-9.8 s; before, 1.2-4.3 s: 'the quick delivery arrives on tuesday morning' (7; the line begun once, dropped and said again)
+- seed 46: line 0.8-4.5 s; after, 5.5-8.9 s: 0 words in the full read; read alone: 'and im miriam el chayertz im very happy to be here with you'
+- seed 47: line 5.6-9.7 s; before, 1.4-4.5 s: 0 words in the full read; read alone: 'hi trisha mishai and hi tuesday shakes to thea burt'
+
+Every word with its time: /home/smarton/fasth3/tt-metal/tt-project/t1973/WORDS-times.txt (project host). Cause and stop options follow.
