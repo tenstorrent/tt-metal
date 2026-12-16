@@ -67,7 +67,8 @@ _HISTORY = None
 
 def _naming_history():
     """``({old test name: current}, {current test: {old column: current column}},
-    {current test: {column: value a run without it measured}})``.
+    {current test: {column: value a run without it measured}},
+    {current test: columns that are functions of other key columns})``.
 
     Read from the schema catalog, the one place a rename or a new column's default
     is recorded. Without it a renamed test or column would match no baseline point
@@ -81,7 +82,7 @@ def _naming_history():
                 "to match renamed tests and columns against the baseline"
             )
         catalog = runpy.run_path(str(SCHEMA_CATALOG))
-        tests, columns, defaults = {}, {}, {}
+        tests, columns, defaults, derived = {}, {}, {}, {}
         for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
             for current, entry in catalog[name].items():
                 tests.update(entry.get("test_name_aliases", {}))
@@ -93,7 +94,8 @@ def _naming_history():
                     if old not in live
                 }
                 defaults[current] = dict(entry.get("column_defaults", {}))
-        _HISTORY = tests, columns, defaults
+                derived[current] = tuple(entry.get("derived_columns", ()))
+        _HISTORY = tests, columns, defaults, derived
     return _HISTORY
 
 
@@ -143,6 +145,20 @@ def _fill_column_defaults(frame):
             if frame.loc[rows, col].isna().all():
                 frame[col] = frame[col].astype(object)
                 frame.loc[rows, col] = value
+    return frame
+
+
+def _drop_derived_columns(frame):
+    """Blank the columns the catalog marks as functions of other key columns.
+
+    Their value changes with the sweep, not with the point, so they leave the key
+    and an older run still matches the current one.
+    """
+    derived = _naming_history()[3]
+    for module in frame[MODULE_COL].dropna().unique():
+        rows = frame[MODULE_COL] == module
+        for col in set(derived.get(module, ())) & set(frame.columns):
+            frame[col] = frame[col].astype(object).mask(rows)
     return frame
 
 
@@ -235,7 +251,9 @@ def _read_frames(paths):
         if MODULE_COL not in frame.columns:
             frame[MODULE_COL] = _module_of(path)
         frame[MODULE_COL] = frame[MODULE_COL].map(_canonical_module)
-        frames.append(_fill_column_defaults(_canonical_columns(frame)))
+        frames.append(
+            _drop_derived_columns(_fill_column_defaults(_canonical_columns(frame)))
+        )
     return frames
 
 

@@ -111,9 +111,20 @@ void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const
     }
 }
 
-sabi::Channel inactive_channel_entry(const fabric_connection_info_t& router, uint32_t max_payload) {
+std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId chip) {
+    std::vector<tt_metal::CoreCoord> cores;
+    for (const tt::umd::CoreCoord& core :
+         cluster.get_soc_desc(chip).get_cores(CoreType::DRAM, tt::CoordSystem::TRANSLATED)) {
+        cores.emplace_back(core.x, core.y);
+    }
+    return cores;
+}
+
+// A packet's source is a multiple of max_payload past its request's, so this keeps an aligned DRAM source aligned.
+sabi::Channel inactive_channel_entry(
+    const fabric_connection_info_t& router, uint32_t max_payload, uint32_t dram_read_alignment) {
     sabi::Channel entry{};
-    entry.max_payload = tt::round_down(max_payload, sabi::NOC_ALIGNMENT);
+    entry.max_payload = tt::round_down(max_payload, std::max(sabi::NOC_ALIGNMENT, dram_read_alignment));
     entry.router_x = router.edm_noc_x;
     entry.router_y = router.edm_noc_y;
     entry.slots_base = router.edm_buffer_base_addr;
@@ -214,9 +225,13 @@ HostRdmaService::HostRdmaService(
     layout_addr_ = tt::align(l1_base, sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
-    const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, sabi::LAYOUT_ALIGNMENT);
-    const uint32_t staging_stride =
-        tt::align(static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()), sabi::LAYOUT_ALIGNMENT);
+    const uint32_t dram_read_alignment = hal.get_read_alignment(tt::tt_metal::HalMemType::DRAM);
+    const uint32_t staging_alignment = std::max(sabi::LAYOUT_ALIGNMENT, dram_read_alignment);
+    const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, staging_alignment);
+    // The kernel pads each slot's header to put its payload at the DRAM read alignment.
+    const uint32_t staging_stride = tt::align(
+        static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()) + dram_read_alignment,
+        staging_alignment);
     TT_FATAL(
         staging_addr + sabi::WINDOW * staging_stride <= l1_end,
         "The host_rdma service core's L1 cannot hold {} staging slots of {} B",
@@ -247,7 +262,9 @@ HostRdmaService::HostRdmaService(
             .on_dram = on_dram,
             .l1_noc_offset = l1_noc_offset_,
             .layout_addr = layout_addr_,
-            .channels_toward = {}});
+            .channels_toward = {},
+            .dram_read_alignment = dram_read_alignment,
+            .dram_cores = dram_cores(cluster_, chip_)});
 }
 
 void HostRdmaService::barrier_service_core() const {
@@ -326,7 +343,8 @@ uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
         fabric_context.get_fabric_max_payload_size_bytes(),
         router.buffer_size_bytes - fabric_context.get_fabric_packet_header_size_bytes()));
 
-    const sabi::Channel entry = inactive_channel_entry(router, max_payload);
+    const sabi::Channel entry =
+        inactive_channel_entry(router, max_payload, context_.hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM));
     cluster_.write_core(
         &entry,
         offsetof(sabi::Channel, queue),
