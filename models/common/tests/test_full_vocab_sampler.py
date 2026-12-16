@@ -62,6 +62,37 @@ def test_batched_prefill_without_min_p_clears_previous_thresholds(sampler):
         assert controls["top_k"][5] == 100
 
 
+def test_bounded_generator_rejects_nonzero_min_p_before_legacy_reset(expect_error):
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.tt_sampling = Mock(ttnn_sampler=None, full_vocab_enabled=False, force_argmax_sampling=True)
+    sg._penalties_active = False
+    with expect_error(ValueError, "Nonzero min_p requires FullVocabSampler"):
+        sg.reset_sampling_params(SamplingParams(temperature=1.0, top_k=32, top_p=1.0, min_p=0.05))
+    sg.tt_sampling.reset_params.assert_not_called()
+
+    for threshold in (None, 0.0):
+        sg.reset_sampling_params(SamplingParams(temperature=1.0, top_k=1, top_p=1.0, min_p=threshold))
+        sg.tt_sampling.reset_params.assert_called_once()
+        assert "min_p" not in sg.tt_sampling.reset_params.call_args.kwargs
+        sg.tt_sampling.reset_params.reset_mock()
+
+
+def test_bounded_sampler_rejects_nonzero_min_p_in_any_row(expect_error):
+    from models.common.sampling import TTSampling
+
+    sampler = TTSampling.__new__(TTSampling)
+    sampler.ttnn_sampler = None
+    sampler.max_top_k = 32
+    sampler._allow_force_argmax_sampling = True
+    sampler.log_probs_calculator = Mock(enable_log_probs=False)
+    with expect_error(ValueError, "Nonzero min_p requires FullVocabSampler"):
+        sampler.reset_params(k=[32, 32], p=[1.0, 1.0], temp=[1.0, 1.0], min_p=[0.0, 0.05])
+
+    for threshold in (None, 0.0, [0.0, 0.0]):
+        sampler.reset_params(k=[1, 1], p=[1.0, 1.0], temp=[1.0, 1.0], min_p=threshold)
+        assert sampler.force_argmax_sampling
+
+
 def test_min_p_reuses_controls_and_clears_on_reload(sampler):
     params = SamplingParams(temperature=[0.5, 1.0], top_k=32, top_p=1.0, min_p=[0.5, 0.125])
     fmt = format_sampling_params(params, 32, clamp_top_k=False)
