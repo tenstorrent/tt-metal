@@ -274,6 +274,13 @@ def _wrap_checks(t, transposed=False):
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
+    if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
+            t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
+            mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED) or (
+            mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED)):
+        # NAT round 3 / NWT R3: a batched weight [..., B, K, N] (per head / per expert, or a runtime operand such as
+        # attention's K / V or a GDN state) in DRAM or L1, any float dtype: read in place by the batched mode
+        return "batched"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
             (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):

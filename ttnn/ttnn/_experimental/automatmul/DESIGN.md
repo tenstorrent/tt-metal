@@ -7720,8 +7720,24 @@ address). Before, a runtime second operand re-allocated every call (attention, q
 was wrapped and planned on every call (milliseconds per call: slower than tt-metal; DROPIN_AUDIT item 21), and every
 same-spec weight of a model was wrapped and planned once per weight. Now one entry per spec. Test:
 `test_automatmul_raw.py::test_raw_cache_runtime_operand` (DRAM and L1; no new entry, no new plan, both results right);
-the other raw-cache tests find entries by spec. Remaining in R3: batched in1 in L1 and fp32 batched in1 (the batched
-mode's reader takes them through the TensorAccessor; the wrap checks, the L1 serving price in plan_batched).
+the other raw-cache tests find entries by spec.
+
+#### R3 (second part): batched second operands in L1, any float dtype
+
+- Accepted as tt-metal's configs take them: L1 interleaved (MultiCore / reuse / 2D / 1D), and L1 HEIGHT or BLOCK_SHARDED
+  with whole batches per shard (shard width N, shard height a multiple of K: tt-metal's reuse config,
+  MDO:2205-2236); float32 as well as bf16 / bf8 / bf4 (`_wrap_checks`, `wrap_weight`). transpose_b needs an interleaved
+  one (as the DRAM case).
+- Read in place by the batched mode's tile-by-tile reader (its TensorAccessor addresses L1 pages as DRAM ones; the
+  weight CB takes Float32 as NAT-4's tile-by-tile weights). No DRAM touched by the weight: no door, no response-VC
+  exposure from it.
+- Price (`plan_batched`, only when `kw.l1b`, so DRAM batched picks do not move): an in1 request is an L1 page read issued
+  as the in0 sender's L1 pages (C_PG_L1) and its first latency L_PAGE_L1; the weight leaves the DRAM term and its banks'
+  serving is a bound: B Kt Nt pages over the l1b banks at T_SVC_L1 + the response's flits each (the same lone-read
+  decomposition as the L1-sharded activation's serve term, MEAS_dm s10.6). Offline: qwen36's GDN recurrence (32
+  batches, [1, 128] @ [128, 128] fp32 state in L1) 4.46 us, 384 batches 8.0 us.
+- Test: `test_io_batched_weight_l1` (the GDN recurrence with an fp32 / bf16 activation, attention Q K^T with K in L1
+  and transpose_b, P V with V L1 HEIGHT_SHARDED one head per core).
 
 #### K % 32 != 0 (coordinator's item 4)
 

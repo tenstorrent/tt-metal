@@ -861,6 +861,46 @@ def test_io_batched_weight(device, B, M, K, N, trb):
           if trb else a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
 
 
+BATCHED_L1 = {
+    # qwen36 GDN decode recurrence (gated_deltanet ttnn_delta_rule_ops.py:459 / 474): k_row / q_row [B, H, 1, 128] @
+    # the fp32 state h [B, H, 128, 128] in L1 interleaved
+    "gdn_fp32_state": dict(lead=(4, 8), M=1, K=128, N=128, wdt=ttnn.float32, idt=ttnn.float32, w="l1_i", trb=False),
+    "gdn_bf16_in": dict(lead=(4, 8), M=1, K=128, N=128, wdt=ttnn.float32, idt=ttnn.bfloat16, w="l1_i", trb=False),
+    # attention scores Q K^T: [1, H, 32, 128] @ K [1, H, 256, 128]^T (transpose_b), K in L1 interleaved
+    "attn_qkt": dict(lead=(1, 8), M=32, K=128, N=256, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_i", trb=True),
+    # P V: [1, H, 32, 256] @ V [1, H, 256, 128], V L1 HEIGHT_SHARDED one head per core (tt-metal's reuse config)
+    "attn_pv_hs": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False),
+}
+
+
+@pytest.mark.parametrize("case", list(BATCHED_L1))
+def test_io_batched_weight_l1(device, case):
+    """NWT R3: batched second operands in L1 (runtime operands: a GDN recurrence's fp32 state, attention's K / V),
+    interleaved or sharded by batch, any float dtype: read in place by the batched mode, nothing converted."""
+    c = BATCHED_L1[case]
+    lead, M, K, N = c["lead"], c["M"], c["K"], c["N"]
+    B = lead[0] * lead[1]
+    torch.manual_seed(0)
+    w_t = torch.randn(*lead, K, N) / math.sqrt(K)
+    src = w_t.transpose(-1, -2).contiguous() if c["trb"] else w_t
+    if c["w"] == "l1_hs":
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
+        mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
+    else:
+        mc = ttnn.L1_MEMORY_CONFIG
+    t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
+    y = amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
+                   memory_config=ttnn.L1_MEMORY_CONFIG)
+    w = amm._raw_weight(t, "HiFi2", c["trb"])
+    assert w.layout.batch == B and w.layout.l1_banks > 0, (w.layout.batch, w.layout.l1_banks)
+    assert w.last_info["io"] == [], w.last_info
+    w_dev = ttnn.to_torch(t).float()
+    ref = a_q @ (w_dev.transpose(-1, -2) if c["trb"] else w_dev)
+    check(f"batched_l1:{case}", w, y, ref, out_dt="fp32" if c["idt"] == ttnn.float32 else "bf16",
+          shape=[*lead, M, N])
+
+
 @pytest.mark.parametrize("B, M, K, N", [(16, 32, 128, 512), (16, 32, 512, 128)])
 def test_io_batched_dram_sharded_io(device, B, M, K, N):
     """NAT-13 / 14: tt-metal's batched DRAM-sharded I/O (DeepSeek's wkv_b): the weight DRAM height-sharded by batch

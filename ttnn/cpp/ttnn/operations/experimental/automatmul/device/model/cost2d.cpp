@@ -4657,7 +4657,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // (C_ISS1_BLK + C_REQ1_ALONE per request: the 2D model's in1 block, measured) or its link; in0 its
                     // issue and pages (or link)
                     const double nreq1 = double(ibw * pcn);
-                    const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE,
+                    // NWT R3: a weight in L1 (a runtime operand: interleaved, or sharded by batch): a request is an L1
+                    // page read, issued as the in0 sender's L1 pages (C_PG_L1); in DRAM the 2D model's in1 request
+                    const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE),
                                                    nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
@@ -4672,16 +4674,22 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // in1 RISC writes it; the next batch's first block is already in flight); once per core the first
                     // block's read latency (in0 page or in1 block, whichever lands later)
                     const double tail = comp_us + act_us + out_us;
-                    const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
+                    const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, kw.l1b ? C::L_PAGE_L1 : C::L_RD_IN1);
                     const double core = lat0 + double(q) * (double(nb) * blk + tail);
                     const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                     // the weight: interleaved over the 8 channels; height-sharded by batch (NAT-14) a batch lives in
                     // one bank and a group reads its batches one after the other, so min(8, G, banks holding data)
                     // channels serve it at once
-                    const double w_b = double(B) * Kt * Nt * w_tb;
+                    const double w_b = kw.l1b ? 0.0 : double(B) * Kt * Nt * w_tb;  // (NWT R3: an L1 weight: below)
                     const double nbw = kw.bpb ? double(std::min<int64_t>({8, G, (int64_t(B) + kw.bpb - 1) / kw.bpb})) : 8.0;
                     const double dram_us = w_b / (nbw * C::CH_PG_GBPS * 1e3) + dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
+                    // NWT R3: an L1 weight's banks serve its B Kt Nt pages (each read once), one read at a time per
+                    // bank: the L1 target service then the response's flits on its port (as serve_pg below); the
+                    // pages spread over the l1b banks (interleaved: page rotation; sharded by batch: the shard cores)
+                    const double serve_w_us = kw.l1b ? double(B) * Kt * Nt / double(kw.l1b) *
+                                                           (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk
+                                                     : 0.0;
                     // with the channels the limit: every core keeps a block in flight, so they stream until the last
                     // block, then the first latency and the last batch's tail
                     // NAT-14: an activation L1-sharded over a few cores (tt-metal's batched DRAM-sharded I/O: whole
@@ -4691,7 +4699,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double serve_pg = double(noc::T_SVC_L1) + double(noc::flits(atb));
                     const double serve_us = (!io.din && io.in_mh) ? double(io.in_mh) * Kt * double(s) * serve_pg / fk
                                                                   : 0.0;
-                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_us + lat0 + tail}),
+                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_us + lat0 + tail,
+                                                      serve_w_us + lat0 + tail}),
                                             uint32_t(cores));
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;

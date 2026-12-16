@@ -307,10 +307,15 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
         batch *= ls[i];
     }
-    if (batch > 1 && (in_l1 || (mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-                                mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED))) {
-        refuse("a batched weight [..., B, K, N] is read in place when DRAM interleaved or DRAM HEIGHT_SHARDED (whole "
-               "batches per bank, tt-metal's batched DRAM-sharded weight)");
+    // NAT round 3 / NWT R3: a batched weight is read in place (the batched mode, tile by tile through its
+    // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
+    // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
+    // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
+    if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+        mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
+        !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
+               "batch, or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
     new_device(t.device());  // (_raw_weight: the die's contour on first sight)
     const auto& ps = t.padded_shape();
@@ -385,6 +390,21 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         w->il = true;
         w->trb = transposed;
         w->batch = batch;
+        if (in_l1) {  // NWT R3: its L1 banks serve the reads (plan_batched prices them, kw.l1b)
+            if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+                w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
+            } else {
+                const auto& ss = *mc.shard_spec();
+                if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {
+                    refuse("a batched L1-sharded weight needs whole batches per shard (shard width N, shard height a "
+                           "multiple of K), as tt-metal's reuse config; transpose_b needs it interleaved");
+                }
+                w->l1_banks = std::min<uint32_t>(ss.grid.num_cores(), (batch + ss.shape[0] / K - 1) / (ss.shape[0] / K));
+            }
+            w->out_perm = 0;
+            probe_geometry(t.device(), *w);
+            return w;
+        }
         if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
             const uint32_t sh = mc.shard_spec().has_value() ? mc.shard_spec()->shape[0] : 0;
             if (sh == 0 || sh % K) {
