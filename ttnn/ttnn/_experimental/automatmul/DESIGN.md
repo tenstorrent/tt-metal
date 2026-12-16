@@ -8501,6 +8501,49 @@ unchanged (median 5.7 ms, max 79 ms).
     AMM_IN1_EARLY), and QPATH's q1 0.875 adds to the same term. Next: zone the R_ISS / R_BAR of this config (the
     prvb2_zones.py patch applies unchanged) and price the overlapped issue; QPATH is retried on top of it.
 
+### 2.46 Job B's blockers: the [N, K] weight's K-strip read (TRB8), w32_m1024, l70_ff2_p4k (BLK, 2026-12-16)
+
+The cells job B (exabox 285961, QB2 p01t01 die 0; Galaxy 285960 a09u14) measured over tt-metal's best, all pre-existing
+(the cd20 tree is over too): natb trb_n2k_m32 in place 1.072, trb_m32 in place 1.050 (Galaxy 1.019), w32_m1024 in place
+1.009 / prep 1.006, inta l70_ff2_p4k 1.0002.
+
+**trb in place: a kernel gap, not a price miss.** trb_m32's pick (1D ibw 16, pcn 1, 48 cores, in0 tt) is priced 33.29 us
+and ran 33.29; trb_n2k_m32's 43.2 vs 45.2. BANDS cannot read [N, K] in place, the 1D / 2D tile-by-tile reads are the
+only in-place candidates and every one is priced above the pick, so no existing config beats tt (31.71 / 42.12: its
+DRAM-sharded program on its own re-laid [K, N] copy; our prepared strips run 26.65 / 34.53). The mechanism: the in-place
+[N, K] weight was read one tile (1088 B) per request (AMM_IN1_COLREAD), so the DRAM channels ran at the 1 KB request
+rate (in place ~350 GB/s against ~440 for strips).
+
+**The K-strip read (AMM_IN1_TRB8 = q).** In an interleaved buffer page p sits in bank p % 8 at (p / 8) x page size, so
+for a fixed column n the pages n Kt + k0 + r + 8 j (j < q) are q consecutive pages of bank (n Kt + k0 + r) % 8 when the
+page size is the tile size (a multiple of the DRAM alignment; any Kt). A column's K block of ibw = 8 q tiles is then 8
+reads of q tiles (`mm2d_in1_sender_writer.cpp`, COLREAD branch), landing column-major and K-permuted (K row k0 + r + 8 j
+of block column w at w ibw + r q + j); the compute (`mm2d_compute.cpp`, matmul_block path) takes in1 tile
+in1_off ibw + (k % 8) q + k / 8 for K step k, so in0 stays in natural order and each Dst accumulation sums the same
+products in the same K order as before. Conditions (`cost1d::trb8_weight` / `trb8_q`, used by the price and the program
+alike): an in-place DRAM [N, K] weight read through matmul_block's transpose (trb, tiles not stored transposed), batch 1,
+tile bytes % 64 == 0; ibw % 8 == 0, subblock width 1 (the column-major block), q tiles <= 16 KB (K17). 1D only (2D's
+in1 sender keeps the tile reads). Debug hook `1D_TRB8=0`: the earlier read and price.
+- Hang rules: the reads are RISCV_0's on NoC0 through the same TensorAccessor (MRISC doors), one command of q x tb <= 16
+  KB (> 1 KiB on NoC0 only, as before: the tile reads were 1088 B); no new writes (DRAM outputs stay on NoC1, AMM_OUT_R1).
+  krn's audit table (amm_dram_audit.hpp, k_in1_sender_writer, the accessor branch) gets the command size
+  def_u("AMM_IN1_TRB8") x the page when the define is present (routed through main).
+- Price: `in1_shape` (trb, trb8 = q): request size q x tb and 8 pcn requests per block per core, bank loads unchanged.
+  The channel's rate by request size is CH_MED, a FITTED curve (MEAS_dm s2's placement-blind readers, not measured on
+  this pattern): the device A/B below, not the fit, validates the new price.
+- Offline (prvb2 harness, 332 cases): 4 picks move, all trb in place: QB2 trb_m32 1D ibw 16 -> 32, 33.29 -> 29.92 us;
+  trb_n2k_m32 pcn 5 ibw 8 -> pcn 3 ibw 16, 43.19 -> 39.61; Galaxy trb_m32 33.91 -> 30.70, trb_n2k_m32 43.72 -> 40.30.
+  Every other case bit-identical; warm planning <= 47 ms. Accuracy set (547 configs; its records ran the tile reads, so
+  repriced under 1D_TRB8=0): identical, +0.002 / 0.057.
+
+**l70_ff2_p4k: not a loss.** Both sides' sustained times sit at 4 x 83.4 us (ours 333.63, tt 333.56: the die's DVFS loop
+step, §0.1 item 6, locked), so burst decides: 292.6 vs 312.2 us (0.937), an automatmul win (both TDP-bound, 0.97 / 1.05
+GHz).
+
+**w32_m1024 (open, measured in the BLK job).** Both sides TDP-bound at 1.19-1.20 GHz on the same 11 x 8 2D grid (ours
+pcm 4 pcn 6 ibw 8 1 x 2 amm in0, 88.93 us; tt 11 x 10 / 11 x 8 ibw 8, its subblock 2 x 2 on matmul_block, 88.16-88.36).
+Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0.2 %.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
