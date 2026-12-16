@@ -1,6 +1,8 @@
 # No-MOP matmul after TransposeDest, two blocks. TransposeDest leaves the Src zero flag set
-# (keep); with Float32 operands both ops use Tf32, so no reconfig clears it between blocks.
-# The second block's matmul must still read exponent-0 Src data as zero.
+# (keep); with Float32 operands both ops use Tf32, so no reconfig clears it between blocks,
+# and the no-MOP init must reset it before the second block's matmul. The inputs have no
+# exponent-0 values, so the output is the same either way: the test relies on the simulator
+# refusing MVMUL with the flag set, or on the LLK_ASSERT in the no-MOP matmul.
 
 supported_archs: ["wormhole", "blackhole"]
 

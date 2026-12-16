@@ -459,6 +459,10 @@ inline void _llk_math_matmul_no_mop_(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
+    LLK_ASSERT(
+        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
+        "no-MOP matmul: Src zero flag does not hold the operand-driven value; denormal Src results will differ");
+
     if constexpr (THROTTLE_LEVEL > 0)
     {
         // The throttled sequence's last MVMUL resets all counters, including fidelity, through ADDR_MOD_6.
