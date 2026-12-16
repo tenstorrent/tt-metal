@@ -69,8 +69,8 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // A failed precondition throws std::runtime_error without modifying the port.
 // An existing drain wave requires all markers and recorded drop counts. Repeat cleanup for the recorded peer
 // if the router has since dropped more packets from workers, forwarding channels or the cable.
-// Wait for senders on the port's chip to finish. They post no marker and can send into the new session
-// after the host checks the drop counters.
+// Before connecting, wait for senders on the port's chip to finish. Packets published after the last drain
+// pass can reach the new peer.
 //
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
@@ -81,10 +81,9 @@ void connect_inter_domain(
     const InterDomainMetadata& peer,
     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Requires a live router and a timeout of 1 to 2^32 - 1 ms. A failed precondition throws std::runtime_error
-// without modifying the port. Returns in DRAIN with no pending request.
-// Disables splitting onto an auxiliary port even if the port is already idle. Stops no requests: the caller stops them
-// (stop_inter_domain_requests) before a graceful disconnect, since what a handler sends after it is dropped in DRAIN.
+// Requires a live router. Disables any auxiliary split and returns in DRAIN with no pending request.
+// An idle port needs no command. The timeout must be 1 to 2^32 - 1 ms. A failed precondition throws
+// std::runtime_error without modifying the port.
 //
 // A graceful disconnect from service requires the peer's marker within `timeout`, which the router times. Without it
 // the router enters NOTIFY_HOST, which a late marker does not leave, and the call throws std::runtime_error naming that
@@ -92,6 +91,11 @@ void connect_inter_domain(
 // NOTIFY_HOST stays there and the call throws the same error. A router that has not finished the request 5 s after
 // `timeout` makes the call throw std::runtime_error with the outcome unresolved. For a failed peer, or to leave
 // NOTIFY_HOST, use force_disconnect_inter_domain_peer.
+//
+// Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
+// packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
+// Stop producers before a graceful disconnect. Call stop_inter_domain_requests for each handler and wait for
+// already accepted requests to finish.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // A core that runs the inter-domain request handler, and its InterDomainRequestGate.

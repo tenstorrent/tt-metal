@@ -353,7 +353,8 @@ struct MarkerTimeout {
     }
 };
 
-// Only a graceful disconnect requires a peer marker. Forced cleanup must work without a responding peer.
+// A graceful disconnect sends a marker and waits for the peer's. A pending FORCE_DISCONNECT or termination
+// interrupts both waits. Only the teardown master acknowledges the resulting request.
 // disconnect_timeout_ms bounds the marker's send and the wait for the peer's; each new DISCONNECT restarts it. Past
 // it the router stays in NOTIFY_HOST, finishing every request without acting, until FORCE_DISCONNECT or termination.
 __attribute__((noinline, cold)) void exchange_markers() {

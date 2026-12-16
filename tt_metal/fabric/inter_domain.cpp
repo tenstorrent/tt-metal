@@ -446,15 +446,15 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
         std::numeric_limits<uint32_t>::max());
     // nothing more splits onto it: what already did drains with the rest of its traffic
     set_split(port, false);
-    const auto c = get_inter_domain_control(port);
-    if (drained(c)) {
+    const auto before = get_inter_domain_control(port);
+    if (drained(before)) {
         return;
     }
     write_words(
         port,
         control_offset(port, ControlBlock::Field::disconnect_timeout_ms),
         {static_cast<uint32_t>(timeout.count())});
-    const uint32_t request = send_command(port, InterDomainCommand::DISCONNECT, c.command);
+    const uint32_t request = send_command(port, InterDomainCommand::DISCONNECT, before.command);
     if (!wait_finished(
             port,
             request,
