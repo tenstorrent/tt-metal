@@ -4,41 +4,32 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
-constexpr uint32_t compute_input_cb_id_0 = get_compile_time_arg_val(0);
-constexpr uint32_t compute_input_cb_id_1 = get_compile_time_arg_val(1);
-constexpr uint32_t page_size = get_compile_time_arg_val(2);
-constexpr uint32_t num_cores_to_be_used = get_compile_time_arg_val(3);
-constexpr uint32_t input_granularity = get_compile_time_arg_val(4);
-constexpr uint32_t reduction_dim = get_compile_time_arg_val(5);
-constexpr uint32_t reduction_dim_size = get_compile_time_arg_val(6);
-constexpr uint32_t inner_num_tiles = get_compile_time_arg_val(7);
-constexpr uint32_t reduction_num_tiles = get_compile_time_arg_val(8);
-
-constexpr uint32_t initial_ct_idx = 9;
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t num_cores_to_be_used = get_arg(args::num_cores_to_be_used);
+constexpr uint32_t input_granularity = get_arg(args::input_granularity);
+constexpr uint32_t reduction_dim = get_arg(args::reduction_dim);
+constexpr uint32_t reduction_dim_size = get_arg(args::reduction_dim_size);
+constexpr uint32_t inner_num_tiles = get_arg(args::inner_num_tiles);
+constexpr uint32_t reduction_num_tiles = get_arg(args::reduction_num_tiles);
 
 void kernel_main() {
     Noc noc;
 
-    CircularBuffer cb_compute_input_0(compute_input_cb_id_0);
-    CircularBuffer cb_compute_input_1(compute_input_cb_id_1);
+    DataflowBuffer cb_compute_input_0(dfb::in);
+    DataflowBuffer cb_compute_input_1(dfb::zero);
 
-    uint32_t arg_idx = 0;
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
 
-    uint32_t input_address = get_arg_val<uint32_t>(arg_idx++);
+    auto tensor_accessor = TensorAccessor(tensor::input);
 
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-
-    // TensorAccessor
-    constexpr auto tensor_args = TensorAccessorArgs<initial_ct_idx>();
-    auto tensor_accessor = TensorAccessor(tensor_args, input_address);
-
-    dataflow_kernel_lib::prepare_zero_tile<compute_input_cb_id_1>();
+    dataflow_kernel_lib::prepare_zero_tile(cb_compute_input_1);
 
     uint32_t l1_write_addr;
     uint32_t input_granularity_index = 0;

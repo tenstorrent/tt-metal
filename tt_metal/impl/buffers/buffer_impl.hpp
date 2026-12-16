@@ -4,11 +4,14 @@
 
 #pragma once
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -134,5 +137,19 @@ private:
         std::optional<SubDeviceId> sub_device_id,
         std::optional<size_t> unique_id);
 };
+
+// Number of nodes holding the buffer's data, or nullopt for a buffer that is not sharded.
+std::optional<uint32_t> num_nodes_with_data(
+    TensorMemoryLayout buffer_layout,
+    const std::optional<ShardSpecBuffer>& shard_spec,
+    const std::optional<BufferDistributionSpec>& buffer_distribution_spec);
+
+// Number of pages the buffer takes on the device: `num_pages` for a buffer that is not sharded, otherwise the
+// largest shard's pages on each node holding data.
+uint32_t num_dev_pages(
+    uint32_t num_pages,
+    TensorMemoryLayout buffer_layout,
+    const std::optional<ShardSpecBuffer>& shard_spec,
+    const std::optional<BufferDistributionSpec>& buffer_distribution_spec);
 
 }  // namespace tt::tt_metal

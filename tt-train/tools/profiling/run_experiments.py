@@ -49,7 +49,13 @@ def _resolve_tt_metal_home() -> Path:
 TT_METAL_HOME = _resolve_tt_metal_home()
 TT_TRAIN_HOME = TT_METAL_HOME / "tt-train"
 BASE_DIR = TT_TRAIN_HOME / "tools" / "profiling"
-NANO_GPT_BIN = TT_METAL_HOME / "build" / "tt-train" / "sources" / "examples" / "nano_gpt" / "nano_gpt"
+TRAIN_BIN = TT_TRAIN_HOME / "sources" / "examples" / "train" / "train.py"
+
+
+def _launcher(path: Path) -> str:
+    """Command prefix that runs `path`: Python scripts through python3, binaries directly."""
+    return f"python3 {path}" if path.suffix == ".py" else str(path)
+
 
 DEFAULT_NAME = "llama_8b"
 DEFAULT_MODEL_TEMPLATE = TT_TRAIN_HOME / "configs" / "model_configs" / "llama8b.yaml"
@@ -493,12 +499,12 @@ def run_experiment(exp, run_dir, textprotos, skip_reset=False):
             "TT_METAL_READ_DEBUG_DELAY_RISCVS=BR "
             "TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR "
             "TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000 "
-            f'python3 -m tracy -r -v -p "{NANO_GPT_BIN} --config {training_cfg_abs}"'
+            f'python3 -m tracy -r -v -p "{TRAIN_BIN} --config {training_cfg_abs}"'
         )
     elif profiler_mode == "naive":
-        cmd = f"TTML_NAIVE_PROFILER=1 {NANO_GPT_BIN} --config {training_cfg_abs}"
+        cmd = f"TTML_NAIVE_PROFILER=1 {_launcher(TRAIN_BIN)} --config {training_cfg_abs}"
     else:
-        cmd = f"{NANO_GPT_BIN} --config {training_cfg_abs}"
+        cmd = f"{_launcher(TRAIN_BIN)} --config {training_cfg_abs}"
 
     log_out = exp_dir / "stdout.log"
     log_err = exp_dir / "stderr.log"
@@ -571,7 +577,7 @@ def run_experiment(exp, run_dir, textprotos, skip_reset=False):
 
 
 def main():
-    global MODEL_TEMPLATE, TRAINING_TEMPLATE, EXPERIMENT_NAME, NANO_GPT_BIN, MAX_STEPS
+    global MODEL_TEMPLATE, TRAINING_TEMPLATE, EXPERIMENT_NAME, TRAIN_BIN, MAX_STEPS
 
     parser = argparse.ArgumentParser(description="Run profiling experiments")
     parser.add_argument(
@@ -596,7 +602,7 @@ def main():
         "--binary",
         type=str,
         default=None,
-        help=f"Training binary path (default: {NANO_GPT_BIN})",
+        help=f"Training script or binary path (default: {TRAIN_BIN})",
     )
     parser.add_argument(
         "--max-steps",
@@ -638,9 +644,9 @@ def main():
             print(f"Training template not found: {TRAINING_TEMPLATE}")
             sys.exit(1)
     if args.binary:
-        NANO_GPT_BIN = Path(args.binary)
-        if not NANO_GPT_BIN.exists():
-            print(f"Binary not found: {NANO_GPT_BIN}")
+        TRAIN_BIN = Path(args.binary)
+        if not TRAIN_BIN.exists():
+            print(f"Training script or binary not found: {TRAIN_BIN}")
             sys.exit(1)
 
     # Filter experiments
@@ -671,7 +677,7 @@ def main():
     print(f"  Profiling Experiment Runner: {EXPERIMENT_NAME}")
     print(f"  Model template    : {MODEL_TEMPLATE}")
     print(f"  Training template : {TRAINING_TEMPLATE}")
-    print(f"  Binary            : {NANO_GPT_BIN}")
+    print(f"  Binary            : {TRAIN_BIN}")
     print(f"  Run directory     : {run_dir}")
     print(f"  Experiments       : {len(exps)}")
     print(f"  Max steps/exp     : {MAX_STEPS}")

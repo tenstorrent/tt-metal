@@ -95,17 +95,77 @@ sfpi_inline sfpi::vFloat calculate_sfpu_binary_power(sfpi::vFloat base, sfpi::vF
     return result;
 }
 
+// True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
+// software rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
+// instead; every caller passes 8 rows per face.
+template <BinaryOp BINOP, int ITERATIONS, bool software_rounding>
+inline constexpr bool use_two_row_binary =
+    (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL) &&
+    !software_rounding && ITERATIONS % 2 == 0;
+
+// ADD/SUB/RSUB/MUL rows that take no software rounding are load, load, op, store, and the store
+// depends on the op. Two rows per iteration let the second row's op fill that dependency:
+// SFPLOAD x4, op x2, SFPSTORE x2 and one TTINCRWC per two rows. Same instructions on the same
+// operands, only the issue order changes; the results matched the one-row body on the tested inputs.
+template <BinaryOp BINOP, int ITERATIONS>
+inline void calculate_sfpu_binary_two_row(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    static_assert(
+        use_two_row_binary<BINOP, ITERATIONS, false /*software_rounding*/>,
+        "two rows per iteration: ADD/SUB/RSUB/MUL over an even row count");
+    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
+    const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;
+    const std::uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat a_in0 = sfpi::dst_reg[off_in0];
+        sfpi::vFloat a_in1 = sfpi::dst_reg[off_in1];
+        sfpi::vFloat b_in0 = sfpi::dst_reg[off_in0 + 1];
+        sfpi::vFloat b_in1 = sfpi::dst_reg[off_in1 + 1];
+        sfpi::vFloat a_res;
+        sfpi::vFloat b_res;
+        if constexpr (BINOP == BinaryOp::ADD) {
+            a_res = a_in0 + a_in1;
+            b_res = b_in0 + b_in1;
+        } else if constexpr (BINOP == BinaryOp::SUB) {
+            a_res = a_in0 - a_in1;
+            b_res = b_in0 - b_in1;
+        } else if constexpr (BINOP == BinaryOp::RSUB) {
+            a_res = a_in1 - a_in0;
+            b_res = b_in1 - b_in0;
+        } else {
+            a_res = a_in0 * a_in1;
+            b_res = b_in0 * b_in1;
+        }
+        sfpi::dst_reg[off_out] = a_res;
+        sfpi::dst_reg[off_out + 1] = b_res;
+        sfpi::dst_reg += 2;
+    }
+}
+
 template <
     bool APPROXIMATION_MODE,
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,
-    DstRoundingMode dst_rounding_mode = DstRoundingMode::Default>
+    DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
+    // Row-loop unroll factor. Unrolled, the loop rolls into the replay buffer instead of a RISC
+    // bnez loop. POW and NEXTAFTER stay rolled: their bodies are SFPU-bound already and unrolling
+    // showed no gain. A template parameter because `#pragma GCC unroll` only
+    // accepts a literal or a bare template parameter.
+    int UNROLL = (BINOP == BinaryOp::POW || BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) ? 1 : 8>
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static constexpr float nan = std::numeric_limits<float>::quiet_NaN();
     constexpr bool round_to_bf16_rne = (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) &&
                                        !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
+    if constexpr (use_two_row_binary<BINOP, ITERATIONS, round_to_bf16_rne>) {
+        calculate_sfpu_binary_two_row<BINOP, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
     // XLOGY: the log body's two polynomial constants are bound here and held in LREGs across the
     // loop; as literals inside the loop they would be re-materialised on every row.
     // Declared for every op but loaded only for XLOGY: sfpi does not drop an unused SFPLOADI.
@@ -116,6 +176,12 @@ inline void calculate_sfpu_binary(
         log_c = LogPoly::C;
         log_d = LogPoly::D;
     }
+    // NEXTAFTER: the sign mask its NaN classifier applies to both operands, held in an LREG
+    // across the loop for the same reason. Loaded only for NEXTAFTER; unassigned otherwise.
+    sfpi::vInt abs_mask;
+    if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
+        abs_mask = 0x7FFFFFFF;
+    }
     // The bf16 RNE constants are bound outside the loop for the same reason (two SFPLOADI
     // per row otherwise). Unassigned unless round_to_bf16_rne, which also gates their use.
     sfpi::vUInt rne_bias;
@@ -125,6 +191,7 @@ inline void calculate_sfpu_binary(
         rne_mask = kBf16RneMask;
     }
     // SFPU microcode
+#pragma GCC unroll UNROLL
     for (int d = 0; d < ITERATIONS; d++) {
         // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
         constexpr std::uint32_t dst_tile_size_sfpi = 32;
@@ -166,20 +233,31 @@ inline void calculate_sfpu_binary(
             // bfloat16 keeps its mantissa in the top 16 bits of the fp32 dest register, so one of
             // its ULPs is 0x10000 there.
             constexpr int kUlpStep = (BINOP == BinaryOp::NEXTAFTER_BF16) ? 0x10000 : 1;
-            // Kept flat, with every value declared up front: the sfpi predication pass does not
-            // survive a v_if nested inside a v_else here.
+            // Every value is declared up front and nothing nests inside a v_else: the sfpi
+            // predication pass does not survive a v_if nested inside a v_else here.
             sfpi::vInt bits = sfpi::as<sfpi::vInt>(in0);
             // A step of zero leaves in0 alone, which is what in0 == in1 wants.
             sfpi::vInt step = 0;
             // The bit pattern grows away from zero for either sign, so the direction of the step
-            // depends on in0's sign as well as on which side in1 lies.
-            v_if(in0 < in1 && in0 >= 0.0f) { step = kUlpStep; }
+            // depends on in0's sign as well as on which side in1 lies. The two sides are not
+            // written symmetrically, and the asymmetry is load-bearing: sfpi lowers `in0 < 0.0f`
+            // to an SFPSETCC on in0's bits, but `in0 <= 0.0f` has no SETCC mode and goes through
+            // an SFPMAD negation, which flushes a denormal in0 to zero. The nested test below
+            // keeps that flush-based arm for the in0 > in1 side, so a denormal in0 steps exactly
+            // as it always has (bit-identical on silicon, every edge class); a bits-only sign flip
+            // for both sides would be cheaper still but sends (+denormal, negative) lanes the
+            // other way. The in0 < in1 side needs only the sign bit, so it is one arm plus a flip.
+            v_if(in0 < in1) { step = kUlpStep; }
             v_endif;
-            v_if(in0 < in1 && in0 < 0.0f) { step = -kUlpStep; }
+            v_if(in0 < 0.0f) { step = -step; }
             v_endif;
-            v_if(in0 > in1 && in0 > 0.0f) { step = -kUlpStep; }
-            v_endif;
-            v_if(in0 > in1 && in0 <= 0.0f) { step = kUlpStep; }
+            v_if(in0 > in1) {
+                step = -kUlpStep;
+                // Nested on purpose: the inner SETCC narrows the outer predicate, so the
+                // in1 - in0 difference is formed once for both arms.
+                v_if(in0 <= 0.0f) { step = kUlpStep; }
+                v_endif;
+            }
             v_endif;
             result = sfpi::as<sfpi::vFloat>(bits + step);
             // Zeros need their own path: neither zero reaches its neighbour by stepping its own
@@ -208,11 +286,12 @@ inline void calculate_sfpu_binary(
             // reason ckernel_sfpu_isclose.h reads bit patterns for its own Inf/NaN lanes. A
             // widened bfloat16 NaN has that exponent and a non-zero mantissa too, so this serves
             // both entry points unchanged. Last, so it wins over the direction and zero arms.
+            // The mask is abs_mask, bound once above the loop; kInfBits stays a literal because
+            // holding it in an LREG as well spills.
             constexpr int32_t kInfBits = 0x7F800000;
-            constexpr int32_t kAbsMask = 0x7FFFFFFF;
-            v_if((bits & kAbsMask) > kInfBits) { result = nan; }
+            v_if((bits & abs_mask) > kInfBits) { result = nan; }
             v_endif;
-            v_if((sfpi::as<sfpi::vInt>(in1) & kAbsMask) > kInfBits) { result = nan; }
+            v_if((sfpi::as<sfpi::vInt>(in1) & abs_mask) > kInfBits) { result = nan; }
             v_endif;
         }
 
@@ -228,6 +307,12 @@ inline void calculate_sfpu_binary(
 template <bool APPROXIMATION_MODE, BinaryOp BINOP, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_mul(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    // A 16-bit Dest rounds the product to bf16 in software and stores x * 0 as +0, so it keeps the
+    // one-row body.
+    if constexpr (use_two_row_binary<BinaryOp::MUL, ITERATIONS, !is_fp32_dest_acc_en>) {
+        calculate_sfpu_binary_two_row<BinaryOp::MUL, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     // RNE constants bound once per face, not re-materialised on every row.
@@ -239,6 +324,7 @@ inline void calculate_sfpu_binary_mul(
         rne_bias = kBf16RneBias;
         rne_mask = kBf16RneMask;
     }
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
@@ -264,6 +350,7 @@ inline void calculate_sfpu_binary_div(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];

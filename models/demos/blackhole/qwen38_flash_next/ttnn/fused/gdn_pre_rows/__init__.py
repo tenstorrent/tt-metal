@@ -755,6 +755,13 @@ def chain_on_device(mesh, projected, history, taps, dt_bias, neg_exp_A, *, rows:
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
     )
+    norm_config = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=True,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
     keep = (torch.arange(rows_total) < rows).float()
     expand = ttnn.from_torch(
         _qk_expand_matrix().reshape(1, 1, QK_WIDTH, VALUE_WIDTH).to(torch.bfloat16),
@@ -814,7 +821,7 @@ def chain_on_device(mesh, projected, history, taps, dt_bias, neg_exp_A, *, rows:
     for source in (q_slice, k_slice):
         expanded = ttnn.matmul(source, expand, memory_config=l1, compute_kernel_config=compute_config)
         heads_tensor = ttnn.reshape(expanded, (1, rows_total, HEADS, HEAD_DIM), pad_value=0.0)
-        normed = ttnn.rms_norm(heads_tensor, epsilon=NORM_EPS)
+        normed = ttnn.rms_norm(heads_tensor, epsilon=NORM_EPS, compute_kernel_config=norm_config)
         scaled = ttnn.multiply(normed, QK_SCALE, memory_config=l1)
         heads.append(scaled if full_rows else ttnn.multiply(scaled, mask_bf16, memory_config=l1))
     q_rows, k_rows = heads

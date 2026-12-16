@@ -29,7 +29,7 @@ from ....utils.test import (
     ring_params_8k_req_exact_devices,
     ring_params_req_exact_devices,
 )
-from .common import check_timings, create_fractal_image, timing_limits
+from .common import check_timings, create_fractal_image, timing_limits, vbench_scorer
 
 DEVICE_PARAMS = {"trace_region_size": 150000000}
 
@@ -37,6 +37,9 @@ DEVICE_PARAMS = {"trace_region_size": 150000000}
 # the prompt's mean over the seeds must clear its floors (models/tt_dit/utils/vbench_bundle.py). Many seeds
 # of one prompt rather than several prompts keeps the gate's render and scoring time down.
 VBENCH_SEEDS = [42, 43, 44, 45]
+# The gate scores on the device (models/tt_dit/vbench_tt; see common.vbench_scorer), whose match with
+# VBench on the CPU is checked by models/tt_dit/tests/unit/test_vbench_tt_parity.py. VBENCH_SCORER=cpu
+# scores with VBench itself instead.
 VBENCH_GATE = {
     # Motion is the content, so every seed should clear dynamic_degree.
     "t2v": GatePrompt(
@@ -121,6 +124,7 @@ VBENCH_GATE = {
 )
 def test_pipeline_performance(
     *,
+    vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple,
     model_type: str,
@@ -143,11 +147,14 @@ def test_pipeline_performance(
     traced = mesh_shape == (4, 32)  # trace only for quadx32
     # Setting VBENCH_EXPORT_DIR means the test writes the gate clips and manifest there and does not score
     # them; a later `vbench_bundle evaluate` step scores them. Without it, rank 0 scores them at the end of
-    # the test. CI sets VBENCH_EXPORT_DIR for the bh_sc4 perf legs because scoring is minutes of CPU work,
-    # and doing it after pytest releases the devices keeps them and the other ranks from sitting idle.
+    # the test. CI sets VBENCH_EXPORT_DIR for the bh_sc4 perf legs, which are multihost, and on QuietBox.
+    # The default, VBENCH_SCORER=tt, scores on the device once the test has released it (single host
+    # only without VBENCH_EXPORT_DIR); an exported bundle's manifest records the device scorer, so
+    # `vbench_bundle evaluate` scores it there too. VBENCH_SCORER=cpu is VBench itself.
     run_vbench = os.environ.get("RUN_VBENCH", "0") == "1"
     vbench_export_dir = os.environ.get("VBENCH_EXPORT_DIR")
     vbench_dir = Path(vbench_export_dir) if vbench_export_dir else tmp_path / "vbench"
+    scorer = vbench_scorer(export_dir=vbench_export_dir) if run_vbench else None
 
     # Skip 4U.
     if galaxy_type == "4U":
@@ -312,7 +319,8 @@ def test_pipeline_performance(
                 }
             )
         if is_global_rank_zero():
-            vbench_bundle.write_manifest(vbench_dir, prompts=gate_prompts, seeds=VBENCH_SEEDS)
+            manifest_scorer = vbench_bundle.device_scorer() if scorer == "tt" else {}
+            vbench_bundle.write_manifest(vbench_dir, prompts=gate_prompts, seeds=VBENCH_SEEDS, **manifest_scorer)
 
     pipeline.release_traces()
 
@@ -448,6 +456,9 @@ def test_pipeline_performance(
     assert not assert_msgs, "\n".join(assert_msgs)
 
     if run_vbench and not vbench_export_dir and is_global_rank_zero():
-        vbench_bundle.evaluate(vbench_dir)
+        if scorer == "tt":
+            vbench_after_device.append(vbench_dir)
+        else:
+            vbench_bundle.evaluate(vbench_dir)
 
     logger.info("Performance test completed successfully!")
