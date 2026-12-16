@@ -98,11 +98,32 @@
     "file_sha256": "d3c9e29f738dc92b32e1661aef1488f2c0713a748acfd47e25edb6787f7a3376",
     "seconds": "437",
     "ended": "2026-12-16T00:14:12Z"
+   },
+   "ex2-s46 t30": {
+    "line": "OK",
+    "host": "bh-glx-803-c31u02",
+    "cpus": "0,3,20-31,32,35,52-63",
+    "threads": "15",
+    "loop": "30",
+    "forward00": "150270e4f314805a4b6157338f878bb55ac26671d25afb8c2be1ad050f10f7b1",
+    "block": "f2-b01",
+    "tensor_sha256": "7bfa6b484ed43d230013e9e17e60d0c9f4384343ef4cb431125419ca1ddfe559",
+    "file_sha256": "9850716a7b90642a0a1b68388100412bd352d5e73b6f65a32f4d961eab5e8ac9",
+    "seconds": "361",
+    "ended": "2026-12-16T00:20:43Z"
    }
   },
-  "source_box_own_blocks": {},
-  "a_15_vs_30_threads_same_state_same_box": null,
-  "host_equality_30_threads_ex2_s46": null,
+  "source_box_own_blocks": {
+   "ex2-s46": {
+    "host": "yyz2-d26u08",
+    "block": "f2-b01",
+    "tensor_sha256": "7bfa6b484ed43d230013e9e17e60d0c9f4384343ef4cb431125419ca1ddfe559",
+    "file_sha256": "9850716a7b90642a0a1b68388100412bd352d5e73b6f65a32f4d961eab5e8ac9",
+    "render_lines": "/mnt/raid/smarton/fasth3-t1895/detach/ref-ex2-s46x.log:[job1895a ex2 s46 2026-12-15T23:35:54Z] render: float32, 6 forwards, 243 frames, CPUs 17-31,49-63, 15 threads (loop 30, 0 = the same), nice 19, load 40, 393 GB available; saved forwards: 0 /mnt/raid/smarto"
+   }
+  },
+  "a_15_vs_30_threads_same_state_same_box": "differ",
+  "host_equality_30_threads_ex2_s46": "equal",
   "c_host_equality_15_threads_ex2_s45": null,
   "identities": {
    "equal_on": [
