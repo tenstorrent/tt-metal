@@ -36,9 +36,9 @@ template <typename F>
 inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
     const uint32_t out_batch = out_tile / tiles_per_slab;
-    const uint32_t in_slab = out_tile - out_batch * tiles_per_slab;
+    const uint32_t in_slab = out_tile % tiles_per_slab;
     const uint32_t row_tile = in_slab / g.c_tiles;
-    const uint32_t c_tile = in_slab - row_tile * g.c_tiles;
+    const uint32_t c_tile = in_slab % g.c_tiles;
 
     uint32_t out_row = row_tile * TILE_ROWS;
     // row_tile < out_row_tiles = ceil(out_rows / 32), and this factory never
@@ -48,7 +48,7 @@ inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     // holds it.
     const uint32_t flat_row = out_batch * g.out_rows + out_row;
     uint32_t in_batch = flat_row / g.in_rows;
-    uint32_t in_row = flat_row - in_batch * g.in_rows;
+    uint32_t in_row = flat_row % g.in_rows;
 
     uint32_t out_row_in_tile = 0;
     while (out_row_in_tile < TILE_ROWS && out_row < g.out_rows) {
@@ -77,9 +77,9 @@ inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
 inline uint32_t output_tile_at(uint32_t walk_index, const Geometry& g) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
     const uint32_t out_batch = walk_index / tiles_per_slab;
-    const uint32_t in_slab = walk_index - out_batch * tiles_per_slab;
+    const uint32_t in_slab = walk_index % tiles_per_slab;
     const uint32_t c_tile = in_slab / g.out_row_tiles;
-    const uint32_t row_tile = in_slab - c_tile * g.out_row_tiles;
+    const uint32_t row_tile = in_slab % g.out_row_tiles;
     return (out_batch * g.out_row_tiles + row_tile) * g.c_tiles + c_tile;
 }
 
