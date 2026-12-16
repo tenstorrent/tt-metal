@@ -5,21 +5,23 @@
 # were cut while yyz2-c21u08's ssh route dropped (calwatch3.log of run 7711).
 #   leg 1: HOST -> project host ($D/R/CASE), rsync --partial, checked against R.sha256 (243 frames, export, record)
 #   leg 2: project host -> rig ($K/author/CASE/R), rsync --partial, checked there, then COPIED (the mark calib1895c.sh reads)
-# The rig is read only after one `timeout 15 ssh ... true` gave rc 0; any other rc is logged and the next read comes no
+# The rig is read only after one read (30 s connect timeout, one retry, in shim1895/ssh) gave rc 0; any other rc is logged and the next read comes no
 # sooner than 10 minutes later (box note of 11:55 PST 12-16). No reset, kill, tunnel or key on any box; our folders only.
 set -uo pipefail
 C=$1; H=$2
 R=/home/smarton/fasth3/tt-metal; X=$R/tt-project/t1895/author; D=/home/smarton/fasth3/data/t1895-author
 T=/mnt/raid/smarton/fasth3-t1895; K=/mnt/raid/smarton/fasth3-c21u08/t1895; ROWS=yyz2-c21u08; TTP=$R/tt-project/harness/bin/ttp
 sc=${C%-s*}; s=${C#*-s}; SRC=$T/ref-$sc-s$s; DST=$K/author/$C; L=$D/R/$C; ROW=$D/rows/$C
-SSHO="-o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+SSHO="-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 # Every ssh of this helper and of what it starts (calib1895c.sh watch too) goes through shim1895/ssh: after a read of
 # the rig that got no answer, no call to it leaves this host for 10 min.
 export PATH=$X/shim1895:$PATH
 say() { echo "[rcopy1895 $(date -u +%FT%TZ)] $*"; }
 rig="not read yet"; last=$(date +%s)
 rig_up() {  # one read of the rig
-  local rc; timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=10 $ROWS true < /dev/null; rc=$?
+  # 12:47 PST 12-16: a login takes about 11 s over the relayed route; the shim reads with a 30 s connect timeout and
+  # one retry, and this call follows it on the shared connection (the old `timeout 15` cut the second login at 12:49 PST)
+  local rc; timeout 160 ssh -o BatchMode=yes -o ConnectTimeout=30 $ROWS true < /dev/null; rc=$?
   if [ $rc = 0 ]; then rig="answered at $(TZ=America/Los_Angeles date '+%H:%M PST')"
   else rig="no answer at $(TZ=America/Los_Angeles date '+%H:%M PST') (rc $rc)"; say "$ROWS: $rig: next read no sooner than 10 min later"; fi
   return $rc

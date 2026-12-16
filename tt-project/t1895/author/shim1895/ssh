@@ -17,12 +17,17 @@ d=$(age $M/down)
 if [ "$d" -lt 600 ]; then
   echo "shim1895: $RIG gave no answer $d s ago: no call before 600 s are over" >&2; exit 255
 fi
+# 12:47 PST 12-16 (Quad's note 3be80a0317f6d657, passed on by the coordinator): a login to the rig takes about 11 s
+# over the relayed route. So the read uses a 30 s connect timeout and one retry before the rig counts as down, and
+# every call to the rig gets ConnectTimeout=30 ahead of the caller's own (ssh keeps the first value of an option).
+read_rig() { timeout 50 "$REAL" -o BatchMode=yes -o ConnectTimeout=30 "$RIG" true < /dev/null > /dev/null 2>&1; }
 if [ "$(age $M/ok)" -gt 45 ]; then
-  timeout 15 "$REAL" -o BatchMode=yes -o ConnectTimeout=10 "$RIG" true < /dev/null > /dev/null 2>&1; rc=$?
+  read_rig; rc=$?
+  if [ $rc != 0 ]; then echo "$(date -u +%FT%TZ) rc $rc (first read; one retry)" >> $M/down.log; sleep 5; read_rig; rc=$?; fi
   if [ $rc != 0 ]; then
-    touch $M/down; echo "$(date -u +%FT%TZ) rc $rc" >> $M/down.log
-    echo "shim1895: $RIG gave no answer (rc $rc): the next call no sooner than 10 min later" >&2; exit 255
+    touch $M/down; echo "$(date -u +%FT%TZ) rc $rc (retry)" >> $M/down.log
+    echo "shim1895: $RIG gave no answer twice (rc $rc): the next call no sooner than 10 min later" >&2; exit 255
   fi
   touch $M/ok
 fi
-exec "$REAL" "$@"
+exec "$REAL" -o ConnectTimeout=30 "$@"
