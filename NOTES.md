@@ -3,3 +3,10 @@
 - blx04 job: chain c1 (ttp detach t1991c1), job 140 submitted 11:06 PST, 3 blocks (unset, =1, =0) x st5, tx5 at seed 42, tree /home/smarton/fasth3/data/t1991/tree-6fbf5e987789, rows /home/smarton/fasth3/data/t1991/out/j1/rows.jsonl. Read with `python3 tt-project/t1991/rows1991.py /home/smarton/fasth3/data/t1991/out/j1`.
 - Next: pass = unset and =1 byte-identical (cmp), no failed/cut row, misses 0. Then land each passing cell alone from a -land branch (cherry-pick onto origin/ltx-rt, `ttp push --detach`), `ttp note "landed: <sha> <cell> <time PST>"`, note to sulphur, ROWS note, fasth3-box-hours add blx04 t1991, result.json.
 - Serving: tree c43101b15110 is 19 commits behind ltx-rt and has none of the four default-on commits; /home/sulphur/ltx-server has no LCM_DEVICE_STEP anywhere (no pin).
+
+## 11:20 PST update (second run state)
+- fl6 is out (order o1071): never committed. Cells to land: st5 8a38efc7efbc, tx5 6fbf5e987789, fl10p4 5313db927fb9, st6 393ca9623532 (own commits, head 393ca96 has all four; notes commit f38e45eefc4e after).
+- Chains: c2 = job j1 (st5, tx5; tree-6fbf5e987789), c3 = job j2 (fl10p4, st6; tree-393ca9623532). Both wait for blx04 broker (another owner's job queued; refusals are retries). Logs state/runs/8017/t1991c2.log, t1991c3.log; rc files beside.
+- Read rows: `python3 tt-project/t1991/rows1991.py /home/smarton/fasth3/data/t1991/out/j1` (and out/j2). Pass = unset == =1 byte-identical (cmp), no failed/cut row, 0 misses.
+- CPU rescore: look in /home/smarton/fasth3/tt-metal/tt-project/state/runs/7999/progress.md for a line per cell (no row for fl10p4/st6 as of 11:15). A line under its bar = do not land, hand back. No line 30 min after the device check passed = land and say CPU rescore is open.
+- Land: git switch -c ttp/t1991-land origin/ltx-rt (in a separate worktree/branch), cherry-pick one cell commit, `ttp push --detach`, `ttp note "landed: <sha> <cell> <time PST>"`. Then note to sulphur (cells landed only; fl6 stays off until nine seeds), ROWS note, fasth3-box-hours add blx04 t1991 <s> <what>, result.json with `message`.
