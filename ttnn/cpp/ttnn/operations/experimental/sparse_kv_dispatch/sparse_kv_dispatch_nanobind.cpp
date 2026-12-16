@@ -10,12 +10,35 @@
 
 #include "plan/sparse_kv_plan.hpp"
 #include "dispatch/sparse_kv_dispatch.hpp"
+#include "dispatch/window_history_transfer.hpp"
 #include "common/sparse_kv_dispatch_common.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
 namespace ttnn::operations::experimental::sparse_kv_dispatch::detail {
 
 void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
+    nb::enum_<WindowTransfer>(mod, "WindowTransfer")
+        .value("RESTORE", WindowTransfer::RESTORE)
+        .value("SAVE", WindowTransfer::SAVE);
+    ttnn::bind_function<"window_history_transfer", "ttnn.experimental.">(
+        mod,
+        "Restore or save a packed 128-row pass-2 history. Collective on a 32-chip mesh. "
+        "RESTORE clears the selected history at start zero. All peers must provide identical metadata "
+        "and serialize calls using a dedicated persistent gather semaphore initialized to zero.",
+        &window_history_transfer,
+        nb::arg("workspace"),
+        nb::arg("history"),
+        nb::arg("slot"),
+        nb::arg("start"),
+        nb::arg("end"),
+        nb::kw_only(),
+        nb::arg("mode"),
+        nb::arg("layer"),
+        nb::arg("layers"),
+        nb::arg("slots"),
+        nb::arg("sp_axis"),
+        nb::arg("semaphore"));
+
     nb::enum_<SparseKvDispatchPart>(
         mod,
         "SparseKvDispatchPart",
@@ -129,6 +152,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     ``skip_exchange``): no slice reads and no routing. 0: off. replay_generation: the plan build's
                     number: replay=1 records it, replay=2 routes instead (exact) when the record's differs. Give each
                     plan build sharing a record buffer its own number, after its slices are exchanged.
+                workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
+                    Plan over both capacities and set chunk_start to the split for PREFIX/REST.
                 single_program: one program for the mesh (the same cores on every chip) rather than a program per
                     chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
                     chips' cores do not fit one placement.
@@ -160,7 +185,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("single_program") = false);
+        nb::arg("single_program") = false,
+        nb::arg("workspace") = nb::none());
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

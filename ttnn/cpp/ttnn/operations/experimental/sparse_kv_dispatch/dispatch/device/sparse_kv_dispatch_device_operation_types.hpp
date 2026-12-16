@@ -84,6 +84,8 @@ struct SparseKvDispatchInputs {
     std::optional<Tensor> batch_index_tensor;
     // The routing record (replay != 0): a tensor of sparse_kv_dispatch_replay_spec, one per plan build.
     std::optional<Tensor> replay_buffer;
+    // Optional suffix of the virtual cache, shared by all slots (batch zero).
+    std::optional<Tensor> workspace;
 };
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

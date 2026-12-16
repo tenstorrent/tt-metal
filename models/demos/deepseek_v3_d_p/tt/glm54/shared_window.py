@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""GLM-5.4 pass-2 storage. One serial writer per stage. A nonzero start
+requires the previous chunk's history, including after restoring a prefix.
+No migration consumer may read an entry concurrently with an update.
+
+For gated comparisons, set TT_GLM54_EXPERIMENTAL_SHARED_WINDOW=1 before
+building the model and keep it fixed through trace replay. The default
+four-chunk ring and the fixed histories have different physical slot strides.
+TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
+"""
+
+from dataclasses import dataclass
+
+import ttnn
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK,
+    get_num_dram_banks,
+    init_mla_kv_cache,
+)
+
+
+@dataclass(frozen=True)
+class WindowLayout:
+    slots: int
+    layers: int
+    chunk: int
+    chips: int = 32
+    window: int = 128
+
+    def __post_init__(self):
+        if self.slots < 1 or self.layers < 1 or self.chips != 32 or self.window != 128:
+            raise ValueError(f"Unsupported history geometry {self}")
+        if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
+            raise ValueError("Expected whole 32-row stripes at least as long as the history")
+
+    @property
+    def history_rows(self):
+        return -(-(self.slots * self.layers) // self.chips) * self.window
+
+    def entry(self, slot, layer):
+        if not (0 <= slot < self.slots and 0 <= layer < self.layers):
+            raise IndexError((slot, layer))
+        local, owner = divmod(slot * self.layers + layer, self.chips)
+        return owner, local * self.window
+
+    def shards(self, slot, layer, *, banks, address, stride):
+        """Physical source descriptors in ring order, for inspection only.
+        The logical owner is SP-major. Only the history can be exported.
+        """
+        owner, row = self.entry(slot, layer)
+        size = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
+        for p in range(0, self.window, size):
+            offset, bank = divmod((row + p) // size, banks)
+            yield p, owner, bank, address + offset * size * stride, size * stride
+
+
+class SharedWindow:
+    """Stage-owned history and mesh-owned serial workspace, initialized before capture."""
+
+    def __init__(self, mla):
+        config, mesh = mla.config, mla.mesh_device
+        self.layout = layout = WindowLayout(
+            mla.slot_num,
+            config.loop_last_layer - config.loop_first_layer + 1,
+            mla.active_seq_len,
+            mesh.get_num_devices(),
+            config.loop_window_size,
+        )
+        self.sp_axis = mla.sp_axis
+        if mla.tp_shard_kv_axis is None:
+            raise ValueError("Shared window requires TP-deduplicated KV")
+
+        def allocate(rows):
+            return init_mla_kv_cache(
+                cache_format=mla.sparse_kv_cache_format,
+                hf_config=config,
+                mesh_device=mesh,
+                seq_len=rows,
+                mesh_shape=list(mesh.shape),
+                sp_axis=self.sp_axis,
+                num_kvpe_cache_layers=1,
+                num_users=1,
+                tp_axis=mla.tp_shard_kv_axis,
+            ).storage
+
+        self.history = allocate(layout.history_rows * layout.chips)
+        key = ("glm54_workspace", self.sp_axis, layout.chunk, self.history.dtype, self.history.shape[-1])
+        self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
+        core = ttnn.CoreCoord(0, 0)
+
+        def gather_semaphore():
+            # The loop consumes the entire L1_SMALL reservation. Reserve a
+            # dedicated word in ordinary L1 on the transfer worker at model
+            # construction, before any capture or transient activation.
+            sem = ttnn.create_global_semaphore(
+                mesh, ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), 0, ttnn.BufferType.L1
+            )
+            # No peer may increment the tree before all initializations land.
+            ttnn.synchronize_device(mesh)
+            return sem
+
+        self.semaphore = mla.tt_ccl.get_layer_shared("glm54_window_semaphore", gather_semaphore)
+
+    def shards(self, slot, layer):
+        return self.layout.shards(
+            slot,
+            layer,
+            banks=get_num_dram_banks(self.history.device()),
+            address=self.history.buffer_address(),
+            stride=self.history.buffer_aligned_page_size(),
+        )
+
+    def transfer(self, metadata, layer, mode):
+        ttnn.experimental.window_history_transfer(
+            self.workspace,
+            self.history,
+            *metadata[:3],
+            mode=mode,
+            layer=layer,
+            layers=self.layout.layers,
+            slots=self.layout.slots,
+            sp_axis=self.sp_axis,
+            semaphore=self.semaphore,
+        )
+
+    def write(self, values, metadata, tp_axis):
+        latent, rope = values if isinstance(values, tuple) else (values, None)
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self.workspace,
+            latent,
+            metadata[0],
+            metadata[1],
+            valid_global=metadata[2],
+            layer_idx=0,
+            num_layers=1,
+            cluster_axis=self.sp_axis,
+            tp_axis=tp_axis,
+            rope=rope,
+        )
