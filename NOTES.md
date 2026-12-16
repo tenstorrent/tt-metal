@@ -169,10 +169,12 @@ Stages at 79872 off: text encode 0.342, picture encode 0.280, denoise 6.650 (for
 1.906 = 6.646), audio 0.062, decode 1.194, residue 0.053 = 8.581 s.
 
 Saved by the floor: 0.010 s a clip at 79872, 0.001 s at 77824. Pass line item 1 (0.05 s) fails. Items 2 and 3 hold
-trivially: the 12 floor-on clips are byte-identical to floor-off (background ratio 1.00, sound equal).
+trivially: the 6 floor-on clips are byte-identical to their floor-off twins (6 pairs; background ratio 1.00, sound
+equal). Exact savings before rounding the means: 0.009 s and 0.002 s. The first full forward's time includes the
+learned upscale.
 
 Why (CPU check `tt-project/t1951/floorcheck.py`, build 91b739f8f40b, 02:23 PST): the job ran
-MINIMAX_H3_AGMM_MODE=balanced (task 1946's staged env, `tt-project/t1946/c21/stage.sh:39`) on the bucketed path.
+MINIMAX_H3_AGMM_MODE=balanced (task 1946's staged env, `tt-project/t1946/c21/stage.sh:39` in the project root, commit 6f7150a00d8f) on the bucketed path.
 There to_qkv and ff1 have BALANCED pins ((8,7,12) and (8,6,16)) and never read the table; only to_out (7168,1344)
 does. At 9728, 9760 and 9984 rows the floor moves to_out from (2,8,6) to (6,8,8): same K block, so the same bits,
 and it is the small matmul. Flash (ACCURATE, no bucketed pins) reads the table for all three; its 155-210 ms a
@@ -183,3 +185,6 @@ Left on yyz2-c21u08 by this task (not removed): `/mnt/raid/smarton/fasth3-c21u08
 cache/jit-91b739f8f40b 748 MB, home, tmp, cwd, jobs/, out/, job.lock, job.sh, rc/). /mnt/raid 170 G free after t1.
 
 Next step: none for the measurement. Hand-off: done, no_push.
+
+Self-check 02:31 PST: a fresh-context opus pass over the diff and the RESULT claims found one wrong line ("12
+floor-on clips"; fixed above: 6 pairs) and confirmed the table numbers and the floor's reach (to_out only).
