@@ -1,6 +1,50 @@
 # Task 1999: ErosMax on the yyz2-c21u08 broker lane (state file, newest first)
 
-## State at 13:00 PST 12-16 (run 8047): staged, the leaf waits on the disk word
+## State at 13:18 PST 12-16 (run 8076, attempt 2): still not READY, waiting for room on /mnt/raid
+
+Attempt 1's question (may the leaf be written) came back with no answer; this run sent no device
+job, removed nothing and changed nothing on the box (read-only ssh only).
+
+- Free on /mnt/raid: 231.65 GB (215.7 GiB) at 13:04, 226.1 GB (210.6 GiB) at 13:17 PST. The drop is
+  FastH3's own running work: `cache/jit` 20046 -> 22490 MiB (a job of task 2003 is on the box) and
+  `t1758` (the scorer's folder) 12127 -> 12598 MiB.
+- The ErosMax DiT cache leaf is 38.6 GiB (41.4 GB). With it: 172 GiB / 185 GB free. Under the 200 G
+  floor (message id 6345) in either unit, so the build job stays unsent (spec: stop with a note).
+- Unit: the spec's "272 G free" at 12:04 PST fits decimal GB (274.5 GB = 255.6 GiB before this
+  task's staging). Stricter reading is GiB; the probe uses GiB.
+- Room needed before the build job: 244 GiB free (205 + 38.6); kernel-cache additions of an ErosMax
+  shape were about 2.4 GiB for task 2003's job today, inside the 5 G between stop line and floor.
+- Wait: `bash tt-project/t1999/room1999.sh` (retry_when). Exit 0 with `ROOM` = go on with the
+  list below. Exit 0 with `LOW` = free under 203 GiB while v1t is staged: remove our own staged
+  `models/erosmax-v1/v1t.safetensors` and `DONE-v1t` (37.5 GiB; re-fetched with fetch1999.sh in
+  210 s, sha256 204b9a5d...476b), note it on ledger entry 11197's task, hand off waiting again
+  (the probe then asks for 282 GiB). Readings: /home/smarton/fasth3/data/t1999/room.txt.
+
+### What a removal task could free (sizes in MiB at 13:04 PST; none removed, none checked beyond size)
+
+Records read: `ttp machines change list yyz2-c21u08 --all`, task 1937's spec (the owner's agent's
+clean-up order of message id 6345, classes A-D), ledger 9929 (task 1757 removed 49.9 GB of old
+frame files itself, with a kept list).
+- Candidates, all of tasks that read `done`: t924 6199 (ledger 8987, ends 12-17 02:59 PST),
+  t1757 5296 (ledger 9936; other tasks' trees were hard-link copies of its tree: check link
+  counts), t1686 3945 (8827/8861), t1712 3853 (9699, with task 1739's files 9897/9913),
+  t1700 2305 (9086): 21.1 GiB together. Then `out` 5418, `cpu1917` 3353, builds
+  build-a29b7b89691c 2065 and build-f1d42f712847 1747 if no open task's job.env names them, the
+  ten older tree-* folders (about 264 each), t1823 862, t1693 652, t1847 265.
+- Keep (in use or kept on purpose): t1758 (scorer; six processes of ours work in it), t2003,
+  t1895 and /mnt/raid/smarton/fasth3-t1895 (task 1895's CPU renders), fasth3-t1792 (ledger
+  10053/10096), fasth3-checks, fasth3-score, the LightX2V, HyperFlow, Flash and base weights and
+  leaves, text_encoder and vae_decoder caches, cache/jit, uv-cache, build-91b739f8f40b,
+  tree-b8e76868a126, models/erosmax-v1, t1999.
+- Checks before each removal (message 5106's, from ledger 9954): only our files, no link or mount
+  leading outside, no process using it; plus task 1937's keep rules (KEEP.txt, results on the
+  project host with equal bytes). None found at the top of /mnt/raid/smarton/*/KEEP.txt today.
+- 21.1 GiB is not enough in the GiB reading (needs 34 GiB at 13:17 PST and the gap grows while
+  our jobs write): the removal task needs `out`, `cpu1917` and the old builds too, or the floor
+  has to be read in GB (then 21 GB is short as well: 226.1 - 41.4 = 184.7 GB, needs 20.3 GB plus
+  kernel cache), or ErosMax stays off this box.
+
+## State at 13:00 PST 12-16 (run 8047, attempt 1): staged, the leaf waits on the disk word
 
 On the box (lane `/mnt/raid/smarton/fasth3-c21u08`):
 - `models/erosmax-v1/v1t.safetensors` 40222982712 bytes, fetched on the box from its public source in 210 s
