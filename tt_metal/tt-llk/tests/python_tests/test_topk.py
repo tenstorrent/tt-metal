@@ -503,6 +503,7 @@ ADVERSARIAL_STIMULI_CLASSES = [
     "signed_zero",
     "infinities",
     "nan_payloads",
+    "nan_and_infinities",
     "tie_straddle_k",
 ]
 
@@ -621,6 +622,16 @@ def _adversarial_value_bits(stimuli_class, num_rows, w_values):
                 _bf16_bits_from_floats(fillers),
             ]
         )
+    elif stimuli_class == "nan_and_infinities":
+        # NaNs next to infinities of both signs: a NaN ties with the infinity of its sign, broken by index.
+        specials = [_BF16_POS_INF, _BF16_QNAN] * 3 + [_BF16_NEG_QNAN, _BF16_NEG_INF] * 3
+        fillers = [(i - 26) * 0.25 + 0.125 for i in range(52)]
+        base = torch.cat(
+            [
+                torch.tensor(specials, dtype=torch.uint16),
+                _bf16_bits_from_floats(fillers),
+            ]
+        )
     elif stimuli_class == "tie_straddle_k":
         # 48 copies of one level; with K=32 the tie group straddles the cut in
         # both sort directions (8 distinct fillers above, 8 below the level).
@@ -698,6 +709,10 @@ def test_topk_sfpu_adversarial(
     fused_stable = sort_mode == "fused"
     rank_stamped = sort_mode == "rank_stamped"
     descending = sort_direction == TopKSortDirection.Descending
+    if stable_sort and stimuli_class == "nan_and_infinities":
+        pytest.xfail(
+            "the comparator-stable engine orders a NaN above the infinity of its sign (as on main)"
+        )
 
     # Per-test seed for anything drawing from the global RNG (e.g. src_B);
     # the value halves use dedicated per-class+row generators.
