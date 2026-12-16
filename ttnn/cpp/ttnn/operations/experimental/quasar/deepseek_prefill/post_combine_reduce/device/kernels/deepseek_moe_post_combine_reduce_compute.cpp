@@ -136,6 +136,10 @@ void kernel_main() {
 
 #ifdef USE_DISPATCH_TABLE_SKIP
         // Release this chunk's indices so writer can load the next chunk's
+#ifdef ARCH_QUASAR
+        // Indices are only read through L1, so the pop needs an unpacker op after the wait.
+        dummy_unpack(dfb::indices);
+#endif
         dfb_indices.pop_front(TOKENS_PER_CHUNK);
 #endif
 
@@ -145,7 +149,9 @@ void kernel_main() {
     }
 
 #if defined(ARCH_QUASAR) && defined(USE_DISPATCH_TABLE_SKIP)
-    // Quasar's kernel exit waits for every bound DFB to drain.
+    // Quasar's kernel exit waits for every bound DFB to drain. The table is only read through L1, so the
+    // pop needs an unpacker op after the wait.
+    dummy_unpack(dfb::dispatch_table);
     dfb_dispatch_table.pop_front(dispatch_table_num_pages);
 #endif
 }
