@@ -306,7 +306,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         // KRN (DESIGN.md 2.41): a posted DRAM output closes with the fence instead of the write barrier. Fence-early
         // (astream_out.cpp): the banks written before the last tile are fenced while it is computed, so one bank (the
         // last tile's page) is read after the last write: noc::fence_cyc(1)
-        end += out_l1 ? C::L_NOC_US : (out_posted() ? us(noc::fence_cyc(1)) : C::L_WR_US);
+        end += out_l1 ? C::L_NOC_US : (out_posted() ? us(noc::fence_cyc(fence_early() ? 1 : 8)) : C::L_WR_US);
         const double T = C::ROWS_FIXED_US + end;
         RowsDetail d;
         d.busy_cyc = busy;

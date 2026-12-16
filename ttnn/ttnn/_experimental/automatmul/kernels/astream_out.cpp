@@ -405,7 +405,7 @@ void kernel_main() {
 #endif
         for (uint32_t m = 0; m < m_r; ++m) {
             for (uint32_t n = 0; n < ow; ++n) {
-#ifdef AMM_OUT_POSTED
+#ifdef AMM_FENCE_EARLY
                 if (t + 1 == nt) {
                     // fence-early (DESIGN.md 2.41): the banks written so far get their reads while the compute
                     // finishes the last tile (cb_out is popped only after close(): every landing stays held)
@@ -451,7 +451,11 @@ void kernel_main() {
             }
         }
 #ifdef AMM_OUT_POSTED
+#ifdef AMM_FENCE_EARLY
         fence.close();  // the last tile's banks behind its writes, then the one read barrier (fence-early)
+#else
+        fence.finish(get_read_ptr(cb_out));  // flushed first: the slots' data has left, the fence reads land there
+#endif
 #endif
 #undef AMM_OW_W
 #undef AMM_OW_WZ

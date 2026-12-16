@@ -2120,7 +2120,11 @@ std::tuple<double, double, Detail> Sim::run() {
         // Fence-early (astream_out.cpp): the banks written before the member's last tile are fenced while that tile is
         // computed; after the last write only its page's bank is read (ROWS_HALF_ZERO's zero half: the same page):
         // noc::fence_cyc(1)
-        const double lwr = pl.out_l1 ? C::L_L1_US : out_posted() ? us(noc::fence_cyc(1)) : C::L_WR_US;
+        const double lwr =
+            pl.out_l1      ? C::L_L1_US
+            : out_posted() ? us(noc::fence_cyc(
+                                 fence_early() ? 1 : int(std::min<int64_t>(8, std::max<int64_t>(1, wpt * nt.at(m))))))
+                           : C::L_WR_US;
         set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;

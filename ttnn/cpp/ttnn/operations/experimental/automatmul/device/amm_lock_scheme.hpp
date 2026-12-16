@@ -31,6 +31,11 @@ inline constexpr bool LOCK_RD_SPLIT = LOCK_SCHEME == LockScheme::NocSplit;
 // program is built, never on a cached call) refuses every exposed program, so such a program never reaches a device.
 // Device A / B against the acked writes runs the earlier tree.
 inline bool out_posted() { return LOCK_SCHEME == LockScheme::PostedFence && debug::get_or("OUT_POSTED", "1") != "0"; }
+// Fence-early (KRN, DESIGN.md 2.41 "The fence's cost"): the 1D and BANDS / ROWS writers issue their fence reads without
+// the posted-flush wait (the banks done before the last subblock / tile while it is computed) and barrier once at exit
+// (kernel define AMM_FENCE_EARLY, amm_ow_fence.h issue() / close()). Debug hook FENCE_EARLY=0: the flush-first fence of
+// 22c9168b6ff (kernels and prices), for the device A / B in one tree.
+inline bool fence_early() { return out_posted() && debug::get_or("FENCE_EARLY", "1") != "0"; }
 
 // Every DRAM read on NoC1 at most RD1_MAX bytes per command (GLM QB2 hang session, 2026-12-16: the fabric routers'
 // local writes are acked on NoC1, so NoC1 carries acks whatever automatmul does; reads above 1 KiB stay on NoC0).

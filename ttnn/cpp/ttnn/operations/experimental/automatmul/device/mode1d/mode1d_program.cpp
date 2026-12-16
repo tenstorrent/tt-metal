@@ -402,6 +402,9 @@ Mode1DProgram build_1d_program(
         }
         if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
             ow_def.emplace_back("AMM_OUT_POSTED", "1");
+            if (fence_early()) {
+                ow_def.emplace_back("AMM_FENCE_EARLY", "1");
+            }
         }
     }
 

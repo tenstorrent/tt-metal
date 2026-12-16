@@ -2346,7 +2346,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t l_h = Mt - ((Mt - 1) / std::max<int64_t>(sh, 1)) * sh;
     const int64_t l_w = pcn - ((pcn - 1) / std::max<int64_t>(sw, 1)) * sw;
     const double rtt = !dout ? C::RTT_W_L1_CYC
-                             : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(8, std::max<int64_t>(1, l_h * l_w))))
+                             : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(
+                                                   8, fence_early() ? std::max<int64_t>(1, l_h * l_w) : Mt * pcn)))
                                              : C::RTT_W_DRAM_CYC);
     // the kernel span from the last block's compute end: each subblock of the last block is packed at its share of the
     // block (+ the epilogue p_act) and written one at a time (w each); the DRAM doors' paced phase from the first

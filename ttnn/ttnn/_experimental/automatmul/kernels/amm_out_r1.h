@@ -59,7 +59,7 @@ inline void amm_out_r1(uint32_t rt0) {
             const bool lastw = sbw == nsbw - 1;
             const uint32_t w_ = lastw ? last_w : SW;
             const uint32_t skip = lastw ? skip_addr : 0;
-#ifdef AMM_OUT_POSTED
+#ifdef AMM_FENCE_EARLY
             const bool lastsb = lastw && sbh == nsbh - 1;
             if (lastsb) {
                 // fence-early (DESIGN.md 2.41): every bank written so far gets its read now, while the compute packs
@@ -89,9 +89,11 @@ inline void amm_out_r1(uint32_t rt0) {
                 row += NF;
             }
 #ifdef AMM_OUT_POSTED
+#ifdef AMM_FENCE_EARLY
             if (lastsb) {
                 fence.issue();  // the last subblock's banks, right behind its writes on their VCs (no flush wait)
             }
+#endif
             fence.flushed();  // the posted data has left L1: the slot can be reused
 #else
             noc_async_writes_flushed();  // the data has left L1: the slot can be reused
@@ -110,7 +112,11 @@ inline void amm_out_r1(uint32_t rt0) {
         cb_pop_front(cb_out, skip_h);
     }
 #ifdef AMM_OUT_POSTED
+#ifdef AMM_FENCE_EARLY
     fence.close();  // the one read barrier, at exit (every fence read's landing is a written page's source slot)
+#else
+    fence.finish(get_write_ptr(cb_out));  // every output page popped: the CB's free space takes the fence reads
+#endif
 #endif
     noc_async_write_barrier();
 }

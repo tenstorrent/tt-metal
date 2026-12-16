@@ -552,6 +552,9 @@ BandsProgram build_bands_program(
     // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h)
     if (!io.out_l1 && !io.out_sharded && !(gather && gather->og.has_value()) && out_posted()) {
         ak.defines.emplace_back("AMM_OUT_POSTED", "1");
+        if (fence_early()) {
+            ak.defines.emplace_back("AMM_FENCE_EARLY", "1");
+        }
     }
     ak.defines.insert(ak.defines.end(), ow_def.begin(), ow_def.end());
     ak.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = noc_a};

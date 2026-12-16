@@ -37,6 +37,8 @@ ones this package applies (the ops' arguments):
   WRDOOR=1            C++: the DRAM write door's probe form (PWR, DESIGN.md 2.33 round 16: WR_DOOR_PKT plus
                       WR_DOOR_FLIT per flit) instead of N14's 45.8 cycles per 2 KB page (the default; the probe form
                       is held; A / B only)
+  FENCE_EARLY=0       C++: the 1D and BANDS / ROWS writers' flush-first fence of 22c9168b6ff (kernels and prices) instead
+                      of fence-early (DESIGN.md 2.41 "The fence's cost"; A / B only)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's
@@ -88,7 +90,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1"})
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "FENCE_EARLY"})
 
 
 def _check(names, where):

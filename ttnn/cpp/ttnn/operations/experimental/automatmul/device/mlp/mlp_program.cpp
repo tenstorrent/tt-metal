@@ -187,10 +187,18 @@ MlpProgram build_fused_mlp_program(
                          dB.end());
                 k.defines.emplace_back("AMMB_OUT_POSTED", "1");
             }
+            // KRN fence-early (DESIGN.md 2.41): phase B's AMM_FENCE_EARLY likewise becomes AMMB_FENCE_EARLY
+            if (std::find_if(dB.begin(), dB.end(), [](const auto& d) { return d.first == "AMM_FENCE_EARLY"; }) !=
+                dB.end()) {
+                dB.erase(std::remove_if(dB.begin(), dB.end(), [](const auto& d) { return d.first == "AMM_FENCE_EARLY"; }),
+                         dB.end());
+                k.defines.emplace_back("AMMB_FENCE_EARLY", "1");
+            }
         }
         for (const auto& [n, v] : k.defines) {
             TT_FATAL(n != "AMM_OUT_WVC", "fused MLP: phase A's defines reach both phases: AMM_OUT_WVC must be phase B's");
             TT_FATAL(n != "AMM_OUT_POSTED", "fused MLP: phase A's output is the L1 hidden: no AMM_OUT_POSTED");
+            TT_FATAL(n != "AMM_FENCE_EARLY", "fused MLP: phase A's output is the L1 hidden: no AMM_FENCE_EARLY");
         }
         for (const auto& [n, v] : dB) {
             TT_FATAL(n == "AMM_FAST_MM", "fused MLP: phase B define {} unsupported", n);
