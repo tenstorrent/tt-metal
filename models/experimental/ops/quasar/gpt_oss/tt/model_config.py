@@ -9,6 +9,7 @@ GPT-OSS ModelArgs class that's compatible with tt_transformers interface
 import gc
 import json
 import os
+from math import gcd
 from pathlib import Path
 
 import torch
@@ -24,6 +25,32 @@ from models.tt_transformers.tt.common import (
     get_base_model_name,
 )
 from models.tt_transformers.tt.load_checkpoints import convert_hf_qkv_to_meta_format
+
+
+_MAX_PREFILL_CHUNK_ENV = "GPT_OSS_MAX_PREFILL_CHUNK_SIZE"
+_QUASAR_DEFAULT_PREFILL_CHUNK_SIZE = 1024
+
+
+def resolve_max_prefill_chunk_size(quasar: bool | None = None) -> int:
+    """Resolve max prefill chunk size (tokens per chunk).
+
+    Defaults to 1024 on Quasar so long-context prefill (up to 128K) keeps attention/MLP
+    intermediates inside Saturn's 37 MiB L1+L3 envelope while leaving <=1024 prompts single-chunk.
+    Override with ``GPT_OSS_MAX_PREFILL_CHUNK_SIZE`` (positive multiple of 32).
+    """
+    raw = os.getenv(_MAX_PREFILL_CHUNK_ENV, "").strip()
+    if raw:
+        chunk = int(raw)
+        if chunk <= 0 or chunk % 32 != 0:
+            raise ValueError(f"{_MAX_PREFILL_CHUNK_ENV} must be a positive multiple of 32, got {chunk}")
+        return chunk
+    on_quasar = is_quasar() if quasar is None else quasar
+    return _QUASAR_DEFAULT_PREFILL_CHUNK_SIZE if on_quasar else 128 * 1024
+
+
+def resolve_min_prefill_chunk_size(max_prefill_chunk_size: int) -> int:
+    """Derive Generator chunk alignment shared with 2048-padded prompt lengths."""
+    return gcd(2048, max_prefill_chunk_size)
 
 
 class ModelArgs:
@@ -96,7 +123,8 @@ class ModelArgs:
             self.rope_scaling = None  # Keep simple like original GPT-OSS
 
         # Add missing attributes that Generator expects
-        self.max_prefill_chunk_size = 128 * 1024
+        self.max_prefill_chunk_size = resolve_max_prefill_chunk_size()
+        self.min_prefill_chunk_size = resolve_min_prefill_chunk_size(self.max_prefill_chunk_size)
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",
@@ -305,7 +333,10 @@ class ModelArgs:
             cache_dir = Path(self.model_path)  # Use same directory as model
         logger.info(f"Cache directory: {cache_dir}")
         dtype_str = {ttnn.bfloat16: "bf16", ttnn.bfloat8_b: "bfp8"}[dtype]
-        cache_path = cache_dir / f"tensor_cache_{dtype_str}_{self.mesh_device.shape}"
+        from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+
+        prefetch_suffix = prefetch.cache_dir_suffix(self.mesh_device)
+        cache_path = cache_dir / f"tensor_cache_{dtype_str}_{self.mesh_device.shape}{prefetch_suffix}"
 
         cache_path.mkdir(parents=True, exist_ok=True)
         return cache_path

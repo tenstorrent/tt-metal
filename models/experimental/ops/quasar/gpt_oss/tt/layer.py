@@ -101,6 +101,8 @@ class DecoderLayer:
         is_decode=True,
         user_id=0,
         batch_size=1,
+        chunk_page_table=None,
+        chunk_start_idx=None,
     ):
         seqlen = hidden_states.shape[-2]
         if seqlen > 32 * 1024:
@@ -126,6 +128,8 @@ class DecoderLayer:
             is_decode=is_decode,
             user_id=user_id,
             batch_size=batch_size,
+            chunk_page_table=chunk_page_table,
+            chunk_start_idx=chunk_start_idx,
         )
         pcc_log.log_op(f"{name}.self_attn", hidden_states)
         hidden_states_post_norm.deallocate(True)

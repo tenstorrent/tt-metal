@@ -85,6 +85,7 @@ def _run_sfpu_reduce_sdpa(
         )
         # Keep this name literal so the schema gate can derive the perf compile parameters.
         templates = [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(
                 input_dimensions,
@@ -98,7 +99,6 @@ def _run_sfpu_reduce_sdpa(
                 "templates": templates,
                 "runtimes": [
                     TILE_COUNT(tile_count),
-                    LOOP_FACTOR(loop_factor),
                 ],
                 "variant_stimuli": StimuliConfig(
                     None,
@@ -147,6 +147,7 @@ def _run_sfpu_reduce_sdpa(
     # *******************************************************
 
     functional_compile_params = [
+        LOOP_FACTOR(loop_factor),
         generate_input_dim(
             input_dimensions,
             input_dimensions,
@@ -157,7 +158,6 @@ def _run_sfpu_reduce_sdpa(
     ]
     functional_runtime_params = [
         TILE_COUNT(tile_cnt_A),
-        LOOP_FACTOR(loop_factor),
     ]
     test_config_kwargs.update(
         {

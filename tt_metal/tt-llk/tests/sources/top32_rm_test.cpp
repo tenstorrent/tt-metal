@@ -270,7 +270,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
@@ -380,17 +379,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     // The row-major Top32 tail leaves specialized unpack geometry behind.
                     // Restore the canonical transpose configuration before the next row.
-                    if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                            formats.unpack_A_src,
-                            formats.unpack_B_src,
-                            formats.unpack_A_dst,
-                            formats.unpack_B_dst,
-                            FACE_R_DIM,
-                            FACE_R_DIM,
-                            TILE_NUM_FACES,
-                            TILE_NUM_FACES);
+                        if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                        {
+                            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                                formats.unpack_A_src,
+                                formats.unpack_B_src,
+                                formats.unpack_A_dst,
+                                formats.unpack_B_dst,
+                                FACE_R_DIM,
+                                FACE_R_DIM,
+                                TILE_NUM_FACES,
+                                TILE_NUM_FACES);
+                        }
                     }
                 }
             }
@@ -670,7 +672,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
 #else
     constexpr std::uint32_t top32_row_elements = TOP32_ROW_ELEMENTS;
@@ -835,7 +836,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const Operand& buffer_Res               = params.buffer_Res;
     const std::uint32_t top32_result_stride = params.TOP32_RESULT_STRIDE;
 #else

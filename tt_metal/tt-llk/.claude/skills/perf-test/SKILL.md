@@ -422,6 +422,13 @@ paired-plus-phases example.
   when a new reader of the catalog is added.
 - Prove the rename changed nothing else: collected pytest ids per architecture
   before and after are identical except for the renamed token.
+- Merging one module into another (`perf_math_matmul` into `perf_matmul`): keep the
+  function names, delete the merged entry, map both old names to the survivor in
+  its `test_name_aliases`, and add the two split costs under the survivor. The
+  collected ids of each function must match apart from the module prefix.
+- A column that is a function of other key columns goes in the entry's
+  `derived_columns` and leaves the point key. Prove an older baseline still
+  matches: an old report against a new one has no new or missing points.
 
 ### Canonical axis names
 
