@@ -40,3 +40,10 @@
 - Next: read c21 out/s-served/voice and out/o-1213/voice, copy to blx04 data/t1946/out/, run measure on c31u02 (scripts/run1946m.sh with the new label dir),
   PLAN note, follow-up "Fix: reference voice lost with first + last pictures (ErosMax)" if a cause is named, rows page in
   /home/smarton/fasth3/private/erosmax-fast-voice-split/README.md (blx04), box-hours add c21u08 1946, ledger 10923 --expires 2d, /mnt/raid c21u08 166 G free (under 200 G).
+
+## 00:40 PST (run 7799)
+- blx04 took the runs; c21u08 staging removed (214 G free, ledger 10923 closed).
+- Job 972 (s-served 1p-af) failed at pytest start: ImportError `tt_py_test_utils_common` (the git-archive snapshot lacks it; each build dir holds it). Fix: run1946.sh PYTHONPATH now ends with `:$B`.
+- Job 974 (o-1213 6f-af,1p-af) was queued before the fix; it reads the fixed script when it starts.
+- chain-c (detached) resends s-served 1p-af after chain-b2 ends.
+- Next: read both jobs' clips, copy audio-*.npy to c31u02, run scripts/run1946m.sh, post ROWS notes, sulphur note, rows page, box-hours, result.json.
