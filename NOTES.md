@@ -18,19 +18,28 @@ Run 7885 started 05:17 PST 2026-12-16. Fork: ltx-rt 7e0d7e11c5af.
   steps on the device too and the latents are read back once, as the Euler branch does (bf16 final latent).
 - Scheduler helper `lcm_step_coefficients(i)`; CPU test against `lcm_step`.
 
-## State (updated 05:52 PST, after the 5th compaction)
+## State (updated 05:58 PST, after the 6th compaction)
 
-- Land head: d2770f22abba (code alone, 52 added lines, on a4828ebf596f). Notes and kit commits sit above it and stay off ltx-rt.
-- CPU proof done by hand (`-k lcm` 6 passed on the head; the new test fails on a4828ebf596f's code). `ttp checks --tests` cannot route it.
-- Ponytail: pass on d2770f22abba (`$TTP_RUN_DIR/ponytail.json`, run 7885), one note fixed (docstring).
-- Job a1 (blx04 broker job 035, tree 56f56bf5e7b5, 05:37-05:42 PST, exit 0, 665 box seconds booked), 6 timed clips an arm, chip clock 1350 MHz, host load 42-50:
+- Land head: d2770f22abba (code alone, 52 added lines, on a4828ebf596f = origin/ltx-rt at 05:51 PST). Notes and kit commits sit above it on the task branch and stay off ltx-rt.
+- Land worktree: `tt-project/worktrees/t1965-land`, branch `ttp/t1965-land` at d2770f22abba. `ttp checks --target origin/ltx-rt` passed there (4 checks, the added test rerun 5 times; `$TTP_RUN_DIR/checks.log`, run 7885).
+- Ponytail: pass on d2770f22abba (`$TTP_RUN_DIR/ponytail.json`), one note fixed (docstring).
+- Land script: `tt-project/t1965/land1965.sh` (`ttp push` from the land worktree, then the `landed:` note). Run only after the gates below pass:
+  `ttp detach t1965-land -- bash <worktree>/tt-project/t1965/land1965.sh`; result in `$TTP_RUN_DIR/t1965-land.rc` and `/home/smarton/fasth3/data/t1965/land.log`. Afterwards remove the land worktree and branch.
+- No `fasth3-gap-row` in this task: the switch is off by default, so served clips do not have the saving, and 0.275 would overwrite task 1962's 0.13 on row `beyond-list`. The default-on follow-up records `beyond-list 0.405` (0.13 + 0.275).
+- Job a1 (blx04 broker job 035, tree 56f56bf5e7b5 = the land head less a docstring, 05:37-05:42 PST, exit 0, 665 box seconds booked), 6 timed clips an arm, chip clock 1350 MHz, host load 42-50:
   - denoise section off 6.661 s, on 6.386 s: 0.275 s a clip saved (round 1 0.312, round 2 0.239); clip 8.622 -> 8.320 s.
+  - per step off -> on: 0.858 -> 0.759, 0.755 -> 0.667, 0.670 -> 0.656, 2.455 -> 2.381 (upscale + set-up + first full forward), 1.932 -> 1.909.
   - reconcile: forwards 0.200 + set-up 0.087 = 0.287 in the parts the arm changes; residue encoder 0.044 (host noise), the rest under 0.02; sum 0.302.
   - ab-check: profile bucket 0.294 s a clip (uploads 0.182 + rest 0.112) against 0.275 s: `fasth3-reconcile bucket` exit 0.
-  - gap: on arm 8.32 s against 8.0 s: about 0.3 s left.
+  - gap: on arm 8.32 s against 8.0 s: about 0.3 s left at load 46-50; on the quiet-host base 8.45 - 0.10 - 0.275 = about 8.08 s (estimate).
+  - off arm byte-identical to ltx-rt: all 8 off clips have the sha and audio sha of task 1962's clips at the same place (`/home/smarton/fasth3/data/t1962/out/g1-1/rows.jsonl`).
+  - on arm repeats: same inputs give the same bytes (r1 warm s42 = r2 timed s42 = 7ff2be3a68). On shas r1 timed a0e6f386d7 / af3fbe1dd1 / 8497d0d63d, r2 timed 7ff2be3a68 / fca8577f88 / e22d5fd3a3. Job a2's clips should carry a1's shas clip for clip.
 - Pairs (round 1, off against on), sheet folder `/home/smarton/fasth3/private/lcm-device-step-1965/`:
-  - s42 PCC 0.99421, export PSNR mean 31.34 dB, audio cosine 0.147; s43 0.99829, 35.42, 0.750; s44 0.99784, 33.42, 0.746.
-  - worst frames of s42 and s44 looked at: same scene and background, no seams or artifacts, another motion path in the middle.
-  - background (bgstab.py, mp4 reading): swim_mean 0.1578/0.1490/0.1673 -> 0.1579/0.1484/0.1578, ratio_own 1.022/1.085/0.939, line at 0.116: inside. Static cameras.
-- Running detached (run 7885): `t1965-vb` (VBench, 3 fast dims, 6 clips; logs in the sheet folder's `vb/`), `t1965-a2` (job a2: the same A/B on tree-d2770f22abba, timeout 375 s; the chain retries while another job waits on blx04).
-- Left: read `worst-s43-f126.jpg`, the arm's static_frac, the audio's own quality for both arms; VBench rows (on not worse than off); job a2's rows (`out/a2-1/rows.jsonl`, `on` rows carry "stepped on the device"); then land d2770f22abba alone with `ttp push` from a land branch, `ttp note "landed: ..."`, `bin/fasth3-gap-row beyond-list 0.275 <commit> 1965`; result.json with the follow-ups (default-on for this cell, the other LCM cells, what is left to 8.0 s, the harness owners row).
+  - s42 PCC 0.99421, export PSNR mean 31.34 dB (min 24.36 at f39), audio cosine 0.147; s43 0.99829, 35.42 (28.61 at f126), 0.750; s44 0.99784, 33.42 (22.68 at f62), 0.746.
+  - look: worst frames of all three pairs viewed: same scene and background, no seams or artifacts, another motion path in the middle.
+  - audio's own quality, off/on: rms 0.1003/0.0993, 0.1253/0.1213, 0.1109/0.1090; silent windows of 100: 30/28, 38/38, 42/42; no NaN; clipped share at most 1.2e-5. Alike. The audio cosine of 0.147 on s42 is a first-pass miss, reported.
+  - background (bgstab.py, mp4 reading): swim_mean 0.1578/0.1490/0.1673 -> 0.1579/0.1484/0.1578, ratio_own 1.022/1.085/0.939, line at 0.116: inside. static_frac dense 0.70/0.66/0.69, arm 0.705/0.684/0.698. Static cameras (0.04 px a frame).
+  - VBench (off): s42 0.9700 / 0.9734 / 0.7045, s43 0.9733 / 0.9762 / 0.7290 (subject, background, imaging); the other 4 rows from `vb/*.log`.
+- Running detached (run 7885): `t1965-vb` (VBench; `$TTP_RUN_DIR/t1965-vb.rc`), `t1965-a2` (job a2: the same A/B on tree-d2770f22abba, timeout 375 s; at 05:54 PST blx04 ran another owner's job 038 and task 1967's job 039 waited, the chain re-submits by itself).
+- Gates before the landing: VBench on not worse than off; job a2 exit 0, `on` rows carry "stepped on the device", shas equal a1's, saving at least 0.1 s.
+- Next step: read `t1965-vb.rc` and the 6 `VB` lines, `t1965-a2.rc` and `/home/smarton/fasth3/data/t1965/out/a2-1/rows.jsonl`; land; write result.json (table, reconcile, gap, sheet path, verdicts, follow-ups: default-on for this cell, the other LCM cells, what is left to 8.0 s, the harness owners row). If job a2 is not in by about 06:35 PST: hand off `waiting` on `ttp detach --check $TTP_RUN_DIR/t1965-a2.rc`.
