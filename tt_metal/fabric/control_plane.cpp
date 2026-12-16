@@ -3584,8 +3584,8 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
         sender_channel,
         builder_context.get_stream_assignment(fabric_node_id.mesh_id)
             .id(StreamRole::SENDER_FREE_SLOTS, 0, sender_channel));
-    // fabric_domains_perf exp 21 (measurement only, never ship): TT_FDP_HOST_RDMA_SLOTS shrinks a router's host_rdma
-    // channel in its own layout only, so its depth comes from that layout here.
+    // fabric_domains_perf exps 21 / 84 (measurement only, never ship): TT_FDP_HOST_RDMA_SLOTS resizes a router's
+    // host_rdma channel in its own layout only (its base stays), so its depth comes from that layout here.
     if (const char* env = std::getenv("TT_FDP_HOST_RDMA_SLOTS");
         env != nullptr && *env != '\0' && info.edm_buffer_base_addr == vc0[sender_channel].base_address) {
         info.num_buffers_per_channel = vc0[sender_channel].num_slots;

@@ -5,6 +5,7 @@
 #include "physical_graph_lowering.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -49,23 +50,50 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
             log_info(
                 tt::LogFabric, "FDP perimeter VC2 receiver: {} {} -> {} slots", g.routers[r].id, from, rx.num_slots);
         }
-        // fabric_domains_perf exp 21 (measurement only, never ship): TT_FDP_HOST_RDMA_SLOTS=N shrinks every router's
-        // host_rdma channel to N slots in place; the freed slots stay unused. The channel is no forwarding target
-        // (channel_graph_lowering.cpp producer_counts_of), so no peer's downstream depth changes; the service reads
-        // the depth from this layout (ControlPlane::get_router_connection_info).
+        // fabric_domains_perf exps 21 / 84 (measurement only, never ship): TT_FDP_HOST_RDMA_SLOTS=N sets every router's
+        // host_rdma channel to N slots. Shrinking keeps every base (the freed slots stay unused); growing moves every
+        // buffer placed after the channel up by the added slots, into the slots the allocator left unassigned (the
+        // router's allocator, rebuilt from this layout, checks the end against usable L1, and buffer_overlaps checks
+        // the result). The channel is no forwarding target (channel_graph_lowering.cpp producer_counts_of), so no
+        // peer's downstream depth changes; moved receivers reach peers through the layouts (and the exchange); the
+        // service reads the depth from this layout (ControlPlane::get_router_connection_info).
         if (const char* env = std::getenv("TT_FDP_HOST_RDMA_SLOTS"); env != nullptr && *env != '\0') {
             for (ChannelIndex c : g.routers[r].channels) {
                 if (!g.channels[c].host_rdma) {
                     continue;
                 }
-                auto& ch = pg.layouts[r].senders[g.channels[c].vc].at(pg.index_in_vc[c]);
+                auto& layout = pg.layouts[r];
+                auto& ch = layout.senders[g.channels[c].vc].at(pg.index_in_vc[c]);
                 const uint32_t from = ch.num_slots;
                 const auto slots = static_cast<uint32_t>(std::stoul(env));
-                TT_FATAL(
-                    slots >= 1 && slots <= from,
-                    "TT_FDP_HOST_RDMA_SLOTS={} must be 1..{} (it only shrinks the channel)",
-                    slots,
-                    from);
+                TT_FATAL(slots >= 1, "TT_FDP_HOST_RDMA_SLOTS={} must be at least 1", slots);
+                if (slots > from) {
+                    // the slot size from the layout itself: the next buffer starts `from` slots after this one
+                    uint32_t next = UINT32_MAX;
+                    for (const auto* side : {&layout.senders, &layout.receivers}) {
+                        for (const auto& vc : *side) {
+                            for (const auto& b : vc) {
+                                if (b.base_address > ch.base_address) {
+                                    next = std::min(next, b.base_address);
+                                }
+                            }
+                        }
+                    }
+                    TT_FATAL(
+                        next != UINT32_MAX && (next - ch.base_address) % from == 0,
+                        "TT_FDP_HOST_RDMA_SLOTS: {} has no buffer after its host_rdma channel to size a slot by",
+                        g.routers[r].id);
+                    const uint32_t shift = (slots - from) * ((next - ch.base_address) / from);
+                    for (auto* side : {&layout.senders, &layout.receivers}) {
+                        for (auto& vc : *side) {
+                            for (auto& b : vc) {
+                                if (b.base_address > ch.base_address) {
+                                    b.base_address += shift;
+                                }
+                            }
+                        }
+                    }
+                }
                 ch.num_slots = slots;
                 log_info(tt::LogFabric, "FDP host_rdma slots: {} {} -> {} slots", g.routers[r].id, from, slots);
             }
