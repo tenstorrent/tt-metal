@@ -297,7 +297,7 @@ Next, in this order:
 5. py_compile, bash -n, `ttp killscan` on the changed scripts, the kit copies in /home/smarton/fasth3/data/t1949/job/,
    commit, the lean lane on `git diff 4e0ffc5d824f..HEAD`, `ttp checks --target origin/ltx-rt`, hand-off.
 
-## Fix round, run 7884, state at 05:40 PST 12-16: steps 1-4 done, lean lane and checks next
+## Fix round, run 7884, state at 05:36 PST 12-16: fix round done, checks on the final head and result.json left
 
 CPU only in this run: no device job, no note to sulphur, nothing pushed (`no_push`).
 
@@ -330,10 +330,16 @@ Done:
    The six tables regenerated with the final time1949.py are byte-equal to the ones on disk.
 6. `ttp checks --target origin/ltx-rt` at 88ffa08d6e0a: 4 checks passed (run 7884 `checks.log`); run again on the
    final head.
-7. Kit on yyz2-c21u08 removed at 06:10 PST with the ledger's undo command (`/mnt/raid/smarton/fasth3-c21u08/t1949`,
+7. Kit on yyz2-c21u08 removed at 05:35 PST with the ledger's undo command (`/mnt/raid/smarton/fasth3-c21u08/t1949`,
    0.5 G; /mnt/raid 216 G free), ledger entry 10945 closed. Before it: all five t1949 jobs there `completed`, none
    running or queued; rsync dry run of out/ and jobs/: 0 files to copy. `c21/fetch1949c.sh` and `c21/job1949c.sh` now
    need `c21/stage1949c.sh` again before they can run; the local data under /home/smarton/fasth3/data/t1949/c21 is complete.
 8. Obligations o966, o973, o983, o996: all `received` (o996 by task 1956's note b725db21c1962afd). Nothing sent to sulphur.
 
 Left: result.json (status done, `no_push`), with the chat message for c3897f6.
+Times: the commit messages of f5c49933ef50 ("state at 05:40 PST") and be55993b815c ("state at 06:12 PST") name
+wrong times; the commits were made at 05:24 PST and 05:35 PST.
+`ttp checks --target origin/ltx-rt` at be55993b815c: 4 of 4 passed (05:38 PST).
+Side effect to report: at 05:38 PST I ran `ttp web` to get a link base for the chat message; it found the web app
+not answering on localhost:18701 and restarted the daemon by itself ("Tried: restarted the daemon (restarted)").
+`ttp status` right after: daemon running, 6 tasks running (this one among them); no worker was stopped that I can see.
