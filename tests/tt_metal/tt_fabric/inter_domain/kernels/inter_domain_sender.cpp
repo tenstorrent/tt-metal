@@ -7,6 +7,12 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
+// Every data packet a malformed one the peer's inter-domain router drops: 1, a send type past every defined one; 2, a
+// scatter write whose first chunk is longer than its payload. 0: well formed.
+#ifndef MALFORMED
+#define MALFORMED 0
+#endif
+
 // To each destination in turn over one connection, its own data, by the route to the target chip:
 //   0: the cable's own connection, on the exit chip
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
@@ -54,8 +60,17 @@ void kernel_main() {
         const uint32_t src = src_addr + d * num_packets * packet_size;
         for (uint32_t p = 0; p < num_packets; p++) {
             const uint32_t offset = p * packet_size;
-            header->to_noc_unicast_write(
-                tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(dst_x, dst_y, dst_addr + offset)}, packet_size);
+            const uint64_t to = get_noc_addr(dst_x, dst_y, dst_addr + offset);
+            header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{to}, packet_size);
+            if constexpr (MALFORMED == 1) {
+                header->noc_send_type = static_cast<tt::tt_fabric::NocSendType>(tt::tt_fabric::NOC_SEND_TYPE_LAST + 1);
+            } else if constexpr (MALFORMED == 2) {
+                header->to_noc_unicast_scatter_write(
+                    tt::tt_fabric::NocUnicastScatterCommandHeader(
+                        {to, to + packet_size / 2}, {static_cast<uint16_t>(packet_size / 2)}),
+                    packet_size);
+                header->command_fields.unicast_scatter_write.chunk_size[0] = packet_size + 16;
+            }
             sender.wait_for_empty_write_slot();
             sender.send_payload_without_header_non_blocking_from_address(src + offset, packet_size);
             sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
