@@ -177,3 +177,141 @@ def test_typecast_to_int8_saturates(device, src_dtype, torch_src):
     got = ttnn.to_torch(out).to(torch.int64)
     ref = x.to(torch.int64).clamp(-128, 127)
     assert torch.equal(got, ref), f"{(got != ref).sum().item()}/{ref.numel()} elements differ"
+
+
+# INT8 through the row-major and the sharded paths. The tile-layout interleaved tests above reach the INT8 edge values
+# through the interleaved factory only; the row-major chunked factory, the layout-change program and the sharded input
+# run the same Int8 two's complement kernels on their own buffers. Each test puts the range edges (or the saturating
+# values) at the start of every 32-row block, so each shard of the sharded cases and each row block of the
+# layout-change cases holds them; the row-major chunked cases split by row, so there they sit in rows 0 and 32 only.
+_INT8_SATURATING = [-300, -200, -129, -128, -127, 127, 128, 129, 200, 300]
+_OTHER_DTYPES = [(ttnn.bfloat16, torch.bfloat16), (ttnn.float32, torch.float32), (ttnn.int32, torch.int32)]
+_OTHER_IDS = ["bfloat16", "float32", "int32"]
+
+
+def _int8_block_input(shape, torch_dtype, values, low, high):
+    x = torch.randint(low, high, shape)
+    x[..., ::32, : len(values)] = torch.tensor(values)
+    return x.to(torch_dtype)
+
+
+def _int8_height_sharded_config(device, num_cores=2, width=96):
+    # 3 tiles per shard reach both halves of Dest.
+    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), True)
+    spec = ttnn.ShardSpec(shard_grid, [32, width], ttnn.ShardOrientation.ROW_MAJOR)
+    shape = (1, 1, 32 * num_cores, width)
+    return shape, ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def _check_equal(got, ref, what):
+    got = got.to(torch.int64)
+    ref = ref.to(torch.int64)
+    assert torch.equal(got, ref), f"{what}: {(got != ref).sum().item()}/{ref.numel()} elements differ"
+
+
+@pytest.mark.parametrize("other_dtype, torch_other", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_int8_row_major(device, other_dtype, torch_other):
+    # Row-major input takes the chunked row-major factory; the INT8 range edges include -128.
+    torch.manual_seed(0)
+    x = _int8_block_input((1, 1, 64, 256), torch.int8, _INT8_EDGES, -128, 128)
+    src = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    widened = ttnn.typecast(src, other_dtype)
+    assert widened.dtype == other_dtype
+    _check_equal(ttnn.to_torch(widened), x, f"row-major int8 -> {other_dtype}")
+
+    # And back: the widened values are exactly the int8 range, so the round trip is the identity.
+    src = ttnn.from_torch(x.to(torch_other), dtype=other_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    narrowed = ttnn.typecast(src, ttnn.int8)
+    assert narrowed.dtype == ttnn.int8
+    _check_equal(ttnn.to_torch(narrowed), x, f"row-major {other_dtype} -> int8")
+
+
+@pytest.mark.parametrize("src_dtype, torch_src", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_to_int8_saturates_row_major(device, src_dtype, torch_src):
+    # A value outside [-128, 127] saturates to the nearest end of the range.
+    torch.manual_seed(0)
+    x = _int8_block_input((1, 1, 64, 256), torch_src, _INT8_SATURATING, -300, 301)
+    src = ttnn.from_torch(x, dtype=src_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.typecast(src, ttnn.int8)
+    assert out.dtype == ttnn.int8
+    _check_equal(ttnn.to_torch(out), x.to(torch.int64).clamp(-128, 127), f"row-major {src_dtype} -> int8")
+
+
+@pytest.mark.parametrize("other_dtype, torch_other", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_int8_height_sharded(device, other_dtype, torch_other):
+    # INT8 and the wider formats differ in tile size, so these cases run the sharded input through the
+    # eltwise program; 3 tiles per shard reach both halves of Dest.
+    torch.manual_seed(0)
+    shape, mem_config = _int8_height_sharded_config(device)
+    x = _int8_block_input(shape, torch.int8, _INT8_EDGES, -128, 128)
+    src = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem_config)
+    widened = ttnn.typecast(src, other_dtype, memory_config=mem_config)
+    assert widened.dtype == other_dtype
+    assert widened.memory_config().is_sharded()
+    _check_equal(ttnn.to_torch(widened), x, f"sharded int8 -> {other_dtype}")
+
+    src = ttnn.from_torch(
+        x.to(torch_other), dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem_config
+    )
+    narrowed = ttnn.typecast(src, ttnn.int8, memory_config=mem_config)
+    assert narrowed.dtype == ttnn.int8
+    assert narrowed.memory_config().is_sharded()
+    _check_equal(ttnn.to_torch(narrowed), x, f"sharded {other_dtype} -> int8")
+
+
+@pytest.mark.parametrize("src_dtype, torch_src", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_to_int8_saturates_height_sharded(device, src_dtype, torch_src):
+    torch.manual_seed(0)
+    shape, mem_config = _int8_height_sharded_config(device)
+    x = _int8_block_input(shape, torch_src, _INT8_SATURATING, -300, 301)
+    src = ttnn.from_torch(x, dtype=src_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem_config)
+    out = ttnn.typecast(src, ttnn.int8, memory_config=mem_config)
+    assert out.dtype == ttnn.int8
+    assert out.memory_config().is_sharded()
+    _check_equal(ttnn.to_torch(out), x.to(torch.int64).clamp(-128, 127), f"sharded {src_dtype} -> int8")
+
+
+@pytest.mark.parametrize("other_dtype, torch_other", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_int8_layout_change(device, other_dtype, torch_other):
+    # output_layout changes the layout in the same op (the layout-change program): row-major to tile and back.
+    torch.manual_seed(0)
+    x = _int8_block_input((1, 1, 64, 256), torch.int8, _INT8_EDGES, -128, 128)
+    rm_int8 = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    widened = ttnn.typecast(rm_int8, other_dtype, output_layout=ttnn.TILE_LAYOUT)
+    assert widened.dtype == other_dtype
+    assert widened.layout == ttnn.TILE_LAYOUT
+    _check_equal(ttnn.to_torch(widened), x, f"int8 row-major -> {other_dtype} tile")
+
+    tile_int8 = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    widened = ttnn.typecast(tile_int8, other_dtype, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert widened.dtype == other_dtype
+    assert widened.layout == ttnn.ROW_MAJOR_LAYOUT
+    _check_equal(ttnn.to_torch(widened), x, f"int8 tile -> {other_dtype} row-major")
+
+    rm_other = ttnn.from_torch(x.to(torch_other), dtype=other_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    narrowed = ttnn.typecast(rm_other, ttnn.int8, output_layout=ttnn.TILE_LAYOUT)
+    assert narrowed.dtype == ttnn.int8
+    assert narrowed.layout == ttnn.TILE_LAYOUT
+    _check_equal(ttnn.to_torch(narrowed), x, f"{other_dtype} row-major -> int8 tile")
+
+    tile_other = ttnn.from_torch(x.to(torch_other), dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    narrowed = ttnn.typecast(tile_other, ttnn.int8, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert narrowed.dtype == ttnn.int8
+    assert narrowed.layout == ttnn.ROW_MAJOR_LAYOUT
+    _check_equal(ttnn.to_torch(narrowed), x, f"{other_dtype} tile -> int8 row-major")
+
+
+@pytest.mark.parametrize(
+    "in_layout, out_layout",
+    [(ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT), (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT)],
+    ids=["row_major_to_tile", "tile_to_row_major"],
+)
+@pytest.mark.parametrize("src_dtype, torch_src", _OTHER_DTYPES, ids=_OTHER_IDS)
+def test_typecast_to_int8_saturates_layout_change(device, src_dtype, torch_src, in_layout, out_layout):
+    torch.manual_seed(0)
+    x = _int8_block_input((1, 1, 64, 256), torch_src, _INT8_SATURATING, -300, 301)
+    src = ttnn.from_torch(x, dtype=src_dtype, layout=in_layout, device=device)
+    out = ttnn.typecast(src, ttnn.int8, output_layout=out_layout)
+    assert out.dtype == ttnn.int8
+    assert out.layout == out_layout
+    _check_equal(ttnn.to_torch(out), x.to(torch.int64).clamp(-128, 127), f"{src_dtype} -> int8 layout change")
