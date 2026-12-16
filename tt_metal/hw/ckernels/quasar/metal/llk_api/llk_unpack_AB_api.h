@@ -24,6 +24,8 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
+ * Tile shapes: any tile shape, except that MX operands with BType NONE must be 32x32 or 16x16.
+ *
  * @tparam BType: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @param operandA: The input operand dataflow buffer for source A
  * @param operandB: The input operand dataflow buffer for source B
