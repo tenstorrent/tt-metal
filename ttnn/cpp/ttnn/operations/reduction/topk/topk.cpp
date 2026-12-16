@@ -287,7 +287,6 @@ bool should_route_to_topk_large_indices(
     const uint32_t k,
     const bool largest,
     const bool stable,
-    const bool is_dim_last_idx,
     const bool has_user_indices_tensor,
     const bool has_preallocated_outputs,
     const bool has_sub_core_grids,
@@ -309,10 +308,6 @@ bool should_route_to_topk_large_indices(
     // The routed composite produces interleaved outputs; the stock path raises
     // on sharded output configs. Keep the stock (loud) behavior.
     if (user_memory_config.has_value() && user_memory_config->is_sharded()) {
-        return false;
-    }
-    // Conservative: only route reductions that were already on the last dim.
-    if (!is_dim_last_idx) {
         return false;
     }
     if (k > large_k_route_max_k) {
@@ -418,7 +413,6 @@ bool sampling_topk_would_route_to_large_indices(const Tensor& input_tensor, cons
         k,
         /*largest=*/true,
         /*stable=*/false,
-        /*is_dim_last_idx=*/true,
         /*has_user_indices_tensor=*/false,
         /*has_preallocated_outputs=*/false,
         /*has_sub_core_grids=*/false,
@@ -662,7 +656,6 @@ std::vector<Tensor> topk(
             k,
             largest,
             stable,
-            is_dim_last_idx,
             indices_tensor.has_value(),
             preallocated_output_tensors.has_value(),
             sub_core_grids.has_value(),
