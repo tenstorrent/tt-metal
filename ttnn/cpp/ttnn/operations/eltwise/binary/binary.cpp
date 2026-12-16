@@ -1504,14 +1504,16 @@ std::optional<float> ldexp_scalar_multiplier(
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations) {
-    // A block-float multiply runs on the FPU, which turns an overflowing product into 0 instead of inf.
-    if (!tt::tt_metal::is_floating_point(lhs.dtype()) || is_block_float(lhs.dtype()) || !post_activations.empty() ||
-        !lhs_activations.empty() || !rhs_activations.empty() ||
-        (output_dtype == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32)) {
+    if (!tt::tt_metal::is_floating_point(lhs.dtype()) || !post_activations.empty() || !lhs_activations.empty() ||
+        !rhs_activations.empty() || (output_dtype == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32)) {
         return std::nullopt;
     }
     const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);
     if (!(s >= -126.0 && s <= 127.0)) {
+        return std::nullopt;
+    }
+    // A block-float multiply runs on the FPU, which turns an overflowing product into 0 instead of inf.
+    if (is_block_float(lhs.dtype()) && s > 0.0) {
         return std::nullopt;
     }
     // A non-integer s > 0 has an inexact multiplier, whose rounding can put a product on the wrong side of the
