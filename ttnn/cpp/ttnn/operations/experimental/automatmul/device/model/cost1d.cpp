@@ -105,7 +105,9 @@ constexpr double MC_2S = 160.0;
 // W11. Both are model switches at their defaults
 constexpr bool IN0_OWNSLOT = true, IN1_CH_SHARE = true;
 // C_NOCW: compute cycles lost per K block while NoC writes land in the core's L1 (unpack / pack share the L1 port with
-// the landing in0 and in1 data). FITTED: CP s4 (+90 one stream, 100-110 two; COMP)
+// the landing in0 and in1 data). Measured: CP s4's direct probe (8 cores computing, unpaced 16 KB writes landing in
+// their L1): +90 cycles per K block with one stream, 95-113 with two (ibw 4 / 8 / 16 alike); 100 = two streams (in0
+// and in1 both land). PRV (DESIGN §2.40): was tagged FITTED (register class COMP); the probe isolates this quantity
 constexpr double C_NOCW = 100.0;
 // RTT_W_*_CYC: the idle write round trip of a subblock (DRAM / L1), C_WPG: write issue per 2 KB page; together the
 // writer's closing ack after its last subblock (span_of). Measured: DM s1 (389 + 47.4 / page, 373 + 50.1; MECH); in

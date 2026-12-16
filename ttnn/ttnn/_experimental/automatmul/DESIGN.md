@@ -7704,6 +7704,38 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
   - "2D on block-sharded L1 input -7.7 %": bs_* inplace -3..-18 %, prep +1..-10 %, ws_p512 inplace -35..-39 %: the same
     2D in-place weight read (none of the swept constants moves it), plus an L1-input part on the prep arms.
 
+- **Sensitivity of the FITTED / unsourced constants** (each perturbed alone; 332 release runs against PRV-6, then the
+  547-config accuracy, stamped mean / rms; tools `fp_model/prv/sweep*.sh`):
+
+  | constant (change) | release picks / prices moved | accuracy | reading |
+  |---|---|---|---|
+  | MC_RR_SPLIT_K 1.17 -> 1, MC_CONFLICT_K 1.04 -> 1, MC_RECV_SLOW 1.2 -> 1 (ROWS), REQ_A_CYC 5 -> 0, C_PAGE_L1 77 -> 34, ROWS_FIXED_US 1.45 -> 0, the 2 x L_NOC_US in the forward chain, the PF4 1.25 switch, the mc_pend 0.9 cap, the launch floor | 0 / 0 | unchanged | inert on the release suite and the measured set: no release plan exercises them |
+  | L_NOC_US 0.1 -> 0 / 0.2 us | 0-2 / 12-14 (<= 1.3 %) | +-0.0003 | weak |
+  | clock above-range extension -> flat | 0 / 64 (<= 3e-4) | unchanged | weak |
+  | C_TR_BLK 120 -> 240 | 0 / 12 (<= 3.1 %) | -0.0099 / 0.0671 | weak; tra cells are over-priced already |
+  | MC_RX_S 0.13 -> 0 | 0 / 6 | unchanged | weak |
+  | RD1_GBPS 30 -> 36 | 1 / 0 | unchanged | weak |
+  | bf8 HiFi2 DUTY_K (0.96, 1.04) -> CLK's measured (0.945, 1.067) | 7 / 48 | solved +0.0027 / 0.0570 (worse); QB2 2D clock term +0.030 -> +0.034 | as §4 CLK-5: not landed |
+  | 1D C_NOCW 100 -> 50 | 3 / 31 | -0.0105 / 0.0672 | Measured (retagged) |
+  | 2D C_NOCW 100 -> 50 | 16 / 158 | -0.0122 / 0.0676, 2D 0.0632 | Measured (retagged): the probe value holds |
+  | MC_2S 160 -> 0 | 3 / 2 | -0.0108 / 0.0675, 1D-il worse | FITTED, kept |
+  | 2D Q_RD 48 -> 24 | 7 / 11 | -0.0093 / 0.0661, 2D 0.0596 | FITTED; the derivation (per-path queue capacity, NTP 266622's 8 door reads + 16 flits per hop shared by the path's streams) is the next step, not a refit |
+  | 1D Q_RD 48 -> 24 | 0 / 2 | unchanged | weak |
+
+- **The QB2 2D clock solve (+3.0 % clock term, bf8 HiFi2; +4.4 % bf4).** None of the swept constants removes it: the
+  measured bf8 HiFi2 duty point makes it larger, the above-range extension does not bind, and the Galaxy (at its 0.80
+  GHz clamp) shows none. What is left is the contour (the default is die p03t08's; the QB2 data ran on p03t06) or the
+  per-byte activity, which need a contour probe on the measuring die, not a constant change.
+- **The 2D read of an in-place weight (next item).** In 2D an in-place weight is read through the output column
+  permutation (Cfg::out_perm = Wb: one strip of Wb columns per bank, segments_2d), not tile by tile: the NAT-11 il
+  path (in1_shape_il) is not on these configurations, and routing it through the door model changes nothing. The
+  CMO door model prices the busiest door for both layouts; what it lacks against the 1D il read is the response
+  side: the door slot hold (DOOR_RD reads held until their responses leave), the row-11 two-door response link
+  (§2.29) and the per-path queueing (NTP's merge rule), which differ between one strip per bank (in place) and four
+  interleaved strips per bank (prepared). The port: the in1 senders' responses as il_load's link loads (doors ->
+  row-0 senders on NoC0, X then Y) plus the slot term per door, judged on the 72 measured inplace / prep pairs
+  (today: log(priced ratio / measured ratio) mean -0.024, rms 0.056; 2D inplace arms -0.017 / 0.075).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

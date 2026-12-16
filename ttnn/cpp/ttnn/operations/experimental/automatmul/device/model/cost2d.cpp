@@ -126,7 +126,8 @@ constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A
 // nb > 2. Measured: MEAS_cp s10 (55-70 / 127-141 / 63-86); DESIGN §2.4 (FASTBLK). 3 tiles: the mean of 2 and 4 [A].
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
-// pack); multicore programs only. Measured lumped: MEAS_cp s4 (+90 one stream, 100-110 two); register COMP.
+// pack); multicore programs only. Measured: MEAS_cp s4's direct probe, +90 per K block with one landing stream, 95-113
+// with two (in0 and in1: 100); PRV (DESIGN §2.40) retagged it from "measured lumped / COMP".
 // C_REM_SWITCH 60 cycles per subblock row and K block: the two re-programs around a remainder subblock (mop_sync drain
 // + 9 MOP config writes). Not measured: [NM] prediction, DESIGN §2.12.
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
