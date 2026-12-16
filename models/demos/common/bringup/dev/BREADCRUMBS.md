@@ -3591,3 +3591,10 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   should run the queued tasks the overseer added and list stale fix jobs instead of starting them.
 - F360: an agent whose stream reported its result lived on while a leftover background loop ran; end the agent's
   process group a short grace after its result.
+
+## F365: a no_gain probe did not stop an `ab_mode: none` perf task (2026-12-16, DeepSeek-V4.1 IX.6)
+- probe_gate (F340) runs only for perf picks, and probe.is_perf_pick excludes `ab_mode: none` (F304: gated, not A/B'd).
+  IX.6's agent wrote a no_gain record; the orchestrator went on to its full gate (~35 device-minutes, a pass would have
+  committed the no-gain change); the overseer killed it and reverted by hand. attempt_loop now checks the probe record
+  of any perf-step task before its gate: no_gain ends it as perf_no_gain does (revert, keep the evidence, REJECTED).
+  Selftest: test_perf_probe.py::test_a_no_gain_probe_ends_an_ab_mode_none_perf_task_before_its_gate (fails without).

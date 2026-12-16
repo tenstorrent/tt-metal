@@ -1524,6 +1524,11 @@ class Orchestrator:
             used += 1
             if task.get("approval") and not problems and self.needs_human(task):
                 return True  # the plan exists; the gate needs the approval next
+            if task.get("step") == "perf":  # F365: a no_gain probe ends any perf task here, ab_mode none included
+                rec, _ = probe.current(self.spec, self.led, task)
+                if rec is not None and rec.get("verdict") == "no_gain":
+                    self.perf_no_gain(task, sorted(self.last_changed or []), rec)
+                    return True
             res = self.gate_unless_unchanged(task["id"])
             outside = [p for p in problems if p.startswith("changed files outside")]
             if res.verdict == "PASS" and not outside:

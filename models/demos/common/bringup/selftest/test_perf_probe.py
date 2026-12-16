@@ -190,3 +190,18 @@ def test_the_probe_module_measures_nothing():
     """The stamps: core/probe.py is NO_MEASURE (it writes and judges records), so adding it re-runs no passed unit."""
     assert stamps._SKIP.match("models/demos/common/bringup/core/probe.py")
     assert W.PATTERN.search("  [IS.1] NO GAIN AT PROBE: slower at every shape")
+
+
+def test_a_no_gain_probe_ends_an_ab_mode_none_perf_task_before_its_gate(mk, sandbox):
+    """F365 (DeepSeek-V4.1 IX.6, 2026-12-16): a perf-step task with `ab_mode: none` (gated, not A/B'd) whose agent
+    wrote a no_gain probe record went into its full gate (~35 device-minutes on the 8x4) and would have committed the
+    change on a pass. The probe ends it as for a pick: reverted, REJECTED, no gate run."""
+    o = mk(
+        [pick(paths=["src", "tests"], ab_mode="none"), after()],
+        change(NO_GAIN, **{PROBE_TEST: "def test_probe():\n    pass\n"}),
+    )
+    assert o.run() == DONE, mk.lines
+    assert mk.calls == []  # no gate run of P.1
+    assert o.led.status("P.1") == "REJECTED" and o.led.status("X.3") == "PASS"
+    assert (sandbox.repo / "src/impl.txt").read_text() == "hifi4\n" and not (sandbox.repo / "src/new_path.py").exists()
+    assert any("NO GAIN AT PROBE" in x for x in mk.lines)
