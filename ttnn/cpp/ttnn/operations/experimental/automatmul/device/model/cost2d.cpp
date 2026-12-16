@@ -104,6 +104,7 @@ constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GB
 constexpr double H_WRONG = 27;
 // Q_RD 48: reads outstanding before a reader's issue waits for landings (IN1_PACED, seg0's t_end). Measured lumped:
 // MEAS_dm s10A (no stall alone up to 128, stalls at 35-66 on a saturated path); register COMP; DESIGN §5 C15.
+// FITTED in effect; PRV-3 (DESIGN §2.45): the per-path derivation (in1_paths' q_frac) is behind debug hook 2D_QPATH=1.
 // MC_RESP_SLOW 1.0: multicast slowdown while the sender's own responses land: neutral. Measured: MEAS_dm s10B.
 // C_ISS0_BLK 106 cycles / segment: the amm in0 sender per issued page segment (trid, flush, loop). Measured in situ:
 // W4d2, MEAS_dm s16 (106 + 34 / page); DESIGN §2.4 (Issue costs).

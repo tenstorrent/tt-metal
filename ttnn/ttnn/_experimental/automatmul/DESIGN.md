@@ -42,7 +42,7 @@ tags to list a file's fitted or unsourced terms. Every `debug::get_or` site name
 | `model/noc.cpp/.hpp` | NoC/DRAM mechanisms: latencies, door read / write (DOOR_RD, WR_DOOR_*), rr_shares, head-of-line, max-min | §1.1-1.4, §2.18 (N1-N16), §2.25, §2.29, §2.30, §2.33 r16 |
 | `model/cost_bands*.cpp`, `cost_bands_internal.hpp` | BANDS: channel rates, multicast sets, the closed chains (BANDS_SIM=1: the recurrences), tails | §2.3, §2.18, §2.25, §2.38, §2.39 |
 | `model/plan_bands.cpp/.hpp` | BANDS candidates, bound order, ties (vpref, wr_tie, l1b_tie) | §2.0, §2.3 |
-| `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking | §2.4, §2.18, §2.32, §2.37 |
+| `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking; in1_paths (held: 2D_RESP, 2D_QPATH) | §2.4, §2.18, §2.32, §2.37, §2.45 |
 | `model/cost1d.cpp/.hpp`, `cost1d_kresp.cpp` | 1D: strip closed form (P8), the il read (ILCF2 + IL0 + edge (a) + barrier tail), writer | §2.5, §2.30, §2.33 (r13-r19), §2.39 |
 | `model/il_req.hpp` | request-level il read (A / B only); IL_RT, IL_ISS0, HOP, DELIVER | §2.33 r9-r11, §4 IBW-1 |
 | `model/cost_rows.cpp` | ROWS | §2.6 |
@@ -8209,6 +8209,73 @@ landed and 1D_ILDOOR stays off. This records why, and what the data says the mis
   and nwt 2/6 amm before 2/15). The device check: zone stamps of each row's block landings and in0 arrivals in
   q27_inproj_p128 2/20 vs 2/32 on one Galaxy chip (where the doors idle between blocks), and the same on QB2 4/8.
 
+### 2.45 The 2D in-place read's response links and the per-path request queue (PRVB, 2026-12-16)
+
+Branch `tcheda/automatmul-prvb` (from e36c07d8155, merged dfb504d7acc). Tools: `qwen38-mm-bw/fp_model/prvb/` (the PRV
+harness; `d2_patch.py`: simple_at's 2D terms on stderr under AMM_2DDBG plus AMM_RD1SET, an override of the in1 block read;
+`fz2.sh`: one forced 2D config's terms; `implied.py` / `impan.py`: for every arm of the 72 inplace / prep pairs, the in1
+read per block that makes the stamped price equal the measured time; `lk.py` / `fluid.py`: the response-link loads and a
+max-min fluid finish time of one block's responses (offline prototypes); `pairlist.py`; `p_*.py` accuracy variants).
+**Both mechanisms are in cost2d behind debug hooks `2D_RESP=1` / `2D_QPATH=1`, default off**: they move 10 release picks
+that are not measured yet (below). Default build: picks and prices bit-identical (332 + 498 runs), planning time
+unchanged (median 5.7 ms, max 79 ms).
+
+- **PRV-2, the response side (cost2d `in1_paths`, `In1Pre::eval(..., resp)`).** Each in1 sender (untransposed: row 0,
+  NoC0; transposed: column 0, NoC1, as program_2d's n_in1s) reads one request per K row and segment from the segment
+  bank's door on its NoC (EP_NOC0 / EP_NOC1); the responses follow the dimension order (NoC0 +x then +y, NoC1 -y then -x)
+  on the die's columns (cfg.out_px, else noc::Die's default). The new bound is the busiest response link's flits per K
+  block (noc::flits per response, one flit per cycle), maxed into the in1 block read rd1 as ILCF2's link bound; no
+  constant. The grid bounds keep the read without it (smaller), so they stay bounds.
+  - What it finds. Untransposed, the busiest link is the row-11 pair (banks 0 and 4 share row 11's eastbound links):
+    2.0 x a door's bytes in place, 1.75 x prepared (ws_p512 4352 / 3808 cycles a block). Transposed (NoC1), it is the
+    x = 0 door column's northbound links, which carry banks 0-3 to every sender: 3.4 x a door in place vs 2.9 x
+    prepared (notra / dt_dn m1024 3/7/16: 7344 / 6256; bias_m1024 3/13/15: 14535 / 10710), above the lumped c1_bclk
+    cap (6770 / 11787) in place and below it prepared, so it separates the layouts the way the device does. A max-min
+    fluid of the block's responses (doors at the channel rate, links at 64 B/clk) finishes within 2 % of the busiest
+    link on every pair: the closed form is the fluid result here.
+  - The device's read (implied.py: the rd1 at which the stamped price meets the measurement; where the slot loop or
+    the read can bind). Transposed m1024 pairs, Galaxy (clock pinned at 0.80 GHz, prep arms priced +0.01): in place
+    8050-8330 a block for 3/7/16 against 7344 of link (+700..+1000), prepared 5740-6160 against 6256; 3/13/10 9900 /
+    6440 against 9690 / 7140; bias 15495 / 10833 against 14535 / 10710. So the link carries most of the in-place
+    excess (link difference 0.6-0.8 of the implied difference), and about 700-1000 cycles a block of the in-place read
+    remain unpriced (candidates: one response at a time per door (K_RESP) with 120-flit responses behind a 4-door link,
+    and the last packet's drain; not derived here).
+  - Untransposed it does not explain the gap. ws_p512 QB2 in place implies 10587 cycles a block (prepared 7107)
+    against a busiest link of 4352 / 3808 and doors of 2176: 2.4 x any link or door. QB2 bs_rm_m1024 6278 / 5497 vs
+    2176 / 1904. Galaxy untransposed pairs show no in-place loss (l8_down 0.996, q27_o 0.995, l8_qkv 0.967); QB2 ones
+    do (bs_rm 1.05, l8_down 1.025, l8_qkv 1.023, q27_o 1.018). The QB2 / Galaxy split and the factor 2.4 point at a
+    mechanism outside the response links (request side: the door columns' request FIFO with long same-door runs, or
+    the in-place writer's scattered L1-shard writes for ws / bs outputs); open (§4 PRV-2).
+  - Accuracy (547 configs, stamped / solved mean / rms): default -0.0103 / 0.0671, +0.0020 / 0.0567; 2D_RESP=1
+    -0.0091 / 0.0669, +0.0030 / 0.0566; 2D -0.0040 / 0.0620 -> -0.0013 / 0.0616; 2D in place -0.0172 / 0.0747 ->
+    -0.0121 / 0.0741 (solved +0.0019 / 0.0501 -> +0.0062 / 0.0497); the 72 pairs' log(priced ratio / measured ratio)
+    -0.0242 / 0.0558 -> -0.0180 / 0.0539. 46 samples move, all transposed in-place arms (+0.022..+0.039 on 3/13/x).
+  - Release picks with 2D_RESP=1 (7 of 332; per-die 3 of 498, the same q27_qkvg move on d1-d3): glx bias_m1024 inplace
+    3/13/15 1x4 tr -> 4/11/10 1x4 (+0.15 % priced), glx bs_cm_m1024 inplace 3/7/16 tr -> 4/6/8 1x3 (+0.33 %), glx
+    notra_m1024 inplace 3/7/16 tr -> 4/6/8 1x3 (+0.09 %), glx dt_dn_bf16_bf4 inplace 3/7/8 tr -> 3/7/16 tr (+1.45 %),
+    glx dt_up_fp32_bf16 inplace amm -> tt in0 (+2.27 %), glx sub84 inplace tr 4/16/8 -> 8/8/8 (-0.04 %; measured 131.0
+    vs 131.3 on 263925 / 272353: supporting), qb2 q27_qkvg_p2k inplace (2-chunk, +0.18 %). The transposed in-place
+    picks leave tr for untransposed configs, which the 2.4 x untransposed residual above may make slower: measure
+    before landing.
+- **PRV-3, Q_RD per request path (cost2d `in1_paths`, b.q1).** IN1_PACED's share in flight q1 = min(1, Q / requests)
+  with Q per (sender, door) path = NIU_Q 20 (il_req::NIU_Q, ttsim's 16 + 4) + (DOOR_RD 8 + REQ_VC_BUF 16 x the request
+  route's hops) / the senders reading that door (NTP 266622's 8 door reads + 16 per backed-up hop, shared by the
+  path's streams); a sender's Q is its first path to fill (the min over its doors), q1 the min over senders. No
+  constant beyond the three sourced ones. It binds only on read-ahead configurations with more requests per block than
+  Q (Q 42 on ws_p512 prepared, 48 requests): 9 samples move (ws_p512 prep +0.015..+0.026, better; q27_o_p512 glx prep
+  +0.023 and tra_m128_k4096 prep +0.006..+0.011, worse); 2D rms 0.0620 -> 0.0616, pairs 0.0558 -> 0.0590 (the prep arms
+  of two pairs get dearer). The lumped 48 -> 24 sensitivity (2D 0.0596, §2.42) is not reproduced by the derived Q: on
+  most paths Q is above 48 (several hops, few senders per door), so 24 was a refit, not this mechanism. Release picks
+  (3): glx q27_o_p512 prep 2/14/12 -> 2/14/8 (+0.63 %), glx ws_p512 prep ra 1 -> 0 (+2.36 %), qb2 tra_m128_k4096 prep
+  1x3 pad -> 1x1 (+0.50 %).
+- Both on (2D_RESP=1, 2D_QPATH=1): 10 release picks (the union), 28 prices (max 2.3 %); accuracy all -0.0089 / 0.0668
+  stamped, +0.0032 / 0.0565 solved; 2D -0.0008 / 0.0612.
+- **Device check needed to land** (one Galaxy, one QB2; forced configs, old vs new, a / b, same chip): the 7 Galaxy
+  moves above (bias_m1024, bs_cm_m1024, notra_m1024, dt_dn_bf16_bf4, dt_up_fp32_bf16 in place; q27_o_p512, ws_p512
+  prep) and on QB2 q27_qkvg_p2k inplace, tra_m128_k4096 prep; plus, to locate the untransposed residual, zone stamps of
+  the in1 sender's block barrier in ws_p512 QB2 in place vs prep. Land each hook only where its moves measure new <=
+  old within noise and <= tt.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -10080,6 +10147,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.
+  **Update (PRVB, §2.45):** the response links are priced behind 2D_RESP=1 (busiest link's flits; the transposed
+  NoC1 door column carries 3.4 x a door in place vs 2.9 x prepared): 2D in place stamped -0.0172 / 0.0747 -> -0.0121 /
+  0.0741, pairs rms 0.0558 -> 0.0539; held off until its 7 pick moves are measured. Left: ~700-1000 cycles a block of
+  the transposed in-place read beyond the link, and the untransposed QB2 in-place read at 2.4 x any link or door
+  (ws_p512, bs_rm), which no response-link mechanism reaches.
 - **PRV-4 (2026-12-16, §2.42; nwt 285806): matmul_block's cost, with NWT-1.** il M1024 K2880 N5760, 2D ibw 15, 1x3,
   the same plan: transposed tiles (matmul_block) 222.1 us vs the untransposed twin's 210.3 / 200.2 (+5.6..11 %), priced
   +3.2 % by p5's form (2.2 + (3.5 / kd)(4 / sw) per pair); DRAM-bound gpt-oss gate_up +0.4 %. NWT-1 (trb priced on
@@ -10096,6 +10168,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **PRV-3 (2026-12-16, §2.42): Q_RD.** FITTED (48); 2D picks are sensitive to it (24: 7 picks, 2D rms 0.0620 ->
   0.0596). Derivation: per path, the requests held below the reader (NTP 266622: the door's accepted reads + 16 flits
   per backed-up hop) shared by the path's streams.
+  **Update (PRVB, §2.45):** derived behind 2D_QPATH=1 (Q = NIU_Q 20 + (DOOR_RD 8 + 16 hops) / senders per door, min
+  over a sender's doors): 3 release picks, 2D rms 0.0620 -> 0.0616, but the pairs worsen (0.0558 -> 0.0590); most paths
+  give Q > 48, so the 24 sensitivity was a refit. Held off until its moves are measured.
 
 ## 5. Contradictions between sources (latest state)
 
