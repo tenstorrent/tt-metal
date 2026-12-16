@@ -55,3 +55,10 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - c21u08 broker read-only at 14:58 PST: RUNNING none, QUEUED none, hold ended 13:45, 32/32 chips after job 316. lofi6 sent there as tag lofi6b (job 316 was my mistake: staged run2003-box.sh was the old copy without lofi6, ended rc 2 in 1 s, health-gate clean, no reset). Baseline default is c21u08 job 304 (same box).
 - voice (re-render with noclamp read) stays on blx04: chain t2003-arms4 (voice only), blx04 refuses while another FastH3 job runs there.
 - Next: collect lofi6b (send.sh probe/collect), voice job rows, metrics on c31u02, ROWS.md + wav pairs + INDEX, fix or follow-up, receipt.
+
+## 15:40 PST 12-16 (run 8137) voice latents garbled; decoder not at fault
+- Authors' fp32 CPU decode of the same voice latents (rows 510:1320 -> (2,32,405), denormalized) matches our device decoder+vocoder: corr 0.9999998, residual -60 dB. Decoder/vocoder does not depart for voice.
+- Speech garbled (words understood 0.0, babble before clean line) comes from the latents: old clip (b5fe2096ada7) vs new render corr 0.61, same noise hashes/env.
+- Suspects: 0ef5cfaa8ead (voice encoded at own length), dc803793a692/bf22c029ac1b (short 8192 condition rows), a3d221d5324c (floor at 10 s rung).
+- Bisect arms on blx04 (same box as voice job 215): voicepad, voicerows, voicenofloor; chain t2003-arms6 (state data/t2003/<form>.state, log data/t2003/chain-steps.log).
+- Next: read each arm's audio with read2003.py on c31u02, compare to old clip; fix or follow-up; ROWS.md, wav pairs, INDEX; receipt o1079.
