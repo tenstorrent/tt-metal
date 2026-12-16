@@ -15,7 +15,7 @@ modules."""
 from __future__ import annotations
 
 import contextlib
-import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -26,8 +26,13 @@ from models.demos.blackhole.qwen36.tt.model import Qwen36Model
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.blackhole.qwen36.tt.weight_mapping import remap_qwen36_state_dict
 
-# Qwen36Model.prefill_tp: T is padded to a multiple of 128 for the GDN chunk kernel.
+# The GDN chunk kernel's chunk: every padded length is a multiple of it.
 GDN_CHUNK = 128
+# Padded prompt lengths (each a multiple of GDN_CHUNK), plus max_seq_len: a prompt runs at the smallest that holds it
+# (the qwenimage sequence_length_buckets convention), so only these shapes ever compile and allocate. Right padding
+# leaves the real tokens' outputs unchanged: attention is causal, the GDN conv and recurrence run forward, and the
+# real tokens keep RoPE positions 0..T-1.
+SEQUENCE_LENGTH_BUCKETS = (512, 1024, 2048, 4096)
 
 _BLOCK_FLOAT = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
@@ -74,13 +79,15 @@ class Qwen35TextEncoderMagi2:
         *,
         skip_layer: int = 2,
         max_seq_len: int = 8192,
+        sequence_length_buckets: Sequence[int] = SEQUENCE_LENGTH_BUCKETS,
         hf_state_dict=None,
         cache_dir=None,
     ):
         """Config and weights from the checkpoint dir in HF_MODEL (MAGI-2 `text_encoder`). `hf_state_dict`
         (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and then needs a fresh
         `cache_dir` (qwen36 always writes a weight cache). Needs a 1xN or RxN mesh: TP along axis 1, the rows
-        replicas."""
+        replicas. Prompts are right-padded to the smallest of `sequence_length_buckets` (below `max_seq_len`) and
+        `max_seq_len` that holds them."""
         assert mesh_device.get_num_devices() > 1, "runs the qwen36 TP prefill path"
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
         args.n_layers -= skip_layer
@@ -106,6 +113,20 @@ class Qwen35TextEncoderMagi2:
                 _set_hifi4(module)
         self._drop_decode_weights()
 
+        assert max_seq_len % GDN_CHUNK == 0, f"max_seq_len {max_seq_len} is not a multiple of {GDN_CHUNK}"
+        self._buckets = sorted({b for b in sequence_length_buckets if b < max_seq_len} | {max_seq_len})
+        assert all(b % GDN_CHUNK == 0 for b in self._buckets), f"buckets {self._buckets} need multiples of {GDN_CHUNK}"
+        # The encoder runs qwen36's stateless prefill (gdn_carry_state=False): each GDN layer starts from one persistent
+        # zero state and writes no state back, and the attention layers have no KV caches (prefill fills them only when
+        # allocated). Nothing is reset or re-uploaded per encode. Allocating the zero state here keeps the first
+        # prefill from building the decode state (TPGatedDeltaNet.reset_state) instead.
+        for layer in self.model.layers:
+            if not layer.is_full_attention:
+                layer.attention._ensure_zero_rec_f32()
+        # Text-only prompts: ordinary 1D RoPE, so each bucket's cos / sin tables are fixed; uploaded once per bucket.
+        self.model._build_request_rope(None, None)
+        self._rope = {}
+
     def _drop_decode_weights(self) -> None:
         """Frees the weights only qwen36's decode paths read: the LM head, each MLP's separate gate / up (prefill runs
         the packed gate_up) and each DeltaNet's row-parallel out-projection (prefill runs the column-parallel one)."""
@@ -119,6 +140,21 @@ class Qwen35TextEncoderMagi2:
             if getattr(layer.attention, "_out_colpar_prefill", False):
                 ttnn.deallocate(layer.attention.tw["out"])
 
+    def _bucket(self, token_count: int) -> int:
+        buckets = [b for b in self._buckets if b >= token_count]
+        if not buckets:
+            raise ValueError(f"the prompt's {token_count} tokens exceed the largest bucket {self._buckets[-1]}")
+        return buckets[0]
+
+    def _rope_tables(self, T_pad: int):
+        if T_pad not in self._rope:
+            m, rep = self.model, ttnn.ReplicateTensorToMesh(self.mesh_device)
+            self._rope[T_pad] = tuple(
+                ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=rep)
+                for t in m._rope_tp_cos_sin_torch(0, T_pad)
+            )
+        return self._rope[T_pad]
+
     def encode(self, token_ids: torch.Tensor) -> torch.Tensor:
         """token_ids [1, T] -> [1, T, hidden] bf16."""
         with _high_precision():
@@ -128,22 +164,28 @@ class Qwen35TextEncoderMagi2:
         m = self.model
         B, T = token_ids.shape
         assert B == 1, "one prompt per call"
-        T_pad = math.ceil(T / GDN_CHUNK) * GDN_CHUNK
-        ids = torch.nn.functional.pad(token_ids.to(torch.long), (0, T_pad - T))
+        T_pad = self._bucket(T)
+        # Pad token 0 after the prompt: it only reaches the padding rows, trimmed below.
+        ids = torch.nn.functional.pad(token_ids.to(torch.int32), (0, T_pad - T))
 
-        # Qwen36Model.prefill_tp up to (not including) the final norm.
-        m.reset_tp()
-        m._build_request_rope(ids[:, :T], None)
+        # Qwen36Model.prefill_tp up to (not including) the final norm, without its state: no reset_tp, no valid_len
+        # (it only masks the padding out of the GDN state and conv carry that this prefill drops).
         rep = ttnn.ReplicateTensorToMesh(m.device)
-        tok = ttnn.from_torch(ids.to(torch.int32), dtype=ttnn.uint32, device=m.device, mesh_mapper=rep)
+        tok = ttnn.from_torch(ids, dtype=ttnn.uint32, device=m.device, mesh_mapper=rep)
         x = m.embd(tok)
         x = ttnn.reshape(x, (1, 1, T_pad, x.shape[-1]))
-        cos_t, sin_t = m._rope_tp_cos_sin_torch(0, T_pad)
-        cos = ttnn.from_torch(cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=rep)
-        sin = ttnn.from_torch(sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=rep)
+        cos, sin = self._rope_tables(T_pad)
 
         for layer in m.layers:
-            x = layer.forward(x, cos=cos, sin=sin, mode="prefill", chunk_size=GDN_CHUNK, valid_len=T)
+            x = layer.forward(
+                x,
+                cos=cos,
+                sin=sin,
+                mode="prefill",
+                chunk_size=GDN_CHUNK,
+                gdn_capture_state=False,
+                gdn_carry_state=False,
+            )
         # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device, each row a replica.
         mesh_shape = tuple(self.mesh_device.shape)
         full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh_device, mesh_shape, dims=(0, 3)))

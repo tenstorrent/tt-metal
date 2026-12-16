@@ -22,6 +22,8 @@ from models.tt_dit.utils.check import assert_quality
 NUM_LAYERS = 6
 SKIP_LAYER = 2
 SEQ_LEN = 512
+# A prompt the encoder pads to SEQ_LEN's bucket: its tokens' outputs must not see the padding.
+SHORT_LEN = 300
 # vs the fp32 HF reference: the error compounds through the DeltaNet layers (HF's own bf16 run is as far off).
 ENCODER_PCC = 0.9995
 ENCODER_RMSE = 0.03
@@ -68,6 +70,17 @@ def test_text_encoder_magi2(mesh_device, rows, tp, tmp_path, monkeypatch, reset_
     expected = ref[-(SKIP_LAYER + 1)]
     assert out.shape == expected.shape
     assert_quality(expected, out.float(), pcc=ENCODER_PCC, relative_rmse=ENCODER_RMSE)
+
+    # A shorter prompt in the same bucket: right-padded with token 0 instead of ids[SHORT_LEN:], so matching the
+    # causal reference's first SHORT_LEN rows shows the padding leaves the real tokens unchanged. It must compile
+    # nothing new, and nothing carries over between encodes (no state).
+    entries = mesh_device.num_program_cache_entries()
+    short = encoder.encode(ids[:, :SHORT_LEN])
+    assert mesh_device.num_program_cache_entries() == entries, "a prompt in a compiled bucket recompiled"
+    assert short.shape == expected[:, :SHORT_LEN].shape
+    assert_quality(expected[:, :SHORT_LEN], short.float(), pcc=ENCODER_PCC, relative_rmse=ENCODER_RMSE)
+    assert_quality(out[:, :SHORT_LEN].float(), short.float(), pcc=0.99999)
+    assert torch.equal(encoder.encode(ids), out), "encoding a prompt again changed its output"
 
 
 @FULL_SIZE  # the 27B model on the host
