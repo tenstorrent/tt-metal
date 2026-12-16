@@ -1421,6 +1421,11 @@ class ttMLA:
             ring_logical_n = min(kv_actual_isl + chunk_size_global, cache_rows_global)
         if self.tp_shard_kv:
             self._declare_q_sequence_topology(tt_q, seq_len_local)
+        if not getattr(self, "_reported_moe_l1", False):
+            self._reported_moe_l1 = True
+            for typ in (ttnn.BufferType.L1_SMALL, ttnn.BufferType.L1):
+                mv = ttnn.get_memory_view(self.mesh_device, typ)
+                logger.info(f"RING_MLA_MEMORY {typ} total={mv.total_bytes_per_bank} allocated={mv.total_bytes_allocated_per_bank} free={mv.total_bytes_free_per_bank}")
         attn_out, _ = ttnn.transformer.ring_mla(
             tt_q,
             kvpe_cache.storage,

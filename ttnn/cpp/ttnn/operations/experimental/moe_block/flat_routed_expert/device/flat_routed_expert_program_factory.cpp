@@ -42,7 +42,7 @@ namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 namespace {
 namespace ds = tt::tt_metal::internal::drisc_service;
 using tt::tt_metal::CoreCoord;
-// DRISC service gate/up weight streaming (svc_gu): device-seat cache & 512B L1 staging buffer.
+// DRISC service gate/up weight streaming (svc_gu): device-seat cache & 320B L1 staging buffer.
 struct SvcSeats {
     std::vector<std::unique_ptr<ds::Client>> clients;
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> pages;
@@ -98,6 +98,7 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> svc_buffer(
     const uint64_t size = uint64_t{bytes} * count;
     auto buffer = tt::tt_metal::distributed::MeshBuffer::create(tt::tt_metal::distributed::ReplicatedBufferConfig{.size = size}, config, &mesh_device);
     std::vector<uint32_t> zeros(size / sizeof(uint32_t), 0);
+    log_info(tt::LogOp, "CMD_STREAM resident fused={} bytes={} address={}", fused, bytes, buffer->address());
     for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -319,7 +320,9 @@ uint32_t svc_staging_for(tt::tt_metal::distributed::MeshDevice& mesh_device, boo
             return static_cast<uint32_t>(it->second->address());
         }
     }
-    auto b = svc_buffer(mesh_device, 512u, fused);
+    // Descriptor [0,64), command [64,96), up to 32 load words [96,224), then four
+    // 16-byte grant slots [256,320). Keep the existing alignment and grant protocol.
+    auto b = svc_buffer(mesh_device, 320u, fused);
     bool register_hook = false;
     {
         std::lock_guard<std::mutex> lock(mu);
