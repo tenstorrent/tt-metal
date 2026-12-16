@@ -1,0 +1,8 @@
+ROWS card pictures 4 forwards 12-16 07:15 PST (task #1966; the same 12 clips as 'ROWS card file 4 forwards': voice B + first + last, 4 forwards, seeds 43/46/44, long and short prompt; card file against served hybrid, same noise). Luma lines are read on raw clips (the serving host corrects them for users). Table: data/t1966/pic/voice4/table-voice4.md; sheet (hybrid left, card right, difference x4): /home/smarton/fasth3/private/t1966-card-file/voice4/ (<pair>.mp4, <pair>-f{0,8,24,120,last}.png).
+- Head dip: hybrid dips dark on 2 of 6 clips: long s43 (luma change vs frame 0: -3.1 at 8, -19.3 at 24, -24.1 at 120) and long s44 (-0.5 at 24, -23.3 at 120); card on the same two: +0.5/-0.0/-0.6 and +0.6/+0.2/+0.1. Card holds luma on 6 of 6 (all changes within 0.6 grey levels). Hybrid short prompts and long s46 hold (within 0.9).
+- Flicker (still pixels, h3 read): card lower on 6 of 6 (0.19-0.25 against hybrid 0.26-0.69; long s44 hybrid 0.69).
+- Last frame against the last picture: card higher PSNR on 6 of 6 (32.0-33.2 against 30.8-31.5 dB).
+- Background swim ratio (card/hybrid): under 1 on 6 of 6.
+- Sharpness of frames 0-24: card equal or slightly lower growth in frames 8-24 (e.g. 1.14->1.26 against 1.09->1.41 on long s43), hair-scale detail at frame 24 within 0.1 except long s43 (card 1.32 against hybrid 1.80, where the hybrid is already in its dark dip).
+Picture side at 4 forwards agrees with 8 forwards: the card file keeps luma and flicker better than the hybrid; the picture read gives no reason against option A. Streamer scene row unchanged: 0.13/0.07/0.06.
+[Authored by AI]
