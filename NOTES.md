@@ -81,3 +81,10 @@ A miss: do not land; report with the frames.
 - 07:56 PST: commit amended to `3681ba9b426b` (9 added / 4 removed): the six neighbour rows of the test stay as on ltx-rt (the lean lane noted that with the cut no test pins the table row's length, recipe or frames); the test gains only the bad-value check. Base proof by hand (`ttp checks --tests` cannot run here: the project's checks are scripts): head test on base policy.py fails with "DID NOT RAISE <class 'ValueError'>", passes on head. Lean lane: pass on 3681ba9b426b, 4 notes (`state/runs/7937/ponytail.json`). `ttp checks --target origin/ltx-rt --detach` started 07:56 PST in the land2 worktree (`ttp checks --result state/runs/7937`). The five /tmp/t1972-* files of the review run are removed (coordinator's update of 07:55 PST).
 - Next: checks pass -> `ttp push --detach --land` from land2 -> `ttp note "landed: ..."` -> one line to sulphur -> remove land2 -> result.json.
 - 07:58 PST: `ttp checks --target origin/ltx-rt` passed on 3681ba9b426b (4 checks; 984 H3 host tests passed, 3 skipped; `state/runs/7937/checks.log`). Push started 07:58 PST from land2 (plain `ttp push --detach`; `--land` is refused without a passed review of the exact commit): marker `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1972-20261216-155806-783650.json`; probe `ttp push --result <marker>`.
+
+## State 08:00 PST 12-16: review round 1 fix landed, sulphur told: nothing left
+- Landed 07:59 PST: ltx-rt `3681ba9b426b` (6b15be50ee83..3681ba9b426b). `ttp note "landed: ..."` sent.
+- Served tree c43101b15110 does not contain it (`git merge-base --is-ancestor` rc 1).
+- sulphur note 216fdbbafdeb5bc9 (one line; text: `scratch/sulphur-note-2.txt`).
+- Tried on the landed code: unset -> on for the cell, '0' -> off, '1' -> on; '', ' 1', 'true', 'True', '2', '01', 'on', '1\n' each raise ValueError. An empty value raised nothing before (read as 0); it raises now, as MINIMAX_H3_PROMPT_KEYFRAMES does.
+- Land worktree and branch `ttp/t1972-land2` removed. Still on blx04: `/home/smarton/fasth3/data/t1972` (machine change #11071, expires in 7 days).

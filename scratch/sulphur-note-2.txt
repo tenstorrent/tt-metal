@@ -1,0 +1,2 @@
+FYI, no action needed and no key to set: since ltx-rt 3681ba9b426b (https://github.com/tenstorrent/tt-metal/commit/3681ba9b426b81720c07a0e1277955e0a58b2a7e) a value other than 0 or 1 for MINIMAX_H3_LCM_DEVICE_STEP raises ValueError on each request of an untraced pipeline (before, a value like "true" was read as 0 and silently turned the default off); unset, 0 and 1 behave as in 4af6a1471e5b, no clip changes, and your served tree c43101b15110 contains neither commit. Earlier note: 7b7a0cf891f1cc37.
+[Authored by AI]
