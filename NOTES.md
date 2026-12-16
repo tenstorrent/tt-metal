@@ -83,13 +83,42 @@ Other options: a finer `H3_BUCKET_STEP` in serving (512 or 1024) cuts padding of
 638 program-cache misses, about 35 s on the first clip): serving's decision. FastH3's timing kits should apply
 serving's ladder to every process.
 
+## Closing read (01:20 PST, coordinator's addendum of 01:04 PST: close with one ROWS note, no device job)
+
+Sulphur's answer (its note c19fec4ede5b3c24, 01:00 PST): every bucketed, untraced H3 pipeline gets the 2048-row
+ladder; plain first + last at 10 s 1344x768 pads to 77824 with a short prompt, to 79872 or above with a prompt
+370 or more tokens longer. Closing ROWS note posted about 01:18 PST. Its content:
+
+(a) Rows per forward as serving runs task 1942's plain clip: small 36282 -> 36864 (582 unused), full
+77722 -> 77824 (102 unused). A prompt more than 102 rows longer than task 1942's pads the full forward to 79872
+(records: 77953 and 78150 rows, 1722-1919 unused). The ROWS note said 'about 230 or more rows longer': the
+threshold is 102 rows; 231 and 428 are the two prompts on record.
+
+(b) Record that narrows the residue: ErosMax plain first + last (2016 condition rows), one pass 8 forwards, both
+rungs in one job, tree 721c4cfd08d2, 12-14, on the box that was ours then (logs read from
+`/home/smarton/fasth3/data/t1900/jobs/e3-erosmax.log` and `t1905/jobs/v1-erosmax.log`, `denoise breakdown` lines):
+- 77824: 1880, 1874, 1864, 1863, 1861, 1866 ms a steady forward (mean 1868)
+- 79872: 1893, 1908, 1878, 1896, 1911, 1911 ms (mean 1900)
+About 30 ms for 2048 rows: 0.016 ms a row. At that cost the 2816 rows from 79872 to 82688 are about 45 ms; about
+160 ms of the measured 203 sit on rung 82688 itself (323 tiles a device, 27 a core), not on the plain form: plain
+at 79872 reads 1.88-1.91 s there, the voice form 1.935 s at 79872 in jobs 962/970 (other box and day: a pointer).
+Which program is slow at 82688 is not measured. Serving reaches 82688 only for a job of 81921-82688 rows.
+`trace_audio=False` in the voice process of task 1942's driver changes the sound decode stage, not step seconds.
+
+(c) A 256-row step in serving (smallest its check allows, sp 8 x 32): task 1942's prompt saves 512 rows on each
+small forward (36352, still 12 tiles a core), 0 on the full: 3 x 14-16 ms = 0.04-0.05 s a clip. Long prompt:
+up to 1792 rows a full forward, 2 x 25-29 ms plus 0-0.02 s small = 0.05-0.08 s. Estimates. Flash measured 78080
+no faster than 79872 (`tt-project/t1713/NOTES.md:515-516`). Every rung from 77824 to 79872 has 26 tiles a core
+(to_out short-walk entry).
+
+(d) gap: plain ErosMax fast first + last clip 9.28-9.45 s measured on the tree's ladder (load 23-49); on serving's
+ladder 8.7-9.0 s (77824) or 8.8-9.1 s (79872), estimated: 0.7-1.1 s over 8.0 s. Open cuts: 1. block-table floor
+for ErosMax at 77824 / 79872, 0.25-0.3 s a clip estimated, sign not known; 2. finer step in serving, 0.04-0.08 s
+estimated. Left after both: about 0.35-0.8 s.
+
 ## Exact next step
 
-1. Wait for task 1949's job rows (its folder `/home/smarton/fasth3/data/t1949` did not exist at 01:04 PST).
-2. Read its per-arm `packed sequence ... -> bucket ...` lines and steady forwards: plain at 77824 or 79872
-   against voice at 79872, beside 82688 from jobs 962/970. Say what the full-forward residue is on a like rung.
-3. Only if still open: one blx04 broker job (at most 570 s, behind the voice-bug jobs of tasks 1946 and 1947,
-   device-lint, `ttp occupancy blx04 --step test`, box-hours after), plain form at 79872 and 82688 from the
-   same noise with task 1942's kit and `_serve_ladder` on for plain in one arm.
-4. Obligation o966: `ttp obligation progress o966 ...` done with this file's commit; the receipt once the
-   residue is delivered.
+None in this task: the read is closed and handed off (coordinator decides). Proposed job, not sent: task 1942's
+kit with `_serve_ladder` on the plain process too (drive1942.py:309-313), two plain processes in one blx04 broker
+job (floor off; floor on for 77824 and 79872 by overriding `_table_floor_rungs` in the driver, the tree has no
+env switch for it outside Flash), same noise, seeds 42-44, 3 timed clips each, picture and sound rows.
