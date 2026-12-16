@@ -300,6 +300,7 @@ def test_deepseek_prefill_sampling_state_uses_nonidentity_stable_slots():
         sampling_params,
         stable_slots,
     )
+    assert stable_params.min_p == [0.0] * generator.batch_size
     stable_history = DeepseekGenerator._sampling_history_for_user_slots(
         generator,
         prompt_tokens,
@@ -346,6 +347,7 @@ def test_deepseek_prefill_preserves_live_slots_when_admitting_new_request():
         temperature=[0.95],
         top_k=[42],
         top_p=[0.99],
+        min_p=[0.05],
         presence_penalty=[0.25],
         frequency_penalty=[0.35],
         repetition_penalty=[1.95],
@@ -360,6 +362,8 @@ def test_deepseek_prefill_preserves_live_slots_when_admitting_new_request():
     assert stable.temperature == [0.1, 0.2, 0.3, 0.4, 0.5, 0.95, 0.7, 0.8]
     assert stable.top_k == [1, 2, 3, 4, 5, 42, 7, 8]
     assert stable.top_p == [0.51, 0.52, 0.53, 0.54, 0.55, 0.99, 0.57, 0.58]
+    # Preserve unsupported thresholds so the bounded sampler can reject them.
+    assert stable.min_p == [0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.0]
     assert stable.presence_penalty == [0.01, 0.02, 0.03, 0.04, 0.05, 0.25, 0.07, 0.08]
     assert stable.frequency_penalty == [0.11, 0.12, 0.13, 0.14, 0.15, 0.35, 0.17, 0.18]
     assert stable.repetition_penalty == [1.1, 1.2, 1.3, 1.4, 1.5, 1.95, 1.7, 1.8]
