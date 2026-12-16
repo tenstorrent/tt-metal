@@ -755,8 +755,9 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                                              \
         TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),                                              \
         TT_IP_FLAGS_MAYBE(0x70, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0xc000), false /*ANY_SETCC*/), \
-        0 /*DST_MASK*/,                                                                                                  \
-        0 /*SRC_MASK*/)
+        TT_IP_REGS_MAYBE((unsigned(lreg_ind) < 4) ? TT_IP_REGS_UNKNOWN_MASK : \
+                         (unsigned(lreg_ind) < 8) ? TT_IP_REG(lreg_ind) : 0u) /*DST_MASK*/, \
+        TT_IP_REGS_MAYBE((unsigned(lreg_ind) < 8) ? TT_IP_REG_IF(lreg_ind, instr_mod0, 0xc000) : 0u) /*SRC_MASK*/)
 #define TT_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     TT_IP_SFPLOAD(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)
 #define TTI_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) TT_IP_SFPLOAD(nullptr, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)
