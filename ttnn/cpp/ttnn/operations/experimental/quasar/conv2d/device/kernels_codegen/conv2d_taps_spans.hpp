@@ -52,14 +52,33 @@ constexpr uint32_t unit_first_tile_row(
     return (unit * unit_tile_rows >= m_tiles ? round * threads : unit) * unit_tile_rows;
 }
 
+// The output column of tile-row `row`'s first position.
+constexpr uint32_t tile_row_column(uint32_t row, uint32_t out_w) { return row * TILE % out_w; }
+
+// The output column `step` columns (fewer than out_w) after `column`: a later tile-row's column from an earlier one's
+// without a division, which a kernel that classes every unit would otherwise run for each of them.
+constexpr uint32_t column_after(uint32_t column, uint32_t step, uint32_t out_w) {
+    const uint32_t next = column + step;
+    return next >= out_w ? next - out_w : next;
+}
+
+// Whether tile-row `row`, whose first position is at output column `column`, is 32 consecutive positions of one
+// output row.
+constexpr bool tile_row_in_output_row(uint32_t row, uint32_t column, uint32_t positions, uint32_t out_w) {
+    return row * TILE + TILE <= positions && column + TILE <= out_w;
+}
+
+constexpr bool tile_row_in_output_row(uint32_t row, uint32_t positions, uint32_t out_w) {
+    return tile_row_in_output_row(row, tile_row_column(row, out_w), positions, out_w);
+}
+
 // Whether the unit of `unit_tile_rows` tile-rows from `first_tile_row` on is gathered as spans: each of its tile-rows
 // (a tile-row past the output's last is the last one again) is 32 consecutive positions of one output row.
 constexpr bool unit_as_spans(
     uint32_t first_tile_row, uint32_t unit_tile_rows, uint32_t m_tiles, uint32_t positions, uint32_t out_w) {
     for (uint32_t i = 0; i < unit_tile_rows; ++i) {
         const uint32_t row = first_tile_row + i < m_tiles ? first_tile_row + i : m_tiles - 1;
-        const uint32_t p0 = row * TILE;
-        if (p0 + TILE > positions || p0 % out_w + TILE > out_w) {
+        if (!tile_row_in_output_row(row, positions, out_w)) {
             return false;
         }
     }

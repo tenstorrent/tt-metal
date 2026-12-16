@@ -503,6 +503,10 @@ void kernel_main() {
     constexpr uint32_t spans_positions = get_arg(args::out_positions);
     constexpr uint32_t spans_m_tiles = get_arg(args::m_tiles);
     constexpr uint32_t spans_threads = get_arg(args::compute_threads);
+    // Output columns from a tile-row to the next and from a unit to this NEO's next, and the last tile-row's.
+    constexpr uint32_t spans_row_step = conv2d_spans::TILE % spans_out_w;
+    constexpr uint32_t spans_unit_step = spans_threads * M_b * conv2d_spans::TILE % spans_out_w;
+    constexpr uint32_t spans_last_column = conv2d_spans::tile_row_column(spans_m_tiles - 1, spans_out_w);
 #else
     constexpr uint32_t span_tiles = 0;
 #endif
@@ -570,6 +574,9 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_SPANS
     const uint32_t round_start = get_arg(args::round_start);  // the cluster's first round: unit u is round u's from it
+    // The output column of this NEO's unit of the round: taken once, then stepped.
+    uint32_t unit_column =
+        conv2d_spans::tile_row_column((round_start * spans_threads + neo) * M_b, spans_out_w);
 #endif
     const uint32_t reps = tag_threads ? neo + 1 : 1;
     // The next K tile's walk (mb2::product_k): A and B in turn. The unpack and the math thread each count their own,
@@ -641,13 +648,28 @@ void kernel_main() {
 #endif
         const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
 #ifdef CONV2D_SPANS
-        // The unit's K tiles: the dense ones where the reader gathered it as spans, else the padded taps.
-        const bool unit_as_spans = conv2d_spans::unit_as_spans(
-            conv2d_spans::unit_first_tile_row(round_start + u, neo, spans_threads, M_b, spans_m_tiles),
-            M_b,
-            spans_m_tiles,
-            spans_positions,
-            spans_out_w);
+        // Which of the unit's tile-rows lie in one output row, by the rule the reader gathers them by. The unit's
+        // output column is stepped from the unit before (unit_column); a padded slot's unit and a tile-row past the
+        // last one are placed on their own.
+        const uint32_t unit_row0 =
+            conv2d_spans::unit_first_tile_row(round_start + u, neo, spans_threads, M_b, spans_m_tiles);
+        uint32_t row_column = unit_row0 == ((round_start + u) * spans_threads + neo) * M_b
+                                  ? unit_column
+                                  : conv2d_spans::tile_row_column(unit_row0, spans_out_w);
+        unit_column = conv2d_spans::column_after(unit_column, spans_unit_step, spans_out_w);
+        bool row_in_output_row[M_b];
+        for (uint32_t i = 0; i < M_b; ++i) {
+            const bool past = unit_row0 + i >= spans_m_tiles;
+            row_in_output_row[i] = conv2d_spans::tile_row_in_output_row(
+                past ? spans_m_tiles - 1 : unit_row0 + i,
+                past ? spans_last_column : row_column,
+                spans_positions,
+                spans_out_w);
+            row_column = conv2d_spans::column_after(row_column, spans_row_step, spans_out_w);
+        }
+        // The unit's K tiles: the dense ones where the reader gathered it as spans (every tile-row in one output
+        // row), else the padded taps.
+        const bool unit_as_spans = row_in_output_row[0] && row_in_output_row[1];
         const uint32_t k_first = unit_as_spans ? 0 : span_tiles;
         const uint32_t k_end = unit_as_spans ? span_tiles : K_t;
 #else
