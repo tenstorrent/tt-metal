@@ -1,0 +1,27 @@
+ttp lock: got yyz2-c21u08 (cpu-only) after 0.1 min
+host=bh-glx-803-c21u08 2026-12-16 14:58:26 PST unlink step
+use check: hits=0 procs=1036 cwd-readable=11; accounts of the rest (command lines read only): root=993 UNKNOWN=14 nobody=6 smarton=4 systemd-timesync=1 systemd-resolve=1 
+keep files naming it: 0
+written in the last 24 h (mtime or ctime): 0
+containers that mount it: 0
+broker (read-only): RUNNING|  (none)||QUEUED|  (none)||RECENT (last 15)|Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND|16 13:45:22 307    👤 smarton          180.3s 2084.4s completed      0  cd /mnt/raid/smarton/ttp-bench-gsplat/srv && (BF_HARD_S=600 BF_BOX=yyz|16 13:45:22 315    🔧 hold             150.3s       - ended          0  device RECOVERED, hold ended: ready for tenants|16 13:45:03 314    🔧 fabric-check      19.2s       - completed      0  /opt/tt-device-broker/fabric-check.sh|16 13:42:52 313    🔧 health-gate       33.5s       - completed      0  tt-smi -glx_reset|
+  outside link: model/vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+  outside link: model/scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+  outside link: model/audio_scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+  outside link: model/audio_vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+  outside link: model/tokenizer	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+  outside link: model/processor	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+  outside link: model/model_index.json	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+  outside link: weights	/mnt/raid/smarton/fasth3-c21u08/models/flash/fl2va_bf16
+  outside link: venv/bin/python	/usr/bin/python3.10
+unlinked=9
+== re-check
+folder: directory drwxrwxr-x smarton:smarton; realpath=/mnt/raid/smarton/fasth3-t1792; parents: /mnt/raid drwxr-xr-x root /mnt/raid/smarton drwxr-xr-x smarton 
+not owned by smarton: 0
+mount points at or under it: 0
+entries on another device: 0
+entries: 71565 symlinks: 63
+symlinks whose own target is outside (direct): 0
+symlinks that end outside when followed (full): 0
+targets untouched: /mnt/raid/smarton/fasth3-c21u08/models/flash/fl2va_bf16 /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae /usr/bin/python3.10 
+== end

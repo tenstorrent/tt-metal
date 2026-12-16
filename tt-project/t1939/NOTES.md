@@ -26,3 +26,6 @@ State at 13:34 PST 12-16: all checks pass, nothing removed yet. The ssh route to
 4. Leave `/mnt/raid/smarton/fasth3-c21u08/t1847` (job.env, tree-bd5ff4ccf50e): ledger entry 10826 of task 1895 is
    still open (ends 12-22 00:00 PST).
 5. `ttp note`, result.json, `tp-commit` of this folder.
+
+## Done 14:59 PST
+unlink 9 links, removed folder rm rc=0, free 216G. Ledger 10053, 10096 closed. t1847 left (entry 10826).

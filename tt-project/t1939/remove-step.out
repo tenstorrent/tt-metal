@@ -1,0 +1,9 @@
+host=bh-glx-803-c21u08 2026-12-16 14:58:41 PST remove step
+use check: hits=0 procs=1032 cwd-readable=12; accounts of the rest (command lines read only): root=989 UNKNOWN=14 nobody=6 smarton=4 systemd-timesync=1 systemd-resolve=1 
+before removal: not-owned=0 mounts=0 outside-direct=0 outside-full=0 other-device=0
+entries: 71565; apparent bytes: 9359929046; files with more than one name: 44298
+df before: 720944693248 223009689600 | /dev/nvme5n1    880G  672G  208G  77% /mnt/raid
+rm rc=0; folder now: ls: cannot access '/mnt/raid/smarton/fasth3-t1792': No such file or directory
+df after: 712533938176 231420444672 | /dev/nvme5n1    880G  664G  216G  76% /mnt/raid
+neighbours untouched: /mnt/raid/smarton/fasth3-c21u08/models/flash/fl2va_bf16 /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae /mnt/raid/smarton/fasth3-c21u08/t1847/job.env /mnt/raid/smarton/fasth3-c21u08/t1847/tree-bd5ff4ccf50e /usr/bin/python3.10 
+== end
