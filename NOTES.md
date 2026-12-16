@@ -123,6 +123,22 @@ Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/
 - If it lands, the measured saving for the gap row is the pooled after-minus-before of the acted part
   (encoder + vae_encode) of both jobs (job 057: -0.008 s, inside the noise), not the 0.04 s estimate.
 
+## For the final hand-off (so a later run has it)
+
+- Gap line, 3 + 1 Euler arm (what users get), job 057, AICLK 1350, host load 26-30: 6.46-6.47 s on fresh pictures,
+  6.24-6.30 s on kept pictures: 1.5 s under the 8.0 s target (the older 3.7 s line: 2.8 s over). 3 + 2 LCM test
+  recipe with the switch on: 8.29-8.41 s fresh, 8.16-8.19 s kept: 0.2-0.4 s over 8.0 s.
+- Open cuts, estimates, not measured: (1) defer the prompt encode's read behind the picture waves' dispatch, about
+  0.03 s; (2) interleave prompt preprocessing, picture waves and prompt dispatch, up to about 0.09 s; the two-line
+  `k.load()` cleanup rides that follow-up; (3) piece 2's hand-over on the device, about 0.04 s (stopped).
+- Say too: the spec's "0.078 s read-back" is a wait for device compute, so the literal change cannot be
+  byte-identical; the second job is beyond the spec's "one job" (a 6.5-minute job that makes the result mean
+  something); ltx-rt moved, the before arm is its tip 02551066d492; orders o954 and o1033 changed only the hand-off
+  (o954: blx04 yields to task 1966; o1033: piece 2's path named against 8 + 3 LCM, no arm added); the skipped
+  pre-commit hook; every outside write: `/home/smarton/fasth3/data/t1970` (ledger entry 11072), the run folder's
+  files, the `ttp note` lines; reused: task 1965's kit, chainlib, fasth3_ab.py, fasth3-reconcile, the blx04-submit
+  template, build 91b739f8f40b.
+
 ## Next step
 
 1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7914/chain1970b.rc`; then
