@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location(
     "rows1886", Path("/home/smarton/fasth3/tt-metal/tt-project/t1886/rows1886.py")
 )
@@ -67,7 +66,8 @@ def table(rows):
         return (None, None) if not d else (d["span"], d["whole"])
 
     out = [
-        "| clip | seed | voice sent | voice span / whole | twin span / whole | span minus twin | verdict | level dB | peak | clipped | noise floor dB | speech share |",
+        "| clip | seed | voice sent | voice span / whole | twin span / whole | span minus twin | verdict (keeps: span >= %.2f) | level dB | peak | clipped | noise floor dB | speech share |"
+        % r86.PASS,
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     verdicts = {}
@@ -79,12 +79,8 @@ def table(rows):
             tsp, twh = c(tag, f"{twin}-s{s}") if twin else (None, None)
             f = lambda v: "-" if v is None else "%.2f" % v  # noqa: E731
             diff = None if sp is None or tsp is None else sp - tsp
-            if twin:
-                v = (
-                    "keeps"
-                    if sp is not None and sp >= 0.50 and diff >= 0.20
-                    else ("partly" if sp is not None and sp >= 0.30 and diff >= 0.10 else "does not")
-                )
+            if twin:  # the keep rule is rows1886's pass line on the span cosine; the twin column is context
+                v = "keeps" if sp is not None and sp >= r86.PASS else "does not"
                 verdicts.setdefault(arm, []).append(v)
             else:
                 v = "control"
