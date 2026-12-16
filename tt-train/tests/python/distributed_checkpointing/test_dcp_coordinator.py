@@ -758,7 +758,9 @@ def test_a_group_makes_its_own_communicator_once(monkeypatch):
     # Another group of two has a communicator of its own, and neither is made again.
     other = _coordinator.current_group([0, 1]).transport
     assert other is not pair and (other.rank, other.size) == (1, 2)
-    assert _coordinator.current_group([0, 1]).transport is other and _coordinator.current_group([1, 2]).transport is pair
+    assert (
+        _coordinator.current_group([0, 1]).transport is other and _coordinator.current_group([1, 2]).transport is pair
+    )
     assert made == ["duplicate", pair_made, ([0, 1], "ttml.dcp")], "each group's communicator made once"
 
 
@@ -1212,7 +1214,9 @@ def test_a_group_of_the_saving_size_skips_the_size_check_and_its_exchange(tmp_pa
     write_index(path, dataclasses.replace(ckpt.index, world={"group_size": 4}))
     phases = []
     phase = Group.phase
-    monkeypatch.setattr(Group, "phase", lambda self, name, *args, **kw: phases.append(name) or phase(self, name, *args, **kw))
+    monkeypatch.setattr(
+        Group, "phase", lambda self, name, *args, **kw: phases.append(name) or phase(self, name, *args, **kw)
+    )
     _, errors = _run_ranks(4, body)
     assert errors == {} and "reading the index and the train state" in phases, (errors, phases)
     assert "checking the size of the saving group" not in phases
