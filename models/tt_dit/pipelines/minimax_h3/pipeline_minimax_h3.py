@@ -930,7 +930,7 @@ class _StepParts:
     def __init__(self, mesh_device):
         self.mode = int(os.environ.get("MINIMAX_H3_STEP_PARTS", "0") or 0)
         self.mesh_device = mesh_device
-        self.pre = {}
+        self.pre = {"enter_pc": round(time.perf_counter(), 4)}
         self.steps = []
         self.cur = None
         self.t = None
@@ -5380,6 +5380,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         held = state.holds(shape_key)
         host = None if held else state.kept_tables(shape_key)
         rebuild = not held and host is None
+        parts.pre["m_head_s"] = round(time.time() - t_preamble, 4)
         t_rope = time.time()
         if rebuild:
             state.shape_key = state.host_tables = None
@@ -5390,6 +5391,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             state.rope_sin.update(ttnn.to_device(host["rope_sin"], self.mesh_device), traced=traced)
         t_rope = time.time() - t_rope
 
+        parts.pre["m_rope_end_s"] = round(time.time() - t_preamble, 4)
         prompt_device = ttnn.reshape(prompt_embeds, (1, 1, prompt_embeds.shape[1], prompt_embeds.shape[2]))
 
         cond_video.update(
@@ -5412,6 +5414,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 device=self.mesh_device,
             )
 
+        parts.pre["m_cond_end_s"] = round(time.time() - t_preamble, 4)
         # The refiner / projection pass runs its collectives outside the step loop's transient scope below;
         # on untraced non-persistent presets its cap-sized all-gather pairs would stay cached for the life of
         # the process and starve the VAE decoder. Free them here; traced presets keep what a capture replays.
@@ -5438,6 +5441,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 raise
             ttnn.synchronize_device(self.mesh_device)
         parts.pre["static_s"] = round(time.time() - t_static, 4)
+        parts.pre["m_static_end_s"] = round(time.time() - t_preamble, 4)
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
         # the heap through the whole denoise and decode, where the DiT's pairs and activations need to fit.
@@ -5481,6 +5485,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "adaln_tile_map": state.adaln_tile_map.value,
                 "adaln_expanded_indices": state.adaln_expanded.value,
             }
+        parts.pre["m_tables_end_s"] = round(time.time() - t_preamble, 4)
         index_tensors = (self._tt_logical_n, self._tt_video_out_idx, self._tt_audio_out_idx)
         if self._index_shape_key != shape_key or not all(tensor.keeps_value for tensor in index_tensors):
             self._index_shape_key = None
@@ -5496,6 +5501,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
             self._index_shape_key = shape_key
 
+        parts.pre["m_index_end_s"] = round(time.time() - t_preamble, 4)
         self._tt_video.update(
             self._pad_host_rows(video_rows[num_cond:], caps.video_rows).reshape(1, 1, caps.video_rows, -1),
             traced=traced,
