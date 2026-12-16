@@ -439,3 +439,31 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
   kit, one short blx04 job, message id 5468); voice forms after the voice-bug fix (o954); policy.py:261-272 lists the
   start-picture 4 + 3 LCM 10 s cell as text-only while serving sends PROMPT_KEYFRAMES=1; `continue:` for cells and
   on-first blocks left.
+
+## State 10:40 PST 12-16 (run 7999)
+
+- fl5 nine-seed rule (the coordinator's update of 09:47 PST, copied here before the clips of seeds 45-50 exist; never
+  rewritten): fl5 passes its background line when over seeds 42-50 the median background ratio on / off is at most
+  1.25 AND room lamps or other lights that light up and fade show in at most one more clip of the on arm than of the
+  off arm (count them per arm in the look, all 18 clips). Otherwise a miss: fl5 stays off and goes to the owner's
+  agent as a proposal with playable side-by-side pairs (off left, on right, labelled, about 1280 px wide) and a
+  per-seed table. 'VERDICT fl5: both orders, <s>' only on a pass.
+- Kit: drive1971.py cells take `seeds=` (default 42-44); job j13 = cell fl5n (fl5 on seeds 45-50, off then on,
+  exported; pictures shift 14-19, the scheme of 42-44); run1971.sh accepts j13. Commit ddf1fb37c2f4, deployed to
+  data/t1971/job/. Chain `t1971-c5` (run 7999: `chain1971.sh c5 j13:2:1215`) and reader `t1971-after-j13`
+  (`after-rest.sh <runs/7999/t1971-c5.rc> j13`: read/fl5n/, sheets lcm-device-step-cells/fl5n/) run detached.
+- Chain t1971-c4 (run 7971): j5 = job 105, j9 = 109, j8 = 118, j4 = 120, j10 = 122 all exit 0; j11 = job 126 submitted
+  10:31 PST; j12 after it. Reader t1971-after-rest3 (run 7971) reads them in turn.
+- Forwards (job 118, read/w62a, read/w42a, read/secs-j8.txt): note 'ROWS web default forwards' posted 10:34 PST
+  (data/t1971/note-fw.txt). 6 + 2 10.895 s, 4 + 2 9.634 s against 8 + 3 14.416 s; both MISS (detail and hair band on
+  every seed at frames 0 / 8 / 24, last frame -0.9 / -1.0 dB, luma f0, look: softer at 2x on every seed); background
+  ratio inside the band. o1045: progress and my receipt recorded 10:36 PST. o1030 is received.
+- j9 (job 109, on first, seconds only; read/secs-j9.txt): fl5r 6.916 -> 7.758 (0.842 s), st5r 6.283 -> 7.026
+  (0.743 s), tx5r 6.054 -> 6.924 (0.870 s), fl5p4r 5.563 -> 6.077 (0.514 s), st5p4r 5.329 -> 5.833 (0.504 s).
+  Off first (job 076): fl5 0.86-0.90, st5 0.81-0.82, tx5 0.78-0.84 s. VERDICT st5 and tx5 lines are due (the
+  coordinator's go-ahead for their single-seed misses); fl5's waits for the nine-seed rule.
+- j5 (job 105, off then on): fl10p4 11.520 -> 10.981 (0.539 s), st10p4 11.132 -> 10.567 (0.565 s), tx10p4 10.394 ->
+  9.932 (0.462 s); fl10p4 judge: misses flick1923 still quarter s43 (+0.011, bar 0.004), hair share f120 s44 (-0.011).
+- Next: VERDICT st5 / tx5 with 'ROWS lcm cells' for job 109; 'ROWS lcm cells CPU rescore' (runs/7971
+  t1971-score-near-cpu, score/cpun-*.log); rows for j5, j4, j10, then j11, j12, j13; 'ROWS lcm cell fl5 nine seeds'
+  with the lamp count of all 18 clips; the table a cell; result.json.
