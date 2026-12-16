@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "cmath_common.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "llk_defs.h"
 #include "sfpi.h"
@@ -18,10 +19,7 @@ namespace ckernel::sfpu {
 // Replay-buffer slots for the register-only compute bodies of the quant /
 // requant / dequant kernels. The body is recorded once by each op's
 // {quant,requant,dequant}_init and then replayed by every invocation of the
-// matching calculate_{quant,requant,dequant}_int32 kernel. Distinct slots between
-// kernels are required so a single compute kernel can mix all three ops without each
-// init clobbering the others' recordings. Each init must still run before its op
-// since the LREG constants are shared.
+// matching calculate_{quant,requant,dequant}_int32 kernel.
 //
 // Each body processes TWO dst rows per replay: row 0 lives in LREG0 (A) / LREG1 (B),
 // row 1 in LREG6 (A) / LREG7 (B); the constants (LREG2/3/5, LREG12-14) are shared.
@@ -33,10 +31,13 @@ namespace ckernel::sfpu {
 // sequence and operand order are unchanged.
 //
 // The int32 2's complement -> sign-magnitude fixup (apply_sign_magnitude_conversion,
-// SFPCAST + SFPSETSGN) runs inline ahead of the replay so the three bodies fit the
-// 32-entry replay buffer (10 + 14 + 6 = 30).
-// The recordings occupy slots [0, 30); slots from 16 up overlap the range matmul / transpose_dest record
-// into, so a kernel that records those after a requant/dequant init must re-run that init.
+// SFPCAST + SFPSETSGN) runs inline ahead of the replay, which keeps the bodies short.
+//
+// All three ops record at slot 0. The ops share LREG2 (and LREG5/LREG12/LREG13) with different
+// meanings, so a compute kernel that mixes them must run each op's init before switching to it,
+// and that init re-records the body. Sharing the slot keeps every body inside the SFPU half of the
+// replay buffer ([0, ckernel::math::replay_buf_offset)); math-thread FPU LLKs (matmul, reduce,
+// transpose_dest) record from ckernel::math::replay_buf_offset.
 //
 // Body content (see the inits for the exact emission order; r0/r1 = row 0/1).
 // <clamp + convert> is SFPSWAP (max lo) r0/r1, SFPSWAP (min hi) r0/r1, SFPIADD r0/r1 (see RNE_MAGIC_FP32).
@@ -48,17 +49,17 @@ namespace ckernel::sfpu {
 constexpr std::uint32_t QUANT_REPLAY_SLOT = 0;
 constexpr std::uint32_t QUANT_REPLAY_LEN = 8;
 constexpr std::uint32_t QUANT_REPLAY_LEN_INT8_OUT = 10;
-constexpr std::uint32_t QUANT_REPLAY_LEN_MAX = QUANT_REPLAY_LEN_INT8_OUT;
 
-constexpr std::uint32_t REQUANT_REPLAY_SLOT = QUANT_REPLAY_SLOT + QUANT_REPLAY_LEN_MAX;
+constexpr std::uint32_t REQUANT_REPLAY_SLOT = 0;
 constexpr std::uint32_t REQUANT_REPLAY_LEN = 12;
 constexpr std::uint32_t REQUANT_REPLAY_LEN_INT8_OUT = 14;
-constexpr std::uint32_t REQUANT_REPLAY_LEN_MAX = REQUANT_REPLAY_LEN_INT8_OUT;
 
-constexpr std::uint32_t DEQUANT_REPLAY_SLOT = REQUANT_REPLAY_SLOT + REQUANT_REPLAY_LEN_MAX;
+constexpr std::uint32_t DEQUANT_REPLAY_SLOT = 0;
 constexpr std::uint32_t DEQUANT_REPLAY_LEN = 6;
 
-static_assert(DEQUANT_REPLAY_SLOT + DEQUANT_REPLAY_LEN <= 32, "quant replay bodies exceed the 32-entry replay buffer");
+static_assert(
+    REQUANT_REPLAY_LEN_INT8_OUT <= ckernel::math::replay_buf_offset,
+    "quant replay bodies must stay in the SFPU half of the replay buffer");
 
 // Row-pair register plan (see the replay-body comment above).
 constexpr std::uint32_t QUANT_ROW0_A = p_sfpu::LREG0;
@@ -344,8 +345,10 @@ inline void calculate_quant_int32(
     //
     // Tile layout in Dest: each tile occupies 64 dest-address units (4 faces
     // x 16 addr/face). Each SFPLOAD/SFPSTORE moves 4 dest rows x 8 SFPU lanes,
-    // so advancing dst_reg by +2 between iterations walks one face's eight
-    // 4-row x 8-col blocks (= one full call site, ITERATIONS == 8).
+    // so advancing dst_reg by +2 per row walks one face's eight 4-row x 8-col
+    // blocks (= one full call site, ITERATIONS == 8). Rows are processed in pairs
+    // (ITERATIONS / 2 pair iterations, +4 each), and the second row of a pair lives
+    // in LREG6 / LREG7.
     //
     // The replay-buffer body at QUANT_REPLAY_SLOT is programmed by
     // quant_init<APPROXIMATION_MODE,
@@ -445,9 +448,10 @@ inline void calculate_requant_int32_int8_pack(
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_dequant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    // Operand A[LREG0] is input to dequant (int32, sign-magnitude or 2's complement bits;
+    // Operand A[LREG0, row 1: LREG6] is input to dequant (int32, sign-magnitude or 2's complement bits;
     // or, when INT8_INPUT, a UInt8-unpacked int8 byte in [0, 255]).
-    // Operand B[LREG1] is scaling factor (fp32).
+    // Operand B[LREG1, row 1: LREG7] is scaling factor (fp32).
+    // Rows are processed in pairs, so ITERATIONS must be even.
     // LREG2 holds the (negated) zero-point constant loaded by dequant_init;
     // i.e. the formula computed is (A + LREG2) * B, which is (A - zero_point) * B
     // when the caller passes -zero_point through the init.
