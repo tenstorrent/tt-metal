@@ -240,3 +240,36 @@ NEXT (in order):
 3. After the cond files are on blx04: remove the 48 G text encoder on c31u02 (both links), ROWS note with free space.
 4. Remove task 1936's 39 G leaf on c21u08 under the rule of message id 5106, close ledger 10859, ROWS note (by 21:30 PST).
 5. Line to tt-buddy on thread 3970f5017938a2c3 before 21:00 PST. o948 progress before the hand-off.
+
+## State 18:16 PST 12-15 (run 7728, after its 8th compaction: hand-off `waiting`)
+Done since 18:06 PST:
+- Task 1936's 39 G leaf `comfy_pruned_v1t_40222982712_resident_adaln` on yyz2-c21u08 removed at 18:10 PST under the
+  rule of message id 5106 (533 files, all smarton's, 0 symlinks, 0 mount points, no process with it open; that folder
+  alone). /mnt/raid free 181 G -> 220 G. Ledger 10859 closed with the listing; ROWS note of 18:11 PST sent.
+  Ledger 10881 (new): task 1936's remaining job folder `/mnt/raid/smarton/fasth3-c21u08/t1936` (12 G), goes with mine
+  at the end (follow-up 23027), with 10854 (`/mnt/raid/smarton/fasth3-t1936`, holds the low-step file the recipe reads).
+- Watcher `t1940-rec` (watchrec1940.sh, run 7728's detached job, log `tt-project/state/runs/7728/t1940-rec.log`) runs
+  since 18:10 PST: pulls the cond files from yyz2-c31u02, removes the 48 G text encoder there once both conditionings
+  are home (`rec/TE-REMOVED` holds the free space: goes in a ROWS note, must be over 150 G), pushes them to
+  yyz2-c21u08, starts `rec tiny` (cores 36-39) and `rec s42` (cores 4-31, 28 threads) there and restarts them
+  (tiny 2 starts, s42 8, cond 3 more), pulls the per-forward saves to `/home/smarton/fasth3/data/t1940/rec/<name>/`.
+  It ends by itself when `rec/s42/done-latents.json` is home; an empty `rec/watchrec.stop` ends it earlier.
+- cond-r1 on yyz2-c31u02 (s42 with the device's noise, then tiny) started 18:02:34 PST; at 18:11 PST the text encoder
+  was loaded and no cond file was written yet. ref1940.py has not yet run past that point anywhere: the tiny try-out
+  is its first proof of forwards, upscale and pass 2.
+- Line to tt-buddy sent as reply on thread 3970f5017938a2c3 at 18:14 PST (note c51a54d621a00df1): no hold needed.
+- o948 progress sent 18:15 PST (next by 20:15 PST).
+Times told to the chat: decode row of the device latents (full clip) about 21:00 PST (with watcher `t1940-watch`),
+small-pass row 23:00 PST, end-pose row 05:30 PST 12-16, full clip 07:30 PST. A slip goes in a ROWS note before it passes.
+Next run:
+1. `tail -n 20 tt-project/state/runs/7728/t1940-rec.log`; `cat /home/smarton/fasth3/data/t1940/rec/TE-REMOVED` -> ROWS
+   note with yyz2-c31u02's free space. If the watcher is dead (its run's detach ended), start it again:
+   `ttp detach t1940-rec --step none --idle-ok "waits on CPU runs on Beanfield boxes" -- bash tt-project/t1940/watchrec1940.sh`.
+2. If cond or tiny failed: read `rec/detach-<box>/*.log`, fix ref1940.py, `stage1940r.sh <box>` for both boxes
+   (the watcher restarts within its limits; remove `STARTS-tiny` / `CSTARTS` lines only for a fixed cause).
+3. Full-decode row of the device latents (`c31/PULLED`, clip em4_refvae_s42_cpu.mp4), and the 15 % slow-down note
+   against tt-buddy's checks if the rate fell (tail decode: 2,092.9 s for 22 latent frames at load 33).
+4. After forward 1 of s42: PCC of `rec/s42/p1-fwd-0.npy` against job c's `step-01-before1-video.npy` (layout in the
+   block of 17:42 PST); same for forwards 2 and 3 (`08-...a.0`), then `09` (upscale) and `16` (final).
+5. Decode of the reference latents on yyz2-c31u02 (tail first), rows, em4 clips and README, o948 receipt, clean-up.
+Box-hours: send.sh and the chain each booked jobs a1, b1 and c1: task 1940's device seconds on yyz2-c21u08 count twice.
