@@ -64,3 +64,16 @@ on the new head.
   (b) 4f60c90b109a diff read, its test runs, fails with an entry removed; checks records for both (run 8141 names
   a24e689d67af); (c) device proof on the lane, one job per cell (new lengths compile), three key arms each;
   (d) tip re-read, result.json. Leaning: pass with findings if the device proof passes.
+
+## State at 15:47 PST (8th compaction; hand-off `waiting` on the lane job)
+- Tip re-read 15:38 PST: three commits after the serve line, tip 4f60c90b109a0825bbdf2ab5224979ab7bc3fd1d. Checks: recorded pass on that head (state/runs/8141/checks.json).
+- CPU review done for all three. New since the last section:
+  - a24e689d67af mutation: st6 entry removed -> policy test fails (pass). Entry widened 6 -> None -> test still passes: a test gap (no negative case with ("first",), (8, 8, 3) at 5 s or 10 s). Not blocking; follow-up.
+  - 4f60c90b109a: policy.py changes are comments only; the new test: 4 passed; with `(4, 4, 3, "lcm")` removed from REFINE_SOUND_ON 1 failed, 3 passed. Pass.
+  - Scratch: /tmp/t2017-mut.GRvK1U (remove before the final hand-off).
+- Device proof (coordinator update 15:32 PST: on the ErosMax lane of yyz2-c21u08, not blx04):
+  - Staged `/mnt/raid/smarton/fasth3-c21u08/tree-4f60c90b109a` (hard links against tree-b8e76868a126; free 209518 -> 209508 MiB), `t2017/job/{lane2017.sh,drive2017.py,fasth3_ab.py}`, `t2017/job.env`. Collect check on the box: 1 test collected.
+  - Chain `t2017-lane` detached 15:45 PST (`tt-project/t2017/lanechain2017.sh`, run from /home/smarton/fasth3/data/t2017/job): tags q1, q2, q3 through send.sh; first broker job 328 (q1). Job r2 of drive2017.py: cells fl10p4 and st6, seed 42, key unset / =1 / =0, no clips written on the box (T2017_EXPORT=0; rows carry sha and audio_sha).
+  - Read: `/home/smarton/fasth3/data/t2017/lane.state` (chain steps), `chain-q*.log`, `broker/q*.rec` (first line `RC <code> SECONDS <s>`), rows in `out/lane-r2/rows.jsonl`, `judge-lane.txt` (last line `VERDICT pass|fail`; pass = off and on clips of both cells say "stepped on the device", zero clips say "sampler: lcm" without it, no failed row).
+- Next step (wake): `tail -n 6 /home/smarton/fasth3/data/t2017/lane.state; cat /home/smarton/fasth3/data/t2017/judge-lane.txt`. Chain rc 0 + VERDICT pass: re-read the tip (`git fetch -q origin ltx-rt; git log --format='%h %s' c24324150f4f..origin/ltx-rt`), take in new commits by a CPU read, fill `tt-project/t2017/verdict-draft.md` into result.json `message`, status done. Chain rc 7 or 75: launch the same chain again (done-<cell> files resume). rc 6: quote the job's last 20 log lines and first error line; verdict fail unless the cause is the box.
+- Clean-up at the end: remove /tmp/t2017-mut.GRvK1U; on the box `rm -rf /mnt/raid/smarton/fasth3-c21u08/t2017/out` (rows only) and close the ledger entry; `tp-commit --check`.
