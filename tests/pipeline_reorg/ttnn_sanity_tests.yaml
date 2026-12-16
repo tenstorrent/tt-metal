@@ -495,24 +495,24 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 # The tier-1 single-device cases are sized for the full Quasar grid, so these entries run all of them on it, without
-# the two-node grid override or -m emulator. pytest-split divides them by test count in file order, which keeps each
-# op's cases (and their kernel compiles) in one group; the heavier files fall mostly in group 1.
+# the two-node grid override or -m emulator. The tier1_compile_group_1 marker (tier1_ops/single_device/conftest.py)
+# splits them so that the two jobs compile as few of the same kernels as possible.
 - name: "ttnn quasar tier1 single-device ops group 1"
   cmd: >-
-    pytest --timeout 600 -v -n 0 --splits 2 --group 1 models/experimental/ops/quasar/tests/tier1_ops/single_device/
+    pytest --timeout 600 -v -n 0 -m tier1_compile_group_1 models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
-      timeout: 26
+      timeout: 22
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn quasar tier1 single-device ops group 2"
   cmd: >-
-    pytest --timeout 600 -v -n 0 --splits 2 --group 2 models/experimental/ops/quasar/tests/tier1_ops/single_device/
+    pytest --timeout 600 -v -n 0 -m "not tier1_compile_group_1" models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
-      timeout: 18
+      timeout: 24
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
