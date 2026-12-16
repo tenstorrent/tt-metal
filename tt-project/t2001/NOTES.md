@@ -31,3 +31,27 @@ State at 12:50 PST 12-16 (run 8054).
    and spectrogram, same scales), the Console request.
 3. Deliver to `/home/smarton/relayer-momo/mallow/` (ledger #11198): mp4, wav, png, ROWS.txt, INDEX.txt;
    notes `ROWS mallow a/b`, `ROWS mallow all`; `ttp obligation progress/receipt o1078`.
+
+## State 13:02 PST 12-16 (run 8054, after the 6th compaction)
+- Chain `t2001-chain` (job/chain2001.sh, pid 333405; rc file state/runs/8054/t2001-chain.rc) started about 12:43 PST.
+  J1 = blx04 broker job 180, exit 0 at 12:49 PST: out/v1t/{clip,audio,done}-{fixed,bad}-s42 and out/q7a/...-q4-s42
+  are there. J2 (lx4, hf8) and J3 (full50) are refused on blx04 since 12:50 PST: sulphur's jobs 181-183 hold and
+  wait in its queue (25 min each). The c21u08 lane is READY and has build-91b739f8f40b, the adapters, base and
+  Flash (DONE-* markers): J2, J3 and the Flash job go there through its broker (broker-box kit); the blx04 chain is
+  stopped by its pid once those are submitted.
+- Flash arm (order o1079, user msg 6766): arm `fl6` (num_inference_steps=7 = 6 Euler forwards, one pass, full size,
+  only MINIMAX_H3_PROMPT_KEYFRAMES=1; serving's mode h3-hyperflow-flash at the web's default quality "high") and
+  model `fl` (T2001_KIND=flash, T2001_FLASH=/home/sulphur/models/hyperflow-flash) are in drive2001.py and
+  run2001.sh; cache entry linked from t1444's copy. Serving's post steps (hqdn3d, sound to -18 dB, frame 0 pin) are
+  not applied to my clips: say so in the INDEX.
+- Console arm: one POST to https://console.tenstorrent.com/v1/video/jobs (model
+  tenstorrent/minimax-h3-fl2va-lightx2v, prompt, duration 10, seed 42, image + last_image as JPEG data URLs), poll
+  GET /v1/video/jobs/<id>, fetch video_url without the key; run as
+  `ttp secret env tt-cloud -- python_env/bin/python tt-project/t2001/console2001.py <out.mp4>`. Not yet written.
+- Reader: sed 1981->2001 copies of tt-project/t1981/read1981.py and stage-read1981.sh with my line ("here is
+  something i've never admitted on stream i can't function without strawberry milk") and a 300-3400 Hz band; runs
+  on yyz2-c31u02 at nice 19. Pictures: pic2001.py (waveform + spectrogram of L, R, mid, side, same scales), under
+  fasth3-cpu. Not yet written.
+- Next: deliver arms fixed/bad/q4 to /home/smarton/relayer-momo/mallow/ (clips, wavs, pictures, ROWS.txt,
+  INDEX.txt), note "ROWS mallow a/b ..."; then Console, the c21u08 arms, "ROWS mallow all", the receipt for
+  obligation o1078, result.json. Order o1080 (step times, sparse attention) is not this task's.

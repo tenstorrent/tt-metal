@@ -9,6 +9,7 @@ START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; shift 2
 Q=/home/smarton/fasth3/data/t2001; B=/home/smarton/fasth3/data/builds/91b739f8f40b
 UPS=/home/sulphur/models/v1/upscaler.safetensors; V1T=/home/sulphur/models/v1/v1t.safetensors; Q7A=/home/sulphur/models/q7/q7a.safetensors
 AD=/home/smarton/models/lightx2v-h3-turbo; LX=$AD/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors; HF=$AD/minimax_h3_hyperflow_8step_v1.0.safetensors
+FL=/home/sulphur/models/hyperflow-flash  # serving's copy, read only (MINIMAX_H3_FLASH_PATH as served)
 MP=/home/smarton/models/minimax-h3; PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -k 10"
 DRV=$Q/job/drive2001.py; C=$Q/dit_cache
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "t2001: budget outside 150..570"; exit 2; }
@@ -25,6 +26,7 @@ for st in "$@"; do
     q7a) need=$Q7A ;;
     lx) need=$LX ;;
     hf) need=$HF ;;
+    fl) need=$FL/fl2va_bf16/config.json ;;
     *) echo "t2001: unknown model in $st"; exit 2 ;;
   esac
   w=$Q/trees/$(tree $m)
@@ -52,7 +54,7 @@ for st in "$@"; do
   left=$((JDL - $(date +%s)))
   if [ $STOP = 1 ] || [ $left -lt 120 ]; then echo "t2001: $st: not started, $left s left"; touch $O/stopped; [ $RC = 6 ] || RC=7; continue; fi
   unset H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT MINIMAX_H3_LOWRES_UPSCALER MINIMAX_H3_LOWRES_STEPS $MM
-  unset MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT T2001_ADAPTER
+  unset MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT T2001_ADAPTER T2001_FLASH
   export T2001_KIND=plain
   case $M in
     base) : ;;  # base H3 weights, the tree's full-checkpoint defaults (HiFi2), as serving builds 'h3'
@@ -61,6 +63,7 @@ for st in "$@"; do
     q7a) export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=$Q7A MINIMAX_H3_LOWRES_STEPS=0 ;;
     lx) export T2001_KIND=turbo T2001_ADAPTER=$LX MINIMAX_H3_LORA_STRENGTH=1.0 MINIMAX_H3_VIDEO_SHIFT=6.0 MINIMAX_H3_LOWRES_STEPS=0 ;;
     hf) export T2001_KIND=turbo T2001_ADAPTER=$HF MINIMAX_H3_LORA_STRENGTH=1.0 MINIMAX_H3_VIDEO_SHIFT=12.0 MINIMAX_H3_AUDIO_SHIFT=3.0 MINIMAX_H3_LOWRES_STEPS=0 ;;
+    fl) export T2001_KIND=flash T2001_FLASH=$FL ;;  # HyperFlow Flash's own weights, no adapter, no shift keys
   esac
   export PYTHONPATH=$W:$B/ttnn:$B/tools T2001_ROOT=$O T2001_DEADLINE=$JDL T2001_ARMS=$ARMS T2001_SEEDS=$SEEDS
   PYT="$PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t2001"

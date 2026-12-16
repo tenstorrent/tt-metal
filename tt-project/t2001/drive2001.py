@@ -4,8 +4,10 @@ One process = one model load. Each clip's raw vocoder output is saved as audio-<
 No timing row is reported from this driver: clip seconds are kept to plan the job's time and as a plain fact for the
 INDEX. Env: T2001_ROOT (out dir), T2001_IN (prompt.txt, first.png, last.png), T2001_ARMS, T2001_SEEDS,
 T2001_DEADLINE, T2001_KIND (plain: the H3 pipeline, weights by H3_TRANSFORMER_*; turbo: the base weights with the
-step adapter T2001_ADAPTER folded in, as LightX2V and HyperFlow are served).
+step adapter T2001_ADAPTER folded in, as LightX2V and HyperFlow are served; flash: the HyperFlow Flash weights in
+T2001_FLASH).
 """
+
 import json
 import os
 import signal
@@ -31,6 +33,7 @@ SEEDS = [int(s) for s in os.environ.get("T2001_SEEDS", "42").split(",")]
 ARMS_ON = os.environ["T2001_ARMS"].split(",")
 KIND = os.environ.get("T2001_KIND", "plain")
 ADAPTER = os.environ.get("T2001_ADAPTER")
+FLASH = os.environ.get("T2001_FLASH")
 FRAMES, H, W = 243, 768, 1344
 K = "MINIMAX_H3_"
 FAST = {  # ErosMax quality "fast" as served: 3 forwards at 2/3 size, learned upscaler, 1 full-size refine, Euler
@@ -57,6 +60,9 @@ ARMS = {
     "lx4": (5, ONE, 120),
     # HyperFlow: the adapter's own grid, 8 forwards
     "hf8": (None, ONE, 140),
+    # HyperFlow Flash as served (mode h3-hyperflow-flash, the web's default quality "high"): 6 Euler forwards, one
+    # pass at full size; serving sends only the keyframe key for it
+    "fl6": (7, {K + "PROMPT_KEYFRAMES": "1"}, 130),
 }
 ARM_KEYS = sorted({k for _, env, _ in ARMS.values() for k in env})
 
@@ -137,9 +143,12 @@ def _build(mesh_device):
         from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 
         assert ADAPTER and Path(ADAPTER).is_file(), ADAPTER
-        return pt.MiniMaxH3TurboPipeline.create_pipeline(
-            **common, dit_fsdp=False, lora_path=ADAPTER, lora_strength=1.0
-        )
+        return pt.MiniMaxH3TurboPipeline.create_pipeline(**common, dit_fsdp=False, lora_path=ADAPTER, lora_strength=1.0)
+    if KIND == "flash":
+        from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
+
+        assert FLASH and Path(FLASH, "fl2va_bf16", "config.json").is_file(), FLASH
+        return pf.MiniMaxH3FlashPipeline.create_pipeline(**common, flash_path=FLASH)
     assert KIND == "plain", KIND
     return pme.MiniMaxH3Pipeline.create_pipeline(**common)
 
@@ -163,6 +172,7 @@ def _run(mesh_device):
             "arms": ARMS_ON,
             "pipeline": KIND,
             "adapter": ADAPTER if KIND == "turbo" else None,
+            "flash": FLASH if KIND == "flash" else None,
             "plan_load_s": round(time.perf_counter() - t0, 1),
             "file": os.environ.get("H3_TRANSFORMER_FILE"),
             "layout": os.environ.get("H3_TRANSFORMER_LAYOUT"),
@@ -183,7 +193,9 @@ def _run(mesh_device):
     (ROOT / "done").touch()
 
 
-_MESHES = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")]
+_MESHES = [
+    pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
+]
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
