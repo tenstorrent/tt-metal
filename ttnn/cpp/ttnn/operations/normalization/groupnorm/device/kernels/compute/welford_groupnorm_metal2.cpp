@@ -595,7 +595,7 @@ void kernel_main() {
                         }
                         tile_regs_commit();
                         const bool row_done = last_ch >= ((nt + 1) * tile_width) - 1;
-                        DataflowBuffer& dfb_pack = row_done ? dfb_row_stats : dfb_x;
+                        auto& dfb_pack = row_done ? dfb_row_stats : dfb_x;
                         dfb_pack.reserve_back(1);
                         tile_regs_wait();
                         pack_tile(dst0, row_done ? dfb_row_stats_id : dfb_x_id);

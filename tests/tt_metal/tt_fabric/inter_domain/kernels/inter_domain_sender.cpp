@@ -7,10 +7,11 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
-// To each destination in turn over one connection, its own data, by the route to the cable's exit chip:
+// To each destination in turn over one connection, its own data, by the route to the target chip:
 //   0: the cable's own connection, on the exit chip
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
+//   3: a unicast inside one domain, with the final destination as the target and no cable override
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);

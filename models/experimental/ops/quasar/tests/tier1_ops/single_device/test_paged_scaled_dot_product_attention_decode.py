@@ -638,14 +638,14 @@ CASES = [
             },
             {
                 "k": "t",
-                "shape": [4, 1, 32, 512],
+                "shape": [2, 1, 64, 512],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {
                 "k": "t",
-                "shape": [4, 1, 32, 512],
+                "shape": [2, 1, 64, 512],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -661,7 +661,7 @@ CASES = [
             },
             "page_table_tensor": {
                 "k": "t",
-                "shape": [1, 4],
+                "shape": [1, 2],
                 "dtype": "INT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -749,14 +749,14 @@ CASES = [
             },
             {
                 "k": "t",
-                "shape": [4, 1, 32, 256],
+                "shape": [2, 1, 64, 256],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {
                 "k": "t",
-                "shape": [4, 1, 32, 256],
+                "shape": [2, 1, 64, 256],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -772,7 +772,7 @@ CASES = [
             },
             "page_table_tensor": {
                 "k": "t",
-                "shape": [1, 4],
+                "shape": [1, 2],
                 "dtype": "INT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -784,7 +784,7 @@ CASES = [
                 "k": "cfg",
                 "kind": "SDPAProgramConfig",
                 "fields": {
-                    "compute_with_storage_grid_size": [2, 2],
+                    "compute_with_storage_grid_size": [2, 1],
                     "q_chunk_size": 32,
                     "k_chunk_size": 64,
                     "exp_approx_mode": False,
@@ -795,7 +795,7 @@ CASES = [
             "paged_cache_geometry": {
                 "k": "cfg",
                 "kind": "PagedCacheGeometryOverride",
-                "fields": {"block_size": 64, "num_kv_heads": 2},
+                "fields": {"block_size": 64, "num_kv_heads": 1},
             },
         },
         "outs": [
