@@ -57,6 +57,10 @@ inline constexpr i64 kBandStageInflight = 8192;
 inline constexpr i64 kBandStageBatchMin = 8;
 inline constexpr i64 kBandStageBatchMax = 256;
 inline constexpr i64 kBandReadBytes = 4096;
+// TAPS with spans: the rounds of cb_band in a step. A gather thread stages a step's rows of its own and waits for them
+// before the next step, and the writer hart pushes a step once every thread's rows have landed: few rounds, so that a
+// NEO's first units find their rows while the rest of the band is on its way.
+inline constexpr i64 kBandPushRounds = 2;
 inline constexpr i64 kBandChunkMinStagedBytes = 2560 * 1024;
 inline constexpr i64 kGatherInflight = 8192;
 inline constexpr i64 kGatherInflightMin = 8;
@@ -115,8 +119,9 @@ struct Geometry {
     // multiplied with the window's dense K tiles; any other unit is gathered as TAPS gathers it, with the padded taps.
     // The prepared weight holds both: the dense K tiles (span_tiles), then the padded taps.
     bool spans_regime = false;
-    // TAPS with spans: the sticks from one input row to the next in the cluster's band (0 without spans): the input
-    // row, up to whole L1 rows of 32 values, the unit in which the fused unit's unpack addresses a tile.
+    // TAPS with spans: the sticks from one row to the next in the cluster's band (0 without spans): the input row, up
+    // to whole L1 rows of 32 values, the unit in which the fused unit's unpack addresses a tile, and to a round of
+    // the band (a row of each thread) of whole tiles, the unit in which the ring is pushed and waited for.
     i64 band_row_sticks() const;
 
     bool banded() const;
@@ -261,6 +266,9 @@ struct Plan {
     i64 band_rows_entries() const;
     i64 band_tiles_entries() const;
     i64 band_stage_batch() const;
+    // TAPS with spans: cb_band is laid out by thread (conv2d_taps_spans.hpp): the rounds of the ring, the most input
+    // rows that a thread's run reads in any M group.
+    i64 band_rounds() const;
     i64 band_bytes() const;
     i64 band_staged_bytes() const;
     bool band_chunked() const;

@@ -390,8 +390,8 @@ std::uint32_t spans_u32(i64 value) {
 
 // Whether a TAPS form of the call can take units as spans (conv2d_taps_spans.hpp): a window row is whole K tiles,
 // consecutive positions of an output row read consecutive sticks that lie back to back in the source, no window reads
-// the padding, and some unit lies in one output row. A span is unpacked where it lies in the cluster's band, which the
-// writer hart stages from a height-sharded input, and the unpack addresses whole L1 rows of 32 values: every
+// the padding, and some unit lies in one output row. A span is unpacked where it lies in the cluster's band, which is
+// staged from a height-sharded input, and the unpack addresses whole L1 rows of 32 values: every
 // tile-row's first output column is a whole number of them (the columns are multiples of gcd(32, w_out)).
 bool spans_geometry(const Geometry& geo) {
     if (!taps_geometry(geo) || !conv2d_spans::window_rows_are_tiles(spans_u32(geo.kw), spans_u32(geo.c_in))) {
@@ -580,7 +580,8 @@ i64 Geometry::band_row_sticks() const {
         return 0;
     }
     i64 sticks = w;
-    while (sticks * c_in % kTile != 0) {
+    while (sticks * c_in % kTile != 0 ||
+           !conv2d_spans::band_rounds_are_tiles(spans_u32(kCompute), spans_u32(sticks), spans_u32(c_in))) {
         ++sticks;
     }
     return sticks;
@@ -1070,6 +1071,28 @@ i64 Plan::band_rows_entries() const { return band_rows_per_neo() * C() * geo.c_i
 
 i64 Plan::band_tiles_entries() const { return geo.unband() ? kUnbandInDepth * C() * geo.c_in_t() : 0; }
 
+i64 Plan::band_rounds() const {
+    std::uint32_t most = 0;
+    for (i64 m = 0; m < g_m; ++m) {
+        const auto [first, rounds] = group_rounds(m);
+        most = std::max(
+            most,
+            conv2d_spans::band_rounds(
+                spans_u32(first * C() * m_b),
+                conv2d_spans::cluster_tile_rows(
+                    spans_u32(first), spans_u32(rounds), spans_u32(C()), spans_u32(m_b), spans_u32(geo.m_t())),
+                spans_u32(C()),
+                spans_u32(rounds_per_group * m_b),
+                spans_u32(geo.m()),
+                spans_u32(geo.h_out),
+                spans_u32(geo.w_out),
+                spans_u32(geo.h),
+                spans_u32(geo.sh),
+                spans_u32(geo.dh * (geo.kh - 1))));
+    }
+    return most;
+}
+
 i64 Plan::band_stage_batch() const {
     const i64 share = kBandStageInflight / (2 * kReaders * clusters());
     return std::max(kBandStageBatchMin, std::min(kBandStageBatchMax, share));
@@ -1080,8 +1103,8 @@ i64 Plan::band_entries() const {
         case PlanKind::Ksplit: return rounds_per_group * m_b * geo.k_t();
         case PlanKind::Planes: return std::min(shard_bytes(), kRingCap) / geo.tile_bytes;
         default:
-            if (kind == PlanKind::Base && geo.spans_regime) {  // cb_band: the band's input rows at their pitch
-                return ceil_div(band_sticks() / geo.w * geo.band_row_sticks() * geo.stick_bytes(), geo.tile_bytes);
+            if (kind == PlanKind::Base && geo.spans_regime) {  // cb_band: rounds of one row of each thread
+                return band_rounds() * C() * geo.band_row_sticks() * geo.stick_bytes() / geo.tile_bytes;
             }
             return ceil_div(band_sticks() * geo.stick_bytes(), geo.tile_bytes);
     }

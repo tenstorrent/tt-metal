@@ -548,6 +548,8 @@ SHAPE_CASES = {
     "slots_3x3_32_64_28": (_resnet(28, 28, 32, 64, (3, 3), (1, 1), (1, 1), n=8), "Pad"),
     # TAPS with spans, a small folded stem: output rows of three and a half tile-rows, so units unpacked from the
     # band and units with a tile-row that crosses to the next output row, and a last tile-row of sixteen positions.
+    # The NEOs' runs read four or five input rows: the cluster's band has a last step in which two of its gather
+    # threads stage no row.
     "spans_4x4_16_64_12x115": (_resnet(12, 115, 16, 64, (4, 4), n=1), "Base"),
 }
 ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}

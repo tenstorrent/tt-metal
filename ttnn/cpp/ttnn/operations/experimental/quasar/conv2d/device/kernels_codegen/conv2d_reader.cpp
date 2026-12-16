@@ -89,9 +89,10 @@
 //
 // TAPS with spans (CONV2D_SPANS, with CONV2D_TAPS; conv2d_taps_spans.hpp): a unit whose tile-rows are each 32
 // consecutive positions of one output row is not gathered at all: its NEO unpacks the spans of its window rows where
-// they lie in the cluster's band. The band is the ring cb_band, which the writer hart stages (conv2d_writer.cpp: the
-// cluster's input rows, band_row_sticks sticks from one to the next) and whose L1 address it leaves in the word
-// band_base before it raises band_ready; this kernel stages nothing and reads the band from there. It gathers the
+// they lie in the cluster's band. The band is the ring cb_band, laid out by thread (a round of it is one row of each
+// thread's input rows, band_row_sticks sticks from one row to the next), which the writer hart reserves and pushes
+// (conv2d_writer.cpp) and whose L1 address it leaves in the word band_base: this kernel's threads stage the band
+// there, each the rows of its own run, before they gather, and read their rows from there. This kernel gathers the
 // other units, in the run's order: a tile-row that crosses to the next output row, or holds the output's last
 // positions, as TAPS gathers it; a tile-row in one output row as shared runs: for each window row, one run of sticks
 // for the taps of even b and one for those of odd b, back to back up to the end of the taps' blocks, which the fused
@@ -319,19 +320,92 @@ void kernel_main() {
     uint32_t parity = 0;
 
 #if defined(CONV2D_BAND) && defined(CONV2D_SPANS)
-    // The band is the ring cb_band, staged by the writer hart: input row r of the cluster's band_sticks / in_w rows
-    // from row band_first / in_w on, at byte r * band_row_sticks * stick_bytes from the address in band_base, in place
-    // once band_ready is raised. A stick of the band is named here by where it lies in it: stick `col` of input row
-    // `row` is band_stick(row) + col, and read_run reads it band_first sticks before that from the band's start.
+    // The band is the ring cb_band, laid out by thread (conv2d_spans::band_row): row i of the input rows that this
+    // thread's run reads is at byte (i * C + t) * band_row_sticks * stick_bytes from the address that the writer hart
+    // leaves in band_base before it raises band_ready. The threads stage the band there, each its own rows on its own
+    // id, a step of band_push_rounds rounds at a time: a row is read from the input's shards (cut at a shard's end,
+    // where the accessor is asked for the next shard's address, and into reads of at most band_read_bytes); when a
+    // step's reads have landed the thread raises band_ready, after the threads before it have for this step, so that
+    // the count tells the writer hart the steps every thread has in place: it pushes those, and the NEOs unpack
+    // their first units while the later rounds land. A thread without rows in a step raises band_ready for it the
+    // same way. The band is written and read by NoC transfers only (loopback reads below), so no RISC cache sits on
+    // the data path. A stick of the band is named here by where it lies in it: stick `col` of input row `row` is
+    // band_stick(row) + col, and read_run reads it band_first sticks before that from the band's start.
     uint32_t spans_band_base = 0;
-    const uint32_t band_first_row = band_first / in_w_stride;
-    if (band_sticks != 0) {
+    const uint32_t band_cluster_rows = conv2d_spans::cluster_tile_rows(round_start, num_rounds, C, M_b, m_tiles);
+    constexpr uint32_t band_reach_rows = dil_h * (kernel_h - 1);
+    const conv2d_spans::InputRows band_own = conv2d_spans::run_input_rows(
+        round_start * C * M_b + t * get_arg(args::neo_tile_rows),
+        conv2d_spans::thread_run_rows(t, get_arg(args::neo_tile_rows), band_cluster_rows),
+        positions,
+        out_h,
+        out_w,
+        in_h,
+        stride_h,
+        band_reach_rows);
+    const uint32_t band_own_first = band_own.first;
+    const uint32_t band_rounds = conv2d_spans::band_rounds(
+        round_start * C * M_b,
+        band_cluster_rows,
+        C,
+        get_arg(args::neo_tile_rows),
+        positions,
+        out_h,
+        out_w,
+        in_h,
+        stride_h,
+        band_reach_rows);
+    if (band_rounds != 0) {
         Semaphore band_ready(sem::band_ready);
         band_ready.wait_min(1);
         spans_band_base = Scratchpad<uint32_t>(scratch::band_base)[0];
+        constexpr uint32_t band_push_rounds = get_arg(args::band_push_rounds);
+        constexpr uint32_t band_read_bytes = get_arg(args::band_read_bytes);
+        constexpr uint32_t read_sticks = band_read_bytes > stick_bytes ? band_read_bytes / stick_bytes : 1;
+        static_assert(band_push_rounds >= 1, "the band is staged in steps of rounds");
+        static_assert(band_row_sticks >= in_w, "a band row holds an input row");
+        const CoreLocalMem<uint8_t> band_l1(uintptr_t{0});  // a read lands at spans_band_base + its offset
+        const NocOptVals st = {.trid = ids[0]};
+        // The shard that holds the next stick: its end, and where its stick shard_stick lies.
+        uint32_t shard_end = 0, shard_stick = 0;
+        uint64_t shard_src = 0;
+        uint32_t step = 0;
+        for (uint32_t first = 0; first < band_rounds; first += band_push_rounds, ++step) {
+            const uint32_t end = first + band_push_rounds < band_own.count ? first + band_push_rounds : band_own.count;
+            for (uint32_t i = first; i < end; ++i) {
+                uint32_t stick = (band_own.first + i) * in_w_stride;  // the input row's first stick
+                uint32_t to = spans_band_base + conv2d_spans::band_row(i, t, C) * band_row_sticks * stick_bytes;
+                uint32_t left = in_w;
+                while (left != 0) {  // the row's pieces
+                    if (stick >= shard_end) {
+                        shard_end = (stick / in_shard_rows + 1) * in_shard_rows;
+                        shard_stick = stick;
+                        shard_src = acc_in.get_noc_addr(stick);
+                    }
+                    uint32_t here = left < shard_end - stick ? left : shard_end - stick;
+                    if (here > read_sticks) {
+                        here = read_sticks;
+                    }
+                    noc.async_read<NocOptions::TXN_ID>(
+                        PrecomposedUnicastEndpoint{},
+                        band_l1,
+                        here * stick_bytes,
+                        {.noc_addr = shard_src + (stick - shard_stick) * stick_bytes},
+                        {.offset_bytes = to},
+                        st);
+                    stick += here;
+                    to += here * stick_bytes;
+                    left -= here;
+                }
+            }
+            // The step has landed: the thread raises band_ready for it, after the threads before it.
+            noc.async_read_barrier<NocOptions::TXN_ID>(st);
+            band_ready.wait_min(1 + step * R + t);
+            band_ready.up(1);
+        }
     }
     auto band_stick = [&](uint32_t row) __attribute__((always_inline)) -> uint32_t {
-        return band_first + (row - band_first_row) * band_row_sticks;
+        return band_first + conv2d_spans::band_row(row - band_own_first, t, C) * band_row_sticks;
     };
 #elif defined(CONV2D_BAND)
     // stage_band: the cluster's band of input sticks [band_first, band_first + band_sticks), stick s at byte

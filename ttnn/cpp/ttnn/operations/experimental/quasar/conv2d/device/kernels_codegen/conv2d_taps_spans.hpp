@@ -85,10 +85,60 @@ struct Unit {
 // Whether a unit is read as spans: each of its tile-rows lies in one output row.
 constexpr bool unit_as_spans(const Unit& unit) { return unit.in_output_row[0] && unit.in_output_row[1]; }
 
-// Where stick `column` of the band's input row `row` (counted from the band's first) lies in the band, in sticks:
-// the rows are band_row_sticks apart.
+// The band (cb_band) is laid out by thread: a thread's rows are the input rows its run's tile-rows read, and row i of
+// thread t's rows lies in the band's row i * threads + t (a round of the band: one row of each thread). So the rows
+// every thread's first units read come first in the ring, which is staged and pushed round by round, and a thread's
+// consecutive input rows lie a fixed number of band rows apart. An input row that two threads' runs read is in the
+// band once for each.
+
+// Where stick `column` of the band's row `row` lies in the band, in sticks: the rows are band_row_sticks apart.
 constexpr uint32_t band_stick(uint32_t row, uint32_t column, uint32_t band_row_sticks) {
     return row * band_row_sticks + column;
+}
+
+// The band's row that holds row `own_row` of thread `thread`'s rows.
+constexpr uint32_t band_row(uint32_t own_row, uint32_t thread, uint32_t threads) { return own_row * threads + thread; }
+
+// The input row (counted over the whole input, image after image) that window row 0 of output position `position`
+// reads: no padding above the image.
+constexpr uint32_t position_input_row(
+    uint32_t position, uint32_t out_h, uint32_t out_w, uint32_t in_h, uint32_t stride_h) {
+    const uint32_t image_positions = out_h * out_w;
+    return position / image_positions * in_h + position % image_positions / out_w * stride_h;
+}
+
+// Consecutive input rows.
+struct InputRows {
+    uint32_t first = 0, count = 0;
+};
+
+// The input rows that the run of `rows` tile-rows from `first` on reads: from window row 0 of its first position
+// through the last window row (reach = dil_h * (kernel_h - 1) rows further) of the last position the output has.
+constexpr InputRows run_input_rows(
+    uint32_t first,
+    uint32_t rows,
+    uint32_t positions,
+    uint32_t out_h,
+    uint32_t out_w,
+    uint32_t in_h,
+    uint32_t stride_h,
+    uint32_t reach) {
+    InputRows input;
+    const uint32_t end = (first + rows) * TILE < positions ? (first + rows) * TILE : positions;
+    if (rows != 0 && first * TILE < end) {
+        input.first = position_input_row(first * TILE, out_h, out_w, in_h, stride_h);
+        input.count = position_input_row(end - 1, out_h, out_w, in_h, stride_h) + reach + 1 - input.first;
+    }
+    return input;
+}
+
+// The tiles of a round of the band. Whole tiles (the host's Geometry::band_row_sticks makes it so): the ring is
+// pushed and waited for in rounds.
+constexpr bool band_rounds_are_tiles(uint32_t threads, uint32_t band_row_sticks, uint32_t in_c) {
+    return threads * band_row_sticks * in_c % (TILE * TILE) == 0;
+}
+constexpr uint32_t band_round_tiles(uint32_t threads, uint32_t band_row_sticks, uint32_t in_c) {
+    return threads * band_row_sticks * in_c / (TILE * TILE);
 }
 
 // The run of `rows` tile-rows from `first` on.
@@ -147,6 +197,36 @@ constexpr uint32_t cluster_tile_rows(
     const uint32_t left = m_tiles > first ? m_tiles - first : 0;
     const uint32_t rows = rounds * threads * unit_tile_rows;
     return left < rows ? left : rows;
+}
+
+// The rounds of the band of the cluster whose tile-rows start at `cluster_first`, `cluster_rows` of them: the most
+// input rows that the run of one of its `threads` threads reads.
+constexpr uint32_t band_rounds(
+    uint32_t cluster_first,
+    uint32_t cluster_rows,
+    uint32_t threads,
+    uint32_t thread_rows,
+    uint32_t positions,
+    uint32_t out_h,
+    uint32_t out_w,
+    uint32_t in_h,
+    uint32_t stride_h,
+    uint32_t reach) {
+    uint32_t rounds = 0;
+    for (uint32_t t = 0; t < threads; ++t) {
+        const uint32_t count = run_input_rows(
+                                   cluster_first + t * thread_rows,
+                                   thread_run_rows(t, thread_rows, cluster_rows),
+                                   positions,
+                                   out_h,
+                                   out_w,
+                                   in_h,
+                                   stride_h,
+                                   reach)
+                                   .count;
+        rounds = count > rounds ? count : rounds;
+    }
+    return rounds;
 }
 
 // Shared runs. The parities of b that a window row's taps have.
