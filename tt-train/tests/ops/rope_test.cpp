@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <xtensor/core/xmath.hpp>
 
 #include "autograd/auto_context.hpp"
@@ -777,6 +778,32 @@ TEST_F(RoPETest, RotaryDimMustBeEvenNonZeroAndAtMostHeadDim) {
             ThrowsMessage<std::invalid_argument>(HasSubstr("rotary_dim must be even")));
     }
     EXPECT_EQ(ops::build_rope_params(64U, 128U, 10000.0F, ops::RopeScalingParams{}, 128U).rotary_dim, 128U);
+}
+
+TEST_F(RoPETest, RejectsRowsPastTheTables) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    auto* device = &autograd::ctx().get_device();
+    auto rows = [device](uint32_t seq_len) {
+        xt::xarray<float> data = xt::ones<float>({1U, 1U, seq_len, 32U});
+        return autograd::create_tensor(core::from_xtensor(data, device));
+    };
+    const auto params = ops::build_rope_params(/*sequence_length=*/32U, /*head_dim=*/32U);
+
+    // The last row may sit at the last table position, with or without an offset.
+    EXPECT_NO_THROW(ops::rope(rows(32U), params, 0U));
+    EXPECT_NO_THROW(ops::rope(rows(31U), params, 1U));
+    EXPECT_THAT(
+        [&] { ops::rope(rows(33U), params, 0U); },
+        ThrowsMessage<std::runtime_error>(
+            HasSubstr("RoPE input needs 33 positions starting at 0, but rope_params has tables for 32 positions")));
+    EXPECT_THAT(
+        [&] { ops::rope(rows(32U), params, 1U); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 1")));
+    // An offset near the uint32 limit must not wrap the bounds check.
+    EXPECT_THAT(
+        [&] { ops::rope(rows(32U), params, std::numeric_limits<uint32_t>::max()); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 4294967295")));
 }
 
 }  // namespace ttml::modules::tests
