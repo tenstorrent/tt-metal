@@ -2272,3 +2272,23 @@ Measured, not kept:
 - **Denoise layer splits** (`PI07_SPLITS` 2,4,5,5,5,5,5,3 / 3,4,5,5,5,5,5,2 vs 2,3,5,5,5,5,5,4): e2e 61.2 / 61.3 /
   61.2 ms. With CFG the uncond chain follows the cond chain through every stage, so a step is ~34 layers + stage 0
   whatever the split.
+
+### 2026-12-16: measured, not kept: the expert attention's prefix K / V read elsewhere; more row-0 links
+
+Ceilings first (full policy, quick harness, attention skipping reads, so wrong outputs): no prefix K / V reads
+61.2 -> 58.9 ms, no prefix K reads 59.9 ms. In the pipeline the attention's reads cost ~13.5 µs per layer on the
+critical path, more than alone (33.2 -> 25.0 µs at 1,920 keys without them).
+- **K landed by the qkv program** (`fused_mm64_qk` reading each attention core's prefix K tiles into the start of
+  its CB region, inside the 52 KB placeholder it keeps for the prefetched qkv weights; a small kernel on the
+  attention cores it does not use; the attention lists its K CB first and reads only the suffix tiles). An L1
+  landing buffer did not fit: the 5-layer denoise chips have ~43 KB free while the qkv program runs, K is 43.5 KB.
+  4-camera profile: attention 20-28 -> 17 µs, qkv 12 -> 17-20 µs (~-4 µs per layer). Full policy: **64.1 ms**;
+  profile (history off): qkv 12 -> 26-30 µs, attention 31-33 -> 28-37 µs. The reads are bound by the NoC / L1
+  traffic of all cores at once, so moving them into the qkv program moves the cost with them. Reading after the h
+  chunks instead of before: same (64.1 ms).
+- **Other attention layouts at 1,920 keys** (alone): C = 10 chunks 31.0 µs vs 33.4 for C = 12, but the pipeline
+  is unchanged (61.3 ms); one block per kv head (C = 12 / 15 / 20): 37.7 / 32.7 / 41.4 µs.
+- **Row-0 K / V all-gather on more links:** the fabric offers 2 Ethernet channels per neighbour (`num_links` 3 / 4:
+  "link index out of bounds"; `set_fabric_config(num_planes=4)` leaves 1). It was already seen to be neither
+  bytes- nor link-bound (bf8 vs bf16, 1 vs 2 heads); what is left is overlapping it with compute, which needs the
+  prefix ops off a sub-device of CCL cores.
