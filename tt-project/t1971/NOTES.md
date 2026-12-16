@@ -177,3 +177,35 @@ Next steps, in order:
 3. Per later job (j2..j5): `fasth3-box-hours add`, pairs1971.py per off/on cell, stage-pic1971.sh, fasth3-score --device
    --list, a `ROWS lcm cells` line, then the final table. fl10b exports (if any) can be a second pair set of fl10.
 4. result.json in the run folder of the run that ends the task.
+
+## State 08:46 PST (run 7951, after the 4th compaction)
+
+Steer 08:42 PST (turn 7960.5), taken:
+- blx04 submits carry `FASTH3_BLX04_DUE=10:00 FASTH3_BLX04_TASK=1971` (chain relaunched as `t1971-c2b`, same state name `c2`, it adopted job 072).
+- Both job orders for the default-on verdict: a cut goes on by default only when its saving shows outside the noise with the switch
+  off first and with the switch on first. Job 067 (fl10, fl10b) ran its blocks off, on, off, on in one process, each block behind
+  one untimed clip: savings 0.765 s (off to on), 0.772 s (second off to on), 0.755 s across the on to off join (fl10-on 13.651 s
+  against the later fl10b-off 14.406 s). No process began with the switch on.
+- drive1971.py: cells of j3, j4, j5 run `off, on, off2` (off2 not exported); new job j6 = st10r, tx10r with the switch on first,
+  seconds only. run1971.sh takes labels j1-j6. Job list (8 jobs = the cap): j1 done (job 067, 457 s), j2 = job 072 (st10, tx10
+  off then on with exports, ef10 seconds), j6, j3, j4 (2 jobs), j5 (2 jobs). Chain `c2 j2:1 j6:1 j3:1 j4:2 j5:2`.
+- Sized list for the web default (8 + 3 LCM, 14.42 s; 13.65 s with the switch) beyond the device LCM step: from job 067's split and
+  records only, no new device job; goes in the 'ROWS text stream 3+1' note or the hand-off.
+
+After each job: `tt-project/harness/bin/fasth3-box-hours add blx04 1971 <seconds> "<what>"`, seconds with
+`python3 tt-project/t1971/secs1971.py /home/smarton/fasth3/data/t1971/out/<job>/clips.jsonl`, then
+`ttp detach t1971-after-jN --idle-ok "waits on the scoring host" -- bash tt-project/t1971/after-job.sh jN` (pairs, read on
+yyz2-c31u02, sheet, device-backend VBench; j6 has no exports: seconds only).
+
+Text stream read (tsp4 = one pass of 4 Euler, left; ts31 = 3 small + 1 full Euler, right), table
+`/home/smarton/fasth3/data/t1971/read/ts/table-ts.md`, sheet `/home/smarton/fasth3/private/t1971-text-stream/`:
+- seconds 8.705 against 5.639 (3.07 s less).
+- background swim ratio s42 1.041, s43 0.905, s44 2.212: seed 44 is over the 1.25 bar, a miss on the background line.
+- loudness s42 -19.63 / -21.02 (1.39 LU), s43 -14.95 / -14.63, s44 -21.88 / -23.25 (1.37 LU): two seeds over the 1 LU line.
+- Laplacian variance and hair band lower on ts31 at seeds 42 and 44; flicker not worse.
+- still open at 08:46 PST: VBench rows (`score/tsp4-s*.log`, `score/ts31-s*.log`, job `t1971-score-j1`), the look at the stills.
+
+fl10 read done (rc 0): `/home/smarton/fasth3/data/t1971/read/fl10/{rows-fl10.jsonl,table-fl10.md}`, sheet
+`/home/smarton/fasth3/private/lcm-device-step-cells/fl10/`.
+
+Next: text stream note 'ROWS text stream 3+1' (due 10:00 PST), `ROWS lcm cells` line for fl10, then job 072's reads.
