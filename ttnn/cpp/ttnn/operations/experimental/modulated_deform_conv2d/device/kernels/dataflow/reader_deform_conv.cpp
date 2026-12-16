@@ -39,73 +39,50 @@
 #include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "hostdevcommon/common_values.hpp"
-#include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t offset_mask_arena_cb_index = get_named_compile_time_arg_val("offset_mask_arena_cb");
-constexpr uint32_t corner_block_cb_index = get_named_compile_time_arg_val("corner_block_cb");
-constexpr uint32_t scalar_tile_cb_index = get_named_compile_time_arg_val("scalar_tile_cb");
-constexpr uint32_t geom_in_cb_index = get_named_compile_time_arg_val("geom_in_cb");
-constexpr uint32_t geom_index_cb_index = get_named_compile_time_arg_val("geom_index_cb");
-constexpr uint32_t geom_weight_cb_index = get_named_compile_time_arg_val("geom_weight_cb");
-constexpr uint32_t output_cb_index = get_named_compile_time_arg_val("output_cb");
-constexpr uint32_t geom_kernel_cb_index = get_named_compile_time_arg_val("geom_kernel_cb");
-// The two halves of the core's input band: the first copy fills the first, the second the other.
-constexpr uint32_t band_a_cb_index = get_named_compile_time_arg_val("band_a_cb");
-constexpr uint32_t band_b_cb_index = get_named_compile_time_arg_val("band_b_cb");
-constexpr uint32_t conv_weight_cb_index = get_named_compile_time_arg_val("conv_weight_cb");
-constexpr uint32_t bias_cb_index = get_named_compile_time_arg_val("bias_cb");
-// This copy's role: the parity of the blocks it takes. The copy of WEIGHT_PARITY loads the weight
-// and the bias, the other writes the kernel offset tiles.
-constexpr uint32_t BLOCK_PARITY = get_named_compile_time_arg_val("block_parity");
-constexpr uint32_t WEIGHT_PARITY = get_named_compile_time_arg_val("weight_parity");
-constexpr uint32_t C = get_named_compile_time_arg_val("channels");
-constexpr int32_t IN_H = get_named_compile_time_arg_val("in_h");
-constexpr int32_t IN_W = get_named_compile_time_arg_val("in_w");
-constexpr uint32_t OUT_H = get_named_compile_time_arg_val("out_h");
-constexpr uint32_t OUT_W = get_named_compile_time_arg_val("out_w");
-constexpr uint32_t KERNEL_W = get_named_compile_time_arg_val("kernel_w");
-constexpr uint32_t kernel_positions = get_named_compile_time_arg_val("kernel_positions");
-constexpr int32_t STRIDE_H = get_named_compile_time_arg_val("stride_h");
-constexpr int32_t STRIDE_W = get_named_compile_time_arg_val("stride_w");
-constexpr int32_t PAD_H = get_named_compile_time_arg_val("pad_h");
-constexpr int32_t PAD_W = get_named_compile_time_arg_val("pad_w");
-constexpr int32_t DILATION_H = get_named_compile_time_arg_val("dilation_h");
-constexpr int32_t DILATION_W = get_named_compile_time_arg_val("dilation_w");
+// This copy's role: the parity of the blocks it takes. The copy built with LOADS_WEIGHT loads the
+// weight and the bias, the other writes the kernel offset tiles.
+constexpr uint32_t BLOCK_PARITY = get_arg(args::block_parity);
+constexpr uint32_t C = get_arg(args::channels);
+constexpr int32_t IN_H = get_arg(args::in_h);
+constexpr int32_t IN_W = get_arg(args::in_w);
+constexpr uint32_t OUT_H = get_arg(args::out_h);
+constexpr uint32_t OUT_W = get_arg(args::out_w);
+constexpr uint32_t KERNEL_W = get_arg(args::kernel_w);
+constexpr uint32_t kernel_positions = get_arg(args::kernel_positions);
+constexpr int32_t STRIDE_H = get_arg(args::stride_h);
+constexpr int32_t STRIDE_W = get_arg(args::stride_w);
+constexpr int32_t PAD_H = get_arg(args::pad_h);
+constexpr int32_t PAD_W = get_arg(args::pad_w);
+constexpr int32_t DILATION_H = get_arg(args::dilation_h);
+constexpr int32_t DILATION_W = get_arg(args::dilation_w);
 // Page strides of the two row-major tensors, as their buffers lay them out.
-constexpr uint32_t input_page_nbytes = get_named_compile_time_arg_val("input_page_nbytes");
-constexpr uint32_t offset_mask_page_nbytes = get_named_compile_time_arg_val("offset_mask_page_nbytes");
+constexpr uint32_t input_page_nbytes = get_arg(args::input_page_nbytes);
+constexpr uint32_t offset_mask_page_nbytes = get_arg(args::offset_mask_page_nbytes);
 // The host validates that each input size plus its padding, and the kernel span, are at most this.
-constexpr uint32_t OFFSET_CLAMP = get_named_compile_time_arg_val("offset_clamp");
-constexpr uint32_t tile_nbytes = get_named_compile_time_arg_val("tile_nbytes");
-constexpr uint32_t OUT_TILES = get_named_compile_time_arg_val("out_tiles");      // C_out / 32
-constexpr uint32_t CHUNK_TILES = get_named_compile_time_arg_val("chunk_tiles");  // input channels per pass / 32
-constexpr bool HAS_BIAS = get_named_compile_time_arg_val("has_bias");
+constexpr uint32_t OFFSET_CLAMP = get_arg(args::offset_clamp);
+constexpr uint32_t tile_nbytes = get_arg(args::tile_nbytes);
+constexpr uint32_t OUT_TILES = get_arg(args::out_tiles);      // C_out / 32
+constexpr uint32_t CHUNK_TILES = get_arg(args::chunk_tiles);  // input channels per pass / 32
+constexpr bool HAS_BIAS = get_arg(args::has_bias);
 // One core reads each weight slice from DRAM and multicasts it to the others, so the slices cost
 // one DRAM read instead of one per core; the per-core reads otherwise congest the corner gather.
-constexpr bool MCAST_WEIGHT = get_named_compile_time_arg_val("mcast_weight");
-constexpr uint32_t MCAST_NUM_DESTS = get_named_compile_time_arg_val("mcast_num_dests");
-constexpr uint32_t weight_sender_sem_id = get_named_compile_time_arg_val("weight_sender_sem_id");
-constexpr uint32_t weight_receiver_sem_id = get_named_compile_time_arg_val("weight_receiver_sem_id");
+constexpr bool MCAST_WEIGHT = get_arg(args::mcast_weight);
+constexpr uint32_t MCAST_NUM_DESTS = get_arg(args::mcast_num_dests);
 // A height-sharded input holds each core's own blocks' rows; corners outside them lie in a
 // neighbour's shard. Its pages per shard, 0 for an interleaved input.
-constexpr uint32_t INPUT_SHARD_PAGES = get_named_compile_time_arg_val("input_shard_pages");
+constexpr uint32_t INPUT_SHARD_PAGES = get_arg(args::input_shard_pages);
 constexpr bool INPUT_SHARDED = INPUT_SHARD_PAGES != 0;
 // A core's blocks run in WAVES waves of up to WAVE_BLOCKS blocks, each through every pass.
-constexpr uint32_t WAVE_BLOCKS = get_named_compile_time_arg_val("wave_blocks");
-constexpr uint32_t WAVES = get_named_compile_time_arg_val("waves");
-constexpr bool LOADS_WEIGHT = BLOCK_PARITY == WEIGHT_PARITY;
-constexpr bool WRITES_KERNEL_TILES = !LOADS_WEIGHT;
-// The tensor accessors' args are the only positional ones, chained from index 0.
-constexpr auto input_args = TensorAccessorArgs<0>();
-constexpr auto offset_mask_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-constexpr auto output_args = TensorAccessorArgs<offset_mask_args.next_compile_time_args_offset()>();
-constexpr auto weight_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
+constexpr uint32_t WAVE_BLOCKS = get_arg(args::wave_blocks);
+constexpr uint32_t WAVES = get_arg(args::waves);
 
 constexpr uint32_t TILE_ROWS = 32;
 // Offset-mask rows a copy's staging arena holds; the two copies share the L1 of one block's rows.
@@ -124,7 +101,7 @@ static_assert(CHANNEL_TILES % CHUNK_TILES == 0, "the channels split into whole c
 // A shard's pages lie back to back in its L1, as corners c and c + 1 of a row do in the block, so
 // when a pass reads whole pages the two corners of one input row come in a single read, which
 // costs the reader less to issue than two.
-constexpr bool INPUT_IN_L1 = !input_args.is_dram;
+constexpr bool INPUT_IN_L1 = !std::remove_cv_t<decltype(tensor::input)>::args_t::is_dram;
 constexpr bool PAIR_CORNERS = INPUT_SHARDED && CHUNKS == 1 && input_page_nbytes == STICK_NBYTES;
 
 // Tiles of geom_in_cb, per block, and of geom_kernel_cb, once, in compute's order: fp32
@@ -194,25 +171,41 @@ inline uint32_t valid_rows_of(uint32_t block, uint32_t num_rows) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t input_addr = get_arg_val<uint32_t>(0);
-    const uint32_t offset_mask_addr = get_arg_val<uint32_t>(1);
-    const uint32_t core_start_block = get_arg_val<uint32_t>(2);
-    const uint32_t core_num_blocks = get_arg_val<uint32_t>(3);
-    const uint32_t num_rows = get_arg_val<uint32_t>(4);
-    const uint32_t output_addr = get_arg_val<uint32_t>(5);
+    const uint32_t core_start_block = get_arg(args::core_start_block);
+    const uint32_t core_num_blocks = get_arg(args::core_num_blocks);
+    const uint32_t num_rows = get_arg(args::num_rows);
     // The core's band of input pages, [band_first_page, band_first_page + band_pages).
-    const uint32_t band_first_page = get_arg_val<uint32_t>(6);
-    const uint32_t band_pages = get_arg_val<uint32_t>(7);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(8);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(9);
+    const uint32_t band_first_page = get_arg(args::band_first_page);
+    const uint32_t band_pages = get_arg(args::band_pages);
+
+    const auto input_acc = TensorAccessor(tensor::input);
+    const auto offset_mask_acc = TensorAccessor(tensor::offset_mask);
+    const auto output_acc = TensorAccessor(tensor::output);
+
+    Noc noc;
+    // The core's own L1 as a NoC source: the zero region, read in place of a corner outside the input, and the band.
+    const UnicastEndpoint own_l1;
+    const noc_traits_t<UnicastEndpoint>::src_args_type zeros{
+        .noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = MEM_ZEROS_BASE};
+    DataflowBuffer offset_mask_arena_cb(dfb::offset_mask_arena);
+    DataflowBuffer corner_block_cb(dfb::corner_block);
+    DataflowBuffer scalar_tile_cb(dfb::scalar_tile);
+    DataflowBuffer geom_in_cb(dfb::geom_in);
+    DataflowBuffer index_cb(dfb::geom_index);
+    DataflowBuffer corner_weight_cb(dfb::geom_weight);
+    DataflowBuffer output_cb(dfb::output);
+    // The copy's half of the core's input band, and the other copy's.
+    DataflowBuffer band_own_cb(dfb::band_own);
+    DataflowBuffer band_other_cb(dfb::band_other);
+#ifdef LOADS_WEIGHT
     // The multicast's sender and its destination rectangle, in NoC coordinates.
-    const bool is_weight_sender = get_arg_val<uint32_t>(10);
-    const uint32_t sender_noc_x = get_arg_val<uint32_t>(11);
-    const uint32_t sender_noc_y = get_arg_val<uint32_t>(12);
-    uint32_t mcast_x0 = get_arg_val<uint32_t>(13);
-    uint32_t mcast_y0 = get_arg_val<uint32_t>(14);
-    uint32_t mcast_x1 = get_arg_val<uint32_t>(15);
-    uint32_t mcast_y1 = get_arg_val<uint32_t>(16);
+    const bool is_weight_sender = get_arg(args::is_weight_sender);
+    const uint32_t sender_noc_x = get_arg(args::sender_noc_x);
+    const uint32_t sender_noc_y = get_arg(args::sender_noc_y);
+    uint32_t mcast_x0 = get_arg(args::mcast_x0);
+    uint32_t mcast_y0 = get_arg(args::mcast_y0);
+    uint32_t mcast_x1 = get_arg(args::mcast_x1);
+    uint32_t mcast_y1 = get_arg(args::mcast_y1);
     if (noc_index == 1) {
         // NoC 1 runs the other way, so its rectangle starts at the far corner.
         const uint32_t x = mcast_x0, y = mcast_y0;
@@ -221,29 +214,14 @@ void kernel_main() {
         mcast_x1 = x;
         mcast_y1 = y;
     }
+    const auto weight_acc = TensorAccessor(tensor::weight);
+    const auto bias_acc = TensorAccessor(tensor::bias);
+    DataflowBuffer conv_weight_cb(dfb::conv_weight);
+    DataflowBuffer bias_cb(dfb::bias);
 
-    const auto input_acc = TensorAccessor(input_args, input_addr, input_page_nbytes);
-    const auto offset_mask_acc = TensorAccessor(offset_mask_args, offset_mask_addr, offset_mask_page_nbytes);
-    const auto output_acc = TensorAccessor(output_args, output_addr, tile_nbytes);
-    const auto weight_acc = TensorAccessor(weight_args, weight_addr, tile_nbytes);
-    const auto bias_acc = TensorAccessor(bias_args, bias_addr, tile_nbytes);
-
-    Noc noc;
-    // The core's own L1 as a NoC source: the zero region, read in place of a corner outside the input, and the band.
-    const UnicastEndpoint own_l1;
-    const noc_traits_t<UnicastEndpoint>::src_args_type zeros{
-        .noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = MEM_ZEROS_BASE};
-    CircularBuffer corner_block_cb(corner_block_cb_index);
-    CircularBuffer scalar_tile_cb(scalar_tile_cb_index);
-    CircularBuffer geom_in_cb(geom_in_cb_index);
-    CircularBuffer index_cb(geom_index_cb_index);
-    CircularBuffer corner_weight_cb(geom_weight_cb_index);
-    CircularBuffer output_cb(output_cb_index);
-    CircularBuffer conv_weight_cb(conv_weight_cb_index);
-
-    Semaphore<> weight_sender_sem(weight_sender_sem_id);
-    Semaphore<> weight_receiver_sem(weight_receiver_sem_id);
-    if (LOADS_WEIGHT && MCAST_WEIGHT && is_weight_sender) {
+    Semaphore weight_sender_sem(sem::weight_sender);
+    Semaphore weight_receiver_sem(sem::weight_receiver);
+    if (MCAST_WEIGHT && is_weight_sender) {
         // The value the sender multicasts into every receiver's flag once a slice has landed.
         weight_receiver_sem.set(VALID);
     }
@@ -265,11 +243,14 @@ void kernel_main() {
     auto finish_weight_slice = [&](uint32_t pass) {
         if (!MCAST_WEIGHT || is_weight_sender) {
             const uint32_t first_tile = pass * WEIGHT_SLICE_TILES;
+            // A Noc of the loop's own: through the captured one the compiler reloads the NoC id and every command
+            // register address on each read, and the slices are on the critical path of a sharded input.
+            const Noc read_noc;
             for (uint32_t t = 0; t < WEIGHT_SLICE_TILES; ++t) {
                 CoreLocalMem<uint32_t> dst(weight_slot_l1 + t * tile_nbytes);
-                noc.async_read(weight_acc, dst, tile_nbytes, {.page_id = first_tile + t}, {.offset_bytes = 0});
+                read_noc.async_read(weight_acc, dst, tile_nbytes, {.page_id = first_tile + t}, {.offset_bytes = 0});
             }
-            noc.async_read_barrier();
+            read_noc.async_read_barrier();
             if constexpr (MCAST_WEIGHT) {
                 // Every receiver has freed the slot.
                 weight_sender_sem.wait(MCAST_NUM_DESTS);
@@ -306,26 +287,25 @@ void kernel_main() {
         begin_weight_slice();
         finish_weight_slice(pass);
     };
+#else
+    DataflowBuffer geom_kernel_cb(dfb::geom_kernel);
+    geom_kernel_cb.reserve_back(2);
+    const uint32_t kernel_l1 = geom_kernel_cb.get_write_ptr();
+    for (uint32_t r = 0; r < TILE_ROWS; ++r) {
+        for (uint32_t kk = 0; kk < kernel_positions; ++kk) {
+            const uint32_t element = tile_element(r, kk) * sizeof(uint32_t);
+            CoreLocalMem<volatile uint32_t> ky(kernel_l1 + KERNEL_Y * TILE_ELEMENTS * sizeof(uint32_t) + element);
+            CoreLocalMem<volatile uint32_t> kx(kernel_l1 + KERNEL_X * TILE_ELEMENTS * sizeof(uint32_t) + element);
+            ky[0] = int_to_fp32(static_cast<int32_t>(kk / KERNEL_W) * DILATION_H);
+            kx[0] = int_to_fp32(static_cast<int32_t>(kk % KERNEL_W) * DILATION_W);
+        }
+    }
+    geom_kernel_cb.push_back(2);
+#endif
 
     // The arena is reserved once and used as flat L1; nothing waits on it.
-    CircularBuffer offset_mask_arena_cb(offset_mask_arena_cb_index);
     offset_mask_arena_cb.reserve_back(ARENA_ROWS);
     const uint32_t offset_mask_l1 = offset_mask_arena_cb.get_write_ptr();
-    if constexpr (WRITES_KERNEL_TILES) {
-        CircularBuffer geom_kernel_cb(geom_kernel_cb_index);
-        geom_kernel_cb.reserve_back(2);
-        const uint32_t kernel_l1 = geom_kernel_cb.get_write_ptr();
-        for (uint32_t r = 0; r < TILE_ROWS; ++r) {
-            for (uint32_t kk = 0; kk < kernel_positions; ++kk) {
-                const uint32_t element = tile_element(r, kk) * sizeof(uint32_t);
-                CoreLocalMem<volatile uint32_t> ky(kernel_l1 + KERNEL_Y * TILE_ELEMENTS * sizeof(uint32_t) + element);
-                CoreLocalMem<volatile uint32_t> kx(kernel_l1 + KERNEL_X * TILE_ELEMENTS * sizeof(uint32_t) + element);
-                ky[0] = int_to_fp32(static_cast<int32_t>(kk / KERNEL_W) * DILATION_H);
-                kx[0] = int_to_fp32(static_cast<int32_t>(kk % KERNEL_W) * DILATION_W);
-            }
-        }
-        geom_kernel_cb.push_back(2);
-    }
 
     // Stages a block's offsets and mask logits and hands compute its geometry tiles.
     auto stage_geometry = [&](uint32_t block) {
@@ -389,8 +369,6 @@ void kernel_main() {
 
     // Each copy brings in its half of the band, then both wait for the whole of it.
     const uint32_t band_half = (band_pages + 1) / 2;
-    CircularBuffer band_a_cb(band_a_cb_index);
-    CircularBuffer band_b_cb(band_b_cb_index);
     uint32_t band_a_l1 = 0;
     uint32_t band_b_l1 = 0;
 
@@ -432,8 +410,8 @@ void kernel_main() {
         output_cb.pop_front(OUT_TILES);
     };
 
-    const uint32_t index_tile_nbytes = get_tile_size(geom_index_cb_index);
-    const uint32_t corner_weight_slot_nbytes = CORNERS * get_tile_size(geom_weight_cb_index);
+    const uint32_t index_tile_nbytes = get_tile_size(dfb::geom_index);
+    const uint32_t corner_weight_slot_nbytes = CORNERS * get_tile_size(dfb::geom_weight);
     uint32_t page[TILE_ROWS];
 
     for (uint32_t wave = 0; wave < WAVES; ++wave) {
@@ -450,49 +428,46 @@ void kernel_main() {
         if (BLOCK_PARITY < num_blocks) {
             stage_geometry(start_block + BLOCK_PARITY);
         }
-        if constexpr (LOADS_WEIGHT) {
-            load_weight_slice(0);
-            if (wave == 0 && HAS_BIAS) {
-                CircularBuffer bias_cb(bias_cb_index);
-                bias_cb.reserve_back(OUT_TILES);
-                const uint32_t dst_l1 = bias_cb.get_write_ptr();
-                for (uint32_t t = 0; t < OUT_TILES; ++t) {
-                    CoreLocalMem<uint32_t> dst(dst_l1 + t * tile_nbytes);
-                    noc.async_read(bias_acc, dst, tile_nbytes, {.page_id = t}, {.offset_bytes = 0});
-                }
-                noc.async_read_barrier();
-                bias_cb.push_back(OUT_TILES);
+#ifdef LOADS_WEIGHT
+        load_weight_slice(0);
+        if (wave == 0 && HAS_BIAS) {
+            bias_cb.reserve_back(OUT_TILES);
+            const uint32_t dst_l1 = bias_cb.get_write_ptr();
+            for (uint32_t t = 0; t < OUT_TILES; ++t) {
+                CoreLocalMem<uint32_t> dst(dst_l1 + t * tile_nbytes);
+                noc.async_read(bias_acc, dst, tile_nbytes, {.page_id = t}, {.offset_bytes = 0});
             }
+            noc.async_read_barrier();
+            bias_cb.push_back(OUT_TILES);
         }
+#endif
 
         if (wave == 0) {
-            // Each copy brings in its half of the band, then both wait for the whole of it.
-            {
-                CircularBuffer& own = BLOCK_PARITY == 0 ? band_a_cb : band_b_cb;
-                const uint32_t begin = BLOCK_PARITY == 0 ? 0 : band_half;
-                const uint32_t end = BLOCK_PARITY == 0 ? band_half : band_pages;
-                own.reserve_back(1);
-                const uint32_t own_l1 = own.get_write_ptr();
-                for (uint32_t p = begin; p < end; ++p) {
-                    CoreLocalMem<uint32_t> dst(own_l1 + (p - begin) * input_page_nbytes);
-                    noc.async_read(input_acc, dst, PAGE_NBYTES, {.page_id = band_first_page + p}, {.offset_bytes = 0});
-                }
-                noc.async_read_barrier();
-                own.push_back(1);
+            // Each copy brings in its half of the band, then reads the other's once it is in.
+            const uint32_t begin = BLOCK_PARITY == 0 ? 0 : band_half;
+            const uint32_t end = BLOCK_PARITY == 0 ? band_half : band_pages;
+            band_own_cb.reserve_back(1);
+            const uint32_t own_band_l1 = band_own_cb.get_write_ptr();
+            for (uint32_t p = begin; p < end; ++p) {
+                CoreLocalMem<uint32_t> dst(own_band_l1 + (p - begin) * input_page_nbytes);
+                noc.async_read(input_acc, dst, PAGE_NBYTES, {.page_id = band_first_page + p}, {.offset_bytes = 0});
             }
-            band_a_cb.wait_front(1);
-            band_b_cb.wait_front(1);
-            band_a_l1 = band_a_cb.get_read_ptr();
-            band_b_l1 = band_b_cb.get_read_ptr();
+            noc.async_read_barrier();
+            band_own_cb.push_back(1);
+            band_other_cb.wait_front(1);
+            band_a_l1 = BLOCK_PARITY == 0 ? own_band_l1 : band_other_cb.get_read_ptr();
+            band_b_l1 = BLOCK_PARITY == 0 ? band_other_cb.get_read_ptr() : own_band_l1;
         }
 
         for (uint32_t pass = 0; pass < PASSES; ++pass) {
             const uint32_t kk = pass / CHUNKS;
             const uint32_t chunk_offset = (pass % CHUNKS) * STICK_NBYTES;
+#ifdef LOADS_WEIGHT
             // The next slice's slot frees only once compute is through the previous pass, so it is
-            // claimed after this pass's first block of corners, not before them; the CB holds two.
-            bool slice_begun = !LOADS_WEIGHT || pass + 1 >= PASSES;
-            uint32_t slot = 0;  // this copy's blocks, in order; their geometry stays in its CBs
+            // claimed after this pass's first block of corners, not before them; the DFB holds two.
+            bool slice_begun = pass + 1 >= PASSES;
+#endif
+            uint32_t slot = 0;  // this copy's blocks, in order; their geometry stays in its DFBs
             for (uint32_t j = BLOCK_PARITY; j < num_blocks; j += 2, ++slot) {
                 const uint32_t block = start_block + j;
                 const uint32_t valid_rows = valid_rows_of(block, num_rows);
@@ -698,10 +673,12 @@ void kernel_main() {
                     Noc(1 - noc_index).async_read_barrier();
                 }
                 corner_block_cb.push_back(CORNERS * CHUNK_TILES);
+#ifdef LOADS_WEIGHT
                 if (!slice_begun) {
                     begin_weight_slice();
                     slice_begun = true;
                 }
+#endif
                 // Compute took this block's inputs before its geometry came back, so the slot is free
                 // for the copy's next block, which compute needs once it is through this one.
                 if (pass == 0 && j + 2 < num_blocks) {
@@ -713,15 +690,15 @@ void kernel_main() {
                     write_output(block - 2);
                 }
             }
-            if constexpr (LOADS_WEIGHT) {
-                if (pass + 1 < PASSES) {
-                    // A copy without blocks still joins every slice's multicast.
-                    if (!slice_begun) {
-                        begin_weight_slice();
-                    }
-                    finish_weight_slice(pass + 1);
+#ifdef LOADS_WEIGHT
+            if (pass + 1 < PASSES) {
+                // A copy without blocks still joins every slice's multicast.
+                if (!slice_begun) {
+                    begin_weight_slice();
                 }
+                finish_weight_slice(pass + 1);
             }
+#endif
         }
 
         // The copy's last block.
@@ -729,12 +706,11 @@ void kernel_main() {
             write_output(start_block + BLOCK_PARITY + (num_blocks - 1 - BLOCK_PARITY) / 2 * 2);
         }
         // The wave's geometry frees its slots for the next wave's.
-        if constexpr (WAVES > 1) {
-            const uint32_t slots = num_blocks > BLOCK_PARITY ? (num_blocks - BLOCK_PARITY + 1) / 2 : 0;
-            index_cb.pop_front(slots);
-            corner_weight_cb.pop_front(CORNERS * slots);
-        }
+        const uint32_t slots = num_blocks > BLOCK_PARITY ? (num_blocks - BLOCK_PARITY + 1) / 2 : 0;
+        index_cb.pop_front(slots);
+        corner_weight_cb.pop_front(CORNERS * slots);
     }
+    band_other_cb.pop_front(1);
 
     // A multicast receiver's semaphore increments are atomics, which a write barrier does not wait
     // for; the kernel exits with none of this NoC's transactions outstanding.
