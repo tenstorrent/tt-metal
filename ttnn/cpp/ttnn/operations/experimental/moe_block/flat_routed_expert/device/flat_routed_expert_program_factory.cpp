@@ -682,6 +682,16 @@ FlatProgramHandles add_flat_routed_expert_program(
     const bool half_reads = interleave && !p.half_width_gate_up;
     options["gate_up_reads_in_flight"] = half_reads ? 2u : gu_rif;
     options["gate_up_read_pieces"] = half_reads ? 2u : p.gate_up_block_pieces;
+    const bool k38 = p.hidden == 3584 && p.intermediate == 3072 && E == 56 && p.max_tokens_per_expert == 10240;
+    if (k38 && !svc_port) {
+        options["gate_up_reads_in_flight"] = bench_env_u32("MOE_KIMI_GU_DEPTH", options.at("gate_up_reads_in_flight"));
+        options["gate_up_read_pieces"] = bench_env_u32("MOE_KIMI_GU_PIECES", options.at("gate_up_read_pieces"));
+        TT_FATAL(
+            options.at("gate_up_reads_in_flight") >= 1 && options.at("gate_up_reads_in_flight") <= 2 &&
+                options.at("gate_up_read_pieces") >= 1 && options.at("gate_up_read_pieces") <= 4 &&
+                p.weight_block_tiles % options.at("gate_up_read_pieces") == 0,
+            "bad K38 read setup");
+    }
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
@@ -719,14 +729,33 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["down_columns"] = 0;  // (the down kernels': their column width's)
     options["down_k_block_tiles"] = 0;
     options["down_block_tiles"] = 0;
-    options["stream_h_halves"] = 0;
+    options["stream_h_parts"] = 1;
     options["down_weight_ring_blocks"] = 0;
     options["combine_writer_index_arg"] = 0;  // (the y writers', running with the combine)
     options["combine_report_arg"] = 0;
     options["combine_handoff_arg"] = 0;
     // h pieces per sub-block down the chains
     const bool short_h = MT == 2 && NP == 1 && E >= 16 && p.gate_up_row_passes;
-    const uint32_t H_PIECES = short_h ? 16u : 32u;
+    const uint32_t H_PIECES = k38 ? bench_env_u32("MOE_KIMI_H_PIECES", 32u) : (short_h ? 16u : 32u);
+    const uint32_t h_parts = k38 ? bench_env_u32("MOE_KIMI_H_PARTS", 1u) : (short_h ? 2u : 1u);
+    const uint32_t down_batch = k38 ? bench_env_u32("MOE_KIMI_DW_BATCH", DW_BATCH) : DW_BATCH;
+    options["coalesce_h"] = k38 ? bench_env_u32("MOE_KIMI_H_COALESCE", 0u) : 0u;
+    if (k38) {
+        TT_FATAL(
+            (H_PIECES == 16 || H_PIECES == 32 || H_PIECES == 64) && (h_parts == 1 || h_parts == 2 || h_parts == 4) &&
+                down_batch >= 1 && down_batch <= 4,
+            "bad K38 params");
+        log_info(
+            tt::LogOp,
+            "K38 flow down={} dw={} gu={} pieces={} h_packets={} parts={} coalesce={}",
+            ND,
+            down_batch,
+            options.at("gate_up_reads_in_flight"),
+            options.at("gate_up_read_pieces"),
+            H_PIECES,
+            h_parts,
+            options.at("coalesce_h"));
+    }
 
     // ---- kernels + runtime args ----
     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
@@ -1104,7 +1133,7 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
              {"down_block_tiles", slot},
-             {"stream_h_halves", short_h && nblk % 2 == 0}});
+             {"stream_h_parts", nblk % h_parts == 0 ? h_parts : 1u}});
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
@@ -1124,7 +1153,7 @@ FlatProgramHandles add_flat_routed_expert_program(
             NOC::NOC_0,
             with_added(
                 writer_options(down_options, w_widx),
-                {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", DW_BATCH}}));
+                {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", down_batch}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
         const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
         for (uint32_t d : ds) {

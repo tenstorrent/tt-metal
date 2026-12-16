@@ -202,10 +202,23 @@ std::vector<std::vector<uint32_t>> chains(
         left.erase(nxt);
     }
     const uint32_t L = path.size() / n;
+    const char* balance_env = std::getenv("MOE_KIMI_BALANCE");
+    const unsigned balance = balance_env ? std::atoi(balance_env) : 0;
+    auto edge = [&](uint32_t i) -> size_t {
+        if (i == n) {
+            return path.size();
+        }
+        if (balance == 1) {
+            return i * path.size() / n;
+        }
+        if (balance == 2) {
+            return i * L + std::min<size_t>(i, path.size() % n);
+        }
+        return i * L;
+    };
     std::vector<std::vector<uint32_t>> out;
     for (uint32_t i = 0; i < n; ++i) {
-        const auto b = path.begin() + i * L;
-        out.emplace_back(b, i + 1 < n ? b + L : path.end());
+        out.emplace_back(path.begin() + edge(i), path.begin() + edge(i + 1));
     }
     return out;
 }
@@ -1234,13 +1247,16 @@ FlatRoutedExpertPlan make_plan(
             ids[d] = d;
         }
         // (hops on the chip's NoC torus: the device's whole NoC grid)
+        std::string segments;
         for (const auto& seg : chains(ids, p.down_cores, phys, p.down_chains, 1, device->grid_size())) {
+            segments += (segments.empty() ? "" : ",") + std::to_string(seg.size());
             p.down_chain_heads.push_back(seg.front());
             for (size_t i = 0; i + 1 < seg.size(); ++i) {
                 p.down_chain_successor[seg[i]] = seg[i + 1];
                 p.down_chain_predecessor[seg[i + 1]] = seg[i];
             }
         }
+        log_info(tt::LogOp, "K38 chains {}", segments);
     }
     return p;
 }

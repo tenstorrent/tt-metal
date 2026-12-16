@@ -118,7 +118,8 @@ void compute_schedule() {
         const uint32_t region_first_slot = schedule_page::load_word_ring_region(entry_load_word) * blocks_per_expert;
         const uint32_t base_block = (reads_per_load ? load : entry) * blocks_per_expert;
         const uint32_t first_slot = reads_per_load ? region_first_slot : (base_block % ring_blocks);
-        constexpr bool stream_h = get_named_compile_time_arg_val("stream_h_halves");
+        constexpr uint32_t h_parts = get_named_compile_time_arg_val("stream_h_parts");
+        constexpr bool stream_h = h_parts > 1;
         if constexpr (!stream_h) {
             cb_wait_front(h_cb, h_tiles);
         }
@@ -179,6 +180,11 @@ void compute_schedule() {
                         const uint32_t slot =
                             reads_per_load ? (region_first_slot + block) : ((base_block + block) % ring_blocks);
                         uint32_t run = all_landed ? kFreeingRunBlocks : 1u;
+                        if constexpr (stream_h && get_named_compile_time_arg_val("coalesce_h")) {
+                            if (all_landed && !freeing) {
+                                run = blocks_per_expert;
+                            }
+                        }
                         if (block + run > blocks_per_expert) {
                             run = blocks_per_expert - block;
                         }
@@ -188,8 +194,8 @@ void compute_schedule() {
                         // First traversal may start on half of h. Stop K runs at the midpoint
                         // until the second half is present. All later passes reuse the same h.
                         if constexpr (stream_h) {
-                            static_assert(!stream_h || blocks_per_expert % 2 == 0);
-                            constexpr uint32_t half = stream_h ? blocks_per_expert / 2 : 1;
+                            static_assert(blocks_per_expert % h_parts == 0);
+                            constexpr uint32_t half = blocks_per_expert / h_parts;
                             if (row == 0 && first_column == 0) {
                                 if (block % half == 0) {
                                     cb_wait_front(h_cb, (block + half) * k_tiles_per_block * row_tiles);

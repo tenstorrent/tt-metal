@@ -140,7 +140,7 @@ void kernel_main() {
         }
         // Forward in pieces as before. Publish each contiguous half to the local
         // unpacker as it lands. Only whole buffers consumed and forwarded earn credit.
-        constexpr uint32_t parts = get_named_compile_time_arg_val("stream_h_halves") ? 2 : 1;
+        constexpr uint32_t parts = get_named_compile_time_arg_val("stream_h_parts");
         constexpr uint32_t part_tiles = h_all_tiles / parts;
         static_assert(h_all_tiles % parts == 0 && h_pieces % parts == 0);
         while (h_pub < num_v * parts && arrived >= (h_pub + 1) * (h_pieces / parts) &&
