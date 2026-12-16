@@ -39,6 +39,13 @@ struct AutomatmulBandsProgramConfig {
     auto attribute_values() const { return std::forward_as_tuple(P, cs, ks, tile_h, swap, act, compact, l1b_kb); }
 };
 
+// NWT-3: the batched mode's variant flags for second operands and outputs in L1 (Automatmul2DChunk::bl1; DESIGN 2.43
+// NWT-3). A DRAM weight / output never takes them (its paths stay as they are: krn owns the DRAM writers).
+inline constexpr uint32_t BL1_TT2 = 1;      // L1 weight: tt-metal's in1 read (two slots: read, barrier, push)
+inline constexpr uint32_t BL1_WFLUSH = 2;   // L1 output: each subblock flushed, one write barrier at the kernel end
+inline constexpr uint32_t BL1_SPLIT = 4;    // L1 weight: the NoC1 RISC reads the odd tiles of every block (with TT2)
+inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each core's shard is its in1 CB
+
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.
 struct Automatmul2DChunk {
@@ -57,14 +64,15 @@ struct Automatmul2DChunk {
     uint32_t nobw = 1;          // ... of pcn columns along N (PF, AMM_NOBW)
     uint32_t bq = 0;            // NAT round 3: the batched mode: batches per core (0: not batched)
     uint32_t bg = 1;            // ... batch groups (cores: Nt / pcn columns x bg groups)
+    uint32_t bl1 = 0;           // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*; 0: none)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg);
+            bq, bg, bl1);
     }
 };
 

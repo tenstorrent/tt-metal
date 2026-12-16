@@ -885,9 +885,9 @@ BATCHED_L1 = {
 @pytest.mark.parametrize("case", list(BATCHED_L1))
 def test_io_batched_weight_l1(device, case):
     """NWT R3: batched second operands in L1 (runtime operands: a GDN recurrence's fp32 state, attention's K / V),
-    interleaved or sharded by batch, any float dtype. Refused for now (NWT-3, DESIGN 2.43: the batched mode measured
-    1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); the read-in-place check below runs
-    again once NWT-3 lands (AMM_NWT3=1)."""
+    interleaved or sharded by batch, any float dtype, read in place by the batched mode's L1 variants (NWT-3, DESIGN
+    2.43: whole batches per core, the L1 output flushed, the weight stream over both NoCs, a batch-sharded weight taken
+    in place as the in1 CB on its shard cores)."""
     c = BATCHED_L1[case]
     lead, M, K, N = c["lead"], c["M"], c["K"], c["N"]
     B = lead[0] * lead[1]
@@ -901,7 +901,7 @@ def test_io_batched_weight_l1(device, case):
         mc = ttnn.L1_MEMORY_CONFIG
     t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
     a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
-    if os.environ.get("AMM_NWT3", "0") != "1":
+    if c["w"] != "l1_i" and os.environ.get("AMM_NWT3", "0") != "1":  # NWT-3: the batch-sharded layout stays refused
         with pytest.raises(ValueError, match="NWT-3"):
             amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
                        memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -915,6 +915,38 @@ def test_io_batched_weight_l1(device, case):
     ref = a_q @ (w_dev.transpose(-1, -2) if c["trb"] else w_dev)
     check(f"batched_l1:{case}", w, y, ref, out_dt="fp32" if c["idt"] == ttnn.float32 else "bf16",
           shape=[*lead, M, N])
+
+
+def test_io_batched_weight_l1_inplace_moves(device):
+    """NWT-3 INPLACE: a batch-sharded L1 weight is the program's in1 CB (globally allocated on the shards). The cached
+    program serves every same-spec weight: the CB's address follows the call's weight (native_override), so a second
+    weight at another address, then the first again, all compute with their own values (none reads a moved shard)."""
+    if os.environ.get("AMM_NWT3", "0") != "1":
+        pytest.skip("a batch-sharded L1 weight is refused until NWT-3 brings P V to tt-metal's reuse program (AMM_NWT3=1 runs it)")
+    B, M, K, N = 8, 32, 256, 128
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
+    mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
+    torch.manual_seed(1)
+    a, a_q = act(device, (1, B, M, K), dtype=ttnn.bfloat16, mc=ttnn.L1_MEMORY_CONFIG)
+    k = ckc(device, ttnn.MathFidelity.HiFi2)
+
+    def weight(seed):
+        torch.manual_seed(seed)
+        return ttnn.from_torch(torch.randn(1, B, K, N) / math.sqrt(K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                               device=device, memory_config=mc)
+
+    t1 = weight(2)
+    filler = ttnn.from_torch(torch.zeros(1, 1, 32 * B, 128), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             device=device, memory_config=mc)  # the next weight's shards land elsewhere
+    t2 = weight(3)
+    assert t1.buffer_address() != t2.buffer_address()
+    for t in (t1, t2, t1):
+        y = amm.matmul(a, t, compute_kernel_config=k, memory_config=ttnn.L1_MEMORY_CONFIG)
+        w = amm._raw_weight(t, "HiFi2", False)
+        assert w.layout.l1_bps == 1 and len(w.layout.l1_shard_cores) == B, (w.layout.l1_bps, w.layout.l1_shard_cores)
+        check("batched_l1_inplace_moves", w, y, a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
+        ttnn.deallocate(y)
+    ttnn.deallocate(filler)
 
 
 @pytest.mark.parametrize("B, M, K, N", [(16, 32, 128, 512), (16, 32, 512, 128)])

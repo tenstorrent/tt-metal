@@ -316,14 +316,34 @@ void kernel_main() {
 
 //  READER
 #ifdef IN1_SHARDED
+#ifdef AMM_IN1_INPLACE
+    // NWT-3 (the batched mode): a weight L1-sharded by whole batches is this core's own shard, the in1 CB itself
+    // (globally allocated on the shard): every batch's blocks are in place
+    dfb_in1.reserve_back(in1_block_num_tiles * num_blocks_inner_dim * batch);
+    dfb_in1.push_back(in1_block_num_tiles * num_blocks_inner_dim * batch);
+#else
     dfb_in1.reserve_back(in1_block_num_tiles * num_blocks_inner_dim);
     dfb_in1.push_back(in1_block_num_tiles * num_blocks_inner_dim);
+#endif
 #elif !defined(ENABLE_GLOBAL_CB)
     uint32_t l1_write_addr_in1;
 
     [[maybe_unused]] const auto s1 = TensorAccessor(in1_args, in1_tensor_addr);
 #endif  // IN1_SHARDED / ENABLE_GLOBAL_CB
 
+#ifdef AMM_IN1_SPLIT
+    // NWT-3 (the batched mode, a weight in L1): the NoC1 RISC (mm2d_in0_sender.cpp, AMM_IN1_SPLIT) reads the odd tiles
+    // (h in1_block_w + w odd) of every in1 block into the same slot, through ILNOC1's handshake: per block this RISC
+    // posts the slot address (sem AMM_IL_SEM + 1) and its count (sem AMM_IL_SEM), reads the even tiles on NoC0, and
+    // pushes the block once the NoC1 RISC's count (sem AMM_IL_SEM + 2) has reached it. Both NoCs carry half of the
+    // L1-to-L1 weight stream (DESIGN.md 2.43 NWT-3).
+    volatile tt_l1_ptr uint32_t* amm_il_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
+    volatile tt_l1_ptr uint32_t* amm_il_addr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
+    volatile tt_l1_ptr uint32_t* amm_il_done =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
+    uint32_t amm_il_blk = 0;
+#endif
 #ifdef AMM_IL_NOC1
     // ILNOC1 (DESIGN.md 2.33 round 12): this core's cross-door bank (runtime arg AMM_IL_ARG; >= 8: none) is read by the
     // NoC1 RISC (in0r_il.cpp) into the same in1 block: per block this RISC posts the block's address (sem AMM_IL_SEM + 1)
@@ -786,6 +806,13 @@ void kernel_main() {
 
                         // Copy in1 block into CB, as the default kernel
                         uint32_t in1_tensor_row_start_tile_id = in1_tensor_current_inner_dim_block_start_tile_id;
+#ifdef AMM_IN1_SPLIT
+                        *amm_il_addr = static_cast<uint32_t>(in1_start_address);
+                        *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
+#endif
+#if defined(AMM_IN1_TRB8) && defined(AMM_IN1_SPLIT)
+#error "AMM_IN1_TRB8 reads whole K strips on one RISC (no AMM_IN1_SPLIT)"
+#endif
 #if defined(AMM_IN1_COLREAD) && defined(AMM_IN1_TRB8)
                         // BLK (DESIGN.md 2.46): an [N, K] weight's K strips. Pages n Kt + k0 + r + 8 j (j < q) are
                         // consecutive pages of bank (n Kt + k0 + r) % 8 (interleaved pages of tile size), so each
@@ -816,6 +843,9 @@ void kernel_main() {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
                                 uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
                                 for (uint32_t h = 0; h < in1_block_h; ++h) {
+#ifdef AMM_IN1_SPLIT
+                                    if (((h * in1_block_w + w) & 1) == 0)
+#endif
                                     noc.async_read(
                                         s1,
                                         dfb_in1,
@@ -842,6 +872,8 @@ void kernel_main() {
 #ifdef AMM_IL_NOC1
                                 if ((bw < num_blocks_w_dim - 1 || w < last_block_w) &&
                                     in1_tensor_tile_id % NUM_DRAM_BANKS != amm_il_xbank) {
+#elif defined(AMM_IN1_SPLIT)
+                                if ((bw < num_blocks_w_dim - 1 || w < last_block_w) && ((h * in1_block_w + w) & 1) == 0) {
 #else
                                 if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
 #endif
@@ -861,6 +893,11 @@ void kernel_main() {
 
                         // Barrier! make sure the reads are done
                         noc.async_read_barrier();
+#ifdef AMM_IN1_SPLIT
+                        while (*amm_il_done < amm_il_blk) {  // the NoC1 RISC's half of this block has landed
+                            invalidate_l1_cache();
+                        }
+#endif
 #ifdef AMM_IL_NOC1
                         if (amm_il_xbank < 8) {  // the NoC1 RISC's tiles of this block have landed
                             while (*amm_il_done < amm_il_blk) {
