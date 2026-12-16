@@ -31,16 +31,14 @@ PERF_CASES = {
 @skip_for_quasar
 @parametrize(
     case=list(PERF_CASES),
-    mm_throttle=[0],
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
 )
-def test_perf_relu_clamp_int(perf_report, case, mm_throttle, run_types, loop_factor):
+def test_perf_relu_clamp_int(perf_report, case, run_types, loop_factor):
     variant, threshold = PERF_CASES[case]
     run_relu_clamp(
         variant,
         threshold,
-        mm_throttle,
         is_perf=True,
         perf_report=perf_report,
         run_types=run_types,

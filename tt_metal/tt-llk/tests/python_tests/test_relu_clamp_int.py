@@ -3,10 +3,8 @@
 
 """Wormhole metal ``relu_clamp_int`` / ``relu_clamp_uint`` (Int32 / UInt32 relu_min / relu_max).
 
-The kernels store through ADDR_MOD_2 (ADDR_MOD_6 programmed to +2 by the init), except in a
-build with ``MM_THROTTLE > 0``, where a throttled matmul owns ADDR_MOD_6 and the body advances
-Dest itself. ``relu_clamp_int_test.cpp`` writes such a matmul ADDR_MOD_6 after the init in that
-build. Every row holds different words and several tiles share Dest, so a wrong Dest advance
+The kernels store through ADDR_MOD_2, which maps to ADDR_MOD_6 (dest += 2, the hw_configure
+invariant); the init programs only the SFPLOADMACRO state. Every row holds different words and several tiles share Dest, so a wrong Dest advance
 moves results between rows and tiles; the compare is exact.
 
 Wormhole only: Blackhole and Quasar keep their own relu_clamp implementations.
@@ -60,14 +58,6 @@ class RELU_CLAMP_THRESHOLD(TemplateParameter):
         return f"constexpr std::uint32_t RELU_CLAMP_THRESHOLD = {self.relu_clamp_threshold & UINT32_MASK:#x}u;"
 
 
-@dataclass
-class RELU_CLAMP_MM_THROTTLE(TemplateParameter):
-    mm_throttle: int = 0
-
-    def convert_to_cpp(self) -> str:
-        return f"#define MM_THROTTLE {self.mm_throttle}"
-
-
 def _stimuli(threshold: int, unsigned: bool, count: int) -> torch.Tensor:
     """Words around *threshold*, the type's extremes and random words, no two neighbours equal."""
     if unsigned:
@@ -101,7 +91,6 @@ def _golden(values: torch.Tensor, variant: int, threshold: int) -> torch.Tensor:
 def run_relu_clamp(
     variant: int,
     threshold: int,
-    mm_throttle: int = 0,
     input_dimensions=(64, 64),
     *,
     is_perf=False,
@@ -130,7 +119,6 @@ def run_relu_clamp(
             "templates": [
                 RELU_CLAMP_VARIANT(variant),
                 RELU_CLAMP_THRESHOLD(threshold),
-                *([RELU_CLAMP_MM_THROTTLE(mm_throttle)] if mm_throttle else []),
                 APPROX_MODE(ApproximationMode.No),
                 TILE_COUNT(tile_cnt),
                 LOOP_FACTOR(loop_factor),
@@ -176,23 +164,25 @@ _INT_RELU_MIN_THRESHOLDS = [0, 1, 6, 1000, 2**30, INT32_MAX, -1, -6, INT32_MIN +
 _INT_RELU_MAX_THRESHOLDS = [0, 6, 1000, INT32_MAX, -6]
 # Both halves of the uint32 path: threshold top bit clear and set.
 _UINT_THRESHOLDS = [0, 6, INT32_MAX, 2**31, 2**31 + 6, UINT32_MASK]
-_MM_THROTTLE = [0, 1]
 
 
-@parametrize(threshold=_INT_RELU_MIN_THRESHOLDS, mm_throttle=_MM_THROTTLE)
-def test_relu_min_int32(threshold, mm_throttle):
-    run_relu_clamp(RELU_MIN_INT, threshold, mm_throttle)
+@parametrize(threshold=_INT_RELU_MIN_THRESHOLDS)
+def test_relu_min_int32(threshold):
+    # A single parametrize axis arrives as a 1-tuple.
+    (threshold,) = threshold
+    run_relu_clamp(RELU_MIN_INT, threshold)
 
 
-@parametrize(threshold=_INT_RELU_MAX_THRESHOLDS, mm_throttle=_MM_THROTTLE)
-def test_relu_max_int32(threshold, mm_throttle):
-    run_relu_clamp(RELU_MAX_INT, threshold, mm_throttle)
+@parametrize(threshold=_INT_RELU_MAX_THRESHOLDS)
+def test_relu_max_int32(threshold):
+    # A single parametrize axis arrives as a 1-tuple.
+    (threshold,) = threshold
+    run_relu_clamp(RELU_MAX_INT, threshold)
 
 
 @parametrize(
     variant=[RELU_MIN_UINT, RELU_MAX_UINT],
     threshold=_UINT_THRESHOLDS,
-    mm_throttle=_MM_THROTTLE,
 )
-def test_relu_clamp_uint32(variant, threshold, mm_throttle):
-    run_relu_clamp(variant, threshold, mm_throttle)
+def test_relu_clamp_uint32(variant, threshold):
+    run_relu_clamp(variant, threshold)

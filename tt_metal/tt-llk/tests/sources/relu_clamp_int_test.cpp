@@ -6,9 +6,7 @@
 // relu_max_tile_* kernels), run through the production init and SFPU_UNARY_CALL over every tile.
 //
 // RELU_CLAMP_VARIANT: 0 int relu_min, 1 int relu_max, 2 uint relu_min, 3 uint relu_max.
-// RELU_CLAMP_THRESHOLD carries the raw 32-bit threshold word. With MM_THROTTLE > 0 a throttled
-// matmul's ADDR_MOD_6 is written between the init and the first body, so a body that still
-// advances Dest through ADDR_MOD_6 stores every row to the same place.
+// RELU_CLAMP_THRESHOLD carries the raw 32-bit threshold word.
 
 #include <algorithm>
 #include <cstdint>
@@ -102,10 +100,6 @@ static void relu_clamp_init()
 {
     // As relu_clamp_int_tile_init.
     llk_math_eltwise_unary_sfpu_init<SfpuType::relu_min>(sfpu::relu_clamp_int_init);
-#if defined(MM_THROTTLE) && MM_THROTTLE > 0
-    // The throttled matmul MOP's ADDR_MOD_6: no Dest advance.
-    ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}}.set(ADDR_MOD_6);
-#endif
 }
 
 static void relu_clamp_tile(const std::uint32_t dst_index)
