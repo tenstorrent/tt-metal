@@ -234,7 +234,7 @@
 - name: Qwen3.8 unit tests
   cmd: |
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_DISABLE_ETH=1
-    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.8-27B
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.8-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.8-27B
     # Deselections (-k) drop tests subsumed by stricter ones in this leg or dead under CI; see PR 55548 review notes.
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_attention_tp.py
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
@@ -267,7 +267,7 @@
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # Longest recent Qwen3.6 run 44 min, plus about 7 min cold weight conversion (no TT_CACHE_PATH), minus the removed
+      # Longest recent Qwen3.6 run 44 min, plus about 7 min cold weight conversion (cold TT_CACHE_PATH cache), minus the removed
       # test_spec_batched_lossless; 57 keeps the bh_quietbox_2 unit_tier1 bucket at its 502-min budget.
       timeout: 57
       tier: 1
