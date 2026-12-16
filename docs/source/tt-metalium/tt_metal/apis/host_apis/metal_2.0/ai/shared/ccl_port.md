@@ -18,7 +18,7 @@
 | `append_routing_plane_connection_manager_rt_args` with one link per worker | the same, with several targets | [RoutingPlaneConnectionManager](#routingplaneconnectionmanager) |
 | RPCM with auto-selected or per-route links | **Unsupported** | [Appendix A](../audit/metal2_audit.md#routingplaneconnectionmanager-with-per-route-or-auto-selected-links--unsupported) |
 | Fabric mux (`FabricMuxConfig`, mux V2) | **Unsupported** | [Appendix A](../audit/metal2_audit.md#fabric-mux--unsupported) |
-| `H2DSocket` / `D2HSocket`, a peer address sent over a socket, a socket config address the binding can't carry | **Unsupported** | [Appendix A](../audit/metal2_audit.md#sockets-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported) |
+| `H2DSocket` / `D2HSocket` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#h2d--d2h-socket--unsupported) |
 | `*FusedOpSignaler`, `GlobalCircularBuffer` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) |
 
 **Program shape.** CCL factories build one program per mesh coordinate (a per-coordinate `create_descriptor`, or a `WorkloadDescriptor`), so they target [`MeshWorkloadSpecFactoryConcept`](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept). Keep one `PerCoordProgram` per coordinate, with `range = ttnn::MeshCoordinateRange(coord)`. Fabric targets resolve per device, and a device at the end of a line simply has fewer connections in its own spec. Don't merge coordinates into wider ranges: that is an optimization, not port work. **A ported-from factory that already merges** (`merge_per_device_programs = true`, e.g. `dit_fused_distributed_rmsnorm`) ports only if the merge survives whole, per [TTNN integration](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept): splitting it adds host dispatch work on every call, and a port must be performance-neutral. One `ProgramSpec` must resolve its fabric targets on every device of its range, and a kernel's bound sides are fixed per compiled program. So the legacy range ports as one entry only on a 1D fabric (2D targets are absolute peers) and only when every device in it has the same set of sides, as on a ring. `pad_per_device_runtime_args = true` is the cue that it doesn't: the legacy merge pads the devices with fewer connections. Otherwise stop. Fabric connection args that differ per device become framework-owned per-device run args on their own.
@@ -123,7 +123,7 @@ uint32_t out_ready_addr = GlobalSemaphore(global_sem::out_ready).address();
 
 ## MeshSockets
 
-A device-to-device `MeshSocket` is a user-managed resource, like a `GlobalSemaphore`: the program declares a parameter, one data-movement kernel on each endpoint node binds it, and each execution supplies the object. The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.mesh_socket_parameters`, `KernelSpec::advanced_options.mesh_socket_bindings`, and `ProgramRunArgs::advanced_options.mesh_socket_args` (`experimental/metal2_host_api/mesh_socket_parameter.hpp`, `advanced_options.hpp`). `H2DSocket` and `D2HSocket` (host-to-device and device-to-host streams over PCIe) are separate classes, not kinds of `MeshSocket`. They have no binding; they are [Appendix A](../audit/metal2_audit.md#sockets-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
+A device-to-device `MeshSocket` is a user-managed resource, like a `GlobalSemaphore`: the program declares a parameter, one data-movement kernel on each endpoint node binds it, and each execution supplies the object. The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.mesh_socket_parameters`, `KernelSpec::advanced_options.mesh_socket_bindings`, and `ProgramRunArgs::advanced_options.mesh_socket_args` (`experimental/metal2_host_api/mesh_socket_parameter.hpp`, `advanced_options.hpp`). `H2DSocket` and `D2HSocket` (host-to-device and device-to-host streams over PCIe) are separate classes, not kinds of `MeshSocket`. They have no binding; they are [Appendix A](../audit/metal2_audit.md#h2d--d2h-socket--unsupported).
 
 ```cpp
 // Legacy (per coordinate, per endpoint core):
@@ -140,7 +140,7 @@ run_params.advanced_options.mesh_socket_args = {
 ```
 
 - **One parameter per distinct socket**, named for its role. The address RTA, its index constant (`send_async_writer_socket_config_addr_arg_index`), and its `// smuggled-rta-ok` comment drop with it ([Dropped Plumbing](../port/metal2_port.md#dropped-plumbing)).
-- **One binding kernel per node.** The kernel that read the legacy address binds the socket. Every node of that kernel must be an endpoint core of the socket on every device of the program; the run args are rejected otherwise. If the legacy factory gives the address to a compute kernel, or to two kernels on one node, stop: that is [Appendix A](../audit/metal2_audit.md#sockets-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
+- **One binding kernel per node.** The kernel that read the legacy address binds the socket. Every node of that kernel must be an endpoint core of the socket on every device of the program; the run args are rejected otherwise.
 - **The address is `get_config_buffer_address()`.** It equals `get_config_buffer()->address()` unless the socket's config buffer uses per-core allocation. If the legacy factory passes `->address()` for a per-core socket, the port changes the value: stop and report it.
 - **The argument is a non-owning reference,** resolved to the address when the run args are set. The socket must outlive the program's executions, which a caller-supplied socket does.
 
@@ -160,7 +160,7 @@ run_args.advanced_options.mesh_socket_args = {
 return run_args;
 ```
 
-**The adapter doesn't rebind a socket and doesn't check for one.** A factory that binds a socket without an override, or with an override that omits it, keeps the miss's socket on every hit, with no error. If the legacy factory doesn't re-apply the socket on a hit, the audit gates on it ([Appendix A](../audit/metal2_audit.md#sockets-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported)).
+**The adapter doesn't rebind a socket and doesn't check for one.** A factory that binds a socket without an override, or with an override that omits it, keeps the miss's socket on every hit, with no error.
 
 ### Kernel side
 
@@ -177,8 +177,6 @@ SocketSenderInterface sender_socket = create_sender_socket_interface(mesh_socket
 
 - **Use the overload that the legacy kernel used:** `create_sender_socket_interface` for a sender socket, `create_receiver_socket_interface` for a receiver socket.
 - **Change nothing downstream.** Page-size setup, `socket_reserve_pages`, `socket_push_pages`, `socket_wait_for_pages`, `socket_pop_pages`, `fabric_socket_notify_*` and the rest stay as legacy has them.
-- **The token gives no address.** A legacy kernel that uses the config address for anything other than building the interface (a helper that takes the address, reads of config words) has no mapping: stop.
-- **A peer address sent over the socket** (a kernel that receives an L1 or tensor base address in a socket page and then reads or writes the peer's memory there) has no mapping either: [Appendix A](../audit/metal2_audit.md#sockets-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
 
 ## Fabric connections
 
@@ -308,6 +306,6 @@ Summarized here; the recognition signals are in [Appendix A](../audit/metal2_aud
 - **Different links for the targets of one RPCM**, including auto-selected links.
 - **A `GlobalSemaphore` in a compute kernel.**
 - **A caller `GlobalSemaphore` that no override re-applies on a cache hit.**
-- **`H2DSocket` / `D2HSocket`**, a **peer address sent over a socket** (the `send_direct_async` / `recv_direct_async` pair), and a **socket config address the binding can't carry** (a compute kernel, two kernels on one node, a use other than `create_*_socket_interface`, or no override that re-applies it). A device-to-device socket config address ports ([MeshSockets](#meshsockets)).
+- **`H2DSocket` / `D2HSocket`**: host-to-device and device-to-host streams over PCIe. The socket binding accepts only a device-to-device `MeshSocket` ([MeshSockets](#meshsockets)).
 - **`*FusedOpSignaler`**: fused matmul+CCL ops read runtime args across ops by position. The Metal 2.0 matmul forks reject a fused op on purpose.
 - **`GlobalCircularBuffer`**, already gated.
