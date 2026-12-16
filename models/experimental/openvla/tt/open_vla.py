@@ -195,12 +195,7 @@ def permute_hf_to_meta_qk(tensor: torch.Tensor, n_heads: Optional[int] = None, h
             .contiguous()
         )
     if tensor.ndim == 1:
-        return (
-            tensor.reshape(inferred_heads, 2, half_head_dim)
-            .transpose(1, 2)
-            .reshape(out_dim)
-            .contiguous()
-        )
+        return tensor.reshape(inferred_heads, 2, half_head_dim).transpose(1, 2).reshape(out_dim).contiguous()
     return tensor
 
 
@@ -689,14 +684,10 @@ class OpenVLALanguageModel(GenerationMixin):
 
         rope_setup = self.model[0].rope_setup
         cos_prefill = (
-            rope_setup.cos_matrix_prefill
-            if hasattr(rope_setup, "cos_matrix_prefill")
-            else rope_setup.cos_matrix
+            rope_setup.cos_matrix_prefill if hasattr(rope_setup, "cos_matrix_prefill") else rope_setup.cos_matrix
         )
         sin_prefill = (
-            rope_setup.sin_matrix_prefill
-            if hasattr(rope_setup, "sin_matrix_prefill")
-            else rope_setup.sin_matrix
+            rope_setup.sin_matrix_prefill if hasattr(rope_setup, "sin_matrix_prefill") else rope_setup.sin_matrix
         )
         tt_rot_mats_prefill_global = [
             cos_prefill[:, :, : inputs_embeds.shape[2], :],
@@ -1333,9 +1324,9 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             not hasattr(past_key_values, "get_seq_length") or past_key_values.get_seq_length() > 0
         )
         if (input_ids.shape[0] == pixel_values.shape[0]) or (inputs_embeds.shape[0] == pixel_values.shape[0]):
-            assert not (self.ttnn_device is None and has_nonempty_past), (
-                "Unexpected key `past_key_values` provided during multi-modal forward!"
-            )
+            assert not (
+                self.ttnn_device is None and has_nonempty_past
+            ), "Unexpected key `past_key_values` provided during multi-modal forward!"
             assert labels is None
 
             # Visual Feature Extraction
