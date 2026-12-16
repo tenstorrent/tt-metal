@@ -239,6 +239,22 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape)
             cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ROW0_MASK_1);
         }
     }
+
+    // The result holds only faces 0 and 2 (row), 0 and 1 (column) or 0 (scalar).
+    // Mask 0 drops every datum of the other faces, whatever is left in Dst there.
+    if (tensor_shape.total_num_faces() == 4 && tensor_shape.face_r_dim == FACE_R_DIM)
+    {
+        if constexpr (REDUCE_DIMENSION != ReduceDim::REDUCE_COL)
+        {
+            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE1_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
+            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
+        }
+        if constexpr (REDUCE_DIMENSION != ReduceDim::REDUCE_ROW)
+        {
+            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE2_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
+            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
+        }
+    }
 }
 
 /**
