@@ -120,17 +120,17 @@ def verify(cv, ci, base, ctrl, bufs, a_in, U, nmax):
     return a_in
 
 
-def draw(pair, cv, ci, bufs, embed, step, shard, tile_pairs=False, tile_out=False):
-    """s2_draw.cpp for draft step ``step``: pair_select's outputs (tok uint32 RM [U,1], emb bf16 RM [1,1,U,E][, emb_t TILE]) with the
-    sampled users' tokens drawn from q (and their law rows written to the store)."""
-    U, W = int(pair.shape[2]), int(pair.shape[3])
+def draw(gsrc, cv, ci, bufs, embed, step, tile_out=False):
+    """s2_draw.cpp for draft step ``step``: (tok uint32 RM [U,1], emb bf16 RM [1,1,U,E][, emb_t TILE]) as pair_select returns them; the token
+    is the stock tail's draft (``gsrc`` uint32 RM [5U,1], row step U + u) for draft-mode-0 users and a draw from q for the others (their law
+    rows written to the store)."""
+    U = int(cv.shape[2])
     E = int(embed.shape[-1])
-    cols = W // 64 if tile_pairs else W // 2
-    assert U <= 32 and 0 <= step < BLOCK and int(cv.shape[2]) == U and int(cv.shape[-1]) == NCOL * KC
-    assert pair.dtype == ttnn.float32 and pair.layout == ttnn.TILE_LAYOUT
+    assert U <= 32 and 0 <= step < BLOCK and int(cv.shape[-1]) == NCOL * KC
+    assert gsrc.layout == ttnn.ROW_MAJOR_LAYOUT and gsrc.dtype == ttnn.uint32 and int(gsrc.buffer_page_size()) == 4
     assert embed.layout == ttnn.ROW_MAJOR_LAYOUT and embed.dtype == ttnn.bfloat16
     assert not tile_out or E % 32 == 0
-    mesh = pair.device()
+    mesh = cv.device()
     dram = ttnn.DRAM_MEMORY_CONFIG
     tok = ttnn.allocate_tensor_on_device(ttnn.Shape([U, 1]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
     emb = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, U, E]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
@@ -141,6 +141,7 @@ def draw(pair, cv, ci, bufs, embed, step, shard, tile_pairs=False, tile_out=Fals
     )
     ib = _ib(ci)
     pslot, sslot = int(bufs.par.buffer_aligned_page_size()), int(bufs.store.buffer_aligned_page_size())
+    gslot = int(gsrc.buffer_aligned_page_size())
     assert pslot % 64 == 0 and sslot % 64 == 0
     cores = _cores(mesh, U)
     core_set = _crs(cores)
@@ -148,18 +149,51 @@ def draw(pair, cv, ci, bufs, embed, step, shard, tile_pairs=False, tile_out=Fals
     for u, (cx, cy) in enumerate(cores):
         rt[cx][cy] = [u]
     emb_page = E * 2
-    ct = [0, int(shard), cols, emb_page, int(tile_pairs), int(step), ib, pslot, sslot, int(tile_out), U]
-    for t in (pair, tok, embed, emb, cv, ci, bufs.par, bufs.store, emb_t if tile_out else emb):
+    ct = [0, emb_page, int(step), ib, pslot, sslot, int(tile_out), U, gslot]
+    for t in (gsrc, tok, embed, emb, cv, ci, bufs.par, bufs.store, emb_t if tile_out else emb):
         ct += _acc(t)
-    ot = 64 * 2 * cols if tile_pairs else 64
-    scratch = ot + 64 + 2 * _up64(emb_page) + 512 + pslot + sslot + NCOL * 2048 + NCOL * 1024 * ib + 4 + 8 * KC
-    common = [t.buffer_address() for t in (pair, tok, embed, emb, cv, ci, bufs.par, bufs.store)]
+    scratch = (
+        _up64(gslot) + 64 + 2 * _up64(emb_page) + 512 + pslot + sslot + NCOL * 2048 + NCOL * 1024 * ib + 4 + 8 * KC
+    )
+    common = [t.buffer_address() for t in (gsrc, tok, embed, emb, cv, ci, bufs.par, bufs.store)]
     if tile_out:
         common.append(emb_t.buffer_address())
     kern = _kernel(f"{KDIR}/s2_draw.cpp", core_set, ct, rt, ttnn.ReaderConfigDescriptor(), common)
     prog = ttnn.ProgramDescriptor(
         kernels=[kern], semaphores=[], cbs=[_cb(core_set, 0, 1, _up64(scratch), ttnn.float32)]
     )
-    prog.custom_program_hash = _hash(0xD21, tuple(ct))
-    ttnn.generic_op([pair, embed, cv, ci, bufs.par, tok, emb, bufs.store] + ([emb_t] if tile_out else []), prog)
+    prog.custom_program_hash = _hash(0xD22, tuple(ct))
+    ttnn.generic_op([gsrc, embed, cv, ci, bufs.par, tok, emb, bufs.store] + ([emb_t] if tile_out else []), prog)
     return (tok, emb, emb_t) if tile_out else (tok, emb)
+
+
+def blend(a, b, bufs, U):
+    """s2_blend.cpp: quantized confidences uint32 [1, 5U]: b where the user's draft mode is 1, else a (the stock tail's)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt.draft_fused import _rm_pages
+
+    mesh = a.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 5 * U]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    (pa, ea), (pb, eb) = _rm_pages(a), _rm_pages(b)
+    slot = _up64(max(int(a.buffer_aligned_page_size()), int(b.buffer_aligned_page_size())))
+    pslot = int(bufs.par.buffer_aligned_page_size())
+    core_set = _crs([(0, 0)])
+    io = [a, b, bufs.par, out]
+    ct = [0, U, ea, eb, slot, pslot]
+    for t in io:
+        ct += _acc(t)
+    n = 5 * U
+    scratch = (-(-n // ea) + -(-n // eb)) * slot + U * pslot + _up64(4 * n)
+    kern = _kernel(
+        f"{KDIR}/s2_blend.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=[_cb(core_set, 0, 1, _up64(scratch), ttnn.uint32)])
+    prog.custom_program_hash = _hash(0xD23, tuple(ct))
+    ttnn.generic_op(io, prog)
+    return out

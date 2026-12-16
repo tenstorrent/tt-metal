@@ -1,40 +1,30 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// spec2 Stage B draft step (DSV41_SPEC2_SAMPLED, trace B2 of a sampled round), one core per user u:
-// mhc_kernels/pair_select.cpp (the greedy token from the gathered (max, index) pairs, the markov-embedding row of the
-// token, optional TILE copy) where the user's draft mode is 0; where it is 1 the token is drawn from the drafter law q
-// (tt/spec2_stageb.law over the gathered top-32 candidates of the biased logits, the request's 1/T / top-p / top-k)
-// with the step's 24-bit uniform, and the law, the token and the support size go to the store row 5 u + STEP for the
-// verify of the next round. Arithmetic: s2_common.hpp == tt/spec2_stageb.py.
+// spec2 Stage B draft step (DSV41_SPEC2_SAMPLED, trace B2 of a sampled round), one core per user u. Where the user's
+// draft mode is 0 the token is the stock markov tail's draft of this step (gsrc row STEP U + u: greedy drafts exactly
+// as with Stage B off); where it is 1 the token is drawn from the drafter law q (tt/spec2_stageb.law over the gathered
+// top-32 candidates of the biased logits, the request's 1/T / top-p / top-k) with the step's 24-bit uniform, and the
+// law, the token and the support size go to the store row 5 u + STEP for the next round's verify. Outputs as
+// pair_select: the token, the markov-embedding row of the token, optionally its TILE copy. Arithmetic: s2_common.hpp ==
+// tt/spec2_stageb.py.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "s2_common.hpp"
 
-static inline float as_f(uint32_t b) {
-    union {
-        uint32_t u;
-        float f;
-    } c;
-    c.u = b;
-    return c.f;
-}
-
 void kernel_main() {
     constexpr uint32_t cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t SHARD = get_compile_time_arg_val(1);
-    constexpr uint32_t COLS = get_compile_time_arg_val(2);
-    constexpr uint32_t EMB_PAGE = get_compile_time_arg_val(3);
-    constexpr uint32_t TILE_PAIRS = get_compile_time_arg_val(4);
-    constexpr uint32_t STEP = get_compile_time_arg_val(5);
-    constexpr uint32_t IB = get_compile_time_arg_val(6);
-    constexpr uint32_t PSLOT = get_compile_time_arg_val(7);
-    constexpr uint32_t SSLOT = get_compile_time_arg_val(8);
-    constexpr uint32_t TILE_OUT = get_compile_time_arg_val(9);
-    constexpr uint32_t NU = get_compile_time_arg_val(10);
-    constexpr auto p_args = TensorAccessorArgs<11>();
-    constexpr auto t_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
+    constexpr uint32_t EMB_PAGE = get_compile_time_arg_val(1);
+    constexpr uint32_t STEP = get_compile_time_arg_val(2);
+    constexpr uint32_t IB = get_compile_time_arg_val(3);
+    constexpr uint32_t PSLOT = get_compile_time_arg_val(4);
+    constexpr uint32_t SSLOT = get_compile_time_arg_val(5);
+    constexpr uint32_t TILE_OUT = get_compile_time_arg_val(6);
+    constexpr uint32_t NU = get_compile_time_arg_val(7);
+    constexpr uint32_t GSLOT = get_compile_time_arg_val(8);
+    constexpr auto g_args = TensorAccessorArgs<9>();
+    constexpr auto t_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto e_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
     constexpr auto o_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
     constexpr auto cv_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
@@ -42,13 +32,12 @@ void kernel_main() {
     constexpr auto pa_args = TensorAccessorArgs<ci_args.next_compile_time_args_offset()>();
     constexpr auto st_args = TensorAccessorArgs<pa_args.next_compile_time_args_offset()>();
     constexpr auto ot_args = TensorAccessorArgs<st_args.next_compile_time_args_offset()>();
-    constexpr uint32_t TILE = 4096;
     constexpr uint32_t CI_TILE = 1024 * IB;
     static_assert(STEP < 5 && NU <= 32);
 
     const uint32_t u = get_arg_val<uint32_t>(0);
     Noc noc;
-    const auto p_acc = TensorAccessor(p_args, get_common_arg_val<uint32_t>(0), TILE);
+    const auto g_acc = TensorAccessor(g_args, get_common_arg_val<uint32_t>(0), GSLOT);
     const auto t_acc = TensorAccessor(t_args, get_common_arg_val<uint32_t>(1), 4);
     const auto e_acc = TensorAccessor(e_args, get_common_arg_val<uint32_t>(2), EMB_PAGE);
     const auto o_acc = TensorAccessor(o_args, get_common_arg_val<uint32_t>(3), EMB_PAGE);
@@ -58,10 +47,10 @@ void kernel_main() {
     const auto st_acc = TensorAccessor(st_args, get_common_arg_val<uint32_t>(7), SSLOT);
     experimental::CB cb(cb_id);
     cb.reserve_back(1);
-    // L1: pair rows (64 B per tile read) | token word + embedding row | TILE-out rows | zeros | par | store row | cv
-    // tiles | ci tiles
-    constexpr uint32_t OPAIR = 0;
-    constexpr uint32_t OT = TILE_PAIRS ? 64 * 2 * COLS : 64;
+    // L1: stock token page | token word + embedding row | TILE-out rows | zeros | par | store row | cv tiles | ci tiles
+    // | law
+    constexpr uint32_t OG = 0;
+    constexpr uint32_t OT = ((GSLOT + 63) / 64) * 64;
     constexpr uint32_t EP64 = ((EMB_PAGE + 63) / 64) * 64;
     constexpr uint32_t OC = OT + 64 + EP64, OZ = OC + EP64;
     constexpr uint32_t OPAR = OZ + 512;
@@ -71,40 +60,10 @@ void kernel_main() {
     constexpr uint32_t OLAW = OCI + s2::NCOL * CI_TILE;  // the law (kept off the small data-movement stack)
     const uint32_t base = cb.get_write_ptr();
 
-    const uint32_t roff = ((u >> 4) << 11) + ((u & 15) << 6);
     noc.async_read(pa_acc, cb, PSLOT, {.page_id = u, .offset_bytes = 0}, {.offset_bytes = OPAR});
-    if constexpr (TILE_PAIRS) {
-        for (uint32_t t = 0; t < 2 * COLS; ++t) {
-            noc.async_read(p_acc, cb, 64, {.page_id = t, .offset_bytes = roff}, {.offset_bytes = OPAIR + t * 64});
-        }
-    } else {
-        noc.async_read(p_acc, cb, 64, {.page_id = 0, .offset_bytes = roff}, {.offset_bytes = OPAIR});
-    }
+    noc.async_read(g_acc, cb, GSLOT, {.page_id = STEP * NU + u, .offset_bytes = 0}, {.offset_bytes = OG});
     noc.async_read_barrier();
-    volatile tt_l1_ptr uint32_t* pr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + OPAIR);
-    uint32_t best = 0, il = 0;
-    if constexpr (TILE_PAIRS) {
-        float bv = as_f(pr[0]);
-        for (uint32_t c = 1; c < COLS; ++c) {
-            const float v = as_f(pr[32 * c]);
-            if (v > bv) {
-                bv = v;
-                best = c;
-            }
-        }
-        il = (uint32_t)as_f(pr[32 * best + 16]);
-    } else {
-        float bv = as_f(pr[0]);
-        for (uint32_t c = 1; c < COLS; ++c) {
-            const float v = as_f(pr[2 * c]);
-            if (v > bv) {
-                bv = v;
-                best = c;
-            }
-        }
-        il = (uint32_t)as_f(pr[2 * best + 1]);
-    }
-    uint32_t tok = best * SHARD + il;
+    uint32_t tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + OG)[0];
     const uint32_t* par = reinterpret_cast<const uint32_t*>(base + OPAR);
     if (par[s2::P_DRAFT] != 0) {
         for (uint32_t t = 0; t < s2::NCOL; ++t) {

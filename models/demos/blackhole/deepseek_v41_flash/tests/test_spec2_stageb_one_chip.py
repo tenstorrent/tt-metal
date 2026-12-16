@@ -7,11 +7,12 @@ cands   ``local_cands`` (typecast + ttnn.topk) of 8 column logits: values / ids 
 verify  ``s2_verify.cpp`` at U = 1 / 2 / 4 x n = 4 / 6 (+ a ragged span case): greedy / match / block / token rows, a draft that is not the
         store's token (fallback), g < n - 1; a_in and the debug rows equal spec2_stageb.verify_user bit for bit; (tau, Y) of the rule rows vs
         spec2_verify.verify_block / verify_token on the same laws and uniforms (agreement rate reported, >= 99 %).
-draw    ``s2_draw.cpp`` at U = 1 / 2 / 4, steps 0 / 4, tile_out on / off: greedy users equal pair_select (token, embedding row, TILE copy) bit for
-        bit; sampled users' token and store row equal spec2_stageb.draw_step.
+draw    ``s2_draw.cpp`` at U = 1 / 2 / 4, steps 0 / 2 / 4, tile_out on / off: draft-mode-0 users take the stock tail's token bit for bit;
+        sampled users' token and store row equal spec2_stageb.draw_step; embedding row / TILE copy = the table row of the token.
+blend   ``s2_blend.cpp``: the confidences of draft-mode-0 users from the stock tail, of the others from the sampled tail.
 law     device law check of the verify program: fixed target laws P_0..P_g and drafter laws Q_0..Q_{g-1}, drafts drawn from Q on the host, 3,000
         rounds per rule with fresh uniforms; chi-square of the emitted 2-token histogram against P_0 x P_1.
-Env: S2_ONLY (comma list of the above), S2_LAW_ROUNDS (default 3000), S2_OUT (json results file).
+Env: S2_ONLY (comma list of cands, verify, draw, blend, law), S2_LAW_ROUNDS (default 3000), S2_OUT (json results file).
 """
 
 import json
@@ -25,7 +26,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as D
 from models.demos.blackhole.deepseek_v41_flash.tt import spec2_stageb as S
 from models.demos.blackhole.deepseek_v41_flash.tt import spec2_verify as R
 
-ONLY = os.environ.get("S2_ONLY", "cands,verify,draw,law").split(",")
+ONLY = os.environ.get("S2_ONLY", "cands,verify,draw,blend,law").split(",")
 RES = {}
 
 
@@ -235,34 +236,29 @@ def test_verify_one_chip(mesh_device):
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @torch.no_grad()
 def test_draw_one_chip(mesh_device):
+    """s2_draw: draft-mode-0 users take the stock tail's token (gsrc row step U + u) bit for bit; sampled users = spec2_stageb.draw_step
+    (token and store row); embedding row and TILE copy = the table row of the token (TILE: +0.0 for zeros, as pair_select / tilize).
+    """
     if "draw" not in ONLY:
         pytest.skip("S2_ONLY")
-    from models.demos.blackhole.deepseek_v41_flash.tt.pair_select import pair_select
-
     md = mesh_device
     gen = torch.Generator().manual_seed(21)
     V, E = S.NCOL * S.SHARD, 256
     embed_h = torch.randn(V, E, generator=gen).to(torch.bfloat16)
-    embed_h[5, :7] = -0.0
+    embed_h[:, :3] = -0.0
     embed = ttnn.from_torch(
         embed_h, device=md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     ok_all, cases = True, 0
     for U in (1, 2, 4):
-        for step in (0, 4):
+        for step in (0, 2, 4):
             for tile_out in (False, True):
                 bufs = D.Spec2Buffers(md, U)
                 hot = torch.randperm(V, generator=gen)[:10].tolist()
                 cv, ci = _dev_cands(md, _col_logits(U, gen, hot))
                 hc = _host_cands(cv, ci)
-                # gathered (max, idx) pairs, tile_pairs layout: [U, 64 * cols], max of column c at col 0 of tile 2c, its index at col 0 of tile 2c+1
-                pr = torch.zeros(U, 64 * S.NCOL)
-                for u in range(U):
-                    for c in range(S.NCOL):
-                        pr[u, 64 * c] = float(torch.randn(1, generator=gen))
-                        pr[u, 64 * c + 32] = float(torch.randint(0, S.SHARD, (1,), generator=gen))
-                    pr[u, 64 * 3] = pr[u, 64 * 5]  # a tie: the lower column wins
-                pair = ttnn.from_torch(pr.reshape(1, 1, U, -1), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                gh = torch.randint(0, V, (5 * U, 1), generator=gen)
+                gsrc = _rm_u32(md, gh)
                 pars = []
                 for u in range(U):
                     p = [0] * S.PAR_W
@@ -276,20 +272,19 @@ def test_draw_one_chip(mesh_device):
                     pars.append(p)
                 bufs.upload(torch.tensor(pars))
                 _store_upload(md, bufs, {})
-                outs = D.draw(pair, cv, ci, bufs, embed, step, S.SHARD, tile_pairs=True, tile_out=tile_out)
-                refs = pair_select(pair, S.SHARD, embed, tile_pairs=True, tile_out=tile_out)
+                outs = D.draw(gsrc, cv, ci, bufs, embed, step, tile_out=tile_out)
                 tok = ttnn.to_torch(outs[0]).reshape(-1).long()
-                rtok = ttnn.to_torch(refs[0]).reshape(-1).long()
                 st = ttnn.to_torch(bufs.store).reshape(5 * U, S.ST_W).long()
                 for u in range(U):
-                    t_ref, row_ref = S.draw_step(pars[u], hc[u][0], hc[u][1], int(rtok[u]), step)
+                    t_ref, row_ref = S.draw_step(pars[u], hc[u][0], hc[u][1], int(gh[step * U + u]), step)
                     good = int(tok[u]) == t_ref
                     if row_ref is not None:
                         good &= st[5 * u + step].tolist() == row_ref
+                    else:
+                        good &= int(tok[u]) == int(gh[step * U + u])
                     ok_all &= good
                     if not good:
                         print(f"S2 draw MISMATCH U={U} step={step} u={u}: dev {int(tok[u])} ref {t_ref}")
-                # embedding rows / TILE copy: equal to pair_select's when every user is greedy-selected, else to the embedding of the token
                 emb = ttnn.to_torch(outs[1]).reshape(U, E)
                 ok_all &= bool(torch.equal(emb.view(torch.int16), embed_h[tok].view(torch.int16)))
                 if tile_out:
@@ -297,14 +292,37 @@ def test_draw_one_chip(mesh_device):
                     want = embed_h[tok].clone()
                     want[want == 0] = 0.0
                     ok_all &= bool(torch.equal(et.view(torch.int16), want.view(torch.int16)))
-                    if all(p[S.P_DRAFT] == 0 for p in pars):
-                        ok_all &= bool(
-                            torch.equal(et.view(torch.int16), ttnn.to_torch(refs[2]).reshape(U, E).view(torch.int16))
-                        )
                 cases += 1
     RES["draw"] = dict(cases=cases, all_exact=ok_all)
     _done()
     assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@torch.no_grad()
+def test_blend_one_chip(mesh_device):
+    """s2_blend: element i U + u = b where user u's draft mode is 1, else a."""
+    if "blend" not in ONLY:
+        pytest.skip("S2_ONLY")
+    md = mesh_device
+    gen = torch.Generator().manual_seed(41)
+    ok = True
+    for U in (1, 2, 4):
+        bufs = D.Spec2Buffers(md, U)
+        dm = [(u * 7 + 1) % 2 for u in range(U)]
+        pars = [[0] * S.PAR_W for _ in range(U)]
+        for u in range(U):
+            pars[u][S.P_DRAFT] = dm[u]
+        bufs.upload(torch.tensor(pars))
+        ah = torch.randint(0, 65536, (1, 5 * U), generator=gen)
+        bh = torch.randint(0, 65536, (1, 5 * U), generator=gen)
+        out = D.blend(_rm_u32(md, ah), _rm_u32(md, bh), bufs, U)
+        got = ttnn.to_torch(out).reshape(-1).long()
+        want = torch.tensor([int(bh[0, i]) if dm[i % U] else int(ah[0, i]) for i in range(5 * U)])
+        ok &= bool(torch.equal(got, want))
+    RES["blend"] = dict(all_exact=ok)
+    _done()
+    assert ok
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
