@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import LoadResult
 
 from .hf_format import load_from_safetensors, patch_hf_config
 
@@ -31,3 +34,7 @@ def __getattr__(name: str) -> Any:
 
         return LoadResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
