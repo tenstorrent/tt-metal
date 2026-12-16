@@ -75,7 +75,7 @@ every earlier key):
 | Rung | CPU time | Basis | Disk |
 |---|---|---|---|
 | smoke | 83 s a chunk (native), 98 s (official) | measured | measured 2.8 + 1.4 GB |
-| 512k | ~2.2 h, both passes | measured as it ran: the chunk time grows from 83-98 s at the start to 168-174 s near 500k | ~7.5 GB (estimate) |
+| 512k | 2.23 h, both passes (native 8044 s, official 8030 s) | measured; the chunk time grows from 83-98 s at the start to 168-174 s near 500k | measured 4.3 + 2.7 GB |
 | 1M (`s1040384`, 127 chunks; still to be added) | ~6 h, both passes | estimate: the 512k growth extended linearly to ~255 s a chunk at 1M | ~10.6 GB (estimate) |
 
 Host RAM: about 20-30 GB a pass.
