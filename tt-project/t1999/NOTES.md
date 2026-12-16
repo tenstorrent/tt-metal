@@ -1,5 +1,24 @@
 # Task 1999: ErosMax on the yyz2-c21u08 broker lane (state file, newest first)
 
+## State at 15:17 PST 12-16 (run 8139): leaf written, proof chain runs detached
+
+- Build job b1 = broker job 319: true rc 7 as planned, 184 s, load 167.69 s, `leaf written, left-over staging folders 0`,
+  leaf 39543 MiB in 531 files, /mnt/raid 206 GiB free after it (221235269632 bytes at 15:14 PST). Post-job health
+  gate: all 32 chips, no reset.
+- The leaf proper is ONE FOLDER BELOW the name the scripts used:
+  `cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16`, staged as
+  `.TP4_0_SP8_1_mesh4x8_bf16.staging-<pid>-<hex>` beside it. run1999.sh (`leafok`, `stag`) and chain1999.sh fixed
+  for that; run1999.sh on the box and in the kit copy has sha256 f0c202ca4bae1d2d... . Proof start needs 202 GiB
+  free (was 203), the watcher still stops under 201.
+- Proof: `ttp detach chain` in run 8139 runs `tt-project/t1999/chain1999.sh <b1.rc>`: pre-check of the box before
+  each submit, p1 (p2, p3 while true rc 7) through send.sh, copy of `<lane>/t1999/out/j1/` to
+  `/home/smarton/fasth3/data/t1999/out/j1/`, then cmp1999.py into `/home/smarton/fasth3/data/t1999/cmp.txt`.
+  Steps: `/home/smarton/fasth3/data/t1999/chain.state`; per job `chain-p<N>.log` there; rc file
+  `tt-project/state/runs/8139/chain.rc` (0 compared, 7 three jobs not enough, 75 nothing sent, 6 failed).
+  A relaunch of the chain adopts sent jobs (send.sh's .job files) and skips collected ones (.rec).
+- After the chain: read cmp.txt (`equal clips: N of 3`), write `<lane>/READY-erosmax`, one ErosMax comment line in
+  `tt-project/harness/bin/fasth3-lanes.txt`, `ttp machines change edit 11197` (leaf there, kernel cache additions,
+  READY-erosmax), the note `ROWS erosmax lane c21u08: ...`, tp-commit, result.json.
 ## State at 15:20 PST 12-16 (run 8139, attempt 2): room is there, build job b1 sent
 
 - 15:07 PST read (one ssh): /mnt/raid 262408912896 bytes free (244.4 GiB), no HOLD file, broker idle (hold of 13:42

@@ -15,12 +15,15 @@ START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; MODE=${3:--}
 T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1999; K=91b739f8f40b; B=$T/build-$K; W=$T/tree-b8e76868a126
 V=$T/models/erosmax-v1; IN=$Q/in; DRV=$Q/job/drive1999.py; O=$Q/out/j1
 LEAFS=$T/cache/dit/minimax-h3; LEAF=comfy_pruned_v1t_40222982712_resident_adaln
+# the leaf proper is one folder below (TP4_0_SP8_1_mesh4x8_bf16), written as .<name>.staging-<pid>-<hex> beside it
+leafok() { ls -d $LEAFS/$LEAF/[!.]*/ > /dev/null 2>&1; }
+stag() { ls -d $LEAFS/$LEAF/.*.staging-* 2> /dev/null; }
 case $MODE in -|build|check) ;; *) echo "usage: run1999.sh <budget s> <label> [build|check]"; exit 2 ;; esac
 for f in $T/DONE-build-$K $T/DONE-check-$K $V/DONE-v1t $V/v1t.safetensors $V/upscaler.safetensors $W/COMMIT \
     $W/pytest.ini $DRV $Q/job/fasth3_ab.py $IN/home.png $IN/prompt.txt $T/venv/bin/python $T/models/minimax-h3; do
   [ -e $f ] || { echo "T1999: missing $f"; exit 3; }
 done
-[ $MODE != - ] || [ -d $LEAFS/$LEAF ] || { echo "T1999: no leaf $LEAFS/$LEAF: send the build job first"; exit 3; }
+[ $MODE != - ] || leafok || { echo "T1999: no leaf $LEAFS/$LEAF: send the build job first"; exit 3; }
 mkdir -p $Q/run $Q/tmp $O || exit 3
 { [ ! -e $Q/run/ttnn ] && [ ! -e $Q/run/tt_metal ]; } || { echo "T1999: $Q/run holds a tree"; exit 3; }
 touch $O/done-tx5
@@ -51,12 +54,12 @@ PYT=($T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=
 if [ $MODE = check ]; then cd $Q/run && exec "${RUN[@]}" T1991_ROOT=$O/check "${PYT[@]}" --collect-only -q; fi
 [ -e $O/done ] && { echo "T1999 $L: done already"; exit 0; }
 if [ $MODE = build ]; then
-  [ -d $LEAFS/$LEAF ] && { echo "T1999 $L: the leaf is there already"; exit 7; }
-  for d in $LEAFS/.$LEAF.staging-*; do [ -d "$d" ] && { echo "T1999 $L: removing the left-over $d"; rm -rf "$d"; }; done
+  leafok && { echo "T1999 $L: the leaf is there already"; exit 7; }
+  for d in $(stag); do [ -d "$d" ] && { echo "T1999 $L: removing the left-over $d"; rm -rf "$d"; }; done
 fi
 # Disk rule (message id 6345: /mnt/raid keeps at least 200 G free at every moment): no start without room, and a
 # watcher that stops the run when free space falls under 201 GiB (other jobs write on this disk too).
-GIB=1073741824; FLOOR=$((201 * GIB)); NEEDG=203; [ $MODE = build ] && NEEDG=242 # build: 38.6 GiB leaf + 203
+GIB=1073741824; FLOOR=$((201 * GIB)); NEEDG=202; [ $MODE = build ] && NEEDG=242 # build: 38.6 GiB leaf + 203
 free() { df -B1 --output=avail /mnt/raid | tail -n 1 | tr -d ' '; }
 A0=$(free); [[ $A0 =~ ^[0-9]+$ ]] || { echo "T1999 $L: df gave no number"; exit 75; }
 [ $A0 -ge $((NEEDG * GIB)) ] || { echo "T1999 $L: free $((A0 / GIB)) GiB under the $NEEDG GiB this $MODE job needs: nothing started"; exit 75; }
@@ -81,7 +84,7 @@ wait $PID; r=$?
 [ $STOP = 1 ] && { wait $PID; r=$?; }
 kill $WPID 2> /dev/null; wait $WPID 2> /dev/null
 if [ -e $O/lowdisk ]; then
-  sleep 6; for d in $LEAFS/.$LEAF.staging-*; do [ -d "$d" ] && rm -rf "$d"; done
+  sleep 6; for d in $(stag); do [ -d "$d" ] && rm -rf "$d"; done
   echo "T1999 $L: stopped by the disk guard (free fell under 201 GiB); staging removed, free now $(($(free) / GIB)) GiB"; touch $O/failed
 fi
 new() { tail -n +$((N0 + 1)) $O/rows.jsonl 2> /dev/null; }
@@ -89,7 +92,7 @@ echo "T1999 $L: pytest rc $r, clip rows $(new | grep -c '"row": "clip"'), aiclk 
 new | grep '"row": "\(load\|cell\|cut\|done\)"' | cut -c1-300
 new | grep '"row": "clip"' | sed 's/"env": {[^}]*}, //; s/"sections_s": {[^}]*}, //; s/"step_end_s": \[[^]]*\], //' | cut -c1-420
 if [ $MODE = build ]; then
-  echo "T1999 $L: leaf $([ -e $LEAFS/$LEAF ] && echo written || echo MISSING), left-over staging folders $(ls -d $LEAFS/.$LEAF.staging-* 2> /dev/null | wc -l), free $(df -BG --output=avail /mnt/raid | tail -n 1 | tr -d ' ')"
+  echo "T1999 $L: leaf $(leafok && echo written || echo MISSING), left-over staging folders $(stag | wc -l), free $(df -BG --output=avail /mnt/raid | tail -n 1 | tr -d ' ')"
 fi
 CUT=$(new | grep -c '"row": "cut"')
 if [ -e $O/done ]; then exit 0; fi
