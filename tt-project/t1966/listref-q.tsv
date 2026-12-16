@@ -1,0 +1,12 @@
+card-voice-short-f4-s42	t1966/q/cardv/short-f4-s42.npy	card	voice	4	42	short
+card-voice-short-f4-s45	t1966/q/cardv/short-f4-s45.npy	card	voice	4	45	short
+card-voice-short-f4-s47	t1966/q/cardv/short-f4-s47.npy	card	voice	4	47	short
+card-voice-long-f4-s42	t1966/q/cardv/long-f4-s42.npy	card	voice	4	42	long
+card-voice-long-f4-s45	t1966/q/cardv/long-f4-s45.npy	card	voice	4	45	long
+card-voice-long-f4-s47	t1966/q/cardv/long-f4-s47.npy	card	voice	4	47	long
+card-plain-f4-s42	t1966/q/cardp/plain4-s42.npy	card	plain	4	42	long
+card-plain-f4-s45	t1966/q/cardp/plain4-s45.npy	card	plain	4	45	long
+card-plain-f4-s47	t1966/q/cardp/plain4-s47.npy	card	plain	4	47	long
+hyb-plain-f4-s42	t1966/q/hybp/plain4-s42.npy	hybrid	plain	4	42	long
+hyb-plain-f4-s45	t1966/q/hybp/plain4-s45.npy	hybrid	plain	4	45	long
+hyb-plain-f4-s47	t1966/q/hybp/plain4-s47.npy	hybrid	plain	4	47	long

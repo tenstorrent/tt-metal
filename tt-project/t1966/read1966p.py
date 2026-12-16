@@ -64,8 +64,8 @@ def main():
         label, rows, wavd = spec.split("=")
         for l in Path(rows).read_text().splitlines():
             r = json.loads(l)
-            if r.get("kind") not in ("voice", "plain"):
-                continue
+            if r.get("kind") not in ("voice", "plain") or not r["tag"].startswith(label + "-"):
+                continue  # each row is read from its own label's folder (was: every row from every folder, so hybrid rows took the card's loudness)
             ws = r["text"].split()
             # extra = words outside the matched line span, by sequence match
             blocks = [b for b in difflib.SequenceMatcher(None, ws, LINE, autojunk=False).get_matching_blocks() if b.size]
