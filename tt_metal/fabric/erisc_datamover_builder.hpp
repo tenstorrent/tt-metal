@@ -153,6 +153,8 @@ struct FabricEriscDatamoverConfig {
     static constexpr std::size_t buffer_alignment = 32;
     static constexpr std::size_t eth_word_l1_alignment = 16;
     static constexpr uint32_t default_iterations_between_ctx_switch_and_teardown_checks = 32;
+    // Longer rounds on Blackhole compute routers to reduce latency jitter from the per-round overhead.
+    static constexpr uint32_t blackhole_iterations_between_ctx_switch_and_teardown_checks = 512;
     static_assert(((buffer_alignment - 1) & buffer_alignment) == 0);
 
     // Global
@@ -304,6 +306,9 @@ struct FabricRiscConfig {
     tt::tt_metal::NOC get_configured_noc() const { return noc_; };
 
     void set_configured_noc(tt::tt_metal::NOC noc) { noc_ = noc; };
+    void set_iterations_between_ctx_switch_and_teardown_checks(size_t iterations) {
+        iterations_between_ctx_switch_and_teardown_checks_ = iterations;
+    }
     bool telemetry_enabled() const { return telemetry_enabled_; }
     void set_telemetry_enabled(bool enabled) { telemetry_enabled_ = enabled; }
     uint8_t telemetry_stats_mask() const { return telemetry_stats_mask_; }
@@ -543,6 +548,9 @@ public:
     // Ethernet TX queue keepalive period in cycles (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT), set by the router while it
     // runs. 0 leaves the firmware's value.
     void set_eth_txq_seq_update_timeout(uint32_t cycles);
+    // EXPERIMENTAL (Blackhole): bypass the link's RX FEC decoder while the router runs, and set the TX queues' resend
+    // timeout (ETH_TXQ_REMOTE_SEQ_TIMEOUT); both restored at teardown. 0 keeps the firmware's timeout.
+    void set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles);
     void set_wait_for_host_signal(bool wait_for_host_signal);
 
     bool is_first_level_ack_enabled() const { return this->enable_first_level_ack; }
@@ -612,6 +620,8 @@ public:
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;
     FabricEriscDatamoverContextSwitchType firmware_context_switch_type = default_firmware_context_switch_type;
     uint32_t eth_txq_seq_update_timeout = 0;
+    bool eth_fec_decoder_bypass = false;
+    uint32_t eth_txq_resend_timeout = 0;
     bool fuse_receiver_flush_and_completion_ptr = true;
     bool wait_for_host_signal = false;
     bool has_tensix_extension = false;

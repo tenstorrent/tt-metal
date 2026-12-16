@@ -6,6 +6,8 @@ Test for instantiating both reference CPU and TT device MLA modules with the sam
 This test verifies that both modules can be created and weights are loaded correctly.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from loguru import logger
@@ -1036,11 +1038,10 @@ def test_glm53_tp_sharded_kv_cache_mock(
                 assert_equal(chunk_torch, expected_chunk)
 
 
-# sp x tp -- STANDARD (SP-only, TP-replicated) GLM-5.3 merged KV chunk address table.
-# It runs the real GLM-5.3 DSA MLA (layer 0 = a "full" layer, so
-# the indexer runs and fills the index-key cache), fills both the KVPE and indexer caches, builds the
-# merged 2-config kimi table (config 0 = KVPE, config 1 = index) with tp_axis=None, and reads every
-# 32-token chunk back. test_glm53_tp_sharded_kv_cache_mock above covers the tp_axis=1 layout.
+@pytest.mark.parametrize(
+    "index_dtype, index_chunk_bytes",
+    [pytest.param(ttnn.bfloat8_b, 4352, id="index_bfp8"), pytest.param(ttnn.bfloat4_b, 2304, id="index_bfp4")],
+)
 @pytest.mark.parametrize(
     "mesh_device,device_params,sp_axis",
     [
@@ -1075,12 +1076,17 @@ def test_glm53_kv_cache_table(
     config_only,
     device_params,
     sp_axis,
+    index_dtype,
+    index_chunk_bytes,
+    tmp_path,
+    monkeypatch,
 ):
-    """Readback test for the standard (SP-only) GLM-5.3 merged KVPE + indexer KV chunk address table.
+    """Export one full GLM layer and compare every serialized chunk with its native SP×TP cache."""
+    from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
+    from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
+    from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 
-    One sparse GLM-5.3 MLA layer with random weights, a single full-seq block-cyclic forward filling both
-    caller-owned caches, then a merged 2-config table over both, read back chunk-by-chunk.
-    """
     config = config_only
     topology = per_axis_topology(device_params["fabric_config"])
 
@@ -1108,6 +1114,7 @@ def test_glm53_kv_cache_table(
         active_seq_len=chunk_size_global,
         slot_num=1,
         layer_num=1,
+        first_layer_idx=0,  # One-layer stage, so its index cache owns one full layer.
     )
     rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
     rope_tensors = rope.get_rope_tensors_indexed(cache_seq_len_global=seq_len, chunk_size_global=chunk_size_global)
@@ -1124,21 +1131,15 @@ def test_glm53_kv_cache_table(
         tp_axis=tp_axis,
     )
 
-    # Indexer key cache: caller-owned, block-cyclic bfp8 TILE, index_head_dim wide. GLM-5.3 cross-layer
-    # reuse COMPACTS this cache to the FULL-layer count (num_full_indexer_layers), NOT all layers: only
-    # `full` layers own an indexer and write their compacted rank slot. Size it to the indexer's own
-    # _index_cache_layers (the same stride write_k passes as num_layers) so the write's
-    # `cache_batch % num_layers == 0` check holds. Our single built layer (idx 0) is `full` -> rank 0.
-    num_index_layers = mla_tt._indexer._index_cache_layers
     tt_index_cache = init_kvpe_cache(
         kvpe_cache_head_dim=mla_tt._indexer.index_args.index_head_dim,
         mesh_device=mesh_device,
         seq_len=seq_len,
         mesh_shape=mesh_shape,
         sp_axis=sp_axis,
-        num_kvpe_cache_layers=num_index_layers,
+        num_kvpe_cache_layers=1,
         num_users=1,
-        dtype=ttnn.bfloat8_b,
+        dtype=index_dtype,
         tp_axis=tp_axis,
     )
 
@@ -1169,63 +1170,46 @@ def test_glm53_kv_cache_table(
     index_head_dim = mla_tt._indexer.index_args.index_head_dim  # 128
     kvpe_head_dim = config.kv_lora_rank + config.qk_rope_head_dim  # 576
 
-    INDEX_CHUNK_SIZE_BYTES = 4 * 1088  # [1,1,32,128] bfp8 = 4 tiles * 1088 bytes
-    KVPE_CHUNK_SIZE_BYTES = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK * kvpe_head_dim * 2  # bf16 RM contiguous
-    KVPE_CONFIG_ID, INDEX_CONFIG_ID = 0, 1
-
-    def _table_config(chunk_size_bytes, n_layers):
-        c = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
-        c.num_layers = n_layers
-        c.max_sequence_length = seq_len
-        c.num_slots = 1
-        c.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        c.chunk_size_bytes = chunk_size_bytes
-        return c
-
-    # KVPE keeps all (here: 1) layers; the index config is sized to the COMPACTED full-layer count so it
-    # matches the index cache's batch stride (GLM-5.3 indexer reuse). Readback below checks rank 0.
-    index_config = _table_config(INDEX_CHUNK_SIZE_BYTES, num_index_layers)
-    kvpe_config = _table_config(KVPE_CHUNK_SIZE_BYTES, 1)
-
-    lookup_table = ttnn.experimental.disaggregation.KvChunkAddressTable([kvpe_config, index_config])
-    assert lookup_table.num_configs() == 2, f"expected 2 configs, got {lookup_table.num_configs()}"
-
-    populate_kv_chunk_address_table_block_cyclic(
-        lookup_table=lookup_table,
-        config=index_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
-        sp_axis=sp_axis,
-        tt_kvpe_cache=index_kbuf,
-        chunk_size_bytes=INDEX_CHUNK_SIZE_BYTES,
+    # Exercise the runner's real merged table, including serialization and device-map export.
+    runtime_config = TtPrefillRuntimeConfig(
+        num_layers=1,
         num_users=1,
-        config_id=INDEX_CONFIG_ID,
-        tp_axis=tp_axis,  # KV dedup: address each (row,col) device -- the sparse caches are SP*TP-striped
-    )
-    populate_kv_chunk_address_table_block_cyclic(
-        lookup_table=lookup_table,
-        config=kvpe_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
+        mesh_shape=tuple(mesh_shape),
         sp_axis=sp_axis,
-        tt_kvpe_cache=tt_kvpe_cache.storage,
-        chunk_size_bytes=KVPE_CHUNK_SIZE_BYTES,
-        num_users=1,
-        config_id=KVPE_CONFIG_ID,
         tp_axis=tp_axis,
+        max_seq_len=seq_len,
+        chunk_size=chunk_size_global,
+        model_cfg=variant.model_config,
     )
+    # The MLA forward above already populated the caches, so skip building a second model.
+    with patch.object(TtPrefillRuntime, "_build_model"):
+        runtime = TtPrefillRuntime(mesh_device=mesh_device, hf_config=config, state_dict={}, config=runtime_config)
+    table_path, map_path = tmp_path / "table.pb", tmp_path / "devices.txt"
+    monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "1")
+    monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", str(table_path))
+    monkeypatch.setenv("PREFILL_MIGRATION_DEVICE_MAP_PATH", str(map_path))
+    setup_kv_chunk_table(
+        runtime,
+        MlaKvCaches(tt_kvpe_cache, tt_index_cache),
+        mesh_device,
+        mesh_shape,
+        rank=0,
+        num_ranks=1,
+        first_layer_idx=0,
+        num_my_layers=1,
+    )
+    assert len(map_path.read_text().splitlines()) == mesh_shape[0] * mesh_shape[1]
+    lookup_table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
+    KVPE_CONFIG_ID, INDEX_CONFIG_ID = 0, 1
+    assert lookup_table.num_configs() == 2
+    assert lookup_table.config(INDEX_CONFIG_ID).chunk_size_bytes == index_chunk_bytes
 
-    # --- readback the index cache (config 1, bfp8 TILE) ---
     index_kbuf_torch = _shard_major_host(index_kbuf, mesh_device, sp_axis=sp_axis)[:1]
-    chunk_shape = [1, 1, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, index_head_dim]
     for position in range(0, seq_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
         pos_end = position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        raw_bytes = lookup_table.read_device_chunk(layer=0, position=position, slot=0, config_id=INDEX_CONFIG_ID)
-        chunk_tt = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes(raw_bytes, chunk_shape)
-        chunk_torch = ttnn.to_torch(chunk_tt).to(torch.bfloat16)
-        assert_equal(chunk_torch, index_kbuf_torch[:, :, position:pos_end, :])
+        raw = lookup_table.read_device_chunk(layer=0, position=position, slot=0, config_id=INDEX_CONFIG_ID)
+        assert len(raw) == index_chunk_bytes
+        assert_equal(_decode_kv_chunk(raw, index_head_dim).bfloat16(), index_kbuf_torch[0, 0, position:pos_end])
     logger.info(f"[glm53] index-cache (config {INDEX_CONFIG_ID}) readback verified over {seq_len} tokens")
 
     # --- readback the MLA KVPE cache (config 0, bf16 ROW_MAJOR) ---

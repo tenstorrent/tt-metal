@@ -588,8 +588,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
 
     if (cluster.arch() == tt::ARCH::BLACKHOLE && fabric_context.get_rtoptions().get_enable_2_erisc_mode()) {
         // Enable updates at a fixed interval for link stability and link status updates
-        constexpr uint32_t k_BlackholeFabricRouterContextSwitchInterval = 32;
+        constexpr uint32_t k_BlackholeFabricRouterContextSwitchInterval = 0;  // keeps ~1000 idle passes per switch
         edm_builder->set_firmware_context_switch_interval(k_BlackholeFabricRouterContextSwitchInterval);
+        for (auto& risc_config : edm_builder->config.risc_configs) {
+            risc_config.set_iterations_between_ctx_switch_and_teardown_checks(
+                FabricEriscDatamoverConfig::blackhole_iterations_between_ctx_switch_and_teardown_checks);
+        }
         edm_builder->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::WAIT_FOR_IDLE);
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
@@ -598,6 +602,14 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
         if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
             edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+            // EXPERIMENTAL, off by default (TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS): bypass the RX FEC decoder, about
+            // 110 ns per link crossed. Errors are then only detected (bad FCS) and recovered by the TX queue's resend,
+            // so the resend timeout drops from the firmware's 40000 cycles (~30 us) to 4000: it must exceed the
+            // keepalive above plus the link's ack round trip (up to ~1500 cycles on Galaxy links with retimers).
+            if (fabric_context.get_rtoptions().get_fabric_eth_fec_decoder_bypass()) {
+                constexpr uint32_t k_BlackholeEthTxqResendTimeout = 4000;
+                edm_builder->set_eth_fec_decoder_bypass(true, k_BlackholeEthTxqResendTimeout);
+            }
         }
     }
 
@@ -943,6 +955,10 @@ void ComputeMeshRouterBuilder::configure_for_dispatch() {
     // Dispatch requires higher context switching frequency to service slow dispatch / UMD / debug tools
     constexpr uint32_t k_DispatchFabricRouterContextSwitchInterval = 16;
     erisc_builder_->set_firmware_context_switch_interval(k_DispatchFabricRouterContextSwitchInterval);
+    for (auto& risc_config : erisc_builder_->config.risc_configs) {
+        risc_config.set_iterations_between_ctx_switch_and_teardown_checks(
+            FabricEriscDatamoverConfig::default_iterations_between_ctx_switch_and_teardown_checks);
+    }
     erisc_builder_->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::INTERVAL);
 }
 
