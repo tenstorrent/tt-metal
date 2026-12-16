@@ -498,7 +498,7 @@ constexpr float GELU_DERIV_SAT_ONE = 3.1719f;
 // Note: GELU'(x) has a "hump" exceeding 1.0 for x in [0.77, 3.16]
 // h4 / h5 are GELU_DERIV_H4 / H5 as whatever the caller holds: a float (materialised where used,
 // as the literal is) or a vFloat the caller loaded once before its row loop. The approximation
-// arm passes vFloats (LReg6/7 are free there); the accurate arm passes the literals.
+// arm passes vFloats; the accurate arm passes the literals.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, typename H4 = float, typename H5 = float>
 sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(
     sfpi::vFloat x, H4 h4 = GELU_DERIV_H4, H5 h5 = GELU_DERIV_H5) {
@@ -536,9 +536,9 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(
         sfpi::vFloat u = is_fp32_dest_acc_en ? x2 : x * x;
         sfpi::vFloat h;
         if constexpr (APPROXIMATION_MODE) {
-            // No reciprocal in approximation mode, so gelu_derivative_polynomial_init<true> holds
-            // H6..H8 in the programmable constant registers, and the caller H4/H5 in LRegs,
-            // instead of reloading them (an SFPLOADI pair each) every row.
+            // No reciprocal in approximation mode: H6..H8 are the programmable constants set by
+            // gelu_derivative_polynomial_init<true> (no op that rewrites vConstFloatPrgm0..2 may
+            // run between that init and this call), and the caller holds H4/H5 in LRegs.
             h = PolynomialEvaluator::eval(
                 u,
                 GELU_DERIV_H0,
@@ -605,8 +605,8 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_derivative_polynomial() {
     if constexpr (APPROXIMATION_MODE) {
-        // H4 and H5 live in LRegs for the whole loop (the approximation arm leaves two free);
-        // H6..H8 come from the programmable constants (gelu_derivative_polynomial_init<true>).
+        // H4 and H5 are held in LRegs for the whole loop; H6..H8 come from the programmable
+        // constants (gelu_derivative_polynomial_init<true>).
         sfpi::vFloat h4 = GELU_DERIV_H4;
         sfpi::vFloat h5 = GELU_DERIV_H5;
 #pragma GCC unroll 8
