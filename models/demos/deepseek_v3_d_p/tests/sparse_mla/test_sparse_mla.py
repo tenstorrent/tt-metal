@@ -447,12 +447,15 @@ def run_sparse_mla_determinism_case(
 
 
 # GLM 8x4, seed 42, 5 x 1024 rows. Key PCC floor, NRMSE ceiling and top-k recall floor.
-# Each row pairs device storage with CPU key storage. CPU projections stay in FP32.
+# Device / CPU storage, FP32 CPU projections. Measured worst PCC / NRMSE over
+# both 64-channel halves of each chunk
+# and mean recall over 3072 competitive rows. Both BFP8 comparisons support the same limits.
+# For BFP4 vs BF16 allow 25% more PCC loss, 12% more NRMSE and 31% more misses.
 _GLM_INDEX_THRESHOLDS = {
-    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BF16): (0.999, 0.030, 0.970),
-    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BFP8): (0.9998, 0.020, 0.985),
-    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BF16): (0.97, 0.25, 0.85),
-    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BFP4): (0.9965, 0.085, 0.970),
+    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BF16): (0.9998, 0.020, 0.985),  # 0.999924 / 0.012601 / 0.991103
+    (IndexerCacheDtype.BFP8, IndexerCacheDtype.BFP8): (0.9998, 0.020, 0.985),  # 0.999907 / 0.013809 / 0.991070
+    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BF16): (0.9800, 0.240, 0.930),  # 0.984074 / 0.214178 / 0.946527
+    (IndexerCacheDtype.BFP4, IndexerCacheDtype.BFP4): (0.9965, 0.085, 0.970),  # 0.998280 / 0.058629 / 0.982463
 }
 
 
