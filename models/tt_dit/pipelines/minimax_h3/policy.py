@@ -312,10 +312,8 @@ def prompt_keyframes(
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
     unless `PROMPT_TEXT_ONLY` lists the job (`_lists`)."""
-    asked = env.get(PROMPT_KEYFRAMES_ENV)
+    asked = _prompt_keyframes_asked(env)
     if asked is not None:
-        if asked not in ("0", "1"):
-            raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
     return not _lists(PROMPT_TEXT_ONLY, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
 
@@ -324,10 +322,16 @@ def prompt_references(env: Mapping[str, str], references: Sequence) -> list:
     """The references a `ref2va` request's prompt encode sees: every one, or with `MINIMAX_H3_PROMPT_KEYFRAMES=0` only
     those that are no anchored first or last picture, which then reach the clip through their VAE rows alone, as a
     frame job's keyframes do under the key. Anchored pictures sort last, so no other reference's label shifts."""
+    asked = _prompt_keyframes_asked(env)
+    return [reference for reference in references if asked != "0" or reference.anchor is None]
+
+
+def _prompt_keyframes_asked(env: Mapping[str, str]) -> str | None:
+    """`MINIMAX_H3_PROMPT_KEYFRAMES` as set: '0', '1' or None (unset); any other value raises."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked not in (None, "0", "1"):
         raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
-    return [reference for reference in references if asked != "0" or reference.anchor is None]
+    return asked
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
