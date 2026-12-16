@@ -1554,6 +1554,37 @@ notes:
   text: 'The overseer stopped attempt 2 (perf): Overseer: attempt 1''s code is done; the gate failed on MY ledger error
     (served_isolation''s env lacked DS41_ENGRAM_TABLE=resident, splitting the load). Fixing the gate and re-running it;
     no agent work needed.'
+- id: OV-149
+  tasks:
+  - GL.1
+  status: closed
+  t: '2026-12-16T06:57:09'
+  text: 'The overseer stopped attempt 2 (fix): Overseer: attempt 1''s work is done; the gate failed on MY ledger error (device:
+    true with a CPU-only check). Fixing the task and re-running the gate; no agent work needed.'
+  closed: '2026-12-16T06:57:19'
+  why_closed: 'mine: ledger error, fixed'
+- id: OV-150
+  tasks:
+  - GL.3
+  status: closed
+  t: '2026-12-16T09:22:21'
+  text: 'The overseer stopped attempt 1 (fix): Overseer: the gate failed on the framework''s one-load rule (the auto-added
+    determinism unit loads 40 layers, this test 3); not the test''s code. Fixing the gate.'
+  closed: '2026-12-16T09:22:53'
+  why_closed: superseded by OV-151
+- id: OV-151
+  tasks:
+  - GL.3
+  status: open
+  t: '2026-12-16T09:22:54'
+  text: 'Overseer 09:2x: GL.3''s gate failed before running (F283 one load per gate): the framework''s determinism unit
+    (FIX.25, mandatory on model-level gates) runs on the shared executed-layers load (layers 0-20, as the packed tests''
+    BATCH_LAYERS = ''executed''), while test_long_golden_l02.py asks for a model of layers 0-2 (BATCH_SHARED with its own
+    layer set). Fix the TEST, not the gate: make it run on the same shared load as the determinism unit (the executed-layers
+    model, BATCH_LAYERS as tests/packed/test_long_paths_forced_reference.py / test_long_paths_consistency.py declare it)
+    and compare only layers 0-2 against the golden (the deeper layers just run; at 64 chunks of one request they cost seconds).
+    Keep everything else (forced paths asserted, every state compared, the e2e limits). Then run only the gate''s units
+    with gate --check on the resident runner. Paths: tests/packed/test_long_golden_l02.py and the knowledge files.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2645,3 +2676,7 @@ classified:
     kind: framework
     why: ''
     t: '2026-12-15T13:18:24'
+  GL.1:
+    kind: framework
+    why: ''
+    t: '2026-12-16T06:57:20'

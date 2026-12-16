@@ -4399,7 +4399,11 @@ tasks:
   precheck: true
   deps:
   - GL.2
-  paths: []
+  role: fix
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   brief:
     details: Gate only (tests/packed/test_long_golden_l02.py, LG_RUNG=s524288_l02). A failure goes to the overseer.
     prior_work: GL.1, GL.2
