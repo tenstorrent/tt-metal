@@ -596,3 +596,46 @@ Done for it:
 Next: nine1971.py gets the fl6 flicker branch; read j14 when t1971-after-j14.rc appears (secs1971.py, nine1971.py on
 st5p4, st10p4, tx10p4, fl6; looks); post 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4' and 'ROWS lcm cell fl6,
 nine seeds' with 'VERDICT fl6: pass' or 'VERDICT fl6: miss'; CPU rescore lines as lists 2, 3, 4 end.
+
+## State 11:27 PST 12-16 (run 7999, after its 7th compaction): update of 11:22 PST (fl15 go, fl5, fl5p4 nine seeds)
+
+Update of 11:22 PST (turn 8018.4), the coordinator's calls:
+- fl15: go; 'VERDICT fl15: both orders, 0.79 s' posted with its one miss by the letter (head shift f1-8 s42 +0.10, bar 0.09,
+  1.1 times). Task 1991 lands it. Its CPU rows (background in list-fast-b, motion in list-motion-b) are posted as they
+  come; 'STOP fl15' at once if a CPU row is under its bar.
+- fl5: 'VERDICT fl5: both orders, 0.78 s' only when the CPU subject row of seeds 42-44 is in and passes, with a table of
+  each single-seed miss by the letter over the nine seeds (line, seed, value, bar, value over bar). A miss at 1.5 times its
+  bar or more, or a CPU row that misses: no VERDICT line, say which.
+- fl5p4: seeds 45-50, both arms from the same noise. fl6n was already in j14's second try (job 147, sent 11:21 PST), so
+  fl5p4n is the job right behind: j16 (fl5p4n alone), sent by `t1971-c8` (/home/smarton/fasth3/data/t1971/after-c8.sh)
+  once chain c6 ends with out/j14/done-fl6n; if j14 did not render fl6n, `t1971-c7` sends j15 = fl6n + fl5p4n.
+  Its rule, the coordinator's words, written here before the clips exist and never rewritten (message id 1701):
+  "for the background line fl5's rule of 09:47 PST word for word (median ratio on / off over seeds 42-50 at most 1.25;
+  lights that light up and fade in at most one more clip of the on arm than of the off arm, counted blind); the look
+  passes on each seed; the other lines as in (4)."
+  (4): "From now on each VERDICT note lists each miss by the letter with its bar and value over bar. A miss at 1.5 times
+  its bar or more is not a letter miss (message id 6722): no VERDICT line, propose more seeds."
+  Read as: median of the nine per-seed ratios of bg.left.swim_mean (on / off) at most 1.25; the lamps counted blind per
+  arm over the nine clips (as for fl5: lampsheets1971.sh, the arm names hidden), on at most one more clip than off; look
+  on the worst frame and the pair clip of each of the nine pairs, judged before the lines are read; VBench, sound and the
+  model-free lines as for the other cells, each miss listed with its bar and value over bar.
+- The gap list is taken by the coordinator: none of its tests start here; job 067's stage split, its driver and the notes
+  stay where they are.
+
+Kit state:
+- j14 try 1 = job 142 (st5p4n, st10p4n); try 2 = job 147 (tx10p4n, fl6n; sent 11:21 PST, after fl6n was staged 11:17:48).
+- Readers: `t1971-read-st` (after-job.sh j14 now: st5p4n, st10p4n), `t1971-after-j14` (after c6: tx10p4n, fl6n),
+  `t1971-c7` (fl6n fall-back j15), `t1971-c8` (fl5p4n j16). after-job.sh takes a flock per job.
+- CPU rescore reordered 11:22 PST: the three old lists (near-cpu2/3/4) stopped by me (only fl10 and st10 motion rows were
+  done, logs cpun-fl10-*, cpun-st10-*); new chain of four lists in /home/smarton/fasth3/data/t1971/score/:
+  list-fast-a.txt (24: st5 subject, tx5 subject, fl10p4 background, fl5 subject + background; `t1971-score-fa`),
+  list-motion-a.txt (24: st6, st5, tx5, fl10p4 motion; `t1971-score-ma`), list-fast-b.txt (54; `t1971-score-fb`),
+  list-motion-b.txt (60; `t1971-score-mb`). Logs cpuf-<cell>-<side>-s<seed>.log and cpum-...; a 'VB ' line a clip.
+- fl6 seed 44 per-frame flicker: flkframes1971.py, read/fl6/flkframes-fl6-s44.json (worst step frame 65 to 66).
+- Posted since 11:03 PST: 'VERDICT fl6: not yet, nine seeds first (message id 6722)', 'FILES fl6 seed 44 pair'.
+
+Next steps, in order: (1) read t1971-read-st when its rc is there: secs1971.py out/j14/clips.jsonl, nine1971.py st5p4,
+nine1971.py st10p4, the looks of the 12 new pairs, then 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4'. (2) CPU rows
+as they come under 'ROWS lcm cells CPU rescore' (st5, tx5, fl10p4 first; fl5's subject row decides VERDICT fl5).
+(3) after job 147: nine1971.py tx10p4 and fl6, 'ROWS lcm cell fl6, nine seeds', VERDICT fl6 pass or miss. (4) after j16:
+fl5p4 nine seeds by the rule above.

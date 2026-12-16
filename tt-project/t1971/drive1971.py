@@ -213,8 +213,13 @@ JOBS = {
         # order of 11:13 PST (message id 6722): fl6 at seeds 45-50, added before j14's second try was sent
         _cell("fl6n", 6, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
     ],
-    # the same cell alone, only if j14's second try was sent before the line above was staged
-    "j15": [_cell("fl6n", 6, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
+    # fall-back, only if j14's second try did not render fl6n: fl6n, and fl5p4n with it (update of 11:22 PST)
+    "j15": [
+        _cell("fl6n", 6, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
+        _cell("fl5p4n", 5, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
+    ],
+    # update of 11:22 PST: fl5p4 at seeds 45-50, the job right behind j14 when j14 rendered fl6n
+    "j16": [_cell("fl5p4n", 5, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
 }
 
 
