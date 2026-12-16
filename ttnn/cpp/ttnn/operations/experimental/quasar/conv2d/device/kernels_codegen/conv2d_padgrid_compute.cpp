@@ -286,6 +286,9 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
     mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #endif
+    // The packer is set up once too: every pack of the kernel is a tile of cb_out_tiles.
+    pack_reconfig_data_format(dfb::cb_out_tiles);
+    pack_init(dfb::cb_out_tiles);
 
     // Padded tile-row p's first padded input stick. Its image is found by steps from the image of the tile-row asked
     // for before it (a NEO's tile-rows follow one another closely), not by a division, which costs a thread more.
@@ -444,8 +447,6 @@ void kernel_main() {
 #endif
         const stair::Pass<L>& pass = passes[u];
         const uint32_t count = pass.count;
-        pack_reconfig_data_format(dfb::cb_out_tiles);
-        pack_init(dfb::cb_out_tiles);
         out.reserve_back(L);  // the pass's block of cb_out_tiles
         tile_regs_acquire();
 #if defined(CONV2D_HAS_BIAS)
@@ -561,8 +562,6 @@ void kernel_main() {
         // last unit.
         const uint32_t reads_to = (base_rows[M_b - 1] + tile_row_reach + BAND_ENTRY_ROWS - 1) / BAND_ENTRY_ROWS;
         const uint32_t unit_band = u + 1 == num_rounds || reads_to > band_entries ? band_entries : reads_to;
-        pack_reconfig_data_format(dfb::cb_out_tiles);
-        pack_init(dfb::cb_out_tiles);
         out.reserve_back(M_b * N_b);  // the unit's tiles of cb_out_tiles
         for (uint32_t s = 0; s < num_sub; ++s) {
             const uint32_t col0 = s * N_sub;
