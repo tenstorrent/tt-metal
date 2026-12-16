@@ -671,9 +671,19 @@ void bind_automatmul(nb::module_& mod) {
             return std::map<std::string, uint64_t>{{"calls", s.calls},          {"planned", s.planned},
                                                    {"replanned", s.replanned},  {"plan_ns", s.plan_ns},
                                                    {"plan_max_ns", s.plan_max_ns}, {"evicted", s.evicted},
-                                                   {"plan_cache_max", uint64_t(amm::PLAN_CACHE_MAX)}};
+                                                   {"plan_cache_max", uint64_t(amm::plan_cache_max())}};
         });
     mod.def("automatmul_clear_plans", &amm::clear_plans);
+    mod.def(
+        "automatmul_plan_cache_limit",
+        [](std::optional<size_t> n) {
+            if (n.has_value()) {
+                amm::set_plan_cache_max(*n);
+            }
+            return amm::plan_cache_max();
+        },
+        nb::arg("n") = nb::none(),
+        R"doc(USE (tests): the per-weight plan-cache bound (PLAN_CACHE_MAX = 256); n sets it. -> the bound in use.)doc");
 
     mod.def(
         "automatmul_argtab_reserve",

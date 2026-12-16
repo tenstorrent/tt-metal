@@ -641,9 +641,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
        Dst and bf16 partials (the caller's accuracy choice, as tt-metal; a float32 output keeps the fp32 Dst); without
        a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted, the planner's choice.
-    program_config, core_grid: accepted and ignored except program_config.fused_activation and untilize_out (a
-       row-major output: to_layout after the call); automatmul plans the grid and blocking itself. output_tile: must
-       be the output's tile (the input's tile height x 32) or None.
+    program_config: accepted and ignored except fused_activation and untilize_out (a row-major output: to_layout after
+       the call); automatmul plans the grid and blocking itself. core_grid (USE): refused (ValueError): automatmul
+       plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
+       output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
     global_cb, prefetcher_pipes: refused (the DRAM prefetcher; tt-metal refuses a worker-sender global CB on Blackhole;
        automatmul reads the weight itself). An empty prefetcher_pipes (ttnn's default) is accepted.
@@ -683,6 +684,11 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
             global_cb, sub_device_id, in0_column_offset):
+    if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
+        raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
+                         "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
+                         "sub-device's workers); to run on exactly this grid, use ttnn.matmul / ttnn.linear (or "
+                         "fallback=True)")
     if global_cb is not None:
         raise ValueError("automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; "
                          "automatmul reads the weight from DRAM itself: drop global_cb and the prefetcher for this call")

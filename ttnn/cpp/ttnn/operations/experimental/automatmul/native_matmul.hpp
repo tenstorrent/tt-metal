@@ -35,6 +35,9 @@ struct MatmulStats {
 // USE (DESIGN §2.40): call signatures kept per weight layout (least recently used dropped past it; a dropped one is
 // planned again on its next call: host time only, the same plan)
 inline constexpr size_t PLAN_CACHE_MAX = 256;
+// the bound in use (PLAN_CACHE_MAX; tests lower it to exercise the eviction: automatmul_plan_cache_limit)
+size_t plan_cache_max();
+void set_plan_cache_max(size_t n);
 // USE (DESIGN §2.40): the rows a call signature is planned and keyed on: whole input tiles (Mt * th), with the
 // half-tile class M <= 16 of 32-row tiles kept apart (call_path's 16-row view of a 32-row tile needs M <= 16)
 inline uint32_t plan_rows(uint32_t M, uint32_t th) {

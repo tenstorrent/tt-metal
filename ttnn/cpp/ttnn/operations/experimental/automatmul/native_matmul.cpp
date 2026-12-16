@@ -5,6 +5,7 @@
 #include "native_matmul.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <list>
 #include <map>
@@ -94,7 +95,7 @@ struct CallCache {
         order.push_front(k);
         plans.emplace(k, std::make_pair(std::move(e), order.begin()));
         uint64_t dropped = 0;
-        while (plans.size() > ttnn::experimental::automatmul::PLAN_CACHE_MAX) {
+        while (plans.size() > ttnn::experimental::automatmul::plan_cache_max()) {
             plans.erase(order.back());
             order.pop_back();
             ++dropped;
@@ -117,6 +118,7 @@ namespace cost = prim::cost;
 
 std::mutex g_mu;
 MatmulStats g_stats;
+std::atomic<size_t> g_plan_cache_max{PLAN_CACHE_MAX};
 
 prim::CallCache& cache_of(const prim::WeightLayout& w) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -699,6 +701,9 @@ void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io
         cache.last->io = std::move(all);
     }
 }
+
+size_t plan_cache_max() { return g_plan_cache_max.load(); }
+void set_plan_cache_max(size_t n) { g_plan_cache_max.store(std::max<size_t>(1, n)); }
 
 MatmulStats matmul_stats() {
     std::lock_guard<std::mutex> lock(g_mu);
