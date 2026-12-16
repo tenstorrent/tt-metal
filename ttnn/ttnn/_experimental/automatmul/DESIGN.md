@@ -7627,8 +7627,11 @@ acked DRAM write remains). New DRAM reads are bank-id addressed for the issuing 
 every kernel today, no explicit coordinates, static VCs). AGENT_RULES (2026-12-16) also keeps every DRAM read over
 1 KiB on NoC0 and every NoC1 DRAM read <= 1024 B per command, because tt-metal's fabric router writes DRAM acked on
 NoC1 and we do not control it: the new readers split NoC1 reads to 1 KiB (`amm_sparse.h` RD_MAX), and the sparse in0
-sender reuses the batched in0 sender's page reads, which KRN's scheme constant splits on NoC1. Small control reads (a
-sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets an entry
+sender reuses the batched in0 sender's page reads, which KRN's scheme constant splits on NoC1. Per mode: sparse_matmul and the
+batched modes read the weight tiles on the in1 reader's NoC0 (any size) and the activation on the in0 sender's NoC1
+(split to 1 KiB under KRN's scheme constant, which moves from "no split" to "NoC1 <= 1 KiB" when it lands); batched
+weights in L1 are no DRAM reads; an ND weight (R6) is read by the same NoC0 in1 readers or, on a NoC1 reader (the 1D il
+path's ILNOC1), under the same constant. Small control reads (a sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets an entry
 in KRN's `amm_dram_audit.hpp` table and must audit clean.
 
 #### R2: transposed-tile weights (done offline)
