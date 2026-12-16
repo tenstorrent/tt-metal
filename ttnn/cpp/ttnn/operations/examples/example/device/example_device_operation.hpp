@@ -7,11 +7,11 @@
 #include <optional>
 #include <variant>
 
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::operations::examples {
 
@@ -58,16 +58,16 @@ struct ExampleDeviceOperation {
     // should be std::vector<std::optional<Tensor>>
 
     // -------------------------------------------------------------------------
-    // Descriptor-based program factories
+    // Metal 2.0 spec factory
     //
-    // Each factory returns a ProgramDescriptor. The framework handles program
-    // construction, caching, and runtime argument patching automatically --
-    // no shared_variables_t or override_runtime_arguments needed.
+    // The factory returns a ProgramSpec plus its run args. The framework builds and caches
+    // the program and refreshes the tensor bindings on every cache hit -- no
+    // shared_variables_t or override_runtime_arguments needed.
     // -------------------------------------------------------------------------
 
     // Multi-core: distributes tiles across all available cores
     struct MultiCore {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
