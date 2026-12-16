@@ -36,10 +36,13 @@ def _check(device, latent, x, wq_b, weights_proj, positions, theta, scaling) -> 
     assert actual.shape == expected.shape and gates.shape == weights.shape
     assert actual.dtype == gates.dtype == torch.bfloat16
     assert_equal(reference_bfp4(actual), actual, name="BFP4 lattice")
+    # Blackhole 23fd065f436 device.BFzSmP, worst NRMSE over 32 tokens each, 32 heads.
+    # Plain / rotated per head and weights per token, synthetic 0.1186 / 0.1290 / 0.00385,
+    # Frozen L2 chunk 10 0.1198 / 0.1813 / 0.00209. Missing 1/64 scaling gives 63.
     for name, ref, result, limit in (
-        ("plain", expected[..., :64], actual[..., :64], 0.3),
-        ("rotated", expected[..., 64:], actual[..., 64:], 0.3),
-        ("weights", weights, gates, 0.02),
+        ("plain", expected[..., :64], actual[..., :64], 0.15),
+        ("rotated", expected[..., 64:], actual[..., 64:], 0.21),
+        ("weights", weights, gates, 0.005),
     ):
         metrics = measure_accuracy(
             ref.float().flatten(0, -2),
