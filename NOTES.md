@@ -78,3 +78,16 @@ on the new head.
 - Next step (wake): `tail -n 6 /home/smarton/fasth3/data/t2017/lane.state; cat /home/smarton/fasth3/data/t2017/judge-lane.txt`. Chain rc 0 + VERDICT pass: re-read the tip (`git fetch -q origin ltx-rt; git log --format='%h %s' c24324150f4f..origin/ltx-rt`), take in new commits by a CPU read, fill `tt-project/t2017/verdict-draft.md` into result.json `message`, status done. Chain rc 7 or 75: launch the same chain again (done-<cell> files resume). rc 6: quote the job's last 20 log lines and first error line; verdict fail unless the cause is the box.
 - Clean-up at the end: remove /tmp/t2017-mut.GRvK1U; on the box `rm -rf /mnt/raid/smarton/fasth3-c21u08/t2017/out` (rows only) and close the ledger entry; `tp-commit --check`.
 - 15:50 PST: /tmp/t2017-mut.GRvK1U removed (CPU mutations finished). Final answer draft: tt-project/t2017/verdict-draft.md.
+
+## Final at 15:58 PST (run 8160): done, all three commits pass
+- Device proof: yyz2-c21u08 broker job 328 (tag q1), 313 s, rc 0, tree-4f60c90b109a, build 91b739f8f40b, seed 42.
+  fl10p4 and st6: unset and =1 "stepped on the device", picture and audio sha equal; =0 host step, no error.
+  13 clips, 0 failed rows (`/home/smarton/fasth3/data/t2017/judge-lane.txt`: VERDICT pass). Clip wall: fl10p4
+  10.74 / 10.84 / 11.35 s (unset / =1 / =0), st6 7.79 / 7.81 / 8.61 s. /mnt/raid free 204 GiB before, 208210 MiB after clean-up.
+- Tip re-read 15:55 PST: still 1fc7ecd1a7bc, a24e689d67af, 4f60c90b109a after the serve line.
+- The seed-43 misses over 1.5 times their bars (fl10p4 still-quarter flicker 2.75x, st6 hair share f120 2.06x) were
+  named before the owner's agent's go (message id 6722, task 1991's record): findings, not blockers; follow-up for seeds 45-50.
+- Clean-up: box folder t2017 removed; tree-4f60c90b109a kept for task 1998 (ledger #11219, ends 12-17 23:54 PST);
+  ledger #11216 closed; box-hours net 313 s (a duplicate line corrected with -313); blx04 chains c1/c2 stopped
+  unsent, no blx04 job ran; blx04 ledger #11212 (data folder) open until 12-23.
+- Final answer: tt-project/t2017/verdict.md (result.json `message`).
