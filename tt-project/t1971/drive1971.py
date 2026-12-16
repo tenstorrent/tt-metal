@@ -210,7 +210,11 @@ JOBS = {
         _cell("st5p4n", 5, "l43", "st", "1", seeds=(45, 46, 47, 48, 49, 50)),
         _cell("st10p4n", 10, "l43", "st", "1", seeds=(45, 46, 47, 48, 49, 50)),
         _cell("tx10p4n", 10, "l43", "tx", "1", seeds=(45, 46, 47, 48, 49, 50)),
+        # order of 11:13 PST (message id 6722): fl6 at seeds 45-50, added before j14's second try was sent
+        _cell("fl6n", 6, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
     ],
+    # the same cell alone, only if j14's second try was sent before the line above was staged
+    "j15": [_cell("fl6n", 6, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
 }
 
 

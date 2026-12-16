@@ -544,7 +544,7 @@ Results since 10:55 PST:
 Next, in order: launch j14 + reader; post the VERDICT note (fl10p4, fl6, st6, with fl15's rows); post 'ROWS lcm cell fl5
 nine seeds'; post 'ROWS web default gap list'; result.json (waiting on t1971-after-j14.rc, wake standard).
 
-Nine-seed rule, how its words are read (fixed 11:20 PST, before j14's clips were read or opened; never changed after):
+Nine-seed rule, how its words are read (fixed 11:13 PST, before j14's clips were read or opened; never changed after):
 - "the bar" of head shift (st5p4, st10p4) and of detail at frame 24 (tx10p4) is the bar of the rows the rule was written on:
   off's seed SD on seeds 42-44 (0.12, 0.12, 1.0). Off's SD over the nine seeds is printed beside it; where the two readings
   differ, the stricter one decides. "over it" for head shift = on - off above +bar; "under it" for detail = on - off below -bar.
@@ -554,3 +554,45 @@ Nine-seed rule, how its words are read (fixed 11:20 PST, before j14's clips were
 - tx10p4's VBench background line on CPU: over the nine seeds through fasth3-score (no device), on's mean not under
   off's mean - off's seed SD.
 Script: tt-project/t1971/nine1971.py <cell>.
+
+## State 11:20 PST 12-16 (run 7999, after its 6th compaction): fl6 goes to nine seeds (message id 6722)
+
+Coordinator update of 11:13 PST (turn 8016.2; order o1071, message id 6722, the owner's word via the owner's agent):
+'The web default first + last 6 s with flicker +0.38 against a 0.22 bar on seed 44 goes with the six-more-seeds group
+instead, the same way the 5 s first + last was handled: a flicker miss nearly twice the bar is not a letter miss.'
+fl6 does not land now; fl10p4 and st6 stay a go (task 1991 lands st5, tx5, fl10p4, st6).
+
+fl6's rule, as the update gives it (written about 11:10 PST, before the new clips exist; never rewritten, message id 1701):
+"over the nine seeds 42-50, on minus off: still-pixel flicker mean within the 0.22 bar, at most 2 of 9 seeds over the
+bar, and no seed over 0.44 (twice the bar); background inside its limits and the look passes on each of the nine seeds
+(background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside
+the speed; a cell that swims does not land); VBench mean not worse than off (device backend for the first read; CPU
+scoring for a line within 0.002 of its bar); sound not worse by its own quality. Seed 44's +0.38 counts as one seed
+over the bar."
+
+How its words are read (fixed 11:20 PST, before fl6n's clips exist; never changed after):
+- still-pixel flicker = the line 'flicker h3 (own mask)' of judge1971.py (pic1971.py: h3_clip_measures.still_flicker(y, 16)
+  of each clip on its own still mask), the line that gave seed 44's +0.384 against the bar 0.218. Bar fixed at 0.22, twice
+  the bar 0.44. On minus off per seed; the mean of the nine differences at most +0.22; at most 2 differences over +0.22;
+  none over +0.44. The common-mask line (flk1971.py, 'flick1923 still quarter') is printed beside it and decides nothing.
+- background: ratio on / off of bg.left.swim_mean per seed inside 1 +- twice off's SD / mean over the nine seeds, never
+  over 1.25 (the limits of NOTES lines 8-13; each job's own band printed too; over any of them on a seed = miss).
+  The off arm is this pair's reference (same steps, same noise, device step unset).
+- look: worst frame of each of the 18 pairs' sheets plus the pair clips, judged before reading which lines missed.
+- VBench: on's mean over nine seeds not below off's mean minus off's seed SD, per dimension; a line within 0.002 of
+  that bar gets its CPU row through fasth3-score.
+- sound: loudness within 1 LU of off on each seed, no new clipping.
+
+Done for it:
+- 'VERDICT fl6: not yet, nine seeds first (message id 6722)' posted 11:15 PST (my 'VERDICT fl6: both orders, 0.86 s'
+  of 11:12 PST is withdrawn by it); the update acked.
+- fl6n (fl6 at seeds 45-50, l83, first + last 6 s, off then on, same noise) added as the last cell of j14 before j14's
+  second try was sent (try 1 = job 142 ended at the cell boundary after st5p4n + st10p4n, exit 7, as planned; try 2
+  waits behind task 1991's chain on blx04): tx10p4n + fl6n in one job, one model load. Staged 11:17:48 PST.
+  j15 = fl6n alone is the fall-back if try 2 does not render it (after-c7.sh).
+- fl6's seed-44 pair: out/j4/clip-fl6-{off,on}-s44.mp4 (job 120); sheets private/lcm-device-step-cells/fl6/.
+  Another task copies them to /home/smarton/relayer-momo/fl6/: write nothing there.
+
+Next: nine1971.py gets the fl6 flicker branch; read j14 when t1971-after-j14.rc appears (secs1971.py, nine1971.py on
+st5p4, st10p4, tx10p4, fl6; looks); post 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4' and 'ROWS lcm cell fl6,
+nine seeds' with 'VERDICT fl6: pass' or 'VERDICT fl6: miss'; CPU rescore lines as lists 2, 3, 4 end.
