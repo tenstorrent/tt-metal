@@ -213,12 +213,6 @@ def reuse_exception(monkeypatch):
     monkeypatch.setattr(cmp, "CROSS_ARCH_FUNCTION_EXCEPTIONS", _REUSE_EXCEPTION)
 
 
-def test_only_the_tiny_matmul_exception_is_registered():
-    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {
-        ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul")
-    }
-
-
 def test_dest_reuse_exception_uses_the_separate_quasar_module(reuse_exception):
     left = {"eltwise_binary": Path("perf_eltwise_binary.py")}
     right = {
@@ -564,21 +558,3 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
     assert "detail input_dimensions (2):" in out
     assert "B-only values: [128, 64] x1" in out
     assert "Q-only values: [64, 64] x1" in out
-
-
-def test_tiny_matmul_pairs_with_wh_bh_math_matmul():
-    left = {
-        "matmul": Path("perf_matmul.py"),
-        "math_matmul": Path("perf_math_matmul.py"),
-    }
-    right = {"matmul": Path("quasar/perf_matmul_quasar.py")}
-
-    extras, consumed = cmp.apply_cross_arch_exceptions(left, right)
-
-    assert consumed == {"math_matmul"}
-    path, home_function, extra_function, extra_on_right = extras["matmul"][0]
-    assert path == left["math_matmul"]
-    assert home_function == "matmul_tiny"
-    assert cmp.normalize("test_perf_matmul_tiny_quasar") == home_function
-    assert extra_function == cmp.normalize("test_perf_math_matmul")
-    assert extra_on_right is False

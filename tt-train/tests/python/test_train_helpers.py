@@ -12,8 +12,8 @@ import types
 
 import pytest
 
-# Not part of the installed ``ttml`` wheel. examples/qwen3 also ships a top-level ``train`` module and
-# other tests put that dir on sys.path, so force ours to the front and evict a stale cache hit.
+# Not part of the installed ``ttml`` wheel, so force this dir to the front of sys.path and evict a ``train`` or
+# ``callbacks`` module that another test may have imported from elsewhere.
 _TRAIN_EXAMPLE_DIR = os.path.realpath(
     os.path.join(os.path.dirname(__file__), "..", "..", "sources", "examples", "train")
 )

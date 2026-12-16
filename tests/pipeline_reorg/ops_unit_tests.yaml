@@ -306,14 +306,29 @@
   cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/rand tests/ttnn/nightly/unit_tests/operations/ssm -xv -m "not disable_fast_runtime_mode" --timeout=600'
   skus:
     wh_n150_civ2:
-      timeout: 15
+      timeout: 10
     wh_n300_civ2:
-      timeout: 15
+      timeout: 10
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
       timeout: 15
   owner_id: U09BX3N0N95 # Mateusz Nowak
+  team: ttnn
+  budget_type: unit
+  category: misc
+
+# Own job so that a failure reaches the TTNN Visualizer team; the test runs on Wormhole B0 only
+- name: ttnn nightly graph report tests
+  cmd: |
+    pytest tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py \
+      -xv -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    wh_n150_civ2:
+      timeout: 10
+    wh_n300_civ2:
+      timeout: 10
+  owner_id: U087TD3Q57B # Scott Mountenay
   team: ttnn
   budget_type: unit
   category: misc
@@ -470,7 +485,9 @@
   category: ccl
 
 - name: Galaxy CCL tests
-  cmd: pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+  cmd: |
+    pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     wh_galaxy:
       timeout: 60
@@ -492,7 +509,10 @@
   category: ccl
 
 - name: BH Galaxy CCL tests
-  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+  cmd: |
+    pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+    pytest tests/nightly/tg/ccl/test_minimal_matmul_strided_reduce_scatter_async.py -k 4x2_submesh_pair
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     bh_galaxy:
       timeout: 40

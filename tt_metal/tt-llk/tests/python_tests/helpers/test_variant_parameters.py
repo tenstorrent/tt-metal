@@ -97,6 +97,14 @@ class RuntimeParameter(ABC):
 
 
 @dataclass
+class LOOP_FACTOR(TemplateParameter):
+    loop_factor: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
+
+
+@dataclass
 class THROTTLE_LEVEL(TemplateParameter):
     throttle_level: int = 0
 
@@ -1289,6 +1297,26 @@ class DEST_SYNC(TemplateParameter):
 
 
 @dataclass
+class REINIT_PER_TILE(TemplateParameter):
+    """Reissue the op init before every tile, as production does when one loop interleaves the op with others."""
+
+    reinit_per_tile: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_TILE = {str(self.reinit_per_tile).lower()};"
+
+
+@dataclass
+class PRESERVE_ZERO_FLAG_FIRST(TemplateParameter):
+    """Leave the Src zero flag at preserve before the op init, as an earlier data-movement op would."""
+
+    preserve_zero_flag_first: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PRESERVE_ZERO_FLAG_FIRST = {str(self.preserve_zero_flag_first).lower()};"
+
+
+@dataclass
 class TILIZE(TemplateParameter):
     tilize: Tilize = Tilize.No
 
@@ -1660,6 +1688,29 @@ class TOPK_XL(TemplateParameter):
 
 
 @dataclass
+class TOPK_XL_QUASAR(TemplateParameter):
+    """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
+
+    ``topk_xl_move_segment``  K = 2048 Separate flow: move the sorted Dest tiles 0-3 to 4-7
+                              (``MoveSegmentResult``) and split and pack from tile 4.
+    ``topk_xl_presorted``     The stimulus arrives already sorted in sort-position order, so the
+                              harness skips the local sort and drives stamp / merge / rebuild / split
+                              without it.
+    """
+
+    topk_xl_move_segment: bool = False
+    topk_xl_presorted: bool = False
+
+    def convert_to_cpp(self) -> str:
+        lines = []
+        if self.topk_xl_move_segment:
+            lines.append("#define TOPK_XL_MOVE_SEGMENT 1")
+        if self.topk_xl_presorted:
+            lines.append("#define TOPK_XL_PRESORTED 1")
+        return "\n".join(lines)
+
+
+@dataclass
 class TOP32_RM(TemplateParameter):
     """Compile-time knobs for ``top32_rm_test.cpp`` (the DeepSeek top32_rm family).
 
@@ -1951,19 +2002,6 @@ class INPUT_DIMENSIONS(RuntimeParameter):
             f"std::uint32_t BLOCK_RT_DIM;",
         ]
         return "\n".join(lines), "IIII"
-
-
-@dataclass
-class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
-    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
-
-    loop_factor: int = 1
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
-
-    def convert_to_struct_fields(self) -> tuple[str, str]:
-        return f"std::uint32_t LOOP_FACTOR;", "I"
 
 
 @dataclass

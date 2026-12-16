@@ -287,6 +287,17 @@ class LoadPlan:
         return [k for k, p in self.keys.items() if p.fast_path]
 
 
+def check_chunk_coverage(entry: Entry) -> list[Box]:
+    """Verify that ``entry``'s saved chunks tile its global shape exactly, returning their boxes."""
+    boxes = [c.box for c in entry.chunks]
+    if not boxes_tile(boxes, Box.whole(entry.global_shape)):
+        raise CoverageError(
+            f"{entry.key}: the checkpoint's {len(boxes)} chunks do not tile its global shape "
+            f"{list(entry.global_shape)}; the index is inconsistent"
+        )
+    return boxes
+
+
 class _ChunkLookup:
     """The saved chunks of one entry, checked to tile its global shape, and found by the boxes they overlap.
 
@@ -296,12 +307,7 @@ class _ChunkLookup:
 
     def __init__(self, entry: Entry) -> None:
         self.chunks = entry.chunks
-        boxes = [c.box for c in entry.chunks]
-        if not boxes_tile(boxes, Box.whole(entry.global_shape)):
-            raise CoverageError(
-                f"{entry.key}: the checkpoint's {len(boxes)} chunks do not tile its global shape "
-                f"{list(entry.global_shape)}; the index is inconsistent"
-            )
+        boxes = check_chunk_coverage(entry)
         self.cell = grid_cell_size(boxes, (0,) * len(entry.global_shape))
         self.by_cell = (
             {tuple(o // s for o, s in zip(c.box.offsets, self.cell)): i for i, c in enumerate(entry.chunks)}

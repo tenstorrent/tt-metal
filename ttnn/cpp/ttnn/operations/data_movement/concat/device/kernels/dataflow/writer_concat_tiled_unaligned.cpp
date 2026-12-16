@@ -8,57 +8,54 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 
 // Band assembler + output writer.
 //
-// Per band, cb_rm holds one untilized 32x32 block per input tile (pushed input-major, in read
-// order). Each block's row r starts at r * tile_row_bytes. This kernel gathers the logical
-// (unpadded) row segments of every input into one contiguous row-major band in cb_asm -- an
+// Per band, the `rm` DFB holds one untilized 32x32 block per input tile (pushed input-major, in
+// read order). Each block's row r starts at r * tile_row_bytes. This kernel gathers the logical
+// (unpadded) row segments of every input into one contiguous row-major band in `asm_band` -- an
 // arbitrary-byte-offset copy no NoC or LLK path can do, hence the CPU memmove -- zero-fills the
 // output's width padding, and after the compute kernel retilizes the band, writes the output
 // tiles to the interleaved output buffer.
 void kernel_main() {
-    constexpr uint32_t cb_rm = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_asm = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
-    constexpr uint32_t num_tensors = get_compile_time_arg_val(3);
-    constexpr uint32_t out_wt = get_compile_time_arg_val(4);
-    constexpr uint32_t total_in_wt = get_compile_time_arg_val(5);
-    constexpr uint32_t tile_row_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t out_row_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t tail_bytes = get_compile_time_arg_val(8);
-    constexpr auto dst_args = TensorAccessorArgs<9>();
+    constexpr uint32_t num_tensors = get_arg(args::num_tensors);
+    constexpr uint32_t out_wt = get_arg(args::out_wt);
+    constexpr uint32_t total_in_wt = get_arg(args::total_in_wt);
+    constexpr uint32_t tile_row_bytes = get_arg(args::tile_row_bytes);
+    constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
+    constexpr uint32_t tail_bytes = get_arg(args::tail_bytes);
 
     constexpr uint32_t tile_height = 32;
 
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_bands = get_arg_val<uint32_t>(1);
-    const uint32_t band_start = get_arg_val<uint32_t>(2);
+    const uint32_t num_bands = get_arg(args::num_bands);
+    const uint32_t band_start = get_arg(args::band_start);
 
     uint32_t wt[num_tensors];
     uint32_t w_bytes[num_tensors];
-    tt_l1_ptr uint32_t* arg_ptr = (tt_l1_ptr uint32_t*)get_arg_addr(3);
+    const auto in_wt = get_arg(args::in_wt);
+    const auto in_w_bytes = get_arg(args::in_w_bytes);
     for (uint32_t i = 0; i < num_tensors; ++i) {
-        wt[i] = arg_ptr[i];
-        w_bytes[i] = arg_ptr[num_tensors + i];
+        wt[i] = in_wt[i];
+        w_bytes[i] = in_w_bytes[i];
     }
 
-    const auto s = TensorAccessor(dst_args, dst_addr);
-    const uint32_t rm_page_bytes = get_tile_size(cb_rm);
-    const uint32_t out_tile_bytes = get_tile_size(cb_out);
+    const auto s = TensorAccessor(tensor::dst);
 
-    DataflowBuffer dfb_rm(cb_rm);
-    DataflowBuffer dfb_asm(cb_asm);
-    DataflowBuffer dfb_out(cb_out);
+    DataflowBuffer dfb_rm(dfb::rm);
+    DataflowBuffer dfb_asm(dfb::asm_band);
+    DataflowBuffer dfb_out(dfb::out);
+    const uint32_t rm_page_bytes = dfb_rm.get_tile_size();
+    const uint32_t out_tile_bytes = dfb_out.get_tile_size();
     Noc noc;
 
     for (uint32_t b = 0; b < num_bands; ++b) {
         const uint32_t band = band_start + b;
 
-        // cb_rm capacity is exactly one band, so the band always starts at the CB base and is
-        // contiguous; same for cb_asm.
+        // The rm DFB holds exactly one band, so the band always starts at the DFB base and is
+        // contiguous; same for asm_band.
         dfb_rm.wait_front(total_in_wt);
         dfb_asm.reserve_back(out_wt);
         const uint32_t src_base = dfb_rm.get_read_ptr();

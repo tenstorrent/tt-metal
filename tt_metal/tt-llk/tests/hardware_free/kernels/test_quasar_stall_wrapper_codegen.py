@@ -21,11 +21,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from helpers import toolchain
 from helpers.chip_architecture import quasar_variant
 
 _TESTS_ROOT = Path(__file__).resolve().parents[2]
 _TT_METAL = Path(__file__).resolve().parents[4]
-_COMPILER = _TESTS_ROOT / "sfpi/compiler/bin/riscv-tt-elf-g++"
 _QUASAR_LLK = _TT_METAL / "tt-llk/tt_llk_quasar"
 
 
@@ -100,8 +100,11 @@ def _emitted_words(assembly: str) -> dict:
 def emitted(tmp_path_factory):
     if not (_TT_METAL / "hw" / "inc").is_dir():
         pytest.skip("tt-metal hw/inc is absent; the probe includes those headers")
-    if not _COMPILER.exists():
-        pytest.skip(f"sfpi compiler not present at {_COMPILER}")
+    # Found as a session finds it (LLK_SFPI_ROOT, tests/sfpi, the system install), and held to the same minimum.
+    sfpi_root = toolchain.find_sfpi_root(_TESTS_ROOT.parent)
+    if sfpi_root is None:
+        pytest.skip(toolchain.missing_sfpi_message(_TESTS_ROOT.parent))
+    toolchain.usable_sfpi_version(sfpi_root)
 
     tmp = tmp_path_factory.mktemp("quasar_stall_probe")
     source = tmp / "probe.cpp"
@@ -110,7 +113,7 @@ def emitted(tmp_path_factory):
 
     subprocess.run(
         [
-            str(_COMPILER),
+            str(toolchain.sfpi_compiler(sfpi_root)),
             "-mcpu=tt-qsr32-tensix",
             "-std=c++17",
             "-S",
