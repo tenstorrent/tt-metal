@@ -640,9 +640,10 @@ from ttnn._ttnn.operations.experimental import TensorPrefetcherSelectorMode
 experimental.TensorPrefetcherSelectorMode = TensorPrefetcherSelectorMode
 
 # Sparse KV dispatch: which of a requester's needed rows a dispatch sends
-from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
+from ttnn._ttnn.operations.experimental import SparseKvDispatchPart, WindowTransfer
 
 experimental.SparseKvDispatchPart = SparseKvDispatchPart
+experimental.WindowTransfer = WindowTransfer
 
 # A generic op compiled outside the program cache (compile_generic_op), and the kernel config buffer it can run from
 from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer

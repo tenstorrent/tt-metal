@@ -37,7 +37,6 @@ from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
-    CHUNK_TOKENS,
     CI_RUN,
     REAL_DATA_CASES,
     REAL_DATA_LAYERS,
@@ -45,7 +44,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     SCENARIO_CACHE_TOKENS,
     real_data_for,
 )
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
@@ -81,8 +79,8 @@ PERF_TARGETS_MS = {
 MARGIN_OVERRIDES: dict = {}
 
 
-def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Return the median device time in microseconds for each of the first MLA Block's two ring writes."""
+def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
+    """Median device times in microseconds for the two ring writes or restore, write and save."""
     first, second = [], []
 
     def run():
@@ -95,6 +93,14 @@ def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5)
         for e in per_program.values()
         if any("update_padded_kv_cache" in s.replace("\\", "/") for s in e["kernel_sources"])
     ]
+    if case.window:
+        transfers = [
+            e["duration_ns"]
+            for e in per_program.values()
+            if any("window_history_transfer" in s for s in e["kernel_sources"])
+        ]
+        assert len(writes) == iters and len(transfers) == 2 * iters
+        return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
     if len(writes) != 2 * iters:
         return None
     first, second = writes[0::2], writes[1::2]
@@ -141,14 +147,16 @@ def _measure_and_report(
     groups = {role: case.timed_group if role == "full" else 0 for role in roles}
     distinct = {group: case.distinct_rows_chip0(group) for group in set(groups.values())}
     print(
-        f"{scenario}: cache slot {case.capacity} positions ({case.capacity - ring_rows(CHUNK_TOKENS)} + ring "
-        f"{ring_rows(CHUNK_TOKENS)}), {case.cache_layers} layers, storage per chip "
+        f"{scenario}: cache slot {case.capacity} positions ({case.max_positions} + ring "
+        f"{case.capacity - case.max_positions}), {case.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
         f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
     )
     measured = measure_roles(case, roles)
-    ring = _ring_write_us(mesh_device, case)
-    if ring is not None:
+    ring = _window_program_us(mesh_device, case)
+    if case.window:
+        print(f"Window device us, {scenario}, restore {ring[0]:.1f}, writer {ring[1]:.1f}, save {ring[2]:.1f}")
+    elif ring is not None:
         print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
     report_roles(
         measured,

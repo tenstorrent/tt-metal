@@ -45,7 +45,7 @@ def _bitwise_failure(expected, actual, layer):
 def _overwrite_receiver_prefix(case, compact):
     """Replace only the receiver's bank-A rows, leaving the window in the compact buffer intact."""
     sender = case.mla_by_layer[LOOP_LAYERS[0]]
-    plan = sender._sparse_dispatch_plan(sender._two_bank._joint[1], sender._pass2_prefix_rows, None)
+    plan = sender._pass2_plan(sender._two_bank._joint[1])
     storage = case.cache.storage
     slot = sender._sparse_dispatch_slot_kwargs(storage, sender._cache_batch_idx(0, 0), case.metadata)
     sender._kv_send(storage, compact, plan, Part.PREFIX, slot)
@@ -71,6 +71,8 @@ def _attention_outputs(case, presend: bool):
 
         with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
             free(case.forward(layer, presend=presend))
+            if case.window:
+                case.snapshot_workspace(layer)
     ttnn.synchronize_device(case.mesh)
     return recorded, wrong_prefix
 
@@ -79,10 +81,15 @@ def _dense_reference(case, layer, q_copy):
     """Run attention on the full cache slot with the original joint list."""
     mla = case.mla_by_layer[layer]
     # Pass 2 reserves only the compact dispatch rows. The reference gathers the entire slot.
-    mla.tt_ccl.reserve_mla_sparse_kv_gather_rows(**mla._sparse_kv_gather_spec, rows=case.capacity)
+    capacity = mla._pass2_dispatch_geometry["max_rows"]
+    spec = dict(mla._sparse_kv_gather_spec, seq_len=capacity)
+    mla.tt_ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=capacity)
     slot = mla._cache_batch_idx(0, LOOP_LAYERS.index(layer))
     seq_local = mla.indexer_indices_shape()[2] * case.tp
-    kv = mla._gather_kvpe_prefix(case.cache, slot, case.capacity, block_cyclic_chunk_local=seq_local, metadata=None)
+    with patch.object(mla, "_sparse_kv_gather_spec", spec):
+        kv = mla._gather_kvpe_prefix(
+            case.dense or case.cache, slot, capacity, block_cyclic_chunk_local=seq_local, metadata=None
+        )
     joint = mla._two_bank._joint[1]
     out = mla._sparse_mla(q_copy, kv, joint, block_cyclic_chunk_local=seq_local, cache_batch_idx=None, compact=False)
     ttnn.synchronize_device(case.mesh)
@@ -181,7 +188,7 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     mla = case.mla_by_layer[first]
     joint = mla._two_bank._joint[1]
     storage = case.cache.storage
-    plan = mla._sparse_dispatch_plan(joint, mla._pass2_prefix_rows, None)
+    plan = mla._pass2_plan(joint)
     slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
     plan_kw = dict(
         stripe_chunk=plan.stripe_chunk,

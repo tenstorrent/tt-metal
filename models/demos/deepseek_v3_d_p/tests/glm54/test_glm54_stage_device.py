@@ -106,9 +106,12 @@ def _same(a: list, b: list) -> bool:
     return len(a) == len(b) and all(torch.equal(_bits(x), _bits(y)) for x, y in zip(a, b))
 
 
-def _cache_bits(caches: MlaKvCaches) -> list[torch.Tensor]:
+def _cache_bits(caches: MlaKvCaches, model) -> list[torch.Tensor]:
     """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
-    return _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
+    bits = _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
+    if model.shared_window is not None:
+        bits.extend(_raw(model.shared_window.history))
+    return bits
 
 
 def _host(mesh_device, t: ttnn.Tensor) -> torch.Tensor:
@@ -181,10 +184,10 @@ class _Rig:
             types = stage_indexer_types(config, loop_passes or ())
             n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
             slots = rt_config.cache_num_users
-            # A stage running pass 2 (U, G2) keeps the window ring past each slot's pass-1 positions; it is never
+            # A stage running pass 2 (U, G2) may have a ring suffix. Its copy of bank A is never
             # migrated, so unaligned (GLM54Adapter.kv_cache_slot_rows).
             cache_seq = rt.model.kv_cache_seq_len
-            aligned = cache_seq == SEQ
+            aligned = not rt.model._pass2_layers
             self.caches[name] = MlaKvCaches(
                 kvpe=init_mla_kv_cache(
                     cache_format=FORMAT,
@@ -392,7 +395,10 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         if key.startswith("G2.") and not all(torch.isfinite(t.float()).all() for t in val):
             failures.append(f"{key} not finite")
     # Each stage's caches after both chunks, for the traced runs to match.
-    eager_caches = {name: _cache_bits(rig.caches[name]) for name in STAGES}
+    # The undivided stage alternates the pass-1 and pass-2 planner ranges in
+    # one trace. All inboxes must survive invalidate() and be reused on replay.
+    cache_stages = (*STAGES, "U")
+    eager_caches = {name: _cache_bits(rig.caches[name], rig.rt[name].model) for name in cache_stages}
     assert all(any(t.any() for t in c) for c in eager_caches.values()), "an eager stage left its caches empty"
     _stage(f"eager checks done ({len(failures)} failures so far): {failures}", t0)
     rig.release()
@@ -424,7 +430,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                     nxt[c] = [ttnn.from_device(t) for t in out]
                 ttnn.synchronize_device(mesh_device)
         traced_acks[name] = list(rig.sinks[name].layers)
-        traced_caches[name] = _cache_bits(rig.caches[name])
+        traced_caches[name] = _cache_bits(rig.caches[name], rig.rt[name].model)
         rig.release()
         feed.clear()
         feed.update(nxt)
@@ -478,6 +484,14 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         r.prefill_chunk(_upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end))
         return []  # the last stage's output is its cache
 
+    def undivided_step(r, cache, c, start, end, rep):
+        chunk_tokens = tokens[start:end] + [0] * (CHUNK - (end - start))
+        r.prefill_chunk(
+            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+        )
+        return []
+
+    run_traced("U", undivided_step)
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
@@ -496,7 +510,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 failures.append(f"traced {name} chunk {c} differs between two replays")
         if not all(torch.isfinite(t.float()).all() for t in traced[f"G2.{c}.0"]):
             failures.append(f"traced G2 chunk {c} not finite")
-    for name in STAGES:
+    for name in cache_stages:
         if not _same(traced_caches[name], eager_caches[name]):
             failures.append(f"traced {name} caches after both chunks differ from the eager chain's")
     for name, ids in ACKS.items():

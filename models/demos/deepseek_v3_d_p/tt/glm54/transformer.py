@@ -8,7 +8,7 @@
 * the block order (``_build_schedule``): prelude, then per loop pass the loop's blocks (the same blocks every pass,
   shared weights) and that pass's damp gate, then coda, restricted to the stage's layers and loop passes;
 * loop pass 2 (A2-A6): the loop layers' MLA is ``TtGlm54LoopMLA`` on a stage that runs pass 2, whose cache slots
-  hold the window ring past the pass-1 positions (``stage_kv_cache_seq_len``), and pass 2 runs the pass-1 blocks
+  normally hold the window ring past the pass-1 positions (``stage_kv_cache_seq_len``), and pass 2 runs the pass-1 blocks
   with two-bank attention at pass 1's top-k sets (``loop_index_sets``), acking under its own layer ids;
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it.
@@ -34,8 +34,14 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set, pass2_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
+    experimental_shared_window,
+    loop_pass2_layers,
+    pass1_index_set,
+    pass2_kv_cache_seq_len,
+)
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
@@ -51,10 +57,9 @@ def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passe
 def stage_kv_cache_seq_len(
     config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple], max_seq_len, chunk_size: int
 ):
-    """KVPE positions per cache slot of a stage: ``max_seq_len``, plus pass 2's window ring past every slot's pass-1
-    positions when the stage runs a loop layer in pass 2 (``pass2_kv_cache_seq_len``). The cache allocator sizes the
-    slots with it (``GLM54Adapter.kv_cache_slot_rows``), and every block that addresses the stage's KVPE cache is built
-    with it, the MTP block included: its slot past the trunk's has the same length."""
+    """Physical slot stride for the adapter, runtime, handoff and all blocks including MTP.
+    Only the four-chunk path reserves extra rows in the stage cache.
+    """
     if stage_pass2_layers(config, first_layer_idx, num_layers, loop_passes):
         assert max_seq_len is not None, "loop pass 2 runs chunked over a max_seq_len cache"
         return pass2_kv_cache_seq_len(max_seq_len, chunk_size)
@@ -83,11 +88,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
+        self.shared_window = None
         self._model_config = config
         config = stage_config(config, self._loop_passes)
-        # The loop layers this instance runs in pass 2 (all passes, or G2; not G1) use the two-bank MLA; their window
-        # lives in a ring past each cache slot's pass-1 positions, so the KVPE cache holds kv_cache_seq_len positions
-        # per slot (the allocator sizes it with stage_kv_cache_seq_len too).
+        # A stage running pass 2 uses the same physical stride for all layers.
         self._pass2_layers = stage_pass2_layers(config, first_layer_idx, num_layers, self._loop_passes)
         assert not self._pass2_layers or is_chunked, "loop pass 2 runs chunked over a max_seq_len cache"
         super().__init__(
@@ -126,8 +130,17 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
 
-    def _layer_mla_cls(self, layer_idx: int) -> type:
-        return TtGlm54LoopMLA if layer_idx in self._pass2_layers else super()._layer_mla_cls(layer_idx)
+    def _get_window(self, mla):
+        if self.shared_window is None:
+            self.shared_window = SharedWindow(mla)
+        return self.shared_window
+
+    def _layer_mla_cls(self, layer_idx: int):
+        if layer_idx not in self._pass2_layers:
+            return super()._layer_mla_cls(layer_idx)
+        if experimental_shared_window():
+            return functools.partial(TtGlm54LoopMLA, window_factory=self._get_window)
+        return TtGlm54LoopMLA
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.

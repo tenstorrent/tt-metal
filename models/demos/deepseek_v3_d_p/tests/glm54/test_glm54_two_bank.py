@@ -56,6 +56,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
     WINDOW_FORMATS,
     TwoBankIndex,
     pass1_index_set,
+    pass2_kv_cache_seq_len,
     ring_rows,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
@@ -231,6 +232,11 @@ def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, 
             for r in range(query_rows):
                 p = positions[s][t * query_rows + r]
                 window = [ring_id(q, index.ring_base, index.chunk_global) for q in range(p - W + 1, p + 1) if q >= 0]
+                if index.shared:
+                    window = [
+                        index.ring_base + (start % CHUNK + q - start) % (2 * CHUNK)
+                        for q in range(max(0, p - W + 1), p + 1)
+                    ]
                 a = [v for v in topk[s, t, r].tolist() if v != SENTINEL]
                 row = window + a
                 out[s, t, r, : len(row)] = torch.tensor(row)
@@ -325,7 +331,7 @@ class _Stage:
 
     def __init__(self, mesh_device, window_format: str, positions: int = MAX_POSITIONS):
         self.mesh = mesh_device
-        self.capacity = positions + ring_rows(CHUNK)  # cache positions per slot: pass 1, then the window ring
+        self.capacity = pass2_kv_cache_seq_len(positions, CHUNK)
         self.config = _config(window_format, self.capacity)
         self.kv_format = WINDOW_FORMATS[window_format]
         self.shape = tuple(mesh_device.shape)
@@ -346,6 +352,7 @@ class _Stage:
         self.pass1 = {L: ttMLA(self.config, self.weights[L], mesh_device, layer_idx=L, **common) for L in LOOP_LAYERS}
         p2 = _pass2_config(self.config)
         self.pass2 = {L: TtGlm54LoopMLA(p2, self.weights[L], mesh_device, layer_idx=L, **common) for L in LOOP_LAYERS}
+        self.window = self.pass2[LOOP_LAYERS[0]]._window
         self.cache = init_mla_kv_cache(
             cache_format=self.kv_format,
             hf_config=self.config,
@@ -411,6 +418,45 @@ class _Stage:
         nat[:, blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1])] = flat
         return nat.view(NUM_SLOTS, len(LOOP_LAYERS), self.capacity, -1)
 
+    def history_rows(self):
+        state = self.window
+        raw = striped_cache_to_host(state.history, self.mesh, SP_AXIS).reshape(32, state.layout.history_rows, -1)
+        slices = []
+        for slot in range(NUM_SLOTS):
+            for layer in range(len(LOOP_LAYERS)):
+                owner, base = state.layout.entry(slot, layer)
+                slices.append(raw[owner, base : base + 128])
+        return torch.stack(slices).view(NUM_SLOTS, len(LOOP_LAYERS), 128, -1)
+
+    def persistent_cache(self):
+        cache = self.cache_natural()
+        if self.window:
+            cache = torch.cat([cache, self.history_rows()], dim=2)
+        return cache
+
+    def workspace_chunk(self, start, end):
+        flat = striped_cache_to_host(self.window.workspace, self.mesh, SP_AXIS)
+        natural = torch.empty_like(flat)
+        natural[:, blockcyclic_positions(32, CHUNK, 2 * CHUNK)] = flat
+        return self.logical(natural[0, start % CHUNK : start % CHUNK + end - start])
+
+    def history_input(self, data):
+        h = self.window.history
+        rows = ttnn.from_torch(
+            data if h.dtype == ttnn.fp8_e4m3 else data.view(torch.bfloat16),
+            device=self.mesh,
+            dtype=ttnn.uint8 if h.dtype == ttnn.fp8_e4m3 else ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+        )
+        rows.update_tensor_topology(h.tensor_topology())
+        return rows
+
+    def reset_history(self, rows):
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self.window.history, rows, slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=None
+        )
+
     def fill_rings(self, byte: int) -> None:
         """Set every byte of every slot's window ring rows (the positions past bank A, every layer) to ``byte`` with
         the cache's own chunk write, one chunk at a time; bank A is not written. FP8 rows go as their bytes (UINT8), as
@@ -420,6 +466,26 @@ class _Stage:
         assert storage.dtype in (ttnn.fp8_e4m3, ttnn.bfloat16), f"no byte fill for a {storage.dtype} cache"
         sp, tp = self.shape[SP_AXIS], self.shape[TP_AXIS]
         row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
+        if self.window:
+            state = self.window
+            rows = self.history_input(
+                torch.full((1, 1, 32 * state.layout.history_rows, row_bytes), byte, dtype=torch.uint8)
+            )
+            self.reset_history(rows)
+            ttnn.deallocate(rows)
+            rows = self.history_input(torch.full((1, 1, CHUNK, row_bytes), byte, dtype=torch.uint8))
+            for start in (0, CHUNK):
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    state.workspace,
+                    rows,
+                    slot_idx=0,
+                    layer_idx=0,
+                    num_layers=1,
+                    kv_actual_global=start,
+                    cluster_axis=None,
+                )
+            ttnn.deallocate(rows)
+            return
         host = torch.full((1, 1, CHUNK // (sp * tp), row_bytes), byte, dtype=torch.uint8)
         rows = ttnn.from_torch(
             host if storage.dtype == ttnn.fp8_e4m3 else host.view(torch.bfloat16),
@@ -514,12 +580,20 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         sets = stage.pass1_chunk(slot, start, end)
         for k, s in enumerate(sets):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])
-        before = stage.cache_natural()
+        before = stage.persistent_cache()
+        # Replaying the final chunk requires its original prefix, since a
+        # single history retains only the latest version.
+        if stage.window and (slot, start, end) == SCHEDULES[schedule][-1]:
+            prefix = stage.history_input(
+                _byte_rows(striped_cache_to_host(stage.window.history, stage.mesh, SP_AXIS)).unsqueeze(1)
+            )
         for L in LOOP_LAYERS:
             out = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets), start)
             outputs[(slot, L)].append(out[:, : end - start])
+            if stage.window:
+                rings[(slot, L)].append(stage.workspace_chunk(start, end))
         ttnn.synchronize_device(mesh_device)
-        after = stage.cache_natural()
+        after = stage.persistent_cache()
         changed = (_byte_rows(after) != _byte_rows(before)).any(-1)  # [slots, layers, CAPACITY]
         assert not changed[:, :, :RING_BASE].any(), (
             f"slot {slot} chunk {start}: pass 2 changed pass-1 rows (bank A): "
@@ -528,10 +602,15 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         assert not changed[1 - slot].any(), f"slot {slot} chunk {start}: pass 2 changed the other slot's ring"
         for L in LOOP_LAYERS:
             cache = after[slot, LOOP_LAYERS.index(L)]
-            rings[(slot, L)].append(stage.logical(cache[[ring_id(q, RING_BASE, CHUNK) for q in range(start, end)]]))
+            if stage.window:
+                q = torch.arange(max(0, end - 128), end)
+                saved = stage.logical(cache[RING_BASE + q % 128])
+                assert torch.equal(saved, torch.cat(rings[(slot, L)])[-len(q) :])
+            else:
+                rings[(slot, L)].append(stage.logical(cache[[ring_id(q, RING_BASE, CHUNK) for q in range(start, end)]]))
         for t in sets:
             ttnn.deallocate(t)
-    _check_last_chunk_determinism(stage, SCHEDULES[schedule][-1])
+    _check_last_chunk_determinism(stage, SCHEDULES[schedule][-1], prefix if stage.window else None)
     final = stage.cache_natural()
     cases = []
     for slot in range(NUM_SLOTS):
@@ -556,7 +635,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         _check_vs_single_shot(config, **c)
 
 
-def _check_last_chunk_determinism(stage, chunk):
+def _check_last_chunk_determinism(stage, chunk, prefix=None):
     """Both pass-2 layers of the schedule's last chunk, in order, on the metadata path with persistent inputs so the
     step can be traced: repeated eager runs, trace replays and replay vs eager bit-identical (check_determinism). Pass 1
     rewrites the chunk's bank-A rows and the repeats its ring rows with the same values, so the state the single-shot
@@ -567,6 +646,8 @@ def _check_last_chunk_determinism(stage, chunk):
     hidden = {L: stage.to_device(_chunk_rows(slot, L, 2, start, end), start) for L in LOOP_LAYERS}
 
     def step():
+        if prefix is not None:
+            stage.reset_history(prefix)
         return [stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata) for L in LOOP_LAYERS]
 
     failure = check_determinism(stage.mesh, step, lambda: TracedStep(stage.mesh, step))
@@ -672,7 +753,7 @@ def test_two_bank_traced(mesh_device, window_format):
     stage = _Stage(mesh_device, window_format)
     L = LOOP_LAYERS[0]
     schedule = SCHEDULES["two_slots"]
-    ring = torch.zeros(stage.capacity, dtype=torch.bool)
+    ring = torch.zeros(RING_BASE + 128 if stage.window else stage.capacity, dtype=torch.bool)
     ring[RING_BASE:] = True
     stage.fill_rings(RING_SENTINEL_BYTE)
     eager = []
@@ -682,7 +763,7 @@ def test_two_bank_traced(mesh_device, window_format):
         hidden = stage.to_device(_chunk_rows(slot, L, 2, start, end), start)
         eager.append(stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, hidden, metadata), start))
     ttnn.synchronize_device(mesh_device)
-    eager_cache = _byte_rows(stage.cache_natural())
+    eager_cache = _byte_rows(stage.persistent_cache())
     assert (eager_cache[:, :, ring] != RING_SENTINEL_BYTE).any(), "the eager schedule wrote no ring row"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
@@ -696,7 +777,7 @@ def test_two_bank_traced(mesh_device, window_format):
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     ttnn.synchronize_device(mesh_device)
     stage.fill_rings(RING_SENTINEL_BYTE)  # the warm-up and capture forwards wrote ring rows: reset them
-    filled = _byte_rows(stage.cache_natural())
+    filled = _byte_rows(stage.persistent_cache())
     assert (filled[:, :, ring] == RING_SENTINEL_BYTE).all(), "the ring rows were not reset to the sentinel"
     assert torch.equal(filled[:, :, ~ring], eager_cache[:, :, ~ring]), "resetting the rings changed bank A"
     try:
@@ -711,7 +792,7 @@ def test_two_bank_traced(mesh_device, window_format):
             got = stage.output_to_torch(out, start)
             assert torch.equal(got, eager[k]), f"traced replay of slot {slot} chunk {start} differs from eager"
             logger.info(f"[{window_format}] traced replay slot {slot} chunk {start}-{end}: bit-identical to eager")
-        traced_cache = _byte_rows(stage.cache_natural())
+        traced_cache = _byte_rows(stage.persistent_cache())
         differ = (traced_cache != eager_cache).any(-1)  # [slots, layers, CAPACITY]
         assert (
             not differ.any()

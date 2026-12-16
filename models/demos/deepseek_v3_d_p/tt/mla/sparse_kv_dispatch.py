@@ -362,9 +362,11 @@ class SparseKvDispatchPlanner:
         )
         self.builds += 1
         slot_words = ttnn.experimental.sparse_kv_dispatch_inbox_slot_bytes(max_rows, stripe_chunk, n) // 4
-        # one inbox per cached plan slot: a later call on this plan reuses its exchanged slices
-        if slot not in self._inbox or self._inbox[slot].shape[3] != slot_words:
-            self._inbox[slot] = _replicated(
+        # A traced stage can alternate physical and virtual ranges in the same
+        # plan slot. Keep both inbox sizes alive from warm-up through replay.
+        inbox_key = (slot, slot_words)
+        if inbox_key not in self._inbox:
+            self._inbox[inbox_key] = _replicated(
                 self.mesh_device,
                 torch.zeros(1, 1, n, slot_words, dtype=torch.int32),
                 ttnn.uint32,
@@ -375,7 +377,7 @@ class SparseKvDispatchPlanner:
             compact_indices=compact_indices,
             stripe_chunk=stripe_chunk,
             max_rows=max_rows,
-            inbox=self._inbox[slot],
+            inbox=self._inbox[inbox_key],
             rank_table=rank_table,
             replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk),
         )

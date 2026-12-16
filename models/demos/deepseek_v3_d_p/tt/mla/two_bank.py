@@ -8,7 +8,7 @@ Pass-2 layer L attends, under one softmax, over
 * bank A: the pass-1 KVPE of layer L at pass-1 layer L's top-k (A5), and
 * bank B: pass 2's own KVPE of positions p-W+1 .. p, the sliding window (A3).
 
-Both banks live in the layer's slot of the same KVPE cache, which ``sparse_sdpa`` needs (one tensor, one format):
+By default both banks live in the layer's slot of the same KVPE cache, which ``sparse_sdpa`` needs (one tensor, one format):
 
     positions [0, ring_base)                       bank A: pass 1's rows (G2's copy of G1's cache); pass 2 never
                                                    writes them
@@ -51,6 +51,8 @@ cache, so the window format is the cache format: a bf16 window means a bf16 cach
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -61,6 +63,11 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 WINDOW_FORMATS = {"scaled_fp8": MlaKvCacheFormat.SCALED_FP8, "bf16": MlaKvCacheFormat.BF16_RM}
 RING_PERIOD_CHUNKS = 2  # P = 2 chunks: a window (<= chunk + W - 1 positions) never wraps onto itself
 RING_CHUNKS = 2 * RING_PERIOD_CHUNKS  # 2P: the second copy is clipped at the ring end
+
+
+def experimental_shared_window() -> bool:
+    """Opt-in for gated comparisons only. Keep fixed for the process lifetime."""
+    return os.environ.get("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW") == "1"
 
 
 def window_kv_format(config) -> MlaKvCacheFormat:
@@ -90,7 +97,7 @@ def pass2_kv_cache_seq_len(max_seq_len: int, chunk_global: int) -> int:
     window ring. The one place cache allocators and the model agree on it."""
     if max_seq_len % chunk_global:
         raise ValueError(f"max_seq_len {max_seq_len} must be whole chunks of {chunk_global} to hold a window ring")
-    return max_seq_len + ring_rows(chunk_global)
+    return max_seq_len if experimental_shared_window() else max_seq_len + ring_rows(chunk_global)
 
 
 def pass1_index_set(config, layer: int) -> int:
@@ -130,6 +137,15 @@ class TwoBankIndex:
         if ring_base % chunk_global or window - 1 > chunk_global:
             raise ValueError(f"ring base {ring_base} must be whole chunks and window {window} at most a chunk + 1")
         self.mesh_device = mesh_device
+        self.shared = experimental_shared_window()
+        if self.shared:
+            self._zero = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 1, dtype=torch.int32),
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
         self.ring_base = ring_base
         self.window = window
         self.chunk_global = chunk_global
@@ -174,6 +190,13 @@ class TwoBankIndex:
         # Columns the compaction can change (see the module docstring): the rest of a row is a copy.
         self.compacted = min(self.width, 2 * self.window)
         self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
+
+    def workspace_metadata(self, metadata):
+        """One batch-zero write, with the original rotation and valid extent."""
+        start = _scalar_f32(metadata[1])
+        a = ttnn.subtract(start, _floor_mul(start, self.chunk_global, 16.0))
+        end = ttnn.add(a, ttnn.subtract(_scalar_f32(metadata[2]), start))
+        return [self._zero, _scalar_u32(a), _scalar_u32(end)]
 
     def ring_write_metadata(self, metadata) -> list[list[ttnn.Tensor]]:
         """The ring writes of the chunk (slot, start, end) in ``metadata``: one metadata triple per copy, whose start and
@@ -222,7 +245,13 @@ class TwoBankIndex:
         q = ttnn.add(ttnn.add(start, ttnn.subtract(o, float(W - 1))), self._column)
         q = ttnn.minimum(q, ttnn.subtract(_scalar_f32(chunk_end), 1.0))
         q = ttnn.relu(q)  # slots before position 0 are compacted away below; keep their arithmetic in range
-        ids = ttnn.add(ttnn.subtract(q, _floor_mul(q, self.period, 0.5)), float(self.ring_base + self.period))
+        if self.shared:
+            # The current chunk fits without wrapping. Only its preceding
+            # history can cross row zero. Keep all arithmetic exact in fp32.
+            relative = ttnn.subtract(q, ttnn.subtract(start, sigma_s))
+            ids = ttnn.add(_wrap_below(relative, self.period), float(self.ring_base))
+        else:
+            ids = ttnn.add(ttnn.subtract(q, _floor_mul(q, self.period, 0.5)), float(self.ring_base + self.period))
         shift = ttnn.relu(ttnn.subtract(ttnn.rsub(o, float(W - 1)), start))
         perm = ttnn.minimum(ttnn.add(self._column, shift), float(self.width))
 

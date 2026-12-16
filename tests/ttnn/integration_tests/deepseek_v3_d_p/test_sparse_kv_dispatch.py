@@ -883,3 +883,59 @@ def test_dispatch_tier(mesh_device, fabric, tier):
             logger.info(f"dispatch tier {tier} {fabric}: {name} passed in {time.time() - t0:.1f} s")
     finally:
         _WEIGHTS.clear()
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("mesh_device,device_params", [((8, 4), _fabric_params("torus_xy"))], indirect=True)
+def test_dispatch_workspace(mesh_device):
+    """Bitwise local and remote rows across the split, fresh and recorded.
+    Change slot and workspace address between calls on the cached program.
+    """
+    mesh = mesh_device
+    n = mesh.get_num_devices()
+    split = 2 * n * STRIPE
+    total = 2 * split
+    cache, width, dtype = _cache(mesh, 2, split, "fp8", seed=117)
+    suffixes = [_cache(mesh, 1, split, "fp8", seed=i)[0] for i in (42, 43)]
+    d = Dispatch(mesh, total, width, dtype)
+    natural = np.full((n, STRIPE, TOPK), total, dtype=np.int32)
+    # Each requester needs both sources on every chip, including itself.
+    picks = np.arange(total).reshape(STRIPE, -1)
+    natural[:, :, : picks.shape[1]] = picks
+    plan = d.plan(_indices(mesh, natural), split)
+    landing = _landing(mesh, plan, natural, total)
+    poison = _poison(mesh, d.output)
+
+    def raw(t):
+        return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).contiguous().view(torch.uint8)
+
+    before = raw(cache)
+    a = before.view(n, 2, -1, width)
+    sentinel = raw(poison)[0, 0, 0]
+    for part in (0, 1, 2):
+        for replay in (1, 2):
+            for slot, w in enumerate(suffixes):
+                ttnn.copy(poison, d.output)
+                d(
+                    cache,
+                    plan,
+                    slot=slot,
+                    workspace=w,
+                    part=part,
+                    skip_exchange=replay == 2,
+                    replay=replay,
+                    replay_buffer=d.replay_buffer(),
+                    replay_generation=100 + part,
+                )
+                out = raw(d.output)[:, 0]
+                virtual = torch.cat([a[:, slot], raw(w)[:, 0]], dim=1).reshape(-1, width)
+                for chip, (pages, rows, ids) in enumerate(landing):
+                    keep = (
+                        (ids < split)
+                        if part == 1
+                        else (ids >= split) if part == 2 else torch.ones_like(ids, dtype=torch.bool)
+                    )
+                    assert torch.equal(out[chip, pages[keep]], virtual[rows[keep]]), (part, replay, slot, chip)
+                    assert (out[chip, pages[~keep]] == sentinel).all()
+    assert torch.equal(before, raw(cache))

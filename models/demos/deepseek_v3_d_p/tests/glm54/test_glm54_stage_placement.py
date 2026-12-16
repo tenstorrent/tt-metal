@@ -198,10 +198,11 @@ def test_transformer_handoff_roles():
     [(G0, (), False), (G1, (1,), False), (G2, (2,), True), (G3, (), False), ((0, 106), (1, 2), True)],
     ids=["G0", "G1", "G2", "G3", "whole_trunk"],
 )
-def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
+@pytest.mark.parametrize("shared", [False, True])
+def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring, shared, monkeypatch):
     """The KVPE slot the adapter allocates per stage (kv_cache_slot_rows, which derives it from the model's
     stage_kv_cache_seq_len): max_seq_len, bank-aligned for migration, except on a stage that runs loop pass 2 (G2,
-    the whole trunk), whose slots also hold pass 2's 4-chunk window ring and are never migrated."""
+    the whole trunk), which has an optional ring suffix and never publishes its cache."""
     from types import SimpleNamespace
 
     max_seq, chunk = 1064960, 5120
@@ -214,7 +215,8 @@ def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
         max_seq_len=max_seq,
         chunk_size=chunk,
     )
-    expected = (max_seq + 4 * chunk, False) if ring else (max_seq, True)
+    monkeypatch.setenv("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW", str(int(shared)))
+    expected = (max_seq + (0 if shared else 4 * chunk), False) if ring else (max_seq, True)
     assert GLM54Adapter().kv_cache_slot_rows(glm_5_4_hf_config(), params) == expected
 
 

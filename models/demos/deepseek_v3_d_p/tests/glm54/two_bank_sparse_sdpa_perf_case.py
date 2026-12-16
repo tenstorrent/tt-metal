@@ -313,6 +313,22 @@ class TwoBankSparseSdpaPerfCase:
             self.hidden = self._chunk_input(timed_data, prior)
         self.hidden_raw = self._raw_chunk_input(timed_data, prior) if raw_input else None
         t0 = time.perf_counter()
+        self.window = self.mla_by_layer[self.ids[0]]._window
+        # Accuracy-only mirror for an independent dense gather. Preserve the
+        # exact bank-A bytes as they are seeded, then append each layer's
+        # workspace before the next layer reuses it.
+        self.dense = None
+        if self.window and distinct_bank_a:
+            self.dense = init_mla_kv_cache(
+                cache_format=self.kv_format,
+                hf_config=self.config,
+                mesh_device=self.mesh,
+                seq_len=self.capacity + 2 * CHUNK_TOKENS,
+                mesh_shape=list(self.mesh.shape),
+                sp_axis=SP_AXIS,
+                num_kvpe_cache_layers=self.cache_layers,
+                tp_axis=TP_AXIS,
+            )
         self._fill_bank_a(distinct_bank_a)
         self._fill_ring()
         ttnn.synchronize_device(mesh_device)
@@ -384,9 +400,32 @@ class TwoBankSparseSdpaPerfCase:
         return rows
 
     def _write_chunk(self, rows: ttnn.Tensor, start: int, layers=None) -> None:
+        for cache in (self.cache, self.dense):
+            if cache is not None:
+                self._write_rows(cache, rows, start, layers)
+
+    def snapshot_workspace(self, layer):
+        zero = replicated_uint32_scalar(self.mesh, 0)
+        for offset in (0, CHUNK_TOKENS):
+            rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+                self.window.workspace,
+                zero,
+                replicated_uint32_scalar(self.mesh, offset),
+                first_layer=0,
+                num_read_layers=1,
+                num_layers=1,
+                chunk_size_global=CHUNK_TOKENS,
+                cluster_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
+            )
+            rows.update_tensor_topology(self.dense.storage.tensor_topology())
+            self._write_rows(self.dense, rows, self.capacity + offset, [self.ids.index(layer)])
+            free(rows)
+
+    def _write_rows(self, cache, rows, start, layers):
         for layer in range(self.cache_layers) if layers is None else layers:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                self.cache.storage,
+                cache.storage,
                 rows,
                 slot_idx=0,
                 layer_idx=layer,
@@ -477,7 +516,22 @@ class TwoBankSparseSdpaPerfCase:
             return
         period = RING_PERIOD_CHUNKS * CHUNK_TOKENS
         rows = self._packed_rows(2000)
-        self._write_chunk(rows, self.ring_base + period + (self.prior - CHUNK_TOKENS) % period)
+        if self.window:
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                self.window.workspace,
+                rows,
+                slot_idx=0,
+                layer_idx=0,
+                num_layers=1,
+                kv_actual_global=0,
+                cluster_axis=None,
+            )
+            meta = [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
+            for layer in self.ids:
+                self.window.transfer(meta, layer - self.config.loop_first_layer, ttnn.experimental.WindowTransfer.SAVE)
+            free(meta)
+        else:
+            self._write_chunk(rows, self.ring_base + period + (self.prior - CHUNK_TOKENS) % period)
         free(rows)
 
     def _step_kwargs(self, layer: int, presend: bool):
