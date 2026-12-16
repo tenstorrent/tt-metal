@@ -80,3 +80,22 @@ for name, rf, df, kind in stages:
     elif kind == "full":
         dev = video(dev, F, HF, WF, skip=dev.reshape(-1, 96).shape[0] - F * (HF // 2) * (WF // 2))
     row(name, ref, dev)
+
+# The model's own answer per small forward (the denoised prediction), which the shared start noise does not carry:
+# the states above are 96 % and 86 % that noise. The reference keeps it (p1-x0-<n>); the device's follows from its
+# states by the Euler step, x_next = x + (s_next - s) * (x - denoised) / s, so denoised = x - (x - x_next) * s / (s - s_next)
+# (the state difference is scaled up 25 times for forward 1 and 9.3 times for forward 2: so is its rounding).
+sig = have(ref_dir, "p1-sigmas.npy")
+s = np.load(sig).astype(np.float64) if sig else np.array([1.0, 0.96, 0.857143, 0.0])
+dev_x = {0: have(ref_dir, "p1-noise-video.npy"), 1: have(dev_dir, "step-01-before1-video.npy"),
+         2: have(dev_dir, "step-02-before2-video.npy")}
+for n in (0, 1):
+    name = f"denoised prediction of forward {n + 1} (device: from its states {n} and {n + 1})"
+    r = have(ref_dir, f"p1-x0-{n}-video.npy")
+    if not (r and dev_x[n] and dev_x[n + 1]):
+        print(f"PCC-MISSING {name}: " + ("the reference's p1-x0-%d-video.npy" % n if not r else "a device state"))
+        continue
+    x, x_next = (np.load(dev_x[k]) for k in (n, n + 1))
+    x = x.astype(np.float64) if x.ndim == 5 else video(x, F, HS, WS).astype(np.float64)
+    x_next = video(x_next, F, HS, WS).astype(np.float64)
+    row(name, np.load(r), (x - (x - x_next) * s[n] / (s[n] - s[n + 1])).astype(np.float32))
