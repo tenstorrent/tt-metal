@@ -20,9 +20,7 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
-from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
-from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, hifi4, sdpa_setup
-from models.tt_dit.models.transformers.magi2.refiner_rows import interleave_pairs
+from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, sdpa_setup
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
@@ -203,9 +201,7 @@ def test_refiner_mlp(mesh_device, layer_idx):
     x = torch.randn(rf.n, tr.HIDDEN, generator=gen)
     expected = rf(torch_layer.mlp, x)
     out = rf.seq.download(layer.mlp_out(rf.seq.upload(x), None, rf.seq))
-    # the fused swiglu keeps gate / up in fp32 where the bf16 reference rounds them
-    rmse = BF16_RMSE if layer_idx in tr.MM_LAYERS else 0.0125
-    check(f"refiner_mlp[{layer_idx}]", out, expected, pcc=BF16_PCC, rmse=rmse, tokens=rf.n)
+    check(f"refiner_mlp[{layer_idx}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=rf.n)
 
 
 @GALAXY
@@ -265,36 +261,3 @@ def test_add_sumsq(mesh_device):
     expected = want.double().pow(2).sum(-1)
     got = device0(ss).double()[..., 0]
     assert ((got - expected).abs() / expected).max() < 1e-4
-
-
-@GALAXY
-@pytest.mark.timeout(600)
-@pytest.mark.parametrize("rows,n", [(1024, 11008), (256, 1024)])
-def test_up_gate_swiglu(mesh_device, rows, n):
-    """The fused op does not round gate / up to bf16 first: within a bf16 ulp of the unfused path."""
-    k = tr.HIDDEN
-    gen = torch.Generator().manual_seed(67)
-    x = torch.randn(1, 1, rows, k, generator=gen).bfloat16()
-    w = (torch.randn(1, 1, k, 2 * n, generator=gen) * (6.0 / k**0.5)).bfloat16()  # outputs well past the +-7 clamps
-    xd, wd = replicated(mesh_device, x), replicated(mesh_device, w)
-    comp = hifi4(mesh_device)
-    wil = interleave_pairs(wd)
-    nt = n // 32
-    assert torch.equal(
-        device0(wil).double()[0, 0], w.double()[0, 0].view(k, 2, nt, 32).permute(0, 2, 1, 3).reshape(k, 2 * n)
-    )
-    config = ttnn.MinimalMatmulConfig(M_block_size=8, K_block_size=8, N_block_size=8, subblock_h=2, subblock_w=2,
-                                      compute_with_storage_grid_size=ttnn.CoreCoord(12, 10))  # fmt: skip
-    fused = ttnn.experimental.minimal_matmul(input_tensor=xd, weight_tensor=wil, config=config,
-                                             compute_kernel_config=comp, dtype=ttnn.bfloat16,
-                                             swiglu_mode=ttnn.experimental.SwigluMode.Oai)  # fmt: skip
-    unfused = swiglu7(ttnn.matmul(xd, wd, dtype=ttnn.bfloat16, compute_kernel_config=comp))
-    y = x.double()[0, 0] @ w.double()[0, 0]
-    gt = y[:, :n].clamp(max=7.0)
-    expected = gt * torch.sigmoid(1.702 * gt) * (y[:, n:].clamp(-7.0, 7.0) + 1)
-    f, u = device0(fused).double()[0, 0], device0(unfused).double()[0, 0]
-    assert torch.isfinite(f).all()
-    check(f"up_gate_swiglu[{rows}x{n}] fused", f, expected, pcc=0.99999, rmse=BF16_RMSE)
-    check(f"up_gate_swiglu[{rows}x{n}] unfused", u, expected, pcc=0.99999, rmse=BF16_RMSE, asserted=False)
-    # the unfused path rounds gate / up to bf16 before the activation: within two bf16 ulps of the largest value
-    assert (f - u).abs().max() <= u.abs().max() / 64
