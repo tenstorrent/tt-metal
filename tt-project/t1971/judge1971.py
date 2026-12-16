@@ -114,8 +114,9 @@ if all(r[L].get("last_vs_pic") and r[R].get("last_vs_pic") for r in rows):
     line("last frame PSNR", [r[L]["last_vs_pic"]["psnr_y"] for r in rows], [r[R]["last_vs_pic"]["psnr_y"] for r in rows], -1, 2,
          bar=0.5 if a.forwards else None, note=" (0.5 dB)" if a.forwards else "")
 hs = lambda x: max(abs(x["luma_delta"][k]) for k in ("1", "2", "4", "8"))
-line("head shift f1-8", [hs(r[L]) for r in rows], [hs(r[R]) for r in rows], +1, 2, bar=1.0 if a.forwards else None,
-     note=" (1.0 grey level)" if a.forwards else "")
+if all(r[L].get("luma_delta") and r[R].get("luma_delta") for r in rows):
+    line("head shift f1-8", [hs(r[L]) for r in rows], [hs(r[R]) for r in rows], +1, 2, bar=1.0 if a.forwards else None,
+         note=" (1.0 grey level)" if a.forwards else "")
 
 # sound
 if all(r[L].get("sound") and r[R].get("sound") for r in rows):
