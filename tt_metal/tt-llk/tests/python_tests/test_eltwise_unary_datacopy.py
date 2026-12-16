@@ -432,6 +432,7 @@ def test_eltwise_unary_datacopy_fp32_dest_keeps_special_values(
     _run_unary_datacopy_test(
         formats,
         DestAccumulation.Yes,
+        DestSync.Half,
         [32, 32],
         Tilize.No,
         input_dimensions,
