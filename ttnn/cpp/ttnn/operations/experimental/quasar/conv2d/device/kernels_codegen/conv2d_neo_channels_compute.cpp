@@ -37,8 +37,8 @@
 // pass g needs exactly 1 / P of the slice (P = N_neo / 2 groups), so nothing but the last group's last share is left
 // after the wave. A cluster's last pass holds what its passes of R leave: one row-pair of a cluster of row-pairs (the
 // 2 x 2 snake, the same code at two rows), any count below R of a cluster dealt single tile-rows. Three tile-rows are a
-// snake of six products with a walk A of their own (THREE_ROWS_WALK_A below); one tile-row, which only a call's last
-// cluster is left with, is two products on one window tile.
+// snake of six products with a walk A of their own (THREE_ROWS_WALK_A below); one tile-row, which a cluster of 4 n + 1
+// tile-rows is left with, is two products on one window tile.
 //
 // The output: cb_out_tiles is the cluster's own output shard (borrowed), BLOCKED with a block of N_neo tiles: block
 // b from NEO b mod C, so NEO t's blocks are its column block of tile-row 0, 1, ... of the cluster, N_b tiles apart.
