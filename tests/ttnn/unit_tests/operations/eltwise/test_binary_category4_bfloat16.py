@@ -277,14 +277,20 @@ def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
 
 
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
-@pytest.mark.parametrize("scalar", [0.3, 1.00390625])
+@pytest.mark.parametrize("scalar", [0.3, 1.00390625, 0.0028228759765625, 0.2158203125])
 def test_ldexp_scalar_fraction_overflow_boundary(device, ttnn_op, scalar):
     """A non-integer scale above 0 near the overflow boundary rounds as the exact product: a multiply by
     bfloat16(2**scalar) would give inf for (207/128) * 2**127 * 2**0.3 and the largest bfloat16 for max / 2 * 2**1.0039.
+    max * 2**0.0028228759765625 and (55/32) * 2**127 * 2**0.2158203125 lie 2**-18.8 and 2**-21.3 below the overflow
+    midpoint, closer than the bfloat16 body's error, so a fractional scalar runs the float32 body.
     """
     bf16_max = torch.finfo(torch.bfloat16).max
+    near_top = 55 / 32 * 2.0**127
     input_a = torch.tensor(
-        [[207 / 128 * 2.0**127, bf16_max / 2, -(207 / 128) * 2.0**127, -bf16_max / 2]]
+        [
+            [207 / 128 * 2.0**127, bf16_max / 2, -(207 / 128) * 2.0**127, -bf16_max / 2]
+            + [bf16_max, -bf16_max, near_top, -near_top]
+        ]
     ).bfloat16()
     golden = _ldexp_exact(input_a, torch.full(input_a.shape, scalar))
     tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
@@ -311,8 +317,8 @@ def test_ldexp_scalar_block_float_overflows_to_inf(device, ttnn_op):
 
 
 def test_ldexp_scalar_exponent_format_keys_program_cache(device):
-    """A bfloat16-exact exponent runs the bfloat16 body and an inexact one the float32 body, so the two compile
-    different programs for the same input."""
+    """An integer exponent runs the bfloat16 body and a fractional one the float32 body, so the two compile different
+    programs for the same input."""
     tt_a = to_tt_tensor(torch.ones(1, 32), device)
     entries = device.num_program_cache_entries()
     ttnn.ldexp(tt_a, -300.0)
