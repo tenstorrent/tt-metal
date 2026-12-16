@@ -27,9 +27,10 @@ using namespace ckernel::packer;
  *   OUTER = num_tiles (runtime-patchable via mop_cfg[0])
  *   INNER = 1
  *   START_OP  = REPLAY(all-but-last PACRs for one tile)
- *   last_inner= last PACR with ADDR_MOD_1 (non-last tile; clears Y and Z)
+ *   last_inner= last PACR with ADDR_MOD_2 (non-last tile)
  *   last_outer= last PACR with ADDR_MOD_1 + Last=1 (final tile)
  *   END_OP0   = INCADCZW(W++) to advance to next Tile32x32 slot
+ *   END_OP1   = SETADCZW(Z=0) to reset Z for next tile (non-BFP only)
  *
  * REPLAY buffer stores num_faces * pacrs_per_face - 1 PACR instructions
  * encoding the complete per-tile face traversal. The final PACR of each
@@ -37,8 +38,9 @@ using namespace ckernel::packer;
  * carry the Last=1 bit on the final tile.
  *
  * BFP output (bfp_output = true) closes every tile with Last=1 (the exponent section holds one tile)
- * using ADDR_MOD_3 (y_dst += 1); the channel-1 Y stride, set to one tile for the call, advances the
- * L1 destination, so a whole block is still one MOP (see _llk_pack_block_contiguous_).
+ * using ADDR_MOD_3 (y_dst += 1, which also clears Z, so END_OP1 is not needed); the channel-1 Y stride,
+ * set to one tile for the call, advances the L1 destination, so a whole block is still one MOP
+ * (see _llk_pack_block_contiguous_).
  * bfp_output must be the same for the mop config and for _llk_pack_block_contiguous_.
  *
  * Precondition: _llk_pack_init_ or _llk_pack_configure_addrmod_ +
@@ -130,14 +132,16 @@ inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_di
     // --- Program MOP ---
     // OUTER = num_tiles, INNER = 1
     // START_OP: replay the per-tile PACR sequence (all but last PACR)
-    // last_inner: the final PACR of a non-last tile (ADDR_MOD_1, Last=0)
+    // last_inner: the final PACR of a non-last tile (ADDR_MOD_2, Last=0)
     // last_outer: the final PACR of the last tile (ADDR_MOD_1, Last=1)
     // END_OP0: W++ (next Tile32x32 slot)
+    // END_OP1: Z=0 (reset for next tile's face traversal), non-BFP only
 
     // BFP output: every tile ends with Last=1 (one exponent section per tile) and the L1 destination
     // advances by one tile through the channel-1 Y counter (ADDR_MOD_3 y_dst += 1), so a whole block is one MOP.
     constexpr std::uint32_t TILE_LAST_INNER = bfp_output ? 1 : 0;
-    constexpr std::uint32_t TILE_ADDR_MOD   = bfp_output ? ADDR_MOD_3 : ADDR_MOD_1;
+    constexpr std::uint32_t INNER_ADDR_MOD  = bfp_output ? ADDR_MOD_3 : ADDR_MOD_2;
+    constexpr std::uint32_t OUTER_ADDR_MOD  = bfp_output ? ADDR_MOD_3 : ADDR_MOD_1;
     if constexpr (bfp_output)
     {
         addr_mod_pack_t {.y_src = {.incr = 0, .clr = 1, .cr = 0}, .y_dst = {.incr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ADDR_MOD_3);
@@ -156,7 +160,7 @@ inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_di
         p_pacr::CFG_CTXT_0,
         p_pacr::NO_ROW_PAD_ZERO,
         p_pacr::DST_ACCESS_NORMAL_MODE,
-        TILE_ADDR_MOD,
+        INNER_ADDR_MOD,
         p_pacr::ADDR_CNT_CTXT_0,
         ZERO_OUTPUT_FLAG,
         PACK_INTF_SEL,
@@ -171,7 +175,7 @@ inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_di
         p_pacr::CFG_CTXT_0,
         p_pacr::NO_ROW_PAD_ZERO,
         p_pacr::DST_ACCESS_NORMAL_MODE,
-        TILE_ADDR_MOD,
+        OUTER_ADDR_MOD,
         p_pacr::ADDR_CNT_CTXT_0,
         ZERO_OUTPUT_FLAG,
         PACK_INTF_SEL,
@@ -184,9 +188,18 @@ inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_di
     // START_OP: replay per-tile PACRs (or NOP if tile has only 1 PACR)
     tmp.set_start_op(start_op);
 
-    // END_OP0: advance W to next Tile32x32 DEST slot. Z is already 0 for the next tile:
-    // the tile's last PACR uses ADDR_MOD_1 (y/z clear).
-    tmp.set_end_op(TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0)); // ch0_w += 1
+    // END_OP0: advance W to next Tile32x32 DEST slot
+    // END_OP1: reset Z for next tile's face traversal (BFP: ADDR_MOD_3 already clears it)
+    if constexpr (bfp_output)
+    {
+        tmp.set_end_op(TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0)); // ch0_w += 1
+    }
+    else
+    {
+        tmp.set_end_ops(
+            TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0),          // ch0_w += 1
+            TT_OP_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0001)); // ch0_z = 0
+    }
 
     tmp.program();
 }
