@@ -97,6 +97,11 @@ def run_create_qkv_heads_test(
     if transpose_k:
         ref_k = torch.transpose(ref_k, -2, -1)
 
+    if dtype == ttnn.float32:
+        assert torch.equal(ref_q, pyt_got_back_rm_q), "Float32 Q values changed"
+        assert torch.equal(ref_k, pyt_got_back_rm_k), "Float32 K values changed"
+        assert torch.equal(ref_v, pyt_got_back_rm_v), "Float32 V values changed"
+
     if dtype == ttnn.bfloat8_b:
         pcc = 0.99
     else:
@@ -260,6 +265,11 @@ def run_create_q_and_kv_heads_test(
 
     if transpose_k:
         ref_k = torch.transpose(ref_k, -2, -1)
+
+    if dtype == ttnn.float32:
+        assert torch.equal(ref_q, pyt_got_back_rm_q), "Float32 Q values changed"
+        assert torch.equal(ref_k, pyt_got_back_rm_k), "Float32 K values changed"
+        assert torch.equal(ref_v, pyt_got_back_rm_v), "Float32 V values changed"
 
     if dtype == ttnn.bfloat8_b:
         pcc = 0.99
