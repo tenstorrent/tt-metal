@@ -154,24 +154,30 @@ inline void calculate_tanh() {
         // 6-entry SFPLUTFP32 table, loaded by tanh_init. gelu_appx uses the same six registers.
         //
         // Software-pipelined raw TTI, 3 slots per row: the LUT result goes to LReg7, and the next
-        // row's SFPLOAD and the previous row's SFPSTORE sit between a LUT and its consumer. The
-        // steady-state body is recorded into the replay buffer on every call and replayed. Stores
-        // walk dest through ADDR_MOD_6 (dest += 2, programmed by tanh_init<true>), so there is no
-        // TTINCRWC per row. Requires ADDR_MOD_6 = dest + 2 and ADDR_MOD_7 = 0 on entry.
-        static_assert(ITERATIONS >= 2, "calculate_tanh<true> pipelines at least two rows");
+        // row's SFPLOAD sits between a LUT and the SFPSTORE that consumes it. The steady-state body
+        // is recorded into the replay buffer on every call and replayed. Stores walk dest through
+        // ADDR_MOD_6 (dest += 2, programmed per call), so there is no TTINCRWC per row. Requires
+        // ADDR_MOD_7 = 0 on entry.
+        static_assert(ITERATIONS >= 1, "calculate_tanh<true> processes at least one row");
         constexpr unsigned LUT_MODE = sfpi::SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 | sfpi::SFPLUTFP32_MOD0_SGN_RETAIN;
+        constexpr int REPLAY_LEN = 3;
+
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
         TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
         TTI_SFPLUTFP32(p_sfpu::LREG7, LUT_MODE);
-        // Body for row r: load row r+1, store row r (dest += 2), lut row r+1.
-        load_replay_buf<Exec>(0 /*start*/, 3 /*len*/, [] {
-            TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 /*row r+1*/);
-            TTI_SFPSTORE(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-            TTI_SFPLUTFP32(p_sfpu::LREG7, LUT_MODE);
-        });
+        if constexpr (ITERATIONS >= 2) {
+            // Body for row r: load row r+1, store row r (dest += 2), lut row r+1. Recording
+            // executes it once, for row 0.
+            load_replay_buf<Exec>(0 /*start*/, REPLAY_LEN, [] {
+                TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 /*row r+1*/);
+                TTI_SFPSTORE(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+                TTI_SFPLUTFP32(p_sfpu::LREG7, LUT_MODE);
+            });
 #pragma GCC unroll 8
-        for (int d = 2; d < ITERATIONS; d++) {
-            TTI_REPLAY(0, 3, 0, 0);
+            for (int d = 2; d < ITERATIONS; d++) {
+                TTI_REPLAY(0 /*start_idx*/, REPLAY_LEN /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+            }
         }
         TTI_SFPSTORE(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     } else if constexpr (is_fp32_dest_acc_en) {  // APPROXIMATION_MODE is false
@@ -237,10 +243,6 @@ inline void tanh_init() {
         // test_tanh_lut_consistency.py checks all four against the header, and holds the two
         // arch copies of this table together.
         //
-        // calculate_tanh<true> stores through ADDR_MOD_6 and needs dest += 2 per row: the invariant hw_configure sets,
-        // programmed here again so the kernel does not depend on it. ADDR_MOD_7 must be 0.
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-
         sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut16ss(0.96191406f, 0.57617188f);
         sfpi::l_reg[sfpi::LRegs::LReg4] = sfpi::vLut16ii(0.0f, 0.192871094f);
 
