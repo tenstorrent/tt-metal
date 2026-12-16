@@ -15,6 +15,7 @@ State at 13:58 PST 12-16: done. No device job, no code, nothing changed on a ser
 - 13:57 PST: note to sulphur, a reply to its note ec1706668b7cc9db: id 78186b4b3fd47631 (text: note-sulphur.txt,
   the command's output: note-sulphur.out). `ttp note --status 78186b4b3fd47631` at 13:57 PST: filed-local, in
   sulphur's inbox on this machine, its daemon has not read it yet (rc 1).
+  At 13:57 PST: delivered, sulphur's daemon read it (rc 0).
 
 ## The three hand-over points, as sent
 1. Lowest commit with both entries and every fix they depend on: 8f14ca6224ce. c378b3b31b80 (the table),
