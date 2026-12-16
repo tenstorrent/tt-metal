@@ -4,7 +4,7 @@
 
 """VSA attention on device vs the torch VSA oracle, in a 4x8 ladder rung.
 
-Every VSA case runs at 64- and 128-token tiles (``mask_block_factor`` 1 and 2), and the region cases route each
+Every VSA case runs at 64- and 128-token tiles (``block_size`` 64 and 128), and the region cases route each
 reference video by its own top-k (``REF_KEEP_RATE``).
 
 `test_vsa_fine_attention`: `ttnn.transformer.sparse_ring_sdpa` computes exactly the blocks the VSA pre-pass selects.
@@ -396,7 +396,7 @@ def test_vsa_fine_attention(
             ccl_core_grid_offset=(grid_size.x - 1, 0),
             use_column_major_ccl=True,
             block_counts=routing["block_counts"] if with_counts else None,
-            mask_block_factor=geometry.blocks_per_tile,
+            block_size=geometry.tile_size,
         )
 
     def run(logical_n: int = rung, with_counts: bool = True) -> torch.Tensor:

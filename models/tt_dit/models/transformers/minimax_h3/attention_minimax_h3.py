@@ -567,7 +567,7 @@ class MiniMaxH3Attention(Module):
 
     def _sparse_attention(self, q_BHNE, k_BHNE, v_BHNE, routing: dict, logical_n: ttnn.Tensor | None) -> ttnn.Tensor:
         """Block-sparse ring attention over `routing["block_mask"]`, kept blocks only, a mask entry per VSA tile of
-        `blocks_per_tile` 64-row blocks; `block_counts` masks the real tail and the pad rows of partial blocks.
+        `tile_size` rows; `block_counts` are per 64-row block and mask the real tail and the pad rows of partial blocks.
 
         On the bucketed path `logical_n` is the rung, compiled into the rung's program. With `dynamic_length` the op
         reads the length from the `logical_n` state tensor and takes the per-device rows at run time, so one program
@@ -603,7 +603,7 @@ class MiniMaxH3Attention(Module):
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
             block_counts=routing["block_counts"],
-            mask_block_factor=self.vsa_config.blocks_per_tile,
+            block_size=self.vsa_config.tile_size,
             **dynamic,
         )
 

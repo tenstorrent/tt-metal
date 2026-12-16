@@ -51,7 +51,8 @@ Segment = int | tuple[int, int, int]
 
 # Tile cubes by token count, FastVideo's ``VSA_H3_TILE_SHAPES``: the only shapes a student is trained on.
 VSA_TILE_SHAPES: dict[int, tuple[int, int, int]] = {64: (4, 4, 4), 128: (4, 4, 8), 256: (4, 8, 8)}
-# The fine op's block: a tile is ``tile_size / VSA_BLOCK_ROWS`` consecutive blocks.
+# The op's 64-row compute block: a tile is ``tile_size / VSA_BLOCK_ROWS`` consecutive blocks; ``block_size`` passed to
+# the op is the tile size.
 VSA_BLOCK_ROWS = 64
 # The default tile size, one block.
 VSA_TILE_TOKENS = 64
