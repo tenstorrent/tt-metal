@@ -755,6 +755,11 @@ def test_a_group_makes_its_own_communicator_once(monkeypatch):
     assert made == ["duplicate", pair_made], "a group of one needs none"
     assert group.subset and _coordinator.current_group([1, 2]).subset
     assert not _coordinator.current_group().subset and not _coordinator.current_group([0, 1, 2]).subset
+    # Another group of two has a communicator of its own, and neither is made again.
+    other = _coordinator.current_group([0, 1]).transport
+    assert other is not pair and (other.rank, other.size) == (1, 2)
+    assert _coordinator.current_group([0, 1]).transport is other and _coordinator.current_group([1, 2]).transport is pair
+    assert made == ["duplicate", pair_made, ([0, 1], "ttml.dcp")], "each group's communicator made once"
 
 
 def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkeypatch, expect_error):
