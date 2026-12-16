@@ -115,9 +115,8 @@ struct FlatRoutedExpertPlan {
     // the schedule page (CB 6) and the dynamic counts (CB 7): bytes, and 4 x the schedule scratch buffer the program
     // factory sizes (schedule_scratch_bytes)
     uint32_t schedule_page_bytes = 0, dynamic_counts_bytes = 0;
-    // weight reads in flight a gate/up core (pieces), and the pieces a weight block is read as (the most of at least
-    // 6 KB each)
-    static constexpr uint32_t gate_up_reads_in_flight = 2;
+    // Each gate/up worker reads a weight block in equal pieces. The window counts pieces in flight.
+    uint32_t gate_up_reads_in_flight = 2;
     uint32_t gate_up_block_pieces = 1;
 
     // ---- the down projection

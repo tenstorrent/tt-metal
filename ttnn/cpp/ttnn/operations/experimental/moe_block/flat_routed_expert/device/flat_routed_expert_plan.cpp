@@ -60,10 +60,8 @@ constexpr std::array<float, 5> kGateUpRingExperts = {2.0f, 1.75f, 1.5f, 1.25f, 1
 constexpr uint32_t kGateUpRowPassDstTiles = 8;
 constexpr uint32_t kRowPassMaxPairs = 2;
 constexpr uint32_t kDstFp32FullSyncTiles = 8;
-// A gate/up weight block is read as the most of 4 / 2 pieces of at least 6 KB each, else whole (the measurements: the
-// comment where the plan picks them).
+constexpr uint32_t kMinReadersPerBankForOneRead = 7;
 constexpr std::array<uint32_t, 2> kGateUpReadPieceSplits = {4, 2};
-constexpr uint32_t kMinGateUpReadPieceBytes = 6 * 1024;
 // x super-blocks: the most K tiles of 32 / 16 / 8 that divide H (set with the op: 32 tiles, 1024 columns, is one
 // feeder read segment of 2 KB a row).
 constexpr std::array<uint32_t, 3> kSuperBlockTiles = {32, 16, 8};
@@ -523,18 +521,6 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t effective_mt_max = short_passes ? std::min(MT_MAX, 2u) : MT_MAX;
     const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
     p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
-    // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
-    // blocks of 3 tiles a row (13.5 KB: K3, V4.1-Flash, M3) as 2 pieces, pair blocks (9 KB: GLM-5.3 / -Flash, K2.7)
-    // whole (flat us at Galaxy loads, 1 / 2 / 4 pieces: K3 1328.3 / 1294.1 / 1347.5, V4.1-Flash 634.6 / 609.3 / -,
-    // GLM-5.3 532.0 / 569.1 / 596.3, GLM-5.3-Flash 407.4 / 435.6 / -)
-    const uint32_t block_bytes = kKBlk * p.gate_up_weight_tiles_per_row * p.weight_tile_bytes;
-    p.gate_up_block_pieces = 1;
-    for (uint32_t k : kGateUpReadPieceSplits) {
-        if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
-            p.gate_up_block_pieces = k;
-            break;
-        }
-    }
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
     p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles && p.gate_up_row_passes &&
                           p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles;
@@ -713,6 +699,20 @@ FlatRoutedExpertPlan make_plan(
         "flat_routed_expert: {} gate/up column groups over {} weight slots",
         p.column_groups,
         p.gate_up_weight_slots);
+
+    // With many readers per bank, a second request can delay down. With fewer, it helps hide DRAM latency.
+    // Keep pieces large enough to amortize issuing and retiring them on the X forwarder.
+    const bool one_read = p.gate_up_cores_per_weight_slot >= kMinReadersPerBankForOneRead;
+    const uint32_t min_piece_bytes = one_read ? 8 * 1024 : 6 * 1024;
+    const uint32_t block_bytes = p.weight_block_tiles * p.weight_tile_bytes;
+    p.gate_up_reads_in_flight = one_read ? 1u : 2u;
+    for (uint32_t pieces : kGateUpReadPieceSplits) {
+        if (block_bytes / pieces >= min_piece_bytes && p.weight_block_tiles % pieces == 0) {
+            p.gate_up_block_pieces = pieces;
+            break;
+        }
+    }
+
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.down_chains = D_CHAINS;
     p.down_output_columns = p.hidden_tiles;

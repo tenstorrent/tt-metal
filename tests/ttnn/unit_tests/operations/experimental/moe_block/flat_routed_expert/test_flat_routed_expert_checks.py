@@ -93,6 +93,11 @@ def _hot(md, pc, chunk, seed):
     return [chunk] + _uniform(md, pc, chunk, seed)[1:]
 
 
+def _two_hot(md, pc, chunk, seed):
+    """Two long runs, partial final blocks and enough short loads to interleave both runs."""
+    return [2049, 1025] + [1 + (i * 31) % 96 for i in range(pc["epc"] - 2)]
+
+
 def _zipf(md, pc, chunk, seed):
     """The uniform total, spread by a Zipf(1.2) over a random order of the experts (hot and cold experts)."""
     total, E = sum(_uniform(md, pc, chunk, seed)), pc["epc"]
@@ -106,7 +111,7 @@ EDGE_COUNTS = (1, 31, 32, 33, 63, 64, 255, 256, 257, 0)
 
 
 def _edges(md, pc, chunk, seed):
-    """Counts at the tile (32) and helper-relay (256) edges, plus empty experts."""
+    """Counts at the tile (32) and minimum capacity (256) edges, plus empty experts."""
     return [EDGE_COUNTS[e % len(EDGE_COUNTS)] for e in range(pc["epc"])]
 
 
@@ -120,7 +125,15 @@ def _single(md, pc, chunk, seed):
     return [0] * (pc["epc"] - 1) + [1]
 
 
-ROUTINGS = {"uniform": _uniform, "hot": _hot, "zipf": _zipf, "edges": _edges, "sparse": _sparse, "single": _single}
+COMMON_ROUTINGS = {
+    "uniform": _uniform,
+    "hot": _hot,
+    "zipf": _zipf,
+    "edges": _edges,
+    "sparse": _sparse,
+    "single": _single,
+}
+ROUTINGS = {**COMMON_ROUTINGS, "two_hot": _two_hot}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -153,6 +166,7 @@ CASES = [
     # (the 4x4 stage at a 10240-token chunk: 16 experts a chip, 320 tokens an expert with uniform routing)
     FlatCase("glm53", "4x4", 10240, "uniform"),
     FlatCase("glm53", "4x4", 10240, "zipf"),
+    FlatCase("glm53", "4x4", 10240, "two_hot"),
     # Kimi K3
     *(FlatCase("k3", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("k3", "8x4", 10240, "uniform"),
@@ -162,9 +176,9 @@ CASES = [
     FlatCase("dsv41_flash", "8x4", 10240, "uniform"),
     # Mistral Large 4 (I 6144: 6-wide units, a gate/up weight ring of 1.75 experts, column passes) and MiniMax-M4 (H 7168:
     # an x ring of 28 K-blocks, 5-wide units whose h tiles are shared between cores)
-    *(FlatCase("mistral_large", "8x4", 5120, r) for r in ROUTINGS),
+    *(FlatCase("mistral_large", "8x4", 5120, r) for r in COMMON_ROUTINGS),
     FlatCase("mistral_large", "8x4", 10240, "uniform"),
-    *(FlatCase("m4", "8x4", 5120, r) for r in ROUTINGS),
+    *(FlatCase("m4", "8x4", 5120, r) for r in COMMON_ROUTINGS),
     FlatCase("m4", "8x4", 10240, "uniform"),
     # the other activations, one case each
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
@@ -247,6 +261,38 @@ DEVICE_PARAMS = [{"l1_small_size": 0}]
 # ---------------------------------------------------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_flat_expert_weight_reads(device):
+    """The read window counts requests per worker. A BFP8 block can need multiple requests."""
+    _skip_unless_supported(device)
+    for h, i, local_experts, global_experts, bf8, readers, pieces, depth in (
+        (6144, 2048, 8, 256, False, 8, 1, 1),
+        (6144, 2048, 16, 256, False, 8, 1, 1),
+        (6144, 2048, 8, 256, True, 8, 2, 1),
+        (4096, 2560, 8, 256, False, 5, 2, 2),
+        (4096, 3584, 8, 256, False, 7, 2, 1),
+        (5120, 2304, 12, 384, False, 6, 2, 2),
+        (3584, 3072, 28, 896, False, 8, 1, 1),
+        (6144, 6144, 4, 128, False, 8, 2, 1),
+    ):
+        plan = weights_py.moe_block_utils.flat_routed_expert_plan(
+            device,
+            h,
+            i,
+            local_experts,
+            global_experts,
+            10240,
+            weights_bf8=bf8,
+            pin=1,
+            layout=weights_py.flat_layout(),
+        ).as_dict()
+        assert (
+            plan["column_groups_per_weight_slot"],
+            plan["gate_up_block_pieces"],
+            plan["gate_up_reads_in_flight"],
+        ) == (readers, pieces, depth), (h, i, local_experts, bf8)
 
 
 @pytest.mark.timeout(1800)

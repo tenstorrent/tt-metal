@@ -27,9 +27,9 @@ constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
 // column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
 constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
-// pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
+// Minimum sub-blocks per pinned chunk. Zero disables pinning (expert_schedule.hpp).
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
-// pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
+// Base ratio of the longest run to the others' mean. Long runs with resident down weights use half this ratio.
 constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry

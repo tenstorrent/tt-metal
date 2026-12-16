@@ -75,6 +75,7 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["down_weight_regions_per_bank"] = p.down_weight_regions_per_bank;
     d["down_h_buffers"] = p.down_h_buffers;
     d["gate_up_block_pieces"] = p.gate_up_block_pieces;
+    d["gate_up_reads_in_flight"] = p.gate_up_reads_in_flight;
     d["down_chains"] = p.down_chains;
     d["arena_bytes"] = p.arena_tiles * kArenaUnitBytes;
     d["static_l1_bytes"] = p.static_l1_bytes;
@@ -198,7 +199,9 @@ void bind_flat_routed_expert(nb::module_& mod) {
 
         Keyword Args:
             activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU.
-            pin (int): pin the largest expert's weights in chunks of >= pin sub-blocks (0: off).
+            pin (int): minimum sub-blocks per chunk when interleaving a long expert with shorter ones.
+                Zero disables pinning. With the default of one and both projections' weights resident,
+                the scheduler can split two long experts in succession.
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.
             x_pages_per_row (int): x stores each token row as this many consecutive pages.

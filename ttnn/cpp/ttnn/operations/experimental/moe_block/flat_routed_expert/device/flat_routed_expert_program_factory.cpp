@@ -146,7 +146,7 @@ using namespace factory_detail;
 
 std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
     const FlatRoutedExpertConfig& /*cfg*/, const FlatRoutedExpertPlan& p) {
-    // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
+    // pin_hot_expert can halve this skew threshold when both projections can reuse a long run's weights.
     constexpr uint32_t kPinMinRatio = 8;
     return {
         {"max_experts", flat_max_experts(p)},
@@ -322,6 +322,15 @@ FlatProgramHandles add_flat_routed_expert_program(
         options[name] = value;
     }
     options["down_weights_per_load"] = dn_reg ? 1 : 0;
+    // Capacity is an upper bound on the live rows in a replay. Restrict these choices
+    // to the packed BF4 layouts measured with streaming combine.
+    const bool fused_bfp4 = cfg.y_l1 && !cfg.weights_bf8;
+    const bool glm = fused_bfp4 && cfg.hidden == 6144 && cfg.intermediate == 2048 && cfg.num_global_experts == 256;
+    const bool interleave = glm && E == 16 && cfg.max_tokens == 10240;
+    const bool limit_start = fused_bfp4 && cfg.hidden == 5120 && cfg.intermediate == 2304 && E == 12 &&
+                             cfg.num_global_experts == 384 && cfg.max_tokens == 8192;
+    options["alternate_unpinned_loads"] = interleave;
+    options["stride_owned_trailers"] = interleave;
     options["schedule_scratch_bytes"] = dyn_half;
     options["is_schedule_leader"] = 0;
     options["schedule_leader_xy"] = pk(p.x_feeder_cores[0]);
@@ -359,14 +368,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
     options["gate_up_block_bytes"] = p.weight_block_tiles * w_tile;
     options["gate_up_blocks_per_expert"] = p.gate_up_k_blocks;
-    // Gate/up weight reads in flight a core: 1 at 16+ experts a chip with whole-tile gate / up - a bank's cores then
-    // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
-    // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
-    // slowed them up to +7%).
-    constexpr uint32_t kOneReadMinExperts = 16;
-    const uint32_t gu_rif =
-        E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
-    options["gate_up_reads_in_flight"] = gu_rif;
+    options["gate_up_reads_in_flight"] = p.gate_up_reads_in_flight;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = MAILBOX;
@@ -379,7 +381,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
     // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
     constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
-    options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+    const uint32_t start_slots = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+    options["gate_up_w_start"] = limit_start ? 4u : start_slots;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
     options["gate_up_tile_pairs"] = NP;
@@ -663,6 +666,11 @@ FlatProgramHandles add_flat_routed_expert_program(
         }
     }
 
+    // Limit down reads alongside full-width gate/up on tiled output. Row-major writers
+    // send Y between batches and need the original batch size to sustain throughput.
+    const bool limit_down_reads = !yrm && !p.half_width_gate_up && p.gate_up_reads_in_flight == 1;
+    const uint32_t down_reads_per_barrier = limit_down_reads ? 1u : DW_BATCH;
+
     // down cores, one kernel set per column width
     std::map<uint32_t, std::vector<uint32_t>> dgroups;
     for (uint32_t d = 0; d < ND; ++d) {
@@ -706,14 +714,16 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"h_pieces", H_PIECES},
                     {"out_cb", 16},
                     {"out_tiles", out}}));
-        const auto kw = dm(
-            "down_weight_reader.cpp",
-            cores,
-            DataMovementProcessor::RISCV_1,
-            NOC::NOC_0,
-            with_added(
-                writer_options(down_options, w_widx),
-                {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", DW_BATCH}}));
+        const auto kw =
+            dm("down_weight_reader.cpp",
+               cores,
+               DataMovementProcessor::RISCV_1,
+               NOC::NOC_0,
+               with_added(
+                   writer_options(down_options, w_widx),
+                   {{"down_weight_cb", 1},
+                    {"weight_tile_bytes", w_tile},
+                    {"down_weight_reads_per_barrier", down_reads_per_barrier}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
         const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
         for (uint32_t d : ds) {

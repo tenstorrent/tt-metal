@@ -352,6 +352,53 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
     assert ok, f"{case.id}: the block vs the reference: {msg} (need {run.pcc})"
 
 
+@pytest.mark.parametrize(
+    "case, mesh_device, device_params",
+    _params([c for c in CASES if c.model == "glm53" and c.mesh == "xy4" and c.chunks]),
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1800)
+def test_moe_block_packed_skew(case, mesh_device, device_params):
+    """Two long expert runs per active chip and one empty schedule, with streaming combine and cached replay."""
+    m = MODELS[case.model]
+    r, c = tuple(mesh_device.shape)
+    chips = r * c
+    sd = m.state_dict(chips)
+    # The synthetic weights are already in block order. Keep the cached state dict intact.
+    gate = sd["gate_weights"]
+    bias = torch.zeros_like(gate["e_score_correction_bias"]).reshape(chips, -1)
+    bias[:-1, 0] = 0.205
+    bias[:-1, 1] = 0.19
+    bias[-1] = -2.0
+    weights = dict(sd, gate_weights=dict(gate, e_score_correction_bias=bias.flatten()))
+    run = _setup(case, mesh_device, sd=weights)
+
+    def forward():
+        y = run()
+        host = _to_host(y, mesh_device, case.chunk, m.cfg.EMB_SIZE, case)
+        ttnn.deallocate(y)
+        return host
+
+    actual = forward()
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual, forward()), f"{case.id}: cached call changed the combined output"
+    # Check that the gate actually left the final chip idle and chose both long runs on the others.
+    head = run.ffn._block(case.chunk, run.F).last_head
+    k = m.cfg.NUM_EXPERTS_PER_TOKEN
+    routes = torch.cat([ttnn.to_torch(t).reshape(-1, 2 * k).long() for t in ttnn.get_device_tensors(head.routing_rows)])
+    ids = routes[:, :k] & 0xFFFF
+    counts = torch.bincount(ids[ids[:, 0] < bias.numel()].flatten(), minlength=bias.numel()).view_as(bias)
+    assert not counts[-1].any()
+    assert (counts[:-1, :2] > counts[:-1, 2:].amax(dim=1, keepdim=True)).all()
+
+    # Sample all SP rows and packed chunks without running the full 10K reference.
+    rows = slice(None, None, case.chunk // 64)
+    want = m.reference(run.ffn._test_x[rows].contiguous(), weights)
+    ok, msg = comp_pcc(want, actual[rows], run.pcc)
+    assert ok, f"{case.id}: two hot experts and an idle chip vs the reference: {msg}"
+
+
 @PARAMS
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
