@@ -349,14 +349,14 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
   the owner decides on the card's file; the yyz2-c21u08 staging is not mine to remove.
 - Nothing landed; no model code changed. Branch holds notes and drivers only (`no_push`).
 
-## State 04:05 PST 12-16 (run 7850): word errors detached, ROWS step 3c posted
+## State 04:01 PST 12-16 (run 7850): word errors detached, ROWS step 3c posted
 
 Coordinator update 03:53 PST: no arm passes the line (the coordinator's reading too); no recommendation to sulphur;
 rows for the proposal to the owner from clips on record, then hand off.
-- ROWS step 3c posted 04:03 PST (`tt-project/t1952/rows-3c.txt`): the split rows card's file against hybrid, seconds,
+- ROWS step 3c posted 04:00 PST (`tt-project/t1952/rows-3c.txt`): the split rows card's file against hybrid, seconds,
   loudness, the luma-fit / sharpness / flicker table (`pictab1952.py` -> `/home/smarton/fasth3/data/t1952/out/pic-table.txt`)
   and the options table with costs.
-- Word errors: detached job `t1952-wer` (pid 170673, started 04:00 PST), sleeps to 04:30 PST (yyz2-c31u02 is closed
+- Word errors: detached job `t1952-wer` (pid 170673, started 03:59 PST), sleeps to 04:30 PST (yyz2-c31u02 is closed
   before), then `measure1952.sh 1797424200 b2-r b2-a r2:sd-af b1-r r4` (45 clips, task 1947's route: extra1946.py and
   measure1735.py on the host's CPUs at nice 19 under `ttp lock --cpu`). Log and rc:
   `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7850/t1952-wer.{log,rc}`. Rows come back to
