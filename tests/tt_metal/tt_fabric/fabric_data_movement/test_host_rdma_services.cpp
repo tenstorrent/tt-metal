@@ -91,7 +91,6 @@ public:
         BaseFabricFixture::DoSetUpTestSuite(tt_fabric::FabricConfig::FABRIC_2D);
     }
     static void TearDownTestSuite() {
-        services_.reset();
         BaseFabricFixture::DoTearDownTestSuite();
         tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(false);
     }
@@ -110,13 +109,17 @@ public:
         }
         l1_base_ = static_cast<uint32_t>(context.hal().get_dev_addr(
             tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED));
-        // The fixture's unit meshes share one parent, the mesh of every chip, as a runner holds it.
-        // A runner starts its services once, after the mesh opens; so does this suite (StopIsIdempotent runs last).
-        if (!services_) {
-            mesh_ = devices_map_.begin()->second->get_parent_mesh();
-            ASSERT_NE(mesh_, nullptr);
-            services_ = HostRdmaServices::start(mesh_, kDomain);
-        }
+        // The fixture's unit meshes share one parent, the mesh of every chip, as a runner holds it. Each test starts
+        // its own services on it, so no test depends on another's.
+        mesh_ = devices_map_.begin()->second->get_parent_mesh();
+        ASSERT_NE(mesh_, nullptr);
+        services_ = HostRdmaServices::start(mesh_, kDomain);
+    }
+
+    void TearDown() override {
+        services_.reset();
+        mesh_.reset();
+        BaseFabricFixture::TearDown();
     }
 
 protected:
@@ -147,8 +150,8 @@ protected:
                << expected << "\n  " << services_->describe();
     }
 
-    inline static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
-    inline static std::unique_ptr<HostRdmaServices> services_;
+    std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
+    std::unique_ptr<HostRdmaServices> services_;
     uint32_t l1_base_ = 0;
 };
 

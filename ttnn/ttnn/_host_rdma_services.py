@@ -98,12 +98,20 @@ class HostRdmaServices:
         import ttnn
 
         domain = int(os.environ.get(DOMAIN_ENV, "0"))
-        self._handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)
-        atexit.register(self.stop)
         path = Path(map_dir) / map_file_name(socket.gethostname(), rank)
+        # Fails before any service starts if the directory cannot be made.
         path.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomically(path, fabric_rdma_map(self._handle.chips()))
+        handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)
+        try:
+            _write_atomically(path, fabric_rdma_map(handle.chips()))
+        except BaseException:
+            # No map, so no client can reach the services: stop them rather than leave them running. Stopping is
+            # collective over the mesh's ranks, like starting.
+            handle.stop()
+            raise
+        self._handle = handle
         self.map_path = path
+        atexit.register(self.stop)
         from loguru import logger
 
         logger.info(f"host_rdma services: map {path}: {self._handle.describe()}")
