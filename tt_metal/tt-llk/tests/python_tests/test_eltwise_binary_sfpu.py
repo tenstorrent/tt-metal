@@ -2660,6 +2660,7 @@ _INT_DRIVEN_BINARY_OPS = frozenset(
         MathOperation.SfpuEqInt,
         MathOperation.SfpuNeInt,
         MathOperation.SfpuRsubInt32,
+        MathOperation.SfpuIntSumAdd,
     }
 )
 
