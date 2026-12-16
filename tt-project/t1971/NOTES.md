@@ -506,3 +506,40 @@ Next steps, in order:
 - CPU rescore: `t1971-score-near-cpu2` (list-near-cpu2.txt, 54 clips) runs on yyz2-d26u08; `t1971-score-near-cpu3` (score-after.sh, list-near-cpu3.txt, adds fl6, st6, fl5p4, st5p4) starts after it. Logs score/cpun-<cell>-<side>-s<seed>.log.
 - Draft of 'ROWS web default gap list' is in /home/smarton/fasth3/data/t1971/note-gap.txt (3,838 characters): post it after j13's rows.
 - Next: (1) fl15 + st6 second order note; (2) fl5 nine seeds note (rule of 09:47 PST: median ratio at most 1.25 AND lamps in at most one more clip of on than off, all 18 clips; look by a subagent); (3) gap list note; (4) CPU rescore note when the cpun logs have VB lines; (5) final table and result.json (`waiting` on the rescore's rc if it has not ended).
+
+## State 11:12 PST 12-16 (run 7999, after its 5th compaction; run limit about 12:26 PST, hand off by 12:10 PST)
+
+Coordinator's calls of 11:03 PST (acked): fl10p4 and fl6 go, st6 go once job 129's on-first order holds (it holds:
+8.633 / 7.834 = 0.799 s). Task 1991 lands them with st5 and tx5. VERDICT lines to post: fl10p4 0.52 s, fl6 0.86 s,
+st6 0.78 s (lower of the two orders). fl5p4 stays off with fl5.
+
+Rule for st10p4, st5p4, tx10p4 (coordinator, 11:03 PST, written before the clips of seeds 45-50 exist; verbatim,
+never rewritten): "Over the nine seeds 42-50: (a) st10p4 and st5p4: head shift in frames 1-8, on minus off: the mean
+within the bar and at most 2 of 9 seeds over it; the background ratio inside its limits on every seed; the look passes
+on every seed (no head dip, flash or blur that the off arm lacks). (b) tx10p4: detail at frame 24, on minus off: the
+mean within the bar and at most 3 of 9 seeds under it; the VBench background line not under its bar on CPU; the look
+passes on every seed. A cell that meets its rule gets a VERDICT line and is landed by another task; a cell that misses
+stays off and goes in the note with its pairs." Note head: 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4'. blx04 due 12:45.
+
+j14 (drive1971.py, run1971.sh label check widened): cells st5p4n, st10p4n, tx10p4n = seeds 45-50, off then on, exported.
+36 clips are about 630 s by j4's and j5's totals: over the 600 s cap, so the driver cuts at a cell boundary and the chain
+sends try 2 (a second model load) for the cell left; each cell's two arms stay in one job and one load.
+Chain: `ttp detach t1971-c6 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1971/job/chain1971.sh c6 j14:3:1245`
+Reader: detached `t1971-after-j14` (waits for t1971-c6.rc, then `bash tt-project/t1971/after-job.sh j14`): rows in
+`read/<cell>n/`, sheets in /home/smarton/fasth3/private/lcm-device-step-cells/<cell>n/. Then judge by the rule above with
+seeds 42-44 from read/st5p4, read/st10p4, read/tx10p4 (head shift bar 0.12; lap f24 bar 1.0), look on each of the 18 pairs.
+
+Results since 10:55 PST:
+- j13 = job 131 (fl5n, seeds 45-50, off first): 7.705 (SD 0.057) / 6.928 (0.017) = 0.777 s saved; device VBench done 11:07 PST
+  (judge file read/fl5n/judge-fl5n.txt).
+- fl5 nine seeds, background ratio on/off: 2.080 1.010 2.531 | 0.903 0.930 1.027 1.068 0.979 1.028: median 1.027.
+  Lamp count (blind sheets lamps/, unblinded after; record lamps/count.txt): off 2 of 9 (s42, s48), on 3 of 9 (s42, s44, s48):
+  one more: inside the rule. Background line passes under the nine-seed rule. Open before 'VERDICT fl5': subject line
+  on seeds 42-44 (on 0.9736, bar 0.9746, within 0.002: CPU rescore decides) and fl5n's VBench lines.
+- fl5n look: pass on six seeds. fl15 look: pass on three seeds (s43 least certain). fl15 seconds 0.790 / 0.844.
+- fl15 read: rerun t1971-read-fl15 rc 0 (the first failure was transient, cause not found); judge file to write.
+- Gap list draft: /home/smarton/fasth3/data/t1971/note-gap.txt (post after the fl5 nine-seed note).
+- CPU rescore: t1971-score-near-cpu2 runs (about 2.5 h), cpu3 waits behind it: outlasts this run.
+
+Next, in order: launch j14 + reader; post the VERDICT note (fl10p4, fl6, st6, with fl15's rows); post 'ROWS lcm cell fl5
+nine seeds'; post 'ROWS web default gap list'; result.json (waiting on t1971-after-j14.rc, wake standard).

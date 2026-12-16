@@ -205,6 +205,12 @@ JOBS = {
     ],
     # update of 09:47 PST: fl5's background line on nine seeds; seeds 45-50 here, 42-44 are j3's fl5
     "j13": [_cell("fl5n", 5, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
+    # update of 11:03 PST: st5p4, st10p4 and tx10p4 on nine seeds; seeds 45-50 here, 42-44 are j4's and j5's
+    "j14": [
+        _cell("st5p4n", 5, "l43", "st", "1", seeds=(45, 46, 47, 48, 49, 50)),
+        _cell("st10p4n", 10, "l43", "st", "1", seeds=(45, 46, 47, 48, 49, 50)),
+        _cell("tx10p4n", 10, "l43", "tx", "1", seeds=(45, 46, 47, 48, 49, 50)),
+    ],
 }
 
 
