@@ -3,7 +3,7 @@
 Two changes, nothing else: the clip length comes from T1940_FRAMES (243 as served, 121 for the 5 s twin), and with
 T1940_SAVE=1 a recorder writes the host tensors that pass the pipeline's stage boundaries (start noise, small-pass
 noise, the learned upscale's input and output, the hand-off rows, the full-size pass's noise, the rows that are
-decoded) to <ROOT>/lat/<clip>/ as float32 .npy with an index. The recorder only reads: a clip must keep its hash.
+decoded; and the device's rows before each step after the first of a denoise loop, as step-NN-before<i>-*.npy) to <ROOT>/lat/<clip>/ as float32 .npy with an index. The recorder only reads: a clip must keep its hash.
 """
 import sys
 from pathlib import Path
@@ -19,14 +19,14 @@ def swap(text, old, new, count=1):
 
 REC = r'''
 SAVE = os.environ.get("T1940_SAVE") == "1"
-_REC = {"dir": None, "n": 0, "clips": 0, "index": [], "seen": {}}
+_REC = {"dir": None, "n": 0, "clips": 0, "index": [], "seen": {}, "steps": 0}
 
 
 def _rec_open(arm, seed):
     if not SAVE:
         return
     _REC["clips"] += 1
-    _REC.update(dir=ROOT / "lat" / f"{arm}-s{seed}-f{FRAMES}-j{JOB}-c{_REC['clips']}", n=0, index=[], seen={})
+    _REC.update(dir=ROOT / "lat" / f"{arm}-s{seed}-f{FRAMES}-j{JOB}-c{_REC['clips']}", n=0, index=[], seen={}, steps=0)
     _REC["dir"].mkdir(parents=True, exist_ok=True)
 
 
@@ -83,9 +83,28 @@ def _rec_wrap(name, function):
     return recorded
 
 
+def _rec_step_wrap(pipeline, function):
+    """Before step i > 0 of a denoise loop: the device's video and audio rows as they stand (after forward i)."""
+
+    def before_step(transformer, i, *args, **kwargs):
+        if _REC["dir"] is not None and i > 0:
+            try:
+                _REC["steps"] += 1
+                for kind, held in (("video", pipeline._tt_video), ("audio", pipeline._tt_audio)):
+                    rows = pme.local_device_to_torch(held.value).float()
+                    array = np.ascontiguousarray(rows.reshape(-1, rows.shape[-1]).cpu().numpy(), dtype=np.float32)
+                    np.save(_REC["dir"] / f"step-{_REC['steps']:02d}-before{i}-{kind}.npy", array)
+            except Exception as error:  # a save that fails never fails the clip
+                logger.warning(f"T1940 save before step {i} failed: {error!r}")
+        return function(transformer, i, *args, **kwargs)
+
+    return before_step
+
+
 def _rec_install(pipeline):
     if not SAVE:
         return
+    pipeline._before_step = _rec_step_wrap(pipeline, pipeline._before_step)
     for name in ("_decode_video", "_learned_upscale", "_refine_noise", "_denoise_lowres", "_denoise_refine"):
         setattr(pipeline, name, _rec_wrap(name, getattr(pipeline, name)))
     for name in ("draw_request_latents", "lowres_noise_rows", "lowres_handoff_rows"):

@@ -3,7 +3,9 @@
 # task 1936's chain1936d.sh. Job a: ErosMax fast base seed 42, 243 frames, latent saves on (its clip must hash as task
 # 1936's base clip of this box, 3ee162098ec44705). Job b: the same at 121 frames (the 5 s twin). Each label is pulled
 # to /home/smarton/fasth3/data/t1940/c21/out/<label> (clips, rows, the saved latents). No new job after 21:30 PST.
+# Job c: job a again (one send) with the small pass's rows saved after forwards 1 and 2 (step-NN-before<i>-*.npy).
 # Launch: ttp detach t1940-c21 --idle-ok "waits on the yyz2-c21u08 broker" --step none -- tt-project/t1940/chain1940.sh
+# Steps other than "a b": as arguments, e.g. `chain1940.sh c` (detach name t1940-c21c).
 cd /home/smarton/fasth3/tt-metal || exit 2
 P=tt-project; S=$P/harness/templates/broker-box/send.sh; K=$P/t1940; O=$K/broker
 BOX=yyz2-c21u08; QB=/mnt/raid/smarton/fasth3-c21u08/t1940; RAW=/mnt/raid/smarton/fasth3-t1936/v1t.safetensors
@@ -50,6 +52,7 @@ job() {  # job <tag prefix> <label> <plan> <env file> <most sends> <what>: sends
   done
   return 7
 }
+[ $# -gt 0 ] && STEPS="$*"
 say "chain1940 starts: box $BOX, job folder $QB, steps ${STEPS:-a b}"
 for i in $(seq 1 40); do   # the raw low-step file (re-fetched by t1940-getraw) must be whole before a load
   $SSH $BOX "test -s $RAW" 2> /dev/null && break
@@ -61,6 +64,7 @@ for step in ${STEPS:-a b}; do
   case $step in
     a) job a s42a base s42.env 3 "ErosMax fast base seed 42, 10 s, with latent saves (task 1940)"; rc=$? ;;
     b) job b s42f121 base s42f121.env 3 "ErosMax fast base seed 42, 5 s twin (121 frames), with latent saves (task 1940)"; rc=$? ;;
+    c) job c s42c base s42.env 1 "ErosMax fast base seed 42, 10 s, per-forward latents of the small pass (task 1940)"; rc=$? ;;
     *) say "unknown step $step"; rc=2 ;;
   esac
   say "STEP $step rc $rc"
