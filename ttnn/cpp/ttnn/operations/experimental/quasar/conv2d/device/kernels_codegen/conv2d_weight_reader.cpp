@@ -861,22 +861,30 @@ void kernel_main() {
     const uint32_t others = get_arg(args::wmc_others);  // the other members of the group
     const uint32_t num_rects = get_arg(args::wmc_num_rects);
     const uint32_t next = get_arg(args::wmc_next);
-    const uint32_t rect[3][5] = {
-        {get_arg(args::wmc_r0_sx),
-         get_arg(args::wmc_r0_sy),
-         get_arg(args::wmc_r0_ex),
-         get_arg(args::wmc_r0_ey),
-         get_arg(args::wmc_r0_dests)},
-        {get_arg(args::wmc_r1_sx),
-         get_arg(args::wmc_r1_sy),
-         get_arg(args::wmc_r1_ex),
-         get_arg(args::wmc_r1_ey),
-         get_arg(args::wmc_r1_dests)},
-        {get_arg(args::wmc_r2_sx),
-         get_arg(args::wmc_r2_sy),
-         get_arg(args::wmc_r2_ex),
-         get_arg(args::wmc_r2_ey),
-         get_arg(args::wmc_r2_dests)}};
+    // The group's rectangles, only as many as it has: every runtime argument read costs the hart time, and what an
+    // injector runs before its share is sent delays the wave.
+    uint32_t rect[3][5] = {};
+    for (uint32_t r = 0; r < num_rects; ++r) {
+        const uint32_t at[5] = {
+            r == 0   ? get_arg(args::wmc_r0_sx)
+            : r == 1 ? get_arg(args::wmc_r1_sx)
+                     : get_arg(args::wmc_r2_sx),
+            r == 0   ? get_arg(args::wmc_r0_sy)
+            : r == 1 ? get_arg(args::wmc_r1_sy)
+                     : get_arg(args::wmc_r2_sy),
+            r == 0   ? get_arg(args::wmc_r0_ex)
+            : r == 1 ? get_arg(args::wmc_r1_ex)
+                     : get_arg(args::wmc_r2_ex),
+            r == 0   ? get_arg(args::wmc_r0_ey)
+            : r == 1 ? get_arg(args::wmc_r1_ey)
+                     : get_arg(args::wmc_r2_ey),
+            r == 0   ? get_arg(args::wmc_r0_dests)
+            : r == 1 ? get_arg(args::wmc_r1_dests)
+                     : get_arg(args::wmc_r2_dests)};
+        for (uint32_t i = 0; i < 5; ++i) {
+            rect[r][i] = at[i];
+        }
+    }
     Semaphore<> tok[3] = {Semaphore<>(sem::wmc_tok0), Semaphore<>(sem::wmc_tok1), Semaphore<>(sem::wmc_tok2)};
     Semaphore<> val(sem::wmc_val);
     // The share into the same slots of rectangle r of the group (one multicast, linked to the landing value relayed
@@ -1035,22 +1043,30 @@ void kernel_main() {
     const uint32_t share_end = get_arg(args::wmc_share_end);
     const uint32_t others = get_arg(args::wmc_others);  // the other members of the group
     const uint32_t num_rects = get_arg(args::wmc_num_rects);
-    const uint32_t rect[3][5] = {
-        {get_arg(args::wmc_r0_sx),
-         get_arg(args::wmc_r0_sy),
-         get_arg(args::wmc_r0_ex),
-         get_arg(args::wmc_r0_ey),
-         get_arg(args::wmc_r0_dests)},
-        {get_arg(args::wmc_r1_sx),
-         get_arg(args::wmc_r1_sy),
-         get_arg(args::wmc_r1_ex),
-         get_arg(args::wmc_r1_ey),
-         get_arg(args::wmc_r1_dests)},
-        {get_arg(args::wmc_r2_sx),
-         get_arg(args::wmc_r2_sy),
-         get_arg(args::wmc_r2_ex),
-         get_arg(args::wmc_r2_ey),
-         get_arg(args::wmc_r2_dests)}};
+    // The group's rectangles, only as many as it has: every runtime argument read costs the hart time, and what an
+    // injector runs before its share is sent delays the wave.
+    uint32_t rect[3][5] = {};
+    for (uint32_t r = 0; r < num_rects; ++r) {
+        const uint32_t at[5] = {
+            r == 0   ? get_arg(args::wmc_r0_sx)
+            : r == 1 ? get_arg(args::wmc_r1_sx)
+                     : get_arg(args::wmc_r2_sx),
+            r == 0   ? get_arg(args::wmc_r0_sy)
+            : r == 1 ? get_arg(args::wmc_r1_sy)
+                     : get_arg(args::wmc_r2_sy),
+            r == 0   ? get_arg(args::wmc_r0_ex)
+            : r == 1 ? get_arg(args::wmc_r1_ex)
+                     : get_arg(args::wmc_r2_ex),
+            r == 0   ? get_arg(args::wmc_r0_ey)
+            : r == 1 ? get_arg(args::wmc_r1_ey)
+                     : get_arg(args::wmc_r2_ey),
+            r == 0   ? get_arg(args::wmc_r0_dests)
+            : r == 1 ? get_arg(args::wmc_r1_dests)
+                     : get_arg(args::wmc_r2_dests)};
+        for (uint32_t i = 0; i < 5; ++i) {
+            rect[r][i] = at[i];
+        }
+    }
     Semaphore<> ready(sem::wmc_ready);    // +1 from every other member once its rings are reserved
     Semaphore<> landed(sem::wmc_landed);  // the number of shares landed here (relayed behind each share)
 #ifdef CONV2D_HAS_BIAS
