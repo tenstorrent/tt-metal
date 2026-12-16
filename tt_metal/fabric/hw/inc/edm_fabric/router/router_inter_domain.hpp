@@ -164,8 +164,10 @@ FORCE_INLINE uint32_t drain() {
     set_inter_domain_state(InterDomainState::DRAIN);
     uint32_t polls = 0;
     while (!terminating()) {
-        drop_sender_packets();
+        // Read before the pass, so a packet that reached a channel before a CONNECT was written is dropped by the pass
+        // that follows the read and cannot be sent in the session the CONNECT starts.
         const uint32_t request = inter_domain_request();
+        drop_sender_packets();
         if (inter_domain_request_pending(request, c->command_ack)) {
             if (inter_domain_command_of(request) == InterDomainCommand::CONNECT) {
                 set_inter_domain_state(InterDomainState::CONNECT);
