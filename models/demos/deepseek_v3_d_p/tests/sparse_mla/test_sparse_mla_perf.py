@@ -41,7 +41,8 @@ import torch
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate
+from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
@@ -62,7 +63,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
-from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
@@ -233,38 +233,27 @@ def _measure_and_gate(
         return min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(xs, ys))
 
     trace_pcc = min_pcc(eager_out, traced_out)
-    results = {}
-    for mode in MODES:
-        measured, target = min(samples[mode]), PERF_TARGETS_MS.get((case_name, box, scenario, mode))
-        margin = MARGIN_OVERRIDES.get((case_name, box, scenario, mode), MARGIN[mode])
-        results[mode] = (samples[mode], measured, target, margin)
-        emit_perf_metrics(
-            f"{case_name.replace('-', '_')}_sparse_mla_{box.lower().replace(' ', '_')}_{scenario}_{mode}",
-            f"{label} ({mode})",
-            {
-                "box": box,
-                "mesh": f"{BOX.mesh[0]}x{BOX.mesh[1]}",
-                "sp_axis": BOX.sp_axis,
-                "scenario": scenario,
-                "mode": mode,
-                "chunk_tokens": chunk,
-                "cache_tokens": cache,
-                "fabric": device_params["fabric_config"].name,
-                "fabric_payload_bytes": model_fabric_payload(variant.name),
-                "kv_cache_format": "scaled_fp8",
-                "weights": weights,
-                **(
-                    {"distinct_historical_rows_chip0": case.distinct_historical_rows_chip0}
-                    if case.distinct_historical_rows_chip0 is not None
-                    else {}
-                ),
-                "samples_ms": samples[mode],
-                "measured_ms": measured,
-                "target_ms": target,
-                "margin_pct": margin * 100.0,
-                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
-            },
-        )
+    metadata = {
+        "mesh": f"{BOX.mesh[0]}x{BOX.mesh[1]}",
+        "sp_axis": BOX.sp_axis,
+        "chunk_tokens": chunk,
+        "cache_tokens": cache,
+        "fabric": device_params["fabric_config"].name,
+        "fabric_payload_bytes": model_fabric_payload(variant.name),
+        "kv_cache_format": "scaled_fp8",
+        "weights": weights,
+    }
+    if case.distinct_historical_rows_chip0 is not None:
+        metadata["distinct_historical_rows_chip0"] = case.distinct_historical_rows_chip0
+    results = report_timings(
+        label,
+        key=(case_name, box, scenario),
+        samples=samples,
+        targets=PERF_TARGETS_MS,
+        margins=MARGIN_OVERRIDES,
+        run_name=f"{case_name.replace('-', '_')}_sparse_mla_{box.lower().replace(' ', '_')}_{scenario}",
+        metadata=metadata,
+    )
     correctness = []
     if trace_pcc < TRACE_PCC:
         # Within-mode repeatability, for triage: if both pairs match, that suggests a consistent eager/trace

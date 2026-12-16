@@ -504,6 +504,19 @@ class TwoBankSparseSdpaPerfCase:
         )
         return out
 
+    def timing_metadata(self, device_params):
+        """Metrics shared by all MLA and TransformerBlock roles in this case."""
+        return {
+            "mesh": "8x4",
+            "sp_axis": SP_AXIS,
+            "chunk_tokens": CHUNK_TOKENS,
+            "cache_tokens": self.prior,
+            "fabric": device_params["fabric_config"].name,
+            "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
+            "kv_cache_format": KV_FORMAT,
+            "topk_profile": self.profile,
+        }
+
     def role_steps(self, role: str, *, transformer_block: bool = False):
         """Prepare one timed call and check its dispatch and list reuse before measurement.
 

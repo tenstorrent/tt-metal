@@ -22,12 +22,12 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
+from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, ring_rows
-from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
@@ -84,34 +84,24 @@ class _IndexBuild:
 def _report_index_build(device_params, mesh_device, name, step):
     """Report host times and check traced output against eager output."""
     untraced, traced, pcc = measure_host(mesh_device, step, check_output=assert_equal)
-    case, results = INDEX_CASE[name], {}
+    case = INDEX_CASE[name]
     label = f"{case} two-bank {BOX.name} {INDEX_SCENARIO}"
-    for mode, samples in zip(MODES, (untraced, traced)):
-        measured_ms, target = min(samples), PERF_TARGETS_MS.get((case, BOX.name, INDEX_SCENARIO, mode))
-        margin = MARGIN_OVERRIDES.get((case, BOX.name, INDEX_SCENARIO, mode), MARGIN[mode])
-        results[mode] = (samples, measured_ms, target, margin)
-        emit_perf_metrics(
-            f"{case.replace('-', '_')}_{BOX.name.lower()}_{INDEX_SCENARIO}_{mode}",
-            f"{label} ({mode})",
-            {
-                "box": BOX.name,
-                "mesh": "8x4",
-                "sp_axis": SP_AXIS,
-                "scenario": INDEX_SCENARIO,
-                "mode": mode,
-                "chunk_tokens": CHUNK_TOKENS,
-                "cache_tokens": _INDEX_RING_BASE - CHUNK_TOKENS,
-                "fabric": device_params["fabric_config"].name,
-                "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
-                "samples_ms": samples,
-                "measured_ms": measured_ms,
-                "target_ms": target,
-                "margin_pct": margin * 100.0,
-                "within_band": target is not None and band_failure(mode, measured_ms, target, margin) is None,
-                "gated": False,
-                "trace_pcc": pcc,
-            },
-        )
+    results = report_timings(
+        label,
+        key=(case, BOX.name, INDEX_SCENARIO),
+        samples={"untraced": untraced, "traced": traced},
+        targets=PERF_TARGETS_MS,
+        margins=MARGIN_OVERRIDES,
+        metadata={
+            "mesh": "8x4",
+            "sp_axis": SP_AXIS,
+            "chunk_tokens": CHUNK_TOKENS,
+            "cache_tokens": _INDEX_RING_BASE - CHUNK_TOKENS,
+            "fabric": device_params["fabric_config"].name,
+            "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
+            "trace_pcc": pcc,
+        },
+    )
     gate(label, results, trace_pcc=pcc)
 
 

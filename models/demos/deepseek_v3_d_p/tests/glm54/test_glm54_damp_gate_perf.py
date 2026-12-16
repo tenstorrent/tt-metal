@@ -16,13 +16,13 @@ from models.demos.common.prefill.runners.runner_utils import TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate
+from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
@@ -144,37 +144,27 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
     )
 
     untraced, traced, trace_pcc = measure_host(mesh_device, step)
-    samples = {"untraced": untraced, "traced": traced}
-    case = CASES[width]
-    results = {}
-    for mode in MODES:
-        measured = min(samples[mode])
-        target = PERF_TARGETS_MS.get((case, BOX.name, SCENARIO, mode)) if width == "scalar" else None
-        margin = MARGIN_OVERRIDES.get((case, BOX.name, SCENARIO, mode), MARGIN[mode])
-        results[mode] = (samples[mode], measured, target, margin)
-        print(
-            f"{label} {mode}: {measured:.3f} ms per gate, {GATES_PER_CHUNK * measured:.3f} ms per chunk "
-            f"({GATES_PER_CHUNK} gates)"
-        )
-        emit_perf_metrics(
-            f"{case.replace('-', '_')}_{BOX.name.lower()}_{mode}",
-            f"{label} ({mode})",
-            {
-                "box": BOX.name,
-                "scenario": SCENARIO,
-                "mode": mode,
-                "mesh": "8x4",
-                "chunk_tokens": CHUNK_TOKENS,
-                "width": tt_gate.width,
-                "fabric": device_params["fabric_config"].name,
-                "samples_ms": samples[mode],
-                "measured_ms": measured,
-                "ms_per_chunk": GATES_PER_CHUNK * measured,
-                "stage_us": {k: v / 1e3 for k, v in by_stage.items()},
-                "target_ms": target,
-                "margin_pct": margin * 100.0,
-                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
-                "trace_pcc": trace_pcc,
-            },
-        )
+
+    def chunk_metrics(mode, measured):
+        per_chunk = GATES_PER_CHUNK * measured
+        print(f"{label} {mode}: {measured:.3f} ms per gate, {per_chunk:.3f} ms per chunk ({GATES_PER_CHUNK} gates)")
+        return {"ms_per_chunk": per_chunk}
+
+    results = report_timings(
+        label,
+        key=(CASES[width], BOX.name, SCENARIO),
+        samples={"untraced": untraced, "traced": traced},
+        targets=PERF_TARGETS_MS,
+        margins=MARGIN_OVERRIDES,
+        run_name=f"{CASES[width].replace('-', '_')}_{BOX.name.lower()}",
+        mode_metrics=chunk_metrics,
+        metadata={
+            "mesh": "8x4",
+            "chunk_tokens": CHUNK_TOKENS,
+            "width": tt_gate.width,
+            "fabric": device_params["fabric_config"].name,
+            "stage_us": {k: v / 1e3 for k, v in by_stage.items()},
+            "trace_pcc": trace_pcc,
+        },
+    )
     gate(label, results, trace_pcc=trace_pcc)

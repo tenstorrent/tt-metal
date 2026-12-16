@@ -21,11 +21,8 @@ import pytest
 
 import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     CAPTURE_MODEL,
-    KV_FORMAT,
     LOOP_GROUPS,
     PRIOR_KV,
     PRIOR_SCENARIO,
@@ -34,9 +31,10 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     TwoBankSparseSdpaPerfCase,
     two_bank_mesh_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate_roles
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES
+from models.demos.deepseek_v3_d_p.tests.measure.report import report_roles
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
+from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_roles
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
@@ -49,7 +47,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     real_data_for,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows
-from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
@@ -125,7 +122,6 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, make_two_b
         mesh_device,
         device_params,
         case,
-        prior=prior,
         scenario=PRIOR_SCENARIO[prior],
         weights=dict.fromkeys(ROLES, "random"),
     )
@@ -136,7 +132,6 @@ def _measure_and_report(
     device_params,
     case,
     *,
-    prior,
     scenario,
     weights,
     roles=ROLES,
@@ -151,54 +146,21 @@ def _measure_and_report(
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
         f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
     )
-    measured, pcc = {}, {}
-    for role in roles:
-        step = case.role_steps(role)
-        untraced, traced, pcc[role] = measure_host(mesh_device, step, attach=case.attach, detach=case.detach)
-        measured[role] = {"untraced": untraced, "traced": traced}
+    measured = measure_roles(case, roles)
     ring = _ring_write_us(mesh_device, case)
-
-    role_results = []
-    for role in roles:
-        metric = CASE[role]
-        label = f"{metric} two-bank {BOX.name} {scenario}"
-        results = {}
-        for mode in MODES:
-            samples = measured[role][mode]
-            measured_ms, target = min(samples), PERF_TARGETS_MS.get((metric, BOX.name, scenario, mode))
-            margin = MARGIN_OVERRIDES.get((metric, BOX.name, scenario, mode), MARGIN[mode])
-            results[mode] = (samples, measured_ms, target, margin)
-            emit_perf_metrics(
-                f"{metric.replace('-', '_')}_{BOX.name.lower()}_{scenario}_{mode}",
-                f"{label} ({mode})",
-                {
-                    "box": BOX.name,
-                    "mesh": "8x4",
-                    "sp_axis": SP_AXIS,
-                    "scenario": scenario,
-                    "mode": mode,
-                    "role": role,
-                    "chunk_tokens": CHUNK_TOKENS,
-                    "cache_tokens": prior,
-                    "fabric": device_params["fabric_config"].name,
-                    "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
-                    "kv_cache_format": KV_FORMAT,
-                    "weights": weights[role],
-                    "topk_profile": case.profile,
-                    "distinct_historical_rows_chip0": distinct[groups[role]],
-                    "samples_ms": samples,
-                    "measured_ms": measured_ms,
-                    "target_ms": target,
-                    "margin_pct": margin * 100.0,
-                    "within_band": target is not None and band_failure(mode, measured_ms, target, margin) is None,
-                    "gated": target is not None,
-                    "trace_pcc": pcc[role],
-                },
-            )
-        role_results.append((label, results, pcc[role]))
     if ring is not None:
         print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
-    gate_roles(role_results)
+    report_roles(
+        measured,
+        names=CASE,
+        box=BOX.name,
+        scenario=scenario,
+        targets=PERF_TARGETS_MS,
+        margins=MARGIN_OVERRIDES,
+        metadata=case.timing_metadata(device_params),
+        weights=weights,
+        distinct_rows={role: distinct[group] for role, group in groups.items()},
+    )
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
@@ -225,7 +187,6 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
         mesh_device,
         device_params,
         case,
-        prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={
             "first_full": "pretrained",
@@ -263,7 +224,6 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_
         mesh_device,
         device_params,
         case,
-        prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={"full": "pretrained"},
         roles=("full",),
@@ -299,7 +259,6 @@ def _measure_1m(make_two_bank_case, mesh_device, device_params, layer=None):
         mesh_device,
         device_params,
         case,
-        prior=GLM_1M_START,
         scenario=PRIOR_SCENARIO[GLM_1M_START] if layer is None else f"real_topk_L{layer}_1M",
         weights=dict.fromkeys(roles, weights),
         roles=roles,
