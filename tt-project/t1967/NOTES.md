@@ -26,21 +26,15 @@ server's life. Does that late allocation succeed on 4x8, and what memory is left
   tt-project/state/runs/7889/t1967-chain.{log,rc}, its steps /home/smarton/fasth3/data/t1967/chain-steps.log.
 - 05:48 PST: the submit is still refused by device-lint (6 tries): another owner's job waits in blx04's queue.
   The chain retries every 30 s by itself (users first, not bypassed). No rows yet.
-- Gap row of the 05:35 PST update (`ref-short-buffer`, 0.105 s, 7e0d7e11c5af, task 1957): NOT recorded.
-  `fasth3-gap-row` sums every row of tt-project/t879/measured.json into the gap left of the plain 10 s clip and has
-  no way to leave a row out, and the update says not to record it in that case. Owners file and gap table untouched.
-  (`ref2va-setup`, 0.508 s, task 966, is already counted that way.) Follow-up: a scope for reference-only rows.
+- Gap row of the 05:35 PST update (`ref-short-buffer`, 0.105 s, 7e0d7e11c5af, task 1957): recorded by another
+  run at 06:01 PST (root commit 72e44f8a0b59, scope `reference`, so it is not counted into the plain 10 s clip's
+  gap). This task wrote neither the owners file nor the gap table.
+- 05:56-05:59 PST: blx04 broker job 039 ran the whole sequence (exit 0, 694 s submit to end, booked in box hours).
+- 06:06 PST (run 7904): RESULT in `ROWS.md`. The late allocation succeeds: free memory per chip 12.549 GB of
+  33.508 GB before (37.5 %), 12.501 GB after (37.3 %), largest free block 1497 MB a bank both times; first long
+  call 50.83 s, second 14.40 s (36.4 s once per process, compile); the short request repeated after the long one
+  is byte-equal (video and audio). Per-chip read failed (`MeshDevice` has no `get_devices`): the memory rows are
+  the mesh allocator's view. Note `ROWS late buffer` sent; reply to sulphur filed as f6747fbfc498a3e8.
 
 ## Next step
-1. `bash /home/smarton/fasth3/data/t1967/job/wait1967.sh c1` (exit 0 once the chain ended; prints its exit code:
-   0 done, 6 failed, 7 preempted or cut three times).
-2. `python3 tt-project/t1967/table1967.py /home/smarton/fasth3/data/t1967/out/run1` -> save as `ROWS.md` here.
-   Read: clip `06-L-s45` (`alloc_ok`, buffers before/after, misses, wall, sections), memory rows before/after the
-   long reference (DRAM free and largest free per bank; under about 10% free = tight), `pair` row (video_equal),
-   `09-L2-s46` (steady long seconds: first long call minus this = compile + first allocation).
-   A failed job: quote the last 20 lines of out/run1/run-*.log and its first error line.
-3. `ttp note "ROWS late buffer ..."`; `ttp note --reply f9655c783dc25b24 "<text> [Authored by AI]"` (allocation
-   succeeds or not, memory left, set no key, warming one long reference at load needed or only saves seconds; the
-   off switch's lowest commit is 7e0d7e11c5af, the served tree c43101b15110 does not contain it).
-4. `bin/fasth3-box-hours` row if the chain did not book it; `tp-commit` ROWS.md and notes; `tp-commit --check`;
-   result.json done (cells alloc-late, memory, long-seconds, short-after; no_push; `message` for chat c3897f6).
+None: the task is done (hand-off in tt-project/state/runs/7904/result.json).
