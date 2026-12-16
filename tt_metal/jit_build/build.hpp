@@ -36,8 +36,16 @@ using vector_cache_aligned = std::vector<T, ttsl::aligned_allocator<T, CACHE_LIN
 class JitBuildSettings;
 
 // Root of the tt-metal cache: TT_METAL_CACHE as captured by `rtoptions` if set, else
-// ~/.cache/tt-metal-cache/, else /tmp/tt-metal-cache/.
+// get_default_root_path().
 std::string get_cache_root(const llrt::RunTimeOptions& rtoptions);
+
+// $XDG_CACHE_HOME/tt-metal-cache/, else $HOME/.cache/tt-metal-cache/, else the same under
+// the passwd entry's home directory if it is writable, else get_per_user_tmp_cache_root().
+std::string get_default_root_path();
+
+// ${TMPDIR:-/tmp}/tt-metal-cache-<uid>/, created 0700 (TMPDIR only if it is an absolute,
+// existing directory). Throws if it isn't a directory owned by the user with mode 0700.
+std::string get_per_user_tmp_cache_root();
 
 struct JitBuiltStateConfig {
     HalProgrammableCoreType core_type{};

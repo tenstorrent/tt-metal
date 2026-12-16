@@ -628,7 +628,8 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_CACHE
         // Directory for caching compiled kernels and other build artifacts.
-        // Default: Defaults to system temp directory if not set
+        // Default: $XDG_CACHE_HOME/tt-metal-cache, else ~/.cache/tt-metal-cache, else
+        // ${TMPDIR:-/tmp}/tt-metal-cache-<uid> (see get_default_root_path)
         // Usage: export TT_METAL_CACHE=/path/to/cache
         case EnvVarID::TT_METAL_CACHE:
             this->is_cache_dir_env_var_set = true;

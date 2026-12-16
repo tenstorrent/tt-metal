@@ -9,12 +9,15 @@
 #include "jit_device_config.hpp"
 
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -186,15 +189,68 @@ void hard_link_or_copy(const std::filesystem::path& target, const std::filesyste
     }
 }
 
+// `path` if it names an existing directory, else empty.
+std::string existing_dir(const char* path) {
+    std::error_code ec;
+    if (path == nullptr || *path == '\0' || !fs::is_directory(path, ec)) {
+        return {};
+    }
+    return path;
+}
+
+// The user's home directory from the passwd entry, used when HOME is unset. Service
+// accounts often have a home they can't write (e.g. /), so that counts as none.
+std::string passwd_home_dir() {
+    const long size_hint = sysconf(_SC_GETPW_R_SIZE_MAX);
+    std::vector<char> buf(size_hint > 0 ? static_cast<size_t>(size_hint) : 16384);
+    struct passwd pw{};
+    struct passwd* result = nullptr;
+    if (getpwuid_r(geteuid(), &pw, buf.data(), buf.size(), &result) != 0 || result == nullptr) {
+        return {};
+    }
+    std::string home = existing_dir(result->pw_dir);
+    if (home.empty() || access(home.c_str(), W_OK) != 0) {
+        return {};
+    }
+    return home;
+}
+
 }  // namespace
 
-std::string get_default_root_path() {
-    const std::string emptyString;
-    const std::string home_path = parse_env<std::string>("HOME", emptyString);
-    if (!home_path.empty() && std::filesystem::exists(home_path)) {
-        return home_path + "/.cache/tt-metal-cache/";
+std::string get_per_user_tmp_cache_root() {
+    const char* tmpdir = std::getenv("TMPDIR");
+    std::string base = (tmpdir != nullptr && tmpdir[0] == '/') ? existing_dir(tmpdir) : std::string{};
+    if (base.empty()) {
+        base = "/tmp";
     }
-    return "/tmp/tt-metal-cache/";
+    const uid_t uid = geteuid();
+    const std::string root = fmt::format("{}/tt-metal-cache-{}", base, uid);
+    // The parent is shared and world-writable, so the directory must be private and ours:
+    // anyone could have created the path (or a symlink there) first.
+    if (mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) {
+        TT_THROW("Cannot create cache directory {}: {}. Set TT_METAL_CACHE.", root, std::strerror(errno));
+    }
+    struct stat st{};
+    if (lstat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 077) != 0) {
+        TT_THROW("{} is not a directory owned by uid {} with mode 0700. Set TT_METAL_CACHE.", root, uid);
+    }
+    return root + "/";
+}
+
+std::string get_default_root_path() {
+    const char* xdg_cache_home = std::getenv("XDG_CACHE_HOME");
+    // The XDG spec says to ignore a relative XDG_CACHE_HOME.
+    if (xdg_cache_home != nullptr && xdg_cache_home[0] == '/') {
+        return std::string(xdg_cache_home) + "/tt-metal-cache/";
+    }
+    std::string home = existing_dir(std::getenv("HOME"));
+    if (home.empty()) {
+        home = passwd_home_dir();
+    }
+    if (!home.empty()) {
+        return home + "/.cache/tt-metal-cache/";
+    }
+    return get_per_user_tmp_cache_root();
 }
 
 std::string get_cache_root(const llrt::RunTimeOptions& rtoptions) {
