@@ -1,6 +1,6 @@
 # One BH Galaxy as two 4x4 prefill stages: the top tray half (rows 0-3) is mesh 0 and the bottom
-# half (rows 4-7) is mesh 1. Inside a half only the 4-wide X axis (mesh axis 1) keeps its ring, so
-# SP runs on axis 1 and TP on axis 0: dim_types [LINE, RING].
+# half (rows 4-7) is mesh 1. Inside a half only the 4-wide X axis (mesh axis 1) keeps its ring;
+# SP runs on axis 0 and TP on the axis-1 ring: dim_types [LINE, RING].
 #
 # The top -> bottom seam is the in-host Y links (rows 3<->4, the 2<->5 chord and the 0<->7 wrap on a
 # Rev C subtorus host: 28 links). assign_z_direction routes them as the Z hop between meshes.

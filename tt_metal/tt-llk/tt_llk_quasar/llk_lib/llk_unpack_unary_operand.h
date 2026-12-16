@@ -14,40 +14,6 @@
 using namespace ckernel;
 
 /**
- * @brief Returns the instruction that retags SrcB before a 32-bit Dest unary copy clears it.
- *
- * A source bank keeps the format of the last data written into it; CLRSRC/ZEROSRC zero the data but keep that format.
- * If SrcB was last written in a packed format (e.g. MxFp4_2x_B by a 2x matmul), non-matmul reads such as ELWADD decode
- * the cleared bank through the packed path and return non-zero values. Neither the implied format the clear sets
- * (assembly.yaml, UNPACR_NOP Set_Dvalid) nor the configured ALU formats change that, and neither does releasing SrcB
- * with a separate CLEARDVALID (TEN-4935). The returned single-row unpack (no dvalid, no index increment) gives the bank
- * unpacker 1's output format; the clear that follows zeroes the row. SrcA needs no retag: its packed path is used only
- * by matmul instructions, so a cleared SrcA reads as zero. Costs one extra single-row unpack per tile on the otherwise
- * idle unpacker 1, in 32-bit Dest mode only.
- *
- * Also points unpacker 1's tile counters at tile 0 of buf_desc_id. _llk_unpack_unary_operand_ only sets UNP_SEL's
- * counters and the retag never increments them, so its read stays inside this op's buffer.
- *
- * @param buf_desc_id: buffer descriptor the op unpacks from
- * @note Use only when the tile is unpacked to SrcA (UNP_SEL == p_unpacr::UNP_A). Issue the returned instruction right
- * before @ref nop_insn_for_unused_unpacker_engine, once per tile.
- */
-inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id)
-{
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
-    return TT_OP_UNPACR1_ROW(
-        0 /*Dst_Row_Idx*/,
-        0 /*Src_Row_Idx*/,
-        0 /*Dst_Face_Idx*/,
-        0 /*Src_Face_Idx*/,
-        0 /*Dst_Tile_Offset_Idx_Inc*/,
-        0 /*Src_Tile_Offset_Idx_Inc*/,
-        buf_desc_id,
-        0 /*SetDatValid*/);
-}
-
-/**
  * @brief MOP configuration for unpack of unary operations
  * @details Sets up MOP for unpacking a single operand by tiles
  * Specialized for tiny-tile unpack where each face is a separate tile in HW.
@@ -263,29 +229,33 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
 /**
  * @brief MOP configuration for unpack when reuse_dest is active for eltwise binary operations.
  * @details Uses UNPACR_FACE_INC with per-face NOP dvalid for the MOVD-filled source register.
- * For DEST_TO_SRCA: SrcA is filled by MOVD2A (gets dummy dvalid NOP), SrcB is unpacked from CB.
+ * For DEST_TO_SRCA with a 16-bit Dest: SrcA is zeroed with its dvalid set (the zero-clear NOP of the unused unpacker engine) and SrcB is unpacked from CB.
+ * ELWADD/ELWSUB accumulate SrcB into Dest on that zero SrcA with no move; ELWMUL's MOVD2A overwrites the zeros.
+ * For DEST_TO_SRCA with a 32-bit Dest: SrcA is filled by MOVD2A (gets dummy dvalid NOP), SrcB is unpacked from CB.
  * For DEST_TO_SRCB: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
  * MOP inner loop iterates over NUM_FACES, END_OP advances the tile counter.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
- * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB); with ELTWISE_BINARY_TYPE = ELWADD, DEST_TO_SRCB takes the DEST_TO_SRCA layout (eltwise_binary_reuse_dest_layout)
+ * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB)
+ * @tparam EN_32BIT_DEST: Dest is in 32-bit mode. DEST_TO_SRCA then keeps the dummy dvalid NOP, because the math thread moves Dest to SrcA with MOVD2A
  * @param buf_desc_id: The buffer descriptor ID for the CB source
  * @param num_tiles: number of tiles to unpack
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
-template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest, EltwiseBinaryType ELTWISE_BINARY_TYPE = EltwiseBinaryType::ELWMUL>
+template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest, bool EN_32BIT_DEST>
 inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
 {
-    static_assert(reuse_dest != EltwiseBinaryReuseDestType::NONE, "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB"); constexpr EltwiseBinaryReuseDestType layout = eltwise_binary_reuse_dest_layout<ELTWISE_BINARY_TYPE, reuse_dest>();
+    static_assert(reuse_dest != EltwiseBinaryReuseDestType::NONE, "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB");
 
     // CB_UNP: the unpacker that reads real data from the Circular Buffer
     // DUMMY_UNP: the unpacker that gets a dummy dvalid (its source register is filled by MOVD2A/B on the math side)
-    constexpr std::uint32_t CB_UNP    = (layout == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
-    constexpr std::uint32_t DUMMY_UNP = (layout == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
+    constexpr std::uint32_t CB_UNP    = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
+    constexpr std::uint32_t DUMMY_UNP = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
 
-    // Dummy dvalid NOP for the source register filled by MOVD2A/B
-    // DEST_TO_SRCA also zeroes SrcA so ELWADD/ELWSUB can accumulate SrcB into Dest without a move; ELWMUL's MOVD2A overwrites it.
+    // Dummy dvalid NOP for the source register filled by MOVD2A/B.
+    // DEST_TO_SRCA with a 16-bit Dest zeroes SrcA instead, so ELWADD/ELWSUB accumulate SrcB into Dest without a move (the math thread relies on it);
+    // ELWMUL's MOVD2A overwrites the zeros. A 32-bit Dest keeps the dummy NOP and the move (see _llk_math_eltwise_binary_reuse_dest_move_free_selected_).
     const std::uint32_t nop_op =
-        (layout == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
+        (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA && !EN_32BIT_DEST)
             ? nop_insn_for_unused_unpacker_engine<CB_UNP>()
             : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
@@ -335,20 +305,25 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam TRANSPOSE_EN: Enables transpose of a tile, supported for SrcA and SrcB, values = <true/false>
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
- * @tparam reuse_dest: When not NONE, configures per-face unpack with dummy dvalid, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam reuse_dest: When not NONE, configures per-face unpack that leaves the other source register to the math thread (a dvalid-only NOP, or a zero-clear
+ * for DEST_TO_SRCA with a 16-bit Dest), values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @param num_tiles: Number of tiles to unpack at a time for a single operand.
  * @note On the math thread (T1): for the plain datacopy path pair with @ref _llk_math_eltwise_unary_datacopy_init_; for reuse_dest != NONE this is the
- *       unpack half of an eltwise binary op, so pair with @ref _llk_math_eltwise_binary_init_ (the dummy-dvalid NOP here feeds the source register that math
- *       fills with MOVD2A/B from dest).
+ *       unpack half of an eltwise binary op, so pair with @ref _llk_math_eltwise_binary_init_. For DEST_TO_SRCB and for DEST_TO_SRCA with a 32-bit Dest the
+ *       NOP here only sets the dvalid of the source register that math fills with MOVD2A/B from dest. For DEST_TO_SRCA with a 16-bit Dest it zeroes SrcA, and
+ *       math ELWADD/ELWSUB rely on that: they add SrcB into Dest with no move, so pairing this unpack with a dvalid-only unpack would add stale SrcA into Dest.
  * @note @ref _llk_unpack_unary_operand_ is the matching execute call on this thread.
  * @note To unpack straight into DEST, use @ref _llk_unpack_unary_operand_to_dest_init_ (llk_unpack_unary_operand_to_dest.h) instead.
  */
-template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE, EltwiseBinaryType ELTWISE_BINARY_TYPE = EltwiseBinaryType::ELWMUL>
+template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     static_assert(
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B),
         "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B; for unpack to DEST please use _llk_unpack_unary_operand_to_dest_init_");
@@ -367,7 +342,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
 
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
-        _llk_unpack_unary_operand_reuse_dest_mop_config_<UNP_SEL, reuse_dest, ELTWISE_BINARY_TYPE>(buf_desc_id, num_tiles, tensor_shape);
+        _llk_unpack_unary_operand_reuse_dest_mop_config_<UNP_SEL, reuse_dest, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
     }
     else if constexpr (TRANSPOSE_EN)
     {
@@ -395,7 +370,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @note Call @ref _llk_unpack_unary_operand_init_ with matching template args before this function.
  */
-template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE, EltwiseBinaryType ELTWISE_BINARY_TYPE = EltwiseBinaryType::ELWMUL>
+template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)
 {
     static_assert(
@@ -409,10 +384,10 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
         // For reuse_dest, set source counter for the unpacker that reads from the Circular Buffer.
-        // The other source register is filled by MOVD2A/B on the math side.
+        // The other source register is zeroed (DEST_TO_SRCA, 16-bit Dest) or filled by MOVD2A/B (otherwise) on the math side.
         // For tiny-tiles, each face is considered a separate tile in HW. We need to multiply the tile idx by num_faces to get the correct SW defined tile
         // offset.
-        constexpr std::uint32_t CB_UNP = (eltwise_binary_reuse_dest_layout<ELTWISE_BINARY_TYPE, reuse_dest>() == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
+        constexpr std::uint32_t CB_UNP = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
         TT_SET_SRC_TILE_FACE_ROW_IDX(
             p_set_inc_sel::TILE_SEL, CB_UNP, (tensor_shape.total_num_faces() == NUM_FACES) ? l1_tile_idx : l1_tile_idx * tensor_shape.total_num_faces());
         TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, CB_UNP, 0 /*Value*/);

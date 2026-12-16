@@ -308,7 +308,8 @@ ReduceScatterPlan::ReduceScatterPlan(
     int scatter_,
     uint32_t links_,
     uint32_t max_pass_width_,
-    bool compact_reduce_scatter_zones_) :
+    bool compact_reduce_scatter_zones_,
+    bool defer_relay_finishes_) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -320,6 +321,7 @@ ReduceScatterPlan::ReduceScatterPlan(
     num_cores(engine_columns_ * engine_rows_),
     scatter(scatter_),
     compact_reduce_scatter_zones(compact_reduce_scatter_zones_),
+    defer_relay_finishes(defer_relay_finishes_),
     kind(reduce_scatter_kind(tp_size_, ring)),
     transport(plan_transport(tp_size_, kind)) {
     if (scatter == -1) {
@@ -621,6 +623,50 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     for (uint32_t entry : pending) {
         out.emplace_back(Operation::Final, entry);
     }
+    // Deadlock: a deferred relay sends its hand-off only after this chip's next gate / up, which is lockstep (it needs
+    // every core of the chip). A finish that ran before that gate / up and waited on a peer chip's deferred relay could
+    // close a cross-chip wait cycle - A's finish waits on B's relay, B's relay on B's gate / up, B's gate / up on a B
+    // core stuck on A's deferred relay - deterministic for the layout, not a race. What keeps it away: (1) only a
+    // core's trailing finishes are deferred (no non-deferred finish follows a deferred one), and (2) the list orders
+    // blocks farthest first. That is checked, not proven (a deferred relay may hand off to another relay, not the
+    // owner): a host wait-graph check of one chunk, each chip's gate / up a barrier, found no cycle in 888 layouts,
+    // but cycles in 516 deferring each list's first relay instead and in 612 nearest first. Changing either rule
+    // needs that check again.
+    if (defer_relay_finishes) {
+        // (the trailing finishes: relays first - an output finish waits on its upstream's relay)
+        size_t run = out.size();
+        while (run > 0 && out[run - 1].first == Operation::Final) {
+            --run;
+        }
+        std::vector<std::pair<Operation, uint32_t>> relays, others;
+        for (size_t i = run; i < out.size(); ++i) {
+            const bool relay =
+                role(position, chip_entries[out[i].second], half_index).direction != ReduceScatterDirection::Final;
+            (relay ? relays : others).push_back(out[i]);
+        }
+        out.resize(run);
+        out.insert(out.end(), relays.begin(), relays.end());
+        out.insert(out.end(), others.begin(), others.end());
+    }
+    return out;
+}
+
+std::vector<bool> ReduceScatterPlan::deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const {
+    const auto core_operations = operations(position, core_x, core_y);
+    std::vector<bool> out(core_operations.size(), false);
+    if (!defer_relay_finishes) {
+        return out;
+    }
+    const uint32_t half_index = half(core_index(core_x, core_y));
+    const auto& chip_entries = entries(position, half_index);
+    // (the trailing finishes' relays: their hand-offs are the core's last)
+    for (size_t i = core_operations.size(); i-- > 0;) {
+        if (core_operations[i].first != Operation::Final) {
+            break;
+        }
+        out[i] = role(position, chip_entries[core_operations[i].second], half_index).direction !=
+                 ReduceScatterDirection::Final;
+    }
     return out;
 }
 
@@ -907,8 +953,13 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
 std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_t core_x, uint32_t core_y) const {
     const auto core_operations = operations(position, core_x, core_y);
     std::vector<uint32_t> out = {uint32_t(core_operations.size())};
-    for (const auto& [operation, index] : core_operations) {
-        out.push_back(static_cast<uint32_t>(operation) | (index << 8));
+    const auto deferred = deferred_relays(position, core_x, core_y);
+    for (uint32_t i = 0; i < core_operations.size(); ++i) {
+        const auto& [operation, index] = core_operations[i];
+        out.push_back(
+            moe_head_reduce_scatter_words::kOperationKind.pack(static_cast<uint32_t>(operation)) |
+            moe_head_reduce_scatter_words::kOperationDeferred.pack(deferred[i] ? 1 : 0) |
+            moe_head_reduce_scatter_words::kOperationIndex.pack(index));
     }
     for (const auto& [width, bases] : pass_bases(position, core_x, core_y)) {
         out.push_back(width);
@@ -982,7 +1033,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         fail("even K steps a shard");
     }
     k_steps_per_shard = num_k_steps / sizing_args.shards;
-    std::tie(family0_size, family1_size) = subsets(k_steps_per_shard / 2, engine_columns);
+    std::tie(family0_size, family1_size) =
+        subsets((sizing_args.whole_k_families ? num_k_steps : k_steps_per_shard) / 2, engine_columns);
     for (uint32_t column = 0; column < family0_size; ++column) {
         family0_columns.push_back(column);
     }
@@ -999,7 +1051,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     column_first_pair = prefix_sums(pairs);
     max_column_pairs = max_of(pairs);
     const uint32_t dest_tiles = kDestTiles;
-    gate_up_pass_width = 8 / row_tiles_per_core;
+    gate_up_pass_width = (sizing_args.gate_up_holds_dest ? kDestTiles : kWidePassTiles) / row_tiles_per_core;
     const uint32_t even_gate_up_pass_width = gate_up_pass_width / 2 * 2;
     gate_up_passes = 0;
     for (uint32_t pair_count : pairs) {
@@ -1102,7 +1154,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
                        : 0;
     const auto down_column_tiles = column_split(hidden_tiles, engine_columns, 1);
-    max_down_pass_width = dest_tiles / row_tiles_per_core;
+    max_down_pass_width = kWidePassTiles / row_tiles_per_core;
     down_passes = 0;
     for (uint32_t column_tiles : down_column_tiles) {
         down_passes = std::max<uint32_t>(down_passes, ceil_div(column_tiles, max_down_pass_width));
@@ -1239,7 +1291,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         for (const auto& widths : gate_up_pass_widths) {
             busiest = std::max(busiest, sum_of(widths));
         }
-        accumulator_pages = int64_t(row_tiles_per_core) * busiest;
+        // (whole wide-pass slots: the down's fp32 scratch too)
+        accumulator_pages = ceil_div(int64_t(row_tiles_per_core) * busiest, int64_t(kWidePassTiles)) * kWidePassTiles;
         offsets.clear();
         arena_end = 0;
         Regions reduce_scatter_sequential = reduce_scatter_regions;
@@ -1281,8 +1334,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             arena_end = align_to_64(arena_end + bytes);
         }
         if (!low_overlays.empty()) {
-            // (the room from xin up to the words, the region after acc)
-            const int64_t room = region_bytes(offsets, "words") - region_bytes(offsets, "xin");
+            // (xin's room only, not acc's: the down passes write their final-block rows' fp32 partials in acc)
+            const int64_t room = region_bytes(offsets, "acc") - region_bytes(offsets, "xin");
             const int64_t hold_bytes = region_bytes(low_overlays, "hold");
             const int64_t final_block_bytes = region_bytes(low_overlays, "finb");
             if (align_to_64(hold_bytes) + final_block_bytes <= room) {
@@ -1296,15 +1349,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             }
         }
         if (!hold_overlay.empty()) {
-            const int64_t hold_bytes = region_bytes(hold_overlay, "hold");
-            // (over acc only with one row chunk: with more, the compute's deferred output finishes read the held
-            // partials after the next chunk's gate / up, whose accumulators acc is)
-            if (row_chunks == 1 && hold_bytes <= accumulator_pages * kFp32TileBytes) {
-                set_region(offsets, "hold", region_bytes(offsets, "acc"));
-            } else {
-                set_region(offsets, "hold", arena_end);
-                arena_end = align_to_64(arena_end + hold_bytes);
-            }
+            // (not over acc: the deferred output finishes read hold after the next gate / up)
+            set_region(offsets, "hold", arena_end);
+            arena_end = align_to_64(arena_end + region_bytes(hold_overlay, "hold"));
         }
         {  // the router logits on the engine
             const auto [expert_tiles, router_k_tiles] = sizing_args.router;

@@ -392,7 +392,7 @@ def test_bf8b_exponent_behaviour(device):
 
 
 @pytest.mark.parametrize("scalar_is_true", [False, True], ids=["tts", "tst"])
-@pytest.mark.parametrize("scalar", [-1.0, 15.5, -float("inf")])
+@pytest.mark.parametrize("scalar", [-1.0, 15.5, 0.3, -float("inf")])
 def test_where_scalar_bf16_inputs_fp32_output(device, scalar, scalar_is_true):
     # Regression: with a float32 output, where read DEST as bf16 and packed the scalar as two bf16 halves.
     torch.manual_seed(0)
@@ -402,12 +402,14 @@ def test_where_scalar_bf16_inputs_fp32_output(device, scalar, scalar_is_true):
     ttnn_T = ttnn.from_torch(T, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     out = ttnn.from_torch(torch.zeros((64, 128)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
 
+    # The scalar is rounded to bf16 (as torch promotion does), even with an fp32 output.
+    scalar_bf16 = torch.tensor(scalar, dtype=torch.bfloat16).float()
     if scalar_is_true:
         ttnn.where(ttnn_C, scalar, ttnn_T, output_tensor=out)
-        expected = torch.where(C.bool(), torch.tensor(scalar), T.float())
+        expected = torch.where(C.bool(), scalar_bf16, T.float())
     else:
         ttnn.where(ttnn_C, ttnn_T, scalar, output_tensor=out)
-        expected = torch.where(C.bool(), T.float(), torch.tensor(scalar))
+        expected = torch.where(C.bool(), T.float(), scalar_bf16)
 
     assert torch.equal(ttnn.to_torch(out), expected)
 

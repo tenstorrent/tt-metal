@@ -389,16 +389,3 @@ constexpr std::uint32_t SFPU_ITERATIONS = 8; // Number of iterations to unroll f
 
 // Make SfpuType available in global namespace for compatibility with test infrastructure
 using SfpuType = ckernel::SfpuType;
-
-namespace ckernel
-{
-/// Addition commutes, so ELWADD with DEST_TO_SRCB takes the DEST_TO_SRCA layout (CB operand in SrcB, SrcA zeroed, no MOVD2B);
-/// every other op and reuse mode keeps its own layout. Unpack and math both read the layout from here.
-template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest>
-constexpr EltwiseBinaryReuseDestType eltwise_binary_reuse_dest_layout()
-{
-    return (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD)
-               ? EltwiseBinaryReuseDestType::DEST_TO_SRCA
-               : reuse_dest;
-}
-} // namespace ckernel

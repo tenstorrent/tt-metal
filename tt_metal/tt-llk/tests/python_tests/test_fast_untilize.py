@@ -22,12 +22,17 @@ from fast_untilize_common import (
     FAST_UNTILIZE_DIMS,
     FAST_UNTILIZE_FACE_C,
     FAST_UNTILIZE_FACE_R,
+    FAST_UNTILIZE_HALF_DEST_SYNC,
     FAST_UNTILIZE_NUM_FACES,
+    FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
+    FAST_UNTILIZE_SKIP_REMAP_FORMATS,
     FAST_UNTILIZE_TILE_C,
     FAST_UNTILIZE_TILE_FACE_ROWS,
     FAST_UNTILIZE_TILE_R,
+    FAST_UNTILIZE_WIDE_CT_DIMS,
     fast_untilize_dest_acc_modes,
     fast_untilize_formats,
+    fast_untilize_wide_formats,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
@@ -37,6 +42,7 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    CONFIGURE_REMAP,
     DEST_SYNC,
     LOOP_FACTOR,
     NUM_GUARD_TILES,
@@ -78,6 +84,7 @@ def make_fast_untilize_test_config(
     perf_run_type,
     tile_count_res=None,
     guard_tiles=0,
+    configure_remap=True,
 ):
     tile_count_res = tile_count if tile_count_res is None else tile_count_res
     return TestConfig(
@@ -87,6 +94,7 @@ def make_fast_untilize_test_config(
             generate_input_dim(input_dimensions, input_dimensions),
             PERF_RUN_TYPE(perf_run_type),
             DEST_SYNC(dest_sync),
+            CONFIGURE_REMAP(configure_remap),
         ],
         runtimes=[
             TILE_COUNT(tile_count),
@@ -110,7 +118,13 @@ def make_fast_untilize_test_config(
 
 
 def _run_fast_untilize_correctness(
-    formats, dest_acc, dimensions, dest_sync, stimulus_kind, allocate_src_b=True
+    formats,
+    dest_acc,
+    dimensions,
+    dest_sync,
+    stimulus_kind,
+    allocate_src_b=True,
+    configure_remap=True,
 ):
     input_height_tiles, input_width_tiles = dimensions
     assert (
@@ -156,6 +170,7 @@ def _run_fast_untilize_correctness(
         dest_acc,
         dest_sync,
         PerfRunType.L1_TO_L1,
+        configure_remap=configure_remap,
     )
 
     res_from_L1 = configuration.run().result
@@ -211,14 +226,46 @@ def test_fast_untilize(formats, dest_acc, dimensions, dest_sync, stimulus_kind):
     )
 
 
-def test_fast_untilize_wide_full_ct_dim_133_bf16():
+# Production full-row widths, shared with test_perf_fast_untilize_wide. The
+# kernel reads only operand A, so no B buffer is allocated.
+@parametrize(
+    formats=fast_untilize_wide_formats(),
+    dest_acc=fast_untilize_dest_acc_modes,
+    rt_dim=[1],
+    ct_dim=FAST_UNTILIZE_WIDE_CT_DIMS,
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
+    stimulus_kind=runtime(["row_id", "random"]),
+)
+def test_fast_untilize_wide(
+    formats, dest_acc, rt_dim, ct_dim, dest_sync, stimulus_kind
+):
     _run_fast_untilize_correctness(
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-        DestAccumulation.No,
-        (1, 133),
-        DestSync.Half,
-        "row_id",
+        formats,
+        dest_acc,
+        (rt_dim, ct_dim),
+        dest_sync,
+        stimulus_kind,
         allocate_src_b=False,
+    )
+
+
+# Skip-remap math init, shared with test_perf_fast_untilize_skip_remap. The
+# kernel enables the Dest remap before INIT, as the earlier op would.
+@parametrize(
+    formats=FAST_UNTILIZE_SKIP_REMAP_FORMATS,
+    dest_acc=[DestAccumulation.No],
+    rt_dim=[1],
+    ct_dim=FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
+)
+def test_fast_untilize_skip_remap(formats, dest_acc, rt_dim, ct_dim, dest_sync):
+    _run_fast_untilize_correctness(
+        formats,
+        dest_acc,
+        (rt_dim, ct_dim),
+        dest_sync,
+        "row_id",
+        configure_remap=False,
     )
 
 

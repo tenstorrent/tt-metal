@@ -47,17 +47,6 @@ ALWI void binary_tiles_init(
 }
 
 namespace detail {
-// The reuse mode the unpacker is programmed with. On Quasar ELWADD with DEST_TO_SRCB takes the DEST_TO_SRCA unpack
-// layout (the math side runs it move-free, addition commutes); every other op and architecture keeps reuse_dest.
-template <EltwiseBinaryType eltwise_binary_type, EltwiseBinaryReuseDestType reuse_dest>
-constexpr EltwiseBinaryReuseDestType unpack_reuse_dest() {
-#ifdef ARCH_QUASAR
-    return eltwise_binary_reuse_dest_layout<eltwise_binary_type, reuse_dest>();
-#else
-    return reuse_dest;
-#endif
-}
-
 // Single source of truth for the dest-reuse init path. One source operand is taken from DST, so only
 // icb0 is unpacked (into SrcA/SrcB per reuse_dest). This is a single-operand (SrcA-only) reconfigure.
 // Preserves the historic divergence: WH/BH accumulate the unpacked operand into DST (acc_to_dest=true
@@ -70,8 +59,7 @@ ALWI void binary_reuse_dest_init(std::uint32_t icb0, std::uint32_t call_line) {
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, unpack_reuse_dest<eltwise_binary_type, reuse_dest>()>(
-        false, false, icb0)));
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb0)));
     MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY, reuse_dest>(
         icb0, icb0, false /* acc_to_dest */)));
 }
@@ -445,8 +433,7 @@ ALWI void binary_reuse_dest_tiles(std::uint32_t in_cb_id, std::uint32_t in_tile_
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, unpack_reuse_dest<eltwise_binary_type, reuse_dest>()>(
-        in_cb_id, in_tile_index)));
+    UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
     // Fidelity applies to ELWMUL only, as in add_tiles/sub_tiles.
     MATH(
         constexpr MathFidelity math_fidelity =

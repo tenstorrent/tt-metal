@@ -12,9 +12,9 @@ from helpers.llk_params import (
 from helpers.param_config import flat_axes, input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_eltwise_bcast_col_custom import (
-    BCAST_COL_CUSTOM_BLOCK_SHAPES,
     BCAST_COL_CUSTOM_TILE_DIMENSIONS,
     _run_eltwise_bcast_col_custom,
+    get_bcast_col_custom_block_shapes,
 )
 
 
@@ -26,11 +26,16 @@ from test_eltwise_bcast_col_custom import (
         ]
     ),
     mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    # Narrowed to dest_acc=No, which measures every ct_dim; the functional dest_acc=Yes points
+    # (ct_dim <= 4, and (4, 4)) are correctness coverage only.
     dest_acc=[DestAccumulation.No],
     math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
     tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
-    **flat_axes(("ct_dim", "num_blocks"), BCAST_COL_CUSTOM_BLOCK_SHAPES),
+    **flat_axes(
+        ("ct_dim", "num_blocks"),
+        get_bcast_col_custom_block_shapes(DestAccumulation.No),
+    ),
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
     is_perf=[True],

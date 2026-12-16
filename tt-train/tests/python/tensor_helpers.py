@@ -43,3 +43,7 @@ def stored_dtypes(model) -> set:
 
 def sigmoid(z):
     return 1.0 / (1.0 + np.exp(-z))
+
+
+def relative_l2(actual: np.ndarray, expected: np.ndarray) -> float:
+    return float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))

@@ -315,7 +315,7 @@ its normal operation family remains paired through
 | Functional kernel used by every perf mode | `test_transpose_dest.py` | `perf_transpose_dest.py` | Float and Int32 peers share `_run_transpose_dest` and `transpose_dest_test.cpp`; Int8 haloize regressions remain functional-only |
 | Paired coverage plus phase microbenchmark | `test_block_max8.py` | `perf_block_max8.py` | Paired perf keeps representative random/negative-zero stimuli plus the FPU denormal path; exhaustive winners/fractional stimuli stay functional, while `perf_block_max8_phases.py` retains custom zones without claiming functional coverage |
 | Quasar generated narrowing | `quasar/test_pack_quasar.py` | `quasar/perf_pack_quasar.py` | One generator creates functional and documented perf combinations |
-| Legacy dimension drift to repair | `test_unpack_tilize.py` | `perf_unpack_tilize.py` | Perf expands `rt_dim` / `ct_dim` beyond the functional `[64, 64]` default, so those values lack functional goldens; do not copy this pattern |
+| Legacy dimension drift to repair | `test_unpack_tilize.py` | `perf_unpack_tilize.py` | The float family's perf expands `rt_dim` / `ct_dim` beyond the functional `[64, 64]` default, so those values lack functional goldens; do not copy this pattern. The 32-bit Dest families (Float32 lossless, Int32, Int8) already share `UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS` |
 
 A dedicated phase source is allowed only for a documented
 `perf_<op>_phases.py` benchmark and does not replace normal paired coverage.
