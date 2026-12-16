@@ -1,24 +1,29 @@
 # Task 1970 notes (ErosMax plain fast first + last 10 s: the rest to 8.0 s)
 
-Run 7914, started 06:39 PST 2026-12-16. Base: ltx-rt d2770f22abba.
+Run 7914, started 06:39 PST 2026-12-16. Base: ltx-rt 02551066d492 (d2770f22abba at the start).
 
-## State (07:04 PST)
+## State (07:20 PST)
 
-- Piece 1 coded and committed: 844efd11196e (code alone; pre-commit hook `check-models-do-not-import-tests`
-  skipped: it fails on models/tt_dit/tools/diffvae_bench.py:756, a line that is the same on origin/ltx-rt).
-  `request_pictures()` (small copies' resize + reuse key) runs on a second host thread beside the prompt
-  encode; new test `test_lowres_steps_minimax_h3.py::test_the_pictures_are_shrunk_on_the_host_while_the_prompt_is_encoded`.
-- Proof of the new test: detached `proof1970` (run dir 7914, `proof1970.log` / `.rc`), at 07:04 PST waiting
-  on a live stream on blx04. Not read yet. The two touched test files are not yet run on the head.
-- Nothing landed. No device job submitted. No file outside the worktree written (3 `ttp note` acks only).
+- ltx-rt moved during the run to 02551066d492 (request noise drawn by `_draw_request_noise_beside`); the branch
+  is rebased onto it. Piece 1 code commit: 90c025da513e (code alone; pre-commit hook
+  `check-models-do-not-import-tests` skipped: it fails on models/tt_dit/tools/diffvae_bench.py:756, a line that
+  is the same on origin/ltx-rt). `request_pictures()` (small copies' resize + reuse key) runs on its own host
+  thread `h3_request_pictures` beside the prompt encode; new test
+  `test_lowres_steps_minimax_h3.py::test_the_pictures_are_shrunk_on_the_host_while_the_prompt_is_encoded`.
+- CPU: the two touched test files on the head, 213 passed (detached `cpu1970`, run dir 7914, build 91b739f8f40b).
+  `ttp checks --tests` does not hold these files (`proof1970` rc 1: "no plain local pytest check of the project
+  holds the named tests"); the new test fails on the base by construction (no `pme.request_pictures` there).
+- Kit in `tt-project/t1970/`: drive1970.py, run1970.sh, chain1970.sh, blx04-submit.sh, env1970.yaml, gate1970.py,
+  fasth3_ab.py. One job, two processes: before tree 02551066d492, then head 90c025da513e; each renders the
+  3 + 1 Euler block (2 warm, seeds 42-44 on fresh pictures, the same three on kept pictures) and the 3 + 2 LCM
+  block (switch on) where the time is there. Build 91b739f8f40b serves both trees.
+- Nothing landed yet.
 - Coordinator updates acked: (1) 06:43 PST: add a 3 + 1 Euler first + last arm pair; say which served forms
   piece 2 covers. (2) 06:49 PST, order o954 (voice bug): changes nothing here; jobs of task 1966 go first on
-  blx04. (3) 06:59 PST: serving gives users 3 small + 1 full Euler (keys SAMPLER=euler, LOWRES_SCALE=2/3,
-  LOWRES_UPSCALE=learned, LOWRES_STEPS=3, REFINE_STEPS=1; PROMPT_KEYFRAMES=1 on 'fast', 0 on stream clips
-  with first + last); lead every row and the gap line with the 3 + 1 Euler arm; 3 + 2 LCM only if it fits.
-- Job sizing (task 1965 job a2): load 70 s a process, first clip 33 s, then 8.3-8.7 s a clip.
-  Two processes (before tree, my tree) = about 2 x (70 + 33 + 8 clips x 8.5) = 340 s for 3 + 2 LCM;
-  3 + 1 Euler clips are about 6.3 s. Budget 570 s.
+  blx04. (3) 06:59 PST: users get 3 small + 1 full Euler; lead every row and the gap line with that arm; 3 + 2 LCM
+  only if it fits. (4) 07:05 PST, order o1033: speed work goes to the web default (8 + 3 LCM) and the text stream
+  form first; here it changes the hand-off only (piece 2's switch path named against 8 + 3 LCM and 3 + 1 Euler;
+  no 8 + 3 arm added: serving's keys for it are not known here and it does not fit the 600 s job).
 
 ## Findings from records (no new job)
 
@@ -52,12 +57,11 @@ Hand-over of step 4 (task 1965 a2 log + task 1954 profile):
 
 ## Next step
 
-1. Read `proof1970` (`ttp detach --check <run dir>/proof1970.rc`); run the two touched test files on the head.
-2. Piece 2: write the split + ab-check (`fasth3-reconcile bucket`), stop (under 0.05 s reachable; the switch
-   path covers LCM recipes only, no served form).
-3. Kit from task 1965's branch (`git show ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l:tt-project/t1965/<f>`)
-   into `tt-project/t1970/`; data folder `/home/smarton/fasth3/data/t1970` with a ledger entry; stage
-   `tree-844efd11196e` there (COMMIT + pytest.ini as in /home/smarton/fasth3/data/t1965/tree-d2770f22abba).
-4. One blx04 broker job, two processes: before tree, then my tree; lead arm 3 + 1 Euler first + last, seeds
-   42-44, fresh pictures, 6 timed clips an arm; 3 + 2 LCM pair if it fits.
-5. Byte-equal and not slower: ponytail, checks, `ttp push`, landed note, gap row, sulphur note.
+1. Data folder `/home/smarton/fasth3/data/t1970` (ledger entry), trees `tree-02551066d492` and
+   `tree-90c025da513e` (git archive + COMMIT), kit copied to `job/`, `bash run1970.sh 570 p1 check`.
+2. `ttp detach chain1970 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1970/job/chain1970.sh ...`
+3. After the job: `python tt-project/t1970/gate1970.py /home/smarton/fasth3/data/t1970/out/<label>`, then
+   `fasth3_ab.py table <label>/rows.jsonl --reconcile before-euler after-euler encoder,vae_encode | fasth3-reconcile`.
+4. Byte-equal and not slower: ponytail lane, `ttp checks --target origin/ltx-rt`, land 90c025da513e alone from a
+   land branch with `ttp push`, `landed:` note, `fasth3-gap-row beyond-list`, owners file, sulphur note.
+5. Piece 2: stop (about 0.04 s reachable, under the 0.05 s line); ab-check with `fasth3-reconcile bucket`.
