@@ -15,7 +15,7 @@ rm -f $A/rows/ex2-s45/.idle
 [ -e $A/rows/ex2-s45/FAILED ] && echo "WARNING: rows/ex2-s45/FAILED exists: read it, then remove it"
 $TTP detach calwatch3 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/calib1895c.sh watch "ex4-s46:yyz2-c21u08 ex2-s45:yyz2-c31u02 ex2-s46:yyz2-d26u08" 2>&1 | head -1
 for c in ex2-s45 ex2-s46; do rm -f $A/state/$c/rewatch.done $A/state/$c/rewatch.stop; done
-REPIN=1 $TTP detach rewatch-ex2s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-c31u02 ex2 45 0,3,6-31 0,3,20-31,32,35,52-63 ${LOOP45:-0} 2>&1 | head -1
+$TTP detach rewatch-ex2s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-c31u02 ex2 45 ${CPUS45:-6-20} ${CPUS45:-6-20} ${LOOP45:-0} 2>&1 | head -1
 $TTP detach rewatch-ex2s46 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-d26u08 ex2 46 ${CPUS46:-17-31} ${CPUS46:-17-31} ${LOOP46:-0} 2>&1 | head -1
 NAME=$(sed -n 's/.*; \(ref-ex2-s45[a-z0-9-]*\) on yyz2-c31u02.*/\1/p' $A/state/ex2-s45/MOVED); NAME=${NAME:-ref-ex2-s45y}
 RUN=$RUN NAME=$NAME python3 - <<'PY'

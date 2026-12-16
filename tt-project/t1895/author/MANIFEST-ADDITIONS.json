@@ -83,7 +83,8 @@
   "why": "ltx-rt-mac's note facac4c1c6baf89c and the coordinator's decision of 2026-12-15 15:55 PST: the ex2 pair keeps its 15-thread recipe unless a block computed with 15 and with 30 threads is equal byte for byte",
   "test": "block 1 of forward 2 computed on yyz2-c31u02 from the render's own saved forward-1 state (forward00.pt), by the render's own command line (author/blocktest6367.sh, author/test6367.sh); compared: sha256 of the block's output tensor",
   "forward_states": {
-   "ex2-s46": "150270e4f314805a4b6157338f878bb55ac26671d25afb8c2be1ad050f10f7b1"
+   "ex2-s46": "150270e4f314805a4b6157338f878bb55ac26671d25afb8c2be1ad050f10f7b1",
+   "ex2-s45": "3d6e9dc604f253a631334326266fc3698ffaf5eaa177f7ae994d0126b305734b"
   },
   "test_blocks": {
    "ex2-s46 t15": {
@@ -111,6 +112,19 @@
     "file_sha256": "9850716a7b90642a0a1b68388100412bd352d5e73b6f65a32f4d961eab5e8ac9",
     "seconds": "361",
     "ended": "2026-12-16T00:20:43Z"
+   },
+   "ex2-s45 t15": {
+    "line": "OK",
+    "host": "bh-glx-803-c31u02",
+    "cpus": "0,3,20-31,32,35,52-63",
+    "threads": "15",
+    "loop": "0",
+    "forward00": "3d6e9dc604f253a631334326266fc3698ffaf5eaa177f7ae994d0126b305734b",
+    "block": "f2-b01",
+    "tensor_sha256": "e8ac62e7f8ddc768ac6f8c24a8d5e5a7fdd90d16ce4191e5e584f987813b07b5",
+    "file_sha256": "088fc65b338dc4559abd93e257d2fe57dd7ea861b38d0da82c6ecd9dee3eaed8",
+    "seconds": "512",
+    "ended": "2026-12-16T00:38:45Z"
    }
   },
   "source_box_own_blocks": {
@@ -120,11 +134,18 @@
     "tensor_sha256": "7bfa6b484ed43d230013e9e17e60d0c9f4384343ef4cb431125419ca1ddfe559",
     "file_sha256": "9850716a7b90642a0a1b68388100412bd352d5e73b6f65a32f4d961eab5e8ac9",
     "render_lines": "/mnt/raid/smarton/fasth3-t1895/detach/ref-ex2-s46x.log:[job1895a ex2 s46 2026-12-15T23:35:54Z] render: float32, 6 forwards, 243 frames, CPUs 17-31,49-63, 15 threads (loop 30, 0 = the same), nice 19, load 40, 393 GB available; saved forwards: 0 /mnt/raid/smarto"
+   },
+   "ex2-s45": {
+    "host": "yyz2-d26u08",
+    "block": "f2-b01",
+    "tensor_sha256": "e8ac62e7f8ddc768ac6f8c24a8d5e5a7fdd90d16ce4191e5e584f987813b07b5",
+    "file_sha256": "088fc65b338dc4559abd93e257d2fe57dd7ea861b38d0da82c6ecd9dee3eaed8",
+    "render_lines": "/mnt/raid/smarton/fasth3-t1895/detach/ref-ex2-s45w.log:[job1895a ex2 s45 2026-12-15T20:13:25Z] render: float32, 6 forwards, 243 frames, CPUs 0,3-16, 15 threads, nice 19, load 27, 512 GB available; saved forwards: 0 /mnt/raid/smarton/fasth3-t1895/detach/ref-ex2"
    }
   },
   "a_15_vs_30_threads_same_state_same_box": "differ",
   "host_equality_30_threads_ex2_s46": "equal",
-  "c_host_equality_15_threads_ex2_s45": null,
+  "c_host_equality_15_threads_ex2_s45": "equal",
   "identities": {
    "equal_on": [
     "yyz2-d26u08",
@@ -163,7 +184,7 @@
      "kept_as": "yyz2-d26u08:/mnt/raid/smarton/fasth3-t1895/keep6367/ex2-s46/"
     },
     "mixed_thread_forward_1": "forward00.pt sha256 150270e4f314805a4b6157338f878bb55ac26671d25afb8c2be1ad050f10f7b1 (blocks 1-45 with 15 threads, 46-50 with 30; ended 15:57:57 PST)",
-    "back_to_15_threads": null
+    "back_to_15_threads": "ex2 s46 back to 15 threads (coordinator's decision b, 2026-12-15): 30-thread run ended 16:32:06 PST 12-15 (2026-12-16T00:31:56Z ended ref-ex2-s46 (pid 3019785, group 2770086) after the save of blockstate-f2-b10.pt.sha256); aside-30threads/: LAST-LINE README blockstate-f2-b09.pt blockstate-f2-b09.pt.sha256 blockstate-f2-b10.pt blockstate-f2-b10.pt.sha256 forward00.pt ; ref-ex2-s46r on yyz2-d26u08, CPUS 17-31, 15 threads throughout, from blockstate-f1-b45.pt (file sha256 7068d2d6a08b53f202ca390a330837f01eac459ca43372539da7f09295425162, tensor sha256 c0a79d9d645243fd116ba4df66de3929981b9dd3e00d5d42c513731d1eabcacb); [job1895a ex2 s46 2026-12-16T00:32:19Z] render: float32, 6 forwards, 243 frames, CPUs 17-31, 15 threads (loop 0, 0 = the same), nice 19, load 30, 450 GB available; saved forwards: 0 [23:37:15 +     78s] forward 1: goes on after block 45 from blockstate-f1-b45.pt (tensor sha256 c0a79d9d645243fd116ba4df66de3929981b9dd3e00d5d42c513731d1eabcacb); block 46 is the first one computed [00:33:19 +     58s] forward 1: goes on after block 45 from blockstate-f1-b45.pt (tensor sha256 c0a79d9d645243fd116ba4df"
    }
   },
   "calibration": "D-R calibration rows carry the recipe of the reference they were made against; none made against a 30-thread or mixed-thread ex2 reference exists (no ex2 reference has ended)",
