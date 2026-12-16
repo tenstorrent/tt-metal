@@ -33,6 +33,7 @@ from helpers.llk_params import (
     DstRoundingMode,
     MathOperation,
     PerfRunType,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -73,6 +74,7 @@ from helpers.test_variant_parameters import (
     SFPU_DST_ROUNDING_MODE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
+    VECTOR_MODE,
     ZERO_POINT,
     generate_input_dim,
 )
@@ -539,6 +541,22 @@ def _override_src_A(src_A, src_A_override, *, repeat):
     return override
 
 
+# Faces the per-face walk visits: Row = top two faces, Column = left two faces.
+_VECTOR_MODE_FACES = {VectorMode.R: (0, 1), VectorMode.C: (0, 2)}
+
+
+def _keep_unprocessed_faces(golden, src, vector_mode):
+    """Faces outside *vector_mode* keep operand 0, since the op writes in place over it."""
+    face_elements = _ELEMENTS_PER_TILE // 4
+    golden = golden.clone().view(-1, 4, face_elements)
+    # Dest tiles alternate operand 0 (the op's output) and operand 1 (left as is).
+    operand0 = src.reshape(-1, 4, face_elements)[::2]
+    for face in range(4):
+        if face not in _VECTOR_MODE_FACES[vector_mode]:
+            golden[::2, face] = operand0[:, face].to(golden.dtype)
+    return golden.flatten()
+
+
 def sfpu_binary(
     formats,
     dest_acc,
@@ -559,6 +577,7 @@ def sfpu_binary(
     approx_mode=ApproximationMode.No,
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
+    vector_mode=VectorMode.RC,
 ):
     """*unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
@@ -727,6 +746,8 @@ def sfpu_binary(
             generated_nan_chunks.append(generated_nan)
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
+    if vector_mode != VectorMode.RC:
+        golden_tensor = _keep_unprocessed_faces(golden_tensor, golden_src, vector_mode)
 
     bcast = broadcast_type if broadcast_type else LlkBroadcastType.None_
 
@@ -755,6 +776,7 @@ def sfpu_binary(
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
@@ -1482,6 +1504,7 @@ def _run_sfpu_binary_word_pairs(
             # The shared math driver reads this for every op. These ops do not use it.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -3373,4 +3396,31 @@ def test_eltwise_binary_sfpu_int_shallow(
 ):
     test_eltwise_binary_sfpu_int(
         formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+_INT_MAX_MIN_OPS = [
+    MathOperation.SfpuMaxInt32,
+    MathOperation.SfpuMinInt32,
+    MathOperation.SfpuMaxUint32,
+    MathOperation.SfpuMinUint32,
+]
+
+
+@parametrize(
+    mathop=_INT_MAX_MIN_OPS,
+    dest_acc=[DestAccumulation.Yes],
+    vector_mode=[VectorMode.R, VectorMode.C],
+)
+def test_eltwise_binary_sfpu_int_max_min_vector_mode(mathop, dest_acc, vector_mode):
+    """Int32/UInt32 max/min honour a partial vector mode: faces outside it keep operand 0."""
+    int_format = DataFormat.UInt32 if mathop in _UINT32_BINARY_OPS else DataFormat.Int32
+    formats = InputOutputFormat(int_format, int_format)
+    low, high = _INT_BINARY_STIMULI[mathop]
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high),
+        vector_mode=vector_mode,
     )
