@@ -683,3 +683,18 @@ route, no --device) and writes read/cpu-scored-<job>.txt; write 'CPU-scored: yyz
 j14, j15 and j16 in every note. `t1971-read-st` (old script in memory) stopped; `t1971-reread` does its read. Device
 scoring logs used in posted verdicts all ended before 11:20 PST (fl15 11:10, fl5n 11:07), so none needs a rescore for
 that reason. On CPU a clip with motion takes about 10 min: the nine-seed VBench rows will be slow.
+
+## State 12:02 PST 12-16 (run 8042): lamp row (message id 6745), written before the lamp row of seeds 45-50 is read
+
+Order (message id 6745, about 11:50 PST, the owner's word via the owner's agent): 'the lamp brightening in frames 40-70 is
+the thing to watch on seeds 45-50, as on the 5 s cell.' and '5 s first + last stays off.' fl5: off, no more work on it
+(its rows leave the rescore lists).
+Lamp row, per seed: mean luma of the lamp box, step on minus off, mean over frames 40-70, raw clips, grey levels, plus the
+largest single-frame difference in that window. Lamp box (task 1993's seed-44 read, /home/smarton/relayer-momo/fl6/INDEX.txt):
+x 1152-1248, y 288-384. Reader: tt-project/t1971/lamp1971.py.
+Line (the coordinator's, 11:55 PST, before the row of seeds 45-50 is read; not to be rewritten): a seed shows the lamp
+brightening when the row is 8 grey levels or more (seed 44 read about 24). fl6 passes only if the nine-seed rule of 11:10 PST
+passes AND no seed of 45-50 shows it; else a miss with playable side-by-side pairs and the per-seed table; nothing lands.
+At 12:02 PST no fl6 row of seeds 45-50 had been read by me (pic1971's table-fl6n.md exists on disk, not opened).
+fl5p4 (j16 = job 154): the same lamp row as a row only.
+yyz2-c21u08: one ssh read at 11:59 PST gave rc=0 (device scoring open again; CPU rescores that run finish).
