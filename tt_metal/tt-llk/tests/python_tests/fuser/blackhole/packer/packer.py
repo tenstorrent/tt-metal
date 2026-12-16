@@ -33,9 +33,17 @@ class Packer(BasePacker):
         block: BlockData,
     ) -> str:
         bh_pack_mode = operation.bh_tilize.pack_mode_value
+        # The tilize unpacker tilizes 8-bit datums itself, so the packer's tilize workaround must not run on them
+        skip_workaround = str(
+            any(
+                getattr(node, "unpacker", None).__class__.__name__ == "UnpackerTilizeA"
+                and node.unpack_A_src.name in ("Fp8_e4m3", "Int8", "UInt8")
+                for node in operation.math_nodes
+            )
+        ).lower()
         return (
             f"    _llk_pack_init_<{bh_pack_mode}, false /* zero_output */, false /* skip_addrmod_config */>(\n"
-            f"        {pack_node.pack_src_format.cpp_underlying_value}, {cpp_tensor_shape(pack_node.output.tile_shape)}, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */\n"
+            f"        {pack_node.pack_src_format.cpp_underlying_value}, {cpp_tensor_shape(pack_node.output.tile_shape)}, 1 /* num_tiles */, {skip_workaround} /* skip_bh_tilize_workaround */\n"
             f"    );\n"
         )
 
