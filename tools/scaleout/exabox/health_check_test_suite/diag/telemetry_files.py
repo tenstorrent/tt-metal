@@ -21,6 +21,7 @@ import json
 import re
 import sys
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -86,8 +87,10 @@ and ended between two polls is not seen, only its outcome.
   (`run`, `phase`, `reset`, `test` or `snapshot`), `name`, `edge` (`start`
   or `end`), `t_ms`, and for everything inside a phase, that `phase`.
 - `gaps.json`: stretches without data. Per source: `disconnects` (polls
-  failed), `stalls` (no change for over {stall} collection intervals) and
-  `collector_restarts` (the collector's own child restart counter rose). Per
+  failed), `stalls` (no change for over {stall} collection intervals),
+  `collector_restarts` (the collector's own child restart counter rose) and
+  `truncated` (the capture stops short, as a run killed while recording leaves
+  it; everything before the cut is in the files). Per
   reset in `markers.jsonl`: for each source, the last chip reading before the
   reset began, the first after it ended, and the collector's reset and child
   restart counts either side.
@@ -161,35 +164,46 @@ class SourceTrack:
     disconnects: list = field(default_factory=list)
     counter_changes: dict = field(default_factory=dict)
     unparsed: int = 0
+    truncated: bool = False
+
+
+def _lines(raw_path: Path, track: SourceTrack) -> Iterator[str]:
+    """The lines of a raw capture, as far as it reads. A run killed while recording
+    never writes the end of the gzip stream; the recorder's flushes leave
+    everything before the cut readable."""
+    with gzip.open(raw_path, "rt") as f:
+        try:
+            yield from f
+        except (EOFError, zlib.error, gzip.BadGzipFile):
+            track.truncated = True
 
 
 def read_source(name: str, raw_path: Path, track: SourceTrack) -> Iterator[Row]:
     """The rows of one raw capture, in arrival order, filling in ``track``."""
     open_gap = None
-    with gzip.open(raw_path, "rt") as f:
-        for line in f:
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                # The last line of a capture cut off by a killed run.
-                track.unparsed += 1
-                continue
-            kind, recv = rec.get("type"), rec.get("recv_ms", 0.0)
-            if kind == "_disconnected":
-                open_gap = {"start_ms": recv, "reason": rec.get("reason", "")}
-                continue
-            if kind not in ("initial", "new", "update", "removals"):
-                continue
-            track.message_times.append(recv)
-            if kind == "initial" and open_gap is not None:
-                open_gap["end_ms"] = recv
-                open_gap["duration_ms"] = round(recv - open_gap["start_ms"], 1)
-                track.disconnects.append(open_gap)
-                open_gap = None
-            rows = list(_rows_of(name, kind, rec.get("data"), recv, track))
-            if any(r.on_chip and r.kind != "removed" for r in rows):
-                track.chip_message_times.append(recv)
-            yield from rows
+    for line in _lines(raw_path, track):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            # The last line of a capture cut off by a killed run.
+            track.unparsed += 1
+            continue
+        kind, recv = rec.get("type"), rec.get("recv_ms", 0.0)
+        if kind == "_disconnected":
+            open_gap = {"start_ms": recv, "reason": rec.get("reason", "")}
+            continue
+        if kind not in ("initial", "new", "update", "removals"):
+            continue
+        track.message_times.append(recv)
+        if kind == "initial" and open_gap is not None:
+            open_gap["end_ms"] = recv
+            open_gap["duration_ms"] = round(recv - open_gap["start_ms"], 1)
+            track.disconnects.append(open_gap)
+            open_gap = None
+        rows = list(_rows_of(name, kind, rec.get("data"), recv, track))
+        if any(r.on_chip and r.kind != "removed" for r in rows):
+            track.chip_message_times.append(recv)
+        yield from rows
     if open_gap is not None:
         track.disconnects.append(open_gap)
 
@@ -570,6 +584,7 @@ def build(out_dir: Path) -> dict:
                 "stalls": _stalls(t),
                 "collector_restarts": _restarts(t),
                 "unparsed_lines": t.unparsed,
+                "truncated": t.truncated,
             }
             for n, t in tracks.items()
         },
@@ -607,6 +622,7 @@ def build(out_dir: Path) -> dict:
                 "series_at_start": len(t.initial),
                 "series_at_end": len(t.state),
                 "disconnects": len(t.disconnects),
+                "truncated": t.truncated,
             }
             for n, t in tracks.items()
         },

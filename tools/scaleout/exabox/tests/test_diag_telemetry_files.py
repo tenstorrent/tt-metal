@@ -269,6 +269,27 @@ class BuildTest(unittest.TestCase):
         gaps = json.loads((self.root / "gaps.json").read_text())
         self.assertEqual(gaps["sources"]["fast"]["unparsed_lines"], 1)
 
+    def test_a_recording_killed_mid_run_keeps_what_was_flushed(self) -> None:
+        # A killed run leaves the gzip stream as of the recorder's last flush, without its end.
+        raw = self.root / "raw" / "fast.prom.jsonl.gz"
+        with gzip.open(raw, "rt") as f:
+            kept = f.readlines()[:30]
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as f:
+            f.write("".join(kept).encode())
+            f.flush()
+            raw.write_bytes(buf.getvalue())
+        cut = telemetry_files.build(self.root)
+        gaps = json.loads((self.root / "gaps.json").read_text())
+        self.assertTrue(gaps["sources"]["fast"]["truncated"])
+        self.assertEqual((cut["sources"]["fast"]["truncated"], cut["sources"]["deployed"]["truncated"]), (True, False))
+        self.assertLess(cut["changes"], self.manifest["changes"])
+        # Nothing before the cut is lost: the same lines in a whole stream give the same rows.
+        write_raw(raw, [json.loads(line) for line in kept])
+        whole = telemetry_files.build(self.root)
+        self.assertFalse(whole["sources"]["fast"]["truncated"])
+        self.assertEqual(cut["changes"], whole["changes"])
+
     def test_cli_rebuilds_from_the_directory(self) -> None:
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(telemetry_files.main([str(self.root)]), 0)
