@@ -319,8 +319,8 @@ def test_fused_swiglu7(mesh_device):
 @pytest.mark.timeout(600)
 def test_mm_linear(mesh_device):
     """`_mm_linear` at the test size, each multi-modality linear: video rows bit-identical to the video block's matmul,
-    text rows within bf16 of the K-concatenated matmul over the three modalities' masked inputs, rows of no modality
-    zero."""
+    text rows within bf16 of the K-concatenated matmul over the three modalities' masked inputs, rows of no modality in
+    the text blocks zero (elsewhere padding rows take the video block's matmul, as in single-modality layers)."""
     layout = mesh_layout(mesh_device)
     gen = torch.Generator().manual_seed(49)
     layer = tr.RefinerLayer(layout, 0)
@@ -332,7 +332,10 @@ def test_mm_linear(mesh_device):
     video, text = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(masks[m])]) > 0
                    for m in (tr.VIDEO, tr.TEXT))  # fmt: skip
     video, text = video[..., 0], text[..., 0]  # [devices, 1, rows]
-    none = ~(video | text)
+    in_text_blocks = torch.zeros(video.shape[-1], dtype=torch.bool)
+    for a, b in seq.text_rows:
+        in_text_blocks[a:b] = True
+    none = ~(video | text) & in_text_blocks
     for name, lin in linears.items():
         w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
         lin.load_torch_state_dict({"weight": w})

@@ -126,8 +126,8 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
 
 def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int, int]]) -> ttnn.Tensor:
     """lin(x) bf16 for a multi-modality linear: x @ W_video on every row; on the row ranges `text_rows` (the text
-    blocks' local rows: text on the text shard, video on the others) the video rows keep it and the text rows take
-    their text-masked input @ W_text (rows of no modality give zeros)."""
+    blocks' local rows: text on the text shard, video on the others) the video rows keep it, the text rows take
+    their text-masked input @ W_text and rows of no modality give zeros (padding rows elsewhere keep x @ W_video)."""
     w = lin.modality_weight(TEXT)
     y = matmul(x, lin.modality_weight(VIDEO), compute=lin.compute, dtype=ttnn.bfloat16)
     r, n = x.shape[2], w.shape[-1]
