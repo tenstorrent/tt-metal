@@ -72,6 +72,11 @@ SAMPLE = __import__("os").environ.get("DFLASH_SAMPLE", "0") == "1"
 # drafter candidates per row (default 8)
 SAMPLE_LEV = SAMPLE and __import__("os").environ.get("DFLASH_SAMPLE_LEV", "0") == "1"
 SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
+# DFLASH_TREE=1 (with DFLASH_SAMPLE_LEV, the 4-row batch-1 drafter round, DFLASH_B1_V4): a gated 2-candidate tree in
+# the 4 verify rows [last, a, a2, b] when the drafter's top weight at depth 1 is below 0.9 (exact multi-draft
+# speculative sampling; kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY, row_attn_reader.cpp RA_TREE, ba_reader.cpp
+# BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
+TREE = SAMPLE_LEV and __import__("os").environ.get("DFLASH_TREE", "0") == "1"
 LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 LOOK16_HELPERS = [(0, 2), (1, 2), (2, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)]  # (DFLASH_B1_LOOK16, see FusedVerify)
@@ -537,6 +542,8 @@ class FusedVerify:
             )
             self.moe_fused.cut_buf = self.cut_buf
         _l1log(mesh, M, "rot")  # (DFLASH_L1LOG)
+        # (DFLASH_TREE) the 4-row batch-1 verify of drafter rounds (an alias of the 8-row one's positions / tokens)
+        self.tree = TREE and M == 4 and users == 1 and alias is not None and self.cut_buf is None
         self.argmax_gather = ArgmaxGather(
             mesh,
             M,
@@ -546,7 +553,11 @@ class FusedVerify:
             cut=None if self.cut_buf is None else (self.cut_buf, None),
             sample=SAMPLE and M <= 8,
             lev=SAMPLE_LEV and M <= 8,
+            tree=self.tree,
         )
+        if self.tree:
+            self.row_attn.tree = True
+            self.block_attn.spec_tree = True
         self.result = ttnn.from_torch(
             torch.zeros(1, 2 * M, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -635,6 +646,7 @@ class FusedVerify:
                 self.rot, self.cos_table, self.sin_table, self.pos, ptl, k_cache, v_cache, users=self.U
             )
             wait = (QKV_WAIT_SEM, len(self.qkv.assignments))
+            _tq = [("QKV_TREE", "1")] if self.tree else None  # (DFLASH_TREE: row 3's RoPE position from its slot)
             if sliding:  # row attention fused into the QKV program
                 kern, cbs, io = self.row_attn.parts(
                     self.q,
@@ -648,7 +660,14 @@ class FusedVerify:
                     wait=wait,
                 )
                 fuse = (kern, cbs, io, self.row_attn.noc_cores(), QKV_WAIT_SEM, [])
-                self.qkv(pending, attn.weights.wqkv_stream, (self.q, self.q, self.q), rope_kv=rk, fuse=fuse)
+                self.qkv(
+                    pending,
+                    attn.weights.wqkv_stream,
+                    (self.q, self.q, self.q),
+                    rope_kv=rk,
+                    fuse=fuse,
+                    extra_defines=_tq,
+                )
                 sdpa = self.row_attn.out
             else:  # block attention fused into the QKV program (Q in its packed layout)
                 kern, cbs, io = ba.parts(
@@ -662,7 +681,15 @@ class FusedVerify:
                     wait=wait,
                 )
                 fuse = (kern, cbs, io, ba.notify_order(), QKV_WAIT_SEM, ba.semaphores())
-                self.qkv(pending, attn.weights.wqkv_stream, (ba.q, ba.q, ba.q), rope_kv=rk, spec_tt=ba.Tt, fuse=fuse)
+                self.qkv(
+                    pending,
+                    attn.weights.wqkv_stream,
+                    (ba.q, ba.q, ba.q),
+                    rope_kv=rk,
+                    spec_tt=ba.Tt,
+                    fuse=fuse,
+                    extra_defines=_tq,
+                )
                 sdpa = ba.out
             res = pending.residual_out
             pending.x.deallocate(True)
@@ -705,6 +732,53 @@ class FusedVerify:
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
+        if self.tree:
+            self.kv_move()
+
+    def kv_move(self):
+        """(DFLASH_TREE) after the merge: when the tree's second candidate b was accepted, every layer's K / V row of b
+        moves from slot p + 3 to p + 1 (kernels/kv_move.cpp; the merge's record argmax_gather.tree_mv; a no-op
+        otherwise). Layers spread over KV_MOVE_CORES cores (one 32-row tile per (layer, K / V, kv head, head tile))."""
+        mesh = self.model.mesh_device
+        rec = self.argmax_gather.tree_mv
+        n = len(self.layers)
+        ncores = min(n, 8)
+        cores = [ttnn.CoreCoord(x, 7) for x in range(ncores)]
+        k0, v0 = self.kv_cache[0]
+        kv_tile = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[k0.dtype]
+        nkv, block = k0.shape[1], k0.shape[2]
+        pt_full, pt_swa = self.page_table, self.swa_page_table
+        ct = [nkv, block, kv_tile, pt_full.shape[-1] * 4]
+        for t in (rec, k0, pt_full):
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        rt = ttnn.RuntimeArgs()
+        for c, core in enumerate(cores):
+            mine = list(range(c, n, ncores))
+            args = [rec.buffer_address(), pt_full.buffer_address(), pt_swa.buffer_address(), len(mine)]
+            for i in mine:
+                kc, vc = self.kv_cache[i]
+                # (DFLASH_SWR: the sliding layers' ring caches have fewer blocks; tiles are addressed by block id)
+                assert kc.dtype == k0.dtype and tuple(kc.shape)[1:] == tuple(k0.shape)[1:], (i, kc.shape, k0.shape)
+                sliding = bool(self.layers[i].self_attn.config.sliding_window)
+                args += [kc.buffer_address(), vc.buffer_address(), 1 if sliding else 0]
+            rt[core.x][core.y] = args
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "kv_move.cpp"),
+            core_ranges=crs,
+            compile_time_args=ct,
+            runtime_args=rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        cb = ttnn.CBDescriptor(
+            total_size=192 + 8 * kv_tile,
+            core_ranges=crs,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=192 + 8 * kv_tile)
+            ],
+        )
+        io = [rec, pt_full, pt_swa] + [t for kv in self.kv_cache for t in kv]
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
 
     def _capture16(self, L, res):
         """(16 rows) layer L's output rows ([16, 32] row tiles, sharded over the 8 helpers) -> this device's slice of

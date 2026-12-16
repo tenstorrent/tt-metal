@@ -51,7 +51,18 @@ def lev_stash(mesh_device):
 
 class ArgmaxGather:
     def __init__(
-        self, mesh_device, rows, n_lists, vocab_per_device, kind, remap=None, cut=None, sample=False, lev=False, lev_n=8
+        self,
+        mesh_device,
+        rows,
+        n_lists,
+        vocab_per_device,
+        kind,
+        remap=None,
+        cut=None,
+        sample=False,
+        lev=False,
+        lev_n=8,
+        tree=False,
     ):
         self.mesh_device = mesh_device
         self.remap = remap  # kind 0, pruned drafter head: [*, 16] UINT32 virtual id -> token id (DRAM)
@@ -82,6 +93,17 @@ class ArgmaxGather:
             self.slot = rows * self.lev_n * 8
         if lev and kind == 1:
             assert sample, "lev verify merge: with sample"
+        # tree (DFLASH_TREE, kind 1, the 4-row batch-1 verify: kernels/argmax_merge.cpp TREE_VERIFY): the gated
+        # 2-candidate depth-1 verify; tree_mv = [move, src slot, dst slot, ..] (INT32 [16], DRAM) for kernels/kv_move.cpp.
+        # The drafter merge's tree draft (TREE_DRAFT) is per call (__call__ tree_vpos).
+        self.tree = bool(tree)
+        self.tree_mv = None
+        if self.tree:
+            assert kind == 1 and lev and sample and rows == 4, "tree verify: the 4-row LEV verify merge"
+            self.tree_mv = ttnn.from_torch(
+                torch.zeros(1, 16, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )  # fmt: skip
 
         def on_core(words):
             mem = ttnn.MemoryConfig(
@@ -138,7 +160,9 @@ class ArgmaxGather:
 
     SEND_SEM = 1  # merge -> sender (same core)
 
-    def __call__(self, lists, tokens_src, out, accept=None, out_rows=None, out_off=0, lev=None, joint=False):
+    def __call__(
+        self, lists, tokens_src, out, accept=None, out_rows=None, out_off=0, lev=None, joint=False, tree_vpos=None
+    ):
         """lists: the LM head's [1, n_lists * rows * 2] UINT32 lists; tokens_src: kind 0 the drafter's token input
         (element 0 = the block's first token), kind 1 the verify block tokens; out: kind 0 the verify token input
         [1, rows] UINT32, kind 1 a [1, 2 * rows] UINT32 result buffer; accept = (mask id, [verify pos, t_toks, t_pos,
@@ -216,6 +240,14 @@ class ArgmaxGather:
             sample_rt = [t_pos.buffer_address(), self.stash.buffer_address(), params.buffer_address()]
             io += [t_pos, self.stash, params]
             scratch += 64 + nc * 8 + 128 + 128 + 128 + LEV_USER_BYTES + 256  # (+ row_weights' packed words)
+            # (DFLASH_TREE: the 4-row round's drafter merge; tree_vpos = the verify positions)
+            if tree_vpos is not None:
+                assert out_rows is None and not joint and rows >= 4
+                ct += ttnn.TensorAccessorArgs(tree_vpos).get_compile_time_args()
+                defines.append(("TREE_DRAFT", "1"))
+                sample_rt.append(tree_vpos.buffer_address())
+                io.append(tree_vpos)
+                scratch += 1024  # (the verify positions' 64-byte aligned staging after row_weights' words)
         if self.sample:
             assert accept is not None, "sample: device acceptance (the verify positions)"
             nc = self.ring * self.n_lists
@@ -231,6 +263,13 @@ class ArgmaxGather:
                 sample_rt.append(self.stash.buffer_address())
                 io.append(self.stash)
                 scratch += 128 + 2 * LEV_USER_BYTES + 512  # (+ lev_row's q table after the packed words)
+                if self.tree:  # (DFLASH_TREE) the K / V move record after the stash (runtime arg SAMPLE_ARG + 2)
+                    assert accept is not None and len(accept[1]) == 7, "tree verify: one user, device acceptance"
+                    ct += ttnn.TensorAccessorArgs(self.tree_mv).get_compile_time_args()
+                    defines += [("TREE_VERIFY", "1"),
+                                ("TREE_MV_ARG", str(7 + len(acc_addrs) + len(cut_rt) + 2))]  # fmt: skip
+                    sample_rt.append(self.tree_mv.buffer_address())
+                    io.append(self.tree_mv)
         fwd_hops = self.ring // 2
         bwd_hops = self.ring - 1 - fwd_hops
         sem_addr = ttnn.get_global_semaphore_address(self.recv_sem)

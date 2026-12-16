@@ -84,6 +84,86 @@ inline int32_t key_q8(int32_t key) {
 #endif
 #endif
 
+#ifdef TREE_DRAFT
+#ifndef TREE_B_SALT
+#define TREE_B_SALT 0x68e31da4u  // (the second depth-1 candidate's draw)
+#endif
+#endif
+#if defined(TREE_DRAFT) || defined(TREE_VERIFY)
+#define TREE_BIT 0x40000000u     // verify position word flag: row 3 is the tree's second depth-1 candidate
+#define TREE_VPOS_BYTES 32u      // the (8-row) verify position tensor
+#endif
+#ifdef TREE_VERIFY
+constexpr uint32_t TREE_ACC2_SALT = 0x27d4eb2fu;  // (the second candidate's accept test)
+// (DFLASH_TREE) depth-1 recursive rejection over two drafter candidates: a ~ q, b ~ q2 = q without a (both from the
+// stash). p = (tid, tw, keep, total) (row_weights of the target). Accept a iff u1 < p(a) / q(a); else the residual
+// r = max(0, p - q) (as lev_row); accept b iff u2 < r(b) / q2(b); else draw from max(0, r - q2) (over p's kept tokens).
+// oc: 1 a accepted, 2 b accepted, 3 both rejected. Overwrites tw. keep >= 2.
+inline uint32_t tree_rrs2(volatile tt_l1_ptr uint32_t* tid, volatile tt_l1_ptr uint32_t* tw, uint32_t keep,
+                          uint32_t total, volatile tt_l1_ptr uint32_t* qid, volatile tt_l1_ptr uint32_t* qw, uint32_t qk,
+                          uint32_t qtot, uint32_t a, volatile tt_l1_ptr uint32_t* q2id, volatile tt_l1_ptr uint32_t* q2w,
+                          uint32_t q2k, uint32_t q2tot, uint32_t b, uint32_t seed, int32_t pos, tt_l1_ptr uint32_t* QH,
+                          uint32_t& oc) {
+    qh_build(QH, qid, qw, qk);
+    const uint32_t wq = qh_find(QH, a), wp = find_w(tid, tw, keep, a);
+    if (wq == 0 || qtot == 0 || q2tot == 0) {  // (not reached: a and b come from q)
+        oc = 3;
+        return pick(tid, tw, keep, total, draw_u(seed, pos));
+    }
+    const uint32_t u1 = draw_u(seed ^ LEV_ACC_SALT, pos);
+    if ((static_cast<uint64_t>(u1) * wq >> 32) * total < static_cast<uint64_t>(wp) * qtot) {
+        oc = 1;
+        return a;
+    }
+    // r_j = max(p_j qtot - q_j total, 0) >> 22 (< 2^32; a total of <= 32 below 2^37), r(b)
+    uint64_t rtot = 0;
+    uint32_t rb = 0;
+    for (uint32_t j = 0; j < keep; ++j) {
+        const uint64_t x = static_cast<uint64_t>(tw[j]) * qtot;
+        const uint64_t y = static_cast<uint64_t>(qh_find(QH, tid[j])) * total;
+        const uint32_t rj = x > y ? static_cast<uint32_t>((x - y) >> 22) : 0u;
+        tw[j] = rj;
+        rtot += rj;
+        rb = tid[j] == b ? rj : rb;
+    }
+    oc = 3;
+    if (rtot == 0) {
+        return tid[keep - 1];  // (rounding only: as lev_row)
+    }
+    // accept b iff u2 < r(b) / q2(b): (u2 w2b / 2^32) rtot < r_b q2tot (each side < 2^61)
+    const uint32_t w2b = find_w(q2id, q2w, q2k, b);
+    const uint32_t u2 = draw_u(seed ^ TREE_ACC2_SALT, pos);
+    if (w2b > 0 && (static_cast<uint64_t>(u2) * w2b >> 32) * rtot < static_cast<uint64_t>(rb) * q2tot) {
+        oc = 2;
+        return b;
+    }
+    // r'_j = max(r_j q2tot - q2_j rtot, 0) >> 29 (< 2^32)
+    qh_build(QH, q2id, q2w, q2k);
+    uint64_t r2 = 0;
+    for (uint32_t j = 0; j < keep; ++j) {
+        const uint64_t x = static_cast<uint64_t>(tw[j]) * q2tot;
+        const uint64_t y = static_cast<uint64_t>(qh_find(QH, tid[j])) * rtot;
+        const uint32_t rj = x > y ? static_cast<uint32_t>((x - y) >> 29) : 0u;
+        tw[j] = rj;
+        r2 += rj;
+    }
+    const uint32_t uu = draw_u(seed, pos);
+    uint32_t tok = tid[keep - 1];
+    if (r2 > 0) {
+        const uint64_t t = (r2 >> 32) * uu + ((static_cast<uint64_t>(r2 & 0xFFFFFFFFu) * uu) >> 32);
+        uint64_t cum = 0;
+        for (uint32_t j = 0; j < keep; ++j) {
+            cum += tw[j];
+            if (cum > t && tw[j] > 0) {
+                tok = tid[j];
+                break;
+            }
+        }
+    }
+    return tok;
+}
+#endif
+
 void kernel_main() {
     constexpr uint32_t rows = get_compile_time_arg_val(0);
     constexpr uint32_t n_lists = get_compile_time_arg_val(1);
@@ -120,6 +200,12 @@ void kernel_main() {
         best_key[r] = INT32_MIN;
         best_id[r] = 0xFFFFFFFFu;
     }
+#ifdef TREE_VERIFY
+    // (DFLASH_TREE) tr_bit: row 3's verify position carries TREE_BIT; tr_on: the stash's tree draft is valid;
+    // tr_oc: 1 a accepted, 2 b accepted, 3 both rejected
+    bool tr_bit = false, tr_on = false, tr_a2 = false;
+    uint32_t tr_oc = 0;
+#endif
     auto take = [&](uint32_t r, int32_t key, uint32_t id) {
         if (key > best_key[r] || (key == best_key[r] && id < best_id[r])) {
             best_key[r] = key;
@@ -273,6 +359,13 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
         volatile tt_l1_ptr int32_t* vpos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(vpb);
+#ifdef TREE_VERIFY
+        static_assert(rows == 4, "tree verify: the 4-row batch-1 verify");
+        tr_bit = (static_cast<uint32_t>(vpos[3]) & TREE_BIT) != 0;
+        if (tr_bit) {
+            vpos[3] = vpos[0] + 1;  // (row 3 is at position p + 1: its draw key)
+        }
+#endif
         volatile tt_l1_ptr uint32_t* prm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG));
 #if defined(ACCEPT_USERS) && ACCEPT_USERS == 2
         constexpr uint32_t NU = 2;
@@ -313,6 +406,9 @@ void kernel_main() {
         for (uint32_t u = 0; u < NU; ++u) {
             noc_async_write(stb + u * LEV_USER_BYTES, s_st.get_noc_addr(0) + u * LEV_USER_BYTES, 16);
         }
+#ifdef TREE_VERIFY
+        tr_on = tr_bit && lev_ok[0] && reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb)[2] == 1;
+#endif
 #endif
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
@@ -326,6 +422,43 @@ void kernel_main() {
             const uint32_t pu = 4 * (r / (rows / 2));
 #else
             constexpr uint32_t pu = 0;
+#endif
+#ifdef TREE_VERIFY
+            if (tr_on) {
+                // rows [t0, a, a2, b]: row 0 tries a then b; row 1 (a accepted) Leviathan on a2 (below); row 2 the
+                // bonus after a2; row 3 the bonus after b
+                if (r == 0) {
+                    uint32_t total = 0;
+                    const uint32_t keep = RW_(cand, NC, n_lists, prm[pu + 1], prm[pu + 2], prm[pu + 3], tkey, tid, tw, total, pk);
+                    volatile tt_l1_ptr uint32_t* q1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb + LEV_HDR);
+                    volatile tt_l1_ptr uint32_t* q3 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb + LEV_HDR + 2 * LEV_REC);
+                    if (keep <= 1) {
+                        best_id[0] = keep == 1 ? tid[0] : 0xFFFFFFFFu;
+                        tr_oc = 3;
+                    } else {
+                        best_id[0] = tree_rrs2(tid, tw, keep, total, q1 + 4, q1 + 36, q1[0], q1[1], q1[2], q3 + 4, q3 + 36,
+                                               q3[0], q3[1], q3[2], prm[pu], vpos[0], qh, tr_oc);
+                    }
+                    continue;
+                }
+                if (r == 1 && tr_oc != 1) {
+                    best_id[1] = 0xFFFFFFFFu;  // (unused row: the same value on every device)
+                    continue;
+                }
+                if (r >= 2) {
+                    if (r == 2) {
+                        tr_a2 = tr_oc == 1 && best_id[1] == blk_[2];
+                    }
+                    best_id[r] = 0xFFFFFFFFu;
+                    if ((r == 2 && tr_a2) || (r == 3 && tr_oc == 2)) {
+                        uint32_t total = 0;
+                        const uint32_t keep = RW_(cand, NC, n_lists, prm[pu + 1], prm[pu + 2], prm[pu + 3], tkey, tid, tw, total, pk);
+                        best_id[r] = keep <= 1 ? (keep == 1 ? tid[0] : 0xFFFFFFFFu)
+                                               : pick(tid, tw, keep, total, draw_u(prm[pu], vpos[r]));
+                    }
+                    continue;
+                }
+            }
 #endif
 #ifdef LEV_VERIFY
             const uint32_t uu_ = r / RU, i_ = r % RU;
@@ -417,9 +550,58 @@ void kernel_main() {
             rr[3] = 0;
             best_id[r0 + r] = d;
         }
+        hdr[2] = 0;
+#ifdef TREE_DRAFT
+        // (DFLASH_TREE, the 4-row batch-1 round only) gated 2-candidate tree: when q1's top weight is below 0.9 of
+        // its kept total (a drafter-only signal: the choice keeps the output distribution exact) and the block's
+        // rows p+1 .. p+3 share one 32-position chunk ((p + 3) % 32 >= 2: masks and the K / V move stay in one tile),
+        // draft row 3 becomes b ~ q1 without a (record 2 = q1 with a's weight zeroed), the stash header's word 2 is 1
+        // and the verify position of row 3 gets TREE_BIT (row 3: K / V slot p + 3, RoPE / window position p + 1, its
+        // attention skips slots p + 1, p + 2; argmax_merge LEV_VERIFY TREE_VERIFY does the 2-candidate rejection).
+        static_assert(OR_ >= 4 && NU_ == 1, "tree draft: one user, >= 4 drafter rows");
+        {
+            volatile tt_l1_ptr uint32_t* q1r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec + LEV_HDR);
+            volatile tt_l1_ptr uint32_t* q3r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec + LEV_HDR + 2 * LEV_REC);
+            const uint32_t k1 = q1r[0], t1 = q1r[1];
+            const int32_t p_ = dpos[0];
+            const bool tree = k1 >= 2 && t1 > 0 && static_cast<uint64_t>(10) * q1r[36] < static_cast<uint64_t>(9) * t1 &&
+                              ((p_ + 3) & 31) >= 2;
+            if (tree) {
+                const uint32_t a_ = q1r[2];
+                uint32_t t3 = 0;
+                for (uint32_t j = 0; j < k1; ++j) {
+                    q3r[4 + j] = q1r[4 + j];
+                    const uint32_t w = q1r[4 + j] == a_ ? 0u : q1r[36 + j];
+                    q3r[36 + j] = w;
+                    t3 += w;
+                }
+                uint32_t b_ = 0xFFFFFFFFu;
+                if (t3 > 0) {
+                    b_ = pick(q3r + 4, q3r + 36, k1, t3, draw_u(seed ^ TREE_B_SALT, dpos[1]));
+                }
+                if (b_ != 0xFFFFFFFFu && b_ != a_) {
+                    q3r[0] = k1;
+                    q3r[1] = t3;
+                    q3r[2] = b_;
+                    q3r[3] = 0;
+                    best_id[r0 + 3] = b_;
+                    hdr[2] = 1;
+                    // the verify positions (64-byte aligned staging): row 3's entry gets TREE_BIT
+                    constexpr auto vq_args = TensorAccessorArgs<st_args.next_compile_time_args_offset()>();
+                    const auto s_vq = TensorAccessor(vq_args, get_arg_val<uint32_t>(LEV_ARG + 3), TREE_VPOS_BYTES);
+                    const uint32_t vb = (rec + LEV_USER_BYTES + 64 * 8 + 63) & ~63u;  // (after row_weights' P)
+                    noc_async_read(s_vq.get_noc_addr(0), vb, TREE_VPOS_BYTES);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    volatile tt_l1_ptr int32_t* vq = reinterpret_cast<volatile tt_l1_ptr int32_t*>(vb);
+                    vq[3] = (p_ + 3) | static_cast<int32_t>(TREE_BIT);
+                    noc_async_write(vb, s_vq.get_noc_addr(0), TREE_VPOS_BYTES);
+                }
+            }
+        }
+#endif
         hdr[0] = static_cast<uint32_t>(dpos[0]);
         hdr[1] = OR_ - 1;
-        hdr[2] = 0;
         hdr[3] = 0;
         noc_async_write(rec, s_st.get_noc_addr(0) + user * LEV_USER_BYTES, LEV_HDR + (OR_ - 1) * LEV_REC);
         }
@@ -483,6 +665,25 @@ void kernel_main() {
             o[r] = blk[r];
             o[rows + r] = best_id[r];
         }
+#ifdef TREE_VERIFY
+        // (DFLASH_TREE) the tree's outcome as a chain (block tokens that the walk below and the host's accepted()
+        // read): a path [t0, a, a2, -]; b accepted [t0, b, -, -] with targets [b, bonus after b]; both rejected
+        // [t0, -, -, -]. A tree position word without a valid tree stash: rows 0 .. 2 are a chain, row 3 is cut.
+        if (tr_on) {
+            o[3] = 0xFFFFFFFFu;
+            if (tr_oc == 2) {
+                o[1] = best_id[0];
+                o[2] = 0xFFFFFFFFu;
+                best_id[1] = best_id[3];
+                o[rows + 1] = best_id[3];
+            } else if (tr_oc == 3) {
+                o[1] = 0xFFFFFFFFu;
+                o[2] = 0xFFFFFFFFu;
+            }
+        } else if (tr_bit) {
+            o[3] = 0xFFFFFFFFu;
+        }
+#endif
 #ifdef CUT_K1
         {
             // the drafter's cut: rows >= c ran on row 0's experts; acceptance (device and host) stops at c - 1 drafts
@@ -634,6 +835,31 @@ void kernel_main() {
             cp[i] = i <= k ? start + static_cast<int32_t>(i) : -1;
             cr[i] = i <= k ? start + static_cast<int32_t>(i) : 0;
         }
+#ifdef TREE_VERIFY
+        // b accepted: the drafter context of position p + 1 is verify row 3's (row 1 is a's); the target K / V row
+        // of b moves from slot p + 3 to p + 1 (kernels/kv_move.cpp, the next program)
+        if (tr_on && tr_oc == 2) {
+            cp[1] = -1;
+            cr[1] = 0;
+            cp[3] = start + 1;
+            cr[3] = start + 1;
+        }
+        {
+            // (after the stash's accessor, which follows the 7 ACCEPT tensors' in LEV_VERIFY)
+            constexpr auto st2_ = TensorAccessorArgs<cr_args.next_compile_time_args_offset()>();
+            constexpr auto mv_args = TensorAccessorArgs<st2_.next_compile_time_args_offset()>();
+            const auto s_mv = TensorAccessor(mv_args, get_arg_val<uint32_t>(TREE_MV_ARG), 64);
+            volatile tt_l1_ptr int32_t* mv = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a + 896);
+            const bool move = tr_on && tr_oc == 2;
+            mv[0] = move ? 1 : 0;
+            mv[1] = start + 3;
+            mv[2] = start + 1;
+            for (uint32_t i = 3; i < 16; ++i) {
+                mv[i] = 0;
+            }
+            noc_async_write(a + 896, s_mv.get_noc_addr(0), 64);
+        }
+#endif
         noc_async_write(a, s_vp.get_noc_addr(0), D * 4);
         noc_async_write(a + 128, s_tk.get_noc_addr(0), ROWS_D * 4);
         noc_async_write(a + 256, s_tp.get_noc_addr(0), ROWS_D * 4);

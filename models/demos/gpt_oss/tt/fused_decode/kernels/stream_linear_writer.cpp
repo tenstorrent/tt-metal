@@ -279,6 +279,19 @@ void kernel_main() {
     for (uint32_t i = 0; i < rows; ++i) {
         row_pos[i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_l1)[i];
     }
+#ifdef QKV_TREE
+    // (DFLASH_TREE, the 4-row batch-1 verify) a position word with bit 30: the row's K / V slot is the word's low bits
+    // (p + 3), its RoPE position two less (p + 1: the tree's second depth-1 candidate, argmax_merge.cpp TREE_DRAFT)
+    uint32_t rope_pos[rows];
+    for (uint32_t i = 0; i < rows; ++i) {
+        const bool tb_ = (row_pos[i] & 0x40000000u) != 0;
+        row_pos[i] &= 0x3FFFFFFFu;
+        rope_pos[i] = tb_ ? row_pos[i] - 2 : row_pos[i];
+    }
+#define QKV_ROPE_POS rope_pos
+#else
+#define QKV_ROPE_POS row_pos
+#endif
     uint32_t bi[2 * kvu];
     for (uint32_t u = 0; u < kvu; ++u) {
         bi[2 * u] = row_pos[u * rpu] / block_size;
@@ -300,8 +313,8 @@ void kernel_main() {
 #endif
     }
     for (uint32_t i = 0; i < rows; ++i) {
-        noc_async_read(s_ctab.get_noc_addr(row_pos[i]), kv_l1 + off_cs + i * rope_row, rope_row);
-        noc_async_read(s_stab.get_noc_addr(row_pos[i]), kv_l1 + off_cs + (rows + i) * rope_row, rope_row);
+        noc_async_read(s_ctab.get_noc_addr(QKV_ROPE_POS[i]), kv_l1 + off_cs + i * rope_row, rope_row);
+        noc_async_read(s_stab.get_noc_addr(QKV_ROPE_POS[i]), kv_l1 + off_cs + (rows + i) * rope_row, rope_row);
     }
     noc_async_read_barrier();
     invalidate_l1_cache();

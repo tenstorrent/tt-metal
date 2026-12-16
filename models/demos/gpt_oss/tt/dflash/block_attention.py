@@ -122,6 +122,9 @@ class BlockAttention:
         # DFLASH_B1ATT=1): dict(G=, cap=): the pipelined fixed-reference loop (BA_LMM + BA_FIXM + BA_PIPE + the ba3
         # overflow guard) with G chunks per group and cap groups in flight, whatever the global BA_* settings
         self.b1att = None
+        # (DFLASH_TREE, set by dflash/verify.py on the 4-row batch-1 verify) row 3's position word may carry bit 30
+        # (kernels/ba_reader.cpp BA_SPEC_TREE)
+        self.spec_tree = False
         self.core_list = list(cores)
         self.grid = mesh_device.compute_with_storage_grid_size()
         assert len(self.core_list) < 0xFF
@@ -427,6 +430,8 @@ class BlockAttention:
             defines.append(("BA_PHASES", "1"))
         if os.environ.get("BA_SKIP_KV"):  # (diagnosis only: 1 = skip the V reads, 2 = skip K and V; wrong outputs)
             defines += [("BA_SKIP_KV", os.environ["BA_SKIP_KV"])]
+        if self.spec_tree:
+            defines.append(("BA_SPEC_TREE", "1"))
         defines += [("BA_TQ", str(self.Tt)), ("BA_GX", str(gx)), ("BA_NKV", str(self.nkv))]
         if self.tq2:
             defines.append(("BA_TQC", "2"))  # (readers / writers: both Q tiles on each core, no leader / partner)

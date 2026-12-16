@@ -2976,7 +2976,11 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     v4s_.discard(seq)
                     anchor, pos = pending["rows"][u]
                     assert res[0] == anchor, f"batch-1 4-row round anchor {res[0]} != {anchor} (row {u})"
-                    out[u] = RetainedProposal(anchor, pos, res[1:4], res[4:8])
+                    # (DFLASH_TREE: the merged tree output marks unused rows INV; as the two-user rounds, valid ids that
+                    # cannot match there: acceptance stops at the first)
+                    p4_ = [0 if x == 0xFFFFFFFF else x for x in res[4:8]]  # (unused rows: past the accepted count)
+                    d4_ = [(p4_[i] + 1) % 200000 if res[1 + i] == 0xFFFFFFFF else res[1 + i] for i in range(3)]
+                    out[u] = RetainedProposal(anchor, pos, d4_, p4_)
                     a = out[u].accepted() + 1
                     self._lstat.setdefault("h4", [0] * 5)[min(a, 4)] += 1
                     self._lstat["dr"] += 1

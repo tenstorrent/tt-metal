@@ -322,6 +322,13 @@ class DFlashRunner:
         self.fused.context()
         if self.verify4 is not None:
             self.look4_pass()
+            if getattr(self.verify4, "tree", False):  # (DFLASH_TREE: the 4-row round's tree drafter merge)
+                self.fused.tree_vpos = self.verify.pos
+                try:
+                    self.fused.forward()
+                    self.look4_pass()
+                finally:
+                    self.fused.tree_vpos = None
         if self.verify2 is not None:
             self.look2_pass()
         if self.verify16 is not None:
@@ -413,7 +420,12 @@ class DFlashRunner:
             ttnn.end_trace_capture(mesh, tid4, cq_id=0)
             self.look4_trace = tid4
             tid5 = ttnn.begin_trace_capture(mesh, cq_id=0)  # the 4-row drafter round: draft + 4-row verify + context
-            self.fused.forward()
+            if getattr(self.verify4, "tree", False):  # (DFLASH_TREE: the tree drafter merge in this round only)
+                self.fused.tree_vpos = self.verify.pos
+            try:
+                self.fused.forward()
+            finally:
+                self.fused.tree_vpos = None
             self.look4_pass()
             ttnn.end_trace_capture(mesh, tid5, cq_id=0)
             self.round4_trace = tid5

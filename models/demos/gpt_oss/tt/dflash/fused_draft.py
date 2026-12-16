@@ -207,6 +207,9 @@ class FusedDraft:
             lev=self.lev,
             lev_n=SAMPLE_LEV_N,
         )
+        # (DFLASH_TREE) set by dflash/runner.py around the 4-row round's drafter pass: the verify positions, which the
+        # tree draft marks (kernels/argmax_merge.cpp TREE_DRAFT); None: the plain drafter merge
+        self.tree_vpos = None
 
         def dram(t, dt=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=ttnn.DRAM_MEMORY_CONFIG):
             return ttnn.from_torch(t, dtype=dt, layout=layout, device=mesh, memory_config=mc, mesh_mapper=rep)
@@ -631,6 +634,8 @@ class FusedDraft:
         lev = None
         if self.lev:  # (DFLASH_SAMPLE_LEV: the checking verify's sampling parameters, the drafter row positions)
             lev = (lev_params if lev_params is not None else v.argmax_gather.params, d.t_pos)
+        plain = lev is not None and tokens_out is None and out_rows is None and not joint
+        tree_vpos = self.tree_vpos if plain else None  # (DFLASH_TREE: the plain batch-1 drafter merge only)
         self.gather(
             self.lists,
             d.t_toks,
@@ -639,4 +644,5 @@ class FusedDraft:
             out_off=out_off,
             lev=lev,
             joint=joint,
+            tree_vpos=tree_vpos,
         )

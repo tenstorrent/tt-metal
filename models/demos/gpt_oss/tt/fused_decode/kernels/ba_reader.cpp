@@ -152,6 +152,15 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
 #endif
+#ifdef BA_SPEC_TREE
+    // (DFLASH_TREE, the 4-row batch-1 verify) row 3's position word with bit 30: its K / V slot is the low bits; its
+    // mask also drops slots - 2, - 1 (the other branch's rows; one 32-position chunk with the slot, see below)
+    static_assert(M == 4, "tree: the 4-row verify");
+    const bool tree_ = (static_cast<uint32_t>(pos[3]) & 0x40000000u) != 0;
+    if (tree_) {
+        pos[3] = static_cast<int32_t>(static_cast<uint32_t>(pos[3]) & 0x3FFFFFFFu);
+    }
+#endif
 #ifdef BA_TT_USERS
 #if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
     pos += 8 * (t / 2);  // this core's user's positions (BA_TT_USER_ROWS = 8)
@@ -340,6 +349,23 @@ void kernel_main() {
         mask(1 + NMT, keep1);
     }
     noc_async_read_barrier();  // the zero fill / sink / masks
+#ifdef BA_SPEC_TREE
+    if (tree_) {
+        // row group 3 (block row 3) of the mask of chunk S / 32 (a block chunk: S <= pos[0] + 3): columns of slots
+        // S - 2, S - 1 to -1e30 (8 query-head rows x 2 columns, BF16)
+        static_assert(TQC == 1, "tree: one packed Q tile per core");
+        const uint32_t S = static_cast<uint32_t>(pos[3]), c = S / 32;
+        if (c >= sl.c_lo && c < sl.c_hi && c >= sl.c_block && c < sl.c_block + 2) {
+            const uint32_t mt = aux + (1 + (c - sl.c_block)) * tile;
+            for (uint32_t x = (S - 2) & 31; x <= ((S - 1) & 31); ++x) {
+                const uint32_t base = mt + rows8(3, x / 16) + (x % 16) * 2;
+                for (uint32_t k = 0; k < 8; ++k) {
+                    *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + k * 32) = 0xF14Au;
+                }
+            }
+        }
+    }
+#endif
     // scaler: 1.0 in row 0 of each face (BF16)
     volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(aux);
     for (uint32_t f = 0; f < 4; ++f) {
