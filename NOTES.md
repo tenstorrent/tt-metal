@@ -1,6 +1,6 @@
 # Task 1949: voice encoder's time split on the served one-pass voice form
 
-State at 01:56 PST 2026-12-16 (run 7830, 3rd compaction; no code change, no landing; branch holds notes and kit only).
+State at 02:09 PST 2026-12-16 (run 7830, 5th compaction; no code change, no landing; branch holds notes and kit only).
 
 ## Results so far (blx04 jobs 000 = time1 and 007 = short1; sound trace on in every arm, serving's ladder)
 Tables: `/home/smarton/fasth3/data/t1949/rows-time1/time.md`, `rows-short1/time.md`. Loads: plain 32.9 s, voice split
@@ -23,22 +23,47 @@ v18-s44 0.511; to the wrong voice 0.019-0.077; plain twins 0.062-0.112; clip sha
 The 0.30 line holds on 2 of 3 split-on clips; split on and off are the same bytes.
 Posted: FIRST note, two model-free ROWS notes, my ROWS note of about 01:50 PST (rows a/b/c of the 01:28 addendum),
 `update:` ack of order 6516, obligation progress o966 and o973 at about 01:50 PST.
-NOT done: answers to the coordinator's 01:52 PST reconcile lines (below), the repeat job, note to sulphur,
-obligation receipts, hand-off.
+Reconcile lines 1-4 of 01:52 PST: answered and posted (text: `tt-project/t1949/rows-reconcile-note.txt`).
 
-## Coordinator 01:52 PST: four lines to answer in NOTES and one more ROWS note (logs of jobs 000 and 007 first)
-1. ab-check split on against off: mine on slower by 0.23 s, task 1942 (jobs 962, 970) on faster by 0.49 / 0.62 s.
-   Per-clip seconds, on minus off per stage, which holds. If the logs cannot tell: one job (both arms + plain) to
-   yyz2-c21u08 with BROKER_BOX_QUIET=1, a warm-up job first, at most 600 s each.
-2. What 'set-up' holds and what differs voice against plain; beside task 1942's 'a new voice on one pass: 0.86 s
-   encode, 18.75 s against 17.55 s'; the cut that removes it and what it needs.
-3. reconcile: split off minus plain (+1.00 s) by stage; short job: which stage holds the 0.17 s beside the forwards.
-4. gap: 0.5 s line; each open cut with seconds a clip; the gap left.
-Order 6516: jobs go to yyz2-c21u08 first (send.sh, quiet, warm-up job first), blx04 only while c21u08's broker has
-a job running or waiting. Nothing written on yyz2-c21u08 yet. Design of the c21u08 kit: `tt-project/t1949/c21/`
-(job1949c.sh from `tt-project/t1946/c21/job1946c.sh`, stage and chain likewise; Q=/mnt/raid/smarton/fasth3-c21u08/t1949,
-1946's staging read only, own env file without the AUDIO_T_SHARD line, inputs `$T/t1946/in/scene-vd` + voiceB-ref.wav,
-kernel cache `$T/t1946/cache/jit-91b739f8f40b` never by two jobs at once, warm-up job then the QUIET job).
+## Coordinator 01:57 PST (newest, acked): what is left for the hand-off (o966)
+(a) The repeat on yyz2-c21u08: BROKER_BOX_QUIET=1, 6 timed clips an arm, plain + both voice arms in one job or a job
+    pair, a warm-up job first, each job at most 600 s (never 1200), only through tt-buddy's broker (send.sh). Rows
+    told as likely by 03:15 PST, at the latest 05:27 PST; a new-time note before 03:15 PST if later.
+(b) The stall (2.4 s before the first forward of split-on s44), from logs only, no extra job. READ: not found.
+    Host fields of the rows: split-on s42 load1 25.9 -> 29.7, AICLK after [1225,1343]; s43 29.7 -> 31.7, 1350 before
+    and after; s44 (stalled) 32.1 -> 33.5, after [1218,1337]; split-off s42 24.6 -> 24.9 (after [1300,1350]), s43
+    24.9 -> 25.5, s44 25.5 -> 27.3 (after [1218,1337]); memory available 421-428 GB. The chip clock at 1218-1337
+    after a clip is also there after clips with no stall (split-off s44, split-on s42): it is the clock coming down
+    at the row read. `ttp machines activity blx04`: eight sulphur jobs ended rc 137 at 01:33-01:36 PST, one rc 3 at
+    01:35, new drivers at 01:34, 01:37, 01:39 PST; ltx-host's broker job 006 was sent 01:34:33 PST and waited behind
+    mine (chips not shared). The pipeline log has no line between 'packed sequence 78574 -> bucket 79872' at
+    01:34:18.36 PST and the first forward; program cache misses 0; the voice encode (0.36 s) had ended before it.
+    So: host-side set-up after the voice encode, not in what the split changes, while host load rose and serving
+    restarted. A served clip could see such a stall with split on or off on a disturbed host; about 38 steady voice
+    clips of jobs 962 and 970 show none. The c21u08 repeat (12 split-on clips) shows whether it follows split on.
+(c) If split on holds under 0.5 s on the repeat with bytes identical: what default-on for voice jobs takes. Facts:
+    key `MINIMAX_H3_AUDIO_T_SHARD` (load-time); tree default on since ltx-rt 6e3ab229be9b (Blackhole 4x8 preset,
+    Flash off); serving pins 0 at sulphur `ltx_server/config.py:2464`; serving's H3 tree 54bc1bd94258 is NOT a
+    descendant of 6e3ab229be9b (`git merge-base --is-ancestor` rc 1; check its preset with `git show
+    54bc1bd94258:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py | grep -n audio_t_shard`), so on serving's
+    side the change is the pin 0 -> 1 (or its removal on a tree at or past 6e3ab229be9b); CPU tests
+    `test_pipeline_minimax_h3.py::test_resolve_audio_t_shard`, `::test_requested_audio_t_factor_precedence`.
+    Against: load-time key (one loaded model cannot be on for one-pass cells and off for split cells; split cells
+    wait for task 1947), the one stalled clip, voice-follow 0.164 on 1 of 3 clips (same bytes on and off), split-on
+    warm cost at load (33.2 s against 45.4 s load measured: no extra).
+(d) Reconcile and gap lines stay as written.
+
+## c21u08 kit (design; state below under Next step)
+`tt-project/t1949/c21/job1949c.sh <label> <run|warm|check> <procs joined by +> [<plan letters joined by +>]`,
+`stage1949c.sh`, `chain1949c.sh` (from `tt-project/t1946/c21/`). Q=/mnt/raid/smarton/fasth3-c21u08/t1949 (mine),
+S=.../t1946 read only (inputs `$S/in/scene-vd`, `$S/in/voiceB-ref.wav`, env `$S/env/c21.env` minus its AUDIO_T_SHARD
+line, kernel cache `$S/cache/jit-91b739f8f40b` shared and written to: never two jobs at once), tree
+`tree-c43101b15110`, build `build-91b739f8f40b`, models `models-t1946/minimax-h3`, DiT cache `cache/dit`.
+Processes: plain (p1, shard 0, no b), voice8 (v18, shard 1), voice (v1, shard 0). Prompt `prompt-long.txt`, rung
+79872. Run mode: a process starts with >= 150 s left, deadline = now + left / processes left. Warm mode: plan `w`,
+a process starts only with >= 330 s left, marker `$Q/warm-<proc>.ok`. Jobs: warm (not quiet, up to 3 sends), then
+QUIET job A = plain + voice8, job B = voice + voice8, plan `w+w+a+a+a+a+a+a+b`. Driver: SEED0 b -> 52, r -> 56.
+c21u08 at 02:05 PST: /mnt/raid 170 G free, load1 24.0, FastH3 task 1951's job 236 running, queue empty.
 
 ## Order 6511 (01:22 PST): do not serialize on blx04
 Send a job to whichever of blx04 and yyz2-c21u08 starts it sooner. Task 1946 stages ErosMax weights and tree
@@ -114,8 +139,8 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
   211-288, test_audio_minimax_h3.py:905) still need their exact ids.
 
 ## Next step
-1. Answer the four lines above from `out/time1-j000/*/run-*.log`, `rows.jsonl` and time1949.py's stage bounds; post
-   one ROWS note; write them here.
-2. The repeat (p1 + v18, 5-6 timed clips, one repeated-voice clip): yyz2-c21u08 first, blx04 only while that broker
-   is busy. Then ROWS note with box, load1, AICLK and the QUIET row.
-3. Note to sulphur; `ttp obligation receipt o966` and `o973`; hand-off (`no_push`).
+1. Write the c21 kit, `bash -n`, `ttp killscan`, stage (df >= 150 G first), ledger entry for yyz2-c21u08, check mode,
+   launch `ttp detach t1949-c21 --idle-ok "waits on the yyz2-c21u08 broker" --step none -- bash chain1949c.sh ...`.
+2. FIRST-style note with box, jobs and when rows are due; the stall read (b) and (c) in a note.
+3. After the jobs: tables (time1949.py), QUIET rows, ROWS note (box, load1, chip clock), byte identity, speaker
+   measure, note to sulphur, `ttp obligation receipt o966` and `o973`, hand-off (`no_push`).
