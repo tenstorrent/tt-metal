@@ -5,13 +5,65 @@
 #pragma once
 
 #include <compare>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
 
+#include <gtest/gtest.h>
+#include <internal/fabric/inter_domain.hpp>
+
 #include "domain_protocol.hpp"
 
 namespace tt::tt_fabric::inter_domain_test {
+
+// A fatal assertion on one rank must release peers blocked in MPI or on a stalled workload.
+class InterDomainTest : public ::testing::Test {
+    class AbortOnFatalFailure : public ::testing::EmptyTestEventListener {
+    public:
+        void OnTestPartResult(const ::testing::TestPartResult& result) override {
+            if (result.fatally_failed()) {
+                std::fflush(nullptr);
+                std::abort();
+            }
+        }
+    };
+
+    inline static ::testing::TestEventListener* abort_listener_ = nullptr;
+
+protected:
+    static void SetUpTestSuite() {
+        if (DistributedContext::get_world_context()->subcontext_count() >= 2) {
+            abort_listener_ = new AbortOnFatalFailure();
+            ::testing::UnitTest::GetInstance()->listeners().Append(abort_listener_);
+        }
+    }
+
+    static void TearDownTestSuite() {
+        if (abort_listener_ != nullptr) {
+            delete ::testing::UnitTest::GetInstance()->listeners().Release(abort_listener_);
+            abort_listener_ = nullptr;
+        }
+    }
+};
+
+struct PortInfo {
+    uint64_t asic = 0;
+    uint64_t peer_asic = 0;
+    uint32_t chan = 0;
+    uint32_t peer_chan = 0;
+    internal::InterDomainMetadata md{};
+    uint32_t mesh = 0, chip = 0, plane = 0;
+    uint32_t action = 0;  // its link's direction bit
+};
+struct RxInfo {
+    uint64_t asic = 0;
+    uint32_t x = 0, y = 0, addr = 0;
+    uint32_t mesh = 0, chip = 0, reserved = 0;
+};
+static_assert(sizeof(PortInfo) == 80 && std::has_unique_object_representations_v<PortInfo>);
+static_assert(sizeof(RxInfo) == 32 && std::has_unique_object_representations_v<RxInfo>);
 
 struct SentRecord {
     uint64_t from = 0, via = 0, to = 0;
