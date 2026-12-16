@@ -36,6 +36,12 @@ No device job, no tree change, no push. CPU measures on yyz2-c31u02 only.
   last not offset, seeds 43, 46, 44, prompts short / long / short + 2 sound sentences / long without them, 12 clips,
   about 5 min by estimate, blx04 through its broker; measure with whose1959.py on yyz2-c31u02.
 
+- Prompts for the settling job, written here: prompt-short.txt (364 bytes, sha 10dea3052e2cefd3 = 1p-af's prompt),
+  prompt-short-sound.txt (639 bytes, short + the two sound sentences), prompt-long-nosound.txt (2500 bytes, long
+  without them); the long prompt is tt-project/t1956/prompt-long.txt.
+- Clean-up done about 05:06 PST: /mnt/raid/smarton/fasth3-t1735/t1959 on yyz2-c31u02 removed (24 files, all mine,
+  no links, not a mount point, no process on it), ledger 10990 closed. Copies stay on the project host in
+  /home/smarton/fasth3/data/t1959 (ledger 10991, ends 12-23).
+
 ## Next
-1. Remove /mnt/raid/smarton/fasth3-t1735/t1959 on yyz2-c31u02 (removal rule), close ledger 10990.
-2. ttp obligation receipt o954, result.json in tt-project/state/runs/7867/.
+Nothing left in this task. The settling device job is a follow-up for the coordinator (message id 5468).
