@@ -125,7 +125,7 @@ The code positions decide the outcome. The fingerprint only separates `review` f
 
 # Merge gate
 
-The merge gate is part of `merge-gate.yaml`. It measures Blackhole only; Wormhole runs in the [PR gate](#pr-gate). It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Blackhole LLK code, shared LLK code, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only and Wormhole-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
+The merge gate is part of `merge-gate.yaml`. It measures Blackhole only; to measure Wormhole, use the [PR gate](#pr-gate) with the `llk-wormhole-perf-gate` label. It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Blackhole LLK code, shared LLK code, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only and Wormhole-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
 
 ## Merge baseline
 The merge gate measures the queue head and uploads it as `merge_baseline`. The entry behind it in the queue has that commit as its base, so it finds a baseline measured on exactly the code it merges onto.
@@ -152,7 +152,7 @@ The gate job fails when a measuring leg did not complete, when there is no basel
 
 # PR gate
 
-Add the `llk-perf-gate` label to a PR to run it. It runs again on every push while the label is on. PRs from forks do not run it.
+Add the `llk-perf-gate` label to a PR to run it on Blackhole, and the `llk-wormhole-perf-gate` label to run it on Wormhole. With both labels it runs on both. It runs again on every push while a label is on. PRs from forks do not run it.
 
 The PR gate measures the PR head and its branch point (`git merge-base` with the base branch) in the same workflow run, on the same runner pool, with the full `llk_perf_tests.yaml` suite in non-SoL mode and `L1_TO_L1` only. The branch point is the baseline, so the comparison shows only what the PR changed, and is not affected by what landed on main after it.
 

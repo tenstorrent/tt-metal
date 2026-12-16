@@ -2,7 +2,7 @@
 # llk-perf-impl sets SPEED_OF_LIGHT and LLK_PERF_RUN_TYPES from its inputs; this
 # list only decides the legs. The merge gate measures the queue head and uploads
 # it as the merge baseline, so the baseline and the gate always share these legs.
-# Blackhole only: Wormhole runs in the PR gate (llk-perf-gate label).
+# Blackhole only: Wormhole runs in the PR gate (llk-wormhole-perf-gate label).
 # 15 min is the gate ceiling per leg. Blackhole runs in 4, so stage 2 has time
 # after stage 1 in the same leg.
 
