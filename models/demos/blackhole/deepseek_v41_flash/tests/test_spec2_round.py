@@ -29,7 +29,9 @@ from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_p
 ARMS = os.environ.get("S2R_ARMS", "off,tog,on,off,on").split(
     ","
 )  # tog = flag off with DSV41_DRAFT_MCHAIN=0 DSV41_DRAFT_MADD=0
-KINDS = os.environ.get("S2R_KINDS", "g,g2,m,s").split(",")  # g2 = g repeated in the same arm (determinism control)
+KINDS = os.environ.get("S2R_KINDS", "n,g,g2,m,s").split(
+    ","
+)  # n = no sampling config (the mono trace: served all-greedy rounds); g2 = g repeated (control)
 NTOK = int(os.environ.get("S2R_TOK", "144"))
 TEMP = float(os.environ.get("S2R_T", "1.0"))
 TOPP = float(os.environ.get("S2R_P", "0.95"))
@@ -42,6 +44,8 @@ def _log(m):
 
 
 def _cfg(kind, B):
+    if kind == "n":
+        return None
     if kind in ("g", "g2"):
         return dict(temperature=0.0, top_k=1, top_p=1.0, gens=torch.Generator().manual_seed(7))
     gens = [torch.Generator().manual_seed(1000 + b) for b in range(B)]
@@ -249,6 +253,27 @@ def test_spec2_round(mesh_device):
         res["arms"].append(arec)
         json.dump(res, open(OUT, "w"), indent=1)
 
+    # round ms per kind, off vs on (n = mono trace of all-greedy rounds; g = split round with greedy rows; m = mixed; s = all sampled)
+    for k in KS:
+        parts = []
+        for kind in KINDS:
+            o = [
+                it["round_ms"]
+                for a in res["arms"]
+                if a["arm"] == "off"
+                for it in a["runs"]
+                if it["k"] == k and it["kind"] == kind
+            ]
+            n_ = [
+                it["round_ms"]
+                for a in res["arms"]
+                if a["arm"] == "on"
+                for it in a["runs"]
+                if it["k"] == k and it["kind"] == kind
+            ]
+            if o and n_:
+                parts.append(f"{kind} {statistics.mean(o):.2f} / {statistics.mean(n_):.2f}")
+        _log(f"SUMMARY B={B} k={k} round ms off / on per kind: " + "; ".join(parts))
     # summary: per k the mean of the off / on arms
     summ = {}
     for k in KS:
