@@ -4527,3 +4527,40 @@ tasks:
       DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
       DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
       models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+- id: DL.1
+  title: 'OWNER 2026-12-16: the serving load leaves out the weights prefill never runs (layers 21-39 under DECODER_SKIP=decode, and whatever of layer 20 beyond its KV part), freeing ~8.8 GiB a chip; full-model loads (Paris / end-to-end tests) unchanged'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - ND.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt/
+  - models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py
+  - models/demos/deepseek_v41_flash_d_p/tests/conftest.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/TESTS.md
+  brief:
+    details: 'OWNER 2026-12-16 (yes): under DECODER_SKIP=decode the serving model never runs layers 21-39 (decode runs them) and runs only
+      layer 20''s KV part (attn_hc, attn_collapse, attn_norm, compressor: compressed KV + index keys, the candidate source), yet it still LOADS
+      all 40 layers: results/PK8.1_report.md: 18.8 GiB a chip of fixed weights at 1M x 8 slots, 8.8 GiB of them layers 21-39. Make the
+      serving load leave out every weight the decode-mode prefill can never run: layers 21-39 entirely, and layer 20''s attention / MoE /
+      anything beyond its KV part if decode mode can never run them (check every path: steady, resumed / replay segments, packed, the
+      last chunk, the served writes, warm-up / runtime.compile). A Setting in tt/settings.py (default: on when DECODER_SKIP=decode; the
+      owner decision above), never a special case. Full-model loads (DECODER_SKIP off / exact / replay128, the Paris and end-to-end tests,
+      use_decoder_skip("off")) stay exactly as today: a model loaded without those layers that is asked to run them must RAISE with a
+      clear message, never silently load or fall back. Served data must be byte-identical: every served cache write, every layer 0-20
+      output of a serving chunk, compared with the all-layers load on the same chunk. New test tests/test_serving_load.py (one load each
+      side is fine; reuse an existing helper to compare served writes): (1) byte identity of served writes + layer outputs on a steady,
+      a resumed and a packed chunk at one long history (block top-k / gather engine on: e.g. 1M); (2) the DRAM free a chip after load and
+      the peak during a chunk (the walls'' dram metrics), before vs after, recorded as metrics; (3) the raise when a skipped layer is
+      asked for. Report the freed GiB a chip and what 8 slots at 1M leave free now, and the longest context 8 slots fit. Never tt-smi -r.
+      Wait on rc files or pids (rule 25). The weight cache: do not invalidate the shared master; a subset load reads the same files.'
+    prior_work: 'PK8.1 (memory breakdown), P.30 / P.31 / P.51 (DECODER_SKIP), FIX.28 (use_decoder_skip), ND.1 (no-rebuild with long draws).'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
