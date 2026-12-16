@@ -728,8 +728,6 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
         .hw_config = create_writer_datamovement_config(),
     };
     spec.kernels = {reader, writer};
-    // When shape-free, the program serves tensors of other shapes; tiled
-    // interleaved accessors do not depend on them.
     const TensorSpecRelaxations relaxations{
         .dynamic_tensor_shape = reshape_view_tiled_rows_is_shape_free(operation_attributes, input_tensor)};
     spec.tensor_parameters = {
