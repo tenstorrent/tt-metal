@@ -310,7 +310,7 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
-# Functional tests against the host RDMA services a running model published (ttnn.host_rdma_services).
+# Functional tests against the host RDMA services a running model published (host_rdma_services.py).
 add_executable(host_rdma_driver ${CMAKE_CURRENT_SOURCE_DIR}/host_rdma_driver/host_rdma_driver.cpp)
 target_link_libraries(
     host_rdma_driver
