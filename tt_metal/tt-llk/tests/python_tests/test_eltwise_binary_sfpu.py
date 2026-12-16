@@ -1475,35 +1475,32 @@ def test_eltwise_binary_sfpu_silu_glu(formats, dest_acc, mathop, **run_kwargs):
 
 # The fused GLU kernels of the routed-expert SwiGLU (clamped_silu_glu_tile, situ_glu_tile) and
 # the MoE router's gate key (moe_gate_sqrt_softplus_add_bias_tile). Blackhole has the only
-# kernels. The GLUs round to bf16 in-kernel on a 16-bit Dest; the MoE gate needs a 32-bit Dest.
+# kernels. The GLUs round to bf16 in-kernel on a 16-bit Dest; the MoE gate needs a 32-bit Dest,
+# as does a Float32 input.
 FUSED_GLU_SWEEP = dict(
     formats=_BF16_FP32_FORMATS,
-    mathop=[MathOperation.SfpuClampedSiluGlu, MathOperation.SfpuSituGlu],
-    # A Float32 input needs the 32-bit Dest.
-    dest_acc=lambda formats: (
+    mathop=[
+        MathOperation.SfpuClampedSiluGlu,
+        MathOperation.SfpuSituGlu,
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+    ],
+    dest_acc=lambda formats, mathop: (
         [DestAccumulation.Yes]
         if formats.input_format.is_32_bit()
+        or mathop == MathOperation.SfpuMoeGateSqrtSoftplusAddBias
         else [DestAccumulation.No, DestAccumulation.Yes]
     ),
 )
-MOE_GATE_SWEEP = dict(
-    formats=_BF16_FP32_FORMATS,
-    mathop=[MathOperation.SfpuMoeGateSqrtSoftplusAddBias],
-    dest_acc=[DestAccumulation.Yes],
-)
 
-# (gate, up) domains: both signs, past each clamp / softcap, and below where the logistic
-# factor underflows. clamped_silu_glu clamps gate above 10 and up to [-10, 10]; situ_glu
-# softcaps gate at beta 4 and up at beta 25.
+# (tile0, tile1) uniform domains, the configs production compiles. GLUs, (gate, up): both signs,
+# past each clamp / softcap, and below where the logistic factor underflows; clamped_silu_glu
+# clamps gate above 10 and up to [-10, 10], situ_glu softcaps gate at beta 4 and up at beta 25.
+# MoE gate, (x, bias): x spans the softplus threshold at 20 and the router-logit range, bias is
+# the router's; both the score over x and the key over bias are checked.
 _FUSED_GLU_SPECS = {
-    MathOperation.SfpuClampedSiluGlu: (
-        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-110.0, high=20.0),
-        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-20.0, high=20.0),
-    ),
-    MathOperation.SfpuSituGlu: (
-        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-110.0, high=20.0),
-        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-60.0, high=60.0),
-    ),
+    MathOperation.SfpuClampedSiluGlu: ((-110.0, 20.0), (-20.0, 20.0)),
+    MathOperation.SfpuSituGlu: ((-110.0, 20.0), (-60.0, 60.0)),
+    MathOperation.SfpuMoeGateSqrtSoftplusAddBias: ((-30.0, 40.0), (-2.0, 2.0)),
 }
 
 
@@ -1511,25 +1508,11 @@ _FUSED_GLU_SPECS = {
 @skip_for_wormhole
 @parametrize(**FUSED_GLU_SWEEP)
 def test_eltwise_binary_sfpu_fused_glu(formats, dest_acc, mathop, **run_kwargs):
-    # glu(gate, up) with gate = tile0 and up = tile1, the configs production compiles.
-    spec_A, spec_B = _FUSED_GLU_SPECS[mathop]
-    sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B, **run_kwargs)
-
-
-@skip_for_quasar
-@skip_for_wormhole
-@parametrize(**MOE_GATE_SWEEP)
-def test_eltwise_binary_sfpu_moe_gate(formats, dest_acc, mathop, **run_kwargs):
-    # x = tile0, bias = tile1; both tiles are checked (score over x, key over bias). x spans
-    # the softplus threshold at 20 and the router-logit range; bias is the router's.
-    sfpu_binary(
-        formats,
-        dest_acc,
-        mathop,
-        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-30.0, high=40.0),
-        spec_B=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-2.0, high=2.0),
-        **run_kwargs,
+    spec_A, spec_B = (
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high)
+        for low, high in _FUSED_GLU_SPECS[mathop]
     )
+    sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B, **run_kwargs)
 
 
 # dest_acc stays an axis: a single-axis `parametrize` hands pytest 1-tuples, which `--op` cannot
@@ -3270,13 +3253,15 @@ NORMALIZE_BCAST_SWEEP = dict(
 
 
 def _normalize_bcast_stimuli(formats, variant):
-    """Data tiles (buffer_A), [mean, inv_std] tiles (buffer_B) and the row-major golden tiles."""
+    """_sfpu_binary_bcast_stimuli's tuple for a normalize form: data tiles (buffer_A) and
+    [mean, inv_std] tiles (buffer_B)."""
     gen = torch.Generator().manual_seed(0)
     dtype = format_dict[formats.input_format]
     data_tiles = 2 if variant in ("ColTwoTiles", "ResidualCol") else 1
     data = torch.empty(data_tiles, 32, 32).uniform_(-4.0, 4.0, generator=gen).to(dtype)
     mean = torch.empty(32, 32).uniform_(-1.0, 1.0, generator=gen).to(dtype)
     inv_std = torch.empty(32, 32).uniform_(0.25, 2.0, generator=gen).to(dtype)
+    stats = torch.stack((mean, inv_std))
 
     # The SFPU's float32 sequence: x + residual, then + (-mean), then * inv_std.
     x = data.to(torch.float32)
@@ -3286,7 +3271,18 @@ def _normalize_bcast_stimuli(formats, variant):
         m, s = mean[:, :1].float(), inv_std[:, :1].float()
     inputs = [x[0] + x[1]] if variant == "ResidualCol" else list(x)
     golden = torch.stack([(t - m) * s for t in inputs])
-    return data, torch.stack((mean, inv_std)), golden
+
+    def tilize(tiles, fmt):
+        return tilize_block(tiles.flatten(), [32 * len(tiles), 32], fmt).flatten()
+
+    return (
+        tilize(data, formats.input_format),
+        tilize(stats, formats.input_format),
+        tilize(golden, formats.output_format),
+        len(data),
+        len(stats),
+        len(golden),
+    )
 
 
 def _golden_sfpu_binary_bcast(
@@ -3330,27 +3326,13 @@ def _run_sfpu_binary_bcast(
 ):
     input_dimensions = [32, 32]
 
-    if normalize != "None":
-        data, stats, golden_rm = _normalize_bcast_stimuli(formats, normalize)
-        tile_cnt_A, tile_cnt_B, tile_cnt_res = len(data), len(stats), len(golden_rm)
-        stimuli_A = tilize_block(
-            data.flatten(), [32 * tile_cnt_A, 32], formats.input_format
-        ).flatten()
-        stimuli_B = tilize_block(
-            stats.flatten(), [32 * tile_cnt_B, 32], formats.input_format
-        ).flatten()
-        golden_tensor = tilize_block(
-            golden_rm.flatten(),
-            [32 * tile_cnt_res, 32],
-            stimuli_format=formats.output_format,
-        ).flatten()
-    else:
-        stimuli_A, stimuli_B, golden_tensor, tile_cnt_A, tile_cnt_B = (
-            _sfpu_binary_bcast_stimuli(
-                formats, broadcast_type, mathop, input_dimensions, src_B_override
-            )
+    stimuli_A, stimuli_B, golden_tensor, tile_cnt_A, tile_cnt_B, tile_cnt_res = (
+        _normalize_bcast_stimuli(formats, normalize)
+        if normalize != "None"
+        else _sfpu_binary_bcast_stimuli(
+            formats, broadcast_type, mathop, input_dimensions, src_B_override
         )
-        tile_cnt_res = 1
+    )
 
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, input_dimensions, TILE_DIMENSIONS
@@ -3428,7 +3410,7 @@ def _run_sfpu_binary_bcast(
 def _sfpu_binary_bcast_stimuli(
     formats, broadcast_type, mathop, input_dimensions, src_B_override
 ):
-    """Tilized buffer_A / buffer_B stimuli, the golden and the tile counts of the plain bcast."""
+    """Tilized buffer_A / buffer_B stimuli, the golden and the A / B / result tile counts of the plain bcast."""
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
@@ -3458,6 +3440,7 @@ def _sfpu_binary_bcast_stimuli(
         golden_tensor,
         tile_cnt_A,
         tile_cnt_B,
+        1,
     )
 
 

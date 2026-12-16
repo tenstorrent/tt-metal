@@ -106,8 +106,6 @@
 #include "llk_sfpu/ckernel_sfpu_silu.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_silu_glu.h"
-#endif
-#ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_situ_glu.h"
 #endif
 #include "llk_sfpu/ckernel_sfpu_snake_beta.h"

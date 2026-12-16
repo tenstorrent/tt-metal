@@ -129,7 +129,9 @@ using namespace ckernel::sfpu;
 static constexpr BroadcastType SFPU_INIT_DIM = BCAST_DIM == BroadcastType::SCALAR ? BroadcastType::ROW : BCAST_DIM;
 
 // The compute-API call of each form: the plain bcast, or sfpu_*normalize_bcast_* through the
-// binary SFPU params with VectorMode::None.
+// binary SFPU params with VectorMode::None, inv_std last.
+#define NORMALIZE_CALL(FN, ...) SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC, is_fp32_dest_acc_en, FN, __VA_ARGS__, INV_STD_TILE)
+
 inline void run_sfpu_bcast()
 {
     if constexpr (BCAST_NORMALIZE == NORMALIZE_NONE)
@@ -140,53 +142,19 @@ inline void run_sfpu_bcast()
     }
     else if constexpr (BCAST_NORMALIZE == NORMALIZE_COL)
     {
-        SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            _calculate_sfpu_normalize_bcast_col_full_tile_,
-            INPUT_TILE_A,
-            INPUT_TILE_B,
-            RESULT_TILE,
-            VectorMode::None,
-            INV_STD_TILE);
+        NORMALIZE_CALL(_calculate_sfpu_normalize_bcast_col_full_tile_, INPUT_TILE_A, INPUT_TILE_B, RESULT_TILE, VectorMode::None);
     }
     else if constexpr (BCAST_NORMALIZE == NORMALIZE_COL_TWO_TILES)
     {
-        SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            _calculate_sfpu_normalize_bcast_col_two_tiles_,
-            INPUT_TILE_A,
-            INPUT_TILE_A2,
-            RESULT_TILE,
-            VectorMode::None,
-            INPUT_TILE_B,
-            INV_STD_TILE);
+        NORMALIZE_CALL(_calculate_sfpu_normalize_bcast_col_two_tiles_, INPUT_TILE_A, INPUT_TILE_A2, RESULT_TILE, VectorMode::None, INPUT_TILE_B);
     }
     else if constexpr (BCAST_NORMALIZE == RESIDUAL_NORMALIZE_COL)
     {
-        SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            _calculate_sfpu_residual_normalize_bcast_col_full_tile_,
-            INPUT_TILE_A,
-            INPUT_TILE_A2,
-            RESULT_TILE,
-            VectorMode::None,
-            INPUT_TILE_B,
-            INV_STD_TILE);
+        NORMALIZE_CALL(_calculate_sfpu_residual_normalize_bcast_col_full_tile_, INPUT_TILE_A, INPUT_TILE_A2, RESULT_TILE, VectorMode::None, INPUT_TILE_B);
     }
     else
     {
-        SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            _calculate_sfpu_normalize_bcast_scalar_full_tile_,
-            INPUT_TILE_A,
-            INPUT_TILE_B,
-            RESULT_TILE,
-            VectorMode::None,
-            INV_STD_TILE);
+        NORMALIZE_CALL(_calculate_sfpu_normalize_bcast_scalar_full_tile_, INPUT_TILE_A, INPUT_TILE_B, RESULT_TILE, VectorMode::None);
     }
 }
 
