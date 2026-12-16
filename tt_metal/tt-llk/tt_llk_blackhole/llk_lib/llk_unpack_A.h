@@ -506,5 +506,5 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
     // Switch unpacker config context
-    hal_lib::switch_config_context(unp_cfg_context);
+    hal_lib::switch_config_context_branched(unp_cfg_context);
 }
