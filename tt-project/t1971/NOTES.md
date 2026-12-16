@@ -338,3 +338,34 @@ j6 = job 074 (st10r, tx10r, switch on first, seconds only) queued 08:54 PST. The
   (ledger #11066), staging on yyz2-c31u02 (ledger #11090, deleted after each read), sheets under
   /home/smarton/fasth3/private/t1971-text-stream/ and /home/smarton/fasth3/private/lcm-device-step-cells/,
   the scoring route's own folder on yyz2-d26u08.
+
+## Web default forwards: pass/miss lines (written 09:18 PST 12-16, before job j8 ran; no forwards clip exists yet; not to be rewritten)
+Arm = 6 small + 2 full LCM (w62a) or 4 small + 2 full LCM (w42a), switch off. Reference = fl10 off, the 8 + 3 arm of
+job 067 (out/j1), same seeds 42-44, noise and pictures. Rows only either way; nothing lands and no recipe leaves.
+- VBench (device backend): arm's mean of each dimension not below 8 + 3's mean by more than 8 + 3's seed SD; a line
+  within 0.002 of its bar is rescored on CPU.
+- Background swim: ratio arm / 8 + 3 per seed inside 1 +- twice 8 + 3's seed spread (SD / mean), never over 1.25.
+- Still-pixel flicker on a common mask: arm's value per seed not above 8 + 3's by more than 8 + 3's seed SD.
+- Detail and hair band at frames 0 / 8 / 24 / 120 against the start picture: arm not below 8 + 3 by more than 8 + 3's
+  seed spread.
+- Luma at frames 0 / 8 / 24 / 120 against the start picture (raw clips): arm's offset not larger than 8 + 3's by more
+  than 8 + 3's seed SD.
+- Last frame against the last picture: arm's PSNR not below 8 + 3's by more than 0.5 dB a seed (8 + 3's own seed
+  spread, 0.06 dB, is below what is visible).
+- Head shift in frames 1-8: arm's largest luma shift against frame 0 not above 8 + 3's by more than 1.0 grey level.
+- Sound: loudness within 1 LU of 8 + 3's per seed, no new clipping.
+- Look: worst frame of each pair and 2x crops: no seam, tile edge, banding, smear or artifact that 8 + 3 lacks;
+  visibly softer texture at 2x is a miss.
+- PSNR / PCC against 8 + 3: first pass only (fewer forwards change the picture; a miss here is a row, not a drop).
+- An arm passes only if all the above pass.
+
+State 09:18 PST 12-16 (run 7971, 2 compactions):
+- Job kit: j7 = fl10r (8 + 3 LCM start + last, switch on first then off, seconds only); j8 = w62a (6 + 2) and w42a
+  (4 + 2), switch off, exported. Chain `t1971-c3` (run 7971): j7:2:1000 j8:2:1130 j5:2:1000 j4:2:1000; rc
+  tt-project/state/runs/7971/t1971-c3.rc; state c2.state. j7 = broker job 085, submitted 09:14 PST.
+- Old chain t1971-c2b stopped (its rc woke t1971-after-rest of run 7951: j3 is read there, j5 / j4 need a reader on
+  the new rc: `after-rest.sh <t1971-c3.rc> j5 j4`).
+- To post: 'ROWS lcm cells fl10 on-first' (+ VERDICT fl10 when both orders show it); 'ROWS lcm cells' for job 072's
+  quality rows (st10, tx10) with VERDICT lines; job 076 (j3) rows; 'ROWS web default forwards' by 11:45 PST with the
+  sheet under /home/smarton/fasth3/private/web-default-forwards/ (8 + 3 left, arm right, 2x crops).
+- Obligations: o1045 progress every 2 h and receipt; o1030 milestone receipts.
