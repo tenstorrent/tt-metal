@@ -915,9 +915,7 @@ def test_quasar_rope_setup_small_grid_uses_interleaved_batch_mats(monkeypatch):
     for grid_xy in ((2, 1), (1, 3)):
         dev = _fake_device(*grid_xy, dram_x=2)
         dev.shape = (1, 1)
-        rs = rope_mod.RotarySetup(
-            device=dev, batch_size=4, head_dim=64, max_seq_len=256, rope_theta=150000.0
-        )
+        rs = rope_mod.RotarySetup(device=dev, batch_size=4, head_dim=64, max_seq_len=256, rope_theta=150000.0)
         assert (rs.core_grid.x, rs.core_grid.y) == grid_xy
         assert rs._interleaved_batch_mats is True
         assert rs.batch_grid is None
