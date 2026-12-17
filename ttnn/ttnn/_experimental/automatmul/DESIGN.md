@@ -10392,7 +10392,7 @@ open (§4 NWT-3b).
 | reload_cycles points (PRV-6) | 0 / 8 / 16 / 32 / 48 tiles | K (stamped) + A above 48 | MEAS_cp s12 | |
 | RTT_W_DRAM_CYC, RTT_W_L1_CYC, C_WPG, C_WPAGE0, C_WPAGE | 389, 373, 48, 66, 48 | H / K | MEAS_dm s1 | |
 | WR_FLIT_CYC | 33 | D | | |
-| FLOOR_A / B, OVH_A / B | 3.23 + 0.0384 / core, 1.5 + 0.0016 / core us | F | MEAS_dm s6 affine laws | open: the dispatch terms (dispatch.hpp, TRC) price the same thing per command |
+| FLOOR_A / B, OVH_A / B | 3.23 + 0.0384 / core, 1.5 + 0.0016 / core us | F | MEAS_dm s6 affine laws | open: the dispatch terms (dispatch.hpp, TRC) price the same thing per command; FIT3: parts T_LAUNCH_CYC 911 + replay share 317 + ~840 unattributed (FIT-3b) |
 | power_ratio (PR_LOFI_1x1) | 0.75 / 0.91 | F | MEAS_cp s2 lumped ratio | open: the duty form (clk::duty_k, as 2D), measured not landed (§2.28 ACT) |
 | mm_pair_cycles per-call terms (0.1 + (4 / kd)(4 / sw); 2.2 + (3.5 / kd)(4 / sw); 16 + 10 / sh; act tile 16.5 + 0.6) | | F | least squares over the p5 probe | open (§4 PRV-4): the MOP's instruction count per call and per subblock |
 | MVMUL cycles, phases | 16 x phases | S | ISA | |
@@ -10593,8 +10593,78 @@ last compute end 14.16 us = 19.1 k, writer tail 0.57 us):
 - against those +2.8 k, OVH_A + OVH_B (1.53 us = 2.07 k) sits ~1.4 k above what the device shows between the zone
   span and the sustained period (~0.3-0.6 k; the profiled span is the slower one, so this is an upper bound on the
   true gap). The miss is the sum of two misses of opposite sign, not one term.
-Next (FIT-3, not landed): the 1D reader's preamble (count it from the in0r_il / in1 reader ELFs, mock JIT, as FIT-1's
-fence: cold code once per program) and the slowest row's share of the busiest link per block; OVH is PIN-1's question.
+**FIT-3 (FIT3, landed; debug hook 1D_FIT3=0 for the A / B): the miss in each core's own clock, three mechanisms, OVH
+kept.** The decomposition above read cross-core raw stamps against the earliest core's start. Per-tile wall clocks are
+offset by position (BSM, §2.18: up to ~650 cycles; here the 16 cores' kernel starts spread 0-976 in raw stamps while
+their firmware-to-kernel times are equal), so "block 0 lands 0.75 k late", "the slowest core ~1 k after the median" and
+"OVH ~1.4 k above the device's gap" all carried the offsets. Re-read per core in its own clock (scratchpad/fit3/an:
+own.py, gap.py, tail.py on 288011 s48 / s416 / s28 / s48x, and 288412's writer zones), at 1.35 GHz, cycles:
+- **The reader's preamble (PRE_1D_CYC, class K, counted).** A mock-device JIT build of the sub84-shaped il read (pcn 4
+  ibw 8 tt on a P150 mock die; the sub-device manager does not load on a mock die, so N = 2016 gives the same
+  tile-by-tile read on the full grid; FIT's built tree used read-only, FIT3's own JIT cache) gives
+  mm2d_in1_sender_writer's BRISC ELF (952 B, all inlined into _start). From the go wait's exit to the first read's
+  NOC_CMD_CTRL store: 25 16 B lines (the arg-table init, the args, the accessor, cb_reserve_back, the first column's
+  address and bank, the read's registers) + one command-buffer poll: 25 x 8 + 7 = 207 (cold: prefetcher off, I$
+  invalidated at launch, >= 8 cycles a line from L1, as FIT-1). Stamped (zone build): the first request 208-419 after
+  the core's first RISC starts (BRISC starts 0-222 after its TRISCs: firmware order), 148 + 50 after the BRISC kernel
+  start with two zones. The 1D timeline starts at the first request; the span now adds PRE_1D_CYC (every 1D program:
+  the strip branch shares the prologue up to its read loop).
+- **The last-served reader on a binding response link.** In own clocks the readers split in two halves by bank group:
+  the cores reading banks 4-7 land every 2.08-2.09 k (last block at 16.84-16.90 k), those reading banks 0-3 every
+  2.13-2.26 k (last block at 17.7-18.6 k); the raw stamps' median-versus-slowest picture was this split plus the
+  offsets. The link (NAT-4's l1_resp_link, 2.02 k a block here) is kept busy across block boundaries by the readers
+  ahead, so the reader it serves last queues its block k + 1 only after its own block k has landed and it has
+  re-issued (IL_ISS0 108 + the request's one-way trip, lat_oneway of half the torus round trip FENCE_RT_HOPS: 140.5):
+  its block takes the link's block + 249 = 2.27 k (measured 2.24-2.26 k). Block 0, all readers issuing together:
+  L_RD_IN1 + the link's block (2.45 k; measured 2.40 k after the slowest core's first request). Applied only where
+  that link is the block's shared bound (rd1ch = the link, not CH_MED's channel term: CH_MED is an in-situ rate).
+  Priced last landing 18.5 k after the first request (measured slowest 18.3-18.6 k), was 17.2 k.
+- **The writer's tail is serial.** 288412's writer zones (fence-early, the critical core; ~40 cycles a zone): the last
+  subblock's 4 posted 2 KB pages take 308 cycles (72-77 a page: the write command buffer takes the next write when the
+  previous packet has streamed out, C_ISS_FLOOR + 33 flits = 65), the closing issue() round 240 for 4 reads (FIT-1's
+  cold round, fence_early_round_cyc(4) = 210, + its zone), the last read's round trip 445 (fence_cyc(0) = 455): ~965
+  without the zones. The price took max(w, fence_cyc + C_WPG x pages) = 775. Now in series: the subblock's writes
+  (out_writer: pages x (C_ISS_FLOOR + flits) + C_ISS_FLOOR, which also paces the earlier subblocks) + the cold round +
+  the round trip = 292 + 210 + 455 = 957; flush-first's finish() the same round over every bank written; where the
+  doors' write pace binds (door_cyc), the door's last write + the read's service and return (fence_cyc(0) less the
+  request's one-way trip). Posted DRAM outputs only; an L1 output keeps the acked round trip.
+- **OVH: kept (open, FIT-3b).** In own clocks a sub84 call's gap (the timed period less the slowest core's own span,
+  first data-movement RISC start to last end) is 0.6-1.7 k, not ~0.3-0.6 k: the profiled spans differ by up to 0.6 k
+  between consecutive calls, and the profiler build runs slower than the timed one (trb m16 / n8: own spans longer
+  than the timed period). OVH (2.07 k at 16 cores) against its parts by mechanism: BSM's in-replay launch gap
+  T_LAUNCH_CYC 911 (stamped on BANDS programs) + the 10-call protocol's replay share (REPLAY_US / 10 = 317) = 1228,
+  ~840 unattributed (what a 1D program's launch adds: more CBs and kernels, a sub-device's dispatch). Replacing OVH
+  by T_LAUNCH_CYC + the replay share would move every 1D price by -0.62 us and every 1D-versus-2D / BANDS comparison;
+  it needs the in-trace launch gap of 1D and 2D programs stamped in own clocks (BSM's call-slot stamps in a traced
+  loop), not profiler zones. The "two opposite misses" were one under-pricing (the slow half's landings, the writer,
+  the preamble) seen through the tile clock offsets.
+
+sub84_m32 in place, QB2 (forced; priced before -> FIT3 / measured 286847 / 288011): pcn 4 ibw 8 16.26 -> 17.36 /
+17.21, pcn 4 ibw 16 16.22 -> 17.38 / 17.56, pcn 2 ibw 8 16.60 -> 18.59 / 18.08, pcn 2 ibw 16 16.98 -> 18.24 / 18.58:
+the pick moves to the measured fastest (pcn 4 ibw 8); pcn 2's ibw 8 / 16 order stays inverted (BLK-1's depth loss,
+unpriced). Offline on the merge with 4b318923f34 (HRV2, PLN2, GCL2, USE2, R2D, PV merged): 551-config accuracy stamped
+-0.011 / 0.066 -> -0.009 / 0.066, solved +0.003 / 0.056 -> +0.005 / 0.056; 1D-strip QB2 solved -0.037 / 0.052 ->
+-0.018 / 0.040, Galaxy -0.009 / 0.083 -> +0.009 / 0.080; 1D-il QB2 +0.016 / 0.096 -> +0.023 / 0.096, Galaxy +0.047 /
+0.107 -> +0.052 / 0.109 (its over-priced cells, tra_m32 at ibw 2-4 and the stock-reader il_head, are other terms);
+picks stamped -0.018 / 0.056 -> -0.017 / 0.055; 2D and BANDS unchanged. 830 runs: 2 picks move, 85 prices move, all 1D
+(+0.06 to +7.0 %, the largest sub84 / sub86o / wl1ws); planning time unchanged (the slowest case re-timed serially: 42
+ms warm on both trees); 1D_FIT3=0 reproduces the base's 332 prices exactly.
+- QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.22 -> 17.36): the link term above. Device (exabox 290056,
+  qb2-120-p03t06 d0, e68c9be7906, ABBA, the old arm AMM_DEBUG=1D_FIT3=0): new 17.157 / 17.156 us, old 17.503 / 17.503
+  (-2.0 %); tt-metal's best (1d_in0 g8x2 ibw8 pcn4) 17.745 / 17.730.
+- Galaxy il_q27_inproj_m128 prep: ibw 16 -> ibw 20 (74.69 -> 74.92; ibw 16 now 75.02): the base had ibw 20 0.03 us
+  cheaper inside the tie band; the posted page's flits make the writer chain bind behind the last block's four
+  subblocks, more at ibw 16 (the shorter pack interval). Device (290057, bh-glx-110-a08u20 d0): new 68.858 / 69.230,
+  old 68.924 / 69.274 (-0.08 %, a tie); tt-metal 85.95 / 85.93.
+On the pre-merge base (0c6052e7798) two more picks moved and were measured in the same jobs: Galaxy tra_m32 prep pcn 1
+-> pcn 2 (a 0.03 us near tie; on the job's die both arms planned pcn 1 ibw 16: 13.656 / 13.654 against 13.656 / 13.653,
+tt-metal 16.02) and QB2 d3 t5120_m128 prep ibw 8 -> ibw 10 (290056 d3: new 64.991 / 65.006, old 63.799 / 63.770,
++1.9 %, tt-metal 80.39 / 80.41). The latter was not a FIT3 mechanism: the base's T(f) stepped down 1.0 us between f =
+1.1499 and 1.1505 GHz (the door channel term rd1ch, 4314 -> 4245 cycles a block), and the preamble's +0.18 us moved
+ibw 10's clock fixed point across the step. PLN2's closed-form door pricing (in 4b318923f34) removed the step: on the
+merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
+io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
+audit needed).
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
@@ -13148,6 +13218,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   (QB2 -6 %: fill and tail), the block-depth loss that makes ibw 16 look cheaper than ibw 8, and the term's
   dependence on the readers' physical columns (east or west of the x = 9 doors), which the harvest-free planning
   (HRV2) may have to replace by a bound.
+  FIT3 (§2.48 "FIT-3 (FIT3, landed ...)"): the remaining ~1 us priced as three mechanisms (the reader's preamble
+  counted, the last-served reader on the binding link, the serial writer tail); QB2 sub84 in place 16.26 -> 17.36 vs
+  17.21. Open: (a) OVH's split (FIT-3b): stamp the in-trace launch gap of a 1D and a 2D program in own clocks (BSM's
+  call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
+  term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
+  (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
 
 ## 5. Contradictions between sources (latest state)
 
