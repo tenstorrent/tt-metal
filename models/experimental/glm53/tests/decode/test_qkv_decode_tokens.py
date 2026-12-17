@@ -12,6 +12,10 @@ query gather):
 The two-token norms (each row's RMS / LayerNorm scale from one Gram matrix, rsqrt taken in DEST on the exact sums
 as the one-token op does) round exactly as the one-token op's: every output is compared bit for bit.
 
+``test_qkv_decode_core_sharded_weights``: w_qkv_a, w_q_b (with the indexer's wq_b) and W_uk core-sharded in L1
+(``tt/decode/qkv_core_sharded.py``: each core's circular buffer is its own shard) against the DRAM-interleaved run,
+bit for bit, one and two tokens.
+
     pytest models/experimental/glm53/tests/decode/test_qkv_decode_tokens.py -s
 """
 
@@ -24,6 +28,11 @@ from loguru import logger
 import ttnn
 from models.experimental.glm53.tests.decode.test_width_sharded_all_reduce import traced_us
 from models.experimental.glm53.tt.common import TPContext
+from models.experimental.glm53.tt.decode.qkv_core_sharded import (
+    core_sharded_w_q_b,
+    core_sharded_w_qkv_a_split,
+    core_sharded_w_uk,
+)
 
 TILE = 32
 K, QL, KVL, ROPE, NOPE = 6144, 2048, 512, 64, 192
@@ -244,3 +253,28 @@ def test_qkv_decode_two_tokens_time(column, indexer) -> None:
     fn1, _ = layer.run(x[:1], 1000)
     t2, t1 = traced_us(ctx.device, fn2), traced_us(ctx.device, fn1)
     logger.info(f"qkv_decode TP{ctx.tp} {'full' if indexer else 'shared'}: 2 tokens {t2:.1f} us, 1 token {t1:.1f} us")
+
+
+@pytest.mark.parametrize("tokens", [1, 2], ids=["t1", "t2"])
+@pytest.mark.parametrize("indexer", [True, False], ids=["full", "shared"])
+def test_qkv_decode_core_sharded_weights(column, indexer, tokens) -> None:
+    ctx = TPContext(column)
+    layer = _Layer(ctx, indexer)
+    torch.manual_seed(7)
+    x = torch.randn(tokens, K)
+    pos = 63
+    _, want = layer.run(x, pos)
+    dram = (layer.w_a, layer.w_q_b, layer.w_uk)
+    layer.w_a = core_sharded_w_qkv_a_split(ctx, dram[0])
+    layer.w_q_b = core_sharded_w_q_b(ctx, dram[1], layer.idx_wq_b if indexer else None)
+    layer.w_uk = core_sharded_w_uk(ctx, dram[2])
+    for w in (layer.w_a, layer.w_q_b, layer.w_uk):
+        mc = w.memory_config()
+        assert mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+    _, got = layer.run(x, pos)
+    for k in want:
+        for c, (g, w) in enumerate(zip(_chips(got[k]), _chips(want[k]))):
+            _check(f"{k} chip {c}", g, w)
+    for w in (layer.w_a, layer.w_q_b, layer.w_uk):
+        ttnn.deallocate(w)
+    layer.w_a, layer.w_q_b, layer.w_uk = dram

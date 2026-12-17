@@ -24,17 +24,19 @@ constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_ROW = 3, CB_QA = 4, CB_WQB = 5, CB_CS
                    CB_GAMMA = 16, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_PART = 11, CB_QN_ROW = 27, CB_QN = 28,
                    CB_WUK = 29, CB_IDENT = 31;
 
-// [T, 32] bf16 tile (T * 64 B: face 0's T rows of 32 B, then face 1's) -> rows 0..T-1 of a 32x32 bf16 tile.
+// `count` consecutive [T, 32] bf16 tiles (T * 64 B each: face 0's T rows of 32 B, then face 1's) at `src` -> rows
+// 0..T-1 of the consecutive 32x32 bf16 tiles at `dst` (`dst_stride` B apart): two local NoC reads per tile on a preset
+// state (this core, T * 32 B). The caller waits with noc_async_read_barrier. (Copied word by word on this RISC-V, the
+// 64 q_a tiles took ~10 us at T = 1 and ~22 us at T = 2, on the critical path between the row and phase 2.)
 template <uint32_t T>
-FORCE_INLINE void row_tile_to_full(uint32_t src, uint32_t dst) {
+FORCE_INLINE void row_tiles_to_full(uint32_t src, uint32_t dst, uint32_t count, uint32_t dst_stride) {
     constexpr uint32_t kFaceBytes = 16 * 16 * 2;
-    auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
-    auto* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
-    auto* d1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + kFaceBytes);
-#pragma GCC unroll 8
-    for (uint32_t w = 0; w < 8 * T; ++w) {
-        d0[w] = s[w];
-        d1[w] = s[8 * T + w];
+    noc_async_read_one_packet_set_state(get_noc_addr(src), T * 32);
+    for (uint32_t t = 0; t < count; ++t) {
+        noc_async_read_one_packet_with_state(src, dst);
+        noc_async_read_one_packet_with_state(src + T * 32, dst + kFaceBytes);
+        src += T * 64;
+        dst += dst_stride;
     }
 }
 
@@ -73,7 +75,15 @@ void kernel_main() {
     constexpr uint32_t rope_t = get_named_compile_time_arg_val("rope_t");
     constexpr uint32_t kv_t = get_named_compile_time_arg_val("kv_t");
     constexpr uint32_t t_q = get_named_compile_time_arg_val("t_q");
+    // w_q_b streams through CB_WQB in wqb_chunks k-chunks (1 = prefetched whole)
+    constexpr uint32_t wqb_chunks = get_named_compile_time_arg_val("wqb_chunks");
+    constexpr uint32_t wqb_kc = q_lora_t / wqb_chunks;
     constexpr uint32_t q_tiles = get_named_compile_time_arg_val("q_tiles");
+    // core-sharded weights (L1 WIDTH_SHARDED in the core layout): the CB is this core's shard, already in place --
+    // reserved and pushed, never read
+    constexpr uint32_t w1_local = get_named_compile_time_arg_val("w1_local");
+    constexpr uint32_t wqb_local = get_named_compile_time_arg_val("wqb_local");
+    constexpr uint32_t wuk_local = get_named_compile_time_arg_val("wuk_local");
     constexpr uint32_t max_p1 = get_named_compile_time_arg_val("max_p1");
     constexpr uint32_t max_kv = get_named_compile_time_arg_val("max_kv");
     constexpr uint32_t arrived_sem = get_named_compile_time_arg_val("arrived_sem");
@@ -89,6 +99,11 @@ void kernel_main() {
     // qkv_a_split: the phase-2 weights wait until this chip's phase-1 columns are done (arrived >= p2_gate), so the
     // critical-path phase-1 reads get the DRAM to themselves; w_q_b then streams while the row is gathered
     constexpr uint32_t p2_gate = get_named_compile_time_arg_val("p2_gate");
+    // qa_stream: `arrived` counts the chips' runs core 0 has forwarded, chip + 1, chip + 2, ... (mod ring), this
+    // chip's last; q_a goes to compute a run at a time, at its place in CB_QA
+    constexpr uint32_t qa_stream = get_named_compile_time_arg_val("qa_stream");
+    constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
+    constexpr uint32_t ring = get_named_compile_time_arg_val("idx_ring_size");
     constexpr uint32_t absorb = get_named_compile_time_arg_val("absorb");
     constexpr uint32_t t_a = get_named_compile_time_arg_val("t_a");
     constexpr uint32_t a_cols = get_named_compile_time_arg_val("a_cols");
@@ -142,6 +157,7 @@ void kernel_main() {
     const uint32_t k1 = get_arg_val<uint32_t>(arg++);
     const uint32_t part = get_arg_val<uint32_t>(arg++);
     arg += 2;  // the column owner's NoC x / y: the writer's
+    const uint32_t chip = get_arg_val<uint32_t>(arg++);  // this chip's place on the line
     const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t w1_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t wqb_addr = get_arg_val<uint32_t>(arg++);
@@ -188,9 +204,11 @@ void kernel_main() {
         for (uint32_t s = 0; s < num_p1; ++s) {
             cb_w1.reserve_back(k1 - k0);
             uint32_t dst = cb_w1.get_write_ptr();
-            for (uint32_t k = k0; k < k1; ++k) {
-                noc_async_read_page(k * w1_cols + p1[s], w1, dst);
-                dst += w_tile_bytes;
+            if constexpr (!w1_local) {
+                for (uint32_t k = k0; k < k1; ++k) {
+                    noc_async_read_page(k * w1_cols + p1[s], w1, dst);
+                    dst += w_tile_bytes;
+                }
             }
             noc_async_read_barrier();
             if (s == 0) {
@@ -228,9 +246,9 @@ void kernel_main() {
     }
     if (num_q > 0) {
         const uint32_t tile_bytes = get_tile_size(CB_WQB);
-        cb_wqb.reserve_back(q_lora_t * t_q);
+        cb_wqb.reserve_back(wqb_kc * t_q);
         uint32_t dst = cb_wqb.get_write_ptr();
-        for (uint32_t k = 0; k < q_lora_t; ++k) {
+        for (uint32_t k = 0; k < (wqb_local ? 0u : wqb_kc); ++k) {
             for (uint32_t j = 0; j < t_q; ++j) {
                 if (j < num_q) {
                     const uint32_t g = q_first + j;  // q's tiles, then the indexer query's
@@ -250,7 +268,7 @@ void kernel_main() {
             const uint32_t tile_bytes = get_tile_size(CB_WUK);
             cb_wuk.reserve_back(nope_t * t_a);
             const uint32_t dst = cb_wuk.get_write_ptr();
-            for (uint32_t j = 0; j < num_a; ++j) {
+            for (uint32_t j = 0; j < (wuk_local ? 0u : num_a); ++j) {
                 for (uint32_t k = 0; k < nope_t; ++k) {
                     noc_async_read_page(k * a_cols + a_first + j, wuk, dst + (j * nope_t + k) * tile_bytes);
                 }
@@ -306,7 +324,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     if (num_q > 0) {
-        cb_wqb.push_back(q_lora_t * t_q);
+        cb_wqb.push_back(wqb_kc * t_q);
     }
     if (num_latent > 0) {
         cb_gamma.push_back(num_latent);
@@ -354,6 +372,25 @@ void kernel_main() {
                 noc_async_read_barrier();
             }
             auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(arrived_sem));
+            if constexpr (qa_stream) {
+                if (num_q > 0) {
+                    cb_qa.reserve_back(q_lora_t);
+                    const uint32_t qa_base = cb_qa.get_write_ptr();
+                    const uint32_t full = get_tile_size(CB_QA);
+                    for (uint32_t m = 0; m < ring; ++m) {
+                        const uint32_t c = (chip + 1 + m) % ring;
+                        const uint32_t lo = c * per_t;
+                        const uint32_t hi = lo + per_t < q_lora_t ? lo + per_t : q_lora_t;
+                        noc_semaphore_wait_min(arrived, m + 1);
+                        invalidate_l1_cache();
+                        if (lo < hi) {
+                            row_tiles_to_full<tokens>(row + lo * kRowTileBytes, qa_base + lo * full, hi - lo, full);
+                            noc_async_read_barrier();
+                            cb_qa.push_back(hi - lo);
+                        }
+                    }
+                }
+            }
             noc_semaphore_wait(arrived, row_wait);
             invalidate_l1_cache();
         }
@@ -377,27 +414,51 @@ void kernel_main() {
         }
         if (num_ik > 0) {
             cb_ik.reserve_back(ik_t);
-            const uint32_t dst = cb_ik.get_write_ptr();
-            for (uint32_t u = 0; u < ik_t; ++u) {
-                row_tile_to_full<tokens>(row + (n1 + u) * kRowTileBytes, dst + u * full_tile_bytes);
-            }
-            cb_ik.push_back(ik_t);
+            row_tiles_to_full<tokens>(row + n1 * kRowTileBytes, cb_ik.get_write_ptr(), ik_t, full_tile_bytes);
         }
-        if (num_q > 0) {
+        if (num_q > 0 && !(qa_stream && pre_row == 0)) {
             cb_qa.reserve_back(q_lora_t);
-            const uint32_t dst = cb_qa.get_write_ptr();
-            for (uint32_t t = 0; t < q_lora_t; ++t) {
-                row_tile_to_full<tokens>(row + t * kRowTileBytes, dst + t * full_tile_bytes);
-            }
-            cb_qa.push_back(q_lora_t);
+            row_tiles_to_full<tokens>(row, cb_qa.get_write_ptr(), q_lora_t, full_tile_bytes);
         }
         if (num_kv > 0) {
             cb_kv.reserve_back(kv_t);
-            const uint32_t dst = cb_kv.get_write_ptr();
-            for (uint32_t v = 0; v < kv_t; ++v) {
-                row_tile_to_full<tokens>(row + (q_lora_t + v) * kRowTileBytes, dst + v * full_tile_bytes);
-            }
+            row_tiles_to_full<tokens>(row + q_lora_t * kRowTileBytes, cb_kv.get_write_ptr(), kv_t, full_tile_bytes);
+        }
+        noc_async_read_barrier();
+        if (num_ik > 0) {
+            cb_ik.push_back(ik_t);
+        }
+        if (num_q > 0 && !(qa_stream && pre_row == 0)) {
+            cb_qa.push_back(q_lora_t);
+        }
+        if (num_kv > 0) {
             cb_kv.push_back(kv_t);
+        }
+    }
+
+    // ---- the rest of w_q_b, a k-chunk at a time as compute frees CB_WQB ----
+    if constexpr (wqb_chunks > 1) {
+        if (num_q > 0) {
+            const uint32_t tile_bytes = get_tile_size(CB_WQB);
+            for (uint32_t c = 1; c < wqb_chunks; ++c) {
+                cb_wqb.reserve_back(wqb_kc * t_q);
+                uint32_t dst = cb_wqb.get_write_ptr();
+                for (uint32_t k = c * wqb_kc; k < (c + 1) * wqb_kc; ++k) {
+                    for (uint32_t j = 0; j < t_q; ++j) {
+                        if (j < num_q) {
+                            const uint32_t g = q_first + j;
+                            if (g < q_tiles) {
+                                noc_async_read_page(k * q_tiles + g, wqb, dst);
+                            } else {
+                                noc_async_read_page(k * (total_q - q_tiles) + (g - q_tiles), iwq, dst);
+                            }
+                        }
+                        dst += tile_bytes;
+                    }
+                }
+                noc_async_read_barrier();
+                cb_wqb.push_back(wqb_kc * t_q);
+            }
         }
     }
 
@@ -411,10 +472,9 @@ void kernel_main() {
             for (uint32_t j = 0; j < num_a; ++j) {
                 const uint32_t head = (a_first + j) / kv_lora_t;
                 cb_qn.reserve_back(nope_t);
-                const uint32_t dst = cb_qn.get_write_ptr();
-                for (uint32_t k = 0; k < nope_t; ++k) {
-                    row_tile_to_full<tokens>(qn_row + (head * nope_t + k) * kRowTileBytes, dst + k * full_tile_bytes);
-                }
+                row_tiles_to_full<tokens>(
+                    qn_row + head * nope_t * kRowTileBytes, cb_qn.get_write_ptr(), nope_t, full_tile_bytes);
+                noc_async_read_barrier();
                 cb_qn.push_back(nope_t);
             }
         }

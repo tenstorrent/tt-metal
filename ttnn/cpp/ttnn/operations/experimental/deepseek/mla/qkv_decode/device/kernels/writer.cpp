@@ -9,9 +9,13 @@
 // each head's q_nope / q_rope tile; the indexer query's tiles into the q_idx row; the indexer key's into row cache_pos
 // of the paged TILE key cache. IDX_GATHER: the indexer query's tiles go into core 0's replica instead; core 0 sends
 // this chip's heads to every other chip on the line over the fabric, waits for theirs and multicasts the replica.
-// ROW_GATHER (qkv_a_split): phase 1 computed only this chip's columns; core 0 sends them (contiguous in its row) to
-// every other chip's core 0 over the fabric, waits for theirs, multicasts the whole row to its grid and counts the
-// other chips' slots into every core's `arrived`.
+// ROW_GATHER (qkv_a_split): phase 1 computed only this chip's columns; their owners write them into core 0's row only
+// (+1 on its row_sem each: 11 owners each multicasting and incrementing all 72 cores at once queue behind each other
+// on the NoC). Core 0 (its fabric connection opened while phase 1 runs) sends the chip's run to every other chip's
+// core 0, whose flag for this chip it raises; meanwhile it forwards the other chips' runs to its grid as they land, in
+// a fixed order per chip -- chip me + 1, me + 2, ... (mod ring), its own last -- each one multicast and then
+// `arrived` (the count forwarded) set on every core by one multicast. The q cores add q_a to their matmul a run at a
+// time in that same order.
 // Absorb: each q_nope tile's row 0 goes to its slot of the root's q_nope buffer (+1 on the root's qn_sem); the root
 // multicasts the whole buffer once every row is in and sets every core's qn_flag. q_rope tiles go into row h of the
 // MQA query's last tiles; each finished q_lat tile into row h of its tile.
@@ -132,6 +136,7 @@ void kernel_main() {
     const uint32_t part = get_arg_val<uint32_t>(arg++);
     const uint32_t owner_x = get_arg_val<uint32_t>(arg++);
     const uint32_t owner_y = get_arg_val<uint32_t>(arg++);
+    arg += 1;  // this chip's place on the line: below, from col_base
     // a K piece of a column (part > 0) goes to the column's owner, which multicasts the finished column
     const uint32_t num_row_p1 = part > 0 ? 0u : num_p1;
     const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
@@ -166,9 +171,10 @@ void kernel_main() {
     const uint32_t rep_addr = get_arg_val<uint32_t>(garg++);
     const uint32_t head_base = get_arg_val<uint32_t>(garg++);
     const uint32_t chips_sem = get_arg_val<uint32_t>(garg++);
-    const uint32_t row_chips_sem = get_arg_val<uint32_t>(garg++);
     col_base = get_arg_val<uint32_t>(garg++);
     const uint32_t row_landing = get_arg_val<uint32_t>(garg++);
+    const uint32_t row_flags_arg = garg;  // chip r's row flag on core 0, r < ring_size
+    garg += ring_size;
     const bool is_root = get_arg_val<uint32_t>(garg++) != 0;
     const uint32_t num_forward = get_arg_val<uint32_t>(garg++);
     const uint32_t num_backward = get_arg_val<uint32_t>(garg++);
@@ -239,6 +245,15 @@ void kernel_main() {
             noc_async_write_barrier();
         }
     }
+#ifdef ROW_GATHER
+    if constexpr (ring_size > 1) {
+        if (is_root) {  // while phase 1 runs (the handshake is ~4 us of the send otherwise)
+            size_t fab_arg = garg;
+            open_connections(fabric, num_connections, fab_arg);
+            fabric_open = true;
+        }
+    }
+#endif
 
     // ---- gather the phase-1 row on every core ----
     const uint32_t row = cb_row.get_write_ptr();
@@ -257,7 +272,13 @@ void kernel_main() {
         const uint32_t c = col_base + p1[s];  // the column's row slot
         cb_p1.wait_front(1);
         const uint32_t src = cb_p1.get_read_ptr();
+#ifdef ROW_GATHER
+        // into the root's row only: the root multicasts the chip's whole run once (11 owners multicasting to every
+        // core at the same moment serialize on the NoC)
+        noc_async_write(src, get_noc_addr(root_x, root_y, row + c * kRowTileBytes), kRowTileBytes);
+#else
         noc_async_write_multicast_loopback_src(src, mc_base | (row + c * kRowTileBytes), kRowTileBytes, n_cores);
+#endif
 #ifdef ROW_GATHER
         if (false) {  // the q_a output is not written: the row is the projection
 #else
@@ -269,47 +290,63 @@ void kernel_main() {
         cb_p1.pop_front(1);
     }
     if (num_row_p1 > 0) {
+#ifdef ROW_GATHER
+        // only the root counts this chip's columns; it then raises every core's `arrived` once for all of them (11
+        // owners each incrementing all 72 cores at once -- they finish together when the weights are core-local --
+        // queue ~800 NoC atomics behind each other)
+        noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(row_sem)), num_row_p1);
+#else
         const uint32_t sem_addr = get_semaphore(arrived_sem);
         for (uint32_t i = 0; i < n_cores; ++i) {
             const uint32_t x = get_arg_val<uint32_t>(core_xy_arg + 2 * i);
             const uint32_t y = get_arg_val<uint32_t>(core_xy_arg + 2 * i + 1);
             noc_semaphore_inc(get_noc_addr(x, y, sem_addr), num_row_p1);
         }
-#ifdef ROW_GATHER
-        noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(row_sem)), num_row_p1);
 #endif
         noc_async_atomic_barrier();
     }
 #ifdef ROW_GATHER
-    // ---- the other chips' columns: core 0 swaps runs over the fabric, then fills its grid ----
+    // ---- the chips' runs into every core's row: core 0 sends this chip's and forwards each one as it lands ----
     if (is_root) {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(row_sem)), per_t);
-        if constexpr (ring_size > 1) {
-            send_run(
-                row + col_base * kRowTileBytes,
-                row_landing + col_base * kRowTileBytes,
-                per_t * kRowTileBytes,
-                row_chips_sem);
-            wait_chips(row_chips_sem, 1);
-            // the other chips' slots, before and after this chip's, from the landing area into every core's row
-            if (col_base > 0) {
-                noc_async_write_multicast_loopback_src(row_landing, mc_base | row, col_base * kRowTileBytes, n_cores);
-            }
-            constexpr uint32_t end = ring_size * per_t;
-            if (col_base + per_t < end) {
-                const uint32_t off = (col_base + per_t) * kRowTileBytes;
-                noc_async_write_multicast_loopback_src(
-                    row_landing + off, mc_base | (row + off), (end - col_base - per_t) * kRowTileBytes, n_cores);
-            }
+        auto* own = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(row_sem));
+        const uint32_t arrived_addr = get_semaphore(arrived_sem);
+        auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrived_addr);
+        const uint32_t me = col_base / per_t;
+        // the run at `src` into every core's row slots of chip c, then `arrived` = m on every core (after the data:
+        // the barrier; the next set reads the same word, hence the second)
+        auto forward = [&](uint32_t src, uint32_t c, uint32_t m) {
+            const uint32_t dst = row + c * per_t * kRowTileBytes;
+            noc_async_write_multicast_loopback_src(src, mc_base | dst, per_t * kRowTileBytes, n_cores);
             noc_async_write_barrier();
+            *arrived = m;
+            noc_semaphore_set_multicast_loopback_src(arrived_addr, mc_base | arrived_addr, n_cores);
+            noc_async_write_barrier();
+        };
+        uint32_t m = 0;  // runs forwarded
+        bool sent = ring_size == 1;
+        while (m + 1 < ring_size || !sent) {
+            invalidate_l1_cache();
+            if (!sent && *own >= per_t) {
+                // this chip's run (contiguous in the root's row: the owners' unicasts landed before their row_sem
+                // increments) to every other chip's landing area, + 1 on its flag for this chip there
+                send_run(
+                    row + col_base * kRowTileBytes,
+                    row_landing + col_base * kRowTileBytes,
+                    per_t * kRowTileBytes,
+                    get_arg_val<uint32_t>(row_flags_arg + me));
+                sent = true;
+            }
+            if (m + 1 < ring_size) {
+                const uint32_t c = (me + 1 + m) % ring_size;
+                auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c));
+                if (*flag != 0) {
+                    *flag = 0;
+                    forward(row_landing + c * per_t * kRowTileBytes, c, ++m);
+                }
+            }
         }
-        const uint32_t sem_addr = get_semaphore(arrived_sem);
-        for (uint32_t i = 0; i < n_cores; ++i) {
-            const uint32_t x = get_arg_val<uint32_t>(core_xy_arg + 2 * i);
-            const uint32_t y = get_arg_val<uint32_t>(core_xy_arg + 2 * i + 1);
-            noc_semaphore_inc(get_noc_addr(x, y, sem_addr), (ring_size - 1) * per_t);
-        }
-        noc_async_atomic_barrier();
+        noc_semaphore_wait_min(own, per_t);
+        forward(row + col_base * kRowTileBytes, me, ring_size);  // this chip's own run, last
     }
 #endif
 
