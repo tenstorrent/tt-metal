@@ -996,3 +996,24 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   single-seed miss at 1.5x its bar or more is a real miss; tx10p4: 'proposal' or 'miss', never 'go'). A seconds row
   from the lane carries aiclk and load1 and is never set beside a blx04 row.
 - If the driver or the body is edited: `bash tt-project/t1971/stage1971-box.sh job` again before the next send.
+
+## State 16:05 PST 12-16 (run 8152, hand-off `waiting` on the lane chain)
+
+- Launched 16:00 PST: `ttp detach t1971-c21 ... chain1971-box.sh j17:5 j19:7` (log and rc in
+  `tt-project/state/runs/8152/t1971-c21.{log,rc}`). First try j17-c1 = broker job 332 on yyz2-c21u08 (queued 16:00 PST
+  behind task 1998's job 331). Pre line: free 208175 MiB, 32 chips, load1 6.3.
+- CPU motion rows: st6 (posted 15:10 PST, pass) and fl15 (15:55 PST, pass) are out; with fl10p4 (14:38 PST) the three
+  rows task 1991's landings wait on are all posted. `posted-8065.txt`: 8 lines, all with code 0.
+- Order 6872 (task 2010's HyperFlow rows on the same box): no file of mine changed; my chain gives way to the jobs
+  of tasks 2010 and 2017 (giveway() in chain1971-box.sh).
+- Wake probe: `bash tt-project/t1971/probe-8152.sh` (passes when the chain ended, or when a job's
+  `c21-<job>.sound.txt` is there and `c21-<job>.read` is not).
+- Next wake: 1. `tail -n 12 /home/smarton/fasth3/data/t1971/c21.state`, the rc file. 2. For each job with
+  `/home/smarton/fasth3/data/t1971/c21-<job>.sound.txt` and no `c21-<job>.read`: check the LOAD line (refine_sound on,
+  picture keys), post each `ROWS` line as 'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08): ...' and the VERDICT
+  lines by the written lines, then `touch /home/smarton/fasth3/data/t1971/c21-<job>.read`. 3. Chain rc 7: launch it
+  again with more tries (new probe with the new run's rc path); 75: launch again once the box has room (202 GiB);
+  6: read `c21-chain-<tag>.log` (first error lines, last 20 lines), fix, `stage1971-box.sh job`, launch again.
+  4. Chain still running: hand off `waiting` on the same probe. 5. All done: the table a cell and the chat message;
+  remove nothing on the box but the exports the chain already moved (the job folder stays until the task ends:
+  ledger 11220 has its undo).
