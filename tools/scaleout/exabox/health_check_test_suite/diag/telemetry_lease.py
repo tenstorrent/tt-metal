@@ -185,7 +185,7 @@ class Lease(threading.Thread):
             reply = parsed if isinstance(parsed, dict) else {}
             if status != 200:
                 error = str(reply.get("error") or raw[:200].decode(errors="replace").strip() or f"HTTP {status}")
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, http.client.HTTPException, ValueError) as e:  # ValueError: a host IDNA cannot encode
             error = repr(e)
         finally:
             conn.close()

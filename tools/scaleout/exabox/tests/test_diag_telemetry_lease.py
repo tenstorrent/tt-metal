@@ -205,6 +205,30 @@ class RecorderTest(_Quiet):
         self.assertEqual(recording["leases"]["deployed"]["left_at_end"]["leases"], 0)
         self.assertEqual([o["op"] for o in lease_log(self.out / "lease.jsonl")][-1], "end")
 
+    def test_a_start_that_fails_partway_ends_the_leases_it_took(self) -> None:
+        no_thread = mock.patch.object(telemetry_record._Poller, "start", side_effect=RuntimeError("no thread"))
+        with FakeRate() as fake, mock.patch.object(telemetry_lease, "SETTLE_S", 0.0), no_thread:
+            with self.assertRaises(RuntimeError):
+                telemetry_record.start(self.out, [Source("deployed", "127.0.0.1", fake.port)], lease_ms=100)
+            self.assertIsNone(telemetry_record.active())
+            self.assertEqual(fake.leases, {})
+        ops = [o["op"] for o in lease_log(self.out / "lease.jsonl")]
+        self.assertEqual((ops[0], ops[-1]), ("grant", "end"))
+
+    def test_a_source_whose_name_cannot_be_looked_up_costs_only_its_own_recording(self) -> None:
+        with FakeRate() as fake, mock.patch.object(telemetry_lease, "SETTLE_S", 0.0):
+            telemetry_record.start(
+                self.out, [Source("deployed", "127.0.0.1", fake.port), Source("bad", "foo..bar", 1)], lease_ms=100
+            )
+            self.assertTrue(wait_for(lambda: ("GET", "/metrics") in fake.requests))
+            summary = telemetry_record.stop()
+            self.assertEqual(fake.leases, {})
+
+        self.assertTrue(summary["leases"]["deployed"]["ended"])
+        self.assertEqual(summary["leases"]["bad"]["granted"], 0)
+        self.assertTrue(summary["sources"]["bad"]["failed"])
+        self.assertTrue(summary["sources"]["deployed"]["polls_ok"])
+
     def test_no_lease_unless_asked(self) -> None:
         with FakeRate() as fake:
             telemetry_record.start(self.out, [Source("deployed", "127.0.0.1", fake.port)])
