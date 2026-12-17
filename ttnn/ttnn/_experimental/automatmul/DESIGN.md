@@ -9531,6 +9531,33 @@ contour's clock is below 1.35 on most loaded cells), so it needs its own measure
 K 5120 N 5120 at M 128 / 192: every price rises by at most 1350 / 800, a pick moves, the pin is in the plan-cache key
 (no re-plan on a switch back), None restores the contour's plans, 799 / 1351 / NaN raise ValueError.
 
+**Device check (exabox 289044, QB2 qb2-120-p03t06 die 0, tree 700f54c1fa4 = this branch merged with 491ebfadc3f;
+the device clock not touched: no arc_msg 0x33, no TDP change).**
+- Logging: `automatmul: device 00008c26324a0ae1 clock: the default contour (die qb2-120-p03t08); chip TDP limit ...`
+  once per device; with AMM_AICLK_MHZ=1000 `clock: pinned at 1000 MHz (AMM_AICLK_MHZ; the contour, ..., is not
+  used)`; AMM_AICLK_MHZ=fast: ValueError at the device's first sight; set_clock 700 / 1400: ValueError; amm.clock()
+  reports source and pin.
+- Tests: test_automatmul_io 610 passed / 2 skipped, test_automatmul_act 127, test_automatmul_raw -k bf16_dst 12,
+  test_use_pinned_clock passed: M 128 1350 MHz 66.21 us (1D pcn 3 ibw 8, 54 cores) vs 800 MHz 95.80 us (ibw 16, sub
+  1 x 3), x1.447; M 192 75.84 vs 117.44 us (ibw 8 -> 16), x1.549; contour 70.20 / 84.90 us. act_fast 242 passed, and
+  the new test_math_approx_mode failed 12 / 12 on its own reference (a call without a config runs a raw weight at
+  HiFi2, the config's run at HiFi4); fixed (e96dcd247f6) and rerun on the same die and tree (exabox 289175, the test
+  file replaced by e96dcd247f6's): test_math_approx_mode 12 / 12 passed (each output bit-identical to its form's
+  reference and different from the other form's), test_automatmul_act_fast 254 / 254. Its accuracy part held in all 12: automatmul as
+  accurate or more than ttnn.linear with the same config (silu exact share 0.86 vs 0.65, rms 1.69e-3 vs 2.51e-3;
+  sigmoid 0.95 vs 0.78, max ulp 1 vs 5; gelu 0.83 vs 0.61). ttnn.linear's output was bit-identical under
+  math_approx_mode True and False in all 12 (289175): on this tree its fused silu / sigmoid / gelu do not follow the
+  flag, so automatmul with False runs what ttnn.linear runs either way (tt-metal's fp32-accurate forms).
+- One cell planned at the measured default clock (cmp7r amm side, in place, AICLK stamped by the wall-clock kernel):
+  | cell | contour plan: price / measured (P) / stamped AICLK | pinned at that clock: price / measured / stamped |
+  |---|---|---|
+  | q27_down_p4k (M 4096, K 4352, N 5120 bf4 LoFi; 2D 110 cores, 2 chunks) | 608.8 / 500.3 (500.6) us / 1.162 GHz | 1162 MHz: 494.9 us (-1.1 % against 500.3 at 1.162), the same plan; that run's die settled at 0.919 GHz: 600.5 us |
+  | l8_down_p1k (M 1024, K 3584, N 4096 bf8 LoFi; 2D 88 cores) | 124.6 / 120.1 (120.1) us / 1.068 GHz | 1068 MHz: 115.4 us (-3.9 % against 120.1 at 1.068), the same plan; 120.4 us measured at 1.068 |
+  The plans do not change at the measured clock. The contour's price of q27_down_p4k assumes ~0.94 GHz (its model
+  clock offline) where this die held 1.162 in one process and 0.919 in the next on the same program (the limiter's
+  lock, §0.1 items 5-6): the contour's miss here is the clock, not the cycles. A run at a forced clock is what settles
+  the pinned prices (§4 PIN-2).
+
 **math_approx_mode (task 2).** A fused silu / sigmoid / gelu / gelu_tanh / SwiGLU on a bf16 (bf8 / bf4) output ran
 form H whatever the caller's compute_kernel_config said (DROPIN_AUDIT item 19). Now `math_approx_mode=False` runs
 tt-metal's fp32-accurate SFPU code (the ACT_FAST=0 form: `hw::act_variant(key, odt, exact)`), True runs form H.
