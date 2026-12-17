@@ -90,7 +90,8 @@ BCAST_COL_CUSTOM_PERF_FORMATS = [
 # (MAX_TILES_IN_HALF_DEST); the 2-block case adds dest-section switching and a per-block SrcB
 # re-unpack. The two-row shapes are the Quasar SDPA softmax sub block, sbh=2 rows of sbw tiles in
 # one section (determine_largest_subblock_size picks (2, 4) first at dst_size=8): row r subtracts
-# srcB tile r into dest slots from r * ct_dim. A 32-bit dest halves the capacity and a 2-face tile
+# srcB tile r into dest slots from r * ct_dim. The 4- and 8-row shapes are the taller sub blocks it
+# picks once a short K chunk narrows sbw. A 32-bit dest halves the capacity and a 2-face tile
 # doubles it, so the deepest shapes are filtered per (dest_sync, dest_acc, tile) below.
 _BLOCK_SHAPES = [
     (1, 1, 1),
@@ -100,6 +101,8 @@ _BLOCK_SHAPES = [
     (8, 2, 1),
     (2, 1, 2),
     (4, 1, 2),
+    (2, 1, 4),
+    (1, 1, 8),
 ]
 
 
@@ -307,6 +310,7 @@ def test_eltwise_bcast_col_custom_quasar(
             BROADCAST_TYPE(BroadcastType.Column),
             DEST_SYNC(dest_sync),
             BCAST_COL_REINIT_PER_BLOCK(reinit_per_block),
+            LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [
             # BLOCK_RT_DIM is the kernel's tile rows per dest section.
@@ -331,7 +335,6 @@ def test_eltwise_bcast_col_custom_quasar(
             NUM_FACES_C_DIM(num_faces_c, num_faces_c),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
             TILE_COUNT(tile_cnt_A),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A_tilized,

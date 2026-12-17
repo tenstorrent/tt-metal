@@ -11,8 +11,9 @@
 // tiles per tile_regs_acquire.
 //
 // L1_TO_L1 repeats the functional run LOOP_FACTOR times; the inits run once, in INIT, so TILE_LOOP measures
-// only the per-row calls. REINIT_PER_BLOCK repeats the unpack and math inits per dest section inside
-// TILE_LOOP, as SDPA's sub_bcast_cols_init_short_custom does before every block. An isolate run type keeps
+// only the per-row calls. REINIT_PER_BLOCK repeats, per dest section inside TILE_LOOP, what SDPA's
+// sub_bcast_cols_init_short_custom runs before every block: the unpack buffer descriptors and init, and the
+// math ALU config and init. An isolate run type keeps
 // the measured thread's loop as is and stubs out the other threads.
 
 #include <cstdint>
@@ -45,7 +46,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_RT_DIM             = params.BLOCK_RT_DIM;
     const std::uint32_t INPUT_NUM_BLOCKS         = params.INPUT_NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
@@ -90,7 +90,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; row++)
                     {
-                        perf_unpack_set_srcb_once_then_srca_per_face(1 /*srcb_once_count*/, ct_dim /*srca tiles*/);
+                        // Per tile, not per face: the LLK raises one SrcA dvalid per tile.
+                        perf_unpack_set_srcb_once_then_srca_per_face(1 /*srcb_once_count*/, ct_dim /*srca_per_face_count*/);
                     }
                 }
             }
@@ -103,6 +104,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if constexpr (REINIT_PER_BLOCK)
                     {
+                        ckernel::trisc::program_bfd<bfd_a>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+                        ckernel::trisc::program_bfd<bfd_b>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
                         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
                     }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; row++)
@@ -134,7 +137,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_RT_DIM              = params.BLOCK_RT_DIM;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
@@ -142,6 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const auto tensor_shape        = TENSOR_SHAPE_FROM_PARAMS(params);
     const std::uint32_t ct_dim     = OUTPUT_NUM_TILES_IN_BLOCK / BLOCK_RT_DIM;
     const std::uint32_t num_blocks = static_cast<std::uint32_t>(OUTPUT_NUM_BLOCKS);
+    const DataFormat math_format   = static_cast<DataFormat>(formats.math);
 
     {
         START_PERF_MEASURE("INIT")
@@ -151,7 +154,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
-        const DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
         _llk_math_eltwise_binary_init_custom_<ELTWISE_BINARY_OP, BROADCAST_TYPE>(tensor_shape);
@@ -172,7 +174,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; row++)
                     {
-                        perf_math_clear_srca_per_face_then_srcb_once(ct_dim /*srca tiles*/, 1 /*srcb_once_count*/);
+                        // Per tile, not per face: the LLK raises one SrcA dvalid per tile.
+                        perf_math_clear_srca_per_face_then_srcb_once(ct_dim /*srca_per_face_count*/, 1 /*srcb_once_count*/);
                     }
                 }
             }
@@ -185,6 +188,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if constexpr (REINIT_PER_BLOCK)
                     {
+                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                         _llk_math_eltwise_binary_init_custom_<ELTWISE_BINARY_OP, BROADCAST_TYPE>(tensor_shape);
                     }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; row++)
@@ -218,7 +222,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_RT_DIM              = params.BLOCK_RT_DIM;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
