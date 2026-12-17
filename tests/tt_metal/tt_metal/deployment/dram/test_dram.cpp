@@ -9,6 +9,11 @@
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
 
+#include <llrt/tt_cluster.hpp>
+#include "impl/context/metal_context.hpp"
+#include <tt-umd/types/gddr_telemetry.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
+
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
@@ -27,6 +32,9 @@
 #include <dirent.h>
 
 #include <array>
+#include <map>
+#include <optional>
+#include <set>
 
 namespace tt::tt_metal {
 
@@ -162,6 +170,56 @@ static void merge_pattern_timing_summary(DramPatternTimingSummary& dst, const Dr
     }
 }
 
+// --- DRAM NCRISC bandwidth (ported from the dram_unary bandwidth measurement) ---
+// Only the NCRISC kernel (kernels/dram_second_kernel.cpp) issues DRAM transfers. It already
+// times each chunk's write and read with timestamp() (the same RISC WALL_CLOCK register the
+// device profiler reads) across a window that INCLUDES the completion barrier -- identical
+// semantics to dram_unary's DeviceZoneScopedN:
+//   write cycles: write_t0 (line ~286) .. timestamp() after noc_async_write_barrier() (line ~290)
+//                 -> accumulated into DramBaseResult::ncrisc_write_active_ticks
+//   read  cycles: read_t0  (line ~297) .. timestamp() after noc_async_read_barrier()  (line ~310)
+//                 -> accumulated into DramBaseResult::ncrisc_read_active_ticks
+// bandwidth = bytes / cycles (bytes-per-cycle); GB/s = bytes-per-cycle * clock_ghz.
+struct DramBandwidthSample {
+    uint32_t device_id = 0;
+    uint32_t bank_id = 0;
+    uint64_t bytes = 0;
+    uint64_t write_ticks = 0;
+    uint64_t read_ticks = 0;
+    uint32_t clock_mhz = 0;  // real AICLK of this device, from mesh_device->get_clock_rate_mhz()
+};
+
+struct DramBandwidthSummary {
+    std::vector<DramBandwidthSample> samples;
+};
+
+static void accumulate_bandwidth_summary(
+    DramBandwidthSummary& dst, const DramMultiInstanceSummary& run, uint32_t clock_mhz, uint32_t device_id) {
+    for (const auto& entry : run.per_core_results) {
+        const DramBaseResult& r = entry.result;
+        const uint64_t bytes = static_cast<uint64_t>(r.words_checked) * sizeof(uint32_t);
+        if (bytes == 0u) {
+            continue;
+        }
+        dst.samples.push_back(DramBandwidthSample{
+            device_id, r.bank_id, bytes, r.ncrisc_write_active_ticks, r.ncrisc_read_active_ticks, clock_mhz});
+    }
+}
+
+static void merge_bandwidth_summary(DramBandwidthSummary& dst, const DramBandwidthSummary& src) {
+    dst.samples.insert(dst.samples.end(), src.samples.begin(), src.samples.end());
+}
+
+// bytes-per-cycle (clock independent, exact).
+static inline double dram_bw_bpc(uint64_t bytes, uint64_t ticks) {
+    return ticks == 0u ? 0.0 : static_cast<double>(bytes) / static_cast<double>(ticks);
+}
+
+// GB/s = bytes-per-cycle * clock_ghz, clock_ghz = clock_mhz / 1000.
+static inline double dram_bw_gbps(uint64_t bytes, uint64_t ticks, uint32_t clock_mhz) {
+    return (ticks == 0u || clock_mhz == 0u) ? 0.0 : dram_bw_bpc(bytes, ticks) * static_cast<double>(clock_mhz) / 1000.0;
+}
+
 static uint32_t get_dram_test_loops_from_env(uint32_t default_loops = 1u) {
     const char* env = std::getenv("DRAM_TEST_LOOPS");
     if (!env || env[0] == '\0') {
@@ -242,6 +300,115 @@ static void log_pattern_timing_summary(
             scaled_pattern_ms,
             summary.bytes[pattern_id] / (1024.0 * 1024.0));
     }
+}
+
+// Logs DRAM NCRISC read/write bandwidth. Effective bandwidth per (device, bank) is bytes/ticks
+// summed over the core-jobs that hit that bank; per-core-job GB/s are also reduced to
+// median/min/max (like the median aggregate in stats_collector.aggregate_performance). A stable
+// machine-parseable "DRAM_BW ..." line is emitted per (device, bank) for test_runner.py to parse
+// into the out.csv pipeline.
+static void log_bandwidth_summary(const char* test_name, const DramBandwidthSummary& bw) {
+    if (bw.samples.empty()) {
+        return;
+    }
+
+    // Effective per-(device,bank) bandwidth: sum bytes and ticks across all core-jobs on the bank.
+    // Each device converts its ticks with its own clock.
+    std::map<std::pair<uint32_t, uint32_t>, std::array<uint64_t, 4>>
+        per_bank;  // {device_id, bank} -> {bytes, write_ticks, read_ticks, clock_mhz}
+    for (const auto& s : bw.samples) {
+        auto& a = per_bank[{s.device_id, s.bank_id}];
+        a[0] += s.bytes;
+        a[1] += s.write_ticks;
+        a[2] += s.read_ticks;
+        if (s.clock_mhz != 0u) {
+            a[3] = s.clock_mhz;
+        }
+    }
+
+    log_info(tt::LogTest, "=== {} DRAM Bandwidth by bank (NCRISC noc_async) ===", test_name);
+    log_info(
+        tt::LogTest,
+        "| {:>10} | {:>4} | {:>9} | {:>14} | {:>10} | {:>10} | {:>9} | {:>9} |",
+        "DeviceId",
+        "Bank",
+        "Clock MHz",
+        "Bytes",
+        "Wr GB/s",
+        "Rd GB/s",
+        "Wr B/cyc",
+        "Rd B/cyc");
+
+    for (const auto& [key, a] : per_bank) {
+        const uint32_t dev = key.first;
+        const uint32_t bank = key.second;
+        const double w_bpc = dram_bw_bpc(a[0], a[1]);
+        const double r_bpc = dram_bw_bpc(a[0], a[2]);
+        const uint32_t clock_mhz = static_cast<uint32_t>(a[3]);
+        const double w_gbps = dram_bw_gbps(a[0], a[1], clock_mhz);
+        const double r_gbps = dram_bw_gbps(a[0], a[2], clock_mhz);
+
+        log_info(
+            tt::LogTest,
+            "| {:>10} | {:>4} | {:>9} | {:>14} | {:>10.2f} | {:>10.2f} | {:>9.2f} | {:>9.2f} |",
+            dev,
+            bank,
+            clock_mhz,
+            a[0],
+            w_gbps,
+            r_gbps,
+            w_bpc,
+            r_bpc);
+
+        log_info(
+            tt::LogTest,
+            "DRAM_BW bdf={} device_id={} bank={} bytes={} write_gbps={:.4f} read_gbps={:.4f} "
+            "write_bpc={:.4f} read_bpc={:.4f}",
+            pci_bdf_for_device_id(dev),
+            dev,
+            bank,
+            a[0],
+            w_gbps,
+            r_gbps,
+            w_bpc,
+            r_bpc);
+    }
+
+    // Per-core-job GB/s distribution.
+    std::vector<double> w_samples;
+    std::vector<double> r_samples;
+    w_samples.reserve(bw.samples.size());
+    r_samples.reserve(bw.samples.size());
+    for (const auto& s : bw.samples) {
+        w_samples.push_back(dram_bw_gbps(s.bytes, s.write_ticks, s.clock_mhz));
+        r_samples.push_back(dram_bw_gbps(s.bytes, s.read_ticks, s.clock_mhz));
+    }
+
+    const double w_min = *std::min_element(w_samples.begin(), w_samples.end());
+    const double w_max = *std::max_element(w_samples.begin(), w_samples.end());
+    const double r_min = *std::min_element(r_samples.begin(), r_samples.end());
+    const double r_max = *std::max_element(r_samples.begin(), r_samples.end());
+
+    auto median = [](std::vector<double>& v) -> double {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 != 0) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+    const double w_med = median(w_samples);
+    const double r_med = median(r_samples);
+
+    log_info(
+        tt::LogTest,
+        "{} per-core GB/s: write median={:.2f} min={:.2f} max={:.2f} | read median={:.2f} min={:.2f} max={:.2f} "
+        "(core_jobs={})",
+        test_name,
+        w_med,
+        w_min,
+        w_max,
+        r_med,
+        r_min,
+        r_max,
+        bw.samples.size());
 }
 
 static void handle_sigint(int) {
@@ -589,6 +756,77 @@ static uint32_t resolve_noc(DramNocMode mode, uint64_t pattern_index) {
     return 0;
 }
 
+// Selects how BRISC sizes each NOC transfer within a job:
+//   0 = fixed chunk_bytes (default, current behaviour)
+//   1 = random length in [1, chunk_bytes] (biased small)
+//   2 = tile-like length (multiple of 512 + header)
+// The device kernel (dram_choose_transfer_len in kernels/dram_utils.hpp) implements all three.
+[[maybe_unused]]
+static uint32_t get_dram_transfer_len_mode_from_env() {
+    const char* env = std::getenv("DRAM_TEST_TRANSFER_LEN_MODE");
+
+    if (!env) {
+        return 0u;  // default: fixed-length transfers
+    }
+
+    const std::string val(env);
+
+    if (val == "0") {
+        return 0u;
+    }
+    if (val == "1" || val == "2") {
+        const uint32_t mode = static_cast<uint32_t>(val[0] - '0');
+        log_info(tt::LogTest, "Using DRAM_TEST_TRANSFER_LEN_MODE={} (random transfer lengths)", mode);
+        return mode;
+    }
+
+    TT_FATAL(false, "Invalid DRAM_TEST_TRANSFER_LEN_MODE: {} (expected 0, 1, 2)", val);
+}
+
+// Selects the order in which BRISC visits the chunks within each worker's DRAM region:
+//   sequential (default) = ascending offsets 0, chunk, 2*chunk, ... (max row/page locality)
+//   random               = every chunk exactly once in a shuffled order, so DRAM addresses jump
+//                          around the region (stresses row activations / page misses).
+// Random mode uses a fixed chunk grid, so DRAM_TEST_TRANSFER_LEN_MODE (variable length) is ignored
+// while random access is enabled. The device-side shuffle lives in kernels/dram_utils.hpp.
+enum class [[maybe_unused]] DramAccessMode { SEQUENTIAL, RANDOM };
+
+[[maybe_unused]]
+static DramAccessMode get_dram_access_mode_from_env() {
+    const char* env = std::getenv("DRAM_TEST_ACCESS_MODE");
+
+    if (!env) {
+        return DramAccessMode::SEQUENTIAL;  // default
+    }
+
+    const std::string val(env);
+
+    if (val == "0" || val == "sequential") {
+        return DramAccessMode::SEQUENTIAL;
+    }
+    if (val == "1" || val == "random") {
+        return DramAccessMode::RANDOM;
+    }
+
+    TT_FATAL(false, "Invalid DRAM_TEST_ACCESS_MODE: {} (expected 0/sequential, 1/random)", val);
+}
+
+static uint32_t dram_access_mode_to_work_item(DramAccessMode mode) {
+    return (mode == DramAccessMode::RANDOM) ? DRAM_ACCESS_MODE_RANDOM : DRAM_ACCESS_MODE_SEQUENTIAL;
+}
+
+static void log_dram_access_mode_once() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const bool random_mode = (get_dram_access_mode_from_env() == DramAccessMode::RANDOM);
+        log_info(
+            tt::LogTest,
+            "DRAM access mode: {} (env DRAM_TEST_ACCESS_MODE={})",
+            random_mode ? "random" : "sequential",
+            random_mode ? "1" : "0");
+    });
+}
+
 [[maybe_unused]]
 static bool get_env_flag(const char* name, bool default_val = false) {
     const char* val = std::getenv(name);
@@ -646,6 +884,198 @@ static uint32_t get_dram_max_chips_from_env(uint32_t available_chips) {
 
     return static_cast<uint32_t>(value);
 }
+
+static bool get_dram_edc_check_from_env() {
+    return get_env_flag("DRAM_TEST_EDC_CHECK", false);
+}
+
+// Per-GDDR-module EDC counters captured from firmware telemetry. corr_* saturate at 255 and are
+// cumulative since reset; uncorr_* are sticky 0/1 flags (any uncorrectable error since reset).
+struct DramEdcModuleCounters {
+    double temp_top = 0.0;
+    double temp_bottom = 0.0;
+    uint32_t corr_rd = 0;
+    uint32_t corr_wr = 0;
+    bool uncorr_rd = false;
+    bool uncorr_wr = false;
+};
+
+struct DramEdcSnapshot {
+    bool available = false;
+    std::map<int, DramEdcModuleCounters> modules;  // key = GDDR module index
+};
+
+// Reads aggregated GDDR EDC telemetry for a chip via the firmware info provider. Mirrors the
+// existing Cluster::get_arc_timer_heartbeat access chain. Returns {available=false} when the
+// device/firmware does not expose GDDR telemetry (e.g. non-Blackhole).
+static DramEdcSnapshot read_edc_snapshot(uint32_t device_id) {
+    DramEdcSnapshot snapshot;
+
+    auto* tt_device = MetalContext::instance().get_cluster().get_driver()->get_chip(device_id)->get_tt_device();
+    if (tt_device == nullptr) {
+        return snapshot;
+    }
+
+    auto* fw = tt_device->get_firmware_info_provider();
+    if (fw == nullptr) {
+        return snapshot;
+    }
+
+    const std::optional<tt::umd::GddrTelemetry> telemetry = fw->get_aggregated_dram_telemetry();
+    if (!telemetry.has_value()) {
+        return snapshot;
+    }
+
+    snapshot.available = true;
+    for (const auto& [module, m] : telemetry->modules) {
+        DramEdcModuleCounters counters;
+        counters.temp_top = m.dram_temperature_top;
+        counters.temp_bottom = m.dram_temperature_bottom;
+        counters.corr_rd = m.corr_edc_rd_errors;
+        counters.corr_wr = m.corr_edc_wr_errors;
+        counters.uncorr_rd = (m.uncorr_edc_rd_error != 0u);
+        counters.uncorr_wr = (m.uncorr_edc_wr_error != 0u);
+        snapshot.modules[static_cast<int>(module)] = counters;
+    }
+
+    return snapshot;
+}
+
+// Checks one chip's EDC snapshot. Returns true (pass) unless a GDDR module has its sticky
+// uncorrectable flag set. The counters are cumulative since chip reset, so a set flag may come
+// from an earlier run on the same chip. Unavailable telemetry passes.
+static bool check_edc_uncorrectable(uint32_t device_id, const DramEdcSnapshot& snap) {
+    const auto bdf = pci_bdf_for_device_id(device_id);
+
+    if (!snap.available) {
+        log_info(tt::LogTest, "bdf={} device_id={} EDC telemetry unavailable; skipping EDC check", bdf, device_id);
+        return true;
+    }
+
+    bool pass = true;
+    for (const auto& [module, m] : snap.modules) {
+        if (m.uncorr_rd || m.uncorr_wr) {
+            log_critical(
+                tt::LogTest,
+                "bdf={} device_id={} GDDR_{} UNCORRECTABLE EDC error flag set since last chip reset "
+                "(uncorr_rd={} uncorr_wr={})",
+                bdf,
+                device_id,
+                module,
+                m.uncorr_rd ? 1 : 0,
+                m.uncorr_wr ? 1 : 0);
+            pass = false;
+        }
+    }
+    return pass;
+}
+
+// Prints a consolidated per-(chip, GDDR module) EDC counter table from the one-time read taken at
+// the end of the DRAM deployment suite (DRAM_TEST_EDC_CHECK=1). Counters are cumulative since
+// reset (corr_* saturate at 255); uncorr_* are sticky 0/1 flags.
+static void log_edc_counter_summary(const char* test_name, const std::map<uint32_t, DramEdcSnapshot>& snapshots) {
+    if (snapshots.empty()) {
+        return;
+    }
+
+    log_info(
+        tt::LogTest, "=== {} EDC Counter Summary (cumulative since reset; corrected saturates at 255) ===", test_name);
+    log_info(
+        tt::LogTest,
+        "| {:>8} | {:>14} | {:>4} | {:>8} | {:>8} | {:>7} | {:>7} | {:>9} | {:>9} |",
+        "DeviceId",
+        "bdf",
+        "GDDR",
+        "TempTop",
+        "TempBot",
+        "CorrRd",
+        "CorrWr",
+        "UncorrRd",
+        "UncorrWr");
+
+    for (const auto& [device_id, snap] : snapshots) {
+        const auto bdf = pci_bdf_for_device_id(device_id);
+        if (!snap.available) {
+            log_info(tt::LogTest, "| {:>8} | {:>14} | EDC telemetry unavailable |", device_id, bdf);
+            continue;
+        }
+        for (const auto& [module, m] : snap.modules) {
+            log_info(
+                tt::LogTest,
+                "| {:>8} | {:>14} | {:>4} | {:>7.1f}C | {:>7.1f}C | {:>7} | {:>7} | {:>9} | {:>9} |",
+                device_id,
+                bdf,
+                module,
+                m.temp_top,
+                m.temp_bottom,
+                m.corr_rd,
+                m.corr_wr,
+                m.uncorr_rd ? 1 : 0,
+                m.uncorr_wr ? 1 : 0);
+
+            // Machine-parseable line for test_runner.py to render as a bordered table.
+            log_info(
+                tt::LogTest,
+                "GDDR_EDC bdf={} device_id={} module={} temp_top={:.1f} temp_bottom={:.1f} "
+                "corr_rd={} corr_wr={} uncorr_rd={} uncorr_wr={}",
+                bdf,
+                device_id,
+                module,
+                m.temp_top,
+                m.temp_bottom,
+                m.corr_rd,
+                m.corr_wr,
+                m.uncorr_rd ? 1 : 0,
+                m.uncorr_wr ? 1 : 0);
+        }
+    }
+}
+
+// Chips exercised by any DRAM deployment test in this process.
+// The EDC counters are read once every suite is completed
+static std::mutex g_edc_devices_mutex;
+static std::set<uint32_t> g_edc_devices;
+
+static void register_edc_device(uint32_t device_id) {
+    std::lock_guard<std::mutex> lock(g_edc_devices_mutex);
+    g_edc_devices.insert(device_id);
+}
+
+// One-time EDC telemetry read after all tests finish. gtest runs global-environment TearDown after
+// the last test (and after the fixture closes its devices). EDC counters are ARC firmware telemetry
+// read through the UMD cluster, so open Metal devices are not needed. If the process aborts (for
+// example a dispatch timeout), this does not run.
+class DramEdcEnvironment : public ::testing::Environment {
+public:
+    void TearDown() override {
+        if (!get_dram_edc_check_from_env()) {
+            return;
+        }
+
+        std::set<uint32_t> devices;
+        {
+            std::lock_guard<std::mutex> lock(g_edc_devices_mutex);
+            devices = g_edc_devices;
+        }
+        if (devices.empty()) {
+            return;
+        }
+
+        std::map<uint32_t, DramEdcSnapshot> snapshots;
+        bool pass = true;
+        for (const uint32_t device_id : devices) {
+            snapshots[device_id] = read_edc_snapshot(device_id);
+            pass &= check_edc_uncorrectable(device_id, snapshots[device_id]);
+        }
+
+        log_edc_counter_summary("DRAM Deployment Suite", snapshots);
+
+        EXPECT_TRUE(pass) << "Uncorrectable GDDR EDC error flag set on at least one tested chip";
+    }
+};
+
+[[maybe_unused]] static ::testing::Environment* const g_dram_edc_environment =
+    ::testing::AddGlobalTestEnvironment(new DramEdcEnvironment);
 
 static void accumulate_galaxy_summary(DramGalaxySummary& dst, const DramMultiInstanceSummary& run, uint64_t jobs) {
     dst.jobs += jobs;
@@ -739,12 +1169,15 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
     const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint32_t transfer_len_mode = get_dram_transfer_len_mode_from_env();
+    const uint32_t access_mode = dram_access_mode_to_work_item(get_dram_access_mode_from_env());
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
     log_dram_pattern_mode_once();
+    log_dram_access_mode_once();
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent optimal-worker DRAM deployment running on {} chip(s)", devices_.size());
@@ -761,6 +1194,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
     std::mutex summary_mutex;
     DramPatternTimingSummary pattern_timing;
+    DramBandwidthSummary bandwidth;
 
     auto run_one_chip = [&](size_t chip_index) {
         if (g_stop_requested.load()) {
@@ -769,10 +1203,12 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
         DramGalaxySummary chip_summary{};
         DramPatternTimingSummary chip_pattern_timing{};
+        DramBandwidthSummary chip_bandwidth{};
         bool chip_pass = true;
 
         const auto& mesh_device = devices_[chip_index];
         const auto device_id = mesh_device->get_device_ids()[0];
+        register_edc_device(device_id);
 
         chip_summary.chips_tested = 1;
 
@@ -841,9 +1277,10 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
                         job.write_noc = write_noc;
                         job.read_noc = read_noc;
                         job.max_burst_len = chunk_bytes;
-                        job.transfer_len_mode = 0u;
+                        job.transfer_len_mode = transfer_len_mode;
                         job.skip_writes = 0u;
                         job.skip_reads = 0u;
+                        job.access_mode = access_mode;
 
                         jobs.push_back(job);
                     }
@@ -890,6 +1327,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
         accumulate_galaxy_summary(chip_summary, run, jobs.size());
         accumulate_pattern_timing_summary(chip_pattern_timing, run);
+        accumulate_bandwidth_summary(
+            chip_bandwidth, run, static_cast<uint32_t>(mesh_device->get_clock_rate_mhz()), device_id);
 
         chip_summary.chips.push_back(make_chip_bank_summary(device_id, assignments.size(), run));
 
@@ -943,6 +1382,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
             merge_galaxy_summary(galaxy, chip_summary);
             merge_pattern_timing_summary(pattern_timing, chip_pattern_timing);
+            merge_bandwidth_summary(bandwidth, chip_bandwidth);
             all_pass &= chip_pass;
         }
 
@@ -968,6 +1408,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
         "Persistent Optimal DRAM Deployment",
         pattern_timing,
         std::chrono::duration<double, std::milli>(galaxy_end - galaxy_start).count());
+
+    log_bandwidth_summary("Persistent Optimal DRAM Deployment", bandwidth);
 
     log_info(tt::LogTest, "=== Persistent Optimal DRAM Deployment Loop Summary ===");
     log_info(
@@ -1017,12 +1459,15 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
     const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint32_t transfer_len_mode = get_dram_transfer_len_mode_from_env();
+    const uint32_t access_mode = dram_access_mode_to_work_item(get_dram_access_mode_from_env());
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
     log_dram_pattern_mode_once();
+    log_dram_access_mode_once();
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent all-workers single-DRAM sequential sweep running on {} chip(s)", devices_.size());
@@ -1040,6 +1485,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
 
     std::mutex summary_mutex;
     DramPatternTimingSummary pattern_timing;
+    DramBandwidthSummary bandwidth;
 
     auto run_one_chip = [&](size_t chip_index) {
         if (g_stop_requested.load()) {
@@ -1048,10 +1494,12 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
 
         DramGalaxySummary chip_summary{};
         DramPatternTimingSummary chip_pattern_timing{};
+        DramBandwidthSummary chip_bandwidth{};
         bool chip_pass = true;
 
         const auto& mesh_device = devices_[chip_index];
         const auto device_id = mesh_device->get_device_ids()[0];
+        register_edc_device(device_id);
 
         chip_summary.chips_tested = 1;
 
@@ -1156,9 +1604,10 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
                             job.write_noc = write_noc;
                             job.read_noc = read_noc;
                             job.max_burst_len = chunk_bytes;
-                            job.transfer_len_mode = 0u;
+                            job.transfer_len_mode = transfer_len_mode;
                             job.skip_writes = 0u;
                             job.skip_reads = 0u;
+                            job.access_mode = access_mode;
 
                             jobs_per_core[worker_idx].push_back(job);
                         }
@@ -1189,6 +1638,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
 
             accumulate_galaxy_summary(chip_summary, run, bank_jobs);
             accumulate_pattern_timing_summary(chip_pattern_timing, run);
+            accumulate_bandwidth_summary(
+                chip_bandwidth, run, static_cast<uint32_t>(mesh_device->get_clock_rate_mhz()), device_id);
 
             chip_bank_summary.pass &= run.summary.pass;
 
@@ -1284,6 +1735,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
             chip_summary.chips.push_back(chip_bank_summary);
             merge_galaxy_summary(galaxy, chip_summary);
             merge_pattern_timing_summary(pattern_timing, chip_pattern_timing);
+            merge_bandwidth_summary(bandwidth, chip_bandwidth);
             all_pass &= chip_pass;
         }
     };
@@ -1306,6 +1758,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
         "Persistent All-Workers Single-DRAM Sequential Sweep",
         pattern_timing,
         std::chrono::duration<double, std::milli>(galaxy_end - galaxy_start).count());
+
+    log_bandwidth_summary("Persistent All-Workers Single-DRAM Sequential Sweep", bandwidth);
 
     log_info(tt::LogTest, "=== Persistent All-Workers Single-DRAM Sequential Sweep Loop Summary ===");
     log_info(
@@ -1355,12 +1809,15 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
     const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint32_t transfer_len_mode = get_dram_transfer_len_mode_from_env();
+    const uint32_t access_mode = dram_access_mode_to_work_item(get_dram_access_mode_from_env());
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
     log_dram_pattern_mode_once();
+    log_dram_access_mode_once();
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent partitioned-workers all-DRAM test running on {} chip(s)", devices_.size());
@@ -1378,6 +1835,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
     std::mutex summary_mutex;
     DramPatternTimingSummary pattern_timing;
+    DramBandwidthSummary bandwidth;
 
     auto run_one_chip = [&](size_t chip_index) {
         if (g_stop_requested.load()) {
@@ -1386,10 +1844,12 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
         DramGalaxySummary chip_summary{};
         DramPatternTimingSummary chip_pattern_timing{};
+        DramBandwidthSummary chip_bandwidth{};
         bool chip_pass = true;
 
         const auto& mesh_device = devices_[chip_index];
         const auto device_id = mesh_device->get_device_ids()[0];
+        register_edc_device(device_id);
 
         chip_summary.chips_tested = 1;
 
@@ -1517,9 +1977,10 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
                             job.write_noc = write_noc;
                             job.read_noc = read_noc;
                             job.max_burst_len = chunk_bytes;
-                            job.transfer_len_mode = 0u;
+                            job.transfer_len_mode = transfer_len_mode;
                             job.skip_writes = 0u;
                             job.skip_reads = 0u;
+                            job.access_mode = access_mode;
 
                             jobs_per_core[worker_idx].push_back(job);
                         }
@@ -1550,6 +2011,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
         accumulate_galaxy_summary(chip_summary, run, total_jobs_for_chip);
         accumulate_pattern_timing_summary(chip_pattern_timing, run);
+        accumulate_bandwidth_summary(
+            chip_bandwidth, run, static_cast<uint32_t>(mesh_device->get_clock_rate_mhz()), device_id);
 
         chip_summary.chips.push_back(make_chip_bank_summary(device_id, num_dram_channels, run));
 
@@ -1608,6 +2071,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
             merge_galaxy_summary(galaxy, chip_summary);
             merge_pattern_timing_summary(pattern_timing, chip_pattern_timing);
+            merge_bandwidth_summary(bandwidth, chip_bandwidth);
             all_pass &= chip_pass;
         }
     };
@@ -1630,6 +2094,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
         "Persistent Partitioned Workers All-DRAM",
         pattern_timing,
         std::chrono::duration<double, std::milli>(galaxy_end - galaxy_start).count());
+
+    log_bandwidth_summary("Persistent Partitioned Workers All-DRAM", bandwidth);
 
     log_info(tt::LogTest, "=== Persistent Partitioned Workers All-DRAM Loop Summary ===");
     log_info(

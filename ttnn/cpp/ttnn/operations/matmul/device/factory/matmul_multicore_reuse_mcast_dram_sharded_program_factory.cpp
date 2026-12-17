@@ -415,9 +415,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         mm_kernel_in0_sender_define["IN0_MULTISHARD"] = "1";
     }
     std::map<std::string, std::string> mm_kernel_in1_sender_writer_defines;
+    // The in1 reader fetches the bias bank by bank, at in1's offsets, only when the bias is DRAM-sharded exactly like
+    // in1. Any other bias (DRAM interleaved, the ttnn.from_torch default; L1; another sharding) is read by page id.
+    const bool bias_read_by_page_id =
+        bias.has_value() && !operations::matmul::utilities::fused_bias_sharded_like_dram_width_sharded_in1(
+                                bias->tensor_spec(), in1_tensor.tensor_spec());
     if (bias.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
         mm_kernel_in1_sender_writer_defines["FUSE_BIAS"] = "1";
+        if (bias_read_by_page_id) {
+            mm_kernel_in1_sender_writer_defines["BIAS_READ_BY_PAGE_ID"] = "1";
+        }
     }
     if (workers_per_bank > 1) {
         mm_kernel_in1_sender_writer_defines["SPLIT_DRAM_BANK"] = "1";
@@ -1082,6 +1090,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         });
         in1_sender_writer.compile_time_args.insert({"in3_page_size", bias_buffer_page_size});
         in1_sender_writer.compile_time_args.insert({"in3_num_pages", bias_buffer_num_pages});
+        if (bias_read_by_page_id) {
+            // Bounds the page ids: the padding columns of the last bank have no bias tile to read.
+            in1_sender_writer.compile_time_args.insert(
+                {"bias_width_tiles", bias->tensor_spec().padded_shape()[-1] / bias_tile.get_width()});
+        }
     }
 
     // Compute kernel
