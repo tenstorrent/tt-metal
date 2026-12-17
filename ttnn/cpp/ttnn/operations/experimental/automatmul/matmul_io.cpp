@@ -12,6 +12,7 @@
 // tensors at any M are native (no op here; DESIGN.md §2.24).
 
 #include "native_matmul.hpp"
+#include "automatmul.hpp"  // dt_of (SPM2: was reached through the unity build's batch only)
 
 #include <cctype>
 #include <cstring>
