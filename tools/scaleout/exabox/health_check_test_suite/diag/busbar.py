@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The bus-bar stage: the tier's BUSBAR_STEPS (tiers.py), each a clock-checked quiet then one of metal's loads,
-with the trays' HSCs polled throughout (HEALTH_CHECK.md, "Bus-bar stage"). A lost chip ends the loads; each leg
+"""The bus-bar stage: the tier's BUSBAR_STEPS (diag/busbar_plan.py), each a clock-checked quiet then one of metal's
+loads, with the trays' HSCs polled throughout (HEALTH_CHECK.md, "Bus-bar stage"). A lost chip ends the loads; each leg
 writes its name and boot_id to LEG_FILE, which a reboot keeps, so the next run can say the host rebooted during it."""
 from __future__ import annotations
 
@@ -21,11 +21,12 @@ from typing import Callable
 
 from . import sensors
 from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_lines
-from .common import SUITE_DIR, call_hook, capture, kill_process_group, log, run_group
+from .common import SUITE_DIR, kill_process_group, log, run_group
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import dev_bdfs, resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf, name_chips
+from .hooks import call_hook, capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
 

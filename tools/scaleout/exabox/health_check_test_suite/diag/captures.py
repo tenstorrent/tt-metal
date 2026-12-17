@@ -25,9 +25,10 @@ import time
 from contextlib import nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 from . import aer, sensors
-from .common import SUITE_DIR, log, raw_argv, root_cmd, run, run_with_timeout, write_command_log
+from .common import SUITE_DIR, log, run, run_with_timeout, write_command_log
 from .eth_status import read_pcie_functions
 from .galaxy import expected_bdf, name_chips, parse_bdf_physical
 from .sensors import (
@@ -46,6 +47,7 @@ from .sensors import (
 )
 from .model import PASS, SKIP, WARN, Check, Phase
 from .resets import chip_root_ports
+from .sudo import raw_argv, root_cmd
 
 # SEL records that bear on a lost chip, tray or host: boot failures (FRB), power, voltage, AC loss, watchdog.
 SEL_POWER = "AC lost|Power Supply|Power Unit"
@@ -1301,6 +1303,42 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
         out += fn(bmc, st, d, step, status, args)
     (d / "state.json").write_text(json.dumps(st))
     return out
+
+
+def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[str, str, str], None]:
+    """hooks.CAPTURE for a run: run_event per event into <output_dir>/captures, its findings onto lines. One
+    route (and one ``sudo -n -l`` answer) serves the run; the event 'run-start' writes the run-start record, with
+    CLEAR_FAULTS once per HSC when cfg ``start_clear_faults``. Every event is captured here, once per call_hook. Each
+    line also goes to <output_dir>/captures/findings.live as ``event<TAB>step<TAB>line``, when it is found."""
+    ap = argparse.ArgumentParser()
+    add_args(ap)
+    args = ap.parse_args(
+        [
+            *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
+            *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
+            *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
+            *(["--no-hang-guard"] if cfg.get("hang_guard") is False else []),
+            *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
+        ]
+    )
+    for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings
+        (output_dir / "captures" / stale).unlink(missing_ok=True)
+
+    bmc = Bmc(args.ipmitool, args.i2c_lock)
+
+    def capture(event: str, step: str, status: str) -> None:
+        if event in (*EVENTS, "load", "run-start"):
+            try:
+                new = run_event(event, step, status, output_dir, args, bmc)
+            except Exception as e:  # a capture never ends the run it watches
+                new = [f"capture {event} {step} failed: {e!r}"]
+            lines.extend(new)
+            live = output_dir / "captures" / "findings.live"  # written as found: a killed run keeps them
+            if new:
+                with suppress(OSError), live.open("a", encoding="utf-8") as f:
+                    f.writelines(f"{event}\t{step}\t{ln}\n" for ln in new)
+
+    return capture
 
 
 def main(argv=None) -> int:

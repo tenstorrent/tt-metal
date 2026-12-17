@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from .common import log, raw_argv
+from .common import log
+from .sudo import raw_argv
 from .galaxy import expected_bdf, format_bdf
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 
