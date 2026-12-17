@@ -83,12 +83,11 @@ inline bool math_matmul_init_reuse_a = true;
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
  *
  * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). ADDR_MOD_6, which the
- * row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.
- * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
+ * throttled MOP and the row forms' clear-all row ends use, is programmed by @ref _llk_math_matmul_ for the duration
+ * of each call. The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; does not change the slots programmed here.
- * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5 and 3.
  * @param transpose: True to transpose in1 faces during the multiply.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
  * @param in0_tile_c_dim: Column dimension of an in0 tile.
@@ -96,7 +95,7 @@ inline bool math_matmul_init_reuse_a = true;
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool row_form = false, int in1_order = 0, bool skip_mod5 = false, bool bias_write = false>
 inline void matmul_configure_addrmod(
     const bool transpose,
     const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
@@ -105,7 +104,6 @@ inline void matmul_configure_addrmod(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    static_assert(!(ROW_MOP && THROTTLE_LEVEL), "The row MOP and the throttled MOP both own ADDR_MOD_6");
     constexpr std::uint32_t fidelity_increment = is_high_fidelity(math_fidelity) ? 1 : 0;
     // 16x16 inputs not supported - no dedicated math path; falls to 32x32 default which is incorrect for < 4 faces
     LLK_ASSERT(
@@ -124,28 +122,25 @@ inline void matmul_configure_addrmod(
     // SRCA -- full 16x16 gets used -- hardware will pair cols of A with rows of B
     // D[8,16] = B[8,16] * A[16,16]
     constexpr hal_lib::addr_mod::Math step_srcb_dest_rows {.srcb = {.incr = 8}, .dest = {.incr = 8}};
-    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_srcb_dest_rows>();
+    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod0, step_srcb_dest_rows, bias_write>();
 
-    if constexpr (ROW_MOP)
+    if constexpr (skip_mod5)
     {
-        // reset src, return dest to the current tile's base row (dest cr), increment fidelity if we have more
-        // fidelity phases
-        constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
-            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = fidelity_increment}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity>();
-
-        // The row's last MVMUL: reset srca/srcb/fidelity and return DEST (counter and CR) to the block base, as the
-        // SETRWC(SET_ABD_F) after the per-tile MOP does, so the next run starts from the same state.
-        constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
-            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_all_reset_fidelity>();
+        // the row MOP writes its own ADDR_MOD_5 and runs on ADDR_MOD_3 and 6, its replay on 0, 1, 2 and 4
     }
-    else
+    else if constexpr (!row_form)
     {
         // reset all, increment fidelity if we have more fidelity phases
         constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
             .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = fidelity_increment}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity, bias_write>();
+    }
+    else if constexpr (is_high_fidelity(math_fidelity))
+    {
+        // the row form's phase end returns to the tile base, which the tile end keeps in the DEST carriage return register
+        constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
+            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = 1}};
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity, bias_write>();
     }
 
     if ((is_in0_16x32 && (!is_in1_32x16)) || is_in0_32x16)
@@ -154,13 +149,13 @@ inline void matmul_configure_addrmod(
         {
             // cr=16 before
             constexpr hal_lib::addr_mod::Math next_srca_face_transposed_rewind_srcb {.srca = {.incr = 32}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb, bias_write>();
         }
         else
         {
             // cr=16 before
             constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb, bias_write>();
         }
     }
     else
@@ -168,19 +163,19 @@ inline void matmul_configure_addrmod(
         if (is_in1_32x16)
         {
             constexpr hal_lib::addr_mod::Math next_srca_face_srcb_rows_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 8}, .dest = {.cr = 1}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_srcb_rows_rewind_dest>();
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_srcb_rows_rewind_dest, bias_write>();
         }
         else
         {
             if (transpose)
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_transposed_rewind_srcb {.srca = {.incr = 32}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb, bias_write>();
             }
             else
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb, bias_write>();
             }
         }
     }
@@ -189,7 +184,7 @@ inline void matmul_configure_addrmod(
     {
         // cr=16
         constexpr hal_lib::addr_mod::Math next_srca_face_srcb_rows_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 8}, .dest = {.cr = 1}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_srcb_rows_rewind_dest>();
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_srcb_rows_rewind_dest, bias_write>();
     }
     else if (is_in0_16x32 || is_in0_32x16)
     {
@@ -198,12 +193,12 @@ inline void matmul_configure_addrmod(
             if (transpose)
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_transposed_next_dest_face {.srca = {.incr = 32}, .dest = {.incr = 16}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_transposed_next_dest_face>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_transposed_next_dest_face, bias_write>();
             }
             else
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_next_dest_face {.srca = {.incr = 16}, .dest = {.incr = 16}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_next_dest_face>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_next_dest_face, bias_write>();
             }
         }
         else
@@ -211,19 +206,19 @@ inline void matmul_configure_addrmod(
             if (transpose)
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_transposed_rewind_srcb {.srca = {.incr = 32}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_transposed_rewind_srcb>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_transposed_rewind_srcb, bias_write>();
             }
             else
             {
                 constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_rewind_srcb>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_rewind_srcb, bias_write>();
             }
         }
     }
     else
     {
         constexpr hal_lib::addr_mod::Math rewind_srca_next_srcb_half {.srca = {.cr = 1}, .srcb = {.incr = 32, .cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half>();
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half, bias_write>();
     }
 
     if (is_in0_16x32)
@@ -234,12 +229,14 @@ inline void matmul_configure_addrmod(
             {
                 // srca=16
                 constexpr hal_lib::addr_mod::Math next_faces_srca_cr_clear_dest {.srca = {.incr = 16, .cr = 1}, .srcb = {.incr = 16}, .dest = {.clr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_srca_cr_clear_dest>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_srca_cr_clear_dest, bias_write>();
             }
             else
             {
-                constexpr hal_lib::addr_mod::Math next_faces_clear_dest {.srca = {.incr = 16}, .srcb = {.incr = 16}, .dest = {.clr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_clear_dest>();
+                // the row form keeps the tile base in the carriage return register, so the body returns to it instead of to 0
+                constexpr hal_lib::addr_mod::Math next_faces_clear_dest {
+                    .srca = {.incr = 16}, .srcb = {.incr = 16}, .dest = {.clr = row_form ? 0 : 1, .cr = row_form ? 1 : 0}};
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_clear_dest, bias_write>();
             }
         }
         else
@@ -249,24 +246,24 @@ inline void matmul_configure_addrmod(
                 // srca=16
                 constexpr hal_lib::addr_mod::Math next_faces_set_cr_rewind_dest {
                     .srca = {.incr = 16, .cr = 1}, .srcb = {.incr = 16, .cr = 1}, .dest = {.cr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_set_cr_rewind_dest>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_set_cr_rewind_dest, bias_write>();
             }
             else
             {
                 constexpr hal_lib::addr_mod::Math next_faces_srcb_cr_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 16, .cr = 1}, .dest = {.cr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_srcb_cr_rewind_dest>();
+                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_srcb_cr_rewind_dest, bias_write>();
             }
         }
     }
     else if (is_in0_32x16)
     {
         constexpr hal_lib::addr_mod::Math rewind_srca_next_srcb_face {.srca = {.cr = 1}, .srcb = {.incr = 16, .cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, rewind_srca_next_srcb_face>();
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_next_srcb_face, bias_write>();
     }
     else if (is_in1_32x16)
     {
         constexpr hal_lib::addr_mod::Math rewind_srca_step_srcb_next_dest_face {.srca = {.cr = 1}, .srcb = {.incr = 8}, .dest = {.incr = 16, .cr = 1}};
-        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face>();
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face, bias_write>();
     }
     else
     {
@@ -274,15 +271,26 @@ inline void matmul_configure_addrmod(
         {
             // cr=32 before, cr+48=16 after wrapping
             constexpr hal_lib::addr_mod::Math wrap_srcb_transposed {.srca = {.incr = 16, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb_transposed>();
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb_transposed, bias_write>();
         }
         else
         {
             // cr=32 before, cr+48=16 after wrapping
             constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb, bias_write>();
         }
     }
+}
+
+// The address mod that clears every counter, fidelity included (srca, srcb and dest cleared, the phase reset), written to Slot:
+// ADDR_MOD_6 for the throttled HiFi MOP's tile end and the row forms' clear-all row end (the matmul call writes it and restores the SFPU invariant,
+// dest += 2, before returning), ADDR_MOD_3 for the last MVMUL of the end fold.
+template <hal::AddressModifier Slot = hal::AddressModifier::AddrMod6>
+inline void matmul_set_clear_all_addrmod()
+{
+    constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
+        .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
+    hal_lib::addr_mod::set_with_bias<Slot, rewind_all_reset_fidelity, false /*WriteBias*/>();
 }
 
 /**
@@ -292,8 +300,6 @@ inline void matmul_configure_addrmod(
  * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the
- *         last-loop ops, not replayed.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -302,7 +308,7 @@ inline void matmul_configure_addrmod(
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, bool ROW_MOP, std::uint32_t reuse_dir = 0>
+template <MathFidelity math_fidelity, int in1_order = 0, bool load_only = false, bool end_fold = false, std::uint32_t reuse_dir = 0>
 inline void matmul_configure_mop(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -320,6 +326,9 @@ inline void matmul_configure_mop(
     // Col major layout in dest only impacts destination address increment
     // if col major layout faces are ordered as f0,f2,f1,f3
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
+    // main's ROW_MOP is fixed false here and its arms below are compiled out: the row MOP of this stack is built by matmul_configure_row_mop and
+    // matmul_configure_mop_rows_tiny (load_only), which direct callers of the LLK reach through the row_mop and tile_mop template arguments of the init
+    constexpr bool ROW_MOP = false;
 
     const bool reuse_a        = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
@@ -432,20 +441,8 @@ inline void matmul_configure_mop(
 
     const std::uint32_t replay_op = hal::replay::get_operation(replay_range);
 
-    if constexpr (ROW_MOP)
+    if constexpr (load_only)
     {
-        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3
-        // (reset srca/srcb, dest to the tile base, increment phase: addr_mod_5).
-        const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
-        // B3A3 of a tile's last phase: clear the per-tile source, reset srca/srcb/fidelity, dest to the next tile (addr_mod_6).
-        // Stored for a single-tile row too; the MOP never issues it there.
-        const std::uint32_t last_phase_op = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>
-                                                    : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>;
-        // B3A3 of the row's last tile: also release the reused source and reset all counters to the block base
-        // (addr_mod_3), replacing the per-tile path's end-of-row SETRWC.
-        hal::mop::program(hal::mop::loop(row_tiles, hal::mop::loop(inner_loops, replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
-                              .patch(hal::mop::last_inner, last_phase_op)
-                              .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>));
         return;
     }
 
@@ -461,6 +458,180 @@ inline void matmul_configure_mop(
     }
 }
 
+// The ADDR_MOD_6 invariant of hw_configure (dest += 2); no Blackhole writer sets a bias on ADDR_MOD_6, so its bias word stays 0.
+inline void matmul_restore_addrmod_6()
+{
+    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod6, hal_lib::addr_mod::InvariantAddrMod6, false /*WriteBias*/>();
+}
+
+// DEST rows of a 32x32 tile; the packing of a block's dims (ct_dim in the
+// high half, rt_dim in the low half) that matmul_row_mop_dims keeps
+inline constexpr std::uint32_t matmul_dest_tile_rows = 64;
+inline constexpr std::uint32_t matmul_dims_ct_shift  = 16;
+inline constexpr std::uint32_t matmul_dims_rt_mask   = 0xFFFF;
+
+// Block the row MOP was programmed for (ct_dim << 16 | rt_dim); zero when the row_mop init fell back to the tile MOP.
+inline std::uint32_t matmul_row_mop_dims = 0;
+
+// ttsim pushes a whole MOP expansion into its 512-entry instruction FIFO at once, which a row MOP of 8 HiFi4 tiles
+// (512 MVMULs) overflows, so there matmul keeps the tile MOP.
+#if defined(TT_METAL_TTSIM)
+inline constexpr bool matmul_row_mop_supported = false;
+#else
+inline constexpr bool matmul_row_mop_supported = true;
+#endif
+
+constexpr std::uint32_t matmul_block_dims(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    return (ct_dim << matmul_dims_ct_shift) | rt_dim;
+}
+
+// DEST rows from one tile of a reuse row to the next: the next tile along ct, or ct_dim tiles on along rt.
+constexpr std::uint32_t matmul_row_dest_stride(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    return ((ct_dim >= rt_dim) ? 1 : ct_dim) * matmul_dest_tile_rows;
+}
+
+// Program the DEST word of ADDR_MOD_3: the end of a row tile moves DEST on through the carriage return register.
+inline void matmul_set_row_tile_end_dest(const std::uint32_t dest_tile_stride)
+{
+    constexpr hal_lib::addr_mod::Math row_tile_end {.dest = {.incr = matmul_dest_tile_rows, .cr = 1}, .fidelity = {.clr = 1}};
+    // the reuse-a rows step one tile (64 DEST rows): an immediate write is 8 cycles of TRISC time cheaper per init than composing the word
+    if (dest_tile_stride == matmul_dest_tile_rows)
+    {
+        hal_lib::addr_mod::set_dest<hal::AddressModifier::AddrMod3, row_tile_end>();
+    }
+    else
+    {
+        hal_lib::addr_mod::set_dest<hal::AddressModifier::AddrMod3, row_tile_end>(dest_tile_stride & DEST_INCR_MASK);
+    }
+}
+
+// Record MVMUL 1 to 15 of a full 32x32 tile; the MOP issues the 16th, which ends the phase, the tile or the row. tile_shape adds the
+// tile end the row MOP never replays: on main's record shape the SFPI replay optimization leaves the kernel's SFPU loops as main's.
+template <bool tile_shape = false>
+inline void matmul_load_row_replay([[maybe_unused]] const bool reuse_a = true)
+{
+    hal::replay::record(
+        hal::replay::BufferRange {ckernel::math::replay_buf_offset, tile_shape ? 16 : 15},
+        [reuse_a]
+        {
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
+
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+            hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+            if constexpr (tile_shape)
+            {
+                if (reuse_a)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>();
+                }
+                else
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>();
+                }
+            }
+        });
+}
+
+// The row builders (matmul_configure_row_mop, matmul_configure_mop_rows, matmul_configure_mop_rows_tiny) repeat the
+// tile end source word and the MOP setup: a change to one of them (the row end fold of the reuse_b rows, for example) is made in every copy.
+// Build the matmul MOP for a whole reuse row of full 32x32 tiles, the opt-in form of @ref matmul_configure_mop.
+template <MathFidelity math_fidelity, int in1_order = 0>
+inline void matmul_configure_row_mop(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    const bool full_tiles = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM) && (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
+    if (!full_tiles)
+    {
+        matmul_row_mop_dims = 0;
+        // the tile MOP runs on ADDR_MOD_5, which the row MOP init did not write
+        constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
+            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = is_high_fidelity(math_fidelity) ? 1u : 0u}};
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity, false /*WriteBias*/>();
+        matmul_configure_mop<math_fidelity, in1_order>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        return;
+    }
+
+    constexpr bool high_fidelity               = is_high_fidelity(math_fidelity);
+    constexpr std::uint32_t fidelity_increment = high_fidelity ? 1 : 0;
+    const bool reuse_a                         = ct_dim >= rt_dim;
+
+    constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
+        .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = fidelity_increment}};
+    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity, false /*WriteBias*/>();
+    {
+        // the source and bias words of ADDR_MOD_3 are constants; its DEST word carries the run-time stride
+        constexpr hal_lib::addr_mod::Math row_tile_end {.srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}};
+        hal_lib::addr_mod::set_src<hal::AddressModifier::AddrMod3, row_tile_end>();
+    }
+    matmul_set_row_tile_end_dest(matmul_row_dest_stride(ct_dim, rt_dim));
+
+    matmul_load_row_replay();
+
+    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+        hal::mop::program(hal::mop::loop(reuse_a ? ct_dim : rt_dim, hal::mop::loop(inner_loops, hal::replay::get_operation(hal::replay::BufferRange {ckernel::math::replay_buf_offset, 15}), hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
+                          .patch(hal::mop::last_inner, reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>
+                                                : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcB>)
+                          .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>));
+    matmul_row_mop_dims = matmul_block_dims(ct_dim, rt_dim);
+}
+
+// Run a matmul block on the row MOP of @ref matmul_configure_row_mop: one DEST offset and one MOP per reuse row. The block may differ from
+// the init's in its dims but not in its reuse direction: the source the row end clears is fixed by the MOP at init, so the call takes the
+// direction the init recorded (matmul_init_reuse_a), not its own ct_dim >= rt_dim. A call whose dims point the other way (an LLK_ASSERT in
+// _llk_math_matmul_ in assert builds) is clamped to the init's direction in every build.
+inline void matmul_run_row_mop(const std::uint32_t dst_index, const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    const std::uint32_t programmed_dims = matmul_row_mop_dims;
+    const bool reuse_a                  = matmul_init_reuse_a;
+    if (matmul_block_dims(ct_dim, rt_dim) != programmed_dims)
+    {
+        const std::uint32_t programmed_ct = programmed_dims >> matmul_dims_ct_shift;
+        const std::uint32_t programmed_rt = programmed_dims & matmul_dims_rt_mask;
+        const std::uint32_t dest_stride   = matmul_row_dest_stride(ct_dim, rt_dim);
+        if (dest_stride != matmul_row_dest_stride(programmed_ct, programmed_rt))
+        {
+            matmul_set_row_tile_end_dest(dest_stride);
+        }
+        const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
+        if (row_tiles != (reuse_a ? programmed_ct : programmed_rt))
+        {
+            // update waits for the MOP expander, which reads its outer loop count while it expands
+            hal::mop::update(hal::mop::outer_count(row_tiles));
+        }
+        matmul_row_mop_dims = matmul_block_dims(ct_dim, rt_dim);
+    }
+    const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+    matmul_set_clear_all_addrmod();
+    for (std::uint32_t t = 0; t < t_dim; t++)
+    {
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t : t));
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+    }
+    matmul_restore_addrmod_6();
+}
+
 // Whether the default math path should run the row form (tile_mop false) for the keys a kernel fixes at compile time;
 // see @ref matmul_default_form.
 template <MathFidelity math_fidelity, DstSync dst_sync, bool fp32_dest, std::uint32_t kt_per_section, DataFormat out_format>
@@ -468,6 +639,164 @@ constexpr bool matmul_math_row_form()
 {
     constexpr char form = matmul_default_form<math_fidelity, dst_sync, fp32_dest, kt_per_section, out_format>();
     return form == 'r' || form == 'R';
+}
+
+// DEST stride (rows) the default row form was programmed with; zero when the last matmul init programmed another MOP.
+inline std::uint32_t matmul_rows_dest_stride = 0;
+
+// Whether the default row form's last MVMUL of a reuse row also frees the reused source and carries the DEST on, so the rows
+// of a block run back to back (reuse_a only: its rows are contiguous in DEST).
+inline bool matmul_rows_fold = false;
+
+// Default form for full 32x32 tiles: one MOP per reuse row, its tile count carried in the MOP instruction. The init writes
+// ADDR_MOD_3 and ADDR_MOD_5; the reuse_b row end fold's ADDR_MOD_6 is written and restored by each call.
+template <MathFidelity math_fidelity, bool row_end_fold = false, bool tile_record = false>
+inline void matmul_configure_mop_rows(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
+    const bool reuse_a           = ct_dim >= rt_dim;
+
+    {
+        constexpr hal_lib::addr_mod::Math row_tile_end {.srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}};
+        hal_lib::addr_mod::set_src<hal::AddressModifier::AddrMod3, row_tile_end>();
+    }
+    const std::uint32_t dest_stride = matmul_row_dest_stride(ct_dim, rt_dim);
+    matmul_set_row_tile_end_dest(dest_stride);
+    matmul_load_row_replay<tile_record>(reuse_a);
+
+    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+    const std::uint32_t tile_end        = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>
+                                                : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcB>;
+    // LoFi rows are unpack or pack bound and ran no faster, a few slower
+    const bool fold   = reuse_a && high_fidelity;
+    const bool fold_b = row_end_fold && !reuse_a;
+    // fold_b clears all counters and the DEST position of the column through ADDR_MOD_6, which matmul_run_mop_rows programs
+        hal::mop::program(hal::mop::loop(reuse_a ? ct_dim : rt_dim, hal::mop::loop(inner_loops, hal::replay::get_operation(hal::replay::BufferRange {ckernel::math::replay_buf_offset, 15}), hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
+                          .patch(hal::mop::last_inner, tile_end)
+                          .patch(hal::mop::last_outer, fold ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both> : fold_b ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both> : tile_end));
+    matmul_rows_dest_stride = dest_stride;
+    if constexpr (high_fidelity)
+    {
+        matmul_rows_fold = fold;
+    }
+}
+
+// Whether the row form serves the in0 tiles of at most 16 rows by 32 columns, and the in1 32x16 bodies: one MOP per
+// reuse row, the body of @ref matmul_configure_mop without its phase end, which the MOP issues (the phase end of every
+// phase, the tile end on the last). The 8 MVMUL in1 32x16 body (in0 32x32) moves the DEST carriage return to row 16 half way, so it keeps
+// the tile MOP; only the 4 MVMUL body (in0 16x32) is served.
+inline bool matmul_tiny_rows_supported(
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const std::uint32_t transpose,
+    const bool allow_16_rows,
+    const int in1_order = 0)
+{
+    const bool is_in0_16x32 = (in0_tile_r_dim <= (allow_16_rows ? FACE_R_DIM : FACE_R_DIM / 2)) && (in0_tile_c_dim > FACE_C_DIM);
+    const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
+    static_cast<void>(in1_order);
+    return !transpose && ((is_in0_16x32 && !is_in1_32x16) || (is_in1_32x16 && is_in0_16x32));
+}
+
+template <MathFidelity math_fidelity, int in1_order = 0, bool row_end_fold = false>
+inline void matmul_configure_mop_rows_tiny(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
+    const bool reuse_a           = ct_dim >= rt_dim;
+
+    matmul_configure_mop<math_fidelity, in1_order, true /*load_only*/>(
+        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    {
+        constexpr hal_lib::addr_mod::Math row_tile_end {.srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}};
+        hal_lib::addr_mod::set_src<hal::AddressModifier::AddrMod3, row_tile_end>();
+    }
+    const std::uint32_t dest_stride = matmul_row_dest_stride(ct_dim, rt_dim);
+    matmul_set_row_tile_end_dest(dest_stride);
+
+    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+    const bool is_in1_32x16             = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
+    const bool is_in0_32x32             = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    const std::uint32_t replay_words    = is_in1_32x16 ? (is_in0_32x32 ? 7 : 3) : (partial_face ? 3 : 7);
+    const std::uint32_t tile_end        = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>
+                                                : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcB>;
+    // reuse_b rows with row_end_fold end on a MVMUL that frees both sources and clears the counters through ADDR_MOD_6, as in
+    // matmul_configure_mop_rows: matmul_run_mop_rows then skips the row's SETRWC, so the row end must free the held source itself
+    const bool fold_b = row_end_fold && !reuse_a;
+        hal::mop::program(hal::mop::loop(reuse_a ? ct_dim : rt_dim, hal::mop::loop(inner_loops, hal::replay::get_operation(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_words}), hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
+                          .patch(hal::mop::last_inner, tile_end)
+                          .patch(hal::mop::last_outer, fold_b ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both> : tile_end));
+    matmul_rows_dest_stride = dest_stride;
+    if constexpr (high_fidelity)
+    {
+        matmul_rows_fold = false;
+    }
+}
+
+// Run a matmul block on the MOP of matmul_configure_mop_rows, one MOP per reuse row. The block may differ from the init's in its dims but not
+// in its reuse direction: the source the row end clears is fixed at init, so the call takes the direction the init recorded
+// (matmul_init_reuse_a), not its own ct_dim >= rt_dim. A call whose dims point the other way (an LLK_ASSERT in _llk_math_matmul_ in assert
+// builds) is clamped to the init's direction in every build.
+template <MathFidelity math_fidelity, bool row_end_fold = false>
+inline void matmul_run_mop_rows(std::uint32_t dst_index, const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    const bool reuse_a = matmul_init_reuse_a;
+    // with reuse_a the stride is one tile whatever the block, as the init programmed it
+    if (!reuse_a && (ct_dim * matmul_dest_tile_rows != matmul_rows_dest_stride))
+    {
+        matmul_rows_dest_stride = ct_dim * matmul_dest_tile_rows;
+        matmul_set_row_tile_end_dest(matmul_rows_dest_stride);
+    }
+    const std::uint32_t t_dim  = reuse_a ? rt_dim : ct_dim;
+    const std::uint32_t t_step = reuse_a ? ct_dim : 1;
+    const bool fold_b          = row_end_fold && !reuse_a;
+    if (fold_b)
+    {
+        matmul_set_clear_all_addrmod();
+    }
+    // a non-zero count in bits 10 to 19 of a math MOP replaces the programmed outer loop (tt_mop_decode.sv)
+    const hal::Operation row_mop = hal::mop::Runner<hal::mop::MopTemplate::Template1>::operation(reuse_a ? ct_dim : rt_dim);
+    if (is_high_fidelity(math_fidelity) && matmul_rows_fold)
+    {
+        // each row ends on the DEST carriage return of the next, so one base and back to back MOPs serve the block
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+        for (std::uint32_t t = 0; t < t_dim; t++)
+        {
+            hal::run(row_mop);
+        }
+        hal::counters::rwc::set<hal::counters::rwc::MathCounter {.dest = hal::counters::rwc::Set(0)}>();
+        return;
+    }
+    for (std::uint32_t t = 0; t < t_dim; t++, dst_index += t_step)
+    {
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+        hal::run(row_mop);
+        // freeing the held source on the row's last MVMUL, a cycle earlier, slowed unpack-bound blocks; with fold_b the row's last MVMUL
+        // freed both sources and cleared the counters (the full and the tiny builder both end a reuse_b row that way)
+        if (!fold_b)
+        {
+            if (reuse_a)
+            {
+                hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>>();
+            }
+            else
+            {
+                hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
+            }
+        }
+    }
+    if (fold_b)
+    {
+        matmul_restore_addrmod_6();
+    }
 }
 
 /**
@@ -616,7 +945,8 @@ static std::uint32_t matmul_mop_throttle_level = 0;
  *
  * True iff the caller asked for the row MOP and THROTTLE_LEVEL is 0 (throttling owns the MOP and hal::AddressModifier::AddrMod6). The row
  * MOP runs the same MVMULs into the same DEST rows as the per-tile MOP, so results are bit-identical. Full 32x32 tiles
- * only, and every execute must pass the init's ct_dim and rt_dim (checked under LLK asserts). See
+ * only. The live row MOP is the row_mop form (@ref matmul_configure_row_mop), whose execute reprograms the row MOP for a block of other
+ * dims; this function only decides the ROW_MOP path of main, which is compiled out here (see ROW_MOP in @ref matmul_configure_mop). See
  * @ref matmul_configure_mop and @ref matmul_configure_addrmod for the loop structure and address mods. Single source
  * of truth for the init and execute sides.
  *
@@ -766,8 +1096,6 @@ inline void matmul_configure_mop_throttled(
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5}.
  *         Init records the MOP it programmed in @ref ckernel::math::matmul_mop_throttle_level.
- * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop (ignored when THROTTLE_LEVEL > 0); also programs
- *         ADDR_MOD_3.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). in0 faces shorter than 16 rows (1/2/4/8x32 tiles)
  *        use the partial-face MVMUL sequence.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA).
@@ -776,10 +1104,18 @@ inline void matmul_configure_mop_throttled(
  * @param rt_dim: Number of row tiles in the output block.
  * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this
  *        thread's calls (matmul_runtime_reuse_a), and the unpack thread's init must be given the same value.
+ * @tparam row_mop: One MOP per reuse row with THROTTLE_LEVEL 0 and full 32x32 tiles; _llk_math_matmul_ must pass the same value.
+ * @tparam tile_mop: True (the default, main's form): one MOP and one DEST offset write per output tile. False opts into the default row form,
+ *         one MOP per reuse row for full 32x32 tiles at THROTTLE_LEVEL 0; _llk_math_matmul_ must pass the same value.
+ * @tparam tiny_16_rows: Lets the row form serve 16 row in0 tiles (8 rows and fewer always); false at DestSync.Half with a 32-bit DEST, where it is slower.
+ * @tparam row_end_fold: Ends each row of the default row form with reuse_b (rt_dim > ct_dim) on a MVMUL that frees both sources and clears
+ *         the counters through ADDR_MOD_6, one SETRWC less per row; the matmul call programs ADDR_MOD_6 and restores its invariant.
+ * @tparam size: True in LLK_SIZE_MODE kernels: no row form runs there, so the tile MOP init keeps the row form's DEST stride tracker untouched.
+ * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this
+ *        thread's calls (matmul_runtime_reuse_a), and the unpack thread's init must be given the same value.
  * @note Asserts the in0 x in1 pair with @ref matmul_supports_tensor_shapes (when LLK asserts are on).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_matmul_init_ which feeds SrcA/SrcB.
- * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args (with the row MOP, also this
- *       init's ct_dim and rt_dim).
+ * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args.
  * @note Establishes the operand-driven DEFAULT Src zero-substitution state; @ref
  *       _llk_math_matmul_ asserts this precondition under LLK asserts, so a prior op that left PRESERVE
  *       must be followed by this init (or a format-changing reconfig) before the matmul.
@@ -787,7 +1123,7 @@ inline void matmul_configure_mop_throttled(
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL      = 0,
-    bool ROW_MOP            = false,
+    bool row_mop            = false,
     bool tile_mop           = true,
     int in1_order           = 0,
     bool tiny_16_rows       = false,
@@ -796,7 +1132,8 @@ template <
     bool row_end_fold       = false,
     std::uint32_t key_ct    = 0,
     std::uint32_t key_rt    = 0,
-    bool bias_write         = false>
+    bool bias_write         = false,
+    bool size               = false>
 inline void _llk_math_matmul_init_(
     const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
@@ -808,14 +1145,13 @@ inline void _llk_math_matmul_init_(
     LLK_ASSERT(reuse_dir != 3 || held_a <= 1, "matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)");
     matmul_init_held_a<reuse_dir>(held_a);
     // the block keys, when given, fold the dimension dependent work of the init (strides, MOP words) into constants
+    constexpr bool run_end_fold = end_fold && !(key_ct == 1 && key_rt == 1);
     constexpr bool fold_keys   = key_ct != 0 && key_rt != 0 && !(key_ct == 1 && key_rt == 1);
     const std::uint32_t blk_ct = fold_keys ? key_ct : ct_dim;
     const std::uint32_t blk_rt = fold_keys ? key_rt : rt_dim;
     LLK_ASSERT(key_ct == 0 || key_ct == ct_dim, "matmul: the ct_dim key differs from ct_dim");
     LLK_ASSERT(key_rt == 0 || key_rt == rt_dim, "matmul: the rt_dim key differs from rt_dim");
-    static_assert(
-        reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!ROW_MOP && (tile_mop || THROTTLE_LEVEL > 0)),
-        "a forced reuse direction runs on the tile MOP");
+    static_assert(reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!row_mop && (tile_mop || THROTTLE_LEVEL > 0)), "a forced reuse direction runs on the tile MOP");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_matmul_init_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_matmul_init_", in1_tensor_shape);
     LLK_ASSERT(matmul_supports_tensor_shapes(in0_tensor_shape, in1_tensor_shape), "matmul does not support this in0 x in1 tile-shape pair");
@@ -831,23 +1167,12 @@ inline void _llk_math_matmul_init_(
     // step SrcA by 32 rows past the 16 the tile fills (stale SrcA, silently wrong)
     LLK_ASSERT(!(transpose && (in1_tile_r_dim == FACE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM)), "Transpose with input 1 dimensions 16x32 not supported");
 
-    constexpr bool row_mop = matmul_runs_row_mop<THROTTLE_LEVEL, ROW_MOP>();
-    if constexpr (row_mop)
-    {
-        LLK_ASSERT(
-            matmul_row_mop_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face),
-            "The matmul row MOP only supports full 32x32 tiles");
-        LLK_ASSERT_BLOCK(llk_assert_matmul_row_mop_ct_dim = ct_dim);
-        LLK_ASSERT_BLOCK(llk_assert_matmul_row_mop_rt_dim = rt_dim);
-    }
-
-    matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, row_mop>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-
-    // The throttled replay sequence is written for full 32x32 tiles and wedges the math thread on any
-    // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.
     if constexpr (THROTTLE_LEVEL > 0)
     {
+        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(
+            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        // The throttled replay sequence is written for full 32x32 tiles and wedges the math thread on any
+        // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.
         if (matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
         {
             matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL, reuse_dir>(
@@ -856,13 +1181,50 @@ inline void _llk_math_matmul_init_(
         }
         else
         {
-            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, false /*end_fold*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = 0;
         }
     }
+    else if constexpr (row_mop)
+    {
+        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, true /*skip_mod5*/, bias_write>(
+            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        matmul_configure_row_mop<math_fidelity, in1_order>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    }
+    else if constexpr (tile_mop || !matmul_row_mop_supported)
+    {
+        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(
+            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        // a call built for the row form (matmul_plain_row_form) checks the stride, so a tile init after a row init clears it; size mode runs no row form
+        if constexpr (!size)
+        {
+            matmul_rows_dest_stride = 0;
+        }
+        matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, run_end_fold, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    }
     else
     {
-        matmul_configure_mop<math_fidelity, row_mop, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        if ((in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM) && (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM))
+        {
+            matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, true /*row_form*/, 0 /*in1_order*/, false /*skip_mod5*/, bias_write>(transpose);
+            matmul_configure_mop_rows<math_fidelity, row_end_fold>(blk_ct, blk_rt);
+        }
+        else if (matmul_tiny_rows_supported(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, transpose, tiny_16_rows, in1_order))
+        {
+            matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, true /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(
+                transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop_rows_tiny<math_fidelity, in1_order, row_end_fold>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        }
+        else
+        {
+            matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(
+                transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_rows_dest_stride = 0;
+            matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, false /*end_fold*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        }
+    }
+    if constexpr (THROTTLE_LEVEL == 0)
+    {
         math::matmul_mop_throttle_level = 0;
     }
     matmul_record_init_reuse_a<reuse_dir>(blk_ct, blk_rt);
@@ -875,6 +1237,24 @@ inline void _llk_math_matmul_init_(
     // llk_math_reconfig_data_format_srca(old, new) skips the LLK reconfig entirely when old == new format, so on a
     // same-format reconfig the reset never runs. Without this line MVMUL would inherit a stale keep-denormals flag
     // (denormal Src results differ). Mirrors what reduce/transpose/datacopy inits already do.
+    ckernel::math::_configure_default_zero_flag_state_();
+}
+
+// The row form of @ref _llk_math_matmul_init_ for full 32x32 tiles at no throttle, inlined whole: out of line, its record no longer
+// shapes the caller's SFPU code.
+template <MathFidelity math_fidelity, bool row_end_fold, std::uint32_t key_ct, std::uint32_t key_rt, bool bias_write>
+__attribute__((always_inline, flatten)) inline void _llk_math_matmul_init_rows_(
+    const std::uint32_t transpose, const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    constexpr bool fold_keys   = key_ct != 0 && key_rt != 0 && !(key_ct == 1 && key_rt == 1);
+    const std::uint32_t blk_ct = fold_keys ? key_ct : ct_dim;
+    const std::uint32_t blk_rt = fold_keys ? key_rt : rt_dim;
+    matmul_configure_addrmod<math_fidelity, 0, true /*row_form*/, 0 /*in1_order*/, false /*skip_mod5*/, bias_write>(transpose);
+    matmul_configure_mop_rows<math_fidelity, row_end_fold, true>(blk_ct, blk_rt);
+    math::matmul_mop_throttle_level = 0;
+    matmul_init_reuse_a = matmul_reuse_a<0>(blk_ct, blk_rt);
+    LLK_ASSERT_BLOCK(math_matmul_init_reuse_a = matmul_reuse_a<0>(blk_ct, blk_rt));
+    hal_lib::reset_counters_abd_f();
     ckernel::math::_configure_default_zero_flag_state_();
 }
 
@@ -896,24 +1276,25 @@ inline void _llk_math_matmul_uninit_()
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; must match the value used at init.
- * @tparam ROW_MOP: Whether init built the row MOP; must match the value used at init.
  * @tparam reuse_dir: The reuse direction the init was built with (see llk_matmul_forms.h). 0 holds in0 in SrcB when ct_dim >= rt_dim, whichever
  *         block dimension is larger decides only in this direction; the direction of a call must match the init's (asserted), and a forced
  *         direction (not 0) runs on the tile MOP.
+ * @tparam row_mop: True when the init built the one MOP per reuse row form of @ref matmul_configure_row_mop (full 32x32 tiles, THROTTLE_LEVEL 0);
+ *         the call then also reprograms the row MOP for a block of other dims. Must be the value passed to @ref _llk_math_matmul_init_.
+ * @tparam tile_mop: True (the default) when the init built the tile MOP, one MOP and one DEST offset write per output tile; false when it built
+ *         one MOP per reuse row for full 32x32 tiles at THROTTLE_LEVEL 0. Must be the value passed to @ref _llk_math_matmul_init_.
  * @param dst_index: Base tile index into the destination register for the output block.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
+ * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one unpacked in0/in1 set
+ *        (one @ref _llk_unpack_AB_matmul_ call) per step. The same as k_steps calls with k_steps = 1.
  * @param held_a: Which operand the reuse row holds, read only with reuse_dir 3 (other directions fold it away): 0 holds in1 (SrcA),
  *        1 holds in0 (SrcB), matmul_held_a_init (the default) the one the reuse_dir 3 init chose. The unpack thread must be given the same
  *        value.
- * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one
- *        unpacked in0/in1 set (one @ref _llk_unpack_AB_matmul_ call) per step. Equivalent to k_steps calls with
- *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
- *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
- *       ct_dim and rt_dim must also match the init.
- * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 at entry and restores its dest += 2
- *       invariant before returning, so SFPU ops can follow in the same kernel.
+ *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state.
+ * @note With a MOP that ends on ADDR_MOD_6 (the row MOP, the row form's reuse_b row end, the throttled HiFi MOP at levels
+ *       1 to 3), programs ADDR_MOD_6 at entry and restores its dest += 2 invariant before returning, so SFPU ops can follow.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
  * @note reuse_dir 0 runs the direction the init programmed (matmul_init_reuse_a, written by every init), not the one of this call's ct_dim >= rt_dim;
  *       a call whose block picks the other direction is reported by an LLK assert
@@ -922,7 +1303,7 @@ inline void _llk_math_matmul_uninit_()
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL      = 0,
-    bool ROW_MOP            = false,
+    bool row_mop            = false,
     bool tile_mop           = true,
     std::uint32_t reuse_dir = 0,
     bool row_end_fold       = false,
@@ -953,9 +1334,10 @@ inline void _llk_math_matmul_(
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity>();
     }
 
-    static_assert(
-        reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!ROW_MOP && (tile_mop || THROTTLE_LEVEL > 0)),
-        "a forced reuse direction runs on the tile MOP");
+    static_assert(reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!row_mop && (tile_mop || THROTTLE_LEVEL > 0)), "a forced reuse direction runs on the tile MOP");
+    // main's ROW_MOP is fixed false here and its path below is compiled out: the row form of this call is row_mop's (matmul_run_row_mop),
+    // which direct callers of the LLK reach through the row_mop template argument; the compute API passes false
+    constexpr bool ROW_MOP = false;
     const bool reuse_a          = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);
     const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim; // reuse-dim
@@ -998,6 +1380,29 @@ inline void _llk_math_matmul_(
         // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
         hal_lib::addr_mod::restore_addr_mod6();
         return;
+    }
+
+    if constexpr (row_mop && THROTTLE_LEVEL == 0)
+    {
+        if (matmul_row_mop_dims != 0)
+        {
+            for (std::uint32_t k = 0; k < k_steps; k++)
+            {
+                matmul_run_row_mop(dst_index, ct_dim, rt_dim);
+            }
+            return;
+        }
+    }
+    else if constexpr (!tile_mop && matmul_row_mop_supported && THROTTLE_LEVEL == 0)
+    {
+        if (matmul_rows_dest_stride != 0)
+        {
+            for (std::uint32_t k = 0; k < k_steps; k++)
+            {
+                matmul_run_mop_rows<math_fidelity, row_end_fold>(dst_index, ct_dim, rt_dim);
+            }
+            return;
+        }
     }
 
     for (std::uint32_t k = 0; k < k_steps; k++)

@@ -46,12 +46,260 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
-     "original_first_line": "template <MathFidelity math_fidelity, bool ROW_MOP, std::uint32_t reuse_dir = 0>",
+     "original_first_line": " * throttled MOP and the row forms' clear-all row ends use, is programmed by @ref _llk_math_matmul_ for the duration",
+     "copy_first_line": " * row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.",
+     "original_lines": 2,
+     "copy_lines": 2,
+     "sha256": "cfe1d21ab6bcd731",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": " * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5 and 3.",
+     "original_lines": 0,
+     "copy_lines": 1,
+     "sha256": "6f05f51a31e438d6",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool row_form = false, int in1_order = 0, bool skip_mod5 = false, bool bias_write = false>",
+     "copy_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "58c58b31f7e5efaf",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "    static_assert(!(ROW_MOP && THROTTLE_LEVEL), \"The row MOP and the throttled MOP both own ADDR_MOD_6\");",
+     "original_lines": 0,
+     "copy_lines": 1,
+     "sha256": "78a5cb0f9d541480",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod0, step_srcb_dest_rows, bias_write>();",
+     "copy_first_line": "    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_srcb_dest_rows>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "24688abd9a523d12",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    if constexpr (skip_mod5)",
+     "copy_first_line": "    if constexpr (ROW_MOP)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "51f657ca15051e40",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        // the row MOP writes its own ADDR_MOD_5 and runs on ADDR_MOD_3 and 6, its replay on 0, 1, 2 and 4",
+     "copy_first_line": "        // reset src, return dest to the current tile's base row (dest cr), increment fidelity if we have more",
+     "original_lines": 1,
+     "copy_lines": 11,
+     "sha256": "f1a2f3fd06477510",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    else if constexpr (!row_form)",
+     "copy_first_line": "    else",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "50486801208d45d7",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity, bias_write>();",
+     "copy_first_line": "        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();",
+     "original_lines": 8,
+     "copy_lines": 1,
+     "sha256": "227e4328e1173217",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb, bias_write>();",
+     "copy_first_line": "            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "9d7e97779bb25563",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb, bias_write>();",
+     "copy_first_line": "            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "618935c84d9477ce",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_srcb_rows_rewind_dest, bias_write>();",
+     "copy_first_line": "            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_srcb_rows_rewind_dest>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "9c5ecd169a364bbb",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "1fa71a297fc6b8de",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c5c28b4d5fd18a45",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_srcb_rows_rewind_dest, bias_write>();",
+     "copy_first_line": "        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_srcb_rows_rewind_dest>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "5750cde1a2b64cb1",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_transposed_next_dest_face, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_transposed_next_dest_face>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "69ec7778a5e7282e",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_next_dest_face, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_next_dest_face>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "78658afd94b87e9e",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_transposed_rewind_srcb, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_transposed_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "a59e6d7b3a830566",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, next_srca_face_rewind_srcb, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_rewind_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "b48ec1f3d5ec5b1f",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half, bias_write>();",
+     "copy_first_line": "        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "e85d205030276918",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_srca_cr_clear_dest, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_srca_cr_clear_dest>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "91f05efd9daa748a",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                // the row form keeps the tile base in the carriage return register, so the body returns to it instead of to 0",
+     "copy_first_line": "                constexpr hal_lib::addr_mod::Math next_faces_clear_dest {.srca = {.incr = 16}, .srcb = {.incr = 16}, .dest = {.clr = 1}};",
+     "original_lines": 4,
+     "copy_lines": 2,
+     "sha256": "644f193a1ead788e",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_set_cr_rewind_dest, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_set_cr_rewind_dest>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "ec5ffae7d0d23e25",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, next_faces_srcb_cr_rewind_dest, bias_write>();",
+     "copy_first_line": "                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_faces_srcb_cr_rewind_dest>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c1eb512cb8a1b041",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_next_srcb_face, bias_write>();",
+     "copy_first_line": "        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, rewind_srca_next_srcb_face>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "45d08953a8828ed7",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face, bias_write>();",
+     "copy_first_line": "        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "b4422468a113f30a",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb_transposed, bias_write>();",
+     "copy_first_line": "            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb_transposed>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "38b19667c5946598",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb, bias_write>();",
+     "copy_first_line": "            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "6b5ba0f39d51a366",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "}",
+     "copy_first_line": "",
+     "original_lines": 11,
+     "copy_lines": 0,
+     "sha256": "f1cf33f6bfa7c3d7",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": " * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "df1fbec21b9e475a",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "template <MathFidelity math_fidelity, int in1_order = 0, bool load_only = false, bool end_fold = false, std::uint32_t reuse_dir = 0>",
      "copy_first_line": "template <MathFidelity math_fidelity, bool ROW_MOP>",
      "original_lines": 1,
      "copy_lines": 1,
-     "sha256": "4295626f64098298",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "2388e9d9b961c4f4",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    // main's ROW_MOP is fixed false here and its arms below are compiled out: the row MOP of this stack is built by matmul_configure_row_mop and",
+     "copy_first_line": "",
+     "original_lines": 3,
+     "copy_lines": 0,
+     "sha256": "c60cb7fbf4f03158",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "    const bool reuse_a        = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);",
@@ -62,12 +310,28 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
-     "original_first_line": "// Whether the default math path should run the row form (tile_mop false) for the keys a kernel fixes at compile time;",
+     "original_first_line": "    if constexpr (load_only)",
+     "copy_first_line": "    if constexpr (ROW_MOP)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "b7fc4759fb9a96f6",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3",
+     "original_lines": 0,
+     "copy_lines": 12,
+     "sha256": "13e0d7a5961cd41e",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    }",
      "copy_first_line": "",
-     "original_lines": 9,
+     "original_lines": 341,
      "copy_lines": 0,
-     "sha256": "eb57922146c29ff9",
-     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
+     "sha256": "966cafd5e489595f",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "namespace ckernel::math",
@@ -76,6 +340,14 @@
      "copy_lines": 0,
      "sha256": "cd9a3ae118dc2cb0",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": " * only. The live row MOP is the row_mop form (@ref matmul_configure_row_mop), whose execute reprograms the row MOP for a block of other",
+     "copy_first_line": " * only, and every execute must pass the init's ct_dim and rt_dim (checked under LLK asserts). See",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "4e7abda456cfca7f",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL, std::uint32_t reuse_dir = 0>",
@@ -94,20 +366,36 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
+     "original_first_line": "",
+     "copy_first_line": " * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop (ignored when THROTTLE_LEVEL > 0); also programs",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "080f7582d13fccb6",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
      "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
      "copy_first_line": "",
-     "original_lines": 2,
+     "original_lines": 11,
      "copy_lines": 0,
-     "sha256": "33d2dca5dfc7c353",
-     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "7761cdd31249a94d",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": " * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args.",
+     "copy_first_line": " * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args (with the row MOP, also this",
+     "original_lines": 1,
+     "copy_lines": 2,
+     "sha256": "341763ea3d832161",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "template <",
      "copy_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>",
-     "original_lines": 13,
+     "original_lines": 14,
      "copy_lines": 1,
-     "sha256": "6123429d88cf7861",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "41985a32a750cfeb",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "    const std::uint32_t rt_dim                  = 1,",
@@ -120,10 +408,26 @@
     {
      "original_first_line": "    LLK_ASSERT(reuse_dir != 3 || held_a <= 1, \"matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)\");",
      "copy_first_line": "",
-     "original_lines": 11,
+     "original_lines": 10,
      "copy_lines": 0,
-     "sha256": "c1fd4c14907e67ff",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "aff7909954f5a4bc",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3).; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "    constexpr bool row_mop = matmul_runs_row_mop<THROTTLE_LEVEL, ROW_MOP>();",
+     "original_lines": 0,
+     "copy_lines": 15,
+     "sha256": "0c2df59bdce14863",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(",
+     "copy_first_line": "",
+     "original_lines": 4,
+     "copy_lines": 0,
+     "sha256": "ea2ae1321c198b82",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL, reuse_dir>(",
@@ -134,20 +438,28 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it."
     },
     {
-     "original_first_line": "            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);",
+     "original_first_line": "            matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, false /*end_fold*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);",
      "copy_first_line": "            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/>(",
      "original_lines": 1,
      "copy_lines": 2,
-     "sha256": "2ce3368a70c9bf7e",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it."
+     "sha256": "e04779db252ee2d5",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "        matmul_configure_mop<math_fidelity, row_mop, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);",
+     "original_first_line": "    else if constexpr (row_mop)",
+     "copy_first_line": "",
+     "original_lines": 17,
+     "copy_lines": 0,
+     "sha256": "bda5ef9fb2b692aa",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "        if ((in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM) && (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM))",
      "copy_first_line": "        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);",
-     "original_lines": 1,
+     "original_lines": 21,
      "copy_lines": 1,
-     "sha256": "ad3c80d319754a9a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it."
+     "sha256": "f774abf3f7b9ffe7",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "    matmul_record_init_reuse_a<reuse_dir>(blk_ct, blk_rt);",
@@ -158,20 +470,36 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
-     "original_first_line": " * @tparam reuse_dir: The reuse direction the init was built with (see llk_matmul_forms.h). 0 holds in0 in SrcB when ct_dim >= rt_dim, whichever",
+     "original_first_line": "    ckernel::math::_configure_default_zero_flag_state_();",
      "copy_first_line": "",
-     "original_lines": 3,
+     "original_lines": 18,
      "copy_lines": 0,
-     "sha256": "0e34617fa3a21f6a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it."
+     "sha256": "ac2a12872a1c8558",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
-     "original_first_line": " * @param held_a: Which operand the reuse row holds, read only with reuse_dir 3 (other directions fold it away): 0 holds in1 (SrcA),",
-     "copy_first_line": "",
+     "original_first_line": " * @tparam reuse_dir: The reuse direction the init was built with (see llk_matmul_forms.h). 0 holds in0 in SrcB when ct_dim >= rt_dim, whichever",
+     "copy_first_line": " * @tparam ROW_MOP: Whether init built the row MOP; must match the value used at init.",
+     "original_lines": 7,
+     "copy_lines": 1,
+     "sha256": "22bb175fb4801d29",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": " * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one unpacked in0/in1 set",
+     "copy_first_line": " * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one",
+     "original_lines": 5,
+     "copy_lines": 3,
+     "sha256": "0275cd8c5661b096",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": " *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state.",
+     "copy_first_line": " *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,",
      "original_lines": 3,
-     "copy_lines": 0,
-     "sha256": "867b3d6c62a2d5f8",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "copy_lines": 4,
+     "sha256": "793f0ae37b7dc04c",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": " * @note reuse_dir 0 runs the direction the init programmed (matmul_init_reuse_a, written by every init), not the one of this call's ct_dim >= rt_dim;",
@@ -186,16 +514,16 @@
      "copy_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>",
      "original_lines": 14,
      "copy_lines": 2,
-     "sha256": "336aa6374d8cc0bb",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "f3e026b8db4a4cc2",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "    static_assert(",
+     "original_first_line": "    static_assert(reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!row_mop && (tile_mop || THROTTLE_LEVEL > 0)), \"a forced reuse direction runs on the tile MOP\");",
      "copy_first_line": "    const bool reuse_a          = ct_dim >= rt_dim;",
-     "original_lines": 4,
+     "original_lines": 5,
      "copy_lines": 1,
-     "sha256": "cc5cd6987f5f477e",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "3de22e04614f684a",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "    LLK_ASSERT(matmul_call_block_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a) == math_matmul_init_reuse_a, \"matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction\");",
@@ -204,6 +532,14 @@
      "copy_lines": 0,
      "sha256": "367d19e541d74d13",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": "    }",
+     "copy_first_line": "",
+     "original_lines": 23,
+     "copy_lines": 0,
+     "sha256": "f825f48f9dca0a18",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
      "original_first_line": "",
@@ -236,6 +572,14 @@
      "reason": "header comment and includes of the copy: main's matmul math init and call (llk_math_matmul.h, llk_math_matmul_api.h and the compute API's dynamic throttle at 12b92d233e) in their own namespace for the row MOP calls; it includes llk_math_matmul_api.h and the lib copy and opens namespace mm_main_rm"
     },
     {
+     "original_first_line": "// A keyed HiFi2 half-sync fp32 init of one tile row or column writes the bias word of its address mods, as main's init does; every other",
+     "copy_first_line": "",
+     "original_lines": 16,
+     "copy_lines": 0,
+     "sha256": "29602ec6f1df6828",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column writes the bias word as main's init does, every other keyed init drops that write; the word is not read by Blackhole's ApplyAddrMod, so the write changes no address). The row-form init arm records the direction it programmed (matmul_init_reuse_a), as the other init arms do."
+    },
+    {
      "original_first_line": "// row_mop selects one MOP per reuse row for full 32x32 tiles (see _llk_math_matmul_init_); tile_mop (default",
      "copy_first_line": "// ROW_MOP: see _llk_math_matmul_init_.",
      "original_lines": 18,
@@ -246,10 +590,10 @@
     {
      "original_first_line": "    const std::uint32_t rt_dim,",
      "copy_first_line": "",
-     "original_lines": 31,
+     "original_lines": 38,
      "copy_lines": 0,
-     "sha256": "ef23a32349d4e20a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it.; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "46f55d8f4b79b01f",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "    const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);",
@@ -276,12 +620,12 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it.; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
-     "original_first_line": "    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(",
+     "original_first_line": "    // the execute runs the row form only where matmul_row_mop_supported (off on ttsim)",
      "copy_first_line": "    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(",
-     "original_lines": 52,
+     "original_lines": 66,
      "copy_lines": 2,
-     "sha256": "a8603c9f8eda072a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Under LLK asserts the init records the direction and every call checks it.; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "17ac3db0c1e8331b",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "    bool row_mop = false,",
@@ -300,12 +644,12 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
-     "original_first_line": "    _llk_math_matmul_<",
+     "original_first_line": "    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>, row_end_fold>(",
      "copy_first_line": "    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(dst_index, ct_dim, rt_dim, k_steps);",
-     "original_lines": 7,
+     "original_lines": 2,
      "copy_lines": 1,
-     "sha256": "16c975c1233bee69",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "a7eb1ba477b94998",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column writes the bias word as main's init does, every other keyed init drops that write; the word is not read by Blackhole's ApplyAddrMod, so the write changes no address). The row-form init arm records the direction it programmed (matmul_init_reuse_a), as the other init arms do."
     },
     {
      "original_first_line": "",

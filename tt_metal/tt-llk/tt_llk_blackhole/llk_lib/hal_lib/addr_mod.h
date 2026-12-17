@@ -225,6 +225,48 @@ inline void set(const std::uint32_t dest_incr)
 }
 
 /**
+ * @brief Program only the SrcA|SrcB word of math slot Slot with M, one immediate SETC16; the slot's other words keep their value.
+ */
+template <hal::AddressModifier Slot, Math M>
+inline void set_src()
+{
+    namespace cfg               = hal::cfg;
+    constexpr cfg::Sec S        = detail::section<Slot>;
+    constexpr std::uint32_t src = detail::src_word(S, M);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::SrcA].Incr>(hal::to_underlying(S), src);
+}
+
+/**
+ * @brief Program only the Dest|Fidelity word of math slot Slot with M, one immediate SETC16; the slot's other words keep their value.
+ */
+template <hal::AddressModifier Slot, Math M>
+inline void set_dest()
+{
+    namespace cfg                = hal::cfg;
+    constexpr cfg::Sec S         = detail::section<Slot>;
+    constexpr std::uint32_t dest = detail::dest_word(S, M);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Dest].Incr>(hal::to_underlying(S), dest);
+}
+
+/**
+ * @brief As set_dest<Slot, M>(), with a runtime Dest increment, which replaces M.dest.incr.
+ * @param dest_incr: Dest increment in its 10-bit two's-complement encoding.
+ */
+template <hal::AddressModifier Slot, Math M>
+inline void set_dest(const std::uint32_t dest_incr)
+{
+    namespace cfg        = hal::cfg;
+    constexpr cfg::Sec S = detail::section<Slot>;
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::AddrMod[cfg::Dest].Incr, S>(dest_incr),
+        cfg::set<cfg::AddrMod[cfg::Dest].CR, S, M.dest.cr>(),
+        cfg::set<cfg::AddrMod[cfg::Dest].Clear, S, M.dest.clr>(),
+        cfg::set<cfg::AddrMod[cfg::Dest].CToCR, S, M.dest.c2cr>(),
+        cfg::set<cfg::AddrMod[cfg::Fidelity].Incr, S, M.fidelity.incr>(),
+        cfg::set<cfg::AddrMod[cfg::Fidelity].Clear, S, M.fidelity.clr>());
+}
+
+/**
  * @brief Program packer ADDR_MOD slot Slot with M: one immediate SETC16 of the whole 16-bit word, as
  *        addr_mod_pack_t::set().
  */

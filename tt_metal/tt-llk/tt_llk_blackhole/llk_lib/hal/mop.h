@@ -732,6 +732,17 @@ struct Runner<MopTemplate::Template1>
     {
         return hal::detail::make_operation(TT_OP_MOP(1 /*mop_type*/, 0 /*loop_count*/, 0 /*zmask_lo16_or_loop_count*/));
     }
+
+    /**
+     * @brief Encode a run of the programmed configuration whose outer loop count replaces the programmed one.
+     *
+     * @param outer_count: Outer loop count of this run, carried in bits 10 to 19 of the MOP instruction, values = <1-1023>.
+     * @note The math thread's MOP expander takes a non-zero count from the instruction.
+     */
+    [[nodiscard]] static constexpr hal::Operation operation(const std::uint32_t outer_count)
+    {
+        return hal::detail::make_operation(TT_OP_MOP(1 /*mop_type*/, 0 /*loop_count*/, outer_count << 10 /*zmask_lo16_or_loop_count*/));
+    }
 };
 
 } // namespace hal::mop

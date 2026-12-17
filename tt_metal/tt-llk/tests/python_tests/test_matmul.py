@@ -16,6 +16,7 @@ from helpers.golden_generators import (
     MatmulGolden,
     TransposeGolden,
     get_golden_generator,
+    quantize_input_to_unpack_format,
 )
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -70,6 +71,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_ROW_MOP,
+    MATMUL_TINY_ROWS,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -81,7 +83,7 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
 )
-from helpers.tilize_untilize import tilize_block
+from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test
 
 
@@ -620,11 +622,66 @@ def test_math_matmul_tiny_tile_high_throttle(
     run_math_matmul(math_fidelity, matmul_config, throttle, False)
 
 
+# Tiny in0 blocks with rt_dim > ct_dim on the default row form with the row end fold: matmul_configure_mop_rows_tiny must end a reuse_b row on a MVMUL that
+# frees the held source when row_end_fold is set; without it the call hangs. The full 32x32 pair runs the same blocks on matmul_configure_mop_rows.
+# Each cell is compared bit for bit with the per-tile MOP. Same smoke/nightly marker as the neighbouring tiny cells.
+TINY_ROWS_COMBINATIONS = sweep_matmul_tile_shape_pairs(
+    MATMUL_FORMATS,
+    DEST_ACC_MODES,
+    MATMUL_TINY_IN0_PAIRS + [((32, 32), (32, 32))],
+    ct_dims=(1,),
+    kt_dims=(1,),
+    rt_dims=(2,),
+)
+
+
+@pytest.mark.nightly
+@parametrize(
+    **flat_axes(
+        ("math_fidelity", *MATMUL_CONFIG_AXES),
+        [
+            (fidelity, *matmul_config_columns(config))
+            for config in TINY_ROWS_COMBINATIONS
+            for fidelity in ALL_MATH_FIDELITIES
+        ],
+    )
+)
+def test_math_matmul_tiny_rows(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    stochastic_rnd,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
+):
+    if get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row form is Blackhole only")
+    matmul_config = matmul_config_from_axes(
+        formats,
+        dest_acc,
+        dest_sync,
+        stochastic_rnd,
+        dst_index,
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_transpose_faces,
+    )
+    run_math_matmul(math_fidelity, matmul_config, 0, False, tiny_rows=True)
+
+
 def run_math_matmul(
     math_fidelity,
     matmul_config,
     throttle,
     row_mop,
+    tiny_rows=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -660,12 +717,35 @@ def run_math_matmul(
         wide_tile=in1_tile_c_dim > FACE_DIM,
     )
 
+    # A block float stimulus is stored in blocks of 16 datums of one face row, so the golden operands are what the unpacker returns: the tilized
+    # stimulus quantized in the layout the packer blocks it in, laid back out row-major, before the transpose (as test_unpack_matmul does)
+    golden_input_format = formats.input_format
+    in0_golden = in0
     in1_golden = in1
+    if formats.input_format.is_block_float():
+
+        def unpacked(operand, dimensions):
+            tilized = tilize_block(
+                operand, dimensions=dimensions, stimuli_format=formats.input_format
+            )
+            return untilize_block(
+                quantize_input_to_unpack_format(
+                    tilized.flatten(), formats.input_format
+                ),
+                stimuli_format=formats.input_format,
+                dimensions=dimensions,
+            ).flatten()
+
+        in0_golden = unpacked(in0, in0_dimensions)
+        in1_golden = unpacked(in1, in1_dimensions)
+        # the values are quantized already: the golden must not quantize them a second time
+        golden_input_format = DataFormat.Float16_b
+
     if transpose == Transpose.Yes:
         t_matrix = get_golden_generator(TransposeGolden)
 
         in1_golden = t_matrix.transpose_faces_multi_tile(
-            in1,
+            in1_golden,
             formats.input_format,
             num_tiles=tile_cnt_in1,
             tilize=True,
@@ -681,15 +761,15 @@ def run_math_matmul(
 
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
-        in0,
+        in0_golden,
         in1_golden,
         formats.output_format,
         math_fidelity,
         input_A_dimensions=in0_dimensions,
         input_B_dimensions=in1_dimensions,
         tilize=True,  # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
-        input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
+        input_A_format=golden_input_format,
+        input_B_format=golden_input_format,
     )
 
     tilized_in0 = tilize_block(
@@ -733,7 +813,24 @@ def run_math_matmul(
         )
     num_blocks = 1 if dest_straddles_half else 4
 
-    def make_config(mop_per_row):
+    # A block float tile keeps 16 exponent bytes ahead of its mantissas, whatever its face count: the tiles of a partial operand are packed and
+    # read back by their own face count and face rows. The other formats lay a tile out the same way at any geometry and keep the full tile default.
+    tile_geometry = {}
+    if formats.input_format.is_block_float() or formats.output_format.is_block_float():
+        tile_geometry = dict(
+            num_faces_A=num_faces_in0,
+            face_r_dim_A=min(in0_tile_r_dim, FACE_DIM),
+            num_faces_B=num_faces_in1,
+            face_r_dim_B=min(in1_tile_r_dim, FACE_DIM),
+            num_faces_res=num_faces,
+            face_r_dim_res=min(in0_tile_r_dim, FACE_DIM),
+        )
+    partial_face_pack = matmul_config.face_layout_config.partial_face_pack
+    if formats.output_format.is_block_float():
+        # the packer sizes a block float tile's exponent section as one 16 byte group when the faces are partial: a face of fewer than 16 rows only
+        partial_face_pack = min(in0_tile_r_dim, FACE_DIM) < FACE_DIM
+
+    def make_config(mop_per_row, tiny=False):
         return TestConfig(
             "sources/matmul_test.cpp",
             formats,
@@ -742,6 +839,16 @@ def run_math_matmul(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
+                *(
+                    [
+                        MATMUL_TINY_ROWS(
+                            matmul_config.tile_dimensions.ct_dim,
+                            matmul_config.tile_dimensions.rt_dim,
+                        )
+                    ]
+                    if tiny
+                    else []
+                ),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
                 LOOP_FACTOR(1),
@@ -750,7 +857,7 @@ def run_math_matmul(
                 UNPACK_TRANS_FACES(transpose),
                 PARTIAL_FACE(
                     partial_a=matmul_config.face_layout_config.partial_face_in0,
-                    partial_face_pack=matmul_config.face_layout_config.partial_face_pack,
+                    partial_face_pack=partial_face_pack,
                     partial_b=matmul_config.face_layout_config.partial_face_in1,
                     partial_face_math=matmul_config.face_layout_config.partial_face_math,
                 ),
@@ -789,14 +896,15 @@ def run_math_matmul(
                 tile_count_B=matmul_config.tile_dimensions.tile_cnt_in1,
                 tile_count_res=matmul_config.tile_dimensions.output_tile_cnt
                 * num_blocks,
+                **tile_geometry,
             ),
             dest_acc=matmul_config.dest_acc,
             uses_pack_api_shim=True,
         )
 
-    configuration = make_config(row_mop)
-    if row_mop:
-        # The row MOP must match the per-tile MOP bit for bit; the golden tolerance alone would
+    configuration = make_config(row_mop, tiny_rows)
+    if row_mop or tiny_rows:
+        # The row MOP and the tiny rows must match the per-tile MOP bit for bit; the golden tolerance alone would
         # pass a result missing fidelity phases. Build both first: compile-producer skips at run().
         per_tile = make_config(False)
         configuration.prepare()
@@ -804,13 +912,21 @@ def run_math_matmul(
     res_from_L1 = configuration.run().result
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-    if row_mop:
+    if row_mop or tiny_rows:
         per_tile_tensor = torch.tensor(per_tile.run().result, dtype=torch_format)
         bits = torch.int32 if torch_format == torch.float32 else torch.int16
         n_diff = int((res_tensor.view(bits) != per_tile_tensor.view(bits)).sum())
         assert (
             n_diff == 0
         ), f"Row MOP differs from the per-tile MOP in {n_diff} elements"
+
+    if tile_geometry:
+        # the result comes back as num_faces * face_rows * 16 datums per tile: put each tile back in a full tile slot
+        res_elements_per_tile = num_faces * tile_geometry["face_r_dim_res"] * FACE_DIM
+        res_tensor = torch.nn.functional.pad(
+            res_tensor.view(-1, res_elements_per_tile),
+            (0, FACE_DIM * FACE_DIM * 4 - res_elements_per_tile),
+        ).flatten()
 
     # Convert golden tensor to L1 memory view for comparison
     golden_tensor = convert_to_l1_view(
@@ -820,7 +936,7 @@ def run_math_matmul(
     )
     golden_tensor = golden_tensor.repeat(num_blocks)
 
-    assert len(res_from_L1) == len(
+    assert len(res_tensor) == len(
         golden_tensor
     ), "Result tensor and golden tensor are not of the same length"
 

@@ -128,6 +128,13 @@ constexpr bool matmul_row_end_fold_k = true;
 #else
 constexpr bool matmul_row_end_fold_k = false;
 #endif
+// MATMUL_FORCE_FORM_CHAR 'R' (python MATMUL_TINY_ROWS): the default row form of the init and call,
+// one MOP per reuse row
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_rows_form = MATMUL_FORCE_FORM_CHAR == 'r' || MATMUL_FORCE_FORM_CHAR == 'R';
+#else
+constexpr bool matmul_rows_form = false;
+#endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
 
 #ifdef LLK_TRISC_MATH
@@ -185,11 +192,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 131
         START_PERF_MEASURE("INIT")
-#line 181
+#line 188
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 #ifdef MATMUL_MAIN_RM_COPY
         mm_main_rm::_llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+#elif defined(ARCH_BLACKHOLE)
+        _llk_math_matmul_init_<
+            MATH_FIDELITY,
+            THROTTLE_LEVEL,
+            MATMUL_ROW_MOP,
+            !MATMUL_ROW_MOP && !matmul_rows_form /* tile_mop */,
+            0 /* in1_order */,
+            matmul_rows_form /* tiny_16_rows */,
+            false /* end_fold */,
+            0 /* reuse_dir */,
+            matmul_rows_form && matmul_row_end_fold_k /* row_end_fold */>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
 #else
         _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
 #endif
@@ -198,7 +216,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 138
         START_PERF_MEASURE("TILE_LOOP")
-#line 190
+#line 210
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -231,14 +249,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     else
                     {
+#ifdef MATMUL_MAIN_RM_COPY
                         for (std::uint32_t j = 0; j < KT_DIM; j++)
                         {
-#ifdef MATMUL_MAIN_RM_COPY
                             mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-#else
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-#endif
                         }
+#elif defined(ARCH_BLACKHOLE)
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_math_matmul_<
+                                MATH_FIDELITY,
+                                THROTTLE_LEVEL,
+                                false /* row_mop */,
+                                !matmul_rows_form /* tile_mop */,
+                                0 /* reuse_dir */,
+                                matmul_rows_form && matmul_row_end_fold_k /* row_end_fold */>(DST_INDEX, CT_DIM, RT_DIM);
+                        }
+#else
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
+                        }
+#endif
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
                     {
@@ -383,7 +415,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 205
         START_PERF_MEASURE("INIT")
-#line 363
+#line 396
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -413,7 +445,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 220
         START_PERF_MEASURE("TILE_LOOP")
-#line 393
+#line 426
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
         }
