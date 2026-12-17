@@ -604,7 +604,7 @@ def open_ring_joint_sdpa_runtime(
     topology: Topology = None,
     reserve_llk_kernel_config: bool = True,
     full_mesh: bool = False,
-    num_global_semaphores: int = 3,
+    num_global_semaphores: int = 4,
     fabric_config: ttnn.FabricConfig = None,
     sub_device_skips_last_row: bool = False,
 ):
@@ -5211,9 +5211,7 @@ def test_ring_joint_metadata_trace_replay_mixed_sliding_dense_three_semaphores(
             (kv_actual_isl, logical_n, q_host, k_cache, v_cache, valid_rows, cache_user_slot, cache_batch_idx)
         )
 
-    runtime = open_ring_joint_sdpa_runtime(
-        mesh_config, trace_region_size=RING_JOINT_TRACE_REGION_SIZE, num_global_semaphores=3
-    )
+    runtime = open_ring_joint_sdpa_runtime(mesh_config, trace_region_size=RING_JOINT_TRACE_REGION_SIZE)
     mesh_device = runtime.mesh_device
     trace_id = None
     try:
@@ -7780,7 +7778,7 @@ def test_ring_joint_circular_kv_cache_rejects_metadata_path(expect_error):
     sp_size, tp_size = mesh_config.sp_size, mesh_config.tp_size
     chunk_global, head_dim = 256 * sp_size, 64
     nhq, nhk = 8 * tp_size, 1 * tp_size
-    runtime = open_ring_joint_sdpa_runtime(mesh_config, num_global_semaphores=3)
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
     mesh_device = runtime.mesh_device
     try:
         tt_q, tt_k, tt_v, p_buf_k, p_buf_v = _zero_chunked_sdpa_inputs(
@@ -7935,7 +7933,7 @@ def test_ring_joint_kv_valid_end_rejects_invalid_use(expect_error):
     mesh_config = gpt_oss_chunked_mesh_config()
     sp_size, tp_size = mesh_config.sp_size, mesh_config.tp_size
     chunk_global, head_dim = 256 * sp_size, 64
-    runtime = open_ring_joint_sdpa_runtime(mesh_config, num_global_semaphores=3)
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
     mesh_device = runtime.mesh_device
     try:
         tt_q, tt_k, tt_v, p_buf_k, p_buf_v = _zero_chunked_sdpa_inputs(
@@ -10609,15 +10607,14 @@ def test_ring_joint_sdpa_cache_hit_uses_new_semaphores(sliding):
 
     Call 1 runs on set A. A sentinel then goes into A on every checked core; the reader waits with
     >=, so a stale use of A cannot hang on it. Call 2 runs on set B and must not touch A.
-    The sliding case runs the cache hit through the neighbor-halo exchange (semaphore 2). The halo
-    reader subtracts the arrivals it waited for, so a stale halo semaphore leaves A as it found it and
-    the sentinel check cannot see it. Instead, the halo receive buffers are filled with garbage after
-    call 1: a halo reader still on A finds the sentinel already there, lets the SDPA start before the
-    neighbor's halo lands, and call 2's output differs from call 1's.
+    The sliding case runs the cache hit through the neighbor-halo exchange (semaphores 2 and 3). The
+    halo reader and writer wait for exact counts, so a stale halo semaphore never matches the sentinel
+    and hangs. The halo receive buffers are also filled with garbage after call 1, so a halo that does
+    not land before the SDPA starts makes call 2's output differ from call 1's.
     """
     sentinel = 0x5E5E
     mesh_config = gpt_oss_chunked_mesh_config() if sliding else MESH_CONFIG
-    runtime = open_ring_joint_sdpa_runtime(mesh_config, num_global_semaphores=3)
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
     mesh_device = runtime.mesh_device
     sem_a = runtime.ccl_semaphore_handles
     try:
