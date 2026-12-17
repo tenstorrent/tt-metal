@@ -61,6 +61,14 @@ double in_scale(Dt idt);
 const char* dt_name(Dt d);
 tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 
+// FIT2c (DESIGN §2.48): the matmul's per-subblock call, AICLK cycles: Dst acquire, the commit's math-idle stall, the
+// Dst flip and address, spread over the subblock's pairs (mm_pair_cycles). K (stamped): CMO 267377 / 267397, one core,
+// math per subblock = pairs x max(unpack, MVMUL) + 14-18 for every row-loop shape (1 x 1-8, 2 x 2-4, kd 1-16; full
+// kernel median 16, math alone 14). C_MMB_PAIR: tt-metal's matmul_block (one MOP and a Dst offset write per tile) over
+// the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
+// CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
+inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
+
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
 // = max(unpack, MVMUL) + a per-call cost: the unpacker and the FPU overlap, so the slower binds (amm_hw.cpp).

@@ -360,16 +360,17 @@ double mm_pair_cycles(
     }
     // sw = 1 re-unpacks the activation tile on every pair: +9 (25 at LoFi). Measured: probe p5; MEAS_cp s7 measures
     // +4.5 / +6.9 / +11.9 by format (bf16 / bf4 / bf8), so one value is a known simplification (CONSTANTS_REGISTER §1).
-    // mm_fast.h row MOP: + 0.1 + (4 / kdepth)(4 / sw) per-call cost. FITTED: probe p5 (CONSTANTS_REGISTER §1).
-    // DESIGN §1.6, §2.8 "mm_fast.h row MOP".
+    // The per-subblock call C_SUB_CALL (and matmul_block's C_MMB_PAIR per pair), spread over the subblock's pairs: see
+    // amm_hw.hpp (FIT2c, DESIGN §2.48; replaces the p5 least-squares per-call terms). DESIGN §1.6, §2.8.
+    const double call = C_SUB_CALL / double(std::max<uint32_t>(1, sh * sw * kdepth));
     if (f) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
-        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+        return std::max(un, mv) + call;
     }
-    // matmul_block: + 2.2 + (3.5 / kdepth)(4 / sw) per call; with sw < sh it reuses the weight tile down the column and
-    // unpacks the activation per pair at 16 + 10 / sh. FITTED: probe p5 (CONSTANTS_REGISTER §1). DESIGN §1.6, §2.8.
-    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
-    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<uint32_t>(sw, 1));
+    // matmul_block: with sw < sh it reuses the weight tile down the column and unpacks the activation per pair at
+    // 16 + 9 / sh (the +9 re-unpack once per sh pairs; D)
+    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 9.0 / double(sh);
+    return std::max(un, mv) + C_MMB_PAIR + call;
 }
 
 namespace {

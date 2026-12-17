@@ -9682,7 +9682,7 @@ open (§4 NWT-3b).
 | MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism |
 | MC_COL_A, MC_COL_PKT, MC_COL_RX | 265, 270, 18 | K / H / F | W5, NOC-21, W4d | MC_COL_RX: as MC_RX_S |
 | C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open: their busiest link / door at the readers' placement |
-| C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | 3 tiles = the mean of 2 and 4: A |
+| C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | FIT2c: 3 tiles without FASTBLK = C_BLK_2 + pack_sub_cycles(3) - (2) (D, 370); with FASTBLK still the mean of 2 and 4: A (§4 FIT2c-1) |
 | C_NOCW | 100 | H | MEAS_cp s4 direct probe (retagged PRV) | |
 | C_REM_SWITCH | 60 | A | never measured ([NM]) | |
 | C_POP, RELOAD_D16_SAVE | 20.5, 113 | K (stamped) | 267377 / 267397, 257781 | |
@@ -9690,8 +9690,8 @@ open (§4 NWT-3b).
 | RTT_W_DRAM_CYC, RTT_W_L1_CYC, C_WPG, C_WPAGE0, C_WPAGE | 389, 373, 48, 66, 48 | H / K | MEAS_dm s1 | |
 | WR_FLIT_CYC | 33 | D | | |
 | FLOOR_A / B, OVH_A / B | 3.23 + 0.0384 / core, 1.5 + 0.0016 / core us | F | MEAS_dm s6 affine laws | open: the dispatch terms (dispatch.hpp, TRC) price the same thing per command |
-| power_ratio (PR_LOFI_1x1) | 0.75 / 0.91 | F | MEAS_cp s2 lumped ratio | open: the duty form (clk::duty_k, as 2D), measured not landed (§2.28 ACT) |
-| mm_pair_cycles per-call terms (0.1 + (4 / kd)(4 / sw); 2.2 + (3.5 / kd)(4 / sw); 16 + 10 / sh; act tile 16.5 + 0.6) | | F | least squares over the p5 probe | open (§4 PRV-4): the MOP's instruction count per call and per subblock |
+| power_ratio (PR_LOFI_1x1) | removed | (was F) | | FIT2c: every 1D plan's activity x clk::duty_k at its FPU duty (the il table, H) |
+| mm_pair_cycles per-call terms | C_SUB_CALL 16 / subblock, C_MMB_PAIR 2.2 / pair; tall unpack 16 + 9 / sh | K (stamped) / D | CMO 267377 / 267397 (14-18 per subblock, every shape); mm_fast.h probe; the +9 re-unpack | FIT2c (replaces the p5 least squares); the 8 / 16-row act tile 16.5 + 0.6 stays F (no probe data, §4 FIT2c-1) |
 | MVMUL cycles, phases | 16 x phases | S | ISA | |
 | unpack 16 / 17, +9 for sw = 1 | | H | p5 one-core probe | |
 | C_TR_TILE, C_TR_BLK | 59, 120 | K / A | MEAS_cp (C_TR_BLK not isolated) | weak (PRV sensitivity) |
@@ -9729,7 +9729,7 @@ open (§4 NWT-3b).
 | C_VALID_FIRST / LAST, C_MEMB_CRED, C_CRED_RET, C_CRED_RECV, C_CRED_RET1, C_CRED_SEEN | 80 / 280, 114, 266, 10.3, 320, 47 | H / K (stamped) | W10 s18.2, s17.5 | C_CRED_RET is an intercept after 10.3 x nrecv: F-leaning |
 | L_WR_US | 0.3 us | H | MEAS_dm s1 | |
 | L_NOC_US | 0.1 us | A | never measured | weak (PRV sensitivity: <= 1.3 % on 12-14 prices); replace by lat_oneway |
-| C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | C_COPY_ACC 102: D from two stamps, not measured |
+| C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | FIT2c: C_COPY_ACC = 16 + 59 + 43.3 = 118.3 (D: + the partial tile's unpack; in situ 124 / tile, QKV zones) |
 | C_BIAS_UNPACK | 16 | H + A (bf16 SrcB taken equal to SrcA) | mm_fast.h probe | |
 | DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | NOC_CYC_PER_B = half of DRAM: A |
 | ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | open: door model at ROWS' placement |
@@ -9876,6 +9876,42 @@ fence: cold code once per program) and the slowest row's share of the busiest li
   the round trip at the worst-case 29 hops; the stamps' F_RD + F_RBAR (1 / 2 / 4 reads: 429 / 488 / 545) sit 6-12 %
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
   round trip at the core's own hops to each door, + the fixed part).
+
+
+**FIT2c, the compute-side rows (FIT2's fork, 2026-12-17; branch `tcheda/automatmul-fit2c`).** Offline only; the
+moved picks wait for FIT2's device job.
+- **mm_pair_cycles' per-call terms, counted from stamps.** CMO's one-core probe (267377 / 267397; 667 configurations,
+  per-thread stamps of every subblock) puts the math thread's subblock at pairs x max(unpack, MVMUL) + 14-18 cycles for
+  every row-loop shape (1 x 1-8, 2 x 2-4, kd 1-16; full kernel median 16, math alone 14): one fixed call per subblock
+  (Dst acquire, the commit's math-idle stall, the Dst flip and address; CMO already named it "the call's ~16"), not the
+  p5 fit's 0.1 per pair + 16 / (kd sw) per pair (which is 16 sh per subblock and 6 cycles more at 1 x 4 kd 16).
+  matmul_block (tall subblocks, transposed in1) pays 2.2 per pair over the row MOP (mm_fast.h's own probe; CMO's 2 x 1
+  / 4 x 1 slopes 2.25-2.5) and, with sw < sh, unpacks the activation per pair at 16 + 9 / sh (the +9 re-unpack once per
+  sh pairs, in place of the fitted 10 / sh). Both copies (cost2d::mm_pair_cycles, hw::mm_pair_cycles; constants
+  hw::C_SUB_CALL / C_MMB_PAIR). Against CMO's measured subblock periods (max with the pack thread): wide shapes mean
+  |error| 0.027 -> 0.024, 1 x 1 0.049 -> 0.047, tall 0.070 -> 0.063 (math alone: tall 0.123 -> 0.039).
+- **C_BLK at 3 tiles (no FASTBLK), derived.** The block's drain ends with its last subblock's pack, so 3 tiles = the
+  2-tile value + one tile of the pack thread (pack_sub_cycles(3) - (2) = 40): 370 (was the mean 360). CMO's block
+  stamps step +44 / +35 from 1 x 2 to 1 x 3 to 1 x 4 against the pack's +40 / +41. With FASTBLK the 3-tile value stays
+  the mean [A]: CMO's probe puts the FASTBLK block at nsub x period within 0-40 cycles for 2, 3 and 4 tiles alike,
+  which contradicts MEAS_cp s10's 130 / 75, so neither source places 3 tiles (§4 FIT2c-1). Choosing 133 or 75 moves
+  20-25 of 830 picks.
+- **power_ratio removed.** The 1D activity of every plan is weighted by clk::duty_k at its FPU duty (the il table, ACT's
+  measured points below the 2D range), as il already was: the same mechanism the FITTED PR_LOFI_1x1 lumped.
+- **C_COPY_ACC = the partial tile's SrcA unpack (16) + the copy (59) + the accumulating pack (43.3) = 118.3** (was
+  102, the unpack left out); in situ (QKV zones) 124 per tile for a 4-tile partial. Inert on the 830.
+- **Offline (830 = 332 + 498; harness scratchpad/fit2/c, base = 6e990c6c715).** 551-config accuracy: stamped -0.0071 /
+  0.0669 -> -0.0081 / 0.0670, solved +0.0058 / 0.0569 -> +0.0044 / 0.0569 (prices fall ~0.1-0.3 % with the 0.1-per-pair
+  intercept gone). 10 picks move, all near-ties (<= 2 %): Galaxy sub84_m32 / sub86o_m32 prep in0 amm -> tt (12.62 ->
+  12.53, 12.28 -> 12.19 us; the duty form raises the 75 W clock of these low-duty decode plans), tra_m32 prep pcn 1 ibw
+  16 1 x 1 -> pcn 2 ibw 8 1 x 2 (13.47 -> 13.41), wl1_m32 / wl1ws_m32 in place ibw 32 tt -> ibw 16 amm (9.93 -> 9.73),
+  tra_m128_k4096 prep 2D 1 x 3 pad -> 1 x 1 (25.62 -> 25.58: the call per subblock instead of 16 / (kd sw) per pair);
+  QB2 w32_m1024 in place 2D ibw 8 1 x 2 -> ibw 16 1 x 3 pad (98.40 -> 98.31), d1 sub86o_m32 prep ibw 16 -> 8 Near
+  (12.38 -> 12.26), d1 / d2 t5120_m128 prep 1D ibw 10 -> 8 (64.98 -> 64.65, 64.90 -> 64.57). Device ABBA (new / old /
+  tt) needed on all ten before landing.
+- **Not replaced (need a probe; §4 FIT2c-1):** C_REM_SWITCH, C_TR_BLK, C_BLK_FB at 3 tiles, reload above 48 tiles,
+  C_BIAS_UNPACK (bf16 SrcB = SrcA), the act (a, b) over r, NOC_CYC_PER_B, the 8 / 16-row act tile's 16.5 + 0.6, DUTY_K
+  between points.
 
 ## 3. Rejected or removed: do not retry
 
@@ -11877,6 +11913,19 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   +0.31): with many shallow blocks the starvation regime test fires on every block, which the device does not show.
   il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
   il_head at ibw 1 and q27 at ibw 5), not this form.
+- **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
+  them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
+  (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the
+  period less q full subblocks and r remainder pairs is the two width switches (the math MOP re-program after
+  mop_sync, the unpacker's wait_for_next_context(1) drain); (b) the FASTBLK block at 1 x 2 / 1 x 3 / 1 x 4 with the
+  in0 / in1 CBs fed per block as in MEAS_cp s10 (CMO's resident operands give 0-40 cycles, s10 130 / 75); (c) the
+  transpose_a pass (tra_pass_cycles) at 4 / 8 / 16 tiles: slope C_TR_TILE, intercept C_TR_BLK; (d) the reload at
+  48 / 64 / 96 tiles (MEAS_cp s12's form); (e) the bias pass per subblock at 1 / 2 / 4 tiles with a bf16 bias (the
+  SrcB unpack, C_BIAS_UNPACK); (f) 8 / 16-row activation tiles (hw::mm_pair_cycles th < 32: 16.5 + 0.6). Counted,
+  not probed: the act (a, b) per SFPU row from the compiled ELFs (mock-device JIT, as FIT-1). NOC_CYC_PER_B needs
+  MEAS_cp s3's AICLK-vs-paced-traffic probe with L1 sources instead of DRAM (the limiter's response, no TDP change).
+  DUTY_K between its points stays linear [A] (power per busy cycle vs FPU duty is not linear across the table, so
+  no law replaces the interpolation without more points).
 - **FIT-3 (2026-12-17, §2.48): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
   link (L1W). Part 1 landed: the link counts flits (header included), see §2.48 FIT-3. Part 2 held (1D_SDDOOR=1, the
   door model in place of CH_MED: Galaxy +6 % -> +2 %; 3 + 6 pick moves to measure). Open: the remaining ~1 us

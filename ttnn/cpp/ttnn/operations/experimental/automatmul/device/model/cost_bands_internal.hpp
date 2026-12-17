@@ -209,14 +209,17 @@ inline constexpr double L_WR_US = 0.3;  // DRAM write barrier after the output b
 // the clock.
 inline constexpr double L_NOC_US = 0.1;
 // Pack thread, cycles: bf16 pack 25 per tile + 100 per pass; fp32 pack with L1 accumulation 43.3 per tile (incl. Dst
-// sync); fp32 -> bf16 copy-out 59 per tile + 370 per pass. Measured: MEAS_cp s5. C_COPY_ACC: Derived, copy 59 +
-// accumulating pack 43 (not measured; CONSTANTS_REGISTER NM).
+// sync); fp32 -> bf16 copy-out 59 per tile + 370 per pass. Measured: MEAS_cp s5. C_COPY_ACC (K-split copy-add, per
+// partial tile): Derived (FIT2c, DESIGN §2.48), the partial tile's SrcA unpack (16, mm_fast.h's one-core probe, any
+// format) + the copy 59 + the accumulating pack 43.3 = 118.3; in situ QKV zones (fp_model/qkv/tail.py) 124 per tile
+// for one 4-tile partial (164-182 for 1-tile partials: the per-partial pass, not priced). Was 102 (copy + pack, the
+// unpack left out).
 inline constexpr double C_PACK_BF16 = 25.0;
 inline constexpr double C_PACK_BF16_PASS = 100.0;
 inline constexpr double C_PACK_ACC = 43.3;
 inline constexpr double C_COPY = 59.0;
 inline constexpr double C_COPY_PASS = 370.0;
-inline constexpr double C_COPY_ACC = 102.0;
+inline constexpr double C_COPY_ACC = 16.0 + C_COPY + C_PACK_ACC;
 // NAT: a fused bias reads one more tile per output tile (the bias row into SrcB): the SrcA unpack time of a tile,
 // 16 cycles (mm_fast.h, measured for the weight tiles of any format) [A: the SrcB unpack of a bf16 tile taken equal]
 // DESIGN §2.24 (NAT).
