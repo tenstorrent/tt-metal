@@ -22,7 +22,7 @@ from loguru import logger
 K = d.K
 STEP_PARTS = K + "STEP_PARTS"
 KEY = os.environ.get("T2021_KEY") or K + "STEP_OVERLAP"
-SIDES = {"p1": {STEP_PARTS: "1"}, "p2": {STEP_PARTS: "2"}, "unset": {}, "on": {KEY: "1"}, "off": {KEY: "0"}}
+SIDES = {"p1": {STEP_PARTS: "1"}, "p2": {STEP_PARTS: "2"}, "unset": {}, "on": {KEY: "on"}, "off": {KEY: "off"}}
 ABC = ("unset", "on", "off")
 d.REQUEST_KEYS += (STEP_PARTS, KEY)
 # request steps stay drive1998's (9 / 5 / 4): the scheduler runs one fewer, which is what LCM_DEVICE_STEP_ON lists.
