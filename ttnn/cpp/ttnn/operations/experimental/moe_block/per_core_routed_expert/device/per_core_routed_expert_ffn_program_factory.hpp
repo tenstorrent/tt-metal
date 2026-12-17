@@ -4,11 +4,18 @@
 
 #pragma once
 
+#include <array>
+
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "per_core_routed_expert_ffn_types.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
+
+// The reader's row words (common runtime args after its 8 buffers and num_cores core coordinates): x's rows (with
+// x_tail's), the output's rows, x's own rows, x_row_index's bytes. One program serves every row count.
+std::array<uint32_t, 4> expert_row_words(const PerCoreRoutedExpertFfnInputs& t);
+constexpr uint32_t kExpertRowsArgBase = 8;
 
 struct PerCoreRoutedExpertFfnProgramFactory {
     // One program on the whole compute grid; every buffer address is a common runtime arg bound to its buffer, so a

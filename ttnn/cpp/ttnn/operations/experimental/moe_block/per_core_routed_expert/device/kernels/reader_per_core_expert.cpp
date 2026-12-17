@@ -39,10 +39,13 @@ void kernel_main() {
     constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t max_rows = get_named_compile_time_arg_val("max_rows");
-    constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
-    constexpr uint32_t out_rows = get_named_compile_time_arg_val("out_rows");
-    constexpr uint32_t x_head_rows = get_named_compile_time_arg_val("x_head_rows");  // rows in x; the rest: x_tail
-    constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
+    // the row words: common args after the 8 buffers and the num_cores core coordinates (one program serves every
+    // row count; get_dynamic_runtime_args rewrites them on a cache hit)
+    constexpr uint32_t rows_arg = 8 + num_cores;
+    const uint32_t x_rows = get_common_arg_val<uint32_t>(rows_arg);
+    const uint32_t out_rows = get_common_arg_val<uint32_t>(rows_arg + 1);
+    const uint32_t x_head_rows = get_common_arg_val<uint32_t>(rows_arg + 2);  // rows in x; the rest: x_tail
+    const uint32_t row_index_bytes = get_common_arg_val<uint32_t>(rows_arg + 3);
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
     constexpr uint32_t routing_stride = get_named_compile_time_arg_val("routing_stride");  // bytes per table
     // teams (expert_team.hpp): team_size cores each (1: every core alone), num_teams of them

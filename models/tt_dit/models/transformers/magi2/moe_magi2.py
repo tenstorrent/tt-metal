@@ -248,7 +248,7 @@ class CoreMultiHeadMoE(Module):
         ttnn.deallocate(x_b)
         gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
-            x_a_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
+            x_a_all, offsets, counts, self._expert_table, gate, up, down, (self.capacity_rows or r) * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
             x_row_index=x_row_index, dispatched_buffer_tail=x_b_all,
         )  # fmt: skip
