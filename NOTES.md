@@ -168,3 +168,20 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
 - blx04 job 442 exit 0, 144.3 s. Out: /home/smarton/fasth3/data/t2069/out/full1 (control-s42, full-s42: mp4, wav, audio.npy, audio-latents.npz, json; frames/*.yuv; log run-full1-1217-130803.log).
 - Next: box hours (144 s), read the log's C2S lines (dispatch, kept pairs), control frames_sha256 against 3531904d..., pair2069.sh full, look2069.py full, look at the sheets, ROWS note (chat message + ltx-rt-mac thread d78e3f3d5f85a3c6), then step 2b (profile job, kit not yet written: prof2069.py, driver hooks, split2069.py, phase prof1), step 3 (10 at once), step 4 (checks, ponytail, push).
 - Step 2b facts (from t1675): Flash forwards run untraced (eager) unless preset trace_denoise; forward k = op ids between DenoiseStep marks; sparse op name ttnn.transformer.sparse_ring_sdpa; ff1 all_gather_minimal_matmul_async, ff2 minimal_matmul_strided_reduce_scatter_async; profiled arm needs own JIT cache (cold compile 227-285 s), FIFO 32 MiB, close about 130-190 s, stop before audio decode.
+
+## 13:22 PST 12-17: full pair measured and looked at; ROWS note next
+- Job 442 (tree 237ff7bee8f8, build 91b739f8f40b, out /home/smarton/fasth3/data/t2069/out/full1): control 17.231 s
+  (forward 2.378 s), full 12.996 s (late forward 2.013 s, coarse forward 0.758 s, +0.364 s set-up at forward 3).
+  Gap to 8.0 s: 4.996 s. Control frames_sha256 = reference 3531904d...: default path unchanged on the candidate tree.
+- Dispatch full arm: f1 dense joint 2 (text refiner) + dense ring 49 (coarse grid); f2 dense ring 49 (coarse);
+  f3 dense joint 2 + local sparse 49; f4-6 local sparse 49. Kept: video tile pairs 43.53% (est. 44.9%), row pairs
+  52.54% (est. 52.54%).
+- Private files: /home/smarton/fasth3/private/t2069/full/ (control-s42.mp4, full-s42.mp4, pair, stills, look/,
+  listen/, raw-frames/, rows-look.json, first-pass.txt, SHA256SUMS, SHA256SUMS-look; both manifests read back OK).
+- First pass: PSNR avg 24.29 dB, SSIM 0.8828, luma PCC 0.9079; flicker at rail/reel in both arms alike (rows in
+  rows-look.json); sound cosine 0.2542, latents 0.7008. Frames looked at (4 sheets + f24/121/242).
+- Scripts: tt-project/t2069/look2069.py, luma2069.py.
+- NEXT: (1) post ROWS note + thread note (--reply d78e3f3d5f85a3c6) + obligation progress o1132. (2) step 2b: profile
+  job, full arm only (prof2069.py from t1675/prof1675.py, split2069.py from t1675/split1675.py, phase prof1 in
+  job2069.sh), second ROWS note. (3) 10-at-once job. (4) ttp checks on the test file, slop, ponytail, land branch from
+  origin/ltx-rt with 1af2b96a1d4f 237ff7bee8f8 2e7c94ca15d4 54e9f3946c12 2f10532ba3e1, ttp push --detach.
