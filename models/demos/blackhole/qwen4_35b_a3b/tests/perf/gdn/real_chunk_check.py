@@ -64,6 +64,12 @@ ap.add_argument(
     default="",
     help="comma list: the rows each lane advanced in the previous round (default: 0, 3, W, 1, 2, W - 1, ... cycled)",
 )
+ap.add_argument(
+    "--tile-lanes",
+    type=int,
+    default=0,
+    help="K7 half-tile layout (QWEN4_GDN_TILE_LANES): TL lanes per 32-row tile, B / TL tiles (B = 8, W = 8, TL = 4 = the 64-row verify); adds the bit-equality check against one 32-row launch per half",
+)
 ap.add_argument("--seed", type=int, default=5)
 ap.add_argument(
     "--plain-taps",
@@ -84,10 +90,27 @@ B, W = args.rows, args.width
 WP = args.prev_width or W  # the previous round's width
 WM = max(W, WP)  # the stacked ring is allocated for the widest round
 PR = B * W
+TL = args.tile_lanes
 S = gs.MAX_W  # the record page stride of one item
 if not args.plain_taps:
     os.environ.setdefault("QWEN4_GDN_TAPS_PACKED", "1")
-assert PR <= 32 and B * WP <= 32 and W >= 2 and WP >= 2 and 16 % B == 0, "B * W <= 32, 2 <= W, B divides 16"
+if TL:
+    os.environ["QWEN4_GDN_TILE_LANES"] = str(TL)
+    assert (
+        B % TL == 0 and TL * W <= 32 and TL * WP <= 32 and W >= 2 and WP >= 2 and 16 % TL == 0
+    ), "half-tile: TL | B, TL * W <= 32, TL | 16"
+else:
+    assert PR <= 32 and B * WP <= 32 and W >= 2 and WP >= 2 and 16 % B == 0, "B * W <= 32, 2 <= W, B divides 16"
+NH = B // TL if TL else 1  # halves
+NROWS = 32 * NH if TL else PR  # projection / out tile rows
+
+
+def row_of(u, j):
+    """The tile row of (user u, round row j): the carrier row j B + u, or in the half-tile layout row j TL + u % TL of tile u // TL."""
+    return (u // TL) * 32 + j * TL + u % TL if TL else j * B + u
+
+
+ROWS_IDX = [row_of(u, j) for j in range(W) for u in range(B)]  # round-row major, as the carrier rows
 ADV = (
     [int(x) for x in args.adv.split(",")]
     if args.adv
@@ -183,16 +206,20 @@ hist = [torch.stack([seq_prev[ADV[u] + i][u] for u in range(B)]) for i in range(
 ring_cur = H.HostRing(B)
 ring_cur.rows = [h.clone() for h in hist]
 cur = chain(cur_rows, ring_cur, s0)
-gated_ref = torch.zeros(32, D.VALUE_WIDTH, dtype=torch.bfloat16)  # carrier rows j B + u
+gated_ref = torch.zeros(
+    max(32, NROWS), D.VALUE_WIDTH, dtype=torch.bfloat16
+)  # carrier rows j B + u (half-tile: see row_of)
 for j in range(W):
-    gated_ref[j * B : (j + 1) * B] = cur["gated"][j]
+    for u in range(B):
+        gated_ref[row_of(u, j)] = cur["gated"][j][u]
 
 # ---------------------------------------------------------------------------------------------------- device inputs
 proj_host = torch.zeros(
-    1, 1, PR, H.PROJECTION_WIDTH, dtype=torch.bfloat16
+    1, 1, NROWS, H.PROJECTION_WIDTH, dtype=torch.bfloat16
 )  # B W logical rows (gdn_step takes its lanes as rows // W), padded to the tile
 for j in range(W):
-    proj_host[0, 0, j * B : (j + 1) * B] = cur_rows[j]
+    for u in range(B):
+        proj_host[0, 0, row_of(u, j)] = cur_rows[j][u]
 ring_host = torch.zeros(1, 1, 32 * (WM + 3), D.QKV_WIDTH, dtype=torch.bfloat16)
 for role in range(3):
     ring_host[0, 0, role * 32 : role * 32 + B] = hist[role]
@@ -220,7 +247,7 @@ ring_dev = up(ring_host, ttnn.bfloat16, DRAM)
 table_dev = up(table_host, ttnn.uint32, DRAM, ttnn.ROW_MAJOR_LAYOUT)
 rec = up(rec_host.reshape(B * D.HEADS * S, 1, 1, gs.REC_PAGE_ELEMS), ttnn.float32, DRAM, ttnn.ROW_MAJOR_LAYOUT)
 state = gdn_p3.alloc_state(mesh, B, s_stored)
-out = fp.allocate((1, 1, PR, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
+out = fp.allocate((1, 1, NROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
 rec_(
     ev="open",
     label=args.label,
@@ -232,7 +259,7 @@ rec_(
 
 
 def launch():
-    with gs.chunk_round(W, solve=args.solve, real=True):
+    with gs.chunk_round(W, solve=args.solve, real=True, tile_lanes_=TL):
         gs.run(
             proj, None, None, taps_dev, constants, norm_dev, state, out, rec=rec, ring_stack=ring_dev, table=table_dev
         )
@@ -252,22 +279,23 @@ except Exception as e:  # noqa: BLE001
 
 # ---------------------------------------------------------------------------------------------------- compare
 got_state = gdn_p3.read_state(state)
-got_out = down(out).reshape(PR, D.VALUE_WIDTH)
+got_out = down(out).reshape(NROWS, D.VALUE_WIDTH)
 got_ring = down(ring_dev).reshape(32 * (WM + 3), D.QKV_WIDTH)
 pages = down(rec).reshape(B * D.HEADS * S, gs.REC_PAGE_ELEMS)
 checks = {}
-ok = all(bool(torch.isfinite(v).all()) for v in (got_state, got_out[:PR], got_ring, pages))
+got_valid, ref_valid = got_out[ROWS_IDX], gated_ref[ROWS_IDX]  # round-row major
+ok = all(bool(torch.isfinite(v).all()) for v in (got_state, got_valid, got_ring, pages))
 checks["finite"] = ok
 checks["state_pcc"] = H.pcc(got_state, s0)
 idle = [u for u in range(B) if ADV[u] == 0]
 checks["idle_bit_equal"] = bool(all(torch.equal(got_state[u], s_stored[u]) for u in idle)) if idle else None
 for u in range(B):
     checks[f"state_pcc_lane{u}_adv{ADV[u]}"] = H.pcc(got_state[u], s0[u])
-checks["gated_pcc"] = H.pcc(got_out[:PR], gated_ref[:PR])
+checks["gated_pcc"] = H.pcc(got_valid, ref_valid)
 checks["gated_pcc_rows"] = [
-    round(H.pcc(got_out[j * B : (j + 1) * B], gated_ref[j * B : (j + 1) * B]), 5) for j in range(W)
+    round(H.pcc(got_valid[j * B : (j + 1) * B], ref_valid[j * B : (j + 1) * B]), 5) for j in range(W)
 ]
-checks["gated_max_abs"] = float((got_out[:PR] - gated_ref[:PR].float()).abs().max())
+checks["gated_max_abs"] = float((got_valid - ref_valid.float()).abs().max())
 pk, pu, pg, hk, hu, hg = [], [], [], [], [], []
 for lane in range(B):
     for head in range(D.HEADS):
@@ -289,6 +317,73 @@ checks["ring_exact"] = bool(torch.equal(got_ring, want_ring))
 if not checks["ring_exact"]:
     bad = (got_ring != want_ring).any(dim=1).nonzero().flatten().tolist()
     checks["ring_bad_rows"] = bad[:40]
+if (
+    TL
+):  # K7: the half-tile launch must be BIT-equal, per half, to the existing 32-row kernel (TL lanes) fed that half's data: lanes are independent, so equality is exact by design
+    eq = {}
+    for h in range(NH):
+        lanes_h = list(range(h * TL, (h + 1) * TL))
+        ring_h = torch.zeros(1, 1, 32 * (WM + 3), D.QKV_WIDTH, dtype=torch.bfloat16)
+        ring_h_full = ring_host.reshape(32 * (WM + 3), D.QKV_WIDTH)
+        for role in range(WM + 3):
+            ring_h[0, 0, role * 32 : role * 32 + TL] = ring_h_full[role * 32 + h * TL : role * 32 + h * TL + TL]
+        proj_h = proj_host[:, :, 32 * h : 32 * h + 32].clone()
+        table_h = torch.zeros(1, 1, 1, 152, dtype=torch.int32)
+        table_h[0, 0, 0, :TL] = torch.tensor([ADV[u] for u in lanes_h], dtype=torch.int32)
+        rec_h = torch.zeros(TL * D.HEADS * S, gs.REC_PAGE_ELEMS)
+        for lane_l, lane in enumerate(lanes_h):
+            for head in range(D.HEADS):
+                for j in range(S):
+                    rec_h[(head * TL + lane_l) * S + j] = rec_host[(head * B + lane) * S + j]
+        proj_d, ring_d, rec_d = (
+            up(proj_h, ttnn.bfloat16, L1),
+            up(ring_h, ttnn.bfloat16, DRAM),
+            up(rec_h.reshape(TL * D.HEADS * S, 1, 1, gs.REC_PAGE_ELEMS), ttnn.float32, DRAM, ttnn.ROW_MAJOR_LAYOUT),
+        )
+        table_d = up(table_h, ttnn.uint32, DRAM, ttnn.ROW_MAJOR_LAYOUT)
+        state_d = gdn_p3.alloc_state(mesh, TL, s_stored[lanes_h])
+        out_d = fp.allocate((1, 1, 32, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
+        os.environ.pop("QWEN4_GDN_TILE_LANES", None)
+        with gs.chunk_round(W, solve=args.solve, real=True, tile_lanes_=0):
+            gs.run(
+                proj_d,
+                None,
+                None,
+                taps_dev,
+                constants,
+                norm_dev,
+                state_d,
+                out_d,
+                rows=TL * W,
+                rec=rec_d,
+                ring_stack=ring_d,
+                table=table_d,
+            )
+        ttnn.synchronize_device(mesh)
+        os.environ["QWEN4_GDN_TILE_LANES"] = str(TL)
+        r_state, r_out = gdn_p3.read_state(state_d), down(out_d).reshape(32, D.VALUE_WIDTH)
+        r_rec, r_ring = down(rec_d).reshape(TL * D.HEADS * S, gs.REC_PAGE_ELEMS), down(ring_d).reshape(
+            32 * (WM + 3), D.QKV_WIDTH
+        )
+        rows_h = [j * TL + u for j in range(W) for u in range(TL)]
+        eq[f"h{h}_state"] = bool(torch.equal(got_state[lanes_h], r_state))
+        eq[f"h{h}_out"] = bool(torch.equal(got_out[32 * h : 32 * h + 32][rows_h], r_out[rows_h]))
+        eq[f"h{h}_rec"] = bool(
+            all(
+                torch.equal(pages[(head * B + lane) * S + j], r_rec[(head * TL + lane_l) * S + j])
+                for lane_l, lane in enumerate(lanes_h)
+                for head in range(D.HEADS)
+                for j in range(W)
+            )
+        )
+        eq[f"h{h}_ring"] = bool(
+            all(
+                torch.equal(got_ring[role * 32 + h * TL : role * 32 + h * TL + TL], r_ring[role * 32 : role * 32 + TL])
+                for role in range(WM + 3)
+            )
+        )
+    checks["half_bit_equal"] = eq
+    checks["half_bit_equal_all"] = all(eq.values())
 ok = (
     ok
     and checks["state_pcc"] >= 0.9999
@@ -299,6 +394,7 @@ ok = (
     and checks["rec_u_pcc"] >= 0.999
     and checks["rec_g_maxrel"] < 2e-3
     and checks["ring_exact"]
+    and (not TL or checks["half_bit_equal_all"])
 )
 rec_(ev="check", passed=ok, rows=B, width=W, prev_width=WP, solve=args.solve, **checks)
 

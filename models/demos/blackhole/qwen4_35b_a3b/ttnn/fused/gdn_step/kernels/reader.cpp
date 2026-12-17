@@ -64,9 +64,20 @@ constexpr uint32_t rec_stride = GDN_REC_STRIDE ? GDN_REC_STRIDE : pr_rows;
 #ifndef GDN_CHUNK_REAL
 #define GDN_CHUNK_REAL 0
 #endif
+// K7 half-tile layout (QWEN4_GDN_TILE_LANES = TL, default 0 = off, the kernels are compiled exactly as before): B > TL
+// lanes live in B / TL projection / output TILES ("halves", half h = lanes h TL .. h TL + TL - 1), each half the 32-row
+// layout of TL lanes (row j TL + u of tile h).  A core only ever touches ONE half's tile (its item's lane): projection
+// / out pages are shifted by h tiles, the stacked ring keeps its lane = tile row layout (rows h TL .. of every role
+// page), state / records / the commit table keep the global lane.
+#ifndef GDN_TILE_LANES
+#define GDN_TILE_LANES 0
+#endif
+constexpr uint32_t tile_lanes = GDN_TILE_LANES ? GDN_TILE_LANES : get_compile_time_arg_val(0);
+static_assert(!GDN_TILE_LANES || GDN_CHUNK_REAL, "GDN_TILE_LANES needs the real chunked round");
 constexpr uint32_t carrier_row(uint32_t lane, uint32_t j) {
-    return GDN_CHUNK_REAL ? j * get_compile_time_arg_val(0) + lane : lane * pr_rows + j;
+    return GDN_CHUNK_REAL ? j * tile_lanes + lane % tile_lanes : lane * pr_rows + j;
 }
+constexpr uint32_t lane_half(uint32_t lane) { return lane / tile_lanes; }
 // Perf ablation only (QWEN4_GDN_ABLATE bitmask, results are garbage): 1 skip tap reads, 2 skip older-slot reads, 4 skip
 // state reads, 8 skip the newest-slot write, 16 skip the state write (writer), 256 skip the a/b and z reads, 1024 skip
 // the projection q/k/v reads of the conv.
@@ -271,8 +282,11 @@ static_assert(
     GDN_ROWS_CHUNKED && GDN_CHUNK_OPT >= 3 && (GDN_CHUNK_OPT & 3) == 3,
     "GDN_CHUNK_REAL needs the chunked round with the writer-built chunk inputs (GDN_CHUNK_OPT & 3)");
 static_assert(
-    get_compile_time_arg_val(0) <= 16 && 16 % get_compile_time_arg_val(0) == 0,
-    "GDN_CHUNK_REAL: the lane count must divide 16 (a user's history rows stay inside one tile face)");
+    tile_lanes <= 16 && 16 % tile_lanes == 0 && get_compile_time_arg_val(0) <= 32,
+    "GDN_CHUNK_REAL: the lanes of a tile must divide 16 (a user's history rows stay inside one tile face), <= 32 lanes "
+    "(ring rows)");
+static_assert(
+    !GDN_TILE_LANES || chunk_prep_in_writer, "GDN_TILE_LANES: the masks are built by the writer (GDN_CHUNK_OPT & 3)");
 // The conv inputs of tile column `page` for the chunked round: for k = 1 .. 3 the tile X(-k) of the carrier layout, row
 // j B + u = the conv input x(j - k) of user u, as cb_s page 3 tile + (3 - k) (slot i of the one-row conv: tap w_i, i =
 // 0 the oldest).  Rows >= k B are the projection's own rows (row r - k B, a shift by k round rows); rows j B + u < k B
@@ -280,8 +294,15 @@ static_assert(
 // covered once: no zero fill, no ordering between the reads.
 template <typename Projected, typename Ring>
 void read_conv_history(
-    uint32_t page, uint32_t tile, uint32_t slots_l1, const Projected& projected, const Ring& ring, uint32_t trid) {
-    constexpr uint32_t lanes = get_compile_time_arg_val(0);
+    uint32_t page,
+    uint32_t tile,
+    uint32_t slots_l1,
+    const Projected& projected,
+    const Ring& ring,
+    uint32_t trid,
+    uint32_t proj_base,
+    uint32_t ring_row0) {
+    constexpr uint32_t lanes = tile_lanes;
     const Noc noc;
     const CoreLocalMem<uint32_t> slots(slots_l1);
     for (uint32_t k = 1; k <= 3; ++k) {
@@ -296,7 +317,7 @@ void read_conv_history(
                     projected,
                     slots,
                     len * half_row_bytes,
-                    {.page_id = page, .offset_bytes = tile_row_offset(s) + half * face_bytes},
+                    {.page_id = proj_base + page, .offset_bytes = tile_row_offset(s) + half * face_bytes},
                     {.offset_bytes = base + tile_row_offset(d) + half * face_bytes},
                     {.trid = trid});
             }
@@ -308,7 +329,8 @@ void read_conv_history(
                     ring,
                     slots,
                     lanes * half_row_bytes,
-                    {.page_id = (3 - k + j) * 64 + page, .offset_bytes = half * face_bytes},
+                    {.page_id = (3 - k + j) * 64 + page,
+                     .offset_bytes = tile_row_offset(ring_row0) + half * face_bytes},
                     {.offset_bytes = base + tile_row_offset(j * lanes) + half * face_bytes},
                     {.trid = trid});
             }
@@ -340,7 +362,9 @@ void read_conv_group(
     const Tap1& tap1,
     const Tap2& tap2,
     const Tap3& tap3,
-    uint32_t trid = 0) {
+    uint32_t trid = 0,
+    uint32_t proj_base = 0,
+    uint32_t ring_row0 = 0) {
     const Noc noc;
     const CoreLocalMem<uint32_t> projected_l1(conv_l1.projected), slots_l1(conv_l1.slots), taps_l1(conv_l1.taps);
     if constexpr (!skip_proj) {
@@ -348,13 +372,13 @@ void read_conv_group(
             projected,
             projected_l1,
             projected.get_aligned_page_size(),
-            {.page_id = page},
+            {.page_id = proj_base + page},
             {.offset_bytes = tile * bf16_tile_bytes},
             {.trid = trid});
     }
 #if GDN_CHUNK_REAL
     if constexpr (!skip_slots) {
-        read_conv_history(page, tile, conv_l1.slots, projected, slot0, trid);
+        read_conv_history(page, tile, conv_l1.slots, projected, slot0, trid, proj_base, ring_row0);
     }
 #else
     if constexpr (!skip_slots) {
@@ -506,6 +530,12 @@ void kernel_main() {
 
     const Noc noc;
     const uint32_t arg_items0 = arg;  // the (lane, head) pairs
+    // K7 half-tile layout: the core's items share one head AND one half (the host refuses more than one item per core);
+    // the half's projection tile starts at page h * proj_tile_cols, its lanes are rows h TL .. of the stacked ring's
+    // role pages (all 0 with GDN_TILE_LANES off)
+    constexpr uint32_t proj_tile_cols = b_tile + 1;
+    const uint32_t core_half = (GDN_TILE_LANES && items) ? lane_half(get_arg_val<uint32_t>(arg_items0)) : 0;
+    const uint32_t proj_base = core_half * proj_tile_cols, ring_row0 = core_half * tile_lanes;
     GDN_STAMP(1);
 
     // after the conv inputs (the compute starts with the conv): the reduce scalers, then a/b and dt_bias / -exp(A)
@@ -545,7 +575,7 @@ void kernel_main() {
                             projected,
                             CoreLocalMem<uint32_t>(ab_l1),
                             half_row_bytes,
-                            {.page_id = a_tile + tile, .offset_bytes = src_row_offset},
+                            {.page_id = proj_base + a_tile + tile, .offset_bytes = src_row_offset},
                             {.offset_bytes = tile * bf16_tile_bytes + row_offset});
                     }
                 }
@@ -582,7 +612,7 @@ void kernel_main() {
                             projected,
                             CoreLocalMem<uint32_t>(z_l1),
                             half_row_bytes,
-                            {.page_id = z_pages[c], .offset_bytes = src_row_offset + half * face_bytes},
+                            {.page_id = proj_base + z_pages[c], .offset_bytes = src_row_offset + half * face_bytes},
                             {.offset_bytes = c * bf16_tile_bytes + row_offset + half * face_bytes},
                             {.trid = z_trid});
                     }
@@ -635,17 +665,58 @@ void kernel_main() {
             if constexpr (GDN_CONV_AHEAD) {
                 for (uint32_t g = 0; g < GDN_CONV_AHEAD; ++g) {
                     read_conv_group(
-                        qkv_pages[g], g, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3, 1 + g);
+                        qkv_pages[g],
+                        g,
+                        conv_l1,
+                        projected,
+                        slot0,
+                        slot1,
+                        slot2,
+                        tap0,
+                        tap1,
+                        tap2,
+                        tap3,
+                        1 + g,
+                        proj_base,
+                        ring_row0);
                 }
             } else if constexpr (GDN_CONV_ONE_ROUND) {
                 // all 12 groups in flight at once and one barrier: the 13-26 cores that read the same pages are served
                 // by different source L1s in parallel instead of paying a barrier round trip per group
                 for (uint32_t t = 0; t < qkv_tiles; ++t) {
-                    read_conv_group(qkv_pages[t], t, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                    read_conv_group(
+                        qkv_pages[t],
+                        t,
+                        conv_l1,
+                        projected,
+                        slot0,
+                        slot1,
+                        slot2,
+                        tap0,
+                        tap1,
+                        tap2,
+                        tap3,
+                        0,
+                        proj_base,
+                        ring_row0);
                 }
                 noc.async_read_barrier();
             } else {
-                read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                read_conv_group(
+                    qkv_pages[0],
+                    0,
+                    conv_l1,
+                    projected,
+                    slot0,
+                    slot1,
+                    slot2,
+                    tap0,
+                    tap1,
+                    tap2,
+                    tap3,
+                    0,
+                    proj_base,
+                    ring_row0);
             }
             if constexpr (GDN_L2_EARLY) {
                 push_scalers();  // while the first groups are in flight
@@ -671,12 +742,27 @@ void kernel_main() {
                             tap1,
                             tap2,
                             tap3,
-                            1 + t % GDN_CONV_AHEAD);
+                            1 + t % GDN_CONV_AHEAD,
+                            proj_base,
+                            ring_row0);
                     }
                 } else if constexpr (!GDN_CONV_ONE_ROUND) {
                     if (t + 1 < qkv_tiles) {
                         read_conv_group(
-                            qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                            qkv_pages[t + 1],
+                            t + 1,
+                            conv_l1,
+                            projected,
+                            slot0,
+                            slot1,
+                            slot2,
+                            tap0,
+                            tap1,
+                            tap2,
+                            tap3,
+                            0,
+                            proj_base,
+                            ring_row0);
                     }
                     noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the
                                                // newest slot
@@ -699,7 +785,7 @@ void kernel_main() {
                     // rows 0 .. B - 1 of role W_(m+1) = page 3 + m of the stacked ring.  write_flags bits 8 ..: the
                     // rounds rows this core writes (the cores of a head share them), bit 0 / 1: the head's v / q k
                     // tiles.
-                    constexpr uint32_t lanes = get_compile_time_arg_val(0);
+                    constexpr uint32_t lanes = tile_lanes;
                     if (write_flags & (t < 2 * head_tiles ? 2u : 1u)) {
                         for (uint32_t m = 0; m < pr_rows; ++m) {
                             if ((write_flags >> (8 + m)) & 1) {
@@ -710,7 +796,8 @@ void kernel_main() {
                                         lanes * half_row_bytes,
                                         {.offset_bytes =
                                              t * bf16_tile_bytes + tile_row_offset(m * lanes) + half * face_bytes},
-                                        {.page_id = (3 + m) * 64 + qkv_pages[t], .offset_bytes = half * face_bytes});
+                                        {.page_id = (3 + m) * 64 + qkv_pages[t],
+                                         .offset_bytes = tile_row_offset(ring_row0) + half * face_bytes});
                                 }
                             }
                         }

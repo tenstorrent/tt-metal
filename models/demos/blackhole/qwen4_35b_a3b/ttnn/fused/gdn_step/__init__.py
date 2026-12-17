@@ -260,6 +260,29 @@ KERNEL_REAL = (
 CB_SH = 59  # the census stub's conv-shift matmul results (not allocated by the real round)
 
 
+TILE_LANES_ENV = "QWEN4_GDN_TILE_LANES"
+
+
+def tile_lanes() -> int:
+    """K7 half-tile layout (D-796, default 0 = off, the kernels are compiled exactly as before): ``QWEN4_GDN_TILE_LANES=TL`` (a divisor of 16) lays B > TL lanes out as B / TL projection / output TILES ("halves", half h =
+    lanes h TL .. h TL + TL - 1, row j TL + u of tile h: each half is the 32-row layout of TL lanes).  One item per core, a core touches only its item's half (page shift h tiles, ring rows h TL ..), the stacked ring,
+    the state, the records and the commit table keep their lane layouts.  B = 8, W = 8 (64 rows) is TL = 4 on 64 cores.  Real chunked round only (``QWEN4_GDN_CHUNK_REAL=1``).
+    """
+    n = int(os.environ.get(TILE_LANES_ENV, "0"))
+    if n and (16 % n or n > 16):
+        raise ValueError(f"{TILE_LANES_ENV} is 0 (off) or a divisor of 16, got {n}")
+    return n
+
+
+def half_lanes(projection_rows: int, tl: int) -> int:
+    """The lanes of a half-tile layout projection ``[1, 1, 32 H, W]`` (H halves of TL lanes)."""
+    if projection_rows % fp.TILE or projection_rows < fp.TILE:
+        raise ValueError(
+            f"{TILE_LANES_ENV}={tl}: the projection must be whole 32-row tiles (one per half), got {projection_rows} rows"
+        )
+    return projection_rows // fp.TILE * tl
+
+
 def check_chunk_real(width: int, lanes: int, ring_stack, table, rec) -> None:
     """The G-A1 host contract of one real chunked launch: R = ``width`` rows per lane, ``lanes`` lanes (users, a divisor of 16: a user's history rows stay inside one tile face), B * W <= 32; the chunk variant with the
     writer-built chunk inputs; the stacked ring of the same W; the commit table; the records."""
@@ -267,7 +290,13 @@ def check_chunk_real(width: int, lanes: int, ring_stack, table, rec) -> None:
         raise ValueError(f"{CHUNK_REAL_ENV}=1 needs {ROWS_CHUNKED_ENV} (the chunked round)")
     if int(os.environ.get(CHUNK_OPT_ENV, "0")) & 3 != 3:
         raise ValueError(f"{CHUNK_REAL_ENV}=1 needs {CHUNK_OPT_ENV} & 3 == 3 (the writer builds the replay inputs)")
-    if not (2 <= width <= MAX_W and 1 <= lanes <= 16 and 16 % lanes == 0 and lanes * width <= fp.TILE):
+    tl = tile_lanes()
+    if tl:  # K7: H halves of TL lanes, each half one tile (TL x W <= 32); the ring keeps lane = tile row (<= 32 lanes)
+        if not (2 <= width <= MAX_W and lanes % tl == 0 and lanes <= fp.TILE and tl * width <= fp.TILE):
+            raise ValueError(
+                f"{CHUNK_REAL_ENV}=1 {TILE_LANES_ENV}={tl}: {lanes} lanes must be halves of {tl} lanes, {tl} x {width} rows must fit one tile, 2 <= W <= {MAX_W}"
+            )
+    elif not (2 <= width <= MAX_W and 1 <= lanes <= 16 and 16 % lanes == 0 and lanes * width <= fp.TILE):
         raise ValueError(
             f"{CHUNK_REAL_ENV}=1: {lanes} lanes x {width} rows must fit one tile, 2 <= W <= {MAX_W}, lanes a divisor of 16"
         )
@@ -311,7 +340,9 @@ def rec_stride() -> int:
 
 
 @contextlib.contextmanager
-def chunk_round(width: int, opt: int | None = None, solve: int = 1, real: bool | None = None):
+def chunk_round(
+    width: int, opt: int | None = None, solve: int = 1, real: bool | None = None, tile_lanes_: int | None = None
+):
     """The environment of ONE ``width``-row chunked launch (``run`` reads it at call time, also inside a trace capture): R = ``width`` rows per lane, the Neumann (``solve`` 1) or SFPU (2) solve, the record page stride 8,
     ``opt`` = the ``CHUNK_OPT_ENV`` bitmask (None: the environment's value).  ``QWEN4_GDN_ROWS_FULL`` / ``_REPLAY`` are implied by the chunked flag and dropped for the call; everything is restored on exit.
     """
@@ -325,6 +356,8 @@ def chunk_round(width: int, opt: int | None = None, solve: int = 1, real: bool |
     if real is None:
         real = KERNEL_REAL
     want[CHUNK_REAL_ENV] = "1" if real else "0"
+    if tile_lanes_ is not None:  # K7 half-tile layout for this launch (0 = the 32-row layout)
+        want[TILE_LANES_ENV] = str(int(tile_lanes_))
     drop = (ROWS_FULL_ENV, ROWS_REPLAY_ENV)
     saved = {k: os.environ.get(k) for k in (*want, *drop)}
     try:
@@ -388,13 +421,14 @@ def check_rows_full(
     snaps,
     recurrent,
     stride: int = 0,
+    max_rows: int = fp.TILE,
 ) -> None:
     """The G-A0b host contract: R >= 2, B * R rows in one tile, one item per core, the replay reads records that an earlier round wrote (P < R), the tensors the bits need."""
     if not full:
         return
     if stub < 2:
         raise ValueError(f"{ROWS_FULL_ENV} needs {ROWS_STUB_ENV}=R >= 2")
-    if projection_rows != lanes * stub or projection_rows > fp.TILE:
+    if projection_rows != lanes * stub or projection_rows > max_rows:
         raise ValueError(
             f"G-A0b: {lanes} lanes x {stub} rows = {lanes * stub} rows must equal the projection rows {projection_rows} and fit one tile ({fp.TILE})"
         )
@@ -735,9 +769,13 @@ def run(
     ``newest`` (pass ``older=None, newest=None``), and the commit table of ``GdnCommitWide`` (uint32, DRAM, word ``lane`` = the rows the lane advanced in the previous round); the projection rows are then the carrier rows j B + u.
     """
 
-    if rows is None:
-        rows = fp.rows_of(projected)
+    tl = tile_lanes()
     stub = rows_stub()
+    if rows is None:
+        # K7 half-tile layout: the projection is one 32-row tile per half; "rows" below stays the carrier-equivalent B * W the rest of the contract is written in
+        rows = half_lanes(projected.shape[-2], tl) * stub if tl else fp.rows_of(projected)
+    if tl and not chunk_real():
+        raise ValueError(f"{TILE_LANES_ENV}={tl} needs {CHUNK_REAL_ENV}=1")
     full, replay = rows_full()
     projection_rows, width = rows, (stub if full else 1)
     use_rec = bool(full & FULL_REC or replay)
@@ -893,8 +931,22 @@ def run(
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     check_rows_stub(stub, max(w.count for w in work), snap_only=bool(full & FULL_SNAP) and not replay)
     check_rows_full(
-        stub, full, replay, rows, projection_rows, max(w.count for w in work), rec, snaps, recurrent, rec_stride()
+        stub,
+        full,
+        replay,
+        rows,
+        projection_rows,
+        max(w.count for w in work),
+        rec,
+        snaps,
+        recurrent,
+        rec_stride(),
+        max_rows=fp.TILE * (rows // tl if tl else 1),
     )
+    if tl and max(w.count for w in work) != 1:
+        raise ValueError(
+            f"{TILE_LANES_ENV}={tl}: one item per core (a core reads one half's tile), got {max(w.count for w in work)}"
+        )
     if stub > 1:  # G-A0 timing stub: the compute kernel only reads it (G-A0b: the reader and writer too)
         head_defines.append(("GDN_ROWS_STUB", str(stub)))
     if rows_chunked():
@@ -906,6 +958,8 @@ def run(
                 head_defines.append((define, os.environ[env]))
     if real:
         head_defines.append(("GDN_CHUNK_REAL", "1"))
+        if tl:
+            head_defines.append(("GDN_TILE_LANES", str(tl)))
     if full:
         head_defines.append(("GDN_ROWS_FULL", str(full)))
     if replay:
@@ -959,16 +1013,19 @@ def run(
             )
         )
 
-    head_cores = {}
+    head_cores = (
+        {}
+    )  # the cores that share the ring writes: one head (K7 half-tile layout: one head AND one half, a core writes its own half's rows)
     for w in work:
-        head_cores.setdefault(items[w.start][1], []).append(w)
+        head_cores.setdefault((items[w.start][1], items[w.start][0] // tl if tl else 0), []).append(w)
 
     def write_flags(w):
         lane, head = items[w.start]
         if (
             real
         ):  # G-A1: every core of the head writes its share of the round's W_j rows (bits 8 ..), tile kinds as below
-            rank, n = head_cores[head].index(w), len(head_cores[head])
+            group = head_cores[(head, lane // tl if tl else 0)]
+            rank, n = group.index(w), len(group)
             kinds = 1 | (2 if head % (HEADS // QK_HEADS) == 0 else 0)
             return kinds | sum(1 << (8 + m) for m in range(stub) if m % n == rank)
         return 0 if lane else 1 | (2 if head % (HEADS // QK_HEADS) == 0 else 0)

@@ -457,3 +457,108 @@ def test_b16_w2_chunk_shape_and_cb_depth(monkeypatch, expect_error):
     CP.check_build(gs16, 16, 2)
     CP.check_build(gs16, 8, 4)
     assert seen == [2, 1]
+
+
+# ---- K7 (D-796): the half-tile layout, B = 8 W = 8 = 64 rows, one item per core -----------------------------------------------------------------------------------
+TL4 = {"QWEN4_GDN_TILE_LANES": "4"}
+
+
+def test_half_tile_is_off_by_default_and_changes_no_default_refusal(expect_error):
+    assert CP.tile_lanes({}) == 0
+    for B, W in ((8, 8), (16, 4), (4, 9)):  # B W > 32 stays refused without the flag
+        with expect_error(ValueError):
+            CP.check_shape(B, W, {})
+
+
+def test_half_tile_check_shape(expect_error):
+    CP.check_shape(8, 8, TL4)  # 64 rows = 2 tiles x 4 lanes, 64 items on 64 cores
+    CP.check_shape(4, 8, TL4)  # the plain B = 4 W = 8 (one half) still passes
+    CP.check_shape(12, 8, TL4)  # 96 items
+    for B, W in ((6, 8), (14, 8), (8, 9), (8, 1)):
+        with expect_error(ValueError):
+            CP.check_shape(B, W, TL4)
+    with expect_error(ValueError, match="8 W <= 32"):
+        CP.check_shape(8, 8, {"QWEN4_GDN_TILE_LANES": "8"})  # 8 lanes x 8 rows do not fit a tile
+    with expect_error(
+        ValueError, match="ONE item per core"
+    ):  # B = 16 (128 items) would be 2 per core: the L1 problem of D-795, not this layout
+        CP.check_shape(16, 8, TL4 | {"QWEN4_GDN_CHUNK_ITEMS": "2"})
+    with expect_error(ValueError, match="divisor of 16"):
+        CP.check_shape(8, 8, {"QWEN4_GDN_TILE_LANES": "3"})
+
+
+def test_half_row_maps_are_the_kernels_carrier_row_and_a_permutation():
+    # kernels (reader.cpp / writer.cpp): tile row = j TL + u % TL, tile (page shift) = u / TL
+    for B, W, tl in ((8, 8, 4), (4, 8, 4), (8, 4, 2), (12, 8, 4)):
+        perm = CP.half_row_perm(B, W, tl)
+        assert perm.size == 32 * (B // tl)
+        used = perm[perm >= 0]
+        assert sorted(used) == list(range(B * W))  # every carrier row exactly once
+        for u in range(B):
+            for j in range(W):
+                r = CP.half_row(B, W, u, j, tl)
+                assert r // 32 == u // tl and r % 32 == j * tl + u % tl and perm[r] == CP.compact_row(B, u, j)
+        P = CP.half_perm_matrix(B, W, tl)
+        assert P.shape == (32 * (B // tl), 32 * -(-B * W // 32)) and set(np.unique(P)) <= {0.0, 1.0}
+        carrier = np.arange(P.shape[1], dtype=np.float32)
+        back = P.T @ (P @ carrier)  # P^T P = identity on the live carrier rows, zero on the padded ones
+        assert np.array_equal(back[: B * W], carrier[: B * W]) and not back[B * W :].any()
+    assert CP.half_perm_matrix(8, 8, 4).shape == (64, 64)
+    # each half is exactly the 32-row layout of its lanes: row j TL + u' of half h == the one-tile map of TL lanes
+    for u in range(4):
+        for j in range(8):
+            assert CP.half_row(8, 8, u + 4, j, 4) == 32 + CP.half_row(4, 8, u, j, 4) == 32 + j * 4 + u
+
+
+def test_half_tile_check_build_margin(monkeypatch, expect_error):
+    production_env(monkeypatch)
+    monkeypatch.setenv("QWEN4_GDN_TAPS_PACKED", "1")
+    monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "1")
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
+    real = gs.chunk_l1_bytes(1, True, real=True)
+    assert real == 702528  # the B = 4 W = 8 build that boots: depth 1, one item per core
+    facts = CP.check_build(gs, 8, 8, TL4)
+    assert (
+        facts["cb_bytes"] == 702528 == CP.check_build(gs, 4, 8)["cb_bytes"]
+    )  # the SAME CB set as the booting B = 4 W = 8
+    assert facts["tile_lanes"] == 4 and facts["budget_measured"] == 759616 == 872192 - 112576
+    assert facts["margin_measured"] == 57088 and facts["margin"] == 67584
+    assert (
+        768064 - CP.L1_BUDGET_MEASURED == 8448
+    )  # the D-795 overrun of the 2-item build, reproduced from the two measured addresses
+    assert "tile_lanes" not in CP.check_build(gs, 4, 8)  # default facts unchanged
+    with expect_error(ValueError, match="over the measured L1 budget 759616 B .* by 1 B"):
+        CP.check_build(fake_gs(need=759617), 8, 8, TL4)
+    CP.check_build(fake_gs(need=759616), 8, 8, TL4)
+    with expect_error(ValueError, match="over the model's L1 budget"):
+        CP.check_build(fake_gs(need=770113), 8, 8, TL4)
+
+
+def test_gdn_step_tile_lanes_host_contract(monkeypatch, expect_error):
+    monkeypatch.delenv("QWEN4_GDN_TILE_LANES", raising=False)
+    assert gs.tile_lanes() == 0
+    monkeypatch.setenv("QWEN4_GDN_TILE_LANES", "4")
+    assert gs.tile_lanes() == 4 and gs.half_lanes(64, 4) == 8 and gs.half_lanes(32, 4) == 4
+    for rows in (16, 40, 0):
+        with expect_error(ValueError, match="whole 32-row tiles"):
+            gs.half_lanes(rows, 4)
+    monkeypatch.setenv("QWEN4_GDN_TILE_LANES", "5")
+    with expect_error(ValueError, match="divisor of 16"):
+        gs.tile_lanes()
+    monkeypatch.delenv("QWEN4_GDN_TILE_LANES")
+    with gs.chunk_round(8, tile_lanes_=4):  # per launch, restored after (a trace capture sees it at call time)
+        assert gs.tile_lanes() == 4
+    assert "QWEN4_GDN_TILE_LANES" not in os.environ
+    with gs.chunk_round(8):
+        assert gs.tile_lanes() == 0
+
+
+def test_half_tile_kernels_are_default_off_and_keep_the_lane_layout_args():
+    """The kernel text: GDN_TILE_LANES defaults to 0 in the reader and writer, the stacked-ring page stride stays 64 (K-B1's commit is unchanged) and the host only defines it behind the flag."""
+    for name in ("reader.cpp", "writer.cpp"):
+        text = (KDIR / name).read_text()
+        assert "#ifndef GDN_TILE_LANES\n#define GDN_TILE_LANES 0\n#endif" in text
+        assert "GDN_TILE_LANES ? GDN_TILE_LANES : get_compile_time_arg_val(0)" in text
+    assert "* 64 + " in (KDIR / "reader.cpp").read_text()
+    host = (Path(gs.__file__)).read_text()
+    assert 'head_defines.append(("GDN_TILE_LANES", str(tl)))' in host and "if tl:" in host
