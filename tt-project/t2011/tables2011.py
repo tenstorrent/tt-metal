@@ -36,7 +36,7 @@ def one(arm, r):
         prev = st[2]
         marks = []
         if i == 1:
-            marks.append("ends at this second of the denoise stage (set-up in it)"
+            marks.append("ends at this second from the start of the call (text encode and set-up before it)"
                          + (", first call of the process" if cold.get("first_call_of_process") else ""))
         if i in reads:
             marks.append(f"mask read {reads[i]} s in it (instrumented)")

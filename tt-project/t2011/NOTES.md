@@ -215,3 +215,13 @@ Seed 51: boxes, masks, rows, side, stills, blind made (tmp/held-51.log). Seed 52
 clip, masks frozen, `held2011.sh 52 N NE` started (tmp/held-52.log). Rows of 51 and 52 not yet read; blind looks not done.
 Next: read rows-{N,NE}-s5{1,2}.json, blind judgement files, snd2011.sh t2011-held ..., vb2011 check + report2011.py,
 tables2011.py 42 51 52, box hours of job 236, ROWS note, INDEX, reply on thread 301cc257529f9b3f, receipt o1081, result.json.
+
+16:46 PST (run 8175): held seeds read. Seed 51: N and NE pass (static bg x0.99 / x0.98). Seed 52: N x1.13 and NE x1.11
+in frames 1-23 = FAIL by the frozen 1.10 line (0.298 / 0.293 against 0.264 grey a frame pair), pass in the other windows.
+Blind look by a subagent (judgement-s51.txt, -s52.txt; keys opened after): no one-sided swimming, arm not told from dense.
+Seconds seed 52 warm: D 15.423, N 12.441, NE 13.940; forward 2.257 dense, 1.517 sparse with the 4 blocks dense.
+Filed: ROWS held-out note, progress result held-rows, obligation progress o1081, box hours job 236 (197 s).
+Sound of held seeds done (snd/t2011-held), encodes of held seeds done, tables-s{42,51,52}.txt written.
+Running detached: vb2011held = fasth3-score --list /home/smarton/fasth3/data/t2011/vb/list-held.txt (12 rows).
+Next: when vb2011held ends: report2011.py, index2011.py tmp/index-head.txt, reply on thread 301cc257529f9b3f
+(tmp/reply-head.txt + results), `ttp obligation receipt o1081`, tp-commit, result.json in runs/8175.
