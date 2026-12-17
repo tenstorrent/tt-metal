@@ -1570,10 +1570,8 @@ private:
 
 }  // namespace
 
-ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+ProgramDescriptor SDPAProgramFactory::create_descriptor(
+    const SDPAParams& operation_attributes, const SDPAInputs& tensor_args, Tensor& tensor_return_value) {
     // Windowed (block-diagonal) attention reuses the regular reader/writer/compute kernels. The mask is
     // synthesized on-device in the writer from cu_window_seqlens (reader streams Q/K/V only) and consumed
     // by the compute via the provided-mask path. Like regular SDPA it honors the streaming-vs-standard
@@ -2411,18 +2409,16 @@ uint32_t sdpa_q_buffer_factor(const SDPAParams& operation_attributes, const SDPA
     return sdpa_q_split(sdpa_q_schedule_inputs(operation_attributes, tensor_args)).max_chunks_per_core > 1 ? 2 : 1;
 }
 
-ProgramDescriptor SDPAOperation::SDPARuntimeSeqLenFactory::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+ProgramDescriptor SDPARuntimeSeqLenFactory::create_descriptor(
+    const SDPAParams& operation_attributes, const SDPAInputs& tensor_args, Tensor& tensor_return_value) {
     return SDPAProgramFactory::create_descriptor(operation_attributes, tensor_args, tensor_return_value);
 }
 
-void SDPAOperation::SDPARuntimeSeqLenFactory::override_runtime_arguments(
+void SDPARuntimeSeqLenFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value,
+    const SDPAParams& operation_attributes,
+    const SDPAInputs& tensor_args,
+    Tensor& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
     // Programs shared under runtime_seq_len differ in the sequence lengths and
     // the buffers only, since validation rules out masks, windows, chunks,
