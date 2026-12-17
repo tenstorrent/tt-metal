@@ -486,8 +486,10 @@ def test_split_embed_post(mesh_device):
 
     def compare(name, a, b):
         for i, (x, y) in enumerate(zip(a, b)):
-            logger.info(f"SPLIT {name} sequence {i}: bit-identical {(x == y).float().mean().item():.6f}, "
-                        f"max |diff| {(x - y).abs().max():.3g}")  # fmt: skip
+            same = (x == y).float()
+            per = {m: round(same[seqs[i]._modality == m].mean().item(), 6) for m in range(3)}
+            logger.info(f"SPLIT {name} sequence {i}: bit-identical {same.mean().item():.6f} (per modality video / "
+                        f"audio / text {per}), max |diff| {(x - y).abs().max():.3g}")  # fmt: skip
             assert_quality(x, y, **FP32)
 
     old = pair.to_host(model.embed(pair, rows(), model.prepare_pair_text(pair, texts, special), t))
