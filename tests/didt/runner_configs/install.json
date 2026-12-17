@@ -201,6 +201,25 @@
       "note": "one pytest per chip, all chips at once, wkv_b1 matmul"
     },
     {
+      "key": "nd:stage",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/nd_stage/test_nd_stage.py::test_nd_stage[blackhole-galaxy]"
+      ],
+      "opts": [
+        "--timeout=0"
+      ],
+      "env": {
+        "ND_ARMS": "tier0",
+        "ND_PROBE_SECONDS": "60",
+        "ND_LAUNCHES": "12"
+      },
+      "timeout": 1800,
+      "check": "nd_report",
+      "fallbacks": [],
+      "note": "stage-localizing probes on all 32 chips, full 12x10 grid, 60 s per arm: matmul accumulated in DEST, matmul with packer L1 accumulation, an L1 -> DEST -> L1 copy with no math, SFPU int multiply beside matmul aggressors at both checkerboard parities. Every core compares each iteration with its own iteration 0 and with all other cores, so a failure names the core and the pipeline stage. 12 launches of 5 s per arm: a launch must end well inside hang_secs. No fallbacks: the probes are generic_op kernels, which the matmul throttle and the OpTestBase VF sweep do not reach."
+    },
+    {
       "key": "maxutil:all-devices",
       "runner": "gtest",
       "ids": [

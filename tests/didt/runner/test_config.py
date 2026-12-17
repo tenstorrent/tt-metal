@@ -94,13 +94,16 @@ def test_weekly_steps_and_fallbacks():
         "nd:sdxl-conv-unet-resnet-2560x1280",
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
+        "nd:stage",
         "maxutil:all-devices",
         "nd:mla-soak",
     ]
     for s in c.steps:
         if s.check == "nd_report" and s.runner == "pytest":
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
-            assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
+            # nd:stage runs its own kernels: the matmul throttle and the OpTestBase VF sweep do not reach them
+            want = [] if s.key == "nd:stage" else [("throttle", "env"), ("vf_sweep", "vf_sweep")]
+            assert [(f.name, f.kind) for f in s.fallbacks] == want
     throttle, sweep = c.steps[0].fallbacks
     assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
@@ -114,6 +117,11 @@ def test_weekly_steps_and_fallbacks():
     (fb,) = ack.fallbacks
     assert (fb.name, fb.kind, fb.on) == ("throttle_hang", "env", ("HANG",))
     assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
+    stage = by_key["nd:stage"]
+    assert stage.ids == ["tests/didt/nd_stage/test_nd_stage.py::test_nd_stage[blackhole-galaxy]"]
+    assert stage.env == {"ND_ARMS": "tier0", "ND_PROBE_SECONDS": "60", "ND_LAUNCHES": "12"}
+    # One launch must end well inside the dispatch timeout, or a healthy run reads as a hang
+    assert float(stage.env["ND_PROBE_SECONDS"]) / int(stage.env["ND_LAUNCHES"]) <= c.hang_secs / 3
     mu = by_key["maxutil:all-devices"]
     assert (mu.runner, mu.check, [f.name for f in mu.fallbacks]) == ("gtest", "gtest", ["util_throttle"])
     assert mu.ids == ["build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"]
