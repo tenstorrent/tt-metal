@@ -1452,14 +1452,14 @@ struct SdpaCoreArgValues {
 // Passes core i's reader, writer and compute runtime args in order to `reader`,
 // `writer` and `compute` as uint32_t values or Buffer*. For a Buffer*, the arg
 // holds its address, or 0 for nullptr.
-template <typename ReaderSink, typename WriterSink, typename ComputeSink>
+template <typename ReaderArgsConsumer, typename WriterArgsConsumer, typename ComputeArgsConsumer>
 void sdpa_core_args(
     const SdpaCoreArgValues& a,
     const SdpaQSchedule& s,
     uint32_t i,
-    ReaderSink&& reader,
-    WriterSink&& writer,
-    ComputeSink&& compute) {
+    ReaderArgsConsumer&& reader,
+    WriterArgsConsumer&& writer,
+    ComputeArgsConsumer&& compute) {
     // Global Q scheduling per-core range: contiguous slice of the flat (B, NQH, q_num_chunks) space.
     const auto [global_q_start, global_q_count] = s.q_range(i);
     const CoreChainInfo& chain = s.core_chain_info[i];
