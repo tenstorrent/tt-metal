@@ -9436,7 +9436,18 @@ output; Galaxy fake groups: ring 8, line 8, line 4, ring 4 with natural weights 
 under both tables, 0 lock exposures with the fabric EDM writes, fence check clean. The 55 coverage cases (every
 collective builder included) produce byte-identical program dumps against ed7043f203c (their op lists, excluding the
 harness's define summary). Non-collective model sources unchanged: the 830-run prices are identical by construction.
-Device checks: below (pending).
+Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
+automatmul (3 third-party: tracy, emscripten); staged /data/tcheda/dbkx/gcl2_289d1638572/krn_tree.tar.
+
+**Device checks.**
+- TTOP QB2 qb2-120-p04t01 (one-shot run, reset first and last rc 0), tree 289d1638572: test_automatmul_ccl_io.py one
+  process per case: **75 passed, 4 skipped** (the Galaxy-only 2D fabric cases and a prepared weight with an fp32 x,
+  which the call refuses), 0 failed: every in-place weight (bf16 / bf8 / bf4 / fp32 DRAM, bf8 width-sharded; S 128 and
+  512, N' 1024 strips and 1056 tile by tile) on the fused, split and priced paths; bf8 / bf4 / fp32 x (in place and
+  prepared); bias, bias + relu, bf8 / fp32 output, L1 and L1 width-sharded output, a persistent output, the caller's
+  gather buffer, batch-folded x, the default output dtype of a bf8 x; the fuse_swiglu tile-pair weight; the tt-metal
+  signatures (all_gather_minimal_matmul_async with chunks 1 / 2, minimal_matmul_strided_reduce_scatter_async,
+  matmul_reduce_scatter_async with both persistent buffers); the RS options; the ValueError refusals.
 
 ## 3. Rejected or removed: do not retry
 
