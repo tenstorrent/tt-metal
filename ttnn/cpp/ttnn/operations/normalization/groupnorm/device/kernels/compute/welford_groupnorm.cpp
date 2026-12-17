@@ -85,6 +85,7 @@ void kernel_main() {
 
     constexpr bool do_gamma = get_named_compile_time_arg_val("do_gamma") == 1;
     constexpr bool do_beta = get_named_compile_time_arg_val("do_beta") == 1;
+    constexpr uint32_t num_cores_per_mcast_group = get_named_compile_time_arg_val("num_cores_per_mcast_group");
 
     constexpr uint32_t num_batches = get_named_compile_time_arg_val("batch");
     constexpr uint32_t num_groups = get_named_compile_time_arg_val("group");
@@ -102,7 +103,6 @@ void kernel_main() {
     constexpr uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
     constexpr uint32_t per_core_MN = get_named_compile_time_arg_val("per_core_MN");
     constexpr uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
-    constexpr uint32_t num_cores_per_mcast_group = get_named_compile_time_arg_val("num_cores_per_mcast_group");
 #endif
 
     constexpr uint32_t single_tile_size_bytes = get_named_compile_time_arg_val("single_tile_size_bytes");
