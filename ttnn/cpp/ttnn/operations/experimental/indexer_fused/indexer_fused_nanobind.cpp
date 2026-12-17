@@ -124,12 +124,12 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         R"doc(
         The fused DSA indexer stem on a mesh, one program per mesh. Per device (s, t), D = 128, r = S / G:
 
-            k       = layer_norm(sum_t' hidden[s,t'] @ wk[s,t'], eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
+            k       = layer_norm(sum_t' hidden[s,t'] @ wk[s,t'], eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8 or bf4)
             weights = (sum_t' hidden[s,t'] @ weights_proj[s,t'])[t*r : (t+1)*r]                     (1, 1, r, H) bf16
             q       = heads(qr[s,t] @ wq_b)                                                           (1, H, r, 128) bf8
 
         Variant rope_hadamard (rope_tensors + rotation): interleaved RoPE on channels 0..63 of every key row and
-        query head at their positions, then @ rotation, before the bf8 cast.
+        query head at their positions, then @ rotation, before packing to the output format.
 
         Args:
             hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, interleaved in DRAM or L1.
@@ -139,7 +139,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             k_norm_bias (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
             wq_b (ttnn.Tensor): (Q, H * 128) TILE, DRAM interleaved, bfloat8_b or bfloat16.
             weights_proj (ttnn.Tensor): (Hs, H) bfloat16 TILE, DRAM interleaved.
-            index_kv_cache (ttnn.Tensor): (U * L, 1, T_local, 128) bfloat8_b TILE in DRAM, written in place.
+            index_kv_cache (ttnn.Tensor): (U * L, 1, T_local, 128) bfloat8_b or bfloat4_b TILE in DRAM, written in place.
             slot_idx (ttnn.Tensor or int): cache slot of the user.
             kv_actual_global (ttnn.Tensor or int): global position of the chunk's first token, a multiple of 32.
             valid_global (ttnn.Tensor or int): global end of the chunk's valid tokens.
