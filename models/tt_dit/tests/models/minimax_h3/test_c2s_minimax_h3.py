@@ -29,6 +29,7 @@ from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     fourier_resize,
     local_block_mask,
     local_device_tensors,
+    local_mask_key,
     local_mask_stats,
     local_radius,
 )
@@ -277,6 +278,17 @@ def test_a_c2s_job_on_a_latent_with_no_coarse_grid_runs_one_pass_at_full_size():
     assert not calls
 
 
+def test_a_full_job_on_a_latent_with_no_coarse_grid_keeps_every_forward_dense():
+    pipeline = _flash_stage_pipeline([], c2s="full")
+    assert isinstance(pipeline._lowres_stage(6, FRAMES, 8, 12), str)
+    assert not pipeline._tile_layout()
+    assert isinstance(pipeline._lowres_stage(6, FRAMES, 48, 84), tuple)
+    assert pipeline._tile_layout()
+    pipeline._c2s = "coarse"
+    assert isinstance(pipeline._lowres_stage(6, FRAMES, 48, 84), tuple)
+    assert not pipeline._tile_layout()
+
+
 def test_the_coarse_forwards_are_asked_for_the_coarse_grids_times_and_endpoints():
     flash = _refine_pipeline([], cls=MiniMaxH3FlashPipeline)
     flash._warming, flash.flash_layout, flash._c2s = False, SimpleNamespace(gate=0.25), "coarse"
@@ -506,7 +518,50 @@ def test_c2s_local_clip_size_plan():
 def test_c2s_full_default_path_is_untouched():
     assert attention_minimax_h3.dispatch_record is None
     assert MiniMaxH3Pipeline._tile_layout(SimpleNamespace()) is False
-    assert MiniMaxH3FlashPipeline._c2s == "off"
-    stage = SimpleNamespace(_c2s="off", _c2s_bound=False)
+    assert MiniMaxH3FlashPipeline._c2s == "off" and MiniMaxH3FlashPipeline._c2s_late is False
+    stage = SimpleNamespace(_c2s_late=False, _c2s_bound=False)
     assert MiniMaxH3FlashPipeline._tile_stage(stage, object(), None, False) is None
     assert MiniMaxH3Pipeline._tile_stage(SimpleNamespace(), object(), None, False) is None
+
+
+def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, small_geometry):
+    from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash_module
+
+    class State:
+        value = None
+
+        def update(self, value, traced):
+            self.value = value
+
+    monkeypatch.setattr(flash_module, "StateTensor", State)
+    monkeypatch.setattr(flash_module, "from_torch", lambda host, **_kwargs: host)
+    bound, lines = [], []
+    transformer = SimpleNamespace(set_local_routing=lambda routing, key=None: bound.append((key, routing)))
+    stage = SimpleNamespace(
+        _c2s_late=True,
+        _c2s_bound=False,
+        _c2s_held=None,
+        _c2s_host=None,
+        transformer_config={"num_attention_heads": 6},
+        tp_factor=2,
+        sp_factor=_SMALL_SP,
+        sp_axis=0,
+        mesh_device=None,
+        _log=lines.append,
+    )
+    # The same rung with a longer prompt: other valid counts and another mask, the same buffers and trace key.
+    longer = build_vsa_geometry(
+        (_SMALL_SEGMENTS[0] + 40,), _SMALL_GRID, sp_factor=_SMALL_SP, padded_len=small_geometry.padded_len
+    )
+    radius = flash_module.local_radius(_SMALL_GRID)
+    assert local_mask_key(longer, radius) != local_mask_key(small_geometry, radius)
+    for geometry in (small_geometry, small_geometry, longer):
+        MiniMaxH3FlashPipeline._tile_stage(stage, transformer, geometry, True)
+        expected = local_device_tensors(local_block_mask(geometry, radius), geometry.valid_counts, _SMALL_SP, 3)
+        assert torch.equal(bound[-1][1]["block_mask"], expected[0])
+        assert torch.equal(bound[-1][1]["block_counts"], expected[1])
+    assert len(stage._c2s_held) == 1 and len({key for key, _routing in bound}) == 1
+    assert sum("C2S local window" in line for line in lines) == 2  # the host mask is built once per geometry
+    stage._c2s_late = False
+    MiniMaxH3FlashPipeline._tile_stage(stage, transformer, small_geometry, True)
+    assert bound[-1] == (None, None) and not stage._c2s_bound

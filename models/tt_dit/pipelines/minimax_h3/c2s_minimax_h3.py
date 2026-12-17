@@ -138,21 +138,6 @@ def c2s_restore_rows(
     return (sigma * noise_rows + gain * clean).to(noise_rows.dtype)
 
 
-__all__ = [
-    "C2S_COARSE_FORWARDS",
-    "C2S_ENV",
-    "C2S_MODES",
-    "C2S_RATIO",
-    "c2s_mode",
-    "c2s_noise_rows",
-    "c2s_restore_rows",
-    "coarse_sigmas",
-    "coarse_window",
-    "coarse_size",
-    "fourier_resize",
-]
-
-
 def local_radius(video_grid: tuple[int, int, int], ratio: tuple[int, int] = C2S_RATIO) -> tuple[int, int]:
     """Tile radius (rows, columns) of the late local window of mode `full`.
 
@@ -182,6 +167,14 @@ def local_block_mask(geometry, radius: tuple[int, int]) -> torch.Tensor:
     )
     keep = ~(video[:, None] & video[None, :]) | near
     return keep & real[:, None] & real[None, :]
+
+
+def local_mask_key(geometry, radius: tuple[int, int]) -> tuple:
+    """All that `local_block_mask` and the blocks' valid row counts read from a geometry: two geometries with one key
+    have the same mask and the same counts, whatever prompt length or split of the prefix made them."""
+    first = geometry.gather_index[geometry.block_starts]
+    parts = (geometry.valid_counts, geometry.is_candidate, first)
+    return (geometry.video_grid, geometry.seq_len, radius, *(tuple(part.tolist()) for part in parts))
 
 
 def local_device_tensors(

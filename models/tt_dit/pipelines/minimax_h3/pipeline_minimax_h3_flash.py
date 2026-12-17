@@ -32,6 +32,7 @@ from .c2s_minimax_h3 import (
     coarse_window,
     local_block_mask,
     local_device_tensors,
+    local_mask_key,
     local_mask_stats,
     local_radius,
 )
@@ -313,7 +314,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
     _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
-    _c2s_held = None  # mode full: geometry signature -> (host mask, host counts, their two device buffers)
+    _c2s_late = False  # mode full: whether the request at hand has its coarse stage, so its late forwards run local
+    _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
+    _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
     _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
 
     # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
@@ -512,6 +515,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         references = kwargs.get("references") or ()
         self._sheet_job = any(reference.kind == "image" and not reference.anchor for reference in references)
         self._c2s = "off" if self._warming else c2s_mode(os.environ)
+        self._c2s_late = False
         if self._c2s != "off":
             # C2S runs on the 6-forward grid of a request with a voice whose pictures are start or last pictures.
             reason = None
@@ -531,6 +535,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
         if self._c2s != "off":
             size = coarse_size(*request[2:])
+            # Mode full's late local attention follows its coarse stage only: with no coarse grid every forward is dense.
+            self._c2s_late = self._c2s == "full" and size is not None
             return (C2S_COARSE_FORWARDS, *size) if size else f"{C2S_ENV} has no coarse grid for this latent"
         # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
         return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
@@ -568,8 +574,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         super()._before_denoise(rung, canvas, steps)
-        if (self._c2s == "full") != (attention_minimax_h3.dispatch_record is not None):
-            attention_minimax_h3.dispatch_record = [] if self._c2s == "full" else None
+        if self._c2s_late != (attention_minimax_h3.dispatch_record is not None):
+            attention_minimax_h3.dispatch_record = [] if self._c2s_late else None
         self._lofi_steps = lofi_steps(
             os.environ.get(SDPA_LOFI_FORWARDS_FLAG),
             _own_rungs(self, FLASH_LOFI_RUNGS),
@@ -580,38 +586,40 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         )
 
     def _tile_layout(self) -> bool:
-        return self._c2s == "full"
+        return self._c2s_late
 
     def _tile_stage(self, transformer, geometry, traced: bool) -> None:
         """Mode `full`: bind the late local attention's block mask for a full-grid stage, unbind it for any other.
 
-        The mask depends only on the geometry, so its host form is built once per geometry. It is written to the
-        device again at every stage: a buffer written once could have been overwritten by a trace replay (see
-        `StateTensor`).
+        The mask depends only on the geometry, so the host form of the latest geometry is kept. It is written to the
+        device again at every stage, into the one buffer pair of its rung: a buffer written once could have been
+        overwritten by a trace replay (see `StateTensor`), and a pair or a trace per prompt length would never be
+        freed.
         """
-        if self._c2s != "full" or geometry is None:
+        if not self._c2s_late or geometry is None:
             if self._c2s_bound:  # a coarse stage, or a request with the mode off after one with it on
                 transformer.set_local_routing(None)
                 self._c2s_bound = False
             return
         radius = local_radius(geometry.video_grid)
-        signature = (geometry.padded_len, geometry.video_grid, geometry.seq_len, geometry.n_prefix_tiles, radius)
-        if self._c2s_held is None:
-            self._c2s_held = {}
-        if signature not in self._c2s_held:
+        key = local_mask_key(geometry, radius)
+        if self._c2s_host is None or self._c2s_host[0] != key:
             mask = local_block_mask(geometry, radius)
             heads = self.transformer_config["num_attention_heads"] // self.tp_factor
-            host = local_device_tensors(mask, geometry.valid_counts, self.sp_factor, heads)
-            self._c2s_held[signature] = (*host, StateTensor(), StateTensor())
+            self._c2s_host = (key, *local_device_tensors(mask, geometry.valid_counts, self.sp_factor, heads))
             stats = local_mask_stats(geometry, mask)
             self._log(f"C2S local window: tile radius {radius} (rows, columns) in every frame: {stats}")
-        mask, counts, mask_state, counts_state = self._c2s_held[signature]
+        _key, mask, counts = self._c2s_host
+        shapes = (tuple(mask.shape), tuple(counts.shape))  # set by the rung alone, so it is the trace key too
+        if self._c2s_held is None:
+            self._c2s_held = {}
+        mask_state, counts_state = self._c2s_held.setdefault(shapes, (StateTensor(), StateTensor()))
         for state, host, axes in ((mask_state, mask, [self.sp_axis, None, None, None]), (counts_state, counts, None)):
             on_device = from_torch(
                 host, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes
             )
             state.update(on_device, traced=traced)
-        transformer.set_local_routing({"block_mask": mask_state.value, "block_counts": counts_state.value}, signature)
+        transformer.set_local_routing({"block_mask": mask_state.value, "block_counts": counts_state.value}, shapes)
         self._c2s_bound = True
         self._log(
             f"C2S full-grid stage at rung {geometry.padded_len}: local attention bound ({'traced' if traced else 'untraced'})"
