@@ -30,6 +30,7 @@
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
+#include "device/model/clock.hpp"
 #include "device/model/planner.hpp"
 #include "native_matmul.hpp"
 #include "ttnn/global_semaphore.hpp"
@@ -439,7 +440,10 @@ std::string key_of(const std::string& kind, uint32_t S, const std::optional<std:
 // programs, as _ccl's key (..., _debug.key()))
 std::string call_key(const std::string& kind, uint32_t S, const std::optional<std::string>& act,
                      const std::optional<std::string>& path, const Tensor& x) {
-    return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key();
+    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ)
+    const auto pin = prim::clk::pin();
+    const std::string pk = pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "";
+    return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
 uint32_t rows_of(const Tensor& x) {

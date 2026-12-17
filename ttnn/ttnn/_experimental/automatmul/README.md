@@ -257,8 +257,14 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   4. else the QB2 default (a 125 W p300c die, qb2-120-p03t08).
 
   The cap is read once, from the first die's hwmon `power1_max`. Not modelled yet: Galaxies at 130-190 W and QB2s at a
-  lowered TDP (both priced on the QB2 default), and pinned (forced) clocks. Sustained times of TDP-limited calls also
-  lock to the firmware's DVFS loop, which the planner does not price (DESIGN.md §0.1 items 5-6).
+  lowered TDP (both priced on the QB2 default). Sustained times of TDP-limited calls also lock to the firmware's DVFS
+  loop, which the planner does not price (DESIGN.md §0.1 items 5-6). Which source a device uses, and the TDP read, are
+  logged once per device (log_info).
+* **A pinned clock.** A model that runs with AICLK forced (e.g. prefill under tt_umd's `arc_msg 0x33`) runs at that
+  clock whatever its load. `amm.set_clock(device, mhz)` (800-1350; `None` clears it) or `AMM_AICLK_MHZ=<mhz>` makes
+  the planner price every candidate at that clock instead of the contour's (precedence: `set_clock`, then the
+  environment variable, then the contour chain above). The pin is part of the plan-cache key, so a change re-plans;
+  `amm.clock(device)` says which applies. It does not set the device's clock (DESIGN.md §2.47).
 * **Mesh.** A mesh runs one program, SPMD, on every die. It is planned and priced on die 0's harvested columns; dies
   that harvest other columns run it correctly through translated coordinates, possibly a little off their own best.
   The contour is the pointwise minimum over every device opened in the process; opening a new one clears the cached
@@ -275,12 +281,19 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   depends on the die, its contour and the L1 left at the first call, and another plan rounds differently. Judge
   results by accuracy against fp32 (PCC 0.997-0.998 on quantized operands), not by bit equality with ttnn.
 * **Fused activations.** For a bf16 (or bf8 / bf4) output, silu, sigmoid, gelu (erf), gelu_tanh and SwiGLU run
-  automatmul's form-H SFPU code, within 1 bf16 ulp of fp32-accurate, whatever `math_approx_mode` says. The other
+  automatmul's form-H SFPU code, within 1 bf16 ulp of fp32-accurate, unless the call's `compute_kernel_config` sets
+  `math_approx_mode=False`: then tt-metal's fp32-accurate code runs, as `ttnn.linear` with that config (DESIGN.md
+  §2.47). Without a config (where ttnn.linear defaults to `math_approx_mode=False`) and with `True`, form H runs: it
+  is at least as accurate as tt-metal's approximate forms, and within 1 bf16 ulp of its accurate ones. The other
   activations, and every activation with a float32 output, run tt-metal's code ("Fused activation").
-* **Ignored arguments.** `math_approx_mode`, `packer_l1_acc` and `dst_full_sync_en` are accepted and ignored.
+* **Ignored arguments.** `packer_l1_acc` and `dst_full_sync_en` are accepted and ignored.
 * **Inputs.** fp32 activations are unpacked as tf32, as tt-metal does.
 
 ## Logging and silent behaviours
+
+Logged (log_info, once per device): which clock source its plans use (a pinned clock and where it came from, or the
+contour: `AMM_DIE_CONTOUR`, the die's cache record, the Galaxy default or the QB2 default, and a cache record present
+but not used), with the TDP limit read; and every `amm.set_clock` change.
 
 Logged (a warning, once):
 
@@ -294,11 +307,9 @@ Not logged (still silent):
 
 | behaviour | where to see it |
 |---|---|
-| which contour source is in use, and the TDP read | nowhere yet |
-| a cached contour rejected for a firmware or TDP mismatch | nowhere yet |
 | a re-plan after a CB clash with the caller's L1 | `amm.stats()["replanned"]` |
 | a conversion route taken | `w.last_info["io"]` |
-| `program_config` blocking fields, `math_approx_mode`, `packer_l1_acc`, `dst_full_sync_en` ignored | this README |
+| `program_config` blocking fields, `packer_l1_acc`, `dst_full_sync_en` ignored | this README |
 | a plan evicted from the per-weight LRU | `amm.stats()["evicted"]` |
 
 ## Fused collectives
@@ -327,6 +338,7 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs") |
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
 | `AMM_CACHE_DIR=<dir>` | where the per-die contour cache is looked up (default `~/.cache/automatmul`) |
+| `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 
@@ -538,7 +550,8 @@ defines (`AMM_SFPU_ACT`, `AMM_ACT_P0..2`). Where it runs:
 activation key (tt-metal's third kernel parameter, unused by every fused op), so plans, programs and prices are keyed
 on it. For silu, sigmoid, gelu (erf), gelu_tanh and SwiGLU, a bf16 (or bf8 / bf4) output runs form 4 (since
 2026-11-24: form H's instructions on an SFPLOADMACRO co-issue modulo schedule, at the issue-slot floor; see below and
-DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only), whatever `math_approx_mode` says; an
+DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only), unless `math_approx_mode=False` (then
+tt-metal's fp32-accurate code, DESIGN.md §2.47); an
 fp32 output, and the other activations, run tt-metal's code. (Form H in order, form 3, and tt-metal's code on a bf16 output stay
 reachable as the tests' references; the earlier exp_21f forms 1 / 2 were removed 2026-11-25, DESIGN.md §3.)
 
