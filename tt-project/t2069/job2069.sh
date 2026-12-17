@@ -17,6 +17,8 @@ case $PHASE in
   prof1) ARMS=fullprof; FIFO=32;;      # the op table of the newest forwards, written when the device closes
   # step 3: 10 requests of each arm at once (the control block first, then mode full), both arms in one job
   batch1) ARMS=control,full; BATCH=10;;
+  # step 2d: the sound-hold key (arm hold = mode full + MINIMAX_H3_FLASH_C2S_SOUND_HOLD=1), the new arm first, seeds 42-44
+  hold1) ARMS=hold,full,control; SEEDS=42,43,44;;
   *) echo "job2069: unknown phase $PHASE"; exit 2;;
 esac
 Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
@@ -41,7 +43,7 @@ source /home/smarton/fasth3/data/t2029/unset.inc
 unset MINIMAX_H3_SOL_ATTN MINIMAX_H3_SOL_TAU MINIMAX_H3_SOL_SINK MINIMAX_H3_SOL_PREFIX MINIMAX_H3_SOL_LENGTH_TENSOR \
   MINIMAX_H3_SOL_K_CHUNK MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE MINIMAX_H3_DYNAMIC_LENGTH LTX_TRACED H3_SOL_DENSE_BLOCKS \
   TT_METAL_OPERATION_TIMEOUT_SECONDS MINIMAX_H3_AUDIO_T_SHARD TT_DIT_HOST_WEIGHT_CACHE MINIMAX_H3_WARMUP_SKIP_DECODE_WARM \
-  MINIMAX_H3_DIT_FSDP MINIMAX_H3_FLASH_C2S
+  MINIMAX_H3_DIT_FSDP MINIMAX_H3_FLASH_C2S MINIMAX_H3_FLASH_C2S_SOUND_HOLD
 export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 TMPDIR=$Q/tmp HF_HUB_OFFLINE=1
 export PYTHONPATH=$W:$B/ttnn:$B/tools MINIMAX_H3_MODEL_PATH=$MP TT_DIT_CACHE_DIR=$CACHE MINIMAX_H3_FLASH_PATH=$F
 # as served on the tip (job2058.sh's keys for our tree, arm ovd), the same for both arms
@@ -80,7 +82,7 @@ RUNLOG=$O/run-$PHASE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
 (
   cd $Q/cwd
   [ -n "${BATCH:-}" ] && export T2069_BATCH=$BATCH T2069_BATCH_REF=$Q/out/full1
-  export T2069_OUT=$O T2069_IN=$IN T2069_ARMS=$ARMS T2069_FRAMES=243 T2069_SEED=42 T2069_WARM_SEED=41 T2069_JOB=$JOB
+  export T2069_OUT=$O T2069_IN=$IN T2069_ARMS=$ARMS T2069_FRAMES=243 T2069_SEED=42 T2069_WARM_SEED=41 T2069_JOB=$JOB T2069_SEEDS=${SEEDS:-42}
   export T2069_DEADLINE=$JDL T2069_STOP_FILE=$O/stop T2069_FLASH=$F T2069_TREE=$W T2069_ENV_YAML=$ENVF T2069_V6_META=$V6
   export T2069_NO_LEAF=0 T2069_AICLK="$AICLK"
   [ ${#PEX[@]} -gt 0 ] && export "${PEX[@]}"
@@ -103,7 +105,8 @@ elif [ -e $O/done ] && [ $rc = 0 ] && [ -n "${BATCH:-}" ]; then
   [ "$n" = 2 ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete, $n batch rows"; exit 0; }
 elif [ -e $O/done ] && [ $rc = 0 ]; then
   n=0; want=0
-  for a in ${ARMS//,/ }; do want=$((want + 1)); [ -e $O/$a-s42.json ] && [ -s $O/$a-s42.mp4 ] && n=$((n + 1)); done
+  for a in ${ARMS//,/ }; do for s in ${SEEDS:-42}; do s=${s//,/ }; for x in $s; do
+    want=$((want + 1)); [ -e $O/$a-s$x.json ] && [ -s $O/$a-s$x.mp4 ] && n=$((n + 1)); done; done; done
   [ $n = $want ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete, $n clips"; exit 0; }
 fi
 echo "---- last 20 lines of $RUNLOG"; tail -n 20 $RUNLOG | cut -c1-400

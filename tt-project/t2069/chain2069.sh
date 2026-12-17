@@ -45,7 +45,7 @@ for CONFIG in $CONFIGS; do
       ENV=$ENVF "CMD=$CMD" "# blx04 reason: $REASON" "# blx04 due: $DUE" > $SPEC.new && mv -f $SPEC.new $SPEC
     chain_job $CONFIG.$t $D/blx04-submit.sh $SPEC || true
     ok=${CHAIN_JOB_EXIT:-6}
-    rows=$(ls $O/*-s42.json 2>/dev/null | wc -l); clips=$(ls $O/*-s42.mp4 2>/dev/null | wc -l)
+    rows=$(ls $O/*-s4[0-9].json 2>/dev/null | wc -l); clips=$(ls $O/*-s4[0-9].mp4 2>/dev/null | wc -l)
     echo "$(TZ=America/Los_Angeles date +%H:%M:%S) PST $CONFIG try $t: job ${CHAIN_JOB_ID:-none} exit $ok, $rows rows and $clips MP4s on disk in $O" | tee -a $Q/chain2069-steps.log
     $TTP note "t2069 blx04 job $CONFIG try $t: broker job ${CHAIN_JOB_ID:-none} exit $ok, $rows rows and $clips MP4s on disk in $O" >/dev/null 2>&1 || true
     $TTP progress report result --key "t2069-$CONFIG-$t" "broker job ${CHAIN_JOB_ID:-none} of $CONFIG ended with exit $ok: $rows rows and $clips MP4s on disk in $O" >/dev/null 2>&1 || true

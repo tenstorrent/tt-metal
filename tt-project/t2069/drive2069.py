@@ -46,6 +46,8 @@ ARMS = [a for a in os.environ.get("T2069_ARMS", "control,coarse").split(",") if 
 FRAMES = int(os.environ.get("T2069_FRAMES", "243"))
 SEED = int(os.environ.get("T2069_SEED", "42"))
 WARM_SEED = int(os.environ.get("T2069_WARM_SEED", "41"))
+# Step 2d: every arm renders these seeds after its one warm clip (T2069_SEEDS=42,43,44); unset: T2069_SEED alone.
+SEEDS = [int(s) for s in os.environ.get("T2069_SEEDS", str(SEED)).split(",") if s]
 JOB = os.environ.get("T2069_JOB", "x")
 DEADLINE = float(os.environ.get("T2069_DEADLINE", "0") or 0) or time.time() + 500
 STOP_FILE = Path(os.environ.get("T2069_STOP_FILE") or (OUT / "stop-request"))
@@ -69,10 +71,12 @@ PROF_CLOSE = float(os.environ.get("T2069_PROF_CLOSE", "190"))  # the device clos
 KEEP_RAW = os.environ.get("T2069_RAW", "1") == "1"  # the frames as the pipeline gave them (yuv420, 376 MB a clip)
 WIDTH, HEIGHT, FPS, FORWARDS, TASK = 1344, 768, 24, 6, "ref2va"
 C2S_KEY = "MINIMAX_H3_FLASH_C2S"
+HOLD_KEY = "MINIMAX_H3_FLASH_C2S_SOUND_HOLD"
 ARM_VALUE = {
     "control": None,
     "coarse": "coarse",
     "full": "full",
+    "hold": "full",  # mode full with HOLD_KEY=1 (step 2d: the sound starts on the full grid)
     "fullprof": "full",  # mode full under tt-metal's streaming profiler (T2069_PROF): clips stopped before the decodes
 }  # the key's value for the arm's requests (None: not set)
 # The first render's start-noise hashes (task 1870, v6/dump/meta.json), used when T2069_V6_META cannot be read.
@@ -80,7 +84,7 @@ V6_NOISE = {"cond_anchor": "d53b5df415da332cd106", "video": "86f4a49fd5b0211e64e
 KEEP_LOG = ("low-res first stage", "C2S", "does not run")
 # The settings a request runs under, read by name at the request.
 NAMES = (
-    "MINIMAX_H3_FLASH_C2S MINIMAX_H3_LOWRES_STEPS H3_SOL_ATTN MINIMAX_H3_DYNAMIC_LENGTH LTX_TRACED "
+    "MINIMAX_H3_FLASH_C2S MINIMAX_H3_FLASH_C2S_SOUND_HOLD MINIMAX_H3_LOWRES_STEPS H3_SOL_ATTN MINIMAX_H3_DYNAMIC_LENGTH LTX_TRACED "
     "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM MINIMAX_H3_AUDIO_T_SHARD TT_DIT_HOST_WEIGHT_CACHE MINIMAX_H3_LORA_STRENGTH "
     "MINIMAX_H3_FLASH_PATH MINIMAX_H3_MODEL_PATH TT_METAL_HOME TT_DIT_CACHE_DIR TT_METAL_OPERATION_TIMEOUT_SECONDS"
 ).split()
@@ -234,12 +238,16 @@ def _request_noise(draws):
 def _arm_env(arm):
     """The arm's C2S key in os.environ for the requests inside, and out of it afterwards (neither arm inherits it)."""
     os.environ.pop(C2S_KEY, None)
+    os.environ.pop(HOLD_KEY, None)
     if ARM_VALUE[arm] is not None:
         os.environ[C2S_KEY] = ARM_VALUE[arm]
+    if arm == "hold":
+        os.environ[HOLD_KEY] = "1"
     try:
         yield
     finally:
         os.environ.pop(C2S_KEY, None)
+        os.environ.pop(HOLD_KEY, None)
 
 
 def _refs(first, last):
@@ -608,8 +616,8 @@ def _save(name, video, out):
     return files
 
 
-def _row_path(arm):
-    return OUT / f"{arm}-s{SEED}.json"
+def _row_path(arm, seed=None):
+    return OUT / f"{arm}-s{SEED if seed is None else seed}.json"
 
 
 def _prof_arm(pipeline, arm, prompt, refs, ctx, state):
@@ -799,34 +807,43 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
     if _row_path(arm).exists():
         _say(f"clip {name}: on disk, skipped (no warm clip for this arm)")
         return
-    need = WARM_NEED_S + state.get("last_s", 30.0) + 40.0
+    warmed = state.get("warmed") == arm  # a later seed of the arm's block: its warm clip ran already
+    need = (0.0 if warmed else WARM_NEED_S) + state.get("last_s", 30.0) + 40.0
     if _left() < need:
         raise OutOfTime(f"{_left():.0f} s left, arm {arm} needs {need:.0f} s (warm clip and clip)")
     with _arm_env(arm):
-        # the arm's warm clip: unsaved, no seconds row (its seconds go to results.jsonl as what the first clip costs)
-        w = _render(pipeline, prompt, refs, FRAMES, WARM_SEED)
-        del w["out"], w["video"]
-        state["calls"] += 1
-        warm = {
-            k: w[k] for k in ("call_s", "sections", "step_gaps", "forward_s", "cache_misses", "log_lines", "padded")
-        }
-        _append(
-            OUT / "results.jsonl",
-            {
-                "row": "warm",
-                "arm": arm,
-                "seed": WARM_SEED,
-                "job": JOB,
-                **warm,
-                "settings": w["settings"],
-                "noise": w["noise"],
-            },
-        )
-        _say(f"warm clip {arm} seed {WARM_SEED}: call {w['call_s']} s, gaps {w['step_gaps']}, {_left():.0f} s left")
-        if _left() < w["call_s"] + 40.0:
-            raise OutOfTime(f"{_left():.0f} s left after the warm clip of {arm}")
-        r = _render(pipeline, prompt, refs, FRAMES, SEED)
-        state["calls"] += 1
+        if warmed:
+            r = _render(pipeline, prompt, refs, FRAMES, SEED)
+            state["calls"] += 1
+    with _arm_env(arm) if not warmed else contextlib.nullcontext():
+        if warmed:
+            warm = state["warm"]
+        else:
+            # the arm's warm clip: unsaved, no seconds row (its seconds go to results.jsonl as what the first clip costs)
+            w = _render(pipeline, prompt, refs, FRAMES, WARM_SEED)
+            del w["out"], w["video"]
+            state["calls"] += 1
+            warm = {
+                k: w[k] for k in ("call_s", "sections", "step_gaps", "forward_s", "cache_misses", "log_lines", "padded")
+            }
+            _append(
+                OUT / "results.jsonl",
+                {
+                    "row": "warm",
+                    "arm": arm,
+                    "seed": WARM_SEED,
+                    "job": JOB,
+                    **warm,
+                    "settings": w["settings"],
+                    "noise": w["noise"],
+                },
+            )
+            _say(f"warm clip {arm} seed {WARM_SEED}: call {w['call_s']} s, gaps {w['step_gaps']}, {_left():.0f} s left")
+            if _left() < w["call_s"] + 40.0:
+                raise OutOfTime(f"{_left():.0f} s left after the warm clip of {arm}")
+            r = _render(pipeline, prompt, refs, FRAMES, SEED)
+            state["calls"] += 1
+            state["warmed"], state["warm"] = arm, warm
     key_after = os.environ.get(C2S_KEY)
     video, out = r.pop("video"), r.pop("out")
     _STOP["armed"] = False  # a stop request now waits for the clip's files and row (seconds), then ends the job
@@ -839,6 +856,7 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
             "name": name,
             "arm": arm,
             "c2s": ARM_VALUE[arm] or "off",
+            "sound_hold": arm == "hold",
             "task": TASK,
             "model": "HyperFlow-Flash",
             "kind": "first + last picture with a voice",
@@ -917,7 +935,7 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
 def _run(mesh_device):
     for arm in ARMS:
         assert arm in ARM_VALUE, f"unknown arm {arm}"
-    todo = [a for a in ARMS if not _row_path(a).exists()]
+    todo = [a for a in ARMS if not all(_row_path(a, s).exists() for s in SEEDS)]
     _say(f"arms {ARMS}, to do {todo}, {_left():.0f} s left, job {JOB}")
     if not todo:
         (OUT / "done").write_text("all on disk\n")
@@ -968,9 +986,18 @@ def _run(mesh_device):
             state["batch_n"] -= 1
     for arm in todo:
         run_arm = _batch_arm if BATCH else _prof_arm if arm == "fullprof" else _arm
+        if run_arm is _arm:
+            for seed in SEEDS:  # the arm's block: one warm clip, then its seeds
+                globals()["SEED"] = seed
+                run_arm(pipeline, arm, prompt, refs, ctx, state)
+            continue
         run_arm(pipeline, arm, prompt, refs, ctx, state)
-    rows = {a: json.loads(_row_path(a).read_text()) for a in ARMS if _row_path(a).exists()}
-    if len(rows) == len(ARMS):
+    complete = True
+    for seed in SEEDS:
+        rows = {a: json.loads(_row_path(a, seed).read_text()) for a in ARMS if _row_path(a, seed).exists()}
+        if len(rows) != len(ARMS):
+            complete = False
+            continue
         pair = {
             a: {
                 k: rows[a].get(k)
@@ -989,7 +1016,9 @@ def _run(mesh_device):
         }
         pair["same_noise"] = len({json.dumps(rows[a].get("noise"), sort_keys=True) for a in ARMS}) == 1
         pair["same_frames"] = len({rows[a].get("frames_sha256") for a in ARMS}) == 1
+        pair["seed"] = seed
         print("T2069 PAIR " + json.dumps(pair), flush=True)
+    if complete:
         (OUT / "done").write_text(f"{JOB}\n")
 
 
