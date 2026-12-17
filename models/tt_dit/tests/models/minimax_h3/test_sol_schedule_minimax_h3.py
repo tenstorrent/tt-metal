@@ -6,6 +6,7 @@
 no device."""
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,6 +15,7 @@ import pytest
 import torch
 
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_route_constants, route_factors
+from ....models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -22,6 +24,7 @@ from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC,
     EROS_MAX_V1_TURBO_MYSTIC_025,
+    SOL_DENSE_BLOCKS_ENV,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
     SOL_SPARSE_STEPS_ENV,
@@ -36,6 +39,7 @@ _SOL_ENV = (
     "H3_SOL_DENSE_STEPS",
     "H3_SOL_DENSE_LAYERS",
     "H3_SOL_POOLED",
+    SOL_DENSE_BLOCKS_ENV,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
     SOL_SPARSE_STEPS_ENV,
@@ -518,6 +522,38 @@ def test_a_bad_sparse_forwards_value_is_refused(monkeypatch, expect_error, name,
     pipeline = _pipeline(monkeypatch, {**_FLASH_ARM, name: value})
     with expect_error(ValueError, f"{name}=.*expected <first>-<last>"):
         _sparse_steps(pipeline, "text", 243, 6)
+
+
+def _dense_blocks(monkeypatch, value, blocks=49):
+    """The blocks of a `blocks`-block transformer that a Flash arm under `H3_SOL_DENSE_BLOCKS=value` leaves dense."""
+    pipeline = _pipeline(monkeypatch, _FLASH_ARM if value is None else {**_FLASH_ARM, SOL_DENSE_BLOCKS_ENV: value})
+    pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, {}, SimpleNamespace(warm=False)
+    pipeline._sol_key, pipeline._log, pipeline._release_denoise_traces = None, lambda message: None, lambda: None
+    requests = {}
+    transformer = SimpleNamespace(_sol_route_constants=lambda request: None)
+    transformer.transformer_blocks = [
+        SimpleNamespace(
+            attn=SimpleNamespace(set_sol_request=lambda request, index=index, **_: requests.update({index: request}))
+        )
+        for index in range(blocks)
+    ]
+    transformer.set_sol_request = partial(MiniMaxH3Transformer3DModel.set_sol_request, transformer)
+    pipeline._set_sol_attention(transformer, 8, 4096, 512)
+    assert pipeline._sol_schedule.dense_blocks == tuple(i for i in range(blocks) if requests[i] is None)
+    return pipeline._sol_schedule.dense_blocks
+
+
+def test_only_the_named_blocks_stay_dense(monkeypatch, expect_error):
+    assert _dense_blocks(monkeypatch, None) == _dense_blocks(monkeypatch, "") == ()  # unset or empty: none
+    assert _dense_blocks(monkeypatch, "48,0,1,2,3,45,46,47") == (0, 1, 2, 3, 45, 46, 47, 48)
+    with expect_error(ValueError, "dense blocks .*49.*this transformer runs 49"):
+        _dense_blocks(monkeypatch, "0,49")
+
+
+@pytest.mark.parametrize("value", ["0,", "1-3", "-1", "0, 1", "first"])
+def test_a_bad_dense_blocks_value_is_refused(monkeypatch, expect_error, value):
+    with expect_error(ValueError, f"{SOL_DENSE_BLOCKS_ENV}=.*expected block indices"):
+        _dense_blocks(monkeypatch, value)
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}
