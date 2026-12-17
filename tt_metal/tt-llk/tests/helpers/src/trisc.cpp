@@ -68,7 +68,7 @@ int main(void)
     constexpr std::uint16_t CSR_TIMEOUT_COUNT = 0xBD0;
     ckernel::csr_write<CSR_TIMEOUT_COUNT, false /*fence*/>(0xFFFFFFFFu);
 #endif
-    mailbox_t mailbox = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start + mailbox_offset);
+    [[maybe_unused]] mailbox_t mailbox = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start + mailbox_offset);
 #if defined(LLK_TRISC_UNPACK) && defined(LLK_BOOT_MODE_TRISC)
     mailbox_t mailbox_base = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start);
     *(mailbox_base)        = ckernel::RESET_VAL;

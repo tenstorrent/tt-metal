@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-from conftest import skip_for_coverage
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TILE_DIMENSIONS
 from helpers.llk_params import (
@@ -41,8 +40,6 @@ STIMULI = {
 }
 
 
-# Has a compilation error on coverage, https://github.com/tenstorrent/tt-llk/issues/884
-@skip_for_coverage
 # mathop stays a parameter so `--op ReduceColumn` still selects these cases.
 @parametrize(stimuli=list(STIMULI), mathop=[MATHOP])
 def test_sfpu_reduce_sdpa(stimuli, mathop):

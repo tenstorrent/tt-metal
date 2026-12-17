@@ -138,6 +138,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_pack_common.h"
+#include "llk_sfpu/ckernel_sfpu_reduce.h"
 #include "llk_sfpu/ckernel_sfpu_reduce_custom.h"
 
 inline void calculate_sdpa_reduce()
@@ -167,6 +168,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst);
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>();
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::reduce>();
+        // Exercise the generic runtime reduce addrmod path too; SDPA otherwise programs only constant addrmods.
+        ckernel::sfpu::configure_addrmod_max_min(num_blocks);
         ckernel::sfpu::_init_reduce_max_col_subblock_4x2_<DataFormat::Float16_b>();
         PROFILER_SYNC();
     }

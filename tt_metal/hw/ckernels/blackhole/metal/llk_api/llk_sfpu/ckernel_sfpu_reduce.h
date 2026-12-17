@@ -1353,12 +1353,16 @@ inline void configure_addrmod_max_min(std::uint32_t num_cols) {
     // Reduction done on first tile before looping through the rest, so we look at num_cols - 1 tile
     std::uint32_t skip_rows = (num_cols - 1) * ROWS_PER_TILE;
 
-    addr_mod_t{
+    const addr_mod_t column_skip{
         .srca = {.incr = 0},
         .srcb = {.incr = 0},
         .dest = {.incr = static_cast<std::int16_t>(skip_rows)},
-    }
-        .set(ADDR_MOD_5);
+    };
+    // skip_rows is runtime, so encode the DEST write through the instruction buffer.
+    TTI_SETC16(addr_mod_t::addr_mod_src_reg_addr[ADDR_MOD_5], column_skip.srca.val() | (column_skip.srcb.val() << 8));
+    TT_SETC16(
+        addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_5], column_skip.dest.val() | (column_skip.fidelity.val() << 13));
+    TTI_SETC16(addr_mod_t::addr_mod_bias_reg_addr[ADDR_MOD_5], column_skip.bias.val());
 
     addr_mod_t{
         .srca = {.incr = 0},
