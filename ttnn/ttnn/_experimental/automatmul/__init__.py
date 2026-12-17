@@ -869,6 +869,16 @@ def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):
 _SP_GRID_LOGGED = set()  # SPM: config grids already logged as overridden
 
 
+def _sp_note_once(key, msg):
+    """SPM2: a log_info once per key (an accepted-and-ignored sparse_matmul argument)"""
+    if key in _SP_GRID_LOGGED:
+        return
+    _SP_GRID_LOGGED.add(key)
+    from loguru import logger
+
+    logger.info(msg)
+
+
 def _sp_grid_note(a, program_config, sub_device_id):
     """SPM (DESIGN.md §2.43 R1, coordinator 2026-12-17): ttnn.sparse_matmul requires a program_config, and the models
     pass small grids (3x4, 8x4, 11x4, ...). Its grid is a tuning field here: automatmul plans on the whole grid (or on
@@ -934,8 +944,8 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
     bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
        fused as ttnn.sparse_matmul's.
     output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
-       config it requires), global_cb / prefetcher_pipes and the per-group bias with tiles below 32 rows are refused
-       (ValueError).
+       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
     fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
        same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
     kw = dict(sparsity=sparsity, program_config=program_config, nnz=nnz, is_input_a_sparse=is_input_a_sparse,
@@ -961,9 +971,14 @@ def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, 
     if core_grid is not None:
         raise ValueError("automatmul sparse_matmul: core_grid is not supported (automatmul plans its own grid; a "
                          "rectangular sub_device_id keeps it on a rectangle of cores)")
-    if global_cb is not None or prefetcher_pipes:
-        raise ValueError("automatmul sparse_matmul: global_cb / prefetcher_pipes (the DRAM prefetcher) are not "
-                         "supported; automatmul reads the experts from DRAM itself")
+    if prefetcher_pipes:
+        raise ValueError("automatmul sparse_matmul: prefetcher_pipes (the DRAM prefetcher) is not supported; "
+                         "automatmul reads the experts from DRAM itself")
+    if global_cb is not None:
+        # SPM2 (GCB's inventory, 2026-12-17): ttnn.sparse_matmul validates global_cb against prefetcher_pipes (at most
+        # one) and otherwise never reads it (its program factory has no global CB); accepted and ignored, as there
+        _sp_note_once("global_cb", "automatmul sparse_matmul: global_cb is accepted and ignored (as by "
+                                   "ttnn.sparse_matmul, whose program never reads it); logged once")
     th = list(input_tensor_a.tile.tile_shape)[0] if isinstance(input_tensor_a, ttnn.Tensor) else 32
     if output_tile is not None and list(output_tile.tile_shape) != [th, 32]:
         # (tt-metal's sparse factory writes {a's tile height, 32} tiles whatever output_tile says; SPM2)

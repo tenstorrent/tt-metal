@@ -7877,7 +7877,8 @@ program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes H
 | sub_device_id | the program on the sub-device's cores | planned and run on its worker rectangle (NAT-4's sub_view) |
 | indexed per-group bias | TILE bf16 interleaved [E, 32, N], tile row ids[j] added row-broadcast (FUSE_BIAS / BIAS_PER_GROUP) | native: the in1 reader-writer reads tile row ids[j] per item (two rows deep, NoC0), mm2d_compute's bias pass (AMM_BIAS) popped per phase (AMM_BIAS_PH); priced (each item's row read + bias_sub_cycles per subblock) |
 | core_grid | refused together with the program config sparse_matmul requires (matmul_device_operation.cpp "Cannot use both user core grid/coordinates and a program config") | refused (user decision, 2026-12-17) |
-| global_cb, prefetcher_pipes | accepted | refused (ValueError) until agent GCB's prefetcher support (all of automatmul); `fallback=True` runs ttnn.sparse_matmul. Model calls: Quasar gpt-oss only |
+| global_cb | accepted (validated against prefetcher_pipes: at most one), never read by its program factory | accepted and ignored, logged once (SPM2, GCB's inventory) |
+| prefetcher_pipes | accepted | refused (ValueError) until agent GCB's prefetcher support (all of automatmul); `fallback=True` runs ttnn.sparse_matmul. Model calls: Quasar gpt-oss only |
 | indexed bias with tiles below 32 rows | accepted | refused (ValueError; mm2d_compute's bias pass adds a 32-row bias tile row). No model call |
 
 *Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill

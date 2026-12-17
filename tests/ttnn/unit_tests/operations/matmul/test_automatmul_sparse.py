@@ -395,3 +395,27 @@ def test_sparse_dram_sharded_output(device, layout, mode):
     else:  # 16 x 32 tiles: output [1, 2, 8, 16, 256]: 2D [256, 256]
         run_case(device, (1, 2, 16, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, th=16,
                  out_mc=_dram_shard(256, 256, layout), check_tt="if_accepted")
+
+
+def test_sparse_global_cb_ignored(device):
+    """SPM2: global_cb is accepted and ignored, as ttnn.sparse_matmul does (its program never reads it): the result
+    equals the call without it"""
+    grid = device.compute_with_storage_grid_size()
+    if grid.y < 2:
+        pytest.skip("needs 2 rows for a dummy global CB")
+    try:
+        gcb = ttnn.create_global_circular_buffer(
+            device,
+            [(ttnn.CoreCoord(0, 0), ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(0, 1))}))],
+            3200)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"no global circular buffer on this device: {e}")
+    torch.manual_seed(0)
+    a_t = to_dev(device, torch.randn(1, 2, 32, 256), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, 8, 256, 256) / 16, ttnn.bfloat8_b)
+    m_t = to_dev(device, mask_of((1, 2, 1, 8), "topk", 3), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, 8, 8))
+    y0 = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw))
+    y1 = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, global_cb=gcb, **kw))
+    assert amm.last_info(b_t)["mode"] == "sparse_matmul"
+    assert torch.equal(y0, y1)
