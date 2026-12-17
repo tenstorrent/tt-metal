@@ -342,6 +342,11 @@ def test_front_tiles_share_weights_and_layout_and_fold_per_tile(monkeypatch, exp
 def test_block_opts_tiles_flag(monkeypatch, expect_error):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag as mf
 
+    for leak in (
+        "QWEN4_WIDE",
+        "QWEN4_DFL_K",
+    ):  # other host suites set these in os.environ without restoring: the wide round forces the stream off (wide_plan.moe_stream_forced_off)
+        monkeypatch.delenv(leak, raising=False)
     monkeypatch.setenv("QWEN4_MOE_STREAM", "1")
     monkeypatch.setenv("QWEN4_MOE32", "1")
     monkeypatch.delenv(I.ENV_K7_ROWS, raising=False)
