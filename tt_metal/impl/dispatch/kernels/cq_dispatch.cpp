@@ -613,7 +613,7 @@ __attribute__((noinline)) void process_write_paged() {
     volatile tt_l1_ptr CQDispatchCmd* cmd = reinterpret_cast<volatile tt_l1_ptr CQDispatchCmd*>(cmd_ptr);
 
     uint32_t page_id = load_aligned<uint16_t>(&cmd->write_paged.start_page);
-    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->write_paged.base_addr);
+    bank_address_t base_addr = decode_addr_16B(load_aligned<uint32_t>(&cmd->write_paged.base_addr_16B));
     uint32_t page_size = load_aligned<uint32_t>(&cmd->write_paged.page_size);
     uint32_t pages = load_aligned<uint32_t>(&cmd->write_paged.pages);
     uintptr_t data_ptr = cmd_ptr + sizeof(CQDispatchCmd);
@@ -1005,16 +1005,12 @@ void process_write_packed_large_unicast(uint32_t* l1_cache) {
     CQDispatchWritePackedLargeUnicastSubCmd* sub_cmd_ptr = (CQDispatchWritePackedLargeUnicastSubCmd*)l1_cache;
 
     while (count != 0) {
-        bank_address_t dst_addr = sub_cmd_ptr->addr;
+        const uint32_t destination_16B = sub_cmd_ptr->addr_16B;
         uint32_t length = sub_cmd_ptr->length;
         uint32_t pad_size = align_power_of_2(length, alignment) - length;
 
-        // Check if this is a discard transaction
-        bool is_discard = (dst_addr == CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD);
-
-        if (!is_discard) {
-            // Normal unicast write
-            dst_addr += local_write_offset;
+        if (destination_16B != CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD) {
+            bank_address_t dst_addr = decode_addr_16B(destination_16B) + local_write_offset;
             uint32_t dst_noc = sub_cmd_ptr->noc_xy_addr;
 
             while (length != 0) {

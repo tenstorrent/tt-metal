@@ -33,7 +33,7 @@ struct TraceDispatchMetadata {
     const std::vector<SubDeviceId>& sub_device_ids;
     uint32_t trace_buffer_page_size = 0;
     uint32_t trace_buffer_num_pages = 0;
-    uint32_t trace_buffer_address = 0;
+    DeviceAddr trace_buffer_address = 0;
 
     TraceDispatchMetadata(
         uint32_t cmd_size,
@@ -41,7 +41,7 @@ struct TraceDispatchMetadata {
         const std::vector<SubDeviceId>& sub_devices,
         uint32_t buf_page_size,
         uint32_t buf_num_pages,
-        uint32_t buf_address) :
+        DeviceAddr buf_address) :
         cmd_sequence_sizeB(cmd_size),
         trace_worker_descriptors(descriptors),
         sub_device_ids(sub_devices),

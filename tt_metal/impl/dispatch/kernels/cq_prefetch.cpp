@@ -1489,7 +1489,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     noc_async_writes_flushed();
 
     volatile CQPrefetchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQPrefetchCmd tt_l1_ptr*>(cmd_ptr);
-    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->relay_paged.base_addr);
+    bank_address_t base_addr = decode_addr_16B(load_aligned<uint32_t>(&cmd->relay_paged.base_addr_16B));
     uint32_t page_size = load_aligned<uint32_t>(&cmd->relay_paged.page_size);
     uint32_t pages = load_aligned<uint32_t>(&cmd->relay_paged.pages);
     uint16_t length_adjust = load_aligned<uint16_t>(&cmd->relay_paged.is_dram_and_length_adjust) &
@@ -1645,7 +1645,7 @@ void process_relay_paged_packed_sub_cmds(uint32_t total_length, uint32_t* l1_cac
     while (read_length <= amt_to_read) {
         uint32_t page_id = sub_cmd->start_page;
         uint32_t log_page_size = sub_cmd->log_page_size;
-        bank_address_t base_addr = sub_cmd->base_addr;
+        bank_address_t base_addr = decode_addr_16B(sub_cmd->base_addr_16B);
         sub_cmd++;
 
         uint32_t page_size = 1 << log_page_size;
@@ -1693,7 +1693,7 @@ void process_relay_paged_packed_sub_cmds(uint32_t total_length, uint32_t* l1_cac
         while (read_length <= amt_to_read) {
             uint32_t page_id = sub_cmd->start_page;
             uint32_t log_page_size = sub_cmd->log_page_size;
-            bank_address_t base_addr = sub_cmd->base_addr;
+            bank_address_t base_addr = decode_addr_16B(sub_cmd->base_addr_16B);
             sub_cmd++;
 
             uint32_t page_size = 1 << log_page_size;
@@ -2210,7 +2210,7 @@ uint32_t process_exec_buf_cmd(
 
     // setup exec_buf_state the first time
     exec_buf_state.page_id = 0;
-    exec_buf_state.base_addr = load_aligned<uint32_t>(&cmd->exec_buf.base_addr);
+    exec_buf_state.base_addr = decode_addr_16B(load_aligned<uint32_t>(&cmd->exec_buf.base_addr_16B));
     exec_buf_state.log_page_size = load_aligned<uint32_t>(&cmd->exec_buf.log_page_size);
     exec_buf_state.pages = load_aligned<uint32_t>(&cmd->exec_buf.pages);
     exec_buf_state.length = 0;
@@ -2244,7 +2244,7 @@ uint32_t process_paged_to_ringbuffer_cmd(uintptr_t cmd_ptr, uint32_t& downstream
 
     volatile CQPrefetchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQPrefetchCmd tt_l1_ptr*>(cmd_ptr);
     uint32_t start_page = cmd->paged_to_ringbuffer.start_page;
-    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.base_addr);
+    bank_address_t base_addr = decode_addr_16B(load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.base_addr_16B));
     uint8_t log2_page_size = cmd->paged_to_ringbuffer.log2_page_size;
     uint32_t page_size = 1 << log2_page_size;
     uint32_t length = load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.length);

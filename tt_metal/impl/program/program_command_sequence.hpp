@@ -147,7 +147,7 @@ struct ProgramCommandSequence {
 
     bool prefetcher_cache_used = false;
     uint32_t kernel_bins_sizeB = 0;
-    uint32_t kernel_bins_base_addr = 0;
+    DeviceAddr kernel_bins_base_addr = 0;
     uint32_t runtime_args_sizeB = 0;
 
     uint32_t get_one_shot_fetch_size(bool stall_first, bool stall_before_program, bool send_binary) const {
