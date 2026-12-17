@@ -85,6 +85,7 @@ def _make_hybrid_layout_fixture(
     )
 
     wrapper = Qwen36ForCausalLM.__new__(Qwen36ForCausalLM)
+    wrapper.data_parallel = 1
     wrapper.model = [
         SimpleNamespace(
             _attention_layer_indices=attn_indices,
@@ -168,6 +169,7 @@ def test_get_kv_transfer_layout_refuses_period_2_bf8_tp8_block_1024():
 def test_mtp_wrapper_refuses_kv_transfer_layout():
     wrapper, kv_caches, kv_cache_config, _ = _make_hybrid_layout_fixture(tp=4, block_size=1024, dtype=ttnn.bfloat16)
     mtp = Qwen36MTPContractForCausalLM.__new__(Qwen36MTPContractForCausalLM)
+    mtp.data_parallel = 1
     mtp.model = wrapper.model
 
     with pytest.raises(ValueError, match="does not support P/D KV transfer"):  # allow-pytest.raises: host test
@@ -218,6 +220,7 @@ class _FakeGdnBlocks:
 
 def _make_prefill_wrapper(*, max_batch_size=4, block_size=1024, vocab_size=16, warm_buckets=(1, 4), pt_w=64):
     wrapper = Qwen36ForCausalLM.__new__(Qwen36ForCausalLM)
+    wrapper.data_parallel = 1
     gdn_blocks = _FakeGdnBlocks(block_size=block_size)
     rope = SimpleNamespace(rope_delta=7)
     model = SimpleNamespace(
@@ -230,6 +233,7 @@ def _make_prefill_wrapper(*, max_batch_size=4, block_size=1024, vocab_size=16, w
         gdn_blocks=gdn_blocks,
         rope=rope,
         mesh_device="fake_mesh",
+        prefill_chunk_size=2048,
         hold_masked_trace_inputs=lambda _flag: None,
         release_masked_trace_inputs=lambda: None,
         prefill_traced_chunked=lambda *a, **kw: "fake_prefill_logits",
@@ -273,7 +277,9 @@ def _make_mamba_state(starts, dests, checkpoints=None, checkpoint_positions=None
     return SimpleNamespace(
         groups=tuple(groups),
         checkpoint_positions=(
-            None if checkpoint_positions is None else torch.tensor(checkpoint_positions, dtype=torch.int32)
+            None
+            if checkpoint_positions is None
+            else torch.tensor([[p] for p in checkpoint_positions], dtype=torch.int32)
         ),
     )
 
