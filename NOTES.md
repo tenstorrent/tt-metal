@@ -115,3 +115,21 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   spec); then control of default1 must equal job 432 (out/default1/); ponytail re-confirm on 294cf432c9e8 ->
   ponytail.json; ttp checks --target origin/ltx-rt; check out land branch, ttp push, back; ROWS note; obligation
   receipt sound-fix-pair; result.json.
+
+## 13:45 PST: job 447 stopped on its budget, job 449 resent; ROWS note sent
+
+- Job 447 (default1 on tree 294cf432c9e8, 13:38 PST) stopped before the clip: "OutOfTime: 92 s left, arm control
+  needs 220 s". My budget of 160 s was under what the driver wants for a process's first arm. Box time 40 s logged.
+- Resent as blx04 job 449 (13:39:31 PST) with `TIMEOUT=330`, budget 300 (spec `tt-project/t2073/job-default1-1.spec`).
+  Log `/var/log/tt-device-broker/2026-12-17_213931_449.log`. Done marker:
+  `/home/smarton/fasth3/data/t2073/out/default1/complete-default1` (or `failed-default1`).
+  When it is there: compare `out/default1/control-s42.{audio.npy,json,wav,mp4}` with job 432
+  (`/home/smarton/fasth3/data/t2069/out/coarse1/control-s42.*`; wav sha256 89566dea..., mp4 29659dd7...,
+  frames 3531904d...). Then log its box seconds with `fasth3-box-hours add blx04 2073 <s> "<what>"`.
+- ROWS note sent 13:43 PST; full copy `/home/smarton/fasth3/private/t2073-flash-sound/ROWS.md`. Receipt filed for
+  o1133 milestone sound-fix-pair; progress result key sound-pair.
+- Left: (1) job 449's compare; (2) `fullchecks` rc 0 (`ttp detach --check .../runs/8445/fullchecks.rc`; a later run
+  starts its own `ttp checks --target origin/ltx-rt` or lets `ttp push` run them); (3) push the land branch
+  `ttp/t2073-sound-of-the-dense-hyperflow-flash-first-land` (294cf432c9e8, ponytail pass on that head) with
+  `ttp push`, then `ttp note "landed: <sha> ..."`. If origin/ltx-rt moved off 11f4a10239ba, rebuild the land commit
+  on the new tip (the two code files only) and rerun the ponytail lane on the new head.
