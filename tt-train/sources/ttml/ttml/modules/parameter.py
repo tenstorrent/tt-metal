@@ -74,12 +74,18 @@ class Parameter:
         # autograd tensor without requiring materialize_module to know about
         # them. See ``add_post_materialize_callback``.
         object.__setattr__(self, "_post_materialize_callbacks", [])
+        # Optional ``fn(self)`` run before ``.tensor`` is handed out (not by ``peek_tensor``). FSDP uses it for
+        # linear weights it leaves sharded in the forward: a reader other than the layer itself gets them gathered.
+        object.__setattr__(self, "_pre_tensor_access", None)
 
     def __getattribute__(self, name: str) -> Any:
         if name == "tensor":
             t = object.__getattribute__(self, "tensor")
             if isinstance(t, TensorMetadata):
                 raise RuntimeError(LAZY_PARAMETER_ACCESS_MSG)
+            pre_access = object.__getattribute__(self, "_pre_tensor_access")
+            if pre_access is not None:
+                pre_access(self)
             return t
         return object.__getattribute__(self, name)
 

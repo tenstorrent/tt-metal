@@ -228,12 +228,12 @@ def _build_qwen3(
     if fsdp_enabled and bool(device_config.lazy_parameter_init):
         with ttml.lazy_init():
             tt_model = Qwen3(qwen_config)
-        _fully_shard(tt_model, device_config.fsdp_replicate_params)
+        _fully_shard(tt_model, device_config.fsdp_replicate_params, device_config.fsdp_fused_linear)
         ttml.materialize_module(tt_model)
     else:
         tt_model = Qwen3(qwen_config)
         if fsdp_enabled:
-            _fully_shard(tt_model, device_config.fsdp_replicate_params)
+            _fully_shard(tt_model, device_config.fsdp_replicate_params, device_config.fsdp_fused_linear)
     apply_precision(tt_model, precision)
     _load_qwen3_weights(tt_model, model_source, qwen_config, tie, sharded=fsdp_enabled)
 
@@ -249,11 +249,11 @@ def _load_qwen3_weights(tt_model: Any, model_source: str, qwen_config: Any, tie:
     load_weights_from_hf(tt_model, hf_state_dict, qwen_config, tie_word_embeddings=tie, sharded=sharded)
 
 
-def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
+def _fully_shard(tt_model: Any, replicate: list[str], fused_linear: bool) -> None:
     """Wrap each block, then the root, with FSDP; params matching ``replicate`` are not sharded."""
     for block in tt_model.blocks:
-        ttml.fsdp.fully_shard(block, reshard_after_forward=True, replicate=replicate)
-    ttml.fsdp.fully_shard(tt_model, reshard_after_forward=True, replicate=replicate)
+        ttml.fsdp.fully_shard(block, reshard_after_forward=True, replicate=replicate, fused_linear=fused_linear)
+    ttml.fsdp.fully_shard(tt_model, reshard_after_forward=True, replicate=replicate, fused_linear=fused_linear)
     replicated = ttml.fsdp.replicated_parameters(tt_model)
     if replicated:
         logging.info("FSDP: %d parameter(s) kept replicated", len(replicated))

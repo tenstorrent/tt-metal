@@ -79,6 +79,19 @@ def gather_features(x, cluster_axis: int):
     return ttml.ops.distributed.all_gather(x, feature_dim, cluster_axis, ttml.ops.distributed.GradOutputType.REPLICATED)
 
 
+def _linear(x, weight: Parameter, bias_t):
+    """``x @ weight^T + bias`` for a layer's weight.
+
+    Under ``ttml.fsdp.fully_shard(fused_linear=True)`` the weight may still be this device's shard along the FSDP
+    axis here, of its output features or of its input features: gather it over fabric while the matmul runs.
+    """
+    if getattr(weight, "_fsdp_fused_forward", False) and not getattr(weight, "_fsdp_gathered", False):
+        return ttml.ops.linear.sharded_weight_linear(
+            x, weight.peek_tensor(), bias_t, weight._fsdp_axis, weight._fsdp_fused_dim
+        )
+    return ttml.ops.linear.linear(x, weight.tensor, bias_t)
+
+
 class LinearLayer(AbstractModuleBase):
     """Fully-connected linear layer: y = x @ W^T + b."""
 
@@ -134,7 +147,7 @@ class LinearLayer(AbstractModuleBase):
     def forward(self, x):
         """Compute linear projection of x."""
         bias_t = self.bias.tensor if self.bias is not None else None
-        return ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
+        return _linear(x, self.weight, bias_t)
 
 
 class ColumnParallelLinear(AbstractModuleBase):
@@ -220,7 +233,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         if self.replicate_input:
             x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
         bias_t = self.bias.tensor if self.bias is not None else None
-        x = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
+        x = _linear(x, self.weight, bias_t)
         if self.gather_output:
             x = gather_features(x, self.cluster_axis)
         return x
@@ -285,7 +298,7 @@ class RowParallelLinear(AbstractModuleBase):
 
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
-        x = ttml.ops.linear.linear(x, self.weight.tensor, None)
+        x = _linear(x, self.weight, None)
         x = sum_tp_partials(x, self.cluster_axis, self.sequence_parallel)
         if self.bias is not None:
             x = ttml.ops.binary.add(x, self.bias.tensor)
