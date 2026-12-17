@@ -49,15 +49,24 @@
   Open causes: (1) learned upscaler's device output out of range at 26x46 -> 48x84; (2) a full-size rung table held by
   shape key overwritten between a dense clip and the arm's stage 2; (3) stage 1's own output bad at later frames.
 
-## Diagnostic job (stage "diag", one blx04 job, at most 600 s, behind task 2052 and the job of message id 7046)
+## Diagnostic job (stage "diag"): NOT SENT (coordinator update 22:13 PST: no more renders after a confirmed background miss)
+- Kit is committed on fasth3-opt as 7d5750655c55 (drive2049.py stage diag, arms S, D, S2, SB; CPU check passed).
+  It is a follow-up for the coordinator to decide: `chain2049.sh diag S:42 D:42 S2:42 SB:42 SB:44`.
 - Arms: S (first, no dense before it), D, S2 (same env as S: repeat after a dense clip), SB (MINIMAX_H3_LOWRES_UPSCALE
   =bicubic, no device upscaler). Seed 42. drive2049.py `_small()` gains per-latent-frame abs max / std of the stage-1
   rows and of the upscaled rows. Then tmp/corrupt_map.py against out-pair/D/s42.
 - Reading: S clean but S2 broken -> (2); SB clean, S broken -> (1); stage-1 stats bad at late frames -> (3);
   S and S2 frames_sha differ -> nondeterministic memory corruption.
 
-## Next step
-1. If the diag chain is launched: `cat $Q/out-diag/*/results.jsonl | wc -l`, the stats in results rows, corrupt_map.
-2. Sent or not: `ttp note "ROWS ..."`; `ttp note --reply 780c68b11037966f` (see `ttp note` log; do not send twice).
-3. Hand-off: miss, no_push, nothing lands; followups: the fix + one re-pair under the unchanged pass line (arms as
-   blocks) if the diag names a fault; cell flash6-voice-b10 not run. tp-commit --check; result.json with `message`.
+## State at 22:25 PST 12-16 and next step
+- 22:13 update: ltx-rt-mac read background ratio 2.150 / 1.603 / 1.312 / 2.589 (s52/42/43/44); mine 4.195 / 1.574 /
+  1.784 / 3.216: both a miss on every seed against 1.10. Stop: no renders, no scoring, no 10-at-once job. Acked.
+- ROWS note posted 22:10 PST. Left, in order:
+  1. Record edits in the root, tp-commit each: t2050/EXACT-CUTS.md (line 18 row "reference pins on the voice form
+     (row 5)", line 86 "pins-record"), t2046/FLASH-GAP.md (line 103 row 5, lines 115-121 gap line back to 7.0-7.25 s).
+     Facts: task 2052 job 305 on blx04, 21:41-21:48 PST 12-16, seeds 42/43/44/52, saves 0.48 s (15.99 to 15.51 s),
+     background ratio 1.027 / 1.073 / 1.123 / 0.990 against 1.10, miss on seed 44, nothing landed, lever closed;
+     rows /home/smarton/fasth3/private/flash-pins-voice/TABLE.md.
+  2. `ttp note --reply 780c68b11037966f` to ltx-rt-mac (once; check the note log first).
+  3. `tp-commit --check`; result.json in the run dir: done, no_push, outcome rejected, `message`, followups (the diag
+     job; cell flash6-voice-b10 not run); say the box-hours tally of 12-16 counts job 305 twice (392 s and 390 s).
