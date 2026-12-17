@@ -226,3 +226,10 @@ Next step (the wake)
   hours of jobs 388+ from chain-steps.log; make pairs for the 10 s arms that came in (pair2058.py); the final message with
   the settings table (setup.jsonl of each arm, the cards, server change 5712), reconcile lines, gap to 8.0 s, one line per
   arm, plain answers; obligation receipts. Not in the chain: 10-at-once rows (the driver calls the pipelines directly).
+- 04:14 PST: job 388 (hfs p10 try 2) exit 0: his Flash Sol first + last 12.17 / 11.97 s (seeds 43, 44; s42 untimed), 6 x 1.521,
+  text 0.42 + denoise 9.39 (set-up 0.26) + decode 1.97 + audio 0.07. The process ran only first + last clips and his guard did
+  not trip (2 of 2 with that order). Box hours booked (152 s). ofc:p10 is job 390. These rows are in run 8379's chat message.
+- Follow-ups to file with the final hand-off (not filed yet): (a) 10-at-once rows of his Sol and ours with his Sol settings
+  through the server path (user msg #6996; the driver here calls the pipelines one clip at a time); (b) the cause of his
+  guard on first + last with Sol after text clips in the same process (read of his tree, one job that prints which rows
+  changed; nothing sent to him).
