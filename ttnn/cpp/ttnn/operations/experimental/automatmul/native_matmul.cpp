@@ -375,6 +375,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.bq = c.bq;  // NAT round 3: the batched mode
         k.bg = c.bg;
         k.bl1 = c.bl1;  // NWT-3
+        k.natw = c.natw;  // R2D: the in-place weight read in natural column order
         chunks.push_back(k);
     }
     return chunks;

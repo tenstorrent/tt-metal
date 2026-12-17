@@ -546,6 +546,16 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
+    if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
+        // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
+        // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
+        // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
+        // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
+        // (A / B only; held until its pick moves are measured: Galaxy sub84 / sub86o in place ibw 8 -> 16, QB2
+        // sub86o in place and d1-d3 sub84 / sub86o in0 tt -> amm)
+        const double chb = noc::ch_bclk(f);
+        return (occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) + act_b / chb) / fk;
+    }
     if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
         return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
     }
@@ -641,17 +651,20 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                 y = (y + 1) % noc::GY;
             }
         };
+        // FIT (DESIGN.md 2.48 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
+        // 1088 B = 17 data flits + 1), not its bytes / 64; "bytes" below are flit-bytes (flits x FLIT)
+        const double tile_b = double(noc::flits(double(w_tb)) * noc::FLIT);
         for (int64_t i = 0; i < n; ++i) {
             const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2 + g.oy};
             if (cfg.l1b) {
-                const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
+                const double row_b = double(std::min(Nt, (i + 1) * pcn) - i * pcn) * tile_b / double(src.size());
                 for (const XY& s : src) {
                     add(s, dst, row_b);
                 }
             } else {
                 for (int64_t c = i * pcn; c < std::min(Nt, (i + 1) * pcn); ++c) {
                     for (int64_t k = 0; k < 8; ++k) {
-                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, double(w_tb) / 8.0);
+                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, tile_b / 8.0);
                     }
                 }
             }
@@ -2543,10 +2556,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // channel at the smaller request's efficiency)
         r0 = std::min(double(atb) * f / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
                       8 * C::CH_PG_GBPS * bal * effr0);  // GB/s
-        L0 = C::L_PAGE_DRAM;
+        L0 = noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f);  // PIN-1 (DESIGN.md 2.48): at the clock f
     } else {
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
-        L0 = C::L_PAGE_L1;
+        L0 = noc::at_clock_us(C::L_PAGE_L1, 0.0, f);
     }
     const double rd0 = double(B0) / (r0 * 1e3);  // the block's in0 read after its first response (us)
     // hops the multicast reserves: the box's span from the SE corner (translated columns, MEAS_dm s3), else H_WRONG
@@ -2590,7 +2603,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         rd1c += strip_hol_cyc(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner, ibw) / fk;
     }
     const double rd1 = std::max(rd1c, rd1ch);
-    const double L1 = C::L_RD_IN1;
+    const double L1 = noc::at_clock_us(C::L_RD_IN1, noc::G_DOOR_NS, f);  // PIN-1 (DESIGN.md 2.48)
     double steal = 0.0;
     if (nslot1 > 2 && has_geo) {  // N12: the read-ahead steal, only with 3 in1 slots (us per block)
         steal = rd1ch * readahead_steal(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner);
@@ -2681,7 +2694,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
-            const double per = cost2d::period(span_of(C_last, 0.0), uint32_t(n));
+            const double per = cost2d::period(span_of(C_last, 0.0), uint32_t(n), f);
             return q->disp_bin > per ? q->disp_bin : per;
         };
     }
@@ -2842,7 +2855,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         while (l1_cont && int64_t(w1.size()) <= last) {
             const int64_t j = int64_t(w1.size());
             const double t1 = std::max(r1_ahead, j >= nslot1 ? C_end[j - nslot1] : NEG);
-            r1_ahead = std::max({t1 + C::L_RD_IN1 + rd1c_w, t1 + rd1ch_w, t1 + iss1});
+            r1_ahead = std::max({t1 + L1 + rd1c_w, t1 + rd1ch_w, t1 + iss1});
             w1.emplace_back(t1, r1_ahead);
         }
     };
@@ -3277,7 +3290,7 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
     auto run = [&](double f) {
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
         tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
+        const double per = cost2d::period(span, tm.cores, f), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
         return std::make_pair(d > per ? d : per, tm);
     };
     if (il_applies(cfg) && il_cf_enabled()) {
@@ -3322,7 +3335,7 @@ std::optional<std::pair<double, Terms>> il_req_run(int64_t Mt, int64_t Kt, int64
         return std::nullopt;
     }
     r.second.disp = disp;
-    const double per = cost2d::period(r.first, r.second.cores), d = q.disp_bin;
+    const double per = cost2d::period(r.first, r.second.cores, f), d = q.disp_bin;
     return std::make_pair(d > per ? d : per, r.second);
 }
 
@@ -3471,7 +3484,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
         } no_tail;
         const auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, 0.0);
         const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores), dd = dt ? dt->disp_bin : 0.0;
+        const double per = cost2d::period(span, tm.cores, f), dd = dt ? dt->disp_bin : 0.0;
         return dd > per ? dd : per;
     }
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
@@ -3492,10 +3505,10 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     double r0, L0;
     if (din) {
         r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb));
-        L0 = C::L_PAGE_DRAM;
+        L0 = noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f);  // PIN-1 (DESIGN.md 2.48): at the clock f
     } else {
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
-        L0 = C::L_PAGE_L1;
+        L0 = noc::at_clock_us(C::L_PAGE_L1, 0.0, f);
     }
     const double rd0 = double(B0) / (r0 * 1e3);
     const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
@@ -3510,7 +3523,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     }
     const auto [rd1c, rd1ch, nr] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, 0.0, req, true);
     (void)nr;
-    double s1 = double(nb) * std::max(C::L_RD_IN1 + rd1c, rd1ch);
+    double s1 = double(nb) * std::max(noc::at_clock_us(C::L_RD_IN1, noc::G_DOOR_NS, f) + rd1c, rd1ch);
     if (il_applies(cfg)) {  // NTP: every bank's bytes at the read's rate bound, its highest at F_MAX
         s1 = double(Kt * Nt * w_tb) / 8.0 / (il_rate(*cfg.geo, Nt, pcn, w_tb, Kt, f) * fk);
     }
@@ -3521,7 +3534,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     // reads + the last block; nb - 1 blocks + the writer (its subblocks one at a time, or the doors' paced phase)
     const double span = std::max({comp, s0 + blk, s1 + blk,
                                   double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
-    const double per = cost2d::period(span, uint32_t(n));
+    const double per = cost2d::period(span, uint32_t(n), f);
     const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
     const double d = dt ? dt->disp_bin : 0.0;  // FLR
     return d > per ? d : per;
