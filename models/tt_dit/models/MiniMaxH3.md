@@ -574,6 +574,11 @@ Each adapter pipeline defaults what its student was distilled at, so a caller pa
 | `MINIMAX_H3_VIDEO_SHIFT`, `MINIMAX_H3_AUDIO_SHIFT` | override the default shifts, e.g. video 12 for the 544p FL2VA Turbo file |
 | `MINIMAX_H3_VSA_SPARSITY` | FastH3 and the PDD export: VSA sparsity instead of the trained one when `vsa_config` is not passed; `0` runs dense |
 
+Cube sparse attention (SGLang's `cube_sparse_attn`, training-free) runs on the VSA path with
+`create_pipeline(..., vsa_config=MiniMaxH3VSAConfig(topk_ratios=(1.0, 1.0, 0.8, 0.7, 0.6, 0.5, 0.5)))`: one keep ratio
+per denoise step, no coarse branch and no gate, and each query cube also keeps its own cube. A list as long as the
+schedule maps one to one; another length is stretched over the steps. A step at 1.0 keeps every block.
+
 ## adaLN modulation knobs
 
 The adaLN scale/shift reach the fused norms as a dynamic weight and bias. Each block gathers them from its small

@@ -6,11 +6,14 @@
 
 `test_pool`: block means vs the mirror, and their gather: every device holds every shard. `test_route`: the block mask
 against tie-robust top-k bounds, with exact ties in the data, `k = k_max`, a cached second call, and in-place request
-swaps. `test_coarse`: the coarse output vs the mirror. `test_large_rungs`: the production rungs, device only: an eager
-call, a two-call capture replayed back to back and a following all-gather complete. `test_traced_replays`: two
-consecutive calls captured once and replayed back to back reproduce eager, also after an in-place request swap.
-`test_repeated_calls`: many eager calls and trace replays all reproduce the first call (the per-call unit claims, unit
-pages and completion flags).
+swaps. `test_route_cube`: cube sparse attention's routing (the forced diagonal, the per-step keep ratio and its dense
+steps) against the plain mask. `test_coarse`: the coarse output vs the mirror. `test_streamed_scores`: scores
+recomputed per pass (the path of the rungs whose scores do not fit L1 beside the sort buffer) route bit for bit as
+resident ones. `test_large_rungs`: the production rungs, device only: an eager call, a two-call capture replayed back
+to back and a following all-gather complete. `test_traced_replays`: two consecutive calls captured once and replayed
+back to back reproduce eager, also after an in-place request swap. `test_traced_cube_ratios`: one capture of the
+cube pre-pass replays every step's keep ratio as eager does. `test_repeated_calls`: many eager calls and trace replays
+all reproduce the first call (the per-call unit claims, unit pages and completion flags).
 
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_topk_routing.py -k 4x8 -s --tb=short
 """
@@ -26,7 +29,13 @@ from loguru import logger
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRequest, torch_reference
-from ....models.transformers.minimax_h3.vsa_prepass import _round_up, compute_topk, vsa_routing_request
+from ....models.transformers.minimax_h3.vsa_prepass import (
+    VSAPrepass,
+    _round_up,
+    compute_cube_topk,
+    compute_topk,
+    vsa_routing_request,
+)
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry
 from ....utils.tensor import from_torch
@@ -73,14 +82,16 @@ QUICK = [
     pytest.param((512, 0, 0), (8, 16, 16), 18944, id="quick-aligned"),
     pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
 ]
+# The last element: None for VSA, else a cube keep ratio (the widest sparse step sizes the sort).
 LARGE = [
-    pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
-    pytest.param((39, 0, 1206), (107, 24, 42), 120320, id="15s-1344x768"),
-    pytest.param(REF2VA_M_10S_SEGMENTS, (37, 24, 42), 106496, id="ref2va-m-5s"),
-    pytest.param(REF2VA_M_10S_SEGMENTS, (72, 24, 42), 147712, id="ref2va-m-10s"),
-    pytest.param(REF2VA_M_10S_SEGMENTS, (107, 24, 42), 204544, id="ref2va-m-15s"),
-    pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 240640, id="ref2va-h-15s"),
-    pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 326656, id="ref2va-top"),
+    pytest.param((39, 0, 414), (37, 24, 42), 45312, None, id="5s-1344x768"),
+    pytest.param((39, 0, 1206), (107, 24, 42), 120320, None, id="15s-1344x768"),
+    pytest.param(REF2VA_M_10S_SEGMENTS, (37, 24, 42), 106496, None, id="ref2va-m-5s"),
+    pytest.param(REF2VA_M_10S_SEGMENTS, (72, 24, 42), 147712, None, id="ref2va-m-10s"),
+    pytest.param(REF2VA_M_10S_SEGMENTS, (107, 24, 42), 204544, None, id="ref2va-m-15s"),
+    pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 240640, None, id="ref2va-h-15s"),
+    pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 326656, None, id="ref2va-top"),
+    pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 326656, 0.8, id="ref2va-top-cube0.8"),
 ]
 
 
@@ -133,7 +144,7 @@ class _Case:
         return out[:, 0]
 
 
-def _routing(case: _Case, ccl_manager) -> BlockTopKRouting:
+def _routing(case: _Case, ccl_manager, *, k_max: int | None = None, force_diagonal: bool = False) -> BlockTopKRouting:
     return BlockTopKRouting(
         mesh_device=case.mesh_device,
         ccl_manager=ccl_manager,
@@ -141,7 +152,8 @@ def _routing(case: _Case, ccl_manager) -> BlockTopKRouting:
         num_heads=HEADS,
         head_dim=HEAD_DIM,
         rows=case.rows,
-        k_max=case.k_max,
+        k_max=case.k_max if k_max is None else k_max,
+        force_diagonal=force_diagonal,
     )
 
 
@@ -288,6 +300,45 @@ def test_route(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, pref
 
 @GALAXY_RING
 @pytest.mark.parametrize(("prefix_segments", "grid", "rung"), QUICK)
+def test_route_cube(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds
+):
+    """The forced diagonal is the plain mask plus each Q block's own column; the per-step ratio changes only k; a
+    ratio-1.0 step routes every real query block dense; all three through one instance updated in place."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=0, tie=False)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    candidates = int(geometry.is_candidate.sum())
+    ratios = (0.5, 0.25)
+    # As VSAPrepass sizes it for cube: the widest sparse ratio with every block a candidate.
+    k_max = compute_cube_topk(max(ratios), geometry.n_blocks)
+
+    plain = _routing(case, ccl_manager, k_max=k_max)
+    cube = _routing(case, ccl_manager, k_max=k_max, force_diagonal=True)
+    nb = case.nb_pad
+    diagonal = torch.zeros(sp, HEADS, nb, sp * nb, dtype=torch.bool)
+    for s in range(sp):
+        diagonal[s, :, torch.arange(nb), s * nb + torch.arange(nb)] = True
+
+    for ratio in ratios:
+        k = compute_cube_topk(ratio, candidates)
+        request = vsa_routing_request(geometry, nb, k)
+        plain.update(request, traced=False)
+        cube.update(request, traced=True, geometry=ratio == ratios[0])  # later steps write only k and rows
+        expected = (_routed_mask(case, plain) != 0) | diagonal
+        assert torch.equal(_routed_mask(case, cube) != 0, expected), f"ratio {ratio}: forced diagonal"
+        logger.info(f"ratio {ratio}: k {k} of {candidates}, {int((expected & ~diagonal).sum())} off-diagonal kept")
+
+    cube.update(vsa_routing_request(geometry, nb, 1, dense=True), traced=True, geometry=False)
+    mask = _routed_mask(case, cube) != 0
+    real = (case.request.counts > 0)[:, None, :, None].expand_as(mask)
+    real_cols = (case.request.counts > 0).reshape(1, 1, 1, -1).expand_as(mask)
+    assert bool(mask[real & real_cols].all()), "a dense step must keep every real block of every real query block"
+
+
+@GALAXY_RING
+@pytest.mark.parametrize(("prefix_segments", "grid", "rung"), QUICK)
 def test_coarse(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds):
     sp = tuple(mesh_device.shape)[sp_axis]
     geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
@@ -316,30 +367,69 @@ def test_coarse(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, pre
     torch.testing.assert_close(a, b, atol=3e-2, rtol=3e-2)
 
 
+@GALAXY_RING
+@pytest.mark.parametrize(("prefix_segments", "grid", "rung"), QUICK)
+def test_streamed_scores(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds, monkeypatch
+):
+    """Scores recomputed in every pass give the resident scores' mask and coarse output bit for bit, with and
+    without the coarse branch."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=0, tie=True)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    resident, streamed = _routing(case, ccl_manager), _routing(case, ccl_manager)
+    plan = resident._l1_plan
+    assert plan(True)[0] and plan(False)[0], "the quick rungs keep their scores resident"
+    monkeypatch.setattr(streamed, "_l1_plan", lambda coarse: (False, *plan(coarse)[1:]))
+
+    def outputs(routing: BlockTopKRouting, coarse: bool) -> list[torch.Tensor]:
+        out = routing(*case.device, coarse=coarse)
+        tensors = [out["block_mask"]] + ([out["coarse_out"]] if coarse else [])
+        result = [case.to_host(t) for t in tensors]
+        for t in tensors:
+            ttnn.deallocate(t)
+        return result
+
+    for routing in (resident, streamed):
+        routing.update(case.request, traced=False)
+    for coarse in (True, False):
+        expected, got = outputs(resident, coarse), outputs(streamed, coarse)
+        for name, a, b in zip(("mask", "coarse"), expected, got):
+            assert torch.equal(a, b), f"coarse={coarse}: streamed scores change the {name}"
+
+
 @TRACED_RING
-@pytest.mark.parametrize(("prefix_segments", "grid", "rung"), LARGE)
+@pytest.mark.parametrize(("prefix_segments", "grid", "rung", "cube_ratio"), LARGE)
 def test_large_rungs(
-    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, cube_ratio, reset_seeds
 ):
     """The pipeline's rungs, device only (the correctness checks run on QUICK): the program fits and the calls, the
     replays and the next fabric op after them complete."""
     sp = tuple(mesh_device.shape)[sp_axis]
-    case = _Case(
-        mesh_device,
-        sp_axis,
-        tp_axis,
-        build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung),
-        seed=0,
-        tie=False,
-    )
+    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=0, tie=False)
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-    routing = _routing(case, ccl_manager)
-    logger.info(f"rung {rung}: nb_pad {case.nb_pad}, k {case.k}, k_max {case.k_max} ({routing.kt} sorted tiles)")
-    routing.update(case.request, traced=False)
+    coarse = cube_ratio is None
+    if coarse:
+        routing = _routing(case, ccl_manager)
+        request = case.request
+    else:
+        k_max = compute_cube_topk(cube_ratio, geometry.n_blocks)
+        routing = _routing(case, ccl_manager, k_max=k_max, force_diagonal=True)
+        request = vsa_routing_request(
+            geometry, case.nb_pad, compute_cube_topk(cube_ratio, int(geometry.is_candidate.sum()))
+        )
+    resident, _, l1_bytes = routing._l1_plan(coarse)
+    logger.info(
+        f"rung {rung}: nb_pad {case.nb_pad}, k {request.k}, k_max {routing.k_max} ({routing.kt} sorted tiles), "
+        f"{'resident' if resident else 'streamed'} scores, {l1_bytes} B of L1"
+    )
+    routing.update(request, traced=False)
 
-    outs = [routing(*case.device, coarse=True)]
+    outs = [routing(*case.device, coarse=coarse)]
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    outs += [routing(*case.device, coarse=True) for _ in range(2)]
+    outs += [routing(*case.device, coarse=coarse) for _ in range(2)]
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     for _ in range(8):
         ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
@@ -352,7 +442,8 @@ def test_large_rungs(
     ttnn.release_trace(mesh_device, trace_id)
     for out in outs:
         ttnn.deallocate(out["block_mask"])
-        ttnn.deallocate(out["coarse_out"])
+        if coarse:
+            ttnn.deallocate(out["coarse_out"])
     ttnn.deallocate(probe)
 
 
@@ -425,6 +516,52 @@ def test_traced_replays(
     ttnn.synchronize_device(mesh_device)
     expected_gather = probe.reshape(1, 1, sp * 32, 32).expand(sp, -1, -1, -1)
     assert torch.equal(case.to_host(gathered), expected_gather), "the all-gather after the replays differs"
+
+
+@TRACED_RING
+@pytest.mark.parametrize(("prefix_segments", "grid", "rung"), QUICK)
+def test_traced_cube_ratios(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds
+):
+    """Cube sparse attention's steps: one capture of the pre-pass replays two sparse ratios, a dense step and a sparse
+    one again, each switched in place by `set_topk_ratio`, as the eager calls route them."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=0, tie=False)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    steps = (0.5, 0.25, 1.0, 0.5)
+    prepass = VSAPrepass(
+        rung=rung,
+        sp_factor=sp,
+        sparsity=SPARSITY,
+        num_heads=HEADS,
+        head_dim=HEAD_DIM,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+        topk_ratios=steps[:3],
+    )
+    prepass.update(geometry, traced=False, topk_ratio=steps[0])
+
+    def mask(out: dict) -> torch.Tensor:
+        return case.to_host(out["block_mask"])
+
+    expected = {}
+    for ratio in steps[:3]:
+        prepass.set_topk_ratio(ratio, traced=False)
+        out = prepass(*case.device, coarse=False)
+        expected[ratio] = mask(out)
+        ttnn.deallocate(out["block_mask"])
+    assert not torch.equal(expected[0.5], expected[0.25]), "the sparse ratios must route differently"
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = prepass(*case.device, coarse=False)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    for i, ratio in enumerate(steps):
+        prepass.set_topk_ratio(ratio, traced=True)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        assert torch.equal(mask(traced), expected[ratio]), f"step {i} (ratio {ratio}): replay differs from eager"
+    ttnn.release_trace(mesh_device, trace_id)
 
 
 @TRACED_RING

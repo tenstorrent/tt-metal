@@ -6,7 +6,9 @@
 // Q-block tile row it): the 32 local Q blocks [32 it, 32 it + 32) against all NBGT * 32 global blocks. Per unit, all
 // math in fp32 DST (full-sync, 8 tiles):
 //
-//   scores : S[c] = q_bar @ k_bar[c]^T for every column tile c, kept in cb_s (fp32) for the later phases.
+//   scores : S[c] = q_bar @ k_bar[c]^T for every column tile c, in batches of SCORE_BATCH, into cb_s (fp32). With
+//            RESIDENT they stay there for the later phases; otherwise each phase recomputes them, in the same
+//            instructions, from the K tiles the reader sends again (the same bits, without NBGT tiles of L1).
 //   top-k  : a running sorted buffer of KT tiles (cb_acc, in the transposed domain: row j of tile p holds position
 //            32 p + j of every Q block's descending candidate scores, column r = Q block r), seeded with SENTINEL.
 //            Each column tile enters as S[c]^T plus the transposed candidate bias (0 / EXCLUDED) and is inserted
@@ -22,7 +24,8 @@
 //   coarse : (COARSE) m = row max of S + pad over all columns (elementwise max over the column tiles, then the same
 //            sort on the transposed max tile and a row broadcast), p = exp(scale (S + pad - m)), l = p @ ones,
 //            out = (p @ v_bar) / l; p is produced in chunks of PC column tiles, and l and p @ v_bar are accumulated
-//            chunk by chunk, their partial sums spilled to cb_part (fp32, reloaded exactly) between chunks. Then for
+//            chunk by chunk, their partial sums spilled to cb_part (fp32, reloaded exactly) between chunks; without
+//            RESIDENT the elementwise max is spilled there too between batches of scores. Then for
 //            each real block r of the unit, row_sel[r] @ out (every row = row r) is packed bf16 for the writer, which
 //            stores it at both 32-row tile rows of that block.
 //
@@ -32,7 +35,8 @@
 //
 // Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 UNITS, 9 COARSE, 10 SCALE (fp32 bits),
 // 11 RT (32-row tile rows per shard), 12 PC (column tiles per chunk of p),
-// 13 NCORES (the cores that take units, the first NCORES in row-major order), then the pool compute's.
+// 13 NCORES (the cores that take units, the first NCORES in row-major order), 14 DIAGONAL (each Q block also keeps its
+// own block; the writer's), 15 RESIDENT (the unit's score tiles stay in cb_s), then the pool compute's.
 
 #include <cstdint>
 
@@ -63,6 +67,7 @@ constexpr uint32_t EYE = 0, SENT = 1, ONES = 2, ROW_SEL = 3, N_CONST = ROW_SEL +
 constexpr uint32_t QUAD = 4;
 constexpr int SORT_END_PHASE = 5;
 constexpr int RUN = 32, LOG_RUN = 5;
+constexpr uint32_t SCORE_BATCH = 8;
 
 ALWI void mm_begin(uint32_t in0, uint32_t in1, uint32_t transpose) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
@@ -121,14 +126,15 @@ void kernel_main() {
     constexpr uint32_t RT = get_compile_time_arg_val(11);
     constexpr uint32_t PC = get_compile_time_arg_val(12);
     constexpr uint32_t NCORES = get_compile_time_arg_val(13);
+    constexpr bool RESIDENT = get_compile_time_arg_val(15) == 1;
     constexpr uint32_t NB = (RT + 1) / 2;
-    static_assert(NBGT % 8 == 0 && MC % QUAD == 0 && NBGT % MC == 0, "column tiles go in batches of 8 and 4");
+    static_assert(NBGT % SCORE_BATCH == 0 && MC == SCORE_BATCH, "column tiles go in batches of 8 and 4");
     static_assert(DT < 8, "the coarse output and its row sum share DST");
     static_assert(PC % QUAD == 0 && NBGT % PC == 0, "p is produced in quads and in whole chunks");
     static_assert(NBPT > 0);
 
     compute_kernel_hw_startup(cb_q, cb_k, cb_s);
-    block_pool::pool<14>();
+    block_pool::pool<16>();
 
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     const uint32_t unit_start = ci * UNITS / NCORES;
@@ -142,31 +148,40 @@ void kernel_main() {
         cpart(cb_part);
     cconst.wait_front(N_CONST);
 
-    for (uint32_t u = unit_start; u < unit_start + unit_count; ++u) {
-        // ---- scores
-        cq.wait_front(DT);
-        cs.reserve_back(NBGT);
-        pack_reconfig_data_format(cb_s);
-        for (uint32_t c0 = 0; c0 < NBGT; c0 += 8) {
+    // The score tiles of columns [c0, c0 + n) in cb_s, from the n K columns the reader sends next: computed by the
+    // top-k pass (`first`) and kept with RESIDENT, else computed by every pass. Returns the column at cb_s index 0.
+    auto scores = [&](uint32_t c0, uint32_t n, bool first) -> uint32_t {
+        if (!RESIDENT || first) {
+            cs.reserve_back(n);
             tile_regs_acquire();
             mm_begin(cb_q, cb_k, 1);
-            for (uint32_t cc = 0; cc < 8; ++cc) {
+            for (uint32_t cc = 0; cc < n; ++cc) {
                 ck.wait_front(DT);
-                for (uint32_t n = 0; n < DT; ++n) {
-                    matmul_tiles(cb_q, cb_k, n, n, cc);
+                for (uint32_t d = 0; d < DT; ++d) {
+                    matmul_tiles(cb_q, cb_k, d, d, cc);
                 }
                 ck.pop_front(DT);
             }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t cc = 0; cc < 8; ++cc) {
-                pack_tile<true>(cc, cb_s, c0 + cc);
+            for (uint32_t cc = 0; cc < n; ++cc) {
+                pack_tile<true>(cc, cb_s, cc);
             }
             tile_regs_release();
+            cs.push_back(n);
         }
-        cs.push_back(NBGT);
-        cs.wait_front(NBGT);
-        cq.pop_front(DT);
+        cs.wait_front(RESIDENT ? c0 + n : n);
+        return RESIDENT ? 0 : c0;
+    };
+    auto scores_done = [&](uint32_t n) {
+        if constexpr (!RESIDENT) {
+            cs.pop_front(n);
+        }
+    };
+
+    for (uint32_t u = unit_start; u < unit_start + unit_count; ++u) {
+        cq.wait_front(DT);
+        pack_reconfig_data_format(cb_s);
 
         // ---- running top-k over the candidate columns
         for (uint32_t p = 0; p < KT; ++p) {
@@ -178,11 +193,15 @@ void kernel_main() {
             pack_one(0, cb_acc);
             tile_regs_release();
         }
+        uint32_t t0 = 0;
         for (uint32_t c = 0; c < NBGT; ++c) {
+            if (c % SCORE_BATCH == 0) {
+                t0 = scores(c, SCORE_BATCH, true);
+            }
             tile_regs_acquire();
             reconfig_data_format_srca(cb_s);
             transpose_init(cb_s);
-            transpose_tile(cb_s, c, 1);
+            transpose_tile(cb_s, c - t0, 1);
             ccand.wait_front(1);
             copy_begin(cb_cand_t);
             copy_tile(cb_cand_t, 0, 4);
@@ -220,6 +239,9 @@ void kernel_main() {
                 }
                 tile_regs_release();
             }
+            if (c % SCORE_BATCH == SCORE_BATCH - 1) {
+                scores_done(SCORE_BATCH);
+            }
         }
 
         // ---- k-th value per Q block (row-broadcast by the writer), plus the per-row bias
@@ -252,16 +274,17 @@ void kernel_main() {
 
         // ---- block mask rows
         cthr.wait_front(1);
-        pack_reconfig_data_format(cb_mask);
-        pack_untilize_dest_init<QUAD, MC>(cb_mask);
         for (uint32_t chunk = 0; chunk < NBGT / MC; ++chunk) {
+            const uint32_t s0 = scores(chunk * MC, MC, false);
+            pack_reconfig_data_format(cb_mask);
+            pack_untilize_dest_init<QUAD, MC>(cb_mask);
             cmask.reserve_back(1);
             for (uint32_t b = 0; b < MC / QUAD; ++b) {
                 const uint32_t c0 = chunk * MC + b * QUAD;
                 tile_regs_acquire();
                 copy_begin(cb_s);
                 for (uint32_t i = 0; i < QUAD; ++i) {
-                    copy_tile(cb_s, c0 + i, i);
+                    copy_tile(cb_s, c0 + i - s0, i);
                 }
                 copy_begin(cb_thr);
                 copy_tile(cb_thr, 0, 5);
@@ -289,33 +312,46 @@ void kernel_main() {
                 tile_regs_release();
             }
             cmask.push_back(1);
+            pack_untilize_uninit(cb_mask);
+            pack_reconfig_data_format(cb_s);
+            scores_done(MC);
         }
-        pack_untilize_uninit(cb_mask);
         cthr.pop_front(1);
-        pack_reconfig_data_format(cb_s);
 
         if constexpr (COARSE) {
-            // ---- row max over the real columns: elementwise max of S + pad over the column tiles ...
-            tile_regs_acquire();
-            for (uint32_t c = 0; c < NBGT; ++c) {
-                const uint32_t dst = c == 0 ? 0 : 1;
-                copy_begin(cb_s);
-                copy_tile(cb_s, c, dst);
-                cpad.wait_front(1);
-                copy_begin(cb_pad);
-                copy_tile(cb_pad, 0, 2);
-                cpad.pop_front(1);
-                add_binary_tile_init();
-                add_binary_tile(dst, 2, dst);
-                if (c > 0) {
-                    binary_max_tile_init();
-                    binary_max_tile(0, 1, 0);
+            // ---- row max over the real columns: elementwise max of S + pad over the column tiles (carried in
+            // cb_part between batches of streamed scores) ...
+            constexpr uint32_t MAX_BATCH = RESIDENT ? NBGT : SCORE_BATCH;
+            for (uint32_t c0 = 0; c0 < NBGT; c0 += MAX_BATCH) {
+                const uint32_t s0 = scores(c0, MAX_BATCH, false);
+                tile_regs_acquire();
+                if (c0 > 0) {
+                    cpart.wait_front(1);
+                    copy_begin(cb_part);
+                    copy_tile(cb_part, 0, 0);
+                    cpart.pop_front(1);
                 }
+                for (uint32_t c = c0; c < c0 + MAX_BATCH; ++c) {
+                    const uint32_t dst = c == 0 ? 0 : 1;
+                    copy_begin(cb_s);
+                    copy_tile(cb_s, c - s0, dst);
+                    cpad.wait_front(1);
+                    copy_begin(cb_pad);
+                    copy_tile(cb_pad, 0, 2);
+                    cpad.pop_front(1);
+                    add_binary_tile_init();
+                    add_binary_tile(dst, 2, dst);
+                    if (c > 0) {
+                        binary_max_tile_init();
+                        binary_max_tile(0, 1, 0);
+                    }
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_one(0, c0 + MAX_BATCH == NBGT ? cb_mx : cb_part);
+                tile_regs_release();
+                scores_done(MAX_BATCH);
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_one(0, cb_mx);
-            tile_regs_release();
 
             // ... then the max of each row of that tile: transposed, sorted against SENTINEL (row 0 = max) ...
             tile_regs_acquire();
@@ -358,10 +394,11 @@ void kernel_main() {
                 const bool last = c0 + PC == NBGT;
                 cp.reserve_back(PC);
                 for (uint32_t cc = 0; cc < PC; cc += QUAD) {
+                    const uint32_t s0 = scores(c0 + cc, QUAD, false);
                     tile_regs_acquire();
                     copy_begin(cb_s);
                     for (uint32_t i = 0; i < QUAD; ++i) {
-                        copy_tile(cb_s, c0 + cc + i, i);
+                        copy_tile(cb_s, c0 + cc + i - s0, i);
                     }
                     copy_begin(cb_mb);
                     copy_tile(cb_mb, 0, 5);
@@ -389,6 +426,7 @@ void kernel_main() {
                         pack_tile<true>(i, cb_p, cc + i);
                     }
                     tile_regs_release();
+                    scores_done(QUAD);
                 }
                 cp.push_back(PC);
                 cp.wait_front(PC);
@@ -479,8 +517,10 @@ void kernel_main() {
                 tile_regs_release();
             }
             ccot.pop_front(DT);
-            pack_reconfig_data_format(cb_s);
         }
-        cs.pop_front(NBGT);
+        if constexpr (RESIDENT) {
+            cs.pop_front(NBGT);
+        }
+        cq.pop_front(DT);
     }
 }
