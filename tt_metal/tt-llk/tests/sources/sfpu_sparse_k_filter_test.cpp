@@ -56,7 +56,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             if constexpr (!unpack_to_dest)
             {
-                _perf_unpack_loop_set_valid<true /* src A */, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT * TILE_NUM_FACES);
+                _perf_unpack_loop_set_valid<true /* src A */, true /* src B */>(LOOP_FACTOR * TILE_CNT * TILE_NUM_FACES);
             }
         }
         else

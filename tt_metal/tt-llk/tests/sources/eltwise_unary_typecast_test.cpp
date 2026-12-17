@@ -88,12 +88,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             // Math-isolate assumes unpack-to-Dest data is ready and issues no handshake.
-            // Otherwise set unavoidable valid bits for SrcA and, with fp32 Dest, SrcB.
+            // Otherwise set the SrcA and zeroed SrcB valid bits unpack_A posts per face.
             // The unpack LLK sends only a 32-bit input to Dest; any other (e.g. UInt8) still goes through SrcA.
             constexpr std::uint32_t in_format = ckernel::to_underlying(TYPECAST_IN_FORMAT);
             if constexpr (!(unpack_to_dest && ckernel::unpacker::is_32bit_input(in_format, in_format)))
             {
-                _perf_unpack_stream_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR /*iterations*/);
+                _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR /*iterations*/);
             }
         }
         else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)

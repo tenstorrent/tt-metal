@@ -110,11 +110,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // Stand in for the dvalids unpack posts: Blackhole tilize posts SrcB per tile,
-            // unpack_A posts SrcB only with FP32 dest. Unpack-to-dest posts none.
+            // Stand in for the dvalids unpack posts: unpack_A and tilize post a zeroed SrcB
+            // with every SrcA handshake, which the A2D datacopy waits for. Unpack-to-dest posts none.
             if constexpr (!unpack_to_dest)
             {
-                _perf_unpack_stream_set_valid<true /* set_a */, tilize_en || is_fp32_dest_acc_en /* set_b */, PERF_RUN_TYPE>(src_handshake_iters);
+                _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(src_handshake_iters);
             }
         }
         else

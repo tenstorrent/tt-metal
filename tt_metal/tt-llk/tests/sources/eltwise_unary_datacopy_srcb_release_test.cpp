@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Capture the A2D datacopy math MOPs that move with MOVA2D. MOVA2D waits only on SrcA, so each face
-// must wait for the unpacker's dummy SrcB SET_DVALID before SETRWC CLR_AB hands both banks back.
+// Capture the end ops of the A2D datacopy math MOPs that move with MOVA2D (the MOP is programmed, not run).
+// MOVA2D waits only on SrcA, so each face must wait for the unpacker's dummy SrcB SET_DVALID before
+// SETRWC CLR_AB hands both banks back.
 
 #include <cstdint>
 
@@ -146,9 +147,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         p_mova2d::MOV_8_ROWS, 16 /*total_rows*/, ckernel::DEFAULT_TENSOR_SHAPE, to_underlying(DataFormat::UInt16));
     result[2] = recorded_mop_cfg[3];
     result[3] = recorded_mop_cfg[4];
-
-    result[4] = TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
-    result[5] = TT_OP_SETRWC(p_setrwc::CLR_AB, 0 /*rwc_cr*/, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB);
+    // The expected encodings are built on the Python side from the ISA field layout, not from these macros.
 }
 
 #endif

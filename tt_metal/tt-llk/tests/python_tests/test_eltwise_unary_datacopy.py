@@ -354,13 +354,49 @@ def _run_unary_datacopy_test(
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 
+# Expected A2D end ops, written out from the ISA field layout rather than taken from the LLK macros and
+# p_stall/p_setrwc constants, so a wrong stall or wait bit in the production code cannot also hide here.
+# STALLWAIT: opcode 0xa2 in [31:24], stall_res in [23:15], wait_res in [14:0].
+# SETRWC: opcode 0x37 in [31:24], clear_ab_vld in [23:22], rwc_cr/d/b/a in [21:6], BitMask in [5:0].
+_STALLWAIT_OPCODE = 0xA2
+_SETRWC_OPCODE = 0x37
+_STALL_RES_MATH = 1 << 6  # stall the math (FPU) instruction stream
+# wait_res bits for "math pipe idle" and "SrcB valid"; the condition bit order differs between the chips.
+_WAIT_RES_MATH_SRCB_VLD = {
+    ChipArchitecture.WORMHOLE: (1 << 7) | (1 << 11),
+    ChipArchitecture.BLACKHOLE: (1 << 4) | (1 << 8),
+}
+_SETRWC_CLR_AB = 0b11  # clear_ab_vld: release both SrcA and SrcB
+_SETRWC_SET_AB = 0b11  # BitMask: reset the SrcA and SrcB counters
+
+
+def _decode_stallwait(word):
+    return {
+        "opcode": word >> 24,
+        "stall_res": (word >> 15) & 0x1FF,
+        "wait_res": word & 0x7FFF,
+    }
+
+
+def _decode_setrwc(word):
+    return {
+        "opcode": word >> 24,
+        "clear_ab_vld": (word >> 22) & 0x3,
+        "rwc": (word >> 6) & 0xFFFF,
+        "bitmask": word & 0x3F,
+    }
+
+
 @pytest.mark.skipif(
     get_chip_architecture()
     not in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE),
     reason="The SrcB wait is in the Wormhole and Blackhole A2D math MOPs.",
 )
 def test_a2d_srcb_release_order():
-    """A2D MOVA2D MOPs must wait for SrcB valid before SETRWC CLR_AB releases both banks."""
+    """A2D MOVA2D MOPs must wait for SrcB valid before SETRWC CLR_AB releases both banks.
+
+    This checks the end ops the real MOP builders program; it does not run the MOP.
+    """
     formats = input_output_formats([DataFormat.Int32])[0]
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -385,15 +421,27 @@ def test_a2d_srcb_release_order():
     )
 
     words = [int(word) & 0xFFFFFFFF for word in configuration.run().result]
+    expected_wait = {
+        "opcode": _STALLWAIT_OPCODE,
+        "stall_res": _STALL_RES_MATH,
+        "wait_res": _WAIT_RES_MATH_SRCB_VLD[get_chip_architecture()],
+    }
+    expected_release = {
+        "opcode": _SETRWC_OPCODE,
+        "clear_ab_vld": _SETRWC_CLR_AB,
+        "rwc": 0,
+        "bitmask": _SETRWC_SET_AB,
+    }
     paths = ("MOVA2D DEST_NORM", "MOVA2D DEST_32B_LOW")
-    num_ops = 2
-    expected = words[2 * num_ops : 3 * num_ops]
-    assert expected[0] != expected[1], "invalid expected-op readback"
     for index, path in enumerate(paths):
-        actual = words[index * num_ops : (index + 1) * num_ops]
-        assert actual == expected, (
-            f"{path} end ops are {[hex(op) for op in actual]}; expected STALLWAIT on SrcB valid, "
-            f"then SETRWC CLR_AB: {[hex(op) for op in expected]}"
+        end_op0, end_op1 = words[2 * index : 2 * index + 2]
+        assert _decode_stallwait(end_op0) == expected_wait, (
+            f"{path} end op 0 is {hex(end_op0)} = {_decode_stallwait(end_op0)}; "
+            f"expected STALLWAIT(STALL_MATH, MATH | SRCB_VLD) = {expected_wait}"
+        )
+        assert _decode_setrwc(end_op1) == expected_release, (
+            f"{path} end op 1 is {hex(end_op1)} = {_decode_setrwc(end_op1)}; "
+            f"expected SETRWC(CLR_AB, 0, 0, 0, 0, SET_AB) = {expected_release}"
         )
 
 
