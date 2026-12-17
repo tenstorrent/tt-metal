@@ -139,6 +139,44 @@ uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
                                                               : layout.dims_per_core_group_2;
 }
 
+// For 2D padding, each H fabric core receives the corner sticks of all its outer
+// dims into an L1 buffer. A shape-free program serves every number of outer
+// dims, so its buffer gets a fixed size instead, this many bytes, and a call
+// whose dims don't fit fails.
+constexpr uint32_t k_shape_free_recv_buffer_bytes = 128 * 1024;
+
+// Returns how many outer dims the receive buffer of an H fabric core holds.
+uint32_t recv_buffer_outer_dims(
+    const NeighborPadAsyncParams& operation_attributes,
+    const NeighborPadLayout& layout,
+    const Tensor& input_tensor,
+    bool shape_free) {
+    const uint32_t max_padding = std::max(operation_attributes.padding_left, operation_attributes.padding_right);
+    const uint32_t corner_sticks_per_row =
+        std::min(operation_attributes.pad2_left + operation_attributes.pad2_right, layout.num_sticks_per_halo_dim);
+    const uint32_t bytes_per_dim = max_padding * corner_sticks_per_row *
+                                   static_cast<uint32_t>(input_tensor.mesh_buffer().aligned_page_size());
+    if (!shape_free || bytes_per_dim == 0) {
+        return layout.dims_per_core_group_1;
+    }
+    return k_shape_free_recv_buffer_bytes / bytes_per_dim;
+}
+
+// Checks that this call's outer dims fit the receive buffer of a shape-free program.
+void check_recv_buffer_fits(
+    const NeighborPadAsyncParams& operation_attributes, const NeighborPadLayout& layout, const Tensor& input_tensor) {
+    if (!operation_attributes.pad_dim2.has_value()) {
+        return;
+    }
+    const uint32_t capacity = recv_buffer_outer_dims(operation_attributes, layout, input_tensor, /*shape_free=*/true);
+    TT_FATAL(
+        layout.dims_per_core_group_1 <= capacity,
+        "neighbor_pad_async with runtime_shape: an H fabric core gets {} outer dims (the dims before the padded "
+        "one), but its receive buffer holds {}. Use more links or fewer frames, or turn off runtime_shape.",
+        layout.dims_per_core_group_1,
+        capacity);
+}
+
 // Returns the range of T batches that the W fabric link handles. The T batches
 // are the outer dims plus the T front padding, split evenly over the links.
 std::pair<uint32_t, uint32_t> w_link_t_range(
@@ -157,16 +195,33 @@ struct NeighborPadShapeRuntimeArgs {
     uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the padded dim, input
     uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by the W padding for 2D)
     uint32_t t_front_pad_stick_offset = 0;        // output sticks before the first input T batch
+    uint32_t logical_h = 0;                       // image rows; rows past it are masked to zero (0: no masking)
     uint32_t mask_device_h_offset = 0;            // global index of this device's first row, for logical_h masking
+    uint32_t logical_w = 0;                       // image columns; columns past it are masked to zero (0: no masking)
+    uint32_t mask_device_w_offset = 0;            // global index of this device's first column, for logical_w masking
     uint32_t local_copy_units = 0;                // rows the local-copy cores split
 };
+
+// Returns the index of the device at mesh_coordinate along the secondary pad
+// dim's mesh axis, or 0 for 1D padding.
+uint32_t pad2_device_index(
+    const NeighborPadAsyncParams& operation_attributes,
+    const Tensor& input_tensor,
+    const ttnn::MeshCoordinate& mesh_coordinate) {
+    if (!operation_attributes.pad2_cluster_axis.has_value()) {
+        return 0;
+    }
+    return ::ttnn::ccl::get_linearized_index_from_physical_coord(
+        input_tensor, mesh_coordinate, operation_attributes.pad2_cluster_axis);
+}
 
 NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
     const NeighborPadAsyncParams& operation_attributes,
     const NeighborPadLayout& layout,
     const Tensor& input_tensor,
     const Tensor& output_tensor,
-    uint32_t device_index) {
+    uint32_t device_index,
+    uint32_t w_device_index) {
     NeighborPadShapeRuntimeArgs values;
     values.input_halo_dim_size = input_tensor.padded_shape()[operation_attributes.dim];
     values.output_halo_dim_size = output_tensor.padded_shape()[operation_attributes.dim];
@@ -177,8 +232,12 @@ NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
                                               : 0);
     values.t_front_pad_stick_offset =
         operation_attributes.t_front_pad * values.output_halo_dim_size * values.output_num_sticks_per_halo_dim;
+    values.logical_h = operation_attributes.logical_h;
     values.mask_device_h_offset =
         (operation_attributes.logical_h > 0) ? (device_index * values.input_halo_dim_size) : 0u;
+    values.logical_w = operation_attributes.logical_w;
+    values.mask_device_w_offset =
+        (operation_attributes.logical_w > 0) ? (w_device_index * values.num_sticks_per_halo_dim) : 0u;
     values.local_copy_units = (operation_attributes.dim > 0) ? (layout.outer_dim_size * values.input_halo_dim_size)
                                                              : values.input_halo_dim_size;
     return values;
@@ -190,13 +249,17 @@ NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
 namespace h_reader_arg {
 constexpr uint32_t outer_dim_offset_start_id = 0;
 constexpr uint32_t input_halo_dim_size = 2;
+constexpr uint32_t outer_dim_size = 3;
 constexpr uint32_t num_sticks_to_read = 5;
 constexpr uint32_t num_sticks_per_halo_dim = 6;
+constexpr uint32_t logical_w = 11;
+constexpr uint32_t device_w_offset = 12;
 }  // namespace h_reader_arg
 namespace h_writer_arg {
 constexpr uint32_t outer_dim_offset_start_id = 0;
 constexpr uint32_t input_halo_dim_size = 2;
 constexpr uint32_t output_halo_dim_size = 3;
+constexpr uint32_t outer_dim_size = 4;
 constexpr uint32_t num_sticks_to_read = 7;
 constexpr uint32_t num_sticks_per_halo_dim = 8;
 }  // namespace h_writer_arg
@@ -210,14 +273,22 @@ constexpr uint32_t input_halo_dim_size = 3;
 constexpr uint32_t output_halo_dim_size = 4;
 constexpr uint32_t num_sticks_to_read = 6;
 constexpr uint32_t num_sticks_per_halo_dim = 7;
+constexpr uint32_t logical_h = 8;
 constexpr uint32_t device_h_offset = 9;
 constexpr uint32_t t_front_pad_stick_offset = 10;
+constexpr uint32_t logical_w = 11;
+constexpr uint32_t device_w_offset = 12;
 }  // namespace local_writer_crta
 namespace w_reader_arg {
+constexpr uint32_t t_count = 0;
+constexpr uint32_t t_start = 1;
 constexpr uint32_t output_row_width = 4;
 constexpr uint32_t num_interior_sticks = 6;
 constexpr uint32_t h_in = 11;
+constexpr uint32_t logical_h = 14;
 constexpr uint32_t device_h_offset = 15;
+constexpr uint32_t logical_w = 16;
+constexpr uint32_t device_w_offset = 17;
 }  // namespace w_reader_arg
 // The W writer's fabric args sit between its leading and its trailing shape
 // values, so the trailing ones count from the end.
@@ -225,6 +296,8 @@ namespace w_writer_arg {
 constexpr uint32_t input_halo_dim_size = 2;
 constexpr uint32_t output_halo_dim_size = 3;  // W'
 constexpr uint32_t outer_dim_size = 4;
+constexpr uint32_t w2_t_start_from_end = 6;
+constexpr uint32_t w2_t_count_from_end = 5;
 constexpr uint32_t w2_h_in_from_end = 3;
 constexpr uint32_t w2_h_out_from_end = 1;
 }  // namespace w_writer_arg
@@ -232,23 +305,27 @@ constexpr uint32_t w2_h_out_from_end = 1;
 // These functions write the shape values to their positions in each kernel's
 // runtime args. The args containers are std::vector<uint32_t> in the builder
 // and RuntimeArgsData on a cache hit. first_dim is the first outer dim of the
-// H fabric core's link.
+// H fabric core's link and dims the number of outer dims it handles.
 template <typename Args>
-void set_h_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t first_dim) {
+void set_h_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t first_dim, uint32_t dims) {
     namespace a = h_reader_arg;
     args[a::outer_dim_offset_start_id] = first_dim * v.num_sticks_per_halo_dim * v.input_halo_dim_size;
     args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::outer_dim_size] = dims;
     args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
     args[a::num_sticks_per_halo_dim] = v.num_sticks_per_halo_dim;
+    args[a::logical_w] = v.logical_w;
+    args[a::device_w_offset] = v.mask_device_w_offset;
 }
 
 template <typename Args>
-void set_h_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t first_dim) {
+void set_h_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t first_dim, uint32_t dims) {
     namespace a = h_writer_arg;
     args[a::outer_dim_offset_start_id] =
         (first_dim * v.output_num_sticks_per_halo_dim * v.output_halo_dim_size) + v.t_front_pad_stick_offset;
     args[a::input_halo_dim_size] = v.input_halo_dim_size;
     args[a::output_halo_dim_size] = v.output_halo_dim_size;
+    args[a::outer_dim_size] = dims;
     args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
     args[a::num_sticks_per_halo_dim] = v.output_num_sticks_per_halo_dim;
 }
@@ -268,8 +345,11 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeRuntimeArgs& 
     args[a::output_halo_dim_size] = v.output_halo_dim_size;
     args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
     args[a::num_sticks_per_halo_dim] = v.output_num_sticks_per_halo_dim;
+    args[a::logical_h] = v.logical_h;
     args[a::device_h_offset] = v.mask_device_h_offset;
     args[a::t_front_pad_stick_offset] = v.t_front_pad_stick_offset;
+    args[a::logical_w] = v.logical_w;
+    args[a::device_w_offset] = v.mask_device_w_offset;
 }
 
 // Returns the local-copy args {unit_offset, units, fill_offset, fill_count} of
@@ -284,20 +364,27 @@ std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, ui
 }
 
 template <typename Args>
-void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v) {
+void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_start, uint32_t w_t_count) {
     namespace a = w_reader_arg;
+    args[a::t_count] = w_t_count;
+    args[a::t_start] = w_t_start;
     args[a::output_row_width] = v.output_num_sticks_per_halo_dim;
     args[a::num_interior_sticks] = v.num_sticks_per_halo_dim;
     args[a::h_in] = v.input_halo_dim_size;
+    args[a::logical_h] = v.logical_h;
     args[a::device_h_offset] = v.mask_device_h_offset;
+    args[a::logical_w] = v.logical_w;
+    args[a::device_w_offset] = v.mask_device_w_offset;
 }
 
 template <typename Args>
-void set_w_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_count) {
+void set_w_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_start, uint32_t w_t_count) {
     namespace a = w_writer_arg;
     args[a::input_halo_dim_size] = v.input_halo_dim_size;
     args[a::output_halo_dim_size] = v.output_num_sticks_per_halo_dim;
     args[a::outer_dim_size] = w_t_count * v.output_halo_dim_size;
+    args[args.size() - a::w2_t_start_from_end] = w_t_start;
+    args[args.size() - a::w2_t_count_from_end] = w_t_count;
     args[args.size() - a::w2_h_in_from_end] = v.input_halo_dim_size;
     args[args.size() - a::w2_h_out_from_end] = v.output_halo_dim_size;
 }
@@ -372,16 +459,27 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
         const uint32_t device_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(
             input_tensor, *coord, operation_attributes.cluster_axis);
         const NeighborPadShapeRuntimeArgs values = neighbor_pad_shape_runtime_args(
-            operation_attributes, cores, input_tensor, tensor_return_value, device_index);
+            operation_attributes,
+            cores,
+            input_tensor,
+            tensor_return_value,
+            device_index,
+            pad2_device_index(operation_attributes, input_tensor, *coord));
 
+        // The outer dims are split over the same links for every size (the hash
+        // keeps how many get work), and the receive buffer fits each link's share.
+        check_recv_buffer_fits(operation_attributes, cores, input_tensor);
         uint32_t link_first_dim = 0;
         for (uint32_t link = 0; link < cores.num_h_links; link++) {
+            const uint32_t dims = h_core_dims(cores, (link * 2) + 1);
             for (uint32_t direction = 0; direction < 2; direction++) {
                 const CoreCoord core = {(link * 2) + direction, 0};
-                set_h_reader_shape_args(GetRuntimeArgs(program, k_h_reader_kernel_id, core), values, link_first_dim);
-                set_h_writer_shape_args(GetRuntimeArgs(program, k_h_writer_kernel_id, core), values, link_first_dim);
+                set_h_reader_shape_args(
+                    GetRuntimeArgs(program, k_h_reader_kernel_id, core), values, link_first_dim, dims);
+                set_h_writer_shape_args(
+                    GetRuntimeArgs(program, k_h_writer_kernel_id, core), values, link_first_dim, dims);
             }
-            link_first_dim += h_core_dims(cores, (link * 2) + 1);
+            link_first_dim += dims;
         }
 
         uint32_t kernel_id = k_h_writer_kernel_id + 1;
@@ -411,11 +509,12 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
             const uint32_t reader_id = kernel_id++;
             const uint32_t writer_id = kernel_id++;
             for (uint32_t w_link = 0; w_link < cores.num_w_links; w_link++) {
-                const uint32_t w_t_count = w_link_t_range(operation_attributes, cores, w_link).second;
+                const auto [w_t_start, w_t_count] = w_link_t_range(operation_attributes, cores, w_link);
                 for (uint32_t w_direction = 0; w_direction < 2; w_direction++) {
                     const CoreCoord core = {cores.num_h_fabric_cores + (w_link * 2) + w_direction, 0};
-                    set_w_reader_shape_args(GetRuntimeArgs(program, reader_id, core), values);
-                    set_w_writer_shape_args(GetRuntimeArgs(program, writer_id, core), values, w_t_count);
+                    set_w_reader_shape_args(GetRuntimeArgs(program, reader_id, core), values, w_t_start, w_t_count);
+                    set_w_writer_shape_args(
+                        GetRuntimeArgs(program, writer_id, core), values, w_t_start, w_t_count);
                 }
             }
         }
@@ -525,7 +624,12 @@ ProgramDescriptor build_program_descriptor_at(
     const uint32_t page_size = static_cast<uint32_t>(input_tensor.mesh_buffer().aligned_page_size());
     const NeighborPadLayout layout = neighbor_pad_layout(operation_attributes, tensor_args.input_tensor);
     const NeighborPadShapeRuntimeArgs shape_values = neighbor_pad_shape_runtime_args(
-        operation_attributes, layout, tensor_args.input_tensor, tensor_return_value, device_index);
+        operation_attributes,
+        layout,
+        tensor_args.input_tensor,
+        tensor_return_value,
+        device_index,
+        pad2_device_index(operation_attributes, tensor_args.input_tensor, mesh_coordinate));
     const uint32_t num_sticks_per_halo_dim = shape_values.num_sticks_per_halo_dim;
     const uint32_t input_halo_dim_size = shape_values.input_halo_dim_size;
     const uint32_t output_halo_dim_size = shape_values.output_halo_dim_size;
@@ -622,7 +726,6 @@ ProgramDescriptor build_program_descriptor_at(
         MAX_PAD2_NUM_LINKS,
         MAX_PAD2_NUM_LINKS * 2);
     const CoreRangeSet& worker_core_ranges = layout.worker_core_ranges;
-    const uint32_t dims_per_core_group_1 = layout.dims_per_core_group_1;
 
     // L1 Scratch CB Creation
     uint32_t l1_scratch_cb_page_size_bytes = page_size;
@@ -653,8 +756,13 @@ ProgramDescriptor build_program_descriptor_at(
     uint32_t corner_sticks_per_row =
         is_2d ? std::min(operation_attributes.pad2_left + operation_attributes.pad2_right, num_sticks_per_halo_dim) : 0;
     if (is_2d) {
+        const bool shape_free = neighbor_pad_async_is_shape_free(operation_attributes, tensor_args);
+        if (shape_free) {
+            check_recv_buffer_fits(operation_attributes, layout, tensor_args.input_tensor);
+        }
         uint32_t max_padding = std::max(operation_attributes.padding_left, operation_attributes.padding_right);
-        uint32_t max_outer_dims_per_core = dims_per_core_group_1;
+        uint32_t max_outer_dims_per_core =
+            recv_buffer_outer_dims(operation_attributes, layout, tensor_args.input_tensor, shape_free);
         uint32_t recv_total_sticks = max_outer_dims_per_core * max_padding * corner_sticks_per_row;
         uint32_t recv_buf_size = recv_total_sticks * page_size;
         if (recv_buf_size > 0) {
@@ -828,8 +936,10 @@ ProgramDescriptor build_program_descriptor_at(
             reader_rt_args.push_back(direction ? is_last_device : is_first_device);  // is_first_chip
             reader_rt_args.push_back(direction ? is_first_device : is_last_device);  // is_last_chip
             reader_rt_args.push_back(direction);                                     // direction
+            reader_rt_args.push_back(shape_values.logical_w);                        // logical_w (0 = no masking)
+            reader_rt_args.push_back(shape_values.mask_device_w_offset);             // device_w_offset
             if (operation_attributes.dim > 0) {
-                set_h_reader_shape_args(reader_rt_args, shape_values, link_first_dim);
+                set_h_reader_shape_args(reader_rt_args, shape_values, link_first_dim, link_dims_to_read);
             }
             emplace_u32_runtime_args(h_reader_kernel, core, reader_rt_args);
 
@@ -905,7 +1015,7 @@ ProgramDescriptor build_program_descriptor_at(
                 writer_rt_args.push_back(false);
             }
             if (operation_attributes.dim > 0) {
-                set_h_writer_shape_args(writer_rt_args, shape_values, link_first_dim);
+                set_h_writer_shape_args(writer_rt_args, shape_values, link_first_dim, link_dims_to_read);
             }
             emplace_u32_runtime_args(h_writer_kernel, core, writer_rt_args);
         }
@@ -982,6 +1092,8 @@ ProgramDescriptor build_program_descriptor_at(
                 local_writer_crta.push_back(operation_attributes.logical_h);     // CRTA[8]
                 local_writer_crta.push_back(mask_device_h_offset);               // CRTA[9]
                 local_writer_crta.push_back(t_front_pad_stick_offset);           // CRTA[10]
+                local_writer_crta.push_back(shape_values.logical_w);             // CRTA[11]
+                local_writer_crta.push_back(shape_values.mask_device_w_offset);  // CRTA[12]
                 local_writer_kernel.emplace_common_runtime_args(local_writer_crta);
             }
 
@@ -1142,8 +1254,10 @@ ProgramDescriptor build_program_descriptor_at(
                     operation_attributes.padding_right,                  // h_pad_bot
                     t_front_pad,                                         // t_front_pad
                     operation_attributes.logical_h,                      // logical_h (0 = no masking)
-                    w_reader_device_h_offset};                           // device_h_offset = device_index * h_in
-                set_w_reader_shape_args(w_reader_rt_args, shape_values);
+                    w_reader_device_h_offset,                            // device_h_offset = device_index * h_in
+                    shape_values.logical_w,                              // logical_w (0 = no masking)
+                    shape_values.mask_device_w_offset};                  // device_w_offset = w_device_index * W_in
+                set_w_reader_shape_args(w_reader_rt_args, shape_values, w_t_start, w_t_count);
                 emplace_u32_runtime_args(w_reader_kernel, w_core, w_reader_rt_args);
 
                 // W writer runtime args (addresses in CRTAs, not here)
@@ -1219,7 +1333,7 @@ ProgramDescriptor build_program_descriptor_at(
                 w_writer_rt_args.push_back(input_halo_dim_size);                 // w2_h_in
                 w_writer_rt_args.push_back(operation_attributes.padding_right);  // w2_h_pad_bot
                 w_writer_rt_args.push_back(output_halo_dim_size);                // w2_h_out
-                set_w_writer_shape_args(w_writer_rt_args, shape_values, w_t_count);
+                set_w_writer_shape_args(w_writer_rt_args, shape_values, w_t_start, w_t_count);
                 emplace_u32_runtime_args(w_writer_kernel, w_core, w_writer_rt_args);
             }
         }

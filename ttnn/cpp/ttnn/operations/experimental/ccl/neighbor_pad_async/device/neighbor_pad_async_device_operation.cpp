@@ -90,6 +90,18 @@ void NeighborPadAsyncDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(args.pad2_num_links > 0, "pad2_num_links must be > 0 when pad_dim2 is set");
     }
 
+    // The kernels index a row's sticks by the secondary dim, so it has to be the only dim
+    // between the primary one and the last.
+    if (args.logical_w > 0) {
+        TT_FATAL(
+            args.pad_dim2.has_value() && args.dim + 1 == *args.pad_dim2 && *args.pad_dim2 + 2 == input_rank,
+            "logical_w needs a secondary pad dim right after the primary one and before the last, got dim={}, "
+            "pad_dim2={} for a rank-{} tensor",
+            args.dim,
+            args.pad_dim2,
+            input_rank);
+    }
+
     // Validate preallocated output buffer if provided
     if (tensor_args.preallocated_output.has_value()) {
         const auto& output_tensor = tensor_args.preallocated_output.value();
@@ -159,13 +171,18 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<NeighborPadAsyncDeviceOperation>, args, tensor_args);
     }
-    // The sizes of the padded dims and of the dims between them only reach the
-    // kernels as runtime args. The dims before the padded one set the fabric
-    // cores' split, and the row width sets the page size, so those stay in.
-    // logical_h stays in through the attributes, though the kernels take it at
-    // run time too, so a caller that masks with a logical_h that follows the
-    // size gets a program per logical_h.
+    // The sizes of the padded dims, of the dims between them and of the dims
+    // before them only reach the kernels as runtime args, and the row width sets
+    // the page size, so only the row width stays in. The dims before the padded
+    // one decide how many fabric links get work, which sets the fabric cores, so
+    // the hash keeps their product only up to the link count.
+    // logical_h and logical_w are also runtime args, and the kernels decide at run
+    // time whether to mask, so the hash leaves them out. A caller whose logical_h or
+    // logical_w changes with the size, or is 0 at some sizes, then shares one program.
     const auto& input = tensor_args.input_tensor;
+    NeighborPadAsyncParams key_args = args;
+    key_args.logical_h = 0;
+    key_args.logical_w = 0;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;
     for (uint32_t d = 0; d < args.dim; d++) {
@@ -181,9 +198,12 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         }
         corner_sticks_per_row = std::min(args.pad2_left + args.pad2_right, num_sticks_per_halo_dim);
     }
+    // Every link gets work once outer_dim_size reaches the link count. The builder
+    // can only lower the link count from num_links, so capping at num_links keeps
+    // every value that changes the fabric cores.
     return tt::tt_metal::operation::hash_operation<NeighborPadAsyncDeviceOperation>(
-        args,
-        outer_dim_size,
+        key_args,
+        std::min(outer_dim_size, args.num_links),
         corner_sticks_per_row,
         tensor_args.preallocated_output.has_value(),
         ttnn::operations::common::hash_spec_row_width(input));
@@ -214,6 +234,7 @@ Tensor neighbor_pad_async(
     const std::optional<Tensor>& persistent_output_buffer,
     uint32_t logical_h,
     uint32_t t_front_pad,
+    uint32_t logical_w,
     bool runtime_shape) {
     using OperationType = ttnn::experimental::prim::NeighborPadAsyncDeviceOperation;
 
@@ -246,6 +267,7 @@ Tensor neighbor_pad_async(
         persistent_output_buffer.has_value(),
         logical_h,
         t_front_pad,
+        logical_w,
         runtime_shape);
 
     auto tensor_args =

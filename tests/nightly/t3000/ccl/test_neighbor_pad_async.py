@@ -578,7 +578,7 @@ def run_neighbor_pad_flag_matches_per_shape(
     # calls must add no cache entry after the first size. Where the op isn't
     # shape-free the flag changes nothing, and each size adds one entry. A
     # second flagged call per size, on new data, is a hit in either case, and
-    # must match too.
+    # must match too. logical_h is one value, or a list with one value per size.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -588,7 +588,7 @@ def run_neighbor_pad_flag_matches_per_shape(
     mesh_device.set_sub_device_stall_group(stall_group)
     mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
 
-    def run(x, runtime_shape):
+    def run(x, runtime_shape, logical_h):
         x_mesh = ttnn.from_torch(
             x,
             device=mesh_device,
@@ -620,19 +620,20 @@ def run_neighbor_pad_flag_matches_per_shape(
     torch.manual_seed(0)
     new_entries = []
     try:
-        for shape in sizes:
+        for i, shape in enumerate(sizes):
+            size_logical_h = logical_h[i] if isinstance(logical_h, list) else logical_h
             x = torch.rand(shape).bfloat16()
             before = mesh_device.num_program_cache_entries()
-            with_flag = run(x, True)
+            with_flag = run(x, True, size_logical_h)
             new_entries.append(mesh_device.num_program_cache_entries() - before)
-            without_flag = run(x, False)
+            without_flag = run(x, False, size_logical_h)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, device {device}"
             x = torch.rand(shape).bfloat16()
             before = mesh_device.num_program_cache_entries()
-            with_flag = run(x, True)
+            with_flag = run(x, True, size_logical_h)
             assert mesh_device.num_program_cache_entries() == before, f"{shape}: the second flagged call missed"
-            without_flag = run(x, False)
+            without_flag = run(x, False, size_logical_h)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, second call, device {device}"
     finally:
@@ -665,6 +666,86 @@ def test_neighbor_pad_async_runtime_shape_matches_per_shape_program(
     # dim.
     sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
     run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_neighbor_pad_async_runtime_shape_logical_h_follows_size(mesh_device, device_params):
+    # logical_h changes with the image size, and all sizes still share one
+    # program. The sizes are global, H split over 2 devices: 13 masks the last
+    # 3 rows of device 1, 0 masks nothing, and 4 masks from row 4 of device 0.
+    sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
+    run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, [2, 3], [1, 1], [0, 1], [1, 1], [13, 0, 4], 0)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+@pytest.mark.parametrize("runtime_shape", [True, False], ids=["runtime_shape", "per_shape"])
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_neighbor_pad_async_logical_w_matches_masked_input(mesh_device, runtime_shape, device_params):
+    # A 2D pad with logical_w must give what a pad without it gives for an input
+    # whose columns from logical_w on are zero. W is 32, split over 4 devices: 29
+    # masks the last 3 columns of device 3, 24 all of device 3, so device 2's
+    # right halo must be zero too, and 5 masks from column 5 of device 0. 13 rows
+    # of 16 also exercise logical_h together with it.
+    mesh_shape = tuple(mesh_device.shape)
+    grid = mesh_device.compute_with_storage_grid_size()
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    sub_device_manager = mesh_device.create_sub_device_manager([ttnn.SubDevice([crs])], 0)
+    mesh_device.load_sub_device_manager(sub_device_manager)
+    stall_group = [ttnn.SubDeviceId(0)]
+    mesh_device.set_sub_device_stall_group(stall_group)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+
+    def run(x, logical_h, logical_w):
+        x_mesh = ttnn.from_torch(
+            x,
+            device=mesh_device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=mem_config,
+            mesh_mapper=ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3)),
+        )
+        sems = [ttnn.create_global_semaphore(mesh_device, crs, 0) for _ in range(3)]
+        out = ttnn.experimental.neighbor_pad_async(
+            x_mesh,
+            [2, 3],
+            [1, 1],
+            [1, 1],
+            "zeros",
+            [0, 1],
+            sems[:2],
+            [sems[2]],
+            num_links=[1, 1],
+            memory_config=mem_config,
+            topology=ttnn.Topology.Linear,
+            logical_h=logical_h,
+            logical_w=logical_w,
+            runtime_shape=runtime_shape,
+        )
+        ttnn.synchronize_device(mesh_device, sub_device_ids=stall_group)
+        return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(out))]
+
+    torch.manual_seed(0)
+    new_entries = []
+    try:
+        for logical_h, logical_w in [(0, 29), (13, 24), (0, 5), (13, 0)]:
+            x = torch.rand([1, 2, 16, 32, 64]).bfloat16()
+            masked = x.clone()
+            masked[:, :, :, logical_w or 32 :, :] = 0
+            before = mesh_device.num_program_cache_entries()
+            with_mask = run(x, logical_h, logical_w)
+            new_entries.append(mesh_device.num_program_cache_entries() - before)
+            expected = run(masked, logical_h, 0)
+            for device, (a, b) in enumerate(zip(with_mask, expected)):
+                assert torch.equal(a, b), f"logical_h={logical_h}, logical_w={logical_w}, device {device}"
+    finally:
+        mesh_device.reset_sub_device_stall_group()
+        mesh_device.clear_loaded_sub_device_manager()
+    if runtime_shape:
+        # logical_w is a runtime arg there, so every value shares the first program.
+        assert all(n == 0 for n in new_entries[1:]), new_entries
 
 
 @pytest.mark.timeout(300)
