@@ -1,6 +1,7 @@
 # Task 2027: the serve line's move from 4f60c90b109a to 82482c13efa1
 
-State of 17:23 PST 12-16: the line is moved (17:22 PST) and the note to sulphur is filed (ba7c8b4a59364e65).
+State of 17:24 PST 12-16: done. The line is moved (17:22 PST) and sulphur's daemon read the note
+(ba7c8b4a59364e65; `ttp note --status`: delivered, rc 0).
 No code change, no device job, nothing changed on a serving box, no raw git push.
 
 ## What was done
@@ -26,8 +27,8 @@ No code change, no device job, nothing changed on a serving box, no raw git push
   5 commits; the old file's lines 2.. follow byte-identical (cmp against the backup); 74 lines, 16136 bytes
   (before: 67 lines, 14528 bytes). `tt-project/harness/bin/fasth3-serve-stale`: no output, rc 0.
 - Note to sulphur: `ttp note --reply aa05a3ce376f8621`, id ba7c8b4a59364e65 (note-sulphur.txt, note-sulphur.out),
-  3393 characters, on the urgent allowance. `ttp note --status ba7c8b4a59364e65`: filed-local at 17:22 PST.
+  3393 characters, on the urgent allowance. `ttp note --status ba7c8b4a59364e65`: filed-local at 17:22 PST, delivered at 17:23 PST.
 
 ## Next step
 
-None but the delivery check: `ttp note --status ba7c8b4a59364e65` exits 0 once sulphur's daemon read it.
+None.
