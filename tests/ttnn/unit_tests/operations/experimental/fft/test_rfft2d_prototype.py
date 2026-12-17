@@ -302,7 +302,9 @@ def test_rfft2d_perf_cryoem_batched(device, B, N1, N2):
 
     npts = B * N1 * N2
     print(f"\n── Batched cryo-EM perf  B={B}  {N1}x{N2}  ({n_iter} iters) ──")
-    print(f"  torch batched rfft2 (CPU, threaded)       {torch_batched_ms:9.2f} ms  ({torch_batched_ms/B:6.2f} ms/frame)")
+    print(
+        f"  torch batched rfft2 (CPU, threaded)       {torch_batched_ms:9.2f} ms  ({torch_batched_ms/B:6.2f} ms/frame)"
+    )
     print(f"  torch serial rfft2 (CPU, frame-by-frame)  {torch_serial_ms:9.2f} ms  ({torch_serial_ms/B:6.2f} ms/frame)")
     print(f"  ttnn rfft2d_proto (batched)               {ttnn_ms:9.2f} ms  ({ttnn_ms/B:6.2f} ms/frame)")
     print(
