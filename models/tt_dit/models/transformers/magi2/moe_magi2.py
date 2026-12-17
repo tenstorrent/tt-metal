@@ -213,7 +213,8 @@ class CoreMultiHeadMoE(Module):
         lay, hl, d, k = self.layout, self.local_heads, self.d, self.top_k
         ccl, sa = lay.ccl_manager, lay.sp_axis
         self.prepare()
-        x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
+        x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False,
+                                                         runtime_rows=True)[0]
         r = x_heads.shape[2]
         # x's all-gather split by heads: a third travel with the router scores, the rest with the routing index.
         x3 = ttnn.reshape(x_heads, [hl, r, d])

@@ -272,7 +272,7 @@ class RefinerAttention(Module):
         if self.num_modality > 1:  # the text blocks' rows again with each row's modality weight
             part = _text_part(qkv, seq)
             raw = ttnn.experimental.nlp_create_qkv_heads(part, num_heads=self.hq, num_kv_heads=self.hkv,
-                                                         transpose_k_heads=False)  # fmt: skip
+                                                         transpose_k_heads=False, runtime_rows=True)  # fmt: skip
             ttnn.deallocate(part)
             for norm, x, y in ((self.q_norm, raw[0], q), (self.k_norm, raw[1], k)):
                 xn = norm.exact(x, seq.text_masks)

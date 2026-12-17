@@ -214,7 +214,7 @@ class PreviewAttention(Module):
                 ttnn.deallocate(t)
         else:
             q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
-                                                                 transpose_k_heads=False)  # fmt: skip
+                                                                 transpose_k_heads=False, runtime_rows=True)  # fmt: skip
             ttnn.deallocate(qkv)
             q, k = rope.apply(self.q_norm.exact(q_h, m)), rope.apply(self.k_norm.exact(k_h, m))
             ttnn.deallocate(q_h)
@@ -227,7 +227,7 @@ class PreviewAttention(Module):
 
             outs = [self._ring(part(q, a, b), part(k, a, b), part(v, a, b), n) for a, b, n in segs]
             out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
-            gated = gate_mul_g(ttnn.experimental.nlp_concat_heads(out), g, head_tiles)
+            gated = gate_mul_g(ttnn.experimental.nlp_concat_heads(out, runtime_rows=True), g, head_tiles)
         return to_bf16(self.layout.linear_all_reduce(self.linear_proj, gated, m))
 
 
