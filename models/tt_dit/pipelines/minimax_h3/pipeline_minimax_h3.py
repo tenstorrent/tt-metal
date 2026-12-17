@@ -158,6 +158,7 @@ from .policy import (
     EROS_MAX_BETA7_FIX1,
     FIRST_LATENT_HOLD_ENV,
     LOWRES_SCALE_ENV,
+    LOWRES_SIZE_ENV,
     LOWRES_UPSCALE_ENV,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
@@ -4807,9 +4808,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[int, int, int] | str | None:
         """The low-res first stage this request's size and schedule of `total` forwards ask for, as (forwards,
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
-        (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
-        for this request, or none; 0 turns the stage off. A stage that is asked for and cannot run is the reason
-        instead, as `_no_lowres` takes it: a latent the scale does not put on the patch grid, one the learned upscaler
+        (default 1/2) of the height and width, or at the `MINIMAX_H3_LOWRES_SIZE` (`<width>x<height>` px) the request
+        names. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives steps and scale for this request, or
+        none; 0 turns the stage off. A stage that is asked for and cannot run is the reason instead, as `_no_lowres`
+        takes it: a latent the scale or the size does not put on the patch grid, one the learned upscaler
         cannot share out over the mesh, or no full-resolution forward left: the stage runs all `total` only when a
         refine pass (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine,
         never does.
@@ -4818,21 +4820,35 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if steps is None:
             request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
             steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
-            if LOWRES_SCALE_ENV in os.environ:
-                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+            size = None
+            for name in (LOWRES_SCALE_ENV, LOWRES_SIZE_ENV):
+                if name in os.environ:
+                    self._log(f"{name} is ignored: it applies only with {LOWRES_STEPS_ENV}")
         else:
             steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
+            size = os.environ.get(LOWRES_SIZE_ENV)
         if steps <= 0:
             return None
-        scale = Fraction(scale)
-        lowres_height, lowres_width = latent_height * scale, latent_width * scale
+        if size is None:
+            scale = Fraction(scale)
+            lowres_height, lowres_width = latent_height * scale, latent_width * scale
+            smaller, asked = 0 < scale < 1, f"{scale} of this size"
+        else:
+            try:
+                width, height = (int(px) for px in size.split("x"))
+            except ValueError:
+                raise ValueError(f"{LOWRES_SIZE_ENV} is <width>x<height> in px, got {size!r}") from None
+            ratio = self.vae_config.spatial_compression_ratio
+            lowres_height, lowres_width = Fraction(height, ratio), Fraction(width, ratio)
+            smaller = 0 < lowres_height < latent_height and 0 < lowres_width < latent_width
+            asked = f"a first pass of {size} px"
         patch_size = self.patch_size
         last = total if refine_steps(os.environ) and not self._warming else total - 1
         reason = None
         if steps > last:
             reason = f"its {steps} forwards leave none of the request's {total} for full size"
-        elif not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
-            reason = f"{scale} of this size is not a smaller one on the patch grid"
+        elif not smaller or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+            reason = f"{asked} is not a smaller one on the patch grid"
         elif os.environ.get(LOWRES_UPSCALE_ENV) == "learned":
             low, mesh = (int(lowres_height), int(lowres_width)), tuple(self.mesh_device.shape)
             try:

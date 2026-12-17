@@ -229,6 +229,11 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: prompt the same way (`prompt_references`); unset or `1` keeps them in.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
+#: `MINIMAX_H3_LOWRES_SIZE=<width>x<height>`: the low-res first stage's size in px, each axis on its own, in place of
+#: `MINIMAX_H3_LOWRES_SCALE` (`736x416` is the 10Eros-Max card's 0.3 MP first pass of a 1344x768 clip). Read per
+#: request, only with `MINIMAX_H3_LOWRES_STEPS`. Unset, the scale gives the size. No table here lists a job at a
+#: named size (`_lists`): such a request names what it wants of them (`MINIMAX_H3_LCM_DEVICE_STEP=1`).
+LOWRES_SIZE_ENV = "MINIMAX_H3_LOWRES_SIZE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
 #: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
@@ -288,8 +293,8 @@ def _lists(
 ) -> bool:
     """Whether `table`, in `PROMPT_TEXT_ONLY`'s form, lists `size` (width, height), the clip's length, the job's
     anchors, `recipe` and the sampler the request names for `weights`, and a two-pass request names
-    `PROMPT_TEXT_ONLY_FIRST_PASS`. `recipe` is the forwards the request asks for (low-res first pass, whole request,
-    refine pass), so a shape whose first pass cannot run follows its request."""
+    `PROMPT_TEXT_ONLY_FIRST_PASS`, at no size of its own (`LOWRES_SIZE_ENV`). `recipe` is the forwards the request asks
+    for (low-res first pass, whole request, refine pass), so a shape whose first pass cannot run follows its request."""
     job = (size, policy_anchors(keyframe_anchors), *recipe, env.get(SAMPLER_ENV, "euler"))
     if not any(
         (listed_size, *listed) == job
@@ -298,9 +303,14 @@ def _lists(
     ):
         return False
     # A two-pass request's first pass: the low-res stage read its scale already, 1/2 when the request names none.
-    return not recipe[0] or PROMPT_TEXT_ONLY_FIRST_PASS == (
-        Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
-        env.get(LOWRES_UPSCALE_ENV),
+    return (
+        not recipe[0]
+        or LOWRES_SIZE_ENV not in env
+        and PROMPT_TEXT_ONLY_FIRST_PASS
+        == (
+            Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
+            env.get(LOWRES_UPSCALE_ENV),
+        )
     )
 
 
