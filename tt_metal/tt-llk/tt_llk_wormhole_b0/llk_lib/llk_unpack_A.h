@@ -44,7 +44,7 @@ inline bool transpose_of_faces = false;
  * @return true if the operand's L1 base address goes to unpacker A (SEC0), false if it goes to unpacker B (SEC1).
  */
 template <BroadcastType BType, bool acc_to_dest, EltwiseBinaryReuseDestType binary_reuse_dest, bool unpack_to_dest>
-constexpr bool _llk_unpack_A_address_on_unpacker_A_(const bool transpose_of_faces = false)
+constexpr bool _llk_unpack_A_address_on_unpacker_A_(const bool transpose_of_faces)
 {
     return ((BType == BroadcastType::NONE) && (!acc_to_dest || transpose_of_faces)) || binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ||
            unpack_to_dest;
@@ -55,18 +55,19 @@ constexpr bool _llk_unpack_A_address_on_unpacker_A_(const bool transpose_of_face
  *
  * Unpacker B is checked only when it both holds the operand's address (see
  * @ref _llk_unpack_A_address_on_unpacker_A_) and unpacks it from L1: broadcasts, and acc_to_dest with
- * DEST_TO_SRCA.
+ * DEST_TO_SRCA. A non-broadcast transpose reads through unpacker A, so unpacker A is checked then.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
  * @tparam binary_reuse_dest: Reuse dest as a source operand, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam unpack_to_dest: Unpack directly into the dest register (32-bit datums).
+ * @param transpose_of_faces: Whether the configured MOP transposes faces through unpacker A.
  * @return true if the asserts should check unpacker B (SEC1), false for unpacker A (SEC0).
  */
 template <BroadcastType BType, bool acc_to_dest, EltwiseBinaryReuseDestType binary_reuse_dest, bool unpack_to_dest>
-constexpr bool _llk_unpack_A_asserts_check_unpacker_B_()
+constexpr bool _llk_unpack_A_asserts_check_unpacker_B_(const bool transpose_of_faces)
 {
-    return !_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>() &&
+    return !_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(transpose_of_faces) &&
            ((BType != BroadcastType::NONE) || (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA));
 }
 
