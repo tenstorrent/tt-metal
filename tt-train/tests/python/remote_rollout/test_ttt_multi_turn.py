@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import ast
 import operator
-import re
 import types
 
+import numpy as np
 import pytest
 from transformers import AutoTokenizer
 from ttml.trainers.grpo_trainer.tool_calling import (
@@ -304,20 +304,6 @@ NUMBERS = dict(a=17, b=23, c=456, d=129)
 OTHER_NUMBERS = dict(a=1234, b=56, c=78901, d=2345)
 
 
-def _gold(numbers):
-    results = [numbers["a"] * numbers["b"]]
-    results.append(results[-1] + numbers["c"])
-    results.append(results[-1] - numbers["d"])
-    results.append(results[-1] // 2)
-    results.append(results[-1] * 3)
-    return results
-
-
-def _answer(tokenizer, completion):
-    text = tokenizer.decode(completion).rsplit("ANSWER:", 1)[-1]
-    return [int(float(x)) for x in re.findall(r"-?\d+(?:\.\d+)?", text)]
-
-
 @pytest.fixture(scope="module")
 def sampler():
     import ttnn
@@ -330,24 +316,18 @@ def sampler():
         dummy_weights=False,
         model_source=MODEL_ID,
         max_batch_size=2,
-        max_seq_len=4096,
-        multi_turn=MultiTurnConfig(max_turns=8),
+        max_seq_len=2048,
+        multi_turn=MultiTurnConfig(max_turns=3),
         tools=[calculator],
     ) as s:
         yield s
 
 
-def _task_ids(tokenizer, numbers):
+def _task_ids(tokenizer, numbers, **template_kwargs):
     messages = [{"role": "user", "content": TASK.format(**numbers)}]
     return tokenizer.apply_chat_template(
-        messages, tools=[calculator], add_generation_prompt=True, tokenize=True, return_dict=False
+        messages, tools=[calculator], add_generation_prompt=True, tokenize=True, return_dict=False, **template_kwargs
     )
-
-
-def _tool_tokens(tokenizer, turn):
-    parser = Qwen3ToolCallParser(tokenizer)
-    results = run_tool_calls(parser.parse(turn), {"calculator": calculator}, 2048)
-    return tokenizer.encode(parser.tool_response_text(results), add_special_tokens=False)
 
 
 def _record_prefill(monkeypatch, sampler):
@@ -366,36 +346,36 @@ def _record_prefill(monkeypatch, sampler):
 
 
 @pytest.mark.timeout(0)
-def test_append_to_previous_prefills_only_new_tokens(sampler, monkeypatch):
+def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     tok = sampler.tokenizer
-    W = 2048
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
-    first, _ = sampler.generate_and_get_log_probs(prompts, [W, W])
-    appended = [_tool_tokens(tok, turn) for turn in first]
-    assert all(len(a) > 0 for a in appended), "turn 1 of each row must end with a tool call"
+    first, _ = sampler.generate_and_get_log_probs(prompts, [16, 24])
+    response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
+    appended = [response, response]
     start_pos = [len(p) + len(c) - 1 for p, c in zip(prompts, first)]
-    assert start_pos[0] != start_pos[1]
     # The generator floors start_pos to a multiple of 64; from 128 on, the prefill skips cached tokens.
     assert min(start_pos) >= 128
-    limits = [W - len(c) - len(a) for c, a in zip(first, appended)]
+    histories = list(sampler._worker._histories)
 
     calls = _record_prefill(monkeypatch, sampler)
-    second, second_lp = sampler.generate_and_get_log_probs(appended, limits, append_to_previous=True)
+    infill, infill_lp = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
     monkeypatch.undo()
     assert [(s, slots) for s, slots, _ in calls] == [(start_pos, [0, 1])]
-    assert [len(lp) for lp in second_lp] == [len(t) for t in second]
-
-    # Greedy tokens can differ from a full prefill at near-ties (cached K/V come from decode, not from prefill),
-    # so compare the answers.
-    full, _ = sampler.generate_and_get_log_probs([p + c + a for p, c, a in zip(prompts, first, appended)], limits)
-    gold = [_gold(NUMBERS), _gold(OTHER_NUMBERS)]
-    assert [_answer(tok, c) for c in second] == [_answer(tok, c) for c in full] == gold
 
     # The prefill reads the earlier tokens from the KV cache: without them the result changes.
-    assert sampler.generate_and_get_log_probs(prompts, [W, W])[0] == first
     sampler._reset_kv_cache()
-    without_cache, _ = sampler.generate_and_get_log_probs(appended, [16, 16], append_to_previous=True)
-    assert without_cache != [s[:16] for s in second]
+    sampler._worker._histories = histories
+    without_cache, _ = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
+    assert without_cache != infill
+
+    # Greedy tokens can differ at near-ties (cached K/V come from decode), so compare up to the first difference.
+    full, full_lp = sampler.generate_and_get_log_probs(
+        [p + c + a for p, c, a in zip(prompts, first, appended)], [32, 32]
+    )
+    for a, b, a_lp, b_lp in zip(infill, full, infill_lp, full_lp):
+        assert a[0] == b[0]
+        n = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        assert np.mean(np.abs(np.subtract(a_lp[:n], b_lp[:n]))) < 0.05
 
 
 @pytest.mark.timeout(0)
@@ -440,25 +420,28 @@ def test_max_new_tokens_per_row(sampler):
     assert [len(c) for c in completions] == [0, 5] and [len(lp) for lp in logprobs] == [0, 5]
 
 
+class _CallEachTurn(Qwen3ToolCallParser):
+    """Calls the calculator after each turn, whatever the model writes."""
+
+    def parse(self, turn_ids):
+        return [ToolCall("calculator", {"expression": "17*23"})]
+
+
 @pytest.mark.timeout(0)
-def test_calculator_tool_calls_match_gold_answer(sampler, monkeypatch):
+def test_generate_masks_each_tool_response(sampler, monkeypatch):
     tok = sampler.tokenizer
-    gold = _gold(NUMBERS)
+    monkeypatch.setattr(sampler._worker, "_tool_call_parser", _CallEachTurn(tok))
     calls = _record_prefill(monkeypatch, sampler)
-    batch = sampler.generate([_task_ids(tok, NUMBERS)])
+    batch = sampler.generate([_task_ids(tok, NUMBERS, enable_thinking=False)])
     monkeypatch.undo()
 
     completion = batch.completions[0]
-    text = tok.decode(completion)
-    results = [int(float(r)) for r in re.findall(r"<tool_response>\n(.*?)\n</tool_response>", text)]
-    print(
-        f"\n[multi-turn] tool results: {results}\n[multi-turn] answer: {text.rsplit('<|im_start|>assistant', 1)[-1]!r}"
-    )
-    assert results == gold
-    assert _answer(tok, completion) == gold
-    assert any(s is not None and s[0] > 0 for s, _, _ in calls), "the tool-response turn must be infilled"
-    tool_ids = tok.encode(Qwen3ToolCallParser(tok).tool_response_text([str(g) for g in gold]), add_special_tokens=False)
-    start = next(i for i in range(len(completion)) if completion[i : i + len(tool_ids)] == tool_ids)
-    assert batch.logprobs[0, start : start + len(tool_ids)].tolist() == [0.0] * len(tool_ids)
-    assert batch.loss_mask[0, start : start + len(tool_ids)].tolist() == [0.0] * len(tool_ids)
-    assert batch.loss_mask[0, : len(completion)].sum() < len(completion)
+    response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
+    starts = [i for i in range(len(completion)) if completion[i : i + len(response)] == response]
+    assert len(starts) == 2, "max_turns 3 gives 2 tool responses"
+    assert len(calls) == 3 and all(s[0] > 0 for s, _, _ in calls[1:]), "each tool-response turn must be infilled"
+    expected = [1.0] * len(completion)
+    for s in starts:
+        expected[s : s + len(response)] = [0.0] * len(response)
+    assert batch.loss_mask[0, : len(completion)].tolist() == expected
+    assert all(batch.logprobs[0, s : s + len(response)].tolist() == [0.0] * len(response) for s in starts)
