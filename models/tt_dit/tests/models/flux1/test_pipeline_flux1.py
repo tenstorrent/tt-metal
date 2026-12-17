@@ -15,23 +15,17 @@ from ....models.transformers.transformer_flux1 import Flux1Checkpoint
 from ....parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....utils.test import REQ_EXACT
+
+FLUX1_1X2 = {**Flux1Pipeline.get_device_params((1, 2)), **REQ_EXACT}
+FLUX1_2X2 = {**Flux1Pipeline.get_device_params((2, 2)), **REQ_EXACT}
+FLUX1_2X4 = {**Flux1Pipeline.get_device_params((2, 4)), **REQ_EXACT}
+FLUX1_4X8 = {**Flux1Pipeline.get_device_params((4, 8)), **REQ_EXACT}
 
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [
-        {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-            "require_exact_physical_num_devices": True,
-        }
-    ],
-    indirect=True,
 )
 @pytest.mark.parametrize(
     ("model_variant", "width", "height", "num_inference_steps"),
@@ -42,15 +36,16 @@ from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfi
     ids=["flux_schnell", "flux_dev"],
 )
 @pytest.mark.parametrize(
-    ("mesh_device", "sp", "tp", "encoder_tp", "vae_tp", "topology", "num_links", "mesh_test_id"),
+    ("mesh_device", "device_params", "sp", "tp", "encoder_tp", "vae_tp", "topology", "num_links", "mesh_test_id"),
     [
-        pytest.param((1, 2), (1, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "1x2sp0tp1", id="1x2sp0tp1"),
-        pytest.param((2, 2), (2, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "2x2sp0tp1", id="2x2sp0tp1"),
-        pytest.param((2, 4), (2, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, "2x4sp0tp1", id="2x4sp0tp1"),
-        pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp0tp1", id="4x8sp0tp1"),
-        pytest.param((4, 8), (8, 1), (4, 0), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp1tp0", id="4x8sp1tp0"),
+        ((1, 2), FLUX1_1X2, (1, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "1x2sp0tp1"),
+        ((2, 2), FLUX1_2X2, (2, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "2x2sp0tp1"),
+        ((2, 4), FLUX1_2X4, (2, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, "2x4sp0tp1"),
+        ((4, 8), FLUX1_4X8, (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp0tp1"),
+        ((4, 8), FLUX1_4X8, (8, 1), (4, 0), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp1tp0"),
     ],
-    indirect=["mesh_device"],
+    ids=["1x2sp0tp1", "2x2sp0tp1", "2x4sp0tp1", "4x8sp0tp1", "4x8sp1tp0"],
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
     ("enable_t5_text_encoder", "use_torch_t5_text_encoder", "use_torch_clip_text_encoder"),
