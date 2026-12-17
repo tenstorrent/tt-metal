@@ -31,7 +31,7 @@
 #
 # USAGE (CI / GHCR overrides):
 #   Workflows override tool/venv contexts to point to pre-built GHCR images and
-#   invoke bake via .github/actions/manual-docker-bake (manual CLI instead of
+#   invoke bake via tenstorrent/.github docker-bake-publish (manual CLI instead of
 #   docker/bake-action, which had registry metadata timeout issues).
 #     docker buildx bake ci-build ci-test dev-light dev \
 #       --set 'ci-build.contexts.ccache-layer=docker-image://ghcr.io/.../ccache:tag' \
