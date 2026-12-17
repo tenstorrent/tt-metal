@@ -4,7 +4,7 @@
 #include "halo_scatter_program_factory.hpp"
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -15,39 +15,11 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-// ============================================================================
-// create_mesh_workload — each mesh coordinate gets the same single-core program.
-// ============================================================================
-NpHaloScatterMeshWorkloadFactory::cached_mesh_workload_t NpHaloScatterMeshWorkloadFactory::create_mesh_workload(
-    const NpHaloScatterParams& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const NpHaloScatterInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    tt::tt_metal::distributed::MeshWorkload mesh_workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
-
-    for (const auto& mesh_coord_range : tensor_coords.ranges()) {
-        for (const auto& mesh_coord : mesh_coord_range) {
-            const ttnn::MeshCoordinateRange single_coord_range{mesh_coord, mesh_coord};
-            auto cached_program = create_at(operation_attributes, mesh_coord, tensor_args, tensor_return_value);
-            shared_variables[single_coord_range] = cached_program.shared_variables;
-            mesh_workload.add_program(single_coord_range, std::move(cached_program.program));
-        }
-    }
-
-    return cached_mesh_workload_t{std::move(mesh_workload), std::move(shared_variables)};
-}
-
-// ============================================================================
-// create_at — one writer kernel on a single core that copies each compact halo
-// stick to its fixed padded-buffer border page (in place; interior untouched).
-// ============================================================================
-NpHaloScatterMeshWorkloadFactory::cached_program_t NpHaloScatterMeshWorkloadFactory::create_at(
-    const NpHaloScatterParams& op,
-    const ttnn::MeshCoordinate& /*mesh_coordinate*/,
-    const NpHaloScatterInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    Program program = CreateProgram(*tensor_return_value.device());
+// One writer kernel per core copies a contiguous range of padded-buffer sticks: interior sticks from the unpadded
+// activation, border sticks from the compact halo buffer.
+ProgramDescriptor NpHaloScatterProgramFactory::create_descriptor(
+    const NpHaloScatterParams& op, const NpHaloScatterInputs& tensor_args, Tensor& tensor_return_value) {
+    ProgramDescriptor desc;
 
     const auto& compact = tensor_args.compact_buffer.mesh_tensor();  // [total_sticks, C] (border source)
     const auto& dst = tensor_return_value.mesh_tensor();  // padded output (allocated) or in-place (border_only)
@@ -88,21 +60,22 @@ NpHaloScatterMeshWorkloadFactory::cached_program_t NpHaloScatterMeshWorkloadFact
 
     constexpr uint32_t cb_id = tt::CBIndex::c_0;
     constexpr uint32_t cb_pages = 8;  // sticks per barrier batch (in-flight reads/writes)
-    CircularBufferConfig cb_cfg =
-        CircularBufferConfig(cb_pages * page_size, {{cb_id, df}}).set_page_size(cb_id, page_size);
-    CreateCircularBuffer(program, all_cores, cb_cfg);
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = cb_pages * page_size,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{.buffer_index = cb_id, .data_format = df, .page_size = page_size}}},
+    });
 
-    auto writer_cfg = WriterDataMovementConfig{};
-    writer_cfg.compile_args = {page_size, outer, Hp, Wp, Hd, Wd, pH, pW, cb_id, cb_pages};
-    TensorAccessorArgs(x_src).append_to(writer_cfg.compile_args);
-    TensorAccessorArgs(compact).append_to(writer_cfg.compile_args);
-    TensorAccessorArgs(dst).append_to(writer_cfg.compile_args);
-
-    KernelHandle writer_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/halo_scatter_writer.cpp",
-        all_cores,
-        writer_cfg);
+    KernelDescriptor writer;
+    writer.kernel_source =
+        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/halo_scatter_writer.cpp";
+    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer.core_ranges = all_cores;
+    writer.compile_time_args = {page_size, outer, Hp, Wp, Hd, Wd, pH, pW, cb_id, cb_pages};
+    TensorAccessorArgs(x_src).append_to(writer.compile_time_args);
+    TensorAccessorArgs(compact).append_to(writer.compile_time_args);
+    TensorAccessorArgs(dst).append_to(writer.compile_time_args);
+    writer.config = WriterConfigDescriptor{};
 
     // Per-core [x_addr, compact_addr, dst_addr, stick_start, stick_count]; contiguous ranges row-wise
     // over [work_start, total_sticks).
@@ -111,39 +84,18 @@ NpHaloScatterMeshWorkloadFactory::cached_program_t NpHaloScatterMeshWorkloadFact
         for (const auto& c : cr) {
             const uint32_t start = assigned;
             const uint32_t count = (start >= total_sticks) ? 0u : std::min(per_core, total_sticks - start);
-            SetRuntimeArgs(
-                program, writer_kernel_id, c, {x_src.address(), compact.address(), dst.address(), start, count});
+            KernelDescriptor::RTArgList args;
+            args.push_back(x_src);
+            args.push_back(compact);
+            args.push_back(dst);
+            args.push_back(start);
+            args.push_back(count);
+            writer.emplace_runtime_args(c, args);
             assigned += count;
         }
     }
-
-    return cached_program_t{std::move(program), {NpHaloScatterArtifacts{writer_kernel_id, all_cores}}};
-}
-
-// ============================================================================
-// override_runtime_arguments — refresh the (x, compact, padded) DRAM addresses.
-// ============================================================================
-void NpHaloScatterMeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
-    const NpHaloScatterParams& /*op*/,
-    const NpHaloScatterInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    const uint32_t x_addr = tensor_args.interior_src.mesh_buffer().address();
-    const uint32_t compact_addr = tensor_args.compact_buffer.mesh_buffer().address();
-    const uint32_t dst_addr = tensor_return_value.mesh_buffer().address();
-
-    for (auto& [coordinate_range, shared_vars] : cached_workload.shared_variables) {
-        auto& program = cached_workload.workload.get_programs().at(coordinate_range);
-        auto& args_by_core = GetRuntimeArgs(program, shared_vars.artifacts.writer_kernel_id);
-        for (const auto& cr : shared_vars.artifacts.cores.ranges()) {
-            for (const auto& c : cr) {
-                auto& args = args_by_core[c.x][c.y];
-                args[0] = x_addr;
-                args[1] = compact_addr;
-                args[2] = dst_addr;
-            }
-        }
-    }
+    desc.kernels.push_back(std::move(writer));
+    return desc;
 }
 
 }  // namespace ttnn::experimental::prim
