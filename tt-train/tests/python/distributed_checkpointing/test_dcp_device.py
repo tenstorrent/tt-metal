@@ -689,6 +689,42 @@ def test_fsdp_round_trip_and_a_gathered_module_resharded(fsdp_mesh, tmp_path):
     assert model3._fsdp_state.sharded_state == _ShardedState.SHARDED
 
 
+def test_fsdp_fused_linear_round_trip(fsdp_mesh, tmp_path):
+    model = Stack(DIM)
+    ttml.fsdp.fully_shard(model, fused_linear=True)
+    assert ttml.fsdp.fused_linear_parameters(model) == ["a.weight", "b.weight"]
+    params = model.parameters()
+    opt = make_adamw(params)
+    train_step(model, opt, DIM)
+    before = model_shards(params)
+    path = str(tmp_path / dcp.step_dir_name(1))
+
+    dcp.save(path, model=model, optimizer=opt, header={"step": 1})
+
+    model2 = Stack(DIM)
+    ttml.fsdp.fully_shard(model2, fused_linear=True)
+    params2 = model2.parameters()
+    opt2 = make_adamw(params2)
+    assert_some_differ(model_shards(params2), before)
+    dcp.load(path, model=model2, optimizer=opt2)
+    assert_same_shards(model_shards(params2), before)
+
+    train_step(model, opt, DIM, input_scale=0.5)
+    train_step(model2, opt2, DIM, input_scale=0.5)
+    assert_same_shards(model_shards(params2), model_shards(params))
+
+    # A model-only load is still there after the next forward's reshard.
+    model3 = Stack(DIM)
+    ttml.fsdp.fully_shard(model3, fused_linear=True)
+    dcp.load(path, model=model3)
+    x = ttml.autograd.Tensor.from_numpy(
+        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    )
+    model3(x)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert_same_shards(model_shards(model3.parameters()), before)
+
+
 def test_fsdp_load_reshards_gathered_and_refuses_early_optimizer(fsdp_mesh, tmp_path, expect_error):
     """An FSDP load reshards a gathered module first, and refuses an optimizer built before sharding."""
     model = Stack(DIM)
