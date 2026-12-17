@@ -239,3 +239,9 @@ and order 6883 changed nothing here. EXACT NEXT STEPS once tt-project/state/runs
  4. tp-commit this folder's changed files (trailer Co-Authored-By), tp-commit --check lists none of ours.
  5. python_env/bin/python tt-project/t2011/tmp/result2011.py <reply id> <commit>   -> result.json (status done) in
     $TTP_RUN_DIR. No device job is left; 10 of 11 renders used; box hours filed for jobs 228 and 236.
+
+17:08 PST (run 8194): FINISHED. Held VBench rows in (vbench.txt): imaging_quality under dense in every arm on every
+seed (0.002-0.010); seed 52 background_consistency -0.008 N, -0.010 NE; the rest within 0.002. Terminal reply sent on
+thread 301cc257529f9b3f as ab87cec6d0231702 (3989 characters; the VBench and Reading lines edited by hand in
+tmp/reply.txt after finish2011.sh; tmp/vbheld.txt holds the sentence the hand-off uses). Receipt on o1081 filed.
+Nothing is running; no device job left.
