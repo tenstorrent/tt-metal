@@ -16,8 +16,9 @@ namespace ckernel {
 // clang-format off
 /**
  * Performs an elementwise hypot on two inputs: y = sqrt(x0**2 + x1**2), with both operands first scaled by a power of
- * two so that neither square underflows or overflows; the result is finite whenever the exact one is. Output
- * overwrites odst in DST.
+ * two so that the larger operand's square neither underflows nor overflows (the smaller one's may flush to zero when
+ * it is below the larger one's ulp). A result within rounding of the overflow threshold may come out inf where the
+ * exact one rounds to the largest finite value, or the other way round. Output overwrites odst in DST.
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only available
  * on the compute engine.
