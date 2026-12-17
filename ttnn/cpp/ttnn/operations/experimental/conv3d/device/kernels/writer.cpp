@@ -42,9 +42,12 @@ void kernel_main() {
     constexpr uint32_t cb_reduction_tiled = get_compile_time_arg_val(4);
     constexpr uint32_t cb_worker_ack_back = get_compile_time_arg_val(5);
     constexpr uint32_t N = get_compile_time_arg_val(6);
-    constexpr uint32_t T_out = get_compile_time_arg_val(7);
-    constexpr uint32_t H_out = get_compile_time_arg_val(8);
-    constexpr uint32_t W_out = get_compile_time_arg_val(9);
+    // With runtime_shape the output's spatial size comes from common runtime args and its
+    // compile-time args are 0.
+    constexpr bool runtime_shape = get_named_compile_time_arg_val("runtime_shape") != 0;
+    const uint32_t T_out = runtime_shape ? get_common_arg_val<uint32_t>(0) : get_compile_time_arg_val(7);
+    const uint32_t H_out = runtime_shape ? get_common_arg_val<uint32_t>(1) : get_compile_time_arg_val(8);
+    const uint32_t W_out = runtime_shape ? get_common_arg_val<uint32_t>(2) : get_compile_time_arg_val(9);
     constexpr uint32_t T_block_size = get_compile_time_arg_val(10);
     constexpr uint32_t H_block_size = get_compile_time_arg_val(11);
     constexpr uint32_t W_block_size = get_compile_time_arg_val(12);
@@ -130,9 +133,9 @@ void kernel_main() {
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
     constexpr uint32_t weight_bytes = weight_tiles * tile_bytes;
     constexpr uint32_t C_out_t = C_out_num_blocks * matmul_N_t;
-    constexpr uint32_t H_out_p = H_out + 2 * output_pad_h;
-    constexpr uint32_t W_out_p = W_out + 2 * output_pad_w;
-    constexpr uint32_t T_out_H_out_W_out = T_out * H_out_p * W_out_p;
+    const uint32_t H_out_p = H_out + 2 * output_pad_h;
+    const uint32_t W_out_p = W_out + 2 * output_pad_w;
+    const uint32_t T_out_H_out_W_out = T_out * H_out_p * W_out_p;
 
     uint32_t weight_round = 0;
     // Process each batch element

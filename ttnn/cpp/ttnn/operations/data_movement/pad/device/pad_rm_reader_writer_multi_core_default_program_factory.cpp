@@ -36,7 +36,121 @@ const ScratchpadSpecName RM_DEF_PAD_ALIGN{"pad_align"};
 const TensorParamName RM_DEF_INPUT{"input"};
 const TensorParamName RM_DEF_OUTPUT{"output"};
 
+// Input pages per stick: one, or one per shard column of a width-sharded input.
+uint32_t input_pages_in_row(const Tensor& a) {
+    if (!a.is_sharded()) {
+        return 1;
+    }
+    uint32_t shard_width =
+        a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
+    return tt::div_up(a.logical_shape()[-1], shard_width);
+}
+
+// Output pages per stick, as for the input.
+uint32_t output_pages_in_row(const Tensor& output, uint32_t W_padded) {
+    if (!output.is_sharded()) {
+        return 1;
+    }
+    uint32_t output_shard_width = output.shard_spec().has_value() ? output.shard_spec().value().shape[1]
+                                                                  : output.nd_shard_spec().value().shard_shape[-1];
+    return tt::div_up(W_padded, output_shard_width);
+}
+
+uint32_t padded_stick_size_aligned(const Tensor& a, uint32_t W_padded) {
+    return tt::align(W_padded * a.element_size(), hal::get_l1_alignment());
+}
+
+// Splits the padded output's sticks over the cores.
+auto split_sticks(const PadParams& operation_attributes, const Tensor& a) {
+    const auto& output_padded_shape = operation_attributes.output_padded_shape;
+    const uint32_t NCH_padded = output_padded_shape[2] * output_padded_shape[1] * output_padded_shape[0];
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    return sub_core_grids.has_value()
+               ? tt::tt_metal::split_work_to_cores(sub_core_grids.value(), NCH_padded)
+               : tt::tt_metal::split_work_to_cores(a.device()->compute_with_storage_grid_size(), NCH_padded);
+}
+
+// Returns run args that set the tensors and every kernel's common args: the sizes and the stick count, from
+// which each core derives its sticks, its first position in the padded output and the input sticks before it.
+// They are all a hit at another size needs, so the override sends only these.
+ProgramRunArgs rm_default_common_run_args(
+    const PadParams& operation_attributes, const Tensor& a, const Tensor& output) {
+    const auto& output_padded_shape = operation_attributes.output_padded_shape;
+    const auto& front_pad = operation_attributes.input_tensor_start;
+    const auto& a_shape = a.logical_shape();
+    // The bounds of the input sticks counted before a core's first stick come from the input's padded shape, as
+    // in the legacy get_runtime_args_rm(); the reader's bounds, from its logical shape.
+    const auto& input_padded_shape = a.padded_shape();
+    const uint32_t front_n = front_pad[-4], front_c = front_pad[-3], front_h = front_pad[-2];
+    const uint32_t num_cores = std::get<0>(split_sticks(operation_attributes, a));
+    const uint32_t total_sticks = output_padded_shape[2] * output_padded_shape[1] * output_padded_shape[0];
+
+    KernelRunArgs reader_run_args{.kernel = RM_DEF_READER};
+    reader_run_args.common_runtime_arg_values = {
+        {"num_cores", num_cores},
+        {"total_sticks", total_sticks},
+        {"front_pad_n", front_n},
+        {"front_pad_c", front_c},
+        {"front_pad_h", front_h},
+        {"N", static_cast<uint32_t>(a_shape[0] + front_n)},
+        {"H", static_cast<uint32_t>(a_shape[2] + front_h)},
+        {"C", static_cast<uint32_t>(a_shape[1] + front_c)},
+        {"N_padded", static_cast<uint32_t>(output_padded_shape[0])},
+        {"H_padded", static_cast<uint32_t>(output_padded_shape[2])},
+        {"C_padded", static_cast<uint32_t>(output_padded_shape[1])},
+        {"N_in", static_cast<uint32_t>(input_padded_shape[0])},
+        {"C_in", static_cast<uint32_t>(input_padded_shape[1])},
+        {"H_in", static_cast<uint32_t>(input_padded_shape[2])},
+    };
+    KernelRunArgs writer_run_args{.kernel = RM_DEF_WRITER};
+    writer_run_args.common_runtime_arg_values = {
+        {"num_cores", num_cores},
+        {"total_sticks", total_sticks},
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {RM_DEF_INPUT, TensorArgument{a.mesh_tensor()}},
+        {RM_DEF_OUTPUT, TensorArgument{output.mesh_tensor()}},
+    };
+    return run_args;
+}
+
+// Returns every run arg: the common ones, and each core's index among the cores and its sticks per barrier,
+// which a program keeps at every size.
+ProgramRunArgs rm_default_run_args(const PadParams& operation_attributes, const Tensor& a, const Tensor& output) {
+    ProgramRunArgs run_args = rm_default_common_run_args(operation_attributes, a, output);
+    const uint32_t num_sticks_per_barrier =
+        get_num_stick_per_barrier(padded_stick_size_aligned(a, operation_attributes.output_padded_shape[3]));
+    const auto split = split_sticks(operation_attributes, a);
+    const uint32_t num_cores = std::get<0>(split);
+    const auto cores_in_order = corerange_to_cores(std::get<1>(split), num_cores, true);
+    for (auto& kernel_run_args : run_args.kernel_run_args) {
+        for (uint32_t core_index = 0; core_index < num_cores; ++core_index) {
+            AddRuntimeArgsForNode(
+                kernel_run_args.runtime_arg_values,
+                cores_in_order[core_index],
+                {{"core_index", core_index}, {"num_sticks_per_barrier", num_sticks_per_barrier}});
+        }
+    }
+    return run_args;
+}
+
 }  // namespace
+
+bool pad_rm_default_is_shape_free(const PadParams& operation_attributes, const PadInputs& tensor_args) {
+    return !tensor_args.input.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
+           !(tensor_args.preallocated_output.has_value() && tensor_args.preallocated_output->is_sharded());
+}
+
+ProgramRunArgs PadRmReaderWriterMultiCoreDefaultProgramFactory::override_runtime_arguments(
+    const PadParams& operation_attributes,
+    const PadInputs& tensor_args,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    return rm_default_common_run_args(operation_attributes, tensor_args.input, output);
+}
 
 ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgramFactory::create_program_artifacts(
     const PadParams& operation_attributes, const PadInputs& tensor_args, Tensor& output) {
@@ -48,54 +162,27 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     const auto& input_mesh_tensor = a.mesh_tensor();
     const auto& output_mesh_tensor = output.mesh_tensor();
 
-    const auto& a_shape = a.logical_shape();
-    uint32_t W = a_shape[3], H = a_shape[2], C = a_shape[1], N = a_shape[0];
-    uint32_t W_padded = output_padded_shape[3], H_padded = output_padded_shape[2], C_padded = output_padded_shape[1],
-             N_padded = output_padded_shape[0];
-    uint32_t NCH_padded = H_padded * C_padded * N_padded;
+    const uint32_t W = a.logical_shape()[3];
+    const uint32_t W_padded = output_padded_shape[3];
 
     const auto& front_pad = input_tensor_start;
 
     auto stick_size = W * a.element_size();
     auto stick_size_padded = W_padded * a.element_size();
     auto stick_size_padded_front = front_pad[-1] * a.element_size();
-    uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, hal::get_l1_alignment());
+    uint32_t stick_size_padded_aligned = padded_stick_size_aligned(a, W_padded);
     uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, hal::get_dram_alignment());
 
-    // Input page-based addressing
-    uint32_t num_input_pages_in_row = 1;
-    if (a.is_sharded()) {
-        uint32_t shard_width =
-            a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
-        num_input_pages_in_row = tt::div_up(a.logical_shape()[-1], shard_width);
-    }
-
-    // Output page-based addressing
-    uint32_t num_output_pages_in_row = 1;
-    if (output.is_sharded()) {
-        uint32_t output_shard_width = output.shard_spec().has_value() ? output.shard_spec().value().shape[1]
-                                                                      : output.nd_shard_spec().value().shard_shape[-1];
-        num_output_pages_in_row = tt::div_up(W_padded, output_shard_width);
-    }
+    // Page-based addressing
+    const uint32_t num_input_pages_in_row = input_pages_in_row(a);
+    const uint32_t num_output_pages_in_row = output_pages_in_row(output, W_padded);
 
     tt::DataFormat dfb_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
 
     MeshDevice* device = a.device();
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    const auto& sub_core_grids = operation_attributes.sub_core_grids;
-
-    auto
-        [num_cores,
-         all_cores,
-         core_group_1,
-         core_group_2,
-         num_sticks_padded_per_core_group_1,
-         num_sticks_padded_per_core_group_2] =
-            sub_core_grids.has_value() ? tt::tt_metal::split_work_to_cores(sub_core_grids.value(), NCH_padded)
-                                       : tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, NCH_padded);
-
-    auto cores_in_order = corerange_to_cores(all_cores, num_cores, true);
+    // Only the cores take part here; rm_default_run_args gives each its sticks.
+    const auto all_cores = std::get<1>(split_sticks(operation_attributes, a));
 
     // construct const buffer with the pad_value
     bool not_pad_by_zero = pad_value != 0;
@@ -162,13 +249,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             },
         .compile_time_args =
             {
-                {"N", static_cast<uint32_t>(N + front_pad[-4])},
-                {"H", static_cast<uint32_t>(H + front_pad[-2])},
-                {"C", static_cast<uint32_t>(C + front_pad[-3])},
                 {"stick_size_bytes", static_cast<uint32_t>(stick_size)},
-                {"N_padded", N_padded},
-                {"H_padded", H_padded},
-                {"C_padded", C_padded},
                 {"stick_size_padded", static_cast<uint32_t>(stick_size_padded)},
                 {"stick_size_padded_front", static_cast<uint32_t>(stick_size_padded_front)},
                 {"not_pad_by_zero", static_cast<uint32_t>(not_pad_by_zero)},
@@ -179,16 +260,22 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             },
         .runtime_arg_schema =
             {
-                .runtime_arg_names =
-                    {"num_sticks_per_core",
-                     "num_sticks_per_barrier",
-                     "start_page_id",
+                .runtime_arg_names = {"core_index", "num_sticks_per_barrier"},
+                .common_runtime_arg_names =
+                    {"num_cores",
+                     "total_sticks",
                      "front_pad_n",
                      "front_pad_c",
                      "front_pad_h",
-                     "start_dim_offset_h",
-                     "start_dim_offset_c",
-                     "start_dim_offset_n"},
+                     "N",
+                     "H",
+                     "C",
+                     "N_padded",
+                     "H_padded",
+                     "C_padded",
+                     "N_in",
+                     "C_in",
+                     "H_in"},
             },
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -221,79 +308,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             },
         .runtime_arg_schema =
             {
-                .runtime_arg_names = {"num_sticks_per_core", "num_sticks_per_barrier", "start_page_id"},
+                .runtime_arg_names = {"core_index", "num_sticks_per_barrier"},
+                .common_runtime_arg_names = {"num_cores", "total_sticks"},
             },
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
-
-    // Build per-core runtime args inline (legacy path called get_runtime_args_rm()
-    // which produced the same data).
-    // The legacy helper used input_tensor.padded_shape() for the H/C/N bounds —
-    // mirror that here.  H_padded/C_padded already use the output padded shape.
-    auto input_padded_shape = a.padded_shape();
-    uint32_t H_in = input_padded_shape[2], C_in = input_padded_shape[1], N_in = input_padded_shape[0];
-
-    uint32_t num_sticks_per_barrier = get_num_stick_per_barrier(stick_size_padded_aligned);
-
-    KernelRunArgs reader_run_args{.kernel = RM_DEF_READER};
-    KernelRunArgs writer_run_args{.kernel = RM_DEF_WRITER};
-
-    uint32_t curr_c = 0, curr_h = 0, curr_n = 0;
-    uint32_t curr_sticks_read = 0;
-    uint32_t curr_sticks_write = 0;
-    for (const auto& core : cores_in_order) {
-        uint32_t num_sticks_per_core;
-        if (core_group_1.contains(core)) {
-            num_sticks_per_core = num_sticks_padded_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            num_sticks_per_core = num_sticks_padded_per_core_group_2;
-        } else {
-            // no-op
-            num_sticks_per_core = 0;
-        }
-
-        // curr_h / curr_c / curr_n are this core's starting position in the padded output; they
-        // are advanced by the loop below only after these args are recorded.
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{"num_sticks_per_core", num_sticks_per_core},
-             {"num_sticks_per_barrier", num_sticks_per_barrier},
-             {"start_page_id", curr_sticks_read * num_input_pages_in_row},
-             {"front_pad_n", static_cast<uint32_t>(front_pad[-4])},
-             {"front_pad_c", static_cast<uint32_t>(front_pad[-3])},
-             {"front_pad_h", static_cast<uint32_t>(front_pad[-2])},
-             {"start_dim_offset_h", curr_h},
-             {"start_dim_offset_c", curr_c},
-             {"start_dim_offset_n", curr_n}});
-
-        AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            core,
-            {{"num_sticks_per_core", num_sticks_per_core},
-             {"num_sticks_per_barrier", num_sticks_per_barrier},
-             {"start_page_id", curr_sticks_write * num_output_pages_in_row}});
-
-        curr_sticks_write += num_sticks_per_core;
-
-        for (uint32_t k = 0; k < num_sticks_per_core; ++k) {
-            if ((curr_h >= front_pad[-2] and curr_h < (H_in + front_pad[-2])) and
-                (curr_c >= front_pad[-3] and curr_c < (C_in + front_pad[-3])) and
-                (curr_n >= front_pad[-4] and curr_n < (N_in + front_pad[-4]))) {
-                curr_sticks_read++;
-            }
-
-            curr_h++;
-            if (curr_h == H_padded) {
-                curr_c++;
-                curr_h = 0;
-                if (curr_c == C_padded) {
-                    curr_n++;
-                    curr_c = 0;
-                }
-            }
-        }
-    }
 
     uint32_t dfb_npages = get_num_stick_per_barrier(stick_size_padded_aligned);
     // Depth 16 is a pipelining choice; use fewer barriers when 16 would overflow L1.
@@ -313,6 +332,12 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         .data_format_metadata = dfb_data_format,
     });
 
+    // Interleaved, a program serves every size with the same row widths: the kernels take the sizes and the
+    // split as runtime args. The page sizes stay in the key.
+    TensorSpecRelaxations relaxations;
+    relaxations.dynamic_tensor_shape = pad_rm_default_is_shape_free(operation_attributes, tensor_args);
+    relaxations.match_page_size = relaxations.dynamic_tensor_shape;
+
     ProgramSpec spec{
         .name = "pad_rm_reader_writer_multi_core_default",
         .kernels = {std::move(reader), std::move(writer)},
@@ -320,8 +345,10 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
-                TensorParameter{.unique_id = RM_DEF_INPUT, .spec = input_mesh_tensor.tensor_spec()},
-                TensorParameter{.unique_id = RM_DEF_OUTPUT, .spec = output_mesh_tensor.tensor_spec()},
+                TensorParameter{
+                    .unique_id = RM_DEF_INPUT, .spec = input_mesh_tensor.tensor_spec(), .relaxations = relaxations},
+                TensorParameter{
+                    .unique_id = RM_DEF_OUTPUT, .spec = output_mesh_tensor.tensor_spec(), .relaxations = relaxations},
             },
         .work_units =
             {
@@ -333,16 +360,9 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             },
     };
 
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
-    run_args.tensor_args = {
-        {RM_DEF_INPUT, TensorArgument{input_mesh_tensor}},
-        {RM_DEF_OUTPUT, TensorArgument{output_mesh_tensor}},
-    };
-
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
-        .run_params = std::move(run_args),
+        .run_params = rm_default_run_args(operation_attributes, a, output),
     };
 }
 
