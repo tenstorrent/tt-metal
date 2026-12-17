@@ -879,6 +879,17 @@ BATCHED_L1 = {
     "attn_qkt": dict(lead=(1, 8), M=32, K=128, N=256, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_i", trb=True),
     # P V: [1, H, 32, 256] @ V [1, H, 256, 128], V L1 HEIGHT_SHARDED one head per core (tt-metal's reuse config)
     "attn_pv_hs": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False),
+    # PV (DESIGN 2.43 PV): 32 heads on three grid rows (num_cores_to_corerangeset, row-wise), d 64; the output and the
+    # activation in DRAM (the in0 reads on NoC0, the posted output on NoC1 when the NoCs are swapped)
+    "attn_pv_hs32": dict(lead=(1, 32), M=32, K=1024, N=64, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False),
+    "attn_pv_hs_dout": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False,
+                            out="dram"),
+    "attn_pv_hs_din": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False,
+                           inp="dram"),
+    # V L1 BLOCK_SHARDED with one shard column (8 heads down grid column 0): whole batches per shard, as tt's reuse config
+    "attn_pv_bs_col": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_bs", trb=False),
+    # Q K^T with K stored as K^T [1, H, d, S], batch-sharded (tt-metal's reuse config takes it as its in1 CB)
+    "attn_qkt_hs": dict(lead=(1, 8), M=32, K=128, N=256, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False),
 }
 
 
@@ -887,7 +898,7 @@ def test_io_batched_weight_l1(device, case):
     """NWT R3: batched second operands in L1 (runtime operands: a GDN recurrence's fp32 state, attention's K / V),
     interleaved or sharded by batch, any float dtype, read in place by the batched mode's L1 variants (NWT-3, DESIGN
     2.43: whole batches per core, the L1 output flushed, the weight stream over both NoCs, a batch-sharded weight taken
-    in place as the in1 CB on its shard cores)."""
+    in place as the in1 CB on its shard cores; PV: the NoCs swapped where the routes favour it). Native since PV."""
     c = BATCHED_L1[case]
     lead, M, K, N = c["lead"], c["M"], c["K"], c["N"]
     B = lead[0] * lead[1]
@@ -895,19 +906,18 @@ def test_io_batched_weight_l1(device, case):
     w_t = torch.randn(*lead, K, N) / math.sqrt(K)
     src = w_t.transpose(-1, -2).contiguous() if c["trb"] else w_t
     if c["w"] == "l1_hs":
-        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
+        grid = ttnn.num_cores_to_corerangeset(B, device.compute_with_storage_grid_size(), True)
         mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
+    elif c["w"] == "l1_bs":
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, B - 1))})
+        mc = smc(TM.BLOCK_SHARDED, BT.L1, grid, (K, N))
     else:
         mc = ttnn.L1_MEMORY_CONFIG
     t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
-    a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
-    if c["w"] != "l1_i" and os.environ.get("AMM_NWT3", "0") != "1":  # NWT-3: the batch-sharded layout stays refused
-        with pytest.raises(ValueError, match="NWT-3"):
-            amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
-                       memory_config=ttnn.L1_MEMORY_CONFIG)
-        return
+    a, a_q = act(device, (*lead, M, K), dtype=c["idt"],
+                 mc=ttnn.DRAM_MEMORY_CONFIG if c.get("inp") == "dram" else ttnn.L1_MEMORY_CONFIG)
     y = amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
-                   memory_config=ttnn.L1_MEMORY_CONFIG)
+                   memory_config=ttnn.DRAM_MEMORY_CONFIG if c.get("out") == "dram" else ttnn.L1_MEMORY_CONFIG)
     w = amm._raw_weight(t, "HiFi2", c["trb"])
     assert w.layout.batch == B and w.layout.l1_banks > 0, (w.layout.batch, w.layout.l1_banks)
     assert w.last_info["io"] == [], w.last_info
@@ -921,8 +931,6 @@ def test_io_batched_weight_l1_inplace_moves(device):
     """NWT-3 INPLACE: a batch-sharded L1 weight is the program's in1 CB (globally allocated on the shards). The cached
     program serves every same-spec weight: the CB's address follows the call's weight (native_override), so a second
     weight at another address, then the first again, all compute with their own values (none reads a moved shard)."""
-    if os.environ.get("AMM_NWT3", "0") != "1":
-        pytest.skip("a batch-sharded L1 weight is refused until NWT-3 brings P V to tt-metal's reuse program (AMM_NWT3=1 runs it)")
     B, M, K, N = 8, 32, 256, 128
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
     mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
@@ -978,18 +986,26 @@ def test_io_batched_dram_sharded_io(device, B, M, K, N):
 
 
 def test_io_die_columns(device):
-    """HRV: a weight wrapped on a live die carries the die's probed physical columns (WeightLayout.phys_x, from tt-metal's
-    harvest-aware NoC hop distances): one per logical column, ascending, all Tensix columns (1-7, 10-16), and as many west
-    of the DRAM column (x < 9) as tt-metal's east DRAM anchor says. An empty list is the silent fallback to the anchor
-    rule: a failure on a live device."""
+    """HRV2 (DESIGN.md 2.53): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
+    the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
+    readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
+    own columns (die_phys_x[0], from tt-metal's harvest-aware NoC hop distances; the broadcast guard's) are one per
+    logical column, ascending, all Tensix columns (1-7, 10-16) and as many west of the DRAM column (x < 9) as tt-metal's
+    east DRAM anchor says."""
     W = ttnn.from_torch(torch.randn(K0, N0), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     lay = amm._raw_weight(W, "HiFi2").layout
-    px = list(lay.phys_x)
+    west = max(6, lay.gx - 7)
+    model = (list(range(1, west + 1)) + list(range(10, 17)))[: lay.gx]
+    assert list(lay.phys_x) == model, list(lay.phys_x)
+    anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    for x, y, b, j in lay.readers:
+        assert y == anchors[b].y and x == (0 if anchors[b].x == 0 else 7) + j, (x, y, b, j, anchors[b])
+    assert len(lay.die_phys_x) >= 1, lay.die_phys_x
+    px = list(lay.die_phys_x[0])
     assert len(px) == lay.gx, px
     assert all(a < b for a, b in zip(px, px[1:])), px
     assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
-    east = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[4].x
-    assert sum(1 for c in px if c < 9) == east, (px, east)
+    assert sum(1 for c in px if c < 9) == anchors[4].x, (px, anchors[4].x)
 
 
 # ---------------------------------------------------------------------------------------------- refusals
