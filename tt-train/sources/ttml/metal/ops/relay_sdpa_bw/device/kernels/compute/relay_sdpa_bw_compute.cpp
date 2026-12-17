@@ -16,21 +16,16 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/experimental/exp_mul_pack.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/transpose_dest.h"
 #include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
-#include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
 #include "tt-train/sources/ttml/metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
 
 #ifndef ARCH_BLACKHOLE
 #error "relay_sdpa_bw_compute is Blackhole only"
-#endif
-
-#ifdef TRISC_PACK
-#include "ckernel_sfpu_binary.h"
 #endif
 
 // Everything is computed transposed, score tile (b, a) = (key tile, query tile) at index b * Bt + a:
@@ -285,50 +280,6 @@ void score_group_matmuls(
     }
 }
 
-#ifdef TRISC_PACK
-// The softmax gradient runs on the pack thread's SFPU while the math thread starts the next group's matmuls. These are
-// the math-thread SFPU calls without their wait for an idle FPU, which would hold them behind those matmuls.
-// The SFPU registers are shared between threads: the math thread's only SFPU work, the dV handover, comes at least one
-// DST section after the last score group, so this one is released by then.
-namespace pack_sfpu {
-
-template <typename Fn>
-void each_face(const uint32_t dst, Fn&& fn) {
-    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst);
-    for (uint32_t face = 0; face < 4U; ++face) {
-        fn();
-        ckernel::math::inc_dst_addr<8>();
-        ckernel::math::inc_dst_addr<8>();
-    }
-    ckernel::math::clear_dst_reg_addr();
-}
-
-// Folds the FP32 attention scale into LREG12 = scaler * (1/ln2) and loads LREG13 = c2 on TRISC_PACK.
-void init_exp() {
-    ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(
-        sdpa_calculate_exponential_face_init</*SCALE_EN=*/true, scaler_bits>);
-}
-
-void softmax_grad(const uint32_t n_live) {
-    // tile_regs_wait holds only the packer until the math thread's commit.
-    TTI_SEMWAIT(p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
-    for (uint32_t i = 0; i < n_live; ++i) {
-        each_face(score_reg(i), [] {
-            sdpa_calculate_exponential_face</*ITERATIONS=*/8, /*CLAMP_NEGATIVE=*/false, DST_ACCUM_MODE>();
-        });
-    }
-    for (uint32_t i = 0; i < n_live; ++i) {
-        each_face(0U, [i] {
-            ckernel::sfpu::calculate_sfpu_binary_mul<APPROX, ckernel::BinaryOp::MUL, 8, DST_ACCUM_MODE>(
-                grad_reg(i), score_reg(i), grad_reg(i));
-        });
-    }
-    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
-}
-
-}  // namespace pack_sfpu
-#endif
-
 void score_group(
     const uint32_t cb_k,
     const uint32_t cb_v,
@@ -341,8 +292,9 @@ void score_group(
     score_group_matmuls(cb_k, cb_v, a, b0, n_live, masks_tile);
     tile_regs_commit();
     tile_regs_wait();
-    PACK((pack_sfpu::softmax_grad(n_live)));
+    // Interleave tile 0's pack with tile 1's SFPU: PACR and SFPU run concurrently on disjoint DEST tiles.
     for (uint32_t i = 0; i < n_live; ++i) {
+        exp_mul_21f_pack_tile(score_reg(i));
         const uint32_t tile = (b0 + i) * Bt + a;
         pack_tile</*out_of_order_output=*/true>(score_reg(i), cb_attention_weights, tile);
         pack_tile</*out_of_order_output=*/true>(grad_reg(i), cb_grad_scores, tile);
@@ -365,6 +317,7 @@ void compute_scores(
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
     pack_score_outputs_rounded();
+    exp_mul_21f_pack_load_consts();
     reconfig_data_format(cb_query, cb_k);
     for (uint32_t a = 0; a < Bt; ++a) {
         for (uint32_t h = 0; h < kGroups; ++h) {
@@ -746,7 +699,7 @@ void kernel_main() {
     const uint32_t heads = get_arg_val<uint32_t>(1);
 
     compute_kernel_hw_startup(cb_key, cb_key_t);
-    PACK((pack_sfpu::init_exp()));
+    exp_mul_21f_pack_init<kGroup, scaler_bits>();
     cb_wait_front(cb_attn_mask, onetile);
 
     if constexpr (kMultiPass) {
