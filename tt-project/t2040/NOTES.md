@@ -168,3 +168,14 @@ Next step (the wake): read `judge-<arm>.txt` per arm and seed against the Rule; 
   itself from yyz2-d26u08 to yyz2-c21u08's CPUs). When its rc file exists: for each arm
   `python3 tt-project/t2040/judge2040.py <arm> --vb-left '/home/smarton/fasth3/data/t2040/score/cpu-j1-srv-s%s.log' --vb-right '<cpu logs of the arm, %s = seed>'`
   (scard's logs are `cpu-j2-scard-s%s.log`), saved as `read/<arm>/judge-<arm>-cpu.txt`; the verdicts do not depend on it (every arm misses other lines).
+
+### State 20:56 PST 12-16 (run 8287, after the 4th compaction)
+
+- Publish: `ttp push --own-branch --detach` passed its checks (1014 passed, 3 skipped, on yyz2-c31u02); the push of
+  `ttp/t2040-erosmax-web-default-the-card-s-0-3-mp-fi` (b4aecc31cfea) is queued for the user's workstation
+  (delivery.gh_route is workstation). `ttp push --publish <branch>` gives the pushed sha once it went out (exit 75 until then).
+  The builder takes `queued` as its 4th argument for this state.
+- CPU rescore: 20 of 24 parts done; the 4 motion_smoothness parts of seed 44 end about 21:04 PST. The judge script prints to
+  stdout (it writes no file), so `> read/<arm>/judge-<arm>-cpu.txt` is safe.
+- Next: one check of `tt-project/state/runs/8287/t2040-cpuvb.rc`; done: the three judge-cpu files, builder with `cpu`;
+  not done: builder with `device`. Then `tp-commit --check`, `ttp obligation receipt o1118`, the last `ttp note`.
