@@ -21,19 +21,17 @@ void kernel_main() {
 
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NQH = get_compile_time_arg_val(1);
-#ifdef SDPA_RUNTIME_SEQ_LEN
-    // The sequence lengths come at run time (compile-time slots 2, 3, 6 and 8
-    // are 0), so one binary serves every length.
-    const uint32_t valid_Sqt = get_common_arg_val<uint32_t>(sdpa_seq_len_args::VALID_SQT);
-    const uint32_t unpadded_Sk = get_common_arg_val<uint32_t>(sdpa_seq_len_args::SK);
-    const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(sdpa_seq_len_args::Q_NUM_CHUNKS);
-    const uint32_t k_num_chunks = get_common_arg_val<uint32_t>(sdpa_seq_len_args::K_NUM_CHUNKS);
-#else
-    constexpr uint32_t valid_Sqt = get_compile_time_arg_val(2);
-    constexpr uint32_t unpadded_Sk = get_compile_time_arg_val(3);
-    constexpr uint32_t q_num_chunks = get_compile_time_arg_val(6);
-    constexpr uint32_t k_num_chunks = get_compile_time_arg_val(8);
-#endif
+    constexpr bool runtime_seq_len = get_named_compile_time_arg_val("runtime_seq_len") == 1;
+    // With runtime_seq_len the sequence lengths come at run time (compile-time
+    // slots 2, 3, 6 and 8 are 0), so one binary serves every length.
+    const uint32_t valid_Sqt =
+        runtime_seq_len ? get_common_arg_val<uint32_t>(sdpa_seq_len_args::VALID_SQT) : get_compile_time_arg_val(2);
+    const uint32_t unpadded_Sk =
+        runtime_seq_len ? get_common_arg_val<uint32_t>(sdpa_seq_len_args::SK) : get_compile_time_arg_val(3);
+    const uint32_t q_num_chunks =
+        runtime_seq_len ? get_common_arg_val<uint32_t>(sdpa_seq_len_args::Q_NUM_CHUNKS) : get_compile_time_arg_val(6);
+    const uint32_t k_num_chunks =
+        runtime_seq_len ? get_common_arg_val<uint32_t>(sdpa_seq_len_args::K_NUM_CHUNKS) : get_compile_time_arg_val(8);
     constexpr uint32_t vDHt = get_compile_time_arg_val(4);
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(5);
     constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(7);
