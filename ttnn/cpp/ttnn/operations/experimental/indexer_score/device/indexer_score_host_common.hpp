@@ -167,6 +167,15 @@ struct IndexerKernelArgs {
     uint32_t paged_pt_row_entries = 0;
     uint32_t paged_user_tiles = 0;
     uint32_t cb_pt = 0;
+    // Length-aware lanes (classic factory only): lane count N (0 = off), key tiles per lane, the two bound mailbox CBs
+    // (reader -> compute, reader -> writer); and row-write: consumed rows per key tile (0 = off) and key tiles per
+    // lane for the row map (0 = a single lane, rows 0..c-1).
+    uint32_t len_lanes = 0;
+    uint32_t len_lane_tiles = 0;
+    uint32_t cb_len_compute = 0;
+    uint32_t cb_len_writer = 0;
+    uint32_t row_write = 0;
+    uint32_t row_lane_tiles = 0;
     // Block maxima output (fused ring only) and the writer's scratch row pitch for it.
     bool block_max_out = false;
     uint32_t block_max_row_bytes = 0;
@@ -221,6 +230,12 @@ struct IndexerKernelArgs {
             {"paged_pt_row_entries", paged_pt_row_entries},
             {"paged_user_tiles", paged_user_tiles},
             {"cb_pt", cb_pt},
+            {"len_lanes", len_lanes},
+            {"len_lane_tiles", len_lane_tiles},
+            {"cb_len_compute", cb_len_compute},
+            {"cb_len_writer", cb_len_writer},
+            {"row_write", row_write},
+            {"row_lane_tiles", row_lane_tiles},
             {"block_max_out", block_max_out ? 1u : 0u},
             {"block_max_row_bytes", block_max_row_bytes},
         };

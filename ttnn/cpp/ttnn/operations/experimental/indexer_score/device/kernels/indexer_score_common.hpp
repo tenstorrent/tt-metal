@@ -78,6 +78,22 @@ constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols
 constexpr uint32_t group_phases = get_named_compile_time_arg_val("schedule_groups");
 constexpr uint32_t group_stride = get_named_compile_time_arg_val("schedule_group_rows");
 
+// Length-aware lanes (valid_length_tensor, classic factory; all 0 when off). len_lanes = N lanes, each len_lane_tiles
+// key tiles wide (lane u's keys start at tile u * len_lane_tiles). The reader publishes the per-lane bound in tiles
+// to compute and writer through one-page mailbox CBs (cb_len_compute / cb_len_writer).
+constexpr bool len_enabled = get_named_compile_time_arg_val("len_lanes") != 0;
+constexpr uint32_t len_lanes = get_named_compile_time_arg_val("len_lanes");
+constexpr uint32_t len_lane_tiles = get_named_compile_time_arg_val("len_lane_tiles");
+constexpr uint32_t cb_len_compute = get_named_compile_time_arg_val("cb_len_compute");
+constexpr uint32_t cb_len_writer = get_named_compile_time_arg_val("cb_len_writer");
+// Bounds array extent and lane divisor that stay valid (nonzero) when the feature is off.
+constexpr uint32_t len_bounds_cap = len_enabled ? len_lanes : 1u;
+constexpr uint32_t len_lane_div = len_enabled ? len_lane_tiles : 1u;
+// Row-write (consumed_rows, classic factory; 0 = off): consumed rows per key tile, and key tiles per lane of the row
+// map (0 = one lane, rows 0..row_write-1).
+constexpr uint32_t row_write = get_named_compile_time_arg_val("row_write");
+constexpr uint32_t row_lane_tiles = get_named_compile_time_arg_val("row_lane_tiles");
+
 /** This core's schedule, from its identity (runtime arg 0). */
 inline indexer_schedule::CoreSchedule core_schedule() {
     return indexer_schedule::for_core<fused_ring_enabled>(
@@ -133,6 +149,11 @@ struct WorkUnitSpan {
     uint32_t group = 0;
     uint32_t band = 0;
     uint32_t valid_k_len_tiles = k_len_tiles;  // populated key prefix this dispatch; default = full buffer
+    // Length-aware scoring (valid_length_tensor). Per-lane bound IN TILES: key tile t belongs to lane
+    // t / len_lane_tiles and is live iff (t % len_lane_tiles) < lane_bounds[lane]. nullptr = off. Reader, compute and
+    // writer all take k_tiles() from this one struct, so they apply the identical skip rule and every CB push/pop
+    // count matches.
+    const uint32_t* lane_bounds = nullptr;
 
     void set(uint32_t g, uint32_t b) {
         group = g;
@@ -146,7 +167,31 @@ struct WorkUnitSpan {
     uint32_t k_tiles() const {  // valid k-tiles in this cell: < full on the edge, 0 entirely past kv_len
         const uint32_t start = k_tile_start();
         const uint32_t left = valid_k_len_tiles > start ? valid_k_len_tiles - start : 0;
-        return left < k_tiles_per_unit ? left : k_tiles_per_unit;
+        const uint32_t n = left < k_tiles_per_unit ? left : k_tiles_per_unit;
+        if constexpr (len_enabled) {
+            // A unit with no live tile does no K/output work; a unit with any live tile runs whole (its tiles past
+            // a lane bound compute like the unmodified op, so every column below a bound is bit-identical).
+            if (n != 0 && lane_bounds != nullptr && !any_live_tile(start, n)) {
+                return 0;
+            }
+        }
+        return n;
+    }
+    bool any_live_tile(uint32_t start, uint32_t n) const {
+        uint32_t t = start;
+        const uint32_t end = start + n;
+        while (t < end) {
+            const uint32_t lane = t / len_lane_div;
+            if (lane >= len_bounds_cap) {
+                return true;  // no bound for this lane: keep the work
+            }
+            const uint32_t in_lane = t - lane * len_lane_div;
+            if (in_lane < lane_bounds[lane]) {
+                return true;
+            }
+            t = (lane + 1) * len_lane_div;  // next lane's tile 0 (always live: bounds are >= 1)
+        }
+        return false;
     }
 };
 
