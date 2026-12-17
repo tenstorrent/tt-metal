@@ -94,6 +94,7 @@ def test_rfft_device_correctness(device, N, B):
 # Perf
 # ─────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_vs_spl_inner(device, N, B):
