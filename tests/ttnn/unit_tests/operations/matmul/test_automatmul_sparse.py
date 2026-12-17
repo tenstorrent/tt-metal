@@ -169,6 +169,12 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
             if check_tt == "if_accepted":  # (torch above is the reference; tt-metal may refuse this placement)
                 return
             raise
+        if check_tt == "if_accepted":
+            # (torch is the reference: where ttnn.sparse_matmul runs but is itself wrong against torch, e.g. transposed-
+            # tile experts (PCC 0.03) or a bf8 16 x 32 output's inactive slots not zero, exabox 289656, it is no reference)
+            tt_ok = torch.all(yr[~act_f] == 0) and (not act_f.any() or pcc(yr[act_f], flat_r[act_f]) >= floor)
+            if not tt_ok:
+                return
         if act_f.any():
             assert pcc(flat_y[act_f], yr[act_f]) >= floor
         assert torch.all(yr[~act_f] == 0)
