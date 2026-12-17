@@ -8455,6 +8455,27 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     close() restores it after its barrier, as finish() does. No read may use this RISC's read command buffer between
     the first issue() and close(); the callers only write there (amm_out_r1.h at the kernel's end: in0s_wr, in0s_tt_wr,
     in0r_wr, in0r_il; astream_out's last phase).
+  - **Device check of 76f3010df6c (exabox 288345, QB2 p01t01 die 0; krn7b.sh).** Reset first and last rc 0.
+    - Race (bands, d1, il, d2, rows; 100 k producer calls each, both consumer NoCs): comparator check 1, 0 mismatching
+      words, warm pass 0, every case.
+    - A / B against 22c9168b6ff (ABBA, cmp4r sustained, same plans in both arms, PCC identical, no cell over tt in either
+      arm; same-arm a / b spread median 0.02 %). BANDS: 0.9998-1.0004 except dt_up_bf16_bf4_m32 prep 1.0032 (identical
+      preprocessed kernels and plan; the same cell read 0.9987 in 288194, so an inter-process effect, unexplained).
+      ROWS qsa_kv_m4096: 1.0000 / 1.0001. 2D dt_dn_bf8_bf8_m1024: in place 1.0003; prep 1.0123, from one old-arm
+      outlier (old a 100.08 vs old b 102.55 µs; the cell runs TDP-limited at AICLK 1.12 GHz). 1D: sub84_m32 0.9976 /
+      0.9920, sub86o_m32 0.9965 / 0.9957, tra_m32 0.9980 / 0.9961, wl1ws_m32 in place 0.999; **wl1_m32 in place 1.0024**
+      (1.0022 in 287787 and 1.0026 in 288194: reproducible; one subblock per core, so its early round is empty; the
+      cause inside the tail is not yet stamped).
+    - The zone probe again (l70_wo in place, FENCE_EARLY=all vs default): span 10,680 vs 10,432. Dropping issue()'s
+      trailing wait saved ~15 cycles (F_ISS 295 for 310), so that wait was not the cost. The critical core's tail
+      (core (15, 11)): fe: early F_ISS 152, O_LWAIT 39 (no wait), the last tile's write issue 125, F_ISS 190, F_RBAR
+      337; ff: O_LWAIT 36, the write 125, F_FLUSH 53 + F_RD 145, F_RBAR 343. After the last write both arms spend the
+      same (~190 cycles) to get their reads out: a read issued right behind a 2 KB posted write takes as long as the
+      flush plus the reads do. **The whole BANDS loss is the early round (~115 cycles net of the zone): it is not hidden,
+      because the writer never waits for the compute at its last tile, and its one read costs ~110 cycles, not
+      C_ISS_FLOOR (32).** A price for fence-early must add one issue round (~110 cycles) per early round unless a
+      compute wait covers it. The model has no term for the writer's wait at the last tile, so it cannot tell. BANDS
+      and ROWS stay flush-first.
 - **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
   ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
   the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with
