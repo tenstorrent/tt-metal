@@ -73,6 +73,7 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     MATMUL_IN1_ALT,
     MATMUL_LLK_ROW,
+    MATMUL_PHASE_ELIDE,
     MATMUL_ROW_MOP,
     MATMUL_TINY_ROWS,
     NUM_BLOCKS,
@@ -214,6 +215,7 @@ def test_matmul(
         formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
             *([MATMUL_ROW_MOP()] if row_mop else []),
@@ -225,7 +227,7 @@ def test_matmul(
             PARTIAL_FACE(),
             IN_TILE_DIMS(),
             NUM_BLOCKS(),
-            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
         ],
         runtimes=[
             TILE_COUNT(

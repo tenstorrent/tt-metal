@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
+#include "llk_math_matmul_phases.h"
 #include "llk_kernel_flags.h"
 #include "sanitizer/api.h"
 
@@ -173,6 +174,9 @@ inline void llk_math_matmul_init(
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
     const matmul_held_a_arg<reuse_dir> held_a = {}) {
+    // a math init reprograms the MOP at the requested phase count, so the class recorded by an earlier init that dropped phases no longer
+    // holds; an init that drops phases records its own class after this one (matmul_fe_phase_init, matmul_cb_phases)
+    matmul_phase_class_set(0);
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 
@@ -228,6 +232,9 @@ inline void llk_math_matmul_init_switch(
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
     const matmul_held_a_arg<reuse_dir> held_a = {}) {
+    // a math init reprograms the MOP at the requested phase count, so the class recorded by an earlier init that dropped phases no longer
+    // holds; an init that drops phases records its own class after this one (matmul_fe_phase_init, matmul_cb_phases)
+    matmul_phase_class_set(0);
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 

@@ -2316,13 +2316,15 @@ constexpr MathFidelity matmul_phase_fidelity()
                           (fp32_dest || out_format == DataFormat::Float32 || out_format == DataFormat::Invalid);
     if constexpr (in0_format != in1_format || in0_format == DataFormat::Invalid || keep)
     {
-        return math_fidelity; // mixed or unknown operand formats (bits not proven on hardware), or a cell that keeps main's fidelity
+        // mixed or unknown operand formats are not folded here (the run time phase count of llk_math_matmul_phases.h drops
+        // mixed pairs per operand), nor is the keep cell
+        return math_fidelity;
     }
     else if constexpr (lo_b_zero)
     {
         // equal Bfp8_b or Bfp4_b operands: in0 has no lo slice, so the phases above HiFi2 add 0 (Bfp4_b in1 also drops phase 1, which
-        // HiFi2 keeps as a zero add). A high fidelity request never goes below HiFi2: the LoFi forms of Bfp4_b x Bfp4_b hung bmm with
-        // reload, and the harness runs what production runs.
+        // HiFi2 keeps as a zero add). A high fidelity request never goes below HiFi2: a workaround for a hang of a HiFi2 request of Bfp4_b x Bfp4_b in bmm
+        // with reload when it ran the LoFi form (main's LoFi form completes; HiFi3 and HiFi4 without it: no result). The harness runs what production runs.
         return math_fidelity == MathFidelity::LoFi ? MathFidelity::LoFi : MathFidelity::HiFi2;
     }
     else

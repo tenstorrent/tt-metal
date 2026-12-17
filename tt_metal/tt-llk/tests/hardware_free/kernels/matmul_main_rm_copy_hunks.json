@@ -790,10 +790,18 @@
     {
      "original_first_line": "#include <cstdint>",
      "copy_first_line": "",
-     "original_lines": 5,
+     "original_lines": 3,
      "copy_lines": 10,
-     "sha256": "ff4dc5195ab0d7df",
+     "sha256": "14d9c61837cea57f",
      "reason": "header comment and includes of the copy: main's matmul math init and call (llk_math_matmul.h, llk_math_matmul_api.h and the compute API's dynamic throttle at 12b92d233e) in their own namespace for the row MOP calls; it includes llk_math_matmul_api.h and the lib copy and opens namespace mm_main_rm"
+    },
+    {
+     "original_first_line": "#include \"llk_kernel_flags.h\"",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 2,
+     "sha256": "644ee29beedd4089",
+     "reason": "[LLK][BH][MATMUL] Phase class reset in the math init: the original includes llk_kernel_flags.h and sanitizer/api.h; the copy gets both through llk_math_matmul_api.h and opens namespace mm_main_rm"
     },
     {
      "original_first_line": "// A keyed HiFi2 half-sync fp32 init of one tile row or column writes the bias word of its address mods, as main's init does; every other",
@@ -846,10 +854,10 @@
     {
      "original_first_line": "    // the execute runs the row form only where matmul_row_mop_supported (off on ttsim)",
      "copy_first_line": "    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(",
-     "original_lines": 66,
+     "original_lines": 69,
      "copy_lines": 2,
-     "sha256": "17ac3db0c1e8331b",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "f53f6487210abad0",
+     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir; the original resets the recorded phase class in llk_math_matmul_init and llk_math_matmul_init_switch (matmul_phase_class_set), llk_math_matmul_init of the copy does the same, so the line itself is not a difference"
     },
     {
      "original_first_line": "    bool row_mop = false,",
@@ -879,9 +887,9 @@
      "original_first_line": "",
      "copy_first_line": "",
      "original_lines": 0,
-     "copy_lines": 34,
-     "sha256": "d0a0cbf2966bd1c5",
-     "reason": "matmul_block_math_dynamic_throttle of the compute API, copied in as main's dynamic throttle for the row MOP calls, and the closing of namespace mm_main_rm"
+     "copy_lines": 39,
+     "sha256": "5653a2eb9da19e23",
+     "reason": "matmul_block_math_dynamic_throttle of the compute API, copied in as main's dynamic throttle for the row MOP calls, and the closing of namespace mm_main_rm; Fidelity phases by operand format: llk_math_matmul_main_rm.h compiles to main's code except for the same fidelity phase drop (matmul_cb_phases) after the unthrottled init of the throttle switch, so this hunk of the copy also changes"
     }
    ]
   }
