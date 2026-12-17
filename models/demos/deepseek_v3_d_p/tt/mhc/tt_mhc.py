@@ -129,11 +129,11 @@ def _streams(x, n):
     return [ttnn.slice(x, [0, 0, 0, i * C], [1, 1, T, (i + 1) * C]) for i in range(n)]
 
 
-def _cols(t):
+def _cols(t, k):
     """Split [1,1,T,k] into k broadcastable [1,1,T,1] coefficients."""
     # Move k outside the tiled dimensions once. Slicing individual columns on
     # the last axis otherwise untilizes and retilizes every nonzero offset.
-    return ttnn.split(ttnn.permute(t, (0, 3, 2, 1)), 1, dim=1)
+    return ttnn.split(ttnn.permute(t, (0, 3, 2, 1)), [1] * k, dim=1)
 
 
 def _mix(streams, coeffs):
@@ -267,7 +267,7 @@ class TtMHCWrap(LightweightModule):
         return r4(pre), r4(post), r4(comb)
 
     def _collapse(self, x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
-        return _mix(_streams(x, self.n), _cols(pre))
+        return _mix(_streams(x, self.n), _cols(pre, self.n))
 
     def hc_pre(self, x):
         """[1,1,T,n*C] -> (y [1,1,T,C], post [1,1,T,n], comb [1,1,T,n*n]).
@@ -299,8 +299,8 @@ class TtMHCWrap(LightweightModule):
         i.e. the residual mixing applies comb^T (still doubly-stochastic).
         """
         n = self.n
-        res, cmb = _streams(residual, n), _cols(comb)
-        out = [ttnn.multiply(p, x) for p in _cols(post)]
+        res, cmb = _streams(residual, n), _cols(comb, n * n)
+        out = [ttnn.multiply(p, x) for p in _cols(post, n)]
         for i in range(n):
             for j in range(n):
                 out[j] = ttnn.addcmul(out[j], res[i], cmb[i * n + j])
@@ -398,4 +398,4 @@ class TtMHCHead(LightweightModule):
         tp_sum = self._tp_sum if self.tp_factor > 1 else None
         mixes = _project(x, self.fn_T, self.norm_eps, self.ckc, tp_sum, self.tp_factor)
         pre = ttnn.add(ttnn.sigmoid(ttnn.add(ttnn.mul(mixes, self.a), self.base)), self.eps)
-        return _mix(_streams(x, self.n), _cols(pre))
+        return _mix(_streams(x, self.n), _cols(pre, self.n))
