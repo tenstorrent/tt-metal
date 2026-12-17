@@ -543,7 +543,7 @@ class _Stage:
 
     def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False):
         mla = self.pass2[layer]
-        scheduled = consecutive and self.window is not None and self.window.lookahead
+        scheduled = consecutive and self.window is not None
         index_set = pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
@@ -765,9 +765,9 @@ def test_two_bank_traced(mesh_device, window_format):
     with every ring row set to a sentinel (NaN bytes), so a replay that skips a ring write leaves the sentinel and
     differs from eager, and a row that reads a ring row its chunk did not write turns NaN and fails the comparison."""
     stage = _Stage(mesh_device, window_format)
-    # Keep the standalone capture for the ring and serial paths. Capture
-    # the producer and its actual consumer together for a scheduled window.
-    paired = stage.window is not None and stage.window.lookahead
+    # Trace the ring standalone. For shared windows, capture
+    # the producer and its consumer together.
+    paired = stage.window is not None
     layers = LOOP_LAYERS if paired else LOOP_LAYERS[:1]
     schedule = SCHEDULES["two_slots"]
 
@@ -860,8 +860,8 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
                     attention=functools.partial(
                         stage.pass2[L].pass2_attention,
                         index_set=0,
-                        prepare_next=bool(stage.window and stage.window.lookahead and next_step),
-                        window_prepared=bool(stage.window and stage.window.lookahead and not next_step),
+                        prepare_next=bool(stage.window and next_step),
+                        window_prepared=bool(stage.window and not next_step),
                     ),
                 )
                 outs.append(stage.output_to_torch(out, start))
