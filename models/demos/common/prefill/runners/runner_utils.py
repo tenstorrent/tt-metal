@@ -101,10 +101,8 @@ def open_mesh_device(
         fabric_config,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fabric_router_config,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+        router_config=fabric_router_config,
     )
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(*mesh_shape), l1_small_size=l1_small_size, trace_region_size=trace_region_size
