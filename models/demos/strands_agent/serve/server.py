@@ -123,7 +123,9 @@ class Runtime:
         self.counts = {"ok": 0, "422": 0, "5xx": 0}
         self.e2e = deque(maxlen=SAMPLES)
         self.encode = deque(maxlen=SAMPLES)
-        self.seen_batches = set()
+        # The one worker finishes batches in order, so a result from a newer batch than the last one counted starts the
+        # next batch's histogram entry; this keeps the dedup state to one id.
+        self.last_batch_id = 0
         self.queue_wait = deque(maxlen=SAMPLES)
         self.device = deque(maxlen=SAMPLES)
         self.batch_requests = deque(maxlen=SAMPLES)
@@ -217,6 +219,10 @@ class Runtime:
         gc.collect()
 
     async def submit(self, qs):
+        # The worker may have failed while this request was tokenizing; _fail() only resolves the futures pending
+        # at that moment, so a request registered afterwards would wait forever.
+        if self.state == "failed":
+            raise HTTPException(503, self.error)
         fut = self.loop.create_future()
         self.next_id += 1
         self.pending[self.next_id] = fut
@@ -224,6 +230,19 @@ class Runtime:
         self.task_q.put({"id": self.next_id, "qs": qs, "t_submit": t_submit})
         msg = await fut
         return {**msg, "t_submit": t_submit}
+
+    def record_ok(self, msg, e2e_ms, encode_ms):
+        """Metrics of one successful request; each batch's size is counted once, by its first result."""
+        timing = msg["timing"]
+        self.counts["ok"] += 1
+        self.e2e.append(e2e_ms)
+        self.encode.append(encode_ms)
+        self.queue_wait.append((timing["t_batch_start"] - msg["t_submit"]) * 1000)
+        self.device.append(timing["device_ms"])
+        if timing["batch_id"] > self.last_batch_id:
+            self.last_batch_id = timing["batch_id"]
+            self.batch_requests.append(timing["batch_requests"])
+            self.batch_questions.append(timing["batch_questions"])
 
     def stats(self):
         return {
@@ -295,16 +314,7 @@ def create_app(config=None, start_worker=True) -> FastAPI:
         if not msg["ok"]:
             reject(msg["status"], msg["detail"])
         ms = (time.perf_counter() - t0) * 1000
-        timing = msg["timing"]
-        rt.counts["ok"] += 1
-        rt.e2e.append(ms)
-        rt.encode.append(encode_ms)
-        rt.queue_wait.append((timing["t_batch_start"] - msg["t_submit"]) * 1000)
-        rt.device.append(timing["device_ms"])
-        if timing["batch_id"] not in rt.seen_batches:
-            rt.seen_batches.add(timing["batch_id"])
-            rt.batch_requests.append(timing["batch_requests"])
-            rt.batch_questions.append(timing["batch_questions"])
+        rt.record_ok(msg, ms, encode_ms)
         return JSONResponse({"model": cfg["model_name"], **msg["result"], "latency_ms": round(ms, 2)})
 
     @app.get("/health")

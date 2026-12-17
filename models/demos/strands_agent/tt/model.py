@@ -100,23 +100,34 @@ def _traced_batch(count, S, max_tokens):
 
 
 def plan_batches(
-    lengths, max_batch=MAX_BATCH, max_tokens=MAX_BATCH_TOKENS, traced=False, bucket=Qwen36Model._mask_bucket_for
+    lengths,
+    max_batch=MAX_BATCH,
+    max_tokens=MAX_BATCH_TOKENS,
+    traced=False,
+    bucket=Qwen36Model._mask_bucket_for,
+    counts=None,
 ) -> list[list[int]]:
     """Group prompt indices into forwards at the lowest estimated cost.
 
     Prompts are sorted by length. Each group is a run of that order padded to the bucket of its longest prompt,
     with len(group) <= max_batch and len(group) * bucket <= max_tokens (one prompt always fits).
     traced: the decider runs traceable groups as traces, which pad the rows up to TRACE_BATCHES (costed as such).
-    bucket: length -> bucket."""
+    bucket: length -> bucket.
+    counts: selected positions per prompt (None: all traceable); a group with more than TRACED_P runs eagerly,
+    so it is costed without trace padding."""
     order = sorted(range(len(lengths)), key=lambda i: lengths[i])
     buckets = [bucket(lengths[i]) for i in order]
+    widths = [1] * len(order) if counts is None else [counts[i] for i in order]
     best = [0.0] + [math.inf] * len(order)
     start = [0] * (len(order) + 1)
     for j in range(1, len(order) + 1):
+        widest = 0  # most selected positions in the group order[j - size : j]
         for size in range(1, min(max_batch, j) + 1):
             if size > 1 and size * buckets[j - 1] > max_tokens:
                 break
-            rows = (traced and _traced_batch(size, buckets[j - 1], max_tokens)) or size
+            widest = max(widest, widths[j - size])
+            traceable = traced and widest <= TRACED_P
+            rows = (traceable and _traced_batch(size, buckets[j - 1], max_tokens)) or size
             cost = best[j - size] + FWD_FIXED_MS + TOKEN_MS * rows * buckets[j - 1]
             if cost < best[j]:
                 best[j], start[j] = cost, j - size
@@ -204,9 +215,12 @@ class StrandsDecider:
             return next((t for t in TRACED_S if t >= S), S)
         return S
 
-    def plan(self, lengths) -> list[list[int]]:
-        """plan_batches with this decider's limits, trace padding and buckets (the grouping its forwards use)."""
-        return plan_batches(lengths, self.max_batch, self.max_batch_tokens, traced=self.trace, bucket=self._bucket)
+    def plan(self, lengths, counts=None) -> list[list[int]]:
+        """plan_batches with this decider's limits, trace padding and buckets (the grouping its forwards use).
+        counts: selected positions per prompt (None: all within TRACED_P)."""
+        return plan_batches(
+            lengths, self.max_batch, self.max_batch_tokens, traced=self.trace, bucket=self._bucket, counts=counts
+        )
 
     def hidden_rows_batch(self, seqs: list[list[int]], positions: list[list[int]]) -> list[torch.Tensor]:
         """Post-final-norm hidden rows of the given token positions of each prompt, fp32 [len(positions), dim].
@@ -218,7 +232,7 @@ class StrandsDecider:
                 raise ValueError(f"Prompt has {len(ids)} tokens; supported range is 1..{self.max_seq_len}.")
             assert all(0 <= p < len(ids) for p in pos), "position out of range"
         out = [None] * len(seqs)
-        for group in self.plan([len(ids) for ids in seqs]):
+        for group in self.plan([len(ids) for ids in seqs], [len(pos) for pos in positions]):
             rows = self._forward_batch([seqs[i] for i in group], [positions[i] for i in group])
             for i, r in zip(group, rows):
                 out[i] = r

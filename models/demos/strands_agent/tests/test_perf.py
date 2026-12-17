@@ -77,7 +77,7 @@ def test_strands_decider_latency(mesh_device):
                 decider.question_logits_batch(qs)
                 runs.append((time.perf_counter() - start) * 1000)
             times[len(qs)] = statistics.median(runs)
-        forwards = len(decider.plan([len(q.input_ids)] * BATCH))
+        forwards = len(decider.plan([len(q.input_ids)] * BATCH, [1 + len(q.option_positions)] * BATCH))
         rows.append((len(q.input_ids), times[1], times[BATCH], forwards))
 
     logger.info(f"{'tokens':>7} {'B=1 ms':>8} {'B=32 ms':>9} {'forwards':>9} {'questions/s':>12}")

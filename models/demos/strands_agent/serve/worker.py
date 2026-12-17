@@ -36,10 +36,15 @@ def eager_lengths(max_seq_len, traced_s):
 
 
 def traced_shapes(decider, max_seq_len, traced_s, trace_batches):
+    """(B, S, length) of every traced shape a prompt of at most max_seq_len tokens can reach.
+
+    A traced bucket S may exceed max_seq_len (e.g. 2048 for max_seq_len 1500, or 4096 for 3000 with traced buckets
+    only); it is warmed with a max_seq_len-token prompt, which pads to S, the largest bucket reachable."""
+    reachable = {decider._bucket(n) for n in range(1, max_seq_len + 1)}
     return [
-        (B, S)
+        (B, S, min(S, max_seq_len))
         for S in traced_s
-        if S <= max_seq_len
+        if S in reachable
         for B in trace_batches
         if B * S <= decider.max_batch_tokens and B <= decider.max_batch
     ]
@@ -50,8 +55,8 @@ def warmup(decider, cfg, log):
 
     max_seq_len = cfg["max_seq_len"]
 
-    def run(B, S):
-        decider.hidden_rows_batch([[1] * S] * B, [[S - 1]] * B)
+    def run(B, length):
+        decider.hidden_rows_batch([[1] * length] * B, [[length - 1]] * B)
 
     if cfg["warmup_eager"] and not cfg["traced_buckets_only"]:
         for bucket, length in eager_lengths(max_seq_len, TRACED_S):
@@ -62,8 +67,8 @@ def warmup(decider, cfg, log):
     shapes = traced_shapes(decider, max_seq_len, TRACED_S, TRACE_BATCHES)
     for n_pass in range(2 if cfg["trace"] else 1):
         t = time.perf_counter()
-        for B, S in shapes:
-            run(B, S)
+        for B, _, length in shapes:
+            run(B, length)
         log(f"warmup traced pass {n_pass + 1}: {len(shapes)} shapes, {time.perf_counter() - t:.1f} s")
 
 

@@ -70,7 +70,7 @@ One device worker process batches the questions of concurrent requests into shar
 python -m models.demos.strands_agent.serve.client --wait-ready 900 --save /tmp/answers.json
 # load test: 3000 requests of 128 tokens, 128 in flight over 4 client processes; prints latency percentiles and req/s
 python -m models.demos.strands_agent.serve.client --load 3000 --concurrency 128 --route --tokens 128 --procs 4
-# batcher unit tests (CPU only)
-pytest -q models/demos/strands_agent/serve/test_batcher.py
+# server, batcher and warmup unit tests (CPU only)
+pytest -q models/demos/strands_agent/serve/
 ```
 `client.py --help` lists the other options (open-loop `--rate`, `--questions` per request).

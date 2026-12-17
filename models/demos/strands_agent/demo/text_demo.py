@@ -106,7 +106,7 @@ def test_strands_decider_text_demo(mesh_device):
 
     def run(idx, label):
         batch = [qs[i] for i in idx]
-        groups = decider.plan([len(q.input_ids) for q in batch])
+        groups = decider.plan([len(q.input_ids) for q in batch], [1 + len(q.option_positions) for q in batch])
         logger.info(f"[{label}] {len(batch)} questions in {len(groups)} forwards: {[len(g) for g in groups]}")
         start = time.perf_counter()
         out = decider.question_logits_batch(batch)
