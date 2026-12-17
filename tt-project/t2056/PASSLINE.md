@@ -105,3 +105,21 @@ The coordinator's three conditions for going ahead under the rule of message id 
 - HyperFlow (lane job 435): lines 1-7, 9 and 10 hold (line 3: nine seam pictures, no visible seam; line 10: the three
   lowest-PSNR frames side by side, no visible difference); line 8 waits on its VBench rows.
 - LightX2V (lane send lx-2): seconds read (decode 1.399 s at 64, 1.193 s at 32); lines not judged yet.
+- 01:20 PST 12-17, Flash 10 at once (blx04 broker job 341, exit 0; 10 timed clips an arm after one untimed clip of
+  that arm, kept encodes cleared before every timed clip): decode 1.418 s at 64 (1.410-1.423), 1.219 s at 32
+  (1.205-1.235), 0.199 s less; device seconds a clip 16.573 / 16.439 (0.134 s less; the 32 arm ran second, denoise
+  0.054 s and encode 0.015 s slower at a higher host load); 6 forwards, 0 program cache misses on timed clips.
+- 01:30 PST 12-17, LightX2V (lane send lx-2): lines 0, 1, 2, 4, 5, 6, 7 hold (seam own luma x 64: 1.008 1.007 1.003;
+  seam d columns 1.59 1.49 1.36, rows 2.04 2.17 2.07 against 2.48; hair band frame 0 +0.027 +0.035 +0.029;
+  background swim x 64: 0.996 0.996 1.002; luma within 0.06 grey level). Line 3 look (nine seam pictures): no seam at
+  32 that 64 lacks. Line 10 look (worst frames): halves alike. Line 8 device: background holds; subject 0.96674
+  against bar 0.96630 and motion smoothness 0.99106 against bar 0.99091 are within 0.002 of their bars: CPU rows asked.
+- 01:35 PST 12-17, hair crops of HyperFlow and LightX2V re-aimed at the head (fringe window x512 y48, waves window
+  x480 y288; the automatic window sat on the microphone and chair): fine detail at 32 over 64 between 1.013 and 1.057
+  on every seed, frame and window; my look at six of the pairs: no hair loss, no seam.
+- 01:35 PST 12-17, update of message ids 7079 / 7080 / 7083 taken: no model is ended or called failed here; a miss is
+  reported with its numbers and its clips and pictures (both arms' clips are now in each model's private folder);
+  lines 5 and 6 read still-area differences: line 6's window is about 60 % of the frame with the subject masked out
+  and a still camera on HyperFlow and LightX2V, on Flash the camera moves (1.2 px a frame pair) so its still-area
+  rows hold camera motion; no stop rests on them alone. Hand-overs of all three models wait for ltx-rt-mac's look.
+  Against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058.

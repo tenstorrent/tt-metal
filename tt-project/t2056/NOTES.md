@@ -1,5 +1,46 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 01:47 PST (run 8349, after its 3rd compaction; read this first)
+
+Done in run 8349
+- Private pair folders complete for all three models (both arms' clips, seam, worst, hair f0/f8 2x crops, side by
+  side): /home/smarton/fasth3/private/t2056/{flash,hf,lx}/. ROWS 'folder complete' notes sent for hf and lx.
+- HANDOVER.md written (working file, NOT sent: no note to sulphur from this task; all three wait for ltx-rt-mac's
+  look, message ids 7077 / 7080). HF_STATUS and LX_STATUS placeholders still to fill.
+- Orders 7079 / 7080 / 7083 / 7085 acked: no model ended or called failed; motion named beside lines 5 / 6; rows go
+  in the result's message (one line per arm: seeds, baseline clip, arm clip, seconds); Console line per model; the
+  Sol-Attn stack job of 7085 is not this task's and is not started here.
+- Lane yyz2-c21u08 fell out at 01:35 PST: broker status 'device HELD, refused to tenants: device recovery: chip(s)
+  left PCIe bus'; from 01:36 PST no ssh banner through the forward (rc 255). `lane2056c` ended rc 75, hf-b10 and
+  lx-b10 not sent there. No reset, reboot or tunnel by us.
+- So both 10-at-once jobs go to blx04's broker with a reason line: body `job2056-b10m.sh <lx|hf> 570`, chain
+  `chain2056-b10m.sh lx hf` (state /home/smarton/fasth3/data/t2056/<m>-b10.state, steps in chain-steps.log there,
+  rows in out/<m>-b10/rows.jsonl). drive2056.py `_run_batch` now skips an arm whose `batch` row the root already
+  has: hf (22 clips x 20.3 s) does not fit one 600 s job, so its first job runs arm srv and is cut before ov32
+  (exit 7), the chain sends again and the second job runs ov32. lx fits one job (about 400 s).
+
+Running (detached from run 8349)
+- `b10m2056`: rc file tt-project/state/runs/8349/b10m2056.rc, log .../b10m2056.log. lx-b10 try 1 = blx04 broker
+  job 349, submitted 01:43:49 PST (first submit refused at 01:43:11: 2 jobs of another owner waited).
+- `vbcpu2`: CPU VBench of hf and lx on yyz2-d26u08, rc file tt-project/state/runs/8349/vbcpu2.rc; 16 of 24 parts
+  done at 01:45 PST (hf motion_smoothness parts take about 730 s each).
+
+Next steps
+1. vbcpu2.rc exists: `cd /home/smarton/fasth3/data/t2056/read/<m> && cat vb/*.log vbcpu/*.log > vb.all` (CPU last)
+   for hf and lx, then `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t2056/judge2056.py
+   <m> --vbench /home/smarton/fasth3/data/t2056/read/<m>/vb.all` -> line 8 on CPU, verdict (a miss is a miss with
+   numbers; nothing is ended).
+2. b10m2056.rc exists: `python3 /tmp/b10sum_2056.py lx|hf` (or read out/<m>-b10/rows.jsonl: `batch` rows per arm),
+   chain-steps.log; a failed job: last 20 log lines and first error line. Book seconds:
+   `tt-project/harness/bin/fasth3-box-hours add blx04 2056 <s> <what>` per job (Flash job 341, about 510 s, too
+   if not booked).
+3. Fill HF_STATUS / LX_STATUS in HANDOVER.md; fix its line 14 (lane pair jobs ran task 2054's export
+   tree-d6bd9cd803a3 with build-91b739f8f40b; blx04 jobs ran tree-0f426385c2fe).
+4. PASSLINE.md: append line 8 on CPU, the lane's fall-out and blx04 route (hf one arm per job), b10 outcomes.
+5. result.json in the run dir of the run that finishes: `message` with rows per model, clip paths one line per
+   arm, motion named, Console line, Flash line-4 miss as a miss, folders, HANDOVER.md path, no note sent; cells;
+   no_push. Commit with tp-commit; `tp-commit --check` lists none of ours.
+
 ## State 2026-12-17 01:13 PST (run 8344, hand-off `waiting`; read this first)
 Done in this run after the section below:
 - Flash (a) CPU rescore done (yyz2-d26u08): subject 0.91290 (bar 0.90960), background 0.94084 (bar 0.94015), motion

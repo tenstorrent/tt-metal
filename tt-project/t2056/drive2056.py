@@ -219,14 +219,28 @@ def _clip(pipeline, prompt, kw, arm, seed, kind, rnd, batch=None):
 def _run_batch(pipeline, prompt, kw):
     """10 at once (task 2055's b10_2055.py): per arm one untimed clip of that arm, then BATCH requests back to back
     from seed 42 on, the kept encodes cleared before each; the clock of an arm starts at its first timed clip. Both
-    arms in this one job (no resume across jobs); an arm is cut before it starts, never inside, but a stop ends it."""
+    arms in one job where they fit; an arm is cut before it starts, never inside, but a stop ends it. An arm that an
+    earlier job of this root finished (its `batch` row) is not run again: where both arms do not fit in a job's
+    600 s (HyperFlow on blx04) the next job runs the other arm, again after one untimed clip of that arm."""
     from concurrent.futures import ThreadPoolExecutor
 
     seeds = list(range(42, 42 + BATCH))
     clip_s, first = float(os.environ.get("T2056_CLIP_S", "17")), 30.0  # the process's first clip costs about 30 s more
-    got = 0
+    done = set()
+    if (ROOT / "rows.jsonl").exists():
+        for line in (ROOT / "rows.jsonl").read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("row") == "batch":
+                done.add(row.get("arm"))
+    got = sum(arm in done for arm in ARMS)
     with ThreadPoolExecutor(1) as pool:
         for arm in ARMS:
+            if arm in done:
+                _append({"row": "skip", "arm": arm, "why": "this root has the arm's batch row from an earlier job"})
+                continue
             need = 1.04 * (1 + BATCH) * clip_s + first + 8
             if (ROOT / "stop").exists() or time.time() + need > DEADLINE:
                 _append({"row": "cut", "at_arm": arm, "need_s": round(need, 1), "left_s": round(DEADLINE - time.time(), 1)})
