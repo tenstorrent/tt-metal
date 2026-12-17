@@ -64,10 +64,11 @@ with `PERF_TILE_SIZES`:
 | 4-face | `(32, 32)` | Default FPU, pack and unpack path |
 | 1-face | `(16, 16)` | MX-legal single-face path |
 | 2-face narrow | `(32, 16)` | Different face grid and strides |
-| Tiny | `(1, 32)` | Tiny-tile MOP (shared with 2/4/8×32) |
+| Tiny | `(1, 32)` | Tiny-tile MOP (shared with 4/8×32) |
+| Tiny, model shape | `(2, 32)` | Same MOP; the tile production Quasar models run |
 
-Skip sizes the functional set lacks (`pack_untilize` keeps `(32, 32)` and
-`(1, 32)`). Keep the existing MX, unpack-to-dest, and 32-bit Dest filters.
+Skip sizes the functional set lacks (`pack_untilize` keeps `(32, 32)`,
+`(1, 32)` and `(2, 32)`). Keep the existing MX, unpack-to-dest, and 32-bit Dest filters.
 Do not add all of `(1, 2, 4, 8, 16)×32`, and do not hardcode `(16, 16)` or
 `(32, 32)` as the only perf tile.
 
