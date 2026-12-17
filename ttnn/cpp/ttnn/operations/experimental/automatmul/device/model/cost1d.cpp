@@ -546,6 +546,16 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
+    if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
+        // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
+        // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
+        // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
+        // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
+        // (A / B only; held until its pick moves are measured: Galaxy sub84 / sub86o in place ibw 8 -> 16, QB2
+        // sub86o in place and d1-d3 sub84 / sub86o in0 tt -> amm)
+        const double chb = noc::ch_bclk(f);
+        return (occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) + act_b / chb) / fk;
+    }
     if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
         return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
     }
@@ -641,17 +651,20 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                 y = (y + 1) % noc::GY;
             }
         };
+        // FIT (DESIGN.md 2.48 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
+        // 1088 B = 17 data flits + 1), not its bytes / 64; "bytes" below are flit-bytes (flits x FLIT)
+        const double tile_b = double(noc::flits(double(w_tb)) * noc::FLIT);
         for (int64_t i = 0; i < n; ++i) {
             const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2 + g.oy};
             if (cfg.l1b) {
-                const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
+                const double row_b = double(std::min(Nt, (i + 1) * pcn) - i * pcn) * tile_b / double(src.size());
                 for (const XY& s : src) {
                     add(s, dst, row_b);
                 }
             } else {
                 for (int64_t c = i * pcn; c < std::min(Nt, (i + 1) * pcn); ++c) {
                     for (int64_t k = 0; k < 8; ++k) {
-                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, double(w_tb) / 8.0);
+                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, tile_b / 8.0);
                     }
                 }
             }
