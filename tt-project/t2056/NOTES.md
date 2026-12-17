@@ -1,5 +1,25 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 00:50 PST (run 8344)
+
+- Lane staged 00:40 PST without the cpu lock (coordinator's 00:38 PST update; nice 19, noted). Ledger entry of the
+  lane folder: `ttp machines change` #11409 (undo `ssh yyz2-c21u08 rm -rf /mnt/raid/smarton/fasth3-c21u08/t2056`,
+  expires 12-20 00:40 PST).
+- Chain `lane2056` (lx then hf) detached 00:40 PST: log and rc in tt-project/state/runs/8344/lane2056.{log,rc};
+  steps in /home/smarton/fasth3/data/t2056/lane-chain.state; clips land in /home/smarton/fasth3/data/t2056/out/<lx|hf>.
+  A later run that finds the rc file of a dead run: relaunch the same chain (it adopts the broker job from its state).
+- Flash follow-up (coordinator 00:38 PST; the line-4 miss stays a miss): (c) hair crop pairs hold, (b) both looks hold
+  (PASSLINE.md "After the clips"). (a) VBench device scoring detached as `vbflash` 00:47 PST
+  (`fasth3-score --device --list /home/smarton/fasth3/data/t2056/read/flash/vb.list`; logs read/flash/vb/*.log).
+  Next: `cat read/flash/vb/*.log > read/flash/vb.all; judge2056.py flash --vbench read/flash/vb.all`; a line within
+  0.002 of its bar gets a CPU rescore (`fasth3-score --list`, never yyz2-c31u02 01:00-06:00 PST). All three hold ->
+  Flash 10 at once on blx04's broker (both arms in one job, each arm a block) and the hand-over file with the missed
+  line in its first lines; any fails -> Flash closed.
+- Per lane model once its job is complete: check the log (overlap 64/32 seen, forwards, 0 cache misses, first clip
+  against its twin), `bash tt-project/t2056/read2056.sh <m>`, `secs2056.py <m>`, `judge2056.py <m>`, the looks of
+  lines 3 and 10, hair pairs on a line-4 miss (`hair2056.py <m> <seed> x,y`, window from hair-find-s<seed>.jpg),
+  `vblist2056.sh <m>` + device scoring, ROWS note, on a pass the 10 at once on the lane's broker and the hand-over.
+
 ## State 2026-12-17 00:35 PST (end of run 8338; hand-off `waiting` on the cpu lock of yyz2-c21u08)
 
 ### Flash voice + picture (cell flash-voice-pair): DONE, verdict MISS on line 4, no 10 at once, no hand-over

@@ -77,4 +77,21 @@ seconds against 8.0 s.
 On a pass: 10 requests of the model at once in one job, both arms, e2e / 10, beside the single-clip split.
 
 ## After the clips
-(nothing yet)
+
+### 2026-12-17 00:50 PST, Flash voice + picture: the looks that follow the miss of line 4 (coordinator's update of 00:38 PST)
+
+The miss of line 4 stays a miss (hair band at frame 0, seed 42: overlap 32 is 0.0110 under 64, the bar is 0.0077).
+The coordinator's three conditions for going ahead under the rule of message id 3135:
+
+- (c) 2x crop pairs of the hair region, frames 0 and 8, seeds 42-44 (overlap 64 left, 32 right, labelled; hair2056.py,
+  window x432 y0 336x192 = hairline, forehead and eyes; second window `beard` x432 y192): no visible loss of hair
+  detail in any of the six pairs. Fine detail (mean |Laplacian|) of 32 over 64 in the hair window: s42 1.006 / 1.015
+  (frame 0 / 8), s43 1.011 / 1.013, s44 1.016 / 0.996; beard window 1.003 / 1.000, 1.016 / 1.040, 1.035 / 0.999.
+  The frame-0 loss of the band sits on the jacket and chain (window `loss`: s42 x480 y336 0.968, s43 x624 y288 0.978,
+  s44 x528 y384 0.974 at frame 0; 0.993 / 1.018 / 0.994 at frame 8): at 2x the s42 pair shows at most marginally
+  softer chain highlights. Holds.
+- (b) both looks: line 3 (the three widest seam-difference places per seed at 2x and at 8x local contrast, frame 121
+  and the frame of largest difference; nine pictures seam-s<seed>-<n>.png): no visible seam in either arm, 32 looks
+  like 64. Line 10 (worst-s<seed>.png, the frame of lowest PSNR per seed, 41.22 / 41.67 / 41.57 dB): no visible
+  difference at full frame. Holds.
+- (a) VBench on the device backend: sent 00:47 PST (detached `vbflash`), not read yet.
