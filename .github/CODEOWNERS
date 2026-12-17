@@ -356,6 +356,7 @@ tests/tt_metal/tt_metal/llk/**/CMakeLists.txt @tenstorrent/metalium-developers-i
 tests/tt_metal/tt_metal/perf_microbenchmark/routing/ @ubcheema @aagarwalTT @SeanNijjar @nnyamagoudar-TT @kzhaoTT
 tests/tt_metal/tt_metal/sfpi/ @nathan-TT @kstevensTT
 tests/tt_metal/tt_metal/sfpi/**/CMakeLists.txt @nathan-TT @kstevensTT @tenstorrent/metalium-developers-infra
+tests/tt_metal/tt_metal/test_kernels/compute/ @abhullar-tt @aagarwalTT @jbaumanTT @tt-asaigal @tt-aho @cfjchu @sidnadTT @kstevensTT @tenstorrent/low-level-team-wh-bh @tenstorrent/low-level-team-quasar
 tests/tt_metal/tt_metal/test_kernels/device_print @tenstorrent/metalium-developers-triage
 tests/tt_metal/tt_metal/test_kernels/sfpi/ @nathan-TT @kstevensTT
 
