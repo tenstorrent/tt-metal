@@ -67,17 +67,33 @@ def _hit_keep(rows_lane, rows_slot, lanes, rs, dt=torch.bfloat16):
     return hit.to(dt), keep.to(dt)
 
 
-def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=torch.bfloat16, lo=None) -> RoundTables:
-    """p_ctx [lanes]: anchor positions of the verify round whose taps are appended (D5); p_blk [lanes]: anchors p' of the draft block (p' = p + ADV); lo [lanes]: first position each lane's ring holds keys
+def build_tables(
+    cfg: DraftConfig,
+    lanes: int,
+    p_ctx,
+    p_blk,
+    q_heads: int,
+    dt=torch.bfloat16,
+    lo=None,
+    lean: bool = False,
+    rows: int = LANE_ROWS,
+) -> RoundTables:
+    """``rows`` = block rows per lane R (D-759: 8 = B 4, 4 = B 8, 2 = B 16; lanes * R = n <= 32). p_ctx [lanes]: anchor positions of the verify round whose taps are appended (D5); p_blk [lanes]: anchors p' of the draft block (p' = p + ADV); lo [lanes]: first position each lane's ring holds keys
     for (None = 0; a cold lane that started generating at P passes P, see ``ring.vis_mask``)."""
-    rs, n = cfg.ring_slots, lanes * LANE_ROWS
+    rs, n = cfg.ring_slots, lanes * rows
     cpos = np.array([p_ctx[r % lanes] + r // lanes for r in range(n)])  # verify layout
-    bpos = np.array([p_blk[r // LANE_ROWS] + r % LANE_ROWS for r in range(n)])  # lane-major
+    bpos = np.array([p_blk[r // rows] + r % rows for r in range(n)])  # lane-major
     cc, cs = R.rope_rows(cpos, cfg.hd, cfg.theta, dt)
     bc, bs = R.rope_rows(bpos, cfg.hd, cfg.theta, dt)
-    ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
-    bh, bk = _hit_keep([r // LANE_ROWS for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
-    mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
+    if (
+        lean
+    ):  # D-749 R-T1: the ring path (``DraftFused(ring=True)``) computes its slots on the device and never reads the hit / keep tables (~0.5 ms of host numpy per round: 2 x [lanes, 1, RS, 32] fp32): None
+        ch = ck = bh = bk = None
+        mask = R.additive_mask_fast(list(p_blk), rows, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
+    else:
+        ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
+        bh, bk = _hit_keep([r // rows for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
+        mask = R.additive_mask(list(p_blk), rows, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
     return RoundTables(cc, cs, ch, ck, bc, bs, bh, bk, mask, tuple(int(x) for x in p_ctx), tuple(int(x) for x in p_blk))
 
 
@@ -94,6 +110,7 @@ class DraftTT:
         allreduce=None,
         head_dtype=BF16,
         place=None,
+        lane_rows: int = LANE_ROWS,
     ):
         """rank: ``weights.shard_weights`` output (torch, bf16); embed [vocab, hidden] bf16 (the target's table); lm_head_shard [vocab_per, hidden].
         ``place`` (``draft/place.py``): where the tensors live (default one device); with a ``Mesh`` / ``ViewRank`` placement ``rank`` is ``place.stack_ranks(...)`` and ``lm_head_shard`` a ``PerRank``.
@@ -104,9 +121,10 @@ class DraftTT:
         if s.kv_heads != 1:
             raise ValueError("DraftTT is the per-rank program of the TP design: exactly one KV head per rank")
         self.dev, self.cfg, self.s, self.lanes, self.rank = dev, cfg, s, lanes, rank
+        self.R = lane_rows  # block rows per lane (D-759: 8 = B 4, 4 = B 8, 2 = B 16)
         self._mm_cache = {}
         self.mm_explicit = 0  # matmuls issued with an explicit program config (a test hook)
-        self.n = lanes * LANE_ROWS
+        self.n = lanes * self.R
         self.allreduce = allreduce or (lambda x: x)
         self.ckc = ttnn.init_device_compute_kernel_config(
             dev.arch(),
@@ -118,7 +136,7 @@ class DraftTT:
         h, hd, qd = cfg.hidden, cfg.hd, s.q_heads * cfg.hd
         self.qd = qd
         # ---- constants
-        self.shift = self._t(_shift(self.n, LANE_ROWS))
+        self.shift = self._t(_shift(self.n, self.R))
         self.expand = self._t(_expand(cfg))
         self.rot_q = self._t(_rot(hd, s.q_heads))
         self.rot_k = self._t(_rot(hd, 1))
@@ -306,9 +324,9 @@ class DraftTT:
         self.ring_rows(l, k, v, T)
         # Q [32 lane-major rows, qh*hd] -> [lanes, 1, qh * 8 (head, row), hd]
         q4 = ttnn.to_layout(q, RM)
-        q4 = ttnn.reshape(q4, (B, LANE_ROWS, qh, hd))
+        q4 = ttnn.reshape(q4, (B, self.R, qh, hd))
         q4 = ttnn.permute(q4, (0, 2, 1, 3))
-        q4 = ttnn.reshape(q4, (B, 1, qh * LANE_ROWS, hd))
+        q4 = ttnn.reshape(q4, (B, 1, qh * self.R, hd))
         q4 = ttnn.to_layout(q4, TILE)
         kt = ttnn.transpose(self.ringK[l], -2, -1)  # [lanes, 1, hd, RS]
         sc = ttnn.matmul(q4, kt, dtype=FP32, memory_config=DRAM, compute_kernel_config=self.ckc)
@@ -320,7 +338,7 @@ class DraftTT:
             pr, self.ringV[l], dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc
         )  # [lanes, 1, qh * 8, hd]
         o = ttnn.to_layout(o, RM)
-        o = ttnn.reshape(o, (B, qh, LANE_ROWS, hd))
+        o = ttnn.reshape(o, (B, qh, self.R, hd))
         o = ttnn.permute(o, (0, 2, 1, 3))
         o = ttnn.reshape(o, (1, 1, self.n, qh * hd))
         o = ttnn.to_layout(o, TILE)
@@ -437,7 +455,7 @@ class DraftTT:
         sel = torch.zeros(B * k, self.n)
         for u in range(B):
             for j in range(k):
-                sel[u * k + j, u * LANE_ROWS + 1 + j] = 1.0
+                sel[u * k + j, u * self.R + 1 + j] = 1.0
         rows = ttnn.matmul(
             self.up(sel), hid, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc
         )  # [1,1,B*K,hidden]
@@ -469,7 +487,7 @@ class DraftTT:
             sel = torch.zeros(B * k, self.n)
             for u in range(B):
                 for j in range(k):
-                    sel[u * k + j, u * LANE_ROWS + 1 + j] = 1.0
+                    sel[u * k + j, u * self.R + 1 + j] = 1.0
             self._sel[k] = self.up(sel)
         return self._sel[k]
 

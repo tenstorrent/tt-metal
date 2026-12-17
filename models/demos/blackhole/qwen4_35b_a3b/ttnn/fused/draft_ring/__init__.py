@@ -21,8 +21,10 @@ LANE_ROWS = 8
 POS_WORDS = 16  # one 64 B page
 
 
-def reference_ring_write(ring: np.ndarray, rows: np.ndarray, p, row_layout: int) -> np.ndarray:
-    """ring [B, RS, hd] (a copy is returned), rows [32, hd]; row of (lane u, j) = u * 8 + j (layout 0) or j * B + u (layout 1) lands in slot (p_u + j) % RS. Layout 2 (a prefill chunk): ``p`` = (lane, p0): row r of the 32
+def reference_ring_write(
+    ring: np.ndarray, rows: np.ndarray, p, row_layout: int, lane_rows: int = LANE_ROWS
+) -> np.ndarray:
+    """ring [B, RS, hd] (a copy is returned), rows [32, hd]; row of (lane u, j) = u * R + j (layout 0) or j * B + u (layout 1) lands in slot (p_u + j) % RS. Layout 2 (a prefill chunk): ``p`` = (lane, p0): row r of the 32
     consecutive rows lands in slot (p0 + r) % RS of that lane."""
     out = ring.copy()
     B, RS = ring.shape[0], ring.shape[1]
@@ -32,8 +34,8 @@ def reference_ring_write(ring: np.ndarray, rows: np.ndarray, p, row_layout: int)
             out[lane, (int(p0) + r) % RS] = rows[r]
         return out
     for u in range(B):
-        for j in range(LANE_ROWS):
-            r = u * LANE_ROWS + j if row_layout == 0 else j * B + u
+        for j in range(lane_rows):
+            r = u * lane_rows + j if row_layout == 0 else j * B + u
             out[u, (int(p[u]) + j) % RS] = rows[r]
     return out
 
@@ -58,6 +60,7 @@ class DraftRingWrite:
         mutant: int = 0,
         cores: int | None = None,
         lane: int = 0,
+        lane_rows: int = LANE_ROWS,
     ):
         rk = list(ring_k) if isinstance(ring_k, (list, tuple)) else [ring_k]
         rv = list(ring_v) if isinstance(ring_v, (list, tuple)) else [ring_v]
@@ -67,7 +70,7 @@ class DraftRingWrite:
             or hd % 32
             or not 1 <= B <= POS_WORDS
             or row_layout not in (0, 1, 2)
-            or (row_layout != 2 and B * LANE_ROWS > 32)
+            or (row_layout != 2 and (not 1 <= lane_rows <= 8 or B * lane_rows > 32))
             or not 0 <= lane < B
             or len(rk) != len(rv)
             or not rk
@@ -89,7 +92,7 @@ class DraftRingWrite:
         self.dev, self.B, self.RS, self.hd, self.layout, self.mutant = dev, B, RS, hd, row_layout, int(mutant)
         self.HT, self.L = hd // 32, len(rk)
         self.ring_k, self.ring_v, self.pos = rk, rv, pos
-        self.lane = lane
+        self.lane, self.R = lane, lane_rows
         self.units = self.L * 2 * (1 if row_layout == 2 else B) * self.HT
         self.cores = cores  # None: one unit per core up to the grid (a test forces fewer to run several units per core)
 
@@ -115,6 +118,7 @@ class DraftRingWrite:
         cta = [self.B, self.RS, self.layout, self.HT, self.L, ks, k_off, vs, v_off, self.lane]
         for t in (rows_k, rows_v, self.pos, self.ring_k[0], self.ring_v[0]):
             cta.extend(fp.accessor_args(t))
+        cta.append(getattr(self, "kernel_rows", self.R))
         addrs = [t.buffer_address() for t in (rows_k, rows_v, self.pos)]
         rings = [t.buffer_address() for t in self.ring_k + self.ring_v]
         rta = [(w.core, addrs + [w.start, w.count] + rings) for w in work]

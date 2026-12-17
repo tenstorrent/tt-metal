@@ -494,6 +494,7 @@ def build_mesh(model, mesh, a, K, say):
         warm=2,
         ks=(K,),
         merge=a.draft_merge,
+        lane_rows=K + 1 if a.users > 4 else None,
     )
     dr.profile = True
     say(f"mesh drafter up: 1 SPMD rank on {mesh}, opts {dr.ranks[0].o}, embed={a.drafter_embed}, trace={a.trace_draft}")
@@ -639,7 +640,7 @@ def parse(argv=None):
     ap.add_argument(
         "--draft-merge",
         default=os.environ.get("QWEN4_DRAFT_MERGE", "host"),
-        choices=["host", "dev", "check"],
+        choices=["host", "dev", "check", "devk", "checkk"],
         help="mesh drafter, D-738 2b (``draft/devmerge.py``): the per-chip top-16 merge on the host (measured) / on the device (all_gather + one top-k, trace A ends with trace B's inputs) / 'check' = host merge feeds B, the device merge is compared with it every round (merge_mismatch); env QWEN4_DRAFT_MERGE sets the default (a window's XENV)",
     )
     ap.add_argument(
@@ -648,7 +649,11 @@ def parse(argv=None):
         default="model",
         help="mesh drafter: share model.parts.emb.table or upload its own replicated copy",
     )
-    ap.add_argument("--fused", default="v3", help="FusedOpts spec of the draft ranks (dflash2f.FusedOpts.from_spec)")
+    ap.add_argument(
+        "--fused",
+        default=os.environ.get("QWEN4_DRAFT_FUSED", "v3"),
+        help="FusedOpts spec of the draft ranks (dflash2f.FusedOpts.from_spec); default: env QWEN4_DRAFT_FUSED (D-749: the window passes the drafter flags this way)",
+    )
     ap.add_argument(
         "--trace-draft",
         action="store_true",
@@ -732,6 +737,10 @@ def run(a) -> int:
     if W is None:
         raise SystemExit("QWEN4_WIDE=<W> must be set (8: K = 7)")
     K, B = W - 1, a.users
+    if (
+        B > 4 and B * W != 32
+    ):  # D-759: B = 8 -> W = 4 (K <= 3), B = 16 -> W = 2 (K = 1): B * W fills the 32-row verify tile
+        raise SystemExit(f"--users {B} needs QWEN4_WIDE={32 // B} (B * W = 32), got W={W}")
     if B != 4:
         raise SystemExit("G2 v1: B = 4 (the drafter packs 8 B rows into the 32-row tile)")
     if os.environ.get("QWEN4_DFL_TAPS") != "1":

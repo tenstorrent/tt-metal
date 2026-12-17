@@ -19,10 +19,10 @@
 // lane's 8 consecutive slots fall in, copying the rows' 32-element column block (two 16-element face rows per row) out
 // of the rows tile. Units never share a tile, so no cross-core step. A unit costs 2-3 tile reads + 1-2 tile writes.
 // Compile-time args: 0 B, 1 RS, 2 ROW_LAYOUT, 3 HT (= head_dim / 32), 4 L, 5 RK_STRIDE, 6 RK_OFF, 7 RV_STRIDE, 8 RV_OFF
-// (tiles), then TensorAccessorArgs of rows_k, rows_v, pos, ring_k, ring_v. Runtime args: 0 rows_k, 1 rows_v, 2 pos, 3
-// unit, 4 .. 4 + L - 1 the K ring addresses, then the L V ring addresses. Unit u: layer = u / (2 * B * HT), which = (u
-// / (B * HT)) % 2 (0 = K), lane = (u / HT) % B, c = u % HT. -DDR_MUTANT=1: write at slot p_u mod RS for every row (no
-// per-row advance): the test's negative control.
+// (tiles), 9 LANE0, then TensorAccessorArgs of rows_k, rows_v, pos, ring_k, ring_v, then R (rows per lane, D-759).
+// Runtime args: 0 rows_k, 1 rows_v, 2 pos, 3 unit, 4 .. 4 + L - 1 the K ring addresses, then the L V ring addresses.
+// Unit u: layer = u / (2 * B * HT), which = (u / (B * HT)) % 2 (0 = K), lane = (u / HT) % B, c = u % HT. -DDR_MUTANT=1:
+// write at slot p_u mod RS for every row (no per-row advance): the test's negative control.
 
 #include <cstdint>
 
@@ -51,8 +51,13 @@ void kernel_main() {
     constexpr auto pos_args = TensorAccessorArgs<rv_args.next_compile_time_args_offset()>();
     constexpr auto gk_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
     constexpr auto gv_args = TensorAccessorArgs<gk_args.next_compile_time_args_offset()>();
+    constexpr uint32_t LANE_R = get_compile_time_arg_val(
+        gv_args.next_compile_time_args_offset());  // block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: D-759)
     static_assert(RS % 32 == 0 && RS >= 64, "the ring is whole tiles");
-    constexpr uint32_t rows = ROW_LAYOUT == 2 ? 32 : 8, tile_bytes = 2048, pos_bytes = 64, l1_align = 64;
+    static_assert(
+        ROW_LAYOUT == 2 || (LANE_R >= 1 && LANE_R <= 8 && B * LANE_R <= 32),
+        "B lanes of R <= 8 rows within the 32-row tile");
+    constexpr uint32_t rows = ROW_LAYOUT == 2 ? 32 : LANE_R, tile_bytes = 2048, pos_bytes = 64, l1_align = 64;
     constexpr uint32_t BU = ROW_LAYOUT == 2 ? 1 : B;  // lanes a unit range runs over
 
     const auto rows_k = TensorAccessor(rk_args, get_arg_val<uint32_t>(0));

@@ -26,6 +26,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmerge import DeviceMerge
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmergek import DeviceMergeK
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DRAM, RM, TILE
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import LockstepDrafter
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import (
@@ -121,9 +122,14 @@ class MeshDrafter(LockstepDrafter):
         ``keep_hidden``: expose the block's hidden as ``last_hid`` (default: when not tracing; a traced A would have to return a capture-time tensor, see ``TraceStage``: the traced drafter's hidden is ``rows[k]``).
         ``merge`` (D-738 2b, ``devmerge``): ``host`` = the host merge (measured, default); ``dev`` = one all_gather + two top-ks + gathers (sort by global id; top-16 by value with the position as tie field) on the device, trace A ends with trace B's inputs (no host round trip between A and B);
         ``check`` = both: the host merge stays the one B reads, the device merge's results are compared with it every round (``merge_mismatch`` / ``merge_diff``).
+        ``devk`` / ``checkk`` (D-749 R1, default off): ``dev`` / ``check`` with the stock-op merge replaced by the two ``draft_merge`` single-core programs (``DeviceMergeK``: pack -> the same all_gather -> merge).
         """
-        if merge not in ("host", "dev", "check"):
-            raise ValueError(f"merge {merge!r}: host | dev | check")
+        if merge not in ("host", "dev", "check", "devk", "checkk"):
+            raise ValueError(f"merge {merge!r}: host | dev | check | devk | checkk")
+        self.mk = merge.endswith(
+            "k"
+        )  # D-749 R1: the merge as the two ``draft_merge`` kernels (``DeviceMergeK``) instead of the stock-op chain
+        merge = merge[:-1] if self.mk else merge
         super().__init__(ranks, W=W)
         r0 = ranks[0]
         self.spmd = len(ranks) == 1
@@ -174,7 +180,7 @@ class MeshDrafter(LockstepDrafter):
         if merge != "host":  # persistent constants / anchors of the device merge: allocated here, before any capture
             for k in self.ks:
                 self.dm[k] = [
-                    DeviceMerge(
+                    (DeviceMergeK if self.mk else DeviceMerge)(
                         r.place,
                         self.tp,
                         self.per,
@@ -238,6 +244,26 @@ class MeshDrafter(LockstepDrafter):
         """The verify model's own post-capture buffers the tracker flagged (K-H's by-design ``_cand`` / ``R_head`` / ``_traces[..]``): report only."""
         return trackernotes.NOTES.known()
 
+    def words_dev(self, k: int | None = None):
+        """D-749 R4 (K-H contract, default off): trace B's proposal words as a DEVICE tensor, replicated [1, 1, 1, 32] uint32 at a FIXED address (the persistent ``words[k]`` the traced stage B writes in place; word ``j B + u`` = proposal
+        ``j + 1`` of lane u): the verify trace gathers its next ids from it, so the words never have to visit the host first. Traced drafters only (an eager round allocates a fresh tensor).
+        """
+        if not self.words:
+            raise RuntimeError(
+                "words_dev: no persistent words (build the MeshDrafter with trace=True: the eager walk returns a fresh tensor every round)"
+            )
+        if k is None:
+            if len(self.words) != 1:
+                raise ValueError(f"words_dev(k): the drafter serves {sorted(self.words)}")
+            k = next(iter(self.words))
+        return self.words[k]
+
+    def words_async(self):
+        """D-749 R4: the last ``step``'s words as ``(host tensor, event)``: the D2H of device 0's copy (128 B) enqueued right behind trace B's replay, no wait; the same output's ``read()`` consumes it (waits on the event only)."""
+        if getattr(self, "_last_out", None) is None:
+            raise RuntimeError("words_async: no round yet")
+        return self._last_out.start()
+
     def prof_summary(self, skip: int = 5):
         """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage (= read_ms + cpu_ms + stage_ms), enqueue of B."""
         rows = self.prof[skip:] or self.prof
@@ -252,6 +278,9 @@ class MeshDrafter(LockstepDrafter):
 
     # ------------------------------------------------------------------------------------------------------------------------------ the round
     def _block(self, taps):
+        for r in self.ranks:
+            if getattr(r.o, "stage_pack", False):
+                r.unpack_round()  # D-749 R-T1: the packed round tables -> the persistent tensors (inside the capture when traced)
         if taps is not None:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import cat_taps
 
@@ -417,7 +446,20 @@ class MeshDrafter(LockstepDrafter):
         return words
 
 
-def build_mesh_drafter(mesh, raw, cfg, embed, head, *, tp: int = 4, B: int = 4, opts=None, spmd: bool = True, **kw):
+def build_mesh_drafter(
+    mesh,
+    raw,
+    cfg,
+    embed,
+    head,
+    *,
+    tp: int = 4,
+    B: int = 4,
+    opts=None,
+    spmd: bool = True,
+    lane_rows: int | None = None,
+    **kw,
+):
     """The mesh drafter of the real draft: ``raw`` = ``weights.load_raw`` output, ``embed`` = the target's [vocab, hidden] table (a torch tensor, or a ttnn tensor already on the device: the model's own
     ``parts.emb.table``), ``head`` = the target's [vocab, hidden] lm_head rows (vocab shard r of tp = rows r per .. (r + 1) per). ``spmd=True``: ONE rank object on ``mesh`` (a 1 x tp ``MeshDevice``); False: tp
     ``ViewRank`` ranks on the one device ``mesh`` (ttsim; the lockstep stand-in of the same code)."""
@@ -429,13 +471,41 @@ def build_mesh_drafter(mesh, raw, cfg, embed, head, *, tp: int = 4, B: int = 4, 
     stack = stack_ranks([shard_weights(raw, cfg, tp, r) for r in range(tp)])
     heads = PerRank([head[r * per : (r + 1) * per] for r in range(tp)])
     opts = opts or FusedOpts()
+    if lane_rows is None:  # D-759: B 4 = 8 block rows per lane (today); B 8 = 4 (K <= 3), B 16 = 2 (K = 1): B * R = 32
+        lane_rows = 8 if B <= 4 else 32 // B
+    if B * lane_rows > 32:
+        raise ValueError(f"B = {B} x {lane_rows} block rows do not fit the 32-row tile")
+    if lane_rows < 8:
+        kw.setdefault("ks", tuple(range(1, lane_rows)))  # the proposals per lane: K <= R - 1
     if spmd:
-        ranks = [DraftFused(mesh, stack, cfg, lanes=B, embed=embed, lm_head_shard=heads, opts=opts, place=Mesh(mesh))]
+        ranks = [
+            DraftFused(
+                mesh,
+                stack,
+                cfg,
+                lanes=B,
+                embed=embed,
+                lm_head_shard=heads,
+                opts=opts,
+                place=Mesh(mesh),
+                lane_rows=lane_rows,
+            )
+        ]
     else:
         if not isinstance(embed, ttnn.Tensor):  # the view ranks of one device share one table
             embed = ViewRank(mesh, 0).put(embed.to(torch.bfloat16).clone(), ttnn.bfloat16, RM)
         ranks = [
-            DraftFused(mesh, stack, cfg, lanes=B, embed=embed, lm_head_shard=heads, opts=opts, place=ViewRank(mesh, r))
+            DraftFused(
+                mesh,
+                stack,
+                cfg,
+                lanes=B,
+                embed=embed,
+                lm_head_shard=heads,
+                opts=opts,
+                place=ViewRank(mesh, r),
+                lane_rows=lane_rows,
+            )
             for r in range(tp)
         ]
     return MeshDrafter(ranks, tp=tp, **kw)

@@ -8,6 +8,7 @@
 Cases: layout 2 = a prefill chunk (32 consecutive rows of one lane, 8 start positions incl. tile crossings / wraparound / p >> RS); L = 3 layers in one program with V read in place from a wider tile row (offset 2); both row layouts; positions all over the ring incl. tile-boundary crossings (s0 % 32 in 25..31) and the wraparound (s0 + 7 >= RS), p far beyond RS (the 1M-context case), lanes at different
 positions; two consecutive writes into the same ring (the second must keep the first's untouched slots). The mutant (every row at slot p) must differ. One SUMMARY line."""
 
+import argparse
 import sys
 import time
 
@@ -18,7 +19,20 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import DraftRingWrite, reference_ring_write
 
-B, RS, HD = 4, 160, 128
+ap = argparse.ArgumentParser()
+ap.add_argument(
+    "--rows", type=int, default=8, help="D-759: block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: B = 32 / R lanes)"
+)
+ap.add_argument(
+    "--mutant",
+    default="",
+    help="'rows8' = the kernel built for 8-row lanes whatever --rows says (must FAIL for --rows < 8)",
+)
+A = ap.parse_args()
+R = A.rows
+if A.mutant == "rows8":
+    DraftRingWrite.kernel_rows = 8
+B, RS, HD = 32 // R, 160, 128
 t0 = time.time()
 dev = open_dev()
 rng = np.random.default_rng(3)
@@ -39,6 +53,7 @@ cases = [
     [1_000_003, 524_287, 4 * RS + 29, 7 * RS - 5],  # p >> RS
     [RS, 2 * RS + 31, 31, 32],
 ]
+cases = [[c[i % 4] + 11 * (i // 4) for i in range(B)] for c in cases]  # B lanes (B = 4: unchanged)
 bad, total, mut_differs = [], 0, 0
 for layout in (0, 1):
     ring_k_t = up(torch.zeros(B, 1, RS, HD))
@@ -50,7 +65,7 @@ for layout in (0, 1):
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=layout)
+    op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=layout, lane_rows=R)
     ref_k = np.zeros((B, RS, HD), np.float32)
     ref_v = np.zeros((B, RS, HD), np.float32)
     for ci, p in enumerate(cases):
@@ -65,7 +80,7 @@ for layout in (0, 1):
             pos_t,
         )
         op.write(up(bf(rk).reshape(1, 1, 32, HD)), up(bf(rv).reshape(1, 1, 32, HD)))
-        ref_k, ref_v = reference_ring_write(ref_k, rk, p, layout), reference_ring_write(ref_v, rv, p, layout)
+        ref_k, ref_v = reference_ring_write(ref_k, rk, p, layout, R), reference_ring_write(ref_v, rv, p, layout, R)
         got_k = ttnn.to_torch(ring_k_t).float().numpy().reshape(B, RS, HD)
         got_v = ttnn.to_torch(ring_v_t).float().numpy().reshape(B, RS, HD)
         total += 1
@@ -88,7 +103,7 @@ for layout, cores in (
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=layout, cores=cores)
+    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=layout, cores=cores, lane_rows=R)
     ref_k = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     ref_v = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     for ci, p in enumerate(cases[:4]):
@@ -111,8 +126,8 @@ for layout, cores in (
         op.write(up(bf(kk).reshape(L, 1, 32, HD)), up(bf(wide).reshape(L, 1, 32, wide.shape[-1])), 0, 2)
         total += L
         for l in range(L):
-            ref_k[l], ref_v[l] = reference_ring_write(ref_k[l], kk[l], p, layout), reference_ring_write(
-                ref_v[l], vv[l], p, layout
+            ref_k[l], ref_v[l] = reference_ring_write(ref_k[l], kk[l], p, layout, R), reference_ring_write(
+                ref_v[l], vv[l], p, layout, R
             )
             got_k = ttnn.to_torch(rk_t[l]).float().numpy().reshape(B, RS, HD)
             got_v = ttnn.to_torch(rv_t[l]).float().numpy().reshape(B, RS, HD)
@@ -130,7 +145,7 @@ for lane, cores in ((1, None), (3, 5)):
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=2, cores=cores, lane=lane)
+    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=2, cores=cores, lane=lane, lane_rows=R)
     ref_k = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     ref_v = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     for ci, p0 in enumerate([0, 17, 32, 47, RS - 5, RS + 3, 2 * RS - 32, 1_000_003]):
@@ -159,7 +174,7 @@ for lane, cores in ((1, None), (3, 5)):
                 bad.append(("chunk", lane, ci, p0, l))
 # the mutant must differ from the reference on the same data
 ring_k_t, ring_v_t = up(torch.zeros(B, 1, RS, HD)), up(torch.zeros(B, 1, RS, HD))
-op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1)
+op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1, lane_rows=R)
 p = cases[1]
 ttnn.copy_host_to_device_tensor(
     ttnn.from_torch(
@@ -171,11 +186,11 @@ ttnn.copy_host_to_device_tensor(
 )
 rk = bf(rng.standard_normal((32, HD)).astype(np.float32))
 op.write(up(rk.reshape(1, 1, 32, HD)), up(rk.reshape(1, 1, 32, HD)))
-ref = reference_ring_write(np.zeros((B, RS, HD), np.float32), rk.float().numpy(), p, 0)
+ref = reference_ring_write(np.zeros((B, RS, HD), np.float32), rk.float().numpy(), p, 0, R)
 mut_differs = int(not np.array_equal(ttnn.to_torch(ring_k_t).float().numpy().reshape(B, RS, HD), ref))
 close_dev(dev)
 ok = not bad and mut_differs == 1
 print(
-    f"SUMMARY sim=1 draft_ring cases={total} mismatches={len(bad)} {bad[:3]} mutant_differs={mut_differs} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
+    f"SUMMARY sim=1 draft_ring rows={R} cases={total} mismatches={len(bad)} {bad[:3]} mutant_differs={mut_differs} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
 )
 sys.exit(0 if ok else 1)

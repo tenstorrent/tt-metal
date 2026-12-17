@@ -91,14 +91,33 @@ class DraftOutput:
     """The proposals of one round, still on device: ``words`` uint32 [1, 1, 1, 32] (word ``j B + u`` = proposal ``j + 1`` of lane u, compact layout of the D2H buffer); ``read()`` syncs and returns
     ``(draft_token_ids [B, K] int32, num_valid [B] int32)`` after ``iface.check_draft_output``."""
 
-    def __init__(self, words, B: int, k: int, live, rd=None):
+    def __init__(self, words, B: int, k: int, live, rd=None, ra=None, rf=None):
         self.words, self.B, self.k, self.live, self.rd = words, B, k, np.asarray(live, bool), rd or ttnn.to_torch
+        self.ra, self.rf, self.pending = (
+            ra,
+            rf,
+            None,
+        )  # D-749 R4: ``ra(words)`` -> (host, event) enqueued, ``rf(pending)`` -> the host words after the event
         self.num_valid = np.where(self.live, k, 0).astype(
             np.int32
         )  # a live lane's K proposals are always valid (the walk always emits K ids); a dead lane's are dummies
 
+    def start(self):
+        """D-749 R4 (K-H contract): enqueue the non-blocking D2H of the words behind the work already on the queue (trace B's replay) + one event; returns ``(host tensor, event)``. ``read`` then waits on the event only
+        (the host is free in between: the PLE lookup, the uploads). Needs a drafter whose placement has ``read_async``.
+        """
+        if self.ra is None:
+            raise RuntimeError("DraftOutput.start: this drafter has no async read")
+        if self.pending is None:
+            self.pending = self.ra(self.words)
+        return self.pending
+
     def read(self):
-        w = self.rd(self.words).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+        if self.pending is not None:
+            raw, self.pending = self.rf(self.pending), None
+        else:
+            raw = self.rd(self.words)
+        w = raw.reshape(-1).to(torch.int64) & 0xFFFFFFFF
         d = w[: self.k * self.B].reshape(self.k, self.B).t().contiguous().numpy().astype(np.int32)
         iface.check_draft_output(iface.Cfg(self.B, self.k), d, self.num_valid)
         return d, self.num_valid.copy()
@@ -133,11 +152,13 @@ class LockstepDrafter(Drafter):
     def __init__(self, ranks, *, W: int = iface.MAX_W):
         """``ranks``: the tp ``DraftFused`` ranks of ONE device (rank r = the shard of chip r; each its own weights, ring and codebook shard)."""
         r0 = ranks[0]
-        if r0.lanes * LANE_ROWS > 32 or not getattr(r0.o, "ring", False):
+        R = getattr(r0, "R", LANE_ROWS)  # block rows per lane (D-759: 8 = B 4, 4 = B 8, 2 = B 16)
+        if r0.lanes * R > 32 or not getattr(r0.o, "ring", False):
             raise ValueError(
-                f"LockstepDrafter: B = {r0.lanes} (<= 4: 8 B rows in the 32-row tile) on DraftFused(ring=True) ranks"
+                f"LockstepDrafter: B = {r0.lanes} x {R} block rows do not fit the 32-row tile (or ranks without DraftFused(ring=True))"
             )
-        self.ranks, self.cfg, self.B, self.dev, self.W = ranks, r0.cfg, r0.lanes, r0.dev, W
+        W = min(W, R)  # the verify width of one lane = its block rows
+        self.ranks, self.cfg, self.B, self.dev, self.W, self.R = ranks, r0.cfg, r0.lanes, r0.dev, W, R
         self.dlen = np.zeros(self.B, np.int64)
         self.lo = np.zeros(self.B, np.int64)  # first position each lane's ring holds keys for
         self.kv_ranks = (
@@ -204,6 +225,9 @@ class LockstepDrafter(Drafter):
         """The device part of a round after ``stage_round``: the D5 append of the taps rows (none when ``taps`` is None) and the block of every rank in lockstep -> HID [1, 1, 32, hidden]. Nothing here reads the host or
         allocates a persistent object: a traced subclass captures exactly this (the selector merge that follows reads the host).
         """
+        for r in self.ranks:
+            if getattr(r.o, "stage_pack", False):
+                r.unpack_round()  # D-749 R-T1: the packed round tables -> the persistent tensors (inside the capture when traced)
         if taps is not None:
             cat = cat_taps(taps, self.cfg)
             for r in self.ranks:
@@ -212,8 +236,8 @@ class LockstepDrafter(Drafter):
 
     def step(self, taps, rnd: RoundIn, k: int) -> DraftOutput:
         B, cfg = self.B, self.cfg
-        if k not in iface.K_SET:
-            raise ValueError(f"k = {k}: one of {iface.K_SET} (W = 8 draft, truncated)")
+        if (k not in iface.K_SET) if self.R == LANE_ROWS else not 1 <= k <= self.R - 1:
+            raise ValueError(f"k = {k}: one of {iface.K_SET} (W = 8 draft, truncated; B > 4: 1..{self.R - 1})")
         rnd.check(B, self.W)
         live = np.asarray(rnd.live, bool)
         pos = np.asarray(rnd.pos, np.int64)
@@ -226,15 +250,28 @@ class LockstepDrafter(Drafter):
             live, pos, self.dlen
         )  # a dead lane writes at its own DLEN (garbage at positions >= DLEN: invisible)
         p_blk = p_ctx + adv
-        T = build_tables(cfg, B, p_ctx, p_blk, self.ranks[0].s.q_heads, lo=self.lo)
+        T = build_tables(
+            cfg,
+            B,
+            p_ctx,
+            p_blk,
+            self.ranks[0].s.q_heads,
+            lo=self.lo,
+            lean=bool(getattr(self.ranks[0].o, "host_lean", False)),
+            rows=self.R,
+        )
         x = np.asarray(rnd.x_next, np.int64)
-        ids = torch.full((B, LANE_ROWS), cfg.mask_id, dtype=torch.long)
+        ids = torch.full((B, self.R), cfg.mask_id, dtype=torch.long)
         ids[:, 0] = torch.as_tensor(x)
         for r in self.ranks:
-            r.stage_round(T, ids.reshape(-1))
+            (r.stage_round_packed if getattr(r.o, "stage_pack", False) else r.stage_round)(T, ids.reshape(-1))
         words = self._round(taps, x, k)
         self.dlen += adv
-        return DraftOutput(words, B, k, live, self.ranks[0].place.read)
+        pl = self.ranks[0].place
+        self._last_out = DraftOutput(
+            words, B, k, live, pl.read, getattr(pl, "read_async", None), getattr(pl, "read_finish", None)
+        )
+        return self._last_out
 
     def _round(self, taps, x, k):
         """The device part of a round after ``stage_round``: block + selector -> the device words of the walk (the seam ``MeshDrafter`` replaces: all-reduce, merge, traces)."""

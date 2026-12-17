@@ -58,6 +58,27 @@ def additive_mask(
     return torch.from_numpy(out).to(dtype)
 
 
+def additive_mask_fast(
+    p_lanes, rows: int, rs: int, window: int, heads: int = 1, dtype=torch.bfloat16, lo=None
+) -> torch.Tensor:
+    """``additive_mask`` for every lane at once, bit-equal (the 0 / NEG bf16 bit patterns are written directly: no float32 [lanes, heads * rows, rs] intermediate, no float -> bf16 conversion; D-749 R-T1 host trim).
+    Other dtypes fall back to ``additive_mask``."""
+    if dtype != torch.bfloat16:
+        return additive_mask(p_lanes, rows, rs, window, heads=heads, dtype=dtype, lo=lo)
+    p = np.asarray([int(x) for x in p_lanes], dtype=np.int64)
+    lo_ = np.zeros_like(p) if lo is None else np.maximum(np.asarray([int(x) for x in lo], dtype=np.int64), 0)
+    top = p + rows - 1
+    s = np.arange(rs, dtype=np.int64)
+    pos = top[:, None] - ((top[:, None] - s[None, :]) % rs)  # [lanes, rs] absolute position held by each slot
+    d = (p[:, None, None] + np.arange(rows, dtype=np.int64)[None, :, None]) - pos[:, None, :]  # [lanes, rows, rs]
+    vis = (d >= 0) & (d < window) & (pos[:, None, :] >= lo_[:, None, None])
+    neg_bits = int(torch.tensor(NEG).to(torch.bfloat16).view(torch.int16).item())
+    bits = np.where(
+        vis, np.int16(0), np.int16(neg_bits)
+    )  # rows ordered (head, row): the lane's [rows, rs] block tiled over the heads
+    return torch.from_numpy(np.ascontiguousarray(np.tile(bits, (1, heads, 1)))).view(torch.bfloat16)
+
+
 def rope_rows(pos, hd: int, theta: float, dtype=torch.bfloat16):
     """cos, sin [rows, hd] (neox layout: the half-dim table duplicated), fp32 table values rounded to ``dtype``; the host builds them per round
     (positions reach 1M: a device-side sin / cos of an fp32 angle that large is not accurate, a table gather is a phase-2 item).

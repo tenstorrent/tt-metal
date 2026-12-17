@@ -126,6 +126,15 @@ class Single:
     def read(self, t):
         return ttnn.to_torch(t)
 
+    def read_async(self, t):
+        """D-749 R4: (host tensor, event): the D2H of this rank's copy of ``t`` ENQUEUED behind the launches already on the queue (non-blocking) + one event; ``read_finish`` waits for the event only."""
+        return ttnn.from_device(t, blocking=False), ttnn.record_event(self.dev, 0)
+
+    def read_finish(self, pending):
+        host, event = pending
+        ttnn.event_synchronize(event)
+        return ttnn.to_torch(host)
+
     def feed(self, dev_tensor, parts, dtype, layout):
         """Rewrite a persistent tensor in place from the per-rank host values ``parts`` (this rank's part): the per-round gather indices of the codebook lookups."""
         h = ttnn.from_torch(parts[self.view or 0], dtype=dtype, layout=layout)
@@ -184,6 +193,10 @@ class Mesh(Single):
 
     def read(self, t):
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+
+    def read_async(self, t):
+        """``Single.read_async`` for a mesh tensor: device 0's copy only (the replicated words: 128 B), one event on the mesh."""
+        return ttnn.from_device(ttnn.get_device_tensors(t)[0], blocking=False), ttnn.record_event(self.dev, 0)
 
     def read_ranks(self, t, dim):
         """Every device's copy of ``t`` concatenated on ``dim`` (the host merge of the selector reads the top-16 of all ranks). Default: one blocking read + conversion per device (4 x 2 tensors per round; the measured G-E4 path).

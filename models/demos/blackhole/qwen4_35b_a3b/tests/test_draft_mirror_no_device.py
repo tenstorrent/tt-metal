@@ -223,14 +223,17 @@ def pcc(a, b):
     return float(torch.corrcoef(torch.stack([a.float().flatten(), b.float().flatten()]))[0, 1])
 
 
-def run_rounds(tiny, tp, dtype, rounds=8, ar_mode="seq", rope_dt=None, p0s=(20, 70, 150, 301), **mopts):
+def run_rounds(
+    tiny, tp, dtype, rounds=8, ar_mode="seq", rope_dt=None, p0s=(20, 70, 150, 301), rows_per_lane=LANE_ROWS, **mopts
+):
     e = E()
     d, embed, head = tiny
     B, n = len(p0s), 420
     ids, taps = _streams(B, n, seed=3)
     ref = e.Draft(embed, head, draft_dir=str(d), dtype=dtype)
     mir = DraftMirror(load_raw(d), TINY, tp, embed, head, dt=dtype, ar_mode=ar_mode, rope_dt=rope_dt, **mopts)
-    mir.new_rings(B)
+    R_ = rows_per_lane  # D-759: block rows per lane (8 = B 4, 4 = B 8, 2 = B 16)
+    mir.new_rings(B, R_)
     p = list(p0s)
     for u in range(B):
         m = min(p[u], TINY.window)
@@ -240,14 +243,14 @@ def run_rounds(tiny, tp, dtype, rounds=8, ar_mode="seq", rope_dt=None, p0s=(20, 
     for rnd in range(rounds):
         anchors = [int(ids[u][p[u]]) for u in range(B)]
         hid = mir.block(anchors, p)
-        props = mir.propose(hid, anchors, 7)
+        props = mir.propose(hid, anchors, R_ - 1)
         for u in range(B):
             start = max(0, p[u] - TINY.window)
             pos = torch.arange(start, n)
             kv = ref.ctx_kv(ref.project(taps[u][:, start:]), pos)
             lo, hi = max(start, p[u] - TINY.window + 1) - start, p[u] - start
             kvs, kpos = [(k[lo:hi], v[lo:hi]) for k, v in kv], pos[lo:hi]
-            block = torch.tensor([anchors[u]] + [TINY.mask_id] * 7)
+            block = torch.tensor([anchors[u]] + [TINY.mask_id] * (R_ - 1))
             rhid = ref.block_forward(block, p[u], kvs, kpos)
             rprops = ref.walk(*ref.candidates(rhid[1:], anchors[u]))
             out.append(
@@ -260,13 +263,15 @@ def run_rounds(tiny, tp, dtype, rounds=8, ar_mode="seq", rope_dt=None, p0s=(20, 
                     eq=props[u].tolist() == rprops,
                     mine=props[u].tolist(),
                     ref=rprops,
-                    trunc=[mir.propose(hid, anchors, k)[u].tolist() == props[u, :k].tolist() for k in (1, 3, 5)],
+                    trunc=[
+                        mir.propose(hid, anchors, k)[u].tolist() == props[u, :k].tolist() for k in (1, 3, 5) if k < R_
+                    ],
                 )
             )
-        adv = [int(x) for x in rng.integers(1, 9, B)]
-        rows = torch.zeros(TINY.ntaps, B * LANE_ROWS, TINY.hidden, dtype=torch.bfloat16)
+        adv = [int(x) for x in rng.integers(1, R_ + 1, B)]
+        rows = torch.zeros(TINY.ntaps, B * R_, TINY.hidden, dtype=torch.bfloat16)
         for u in range(B):
-            for j in range(LANE_ROWS):
+            for j in range(R_):
                 rows[:, j * B + u] = (
                     taps[u][:, p[u] + j]
                     if j < adv[u]
@@ -283,6 +288,16 @@ def test_fp32_mirror_equals_reference_exactly(tiny, tp):
     assert max(r["maxerr"] for r in res) < 2e-4, max(res, key=lambda r: r["maxerr"])
     assert all(r["eq"] for r in res), [r for r in res if not r["eq"]][:2]
     assert all(all(r["trunc"]) for r in res)  # proposals 1..K of a K-row block == the first K of the full block
+
+
+@pytest.mark.parametrize("R_", [4, 2])
+def test_fp32_mirror_b8_b16_lane_rows_equal_reference(tiny, R_):
+    """D-759: B = 32 / R lanes of R block rows (B 8: R 4, K <= 3; B 16: R 2, K = 1) == the CPU reference run per lane on an R-row block (the lanes are independent: a lane's rows only see its own ring)."""
+    B = 32 // R_
+    p0s = tuple(20 + (37 if B <= 8 else 17) * i for i in range(B))
+    res = run_rounds(tiny, 4, torch.float32, rounds=4, rope_dt=torch.float32, p0s=p0s, rows_per_lane=R_)
+    assert max(r["maxerr"] for r in res) < 2e-4, max(res, key=lambda r: r["maxerr"])
+    assert all(r["eq"] for r in res), [r for r in res if not r["eq"]][:2]
 
 
 def test_bf16_mirror_vs_reference(tiny):

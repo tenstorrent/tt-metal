@@ -26,14 +26,14 @@ LANE_ROWS = 8
 CBS = dict(cb_x=0, cb_xs=1, cb_e0=2, cb_e1=3, cb_b0=4, cb_b1=5, cb_scr=6, cb_out=16)
 
 
-def reference_apply(x, D, base, m: int, gs: int) -> torch.Tensor:
+def reference_apply(x, D, base, m: int, gs: int, rows: int = LANE_ROWS) -> torch.Tensor:
     """x [32, H] bf16, D [32, 4G] fp32 (columns (pre/post, tap, group)), base [4, H] bf16 -> out [32, H] bf16 (fp32 math in the kernel's order, RNE to bf16)."""
     xf = x.float().numpy()
     H = xf.shape[1]
     G = H // gs
     xs = np.zeros_like(xf)
     for r in range(32):
-        if r % LANE_ROWS:
+        if r % rows:
             xs[r] = xf[r - 1]
     Df, bf = D.float().numpy(), base.float().numpy()
     e = [np.repeat(Df[:, (2 * m + k) * G : (2 * m + k + 1) * G], gs, axis=1) for k in range(2)]  # [32, H]
@@ -54,7 +54,7 @@ def _check(name, t, dtype, layout, shape):
 class DynConv:
     """``base`` (persistent weight, one per conv type and layer) and the geometry; ``apply(x, D, m)`` allocates and returns the bf16 TILE output."""
 
-    def __init__(self, dev, hidden: int, gs: int, base, *, cores: int | None = None):
+    def __init__(self, dev, hidden: int, gs: int, base, *, cores: int | None = None, rows: int = LANE_ROWS):
         if gs % 16 or hidden % gs or (hidden // gs) % 32 or hidden % 32:
             raise ValueError(
                 f"dyn_conv: hidden {hidden} gs {gs}: gs must be a multiple of 16 and hidden / gs a multiple of 32"
@@ -62,7 +62,9 @@ class DynConv:
         _check("base", base, BF16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, 4, hidden))
         self.dev, self.H, self.gs, self.G, self.base = dev, hidden, gs, hidden // gs, base
         self.tiles = hidden // 32
-        self.cores = cores
+        if rows not in (1, 2, 4, 8, 16, 32):
+            raise ValueError(f"dyn_conv: rows per lane {rows} must be a power of two <= 32")
+        self.cores, self.R = cores, rows  # (R = 8: B 4, 4: B 8, 2: B 16, D-759)
 
     def _build(self, x, D, out, m):
         work = fp.split_work(self.tiles, self.dev, cores=self.cores)
@@ -77,7 +79,7 @@ class DynConv:
             fp.cb_descriptor(CBS["cb_scr"], BF16, 2 * 4096 + 2 * 64 + 64, 1, grid),
             fp.cb_descriptor(CBS["cb_out"], BF16, 2048, 1, grid),
         ]
-        named = dict(CBS, gs=self.gs, groups=self.G)
+        named = dict(CBS, gs=self.gs, groups=self.G, lane_rows=getattr(self, "kernel_rows", self.R))
         reader = fp.reader_kernel(
             fp.kernel_source(NAME, "reader.cpp"),
             grid,
