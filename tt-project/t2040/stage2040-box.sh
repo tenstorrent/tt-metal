@@ -21,7 +21,7 @@ REMOTE=$($SSH $BOX "cd $Q && sha256sum job/drive2040.py job/fasth3_ab.py job/run
 echo "stage2040: 5 files on $BOX:$Q, hashes equal ($LOCAL)"
 W=tt-project/worktrees/t2040; HEAD_=d6bd9cd803a3; BASE=44077ab2fda3; PATHS="models tests conftest.py pytest.ini tt_py_test_utils_common"
 [ "$(git -C $W rev-parse --short=12 HEAD)" = $HEAD_ ] && [ -z "$(git -C $W status --porcelain)" ] || { echo "stage2040: $W is not a clean $HEAD_"; exit 3; }
-[ -z "$(git -C $W diff --name-only --diff-filter=am $BASE $HEAD_ -- $PATHS)" ] || { echo "stage2040: a file was added, deleted or renamed since $BASE: stage the tree whole"; exit 3; }
+[ -z "$(git -C $W diff --name-only --diff-filter=am $BASE $HEAD_ -- $PATHS)" ] || { echo "stage2040: a file was deleted or renamed since $BASE: stage the tree whole"; exit 3; }
 CH=$(git -C $W diff --name-only $BASE $HEAD_ -- $PATHS)
 $SSH $BOX "set -e; cd $T; grep -q ^$BASE tree-$BASE/COMMIT; [ -d tree-$HEAD_ ] || { rm -rf tree-$HEAD_.new; cp -al tree-$BASE tree-$HEAD_.new; mv tree-$HEAD_.new tree-$HEAD_; }" || { echo "stage2040: tree copy failed"; exit 7; }
 (cd $W && echo "$CH" | nice -n 19 rsync -a --files-from=- -e "$SSH" . $BOX:$T/tree-$HEAD_/) || { echo "stage2040: rsync of the changed files failed"; exit 7; }

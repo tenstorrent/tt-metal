@@ -1,14 +1,14 @@
 #!/bin/bash
-# Task 2040 on FastH3's ErosMax lane of yyz2-c21u08 (update of 15:32 PST 12-16: the unsent jobs go there, not to blx04):
-#   bash chain2040-box.sh [j1 tries] [j2 tries] [j3 tries]      (launch: ttp detach t2040-box --step none --idle-ok ...)
+# Task 2040 on FastH3's ErosMax lane of yyz2-c21u08 :
+#   bash chain2040-box.sh [j1 tries] [j2 tries] [j3 tries]     (launch: ttp detach t2040-box --step none --idle-ok ...)
 # One job of this task at a time, each through tt-buddy's broker with templates/broker-box/send.sh (which runs
 # device-lint.sh and `ttp occupancy` itself), 570 s, BROKER_BOX_QUIET=1 (timed clips). A job that ends with 7 (out of
 # time: kernels of a new shape compile on its first try) is sent again as <job>-<next try>; its done-<cell> files skip
 # what is finished. Jobs of tasks 2010, 2017 and 2019 that run or wait in the broker go first: this chain waits for them.
 # After each job the rows, logs and exported clips come back to blx04 and the exports leave the box.
-# Order: j4 (srv, sol3, srv2, sol3r; j1 of 12-16 was this job before the driver's _sol_on_refine) -> gate -> pairs j1 -> j2 (srv, qkv, sol3qkv) -> gate -> j3 (srv, small05) -> gate,
-# then the readers of each finished job (after2040.sh: sheets, flicker, background, VBench, rule lines, seconds).
-# Exit: 0 all three jobs and readers ran, 5 a gate missed, 6 a job failed, 7 a job not done in its tries,
+# Order: j1 (srv, small03, ssmall) -> gate per arm -> [j3 (srv, ssmall) only when j1 failed] -> j2 (srv, scard) -> gate.
+# The readers (sheets, flicker, background, VBench, rule lines, seconds) are not run here: they are run once the rows are in.
+# Exit: 0 the jobs ran and their gates passed, 5 a gate missed, 6 a job failed, 7 a job not done in its tries,
 # 75 the box cannot take a job now (no answer, HOLD, broker hold, room, chips), 3 the lane lacks the leaf.
 set -uo pipefail
 cd /home/smarton/fasth3/tt-metal || exit 2
@@ -17,7 +17,7 @@ SEND=tt-project/harness/templates/broker-box/send.sh
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=30"
 LEAF=cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
 NEED=206848 # MiB: 202 GiB free before a send (the job's own guard is 201 GiB)
-export T2040_STAMP="yyz2-c21u08 $(TZ=America/Los_Angeles date +%m-%d) 4f60c90b109a"
+export T2040_STAMP="yyz2-c21u08 $(TZ=America/Los_Angeles date +%m-%d) d6bd9cd803a3"
 mkdir -p $D/out $D/box $H/broker
 say() { echo "$(TZ=America/Los_Angeles date '+%m-%d %H:%M:%S PST') $*" | tee -a $D/box-chain.state; }
 code() { sed -n '1s/^RC \([0-9]*\) .*/\1/p' $H/broker/$1.rec 2> /dev/null; }
@@ -73,25 +73,22 @@ runjob() { # $1 job, $2 tries, $3 what -> 0 done; 6, 7, 75 or 3 as in the head
     case $c in 0) return 0 ;; 7) ;; 75) return 75 ;; *) return 6 ;; esac
   done
 }
-J1=${1:-4}; J2=${2:-3}; J3=${3:-2}; rc=0
+J1=${1:-4}; J2=${2:-3}; J3=${3:-3}; rc=0
+gate() { # $1 job, $2 arm -> 0 and a gate-<job>-<arm>.ok file when the job ran what the arm names
+  if python3 $H/gate2040.py $D/out/$1 $2 >> $D/box-chain.state 2>&1; then : > $D/gate-$1-$2.ok; else say "gate $1 $2 missed"; return 1; fi
+}
 say "chain start (tries $J1 $J2 $J3), stamp '$T2040_STAMP'"
-runjob j4 "$J1" "ErosMax web default 10 s: as served against Sol on the 3 full forwards, same noise" || { c=$?; say "j4 ended with $c: stop"; exit $c; }
-python3 $H/gate2040.py $D/out/j4 sol3 srv srv2 >> $D/box-chain.state 2>&1 || { say "gate j4 missed: j2 not sent"; exit 5; }
-AFTER_PARTS=local bash $H/after2040.sh j4 sol3 >> $D/after-j4.log 2>&1; say "after2040 j4 local rc=$?"
-G2=1; G3=1
-runjob j2 "$J2" "ErosMax web default 10 s: as served against to_qkv lofi and Sol + to_qkv lofi, same noise"; c=$?
+runjob j1 "$J1" "ErosMax web default 10 s: as served against the card's 736x416 first pass and against Sol on small forwards 3-8, same noise"; c=$?
 if [ $c = 0 ]; then
-  if python3 $H/gate2040.py $D/out/j2 sol3qkv srv qkv >> $D/box-chain.state 2>&1; then G2=0; else say "gate j2 missed"; rc=5; fi
-else say "j2 ended with $c"; rc=$c; fi
-if [ $c = 0 ] || [ $c = 6 ] || [ $c = 7 ]; then # the box still takes jobs: the smaller first pass does not hang on j2
-  runjob j3 "$J3" "ErosMax web default 10 s: as served against a first pass at half size, same noise"; c=$?
-  if [ $c = 0 ]; then
-    if python3 $H/gate2040.py $D/out/j3 - srv small05 >> $D/box-chain.state 2>&1; then G3=0; else say "gate j3 missed"; rc=5; fi
-  else say "j3 ended with $c"; [ $rc != 0 ] || rc=$c; fi
+  for a in small03 ssmall; do gate j1 $a || rc=5; done
+else say "j1 ended with $c"; rc=$c; fi
+if [ $c = 6 ]; then # j1 failed in one of its arms: the Sol arm gets a job of its own with its as-served side
+  runjob j3 "$J3" "ErosMax web default 10 s: as served against Sol on small forwards 3-8, same noise"; c=$?
+  if [ $c = 0 ]; then gate j3 ssmall || rc=5; else say "j3 ended with $c"; fi
 fi
-# the readers, one job's set at a time (their scoring goes through the same broker)
-bash $H/after2040.sh j4 sol3 >> $D/after-j4.log 2>&1; say "after2040 j4 rc=$?"
-[ $G2 != 0 ] || { bash $H/after2040.sh j2 qkv sol3qkv >> $D/after-j2.log 2>&1; say "after2040 j2 rc=$?"; }
-[ $G3 != 0 ] || { bash $H/after2040.sh j3 small05 >> $D/after-j3.log 2>&1; say "after2040 j3 rc=$?"; }
+if [ $c = 0 ] || [ $c = 6 ] || [ $c = 7 ]; then # the box still takes jobs
+  runjob j2 "$J2" "ErosMax web default 10 s: as served against the card's whole Sol wiring (small forwards 3-8 and the full forwards), same noise"; c=$?
+  if [ $c = 0 ]; then gate j2 scard || { [ $rc != 0 ] || rc=5; }; else say "j2 ended with $c"; [ $rc != 0 ] || rc=$c; fi
+fi
 say "chain done rc=$rc"
 exit $rc

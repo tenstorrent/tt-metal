@@ -190,6 +190,7 @@ def _web(name, extra, **kw):
 JOBS = {  # each job: as served, then its arms, from the same noise per seed in one process
     "j1": [_web("srv", DENSE), _web("small03", SMALL03), _web("ssmall", SSMALL)],
     "j2": [_web("srv", DENSE), _web("scard", SCARD)],
+    "j3": [_web("srv", DENSE), _web("ssmall", SSMALL)],  # only when j1 failed in an arm
 }
 
 
