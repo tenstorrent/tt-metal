@@ -53,26 +53,32 @@ inline constexpr const char* kPaddedForwardMetadata = "padded_forward_metadata";
 
 // ---- the x gather's ports (x_gather.hpp, latent_all_to_all.hpp, reduce_scatter.hpp) ----
 inline constexpr const char* kKStepTiles = "k_step_tiles";
+inline constexpr const char* kGateUpAccumulationTiles = "gate_up_accumulation_tiles";
 inline constexpr const char* kRowTilesPerCore = "row_tiles_per_core";
+inline constexpr const char* kXStepsCached = "x_steps_cached";
 inline constexpr const char* kKStepsPerShard = "k_steps_per_shard";
 // the x segments a shard: a shard is gathered, counted ready and processed in segments of k_steps_per_shard / it K
 // steps (HeadModel::x_segments_per_shard)
+inline constexpr const char* kXDirectPackets = "x_direct_packets";
+inline constexpr const char* kXPriorityRows = "x_priority_rows";
+inline constexpr const char* kXGatherSteps = "x_gather_steps";
 inline constexpr const char* kXSegmentsPerShard = "x_segments_per_shard";
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kChunkRowTiles = "chunk_row_tiles";
 inline constexpr const char* kRowChunks = "row_chunks";
 inline constexpr const char* kGatherLinks = "gather_links";
+inline constexpr const char* kXGatherCb = "x_gather_cb";
 inline constexpr const char* kPacketsPerGroup = "packets_per_group";
-inline constexpr const char* kPacketsPerArrivalIncrement = "packets_per_arrival_increment";
 inline constexpr const char* kEngineColumns = "engine_columns";
 inline constexpr const char* kEngineRows = "engine_rows";
 inline constexpr const char* kFamily0Columns = "family_0_columns";
 inline constexpr const char* kFamily1Columns = "family_1_columns";
 inline constexpr const char* kTpSize = "tp_size";
+inline constexpr const char* kInterleaveLogits = "interleave_logits";
 inline constexpr const char* kXGatherHandoffBytes = "x_gather_handoff_bytes";
 inline constexpr const char* kLatentChunkBytes = "latent_chunk_bytes";
 inline constexpr const char* kReduceScatterPasses = "reduce_scatter_passes";
-inline constexpr const char* kRouterLogitsFirst = "router_logits_first";  // 1: the logits go ahead of the x gather
+inline constexpr const char* kPollBeforeRelay = "poll_before_relay";
 
 // ---- the routing exchange and planner (routing_planner.hpp, router_fabric_sends.hpp) ----
 inline constexpr const char* kRoutingExchangeRouterCores = "routing_exchange_router_cores";
@@ -97,19 +103,14 @@ inline constexpr const char* kRoutingPlannerSlotBytes = "routing_planner_slot_by
 inline constexpr const char* kRoutingPlannerRowsCapacity = "routing_planner_rows_capacity";
 inline constexpr const char* kRoutingPlannerEntriesCapacity = "routing_planner_entries_capacity";
 inline constexpr const char* kRoutingPlannerIdle = "routing_planner_idle";  // 1: an earlier row block's own program
-// (1: both planners, the block picks)
-inline constexpr const char* kRoutingPlannerPerBlock = "routing_planner_per_block";
-inline constexpr const char* kRoutingPlannerIdleTokens = "routing_planner_idle_tokens";
-inline constexpr const char* kRoutingPlannerIdleRowsCapacity = "routing_planner_idle_rows_capacity";
-inline constexpr const char* kRoutingPlannerIdleEntriesCapacity = "routing_planner_idle_entries_capacity";
-// (step 6's counts fit a byte: num_chips x min(top_k, fold) < 256 - a token's folded picks can repeat an expert)
-inline constexpr const char* kRoutingPlannerByteCounts = "routing_planner_byte_counts";
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
 inline constexpr const char* kExpertTiles = "expert_tiles";
+inline constexpr const char* kLogitsPrefixTiles = "logits_prefix_tiles";
 inline constexpr const char* kRouterFold = "router_fold";
 inline constexpr const char* kRouterMathSyncOffset = "router_math_sync_offset";
+inline constexpr const char* kBufferedLogits = "buffered_logits";
 inline constexpr const char* kRouterIterations = "router_iterations";  // the router phase's iterations (1: one)
 inline constexpr const char* kRouterRowTilesPerIteration = "router_row_tiles_per_iteration";
 inline constexpr const char* kRouterGoFlagId = "router_go_flag_id";           // router core 0's go word in the ewords
@@ -174,17 +175,20 @@ inline constexpr const char* kRouterKTiles = "router_k_tiles";
 inline constexpr const char* kRouterExpertTilesPerColumn = "router_expert_tiles_per_column";
 inline constexpr const char* kRouterCoreRowTiles = "router_core_row_tiles";
 inline constexpr const char* kRouterRowTilesPerGroup = "router_row_tiles_per_group";
-inline constexpr const char* kRouterDepth = "router_depth";
+inline constexpr const char* kRouterDestinations = "router_destinations";
+inline constexpr const char* kRetainRouterWeights = "retain_router_weights";
+inline constexpr const char* kCacheRouterWeights = "cache_router_weights";
+inline constexpr const char* kReuseRouterX = "reuse_router_x";
+inline constexpr const char* kRouterXByStep = "router_x_by_step";
 inline constexpr const char* kRouterKChunkTiles = "router_k_chunk_tiles";
 inline constexpr const char* kRouterDoneCredit = "router_done_credit";  // 1: the router overlay's done credit
 inline constexpr const char* kRouterOutDeferred = "router_out_deferred";  // 1: the last router out from the W loop
 inline constexpr const char* kRouterAccessorOffset = "router_accessor_compile_time_args_offset";
-inline constexpr const char* kXAcknowledgeFlagId = "x_acknowledge_flag_id";
 inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";
-inline constexpr const char* kRouterXReadyFlagId = "router_x_ready_flag_id";
 inline constexpr const char* kRouterWReadyFlagId = "router_w_ready_flag_id";
-inline constexpr const char* kRouterXSentFlagId = "router_x_sent_flag_id";
-inline constexpr const char* kXReadLocalFlagId = "x_read_local_flag_id";
+inline constexpr const char* kRowCreditFlag = "row_credit_flag";
+inline constexpr const char* kRowSentFlags = "row_sent_flags";
+inline constexpr const char* kRowReadyFlags = "row_ready_flags";
 inline constexpr const char* kDispatchPrepUnitCb = "dispatch_prep_unit_cb";
 inline constexpr const char* kDispatchPrepOutCb = "dispatch_prep_out_cb";
 inline constexpr const char* kDispatchPrepFullColumnTiles = "dispatch_prep_full_column_tiles";

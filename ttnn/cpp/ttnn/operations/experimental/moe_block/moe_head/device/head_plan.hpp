@@ -19,8 +19,17 @@
 #include <vector>
 
 #include "head_sizing.hpp"
+#include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
+
+// Per-instance routing planner table, including the instance ID and router flag.
+constexpr uint32_t planner_arg_words(uint32_t chips, uint32_t instances, uint32_t senders) {
+    constexpr uint32_t sources_and_counters = 10, port_lut = 4 * kMaxLinks, sync_words = 3;
+    const uint32_t hops = (chips + kFirstHopsPerWord - 1) / kFirstHopsPerWord;
+    // Each record holds virtual x/y and one base address or semaphore.
+    return sources_and_counters + port_lut + hops + 1 + 3 * (instances + chips + senders) + sync_words + 1;
+}
 
 // Host-only defaults (a shape planned without a device): a Galaxy chip's compute grid (kHeadGrid, head_sizing.hpp) and
 // free L1. A block plans on its device's grid and measured free L1 (moe_head_l1_free).
@@ -46,6 +55,7 @@ struct HeadShape {
     std::optional<uint32_t> latent;
     uint32_t fold = 1;
     uint32_t links = 2;
+    uint32_t dram_banks = 8;  // Galaxy default for planning without a mesh
     // gate / up holds DEST over a shard's K (a SiTU activation, long enough to hide)
     bool gate_up_holds_dest = false;
     bool ring = false;  // the TP axis wraps
@@ -94,7 +104,8 @@ struct HeadLayout {
     uint32_t engine_rows = 0;
     uint32_t row_tiles_per_core = 0;
     uint32_t row_chunks = 0;
-    uint32_t k_step_tiles = 0;
+    uint32_t k_step_tiles = 0;                // X and weight transfer width
+    uint32_t gate_up_accumulation_tiles = 0;  // K tiles between FP32 partial sum updates
     uint32_t engine_columns = kHeadEngineColumns;
     bool compact_reduce_scatter_zones = false;  // compact RS arrival zones
     // router iterations: the router stage (logits, top-K, routing rows) runs router_iterations times, each over
@@ -103,8 +114,19 @@ struct HeadLayout {
     uint32_t router_iterations = 1;
     // the x family sizes divide half the whole K's steps, not half a shard's
     bool whole_k_families = false;
+    bool separate_down = false;  // share gate/up, latent and router across both down shardings
+    bool owner_down = false;     // down weights sharded by output instead of input
+    // Preserve K accumulation order when trimming the row grid changes the gate/up pass count.
+    uint32_t segment_steps = 0;
+
+    // TP ownership still uses HeadShape::rows, including any trailing alignment tiles.
+    uint32_t matrix_rows() const { return engine_rows * row_tiles_per_core * row_chunks * 32; }
     auto operator<=>(const HeadLayout&) const = default;
 };
+
+ReduceScatterPlan make_reduce_scatter_plan(const HeadShape& shape, const HeadLayout& layout);
+SharedExpertSizing size_shared_expert(
+    const HeadShape& shape, const HeadLayout& layout, const ReduceScatterPlan& scatter, int64_t arena_cap);
 
 using Parts = std::vector<std::pair<std::string, int64_t>>;
 

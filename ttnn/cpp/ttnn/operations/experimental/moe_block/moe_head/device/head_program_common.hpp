@@ -35,7 +35,6 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -68,21 +67,25 @@ constexpr const char* kKernelDirectory = "ttnn/cpp/ttnn/operations/experimental/
 
 // the matmul cores' (shared expert's) constants
 constexpr uint32_t kWSlots = 3;
-constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 1 + kWSlots;
-constexpr uint32_t kXLoadedSemaphore = 1 + 2 * kWSlots;
-constexpr uint32_t kNumOwnSemaphores = 2 + 2 * kWSlots;
+constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 2, kXLoadedSemaphore = 3;
+constexpr uint32_t kNumOwnSemaphores = kXLoadedSemaphore + 1;
 // (the matmul cores' phase words, the "ewords" persistent words: byte offsets, a flag each, kFlagBytes apart; the
 // kernels get them as the *_flag_id named args, router_go_flag_id on the router cores)
-constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXReadLocalFlag = 96,
-                   kXAckFlag = 128, kWAckFlag = 144;
+constexpr uint32_t kRouterWReadyFlag = 0, kWAckFlag = 144;
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
+// All X and H transfers share the row flags. Match the low NoC address bits of each
+// column's signal at source and destination, and keep the row credit on its own line.
+constexpr uint32_t kRowSentFlags = kRouterWReadyFlag + kFlagBytes;
+constexpr uint32_t kRowCreditFlag = kWAckFlag - kFlagBytes;
+constexpr uint32_t kRowReadyFlags = kRouterGoFlag + kFlagBytes;
+static_assert(kRowSentFlags + kMaxEngineColumns * sizeof(uint32_t) <= kRowCreditFlag);
+static_assert(kRowReadyFlags + kMaxEngineColumns * sizeof(uint32_t) <= kLiveChunksFlag);
 // (the "ewords" region's bytes: up to its last flag - 256, 64 words)
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(
-    kRouterXReadyFlag < kLiveChunksFlag && kRouterWReadyFlag < kLiveChunksFlag && kRouterXSentFlag < kLiveChunksFlag &&
-        kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
+    kRouterWReadyFlag < kLiveChunksFlag && kRowCreditFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
         kRouterGoFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
@@ -94,9 +97,6 @@ constexpr uint32_t kLatentHandoffsGap = 128;
 constexpr uint32_t kZoneFreeWord = 0, kZoneCreditWord = 16, kRouterDoneWord = 32, kLogitsFenceWord = 48;
 constexpr uint32_t kZoneWordsBytes = kLogitsFenceWord + kFlagBytes;  // 64
 static_assert(kZoneWordsBytes == 64, "the zone words: 4 flags");
-// (a router core's slot-free words, the "sfree" persistent words: a direction's kSlotFreeUnits flags - a unit's each,
-// router_fabric_sends.hpp - X forward's, then X backward's)
-constexpr uint32_t kSlotFreeUnits = 4;
 enum SharedExpertCb : uint8_t {
     SHARED_EXPERT_CB_X = 0,
     SHARED_EXPERT_CB_W = 1,
@@ -109,15 +109,11 @@ constexpr uint8_t kReduceScatterHoldCb = 6, kReduceScatterFinalBlockCb = 7, kRed
                   kReduceScatterOutputForwardCb = 11, kReduceScatterPassSyncCb = 12, kReduceScatterFinalFreeCb = 20;
 constexpr uint8_t kLatentCb = 13, kDispatchPrepUnitCb = 14, kDispatchPrepOutCb = 15, kLatentReadyCb = 16;
 constexpr uint8_t kRouterXCb = 17, kRouterWCb = 18, kRouterOutCb = 19;
-// the x gather's: a fused arrival increment every 32 packets (over 8: GLM-5.3 6 KB carve 10k -1.8%, 64 no better; a
-// relay port waits on them)
-constexpr uint32_t kArrivalIncrementEvery = 32;
 constexpr uint8_t kXGatherCb = 0;
 // the router cores' CB ids
 enum RouterCb : uint8_t {
     ROUTER_CB_LOGITS = 2,
     ROUTER_CB_ARRIVALS = 3,
-    ROUTER_CB_ARRIVAL_ORDER = 4,
     ROUTER_CB_BIAS = 5,
     ROUTER_CB_SCORES = 6,
     ROUTER_CB_PACK_TO_UNPACK = 8,

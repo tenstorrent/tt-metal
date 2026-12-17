@@ -18,6 +18,7 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
 
+#include "device/head_model.hpp"
 #include "device/moe_head_device_operation.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -68,6 +69,7 @@ HeadShape head_shape_of(
     shape.gate_up_holds_dest =
         dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Situ;
     shape.links = config.num_links;
+    shape.dram_banks = resources.mesh_device().dram_grid_size().x;
     shape.ring = topology.wrap_x;
     shape.grid = {uint32_t(grid.x), uint32_t(grid.y)};
     shape.sp_rows = topology.R;
@@ -303,9 +305,15 @@ MoEHeadInputs persistent_inputs(MoEBlockResources& resources, const HeadModel& m
 // A call's inputs: the template's persistent tensors with this call's x and weights.
 MoEHeadInputs call_inputs(const MoEHeadSetup& setup, const Tensor& x, const MoEHeadWeights& weights) {
     ZoneScopedN("moe_head: call inputs");
+    // A program-cache hit skips device validation. Check the packer's layout
+    // tag here too, leaving manually constructed, untagged weights supported.
+    TT_FATAL(
+        !weights.shared_layout || weights.shared_layout == setup.model->shared_layout,
+        "moe_head: incompatible gate/up and latent tile order. Reprepare the head weights.");
     MoEHeadInputs inputs = setup.inputs;
     inputs.x = x;
     inputs.w = weights.w;
+    inputs.down = weights.down;
     inputs.w_router = weights.w_router;
     inputs.router_bias = weights.router_bias;
     inputs.router_index = weights.router_index;
@@ -373,31 +381,34 @@ const MoEHeadSetup& setup_moe_head(
 }
 
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
-    const Tensor& up,
+    const std::optional<Tensor>& gate,
+    const std::optional<Tensor>& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
-    const Tensor& router_weight,
-    const Tensor& router_bias,
+    const std::optional<Tensor>& router_weight,
+    const std::optional<Tensor>& router_bias,
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free) {
+    std::optional<int64_t> l1_free,
+    const std::optional<MoEHeadWeights>& shared) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
-    auto device_weights = prepare_head_weights(
+    TT_FATAL(
+        shared || (gate && up && router_weight && router_bias),
+        "moe_head: gate, up and router tensors are required for an initial pack");
+    const auto common = [&](const std::optional<Tensor>& tensor) {
+        return !shared && tensor ? to_floats(*tensor, "moe_head") : std::vector<float>{};
+    };
+    return prepare_head_weights(
         *setup.model,
-        to_floats(gate, "moe_head"),
-        to_floats(up, "moe_head"),
+        common(gate),
+        common(up),
         to_floats(down, "moe_head"),
-        latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
-        to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"));
-    return MoEHeadWeights{
-        .w = device_weights.w,
-        .w_router = device_weights.router_w,
-        .router_bias = device_weights.router_bias,
-        .router_index = device_weights.router_index};
+        common(latent_down),
+        common(router_weight),
+        common(router_bias),
+        shared);
 }
 
 MoEHeadOutputs moe_head(

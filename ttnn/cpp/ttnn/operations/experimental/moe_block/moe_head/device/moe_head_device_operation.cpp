@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_head_device_operation.hpp"
+#include "head_model.hpp"
 #include <tracy/Tracy.hpp>
 
 #include <unordered_map>
@@ -48,6 +49,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     };
     bind_source(SOURCE_X, &args.x);
     bind_source(SOURCE_W, &args.w);
+    bind_source(SOURCE_DOWN, args.down ? &*args.down : nullptr);
     bind_source(SOURCE_Y, &args.y);
     bind_source(SOURCE_ROWS, &args.rows);
     bind_source(SOURCE_DISPATCH_BUFFER, &args.dispatch_buffer);
@@ -111,10 +113,14 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
     const auto& config = attrs.config;
     return tt::tt_metal::operation::hash_operation<MoEHeadDeviceOperation>(
         attrs.plan_key,
+        config.layout.separate_down,
+        config.layout.owner_down,
         config.layout.engine_rows,
         config.layout.row_tiles_per_core,
         config.layout.row_chunks,
         config.layout.k_step_tiles,
+        config.layout.segment_steps,
+        config.layout.gate_up_accumulation_tiles,
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
@@ -126,6 +132,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.cb_floor,
         args.x.tensor_spec(),
         args.w.tensor_spec(),
+        args.down ? std::optional{args.down->tensor_spec()} : std::nullopt,
         args.w_router.tensor_spec(),
         args.actual_start.has_value(),
         args.metadata.has_value(),
@@ -142,6 +149,17 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
+    const auto& model = *attrs.model;
+    TT_FATAL(
+        args.w.tensor_spec() == model.weight_spec(model.weight_bank_pages),
+        "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
+    TT_FATAL(args.down.has_value() == attrs.config.layout.separate_down, "moe_head: unexpected down weight layout");
+    if (args.down) {
+        check_dram(*args.down, "down weights");
+        TT_FATAL(
+            args.down->tensor_spec() == model.weight_spec(model.down_bank_pages),
+            "moe_head: down weights do not match the planned ownership");
+    }
     check_dram(args.x, "x");
     const auto& x_shape = args.x.logical_shape();
     const uint32_t row_blocks = attrs.config.shape.row_blocks;  // (the blocks the call runs: x and y hold them all)

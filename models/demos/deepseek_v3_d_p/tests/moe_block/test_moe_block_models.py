@@ -145,9 +145,7 @@ CASES = [
     BlockCase("glm53", "xy4", 2560),
     BlockCase("glm53", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
     BlockCase("glm53", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
-    # Kimi-K3's 4x4 stage on the same carve: one, two and four full chunks, partial and padded chunks, and a
-    # K3.1-configured carve benchmark (one 2,560-token chunk; K3's MoE, the mesh opened with K3.1's
-    # L1_SMALL_SIZE) - not a K3.1 runner manifest's stage
+    # Kimi-K3 and K3.1 on the Ring × Ring carve. Each model sets its own L1_SMALL_SIZE.
     BlockCase("kimi_k3", "xy4", 2560),
     BlockCase("kimi_k3", "xy4", 5120),
     BlockCase("kimi_k3", "xy4", 2560, pad=(3 * 2560, 3 * 2560 + 1500)),
@@ -159,9 +157,19 @@ CASES = [
     BlockCase("kimi_k3_1", "xy4", 2560),
     # Mistral Large 4 (one Galaxy, 8x4): the Softmax router and I 6144 (16-column units, a one-expert gate/up ring); a
     # full chunk and a partial one resumed mid-slab
+    # 320 rows per SP rank use ten matrix tile rows and twelve TP routing slots.
+    BlockCase("mistral_large_4", "8x4", 2560),
     BlockCase("mistral_large_4", "8x4", 5120),
     BlockCase("minimax_m4", "8x4", 5120),
     BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
+]
+
+
+# Measure the long packed K3.1 schedules without duplicating the full CPU reference
+# suite. The switch test below checks a long call against a freshly packed adapter.
+PERF_ONLY = [
+    BlockCase("kimi_k3_1", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
+    BlockCase("kimi_k3_1", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
 ]
 
 
@@ -392,7 +400,7 @@ BLOCK_US = {
     # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
     "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
-    "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
+    "glm53-xy4-2560": (160.4, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
@@ -410,8 +418,11 @@ BLOCK_US = {
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
+    "kimi_k3_1-xy4-2560": (258.1, 115.4, 2308.5, 126.4),
+    "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 190.6, 2691.2, 216.8),
+    "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1003.5, 361.2, 2973.0, 392.2),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
+    "mistral_large_4-8x4-2560": (193.1, 125.6, 711.6, 53.0),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
@@ -461,7 +472,9 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     return t
 
 
-@PARAMS
+@pytest.mark.parametrize(
+    "case, mesh_device, device_params", _params(CASES + PERF_ONLY), indirect=["mesh_device", "device_params"]
+)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_perf(case, mesh_device, device_params):
@@ -736,10 +749,7 @@ def test_combine_landing_sweep(model, mesh, mesh_device, device_params):
 
 
 # ------------------------------------------------------------------------------------------------------- chunk switch
-# One layer's adapter called at two chunks whose plans pack its weights differently (a model whose calls change chunk):
-# each block must get weights packed for its own plans (TtMoEBlockFfn._packing), so each output is a fresh adapter's at
-# that chunk, bit for bit (the combine's snap: the sums do not depend on the rows' landing order).
-SWITCH_STAGES = {"glm53": ("8x4", "4x4"), "kimi_k3": ("8x4", "4x4-y", "4x4")}
+SWITCH_STAGES = {"glm53": ("8x4", "4x4", "xy4"), "kimi_k3": ("8x4", "4x4-y", "4x4"), "kimi_k3_1": ("xy4",)}
 
 
 @pytest.mark.parametrize(
@@ -748,10 +758,7 @@ SWITCH_STAGES = {"glm53": ("8x4", "4x4"), "kimi_k3": ("8x4", "4x4-y", "4x4")}
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(3600)
 def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
-    """The chunks the model runs at on this stage (LANDING_CHUNKS) are planned - plans only, a SWITCH line each with
-    its head layout - and the first two whose head layouts (GX, GY, MT, KB) differ, else whose routed experts' layouts
-    differ, run on one adapter (A, B, A) and each on a fresh adapter: every output must equal the fresh adapter's at its
-    chunk. Skips when no two chunks pack the layer's weights differently on this stage."""
+    """Compare A/B/A with B/A/B. The first call of each order gives a cold reference for that length."""
     import gc
 
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
@@ -760,43 +767,52 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
     sd = m.state_dict(R * C)
-    chunks = [c for c in LANDING_CHUNKS[model] if c % (tuple(mesh_device.shape)[0] * 32) == 0]
-    keys = {}
     try:
-        for chunk in chunks:
-            opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
-            probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
-            keys[chunk] = probe._packing(probe._block(chunk))
-            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")
-            _release_blocks(mesh_device)
-        pairs = [(a, b) for i, a in enumerate(chunks) for b in chunks[i + 1 :]]
-        pick = next((p for p in pairs if keys[p[0]][0] != keys[p[1]][0]), None)
-        pick = pick or next((p for p in pairs if keys[p[0]][1] != keys[p[1]][1]), None)
-        if pick is None:
-            pytest.skip(f"{model} {mesh}: chunks {chunks} all pack the layer's weights alike")
-        a, b = pick
-        logger.info(f"SWITCH {model} {mesh}: chunks {a} / {b}, head {keys[a][0]} / {keys[b][0]}")
-        runs = {c: _setup(BlockCase(model, mesh, c), mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c in pick}
-        shared, got = runs[a].ffn, []
-        for c in (a, b, a):
-            y = shared(runs[c].x_tt)
-            got.append((c, _to_host(y, mesh_device, c, H, BlockCase(model, mesh, c))))
-            ttnn.deallocate(y)
-        want = {}
-        for c in pick:
-            fresh = _setup(BlockCase(model, mesh, c), mesh_device, COMBINE_SNAP, landing=None, sd=sd)
-            y = fresh.ffn(fresh.x_tt)
-            want[c] = _to_host(y, mesh_device, c, H, BlockCase(model, mesh, c))
-            ttnn.deallocate(y)
-            del fresh
+        if mesh == "xy4":
+            # Exercise both a change of down ownership and a same-pack cache hit.
+            a, b = 2560, 5120
+        else:
+            keys = {}
+            for chunk in LANDING_CHUNKS[model]:
+                if chunk % (R * 32):
+                    continue
+                opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
+                probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
+                keys[chunk] = probe._packing(probe._block(chunk))
+                _release_blocks(mesh_device)
+            # Prefer a change in head layout, then a change in routed weights.
+            pairs = [(a, b) for a in keys for b in keys if a < b]
+            pick = next(((a, b) for i in (0, 1) for a, b in pairs if keys[a][i] != keys[b][i]), None)
+            if pick is None:
+                pytest.skip(f"{model} {mesh}: all chunks pack the layer's weights alike")
+            a, b = pick
+
+        runs = {c: _setup(BlockCase(model, mesh, c), mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c in (a, b)}
+        outputs = {}
+        for first, other in ((a, b), (b, a)):
+            ffn = runs[first].ffn
+            for c in (first, other, first):
+                y = ffn(runs[c].x_tt)
+                host = _to_host(y, mesh_device, c, H, BlockCase(model, mesh, c))
+                ttnn.deallocate(y)
+                assert torch.isfinite(host).all()
+                if c in outputs:
+                    torch.testing.assert_close(host, outputs[c], rtol=0, atol=0)
+                else:
+                    outputs[c] = host
+            if mesh == "xy4":
+                short, long = (ffn._weights(ffn._block(c)).head for c in (a, b))
+                for name in ("w", "w_router", "router_bias", "router_index"):
+                    assert getattr(short, name).buffer_address() == getattr(long, name).buffer_address()
+                if model == "kimi_k3_1" and mesh_device.dram_grid_size().x == 8:
+                    assert short.down.buffer_address() != long.down.buffer_address()
+                else:
+                    assert short.down is long.down is None
+                del short, long
+            # Release the first adapter's routed experts before packing the next one.
+            runs[first].ffn = None
+            del ffn
             gc.collect()
-        bad = []
-        for i, (c, y) in enumerate(got):
-            d = (y - want[c]).abs().max().item()
-            logger.info(f"SWITCH {model} {mesh}: call {i} chunk {c} vs a fresh adapter: max |d| {d:.3g}")
-            if not torch.isfinite(y).all() or d != 0:
-                bad.append(f"call {i} chunk {c}: max |d| {d:.3g}")
-        assert not bad, f"{model} {mesh}: one adapter at chunks {a} / {b} differs from fresh adapters: {bad}"
     finally:
         gc.collect()
         _release_blocks(mesh_device)

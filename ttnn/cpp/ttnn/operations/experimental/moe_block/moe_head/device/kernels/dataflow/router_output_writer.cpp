@@ -6,7 +6,7 @@
 // Runs on: router cores, RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - builds tokens 0 .. 7 of the joint routing rows, waits for the other shares, writes the owner page to the routing
-//    rows in DRAM, then +1 on every planner core's rows words; writes the compute's route words to DRAM
+//    rows in DRAM, then +1 on the planners' rows counter; writes the compute's route words to DRAM
 //  - padded chunk: reads actual_start / actual_end from DRAM, publishes the live row tiles, zero routes for padding
 //  - router iterations: +1 on the ports' and router core 0's iteration words; router core 0 tells the matmul cores go
 //  - once every router core's rows are in, routing_planner::plan (reads the exchange's DRAM slots; writes counts /
@@ -58,7 +58,7 @@ struct OutputWriterArgs {
     uint32_t route_words_l1;       // [6] the compute's route words (L1; also the padded metadata's scratch)
     uint32_t route_words_address;  // [7] the route words (DRAM, the first row block's page)
     uint32_t first_token;          // [8] my row tile's first token
-    uint32_t scores_l1;            // [9] my block of the logits: the scores
+    uint32_t scores_l1;            // [9] exact scores in HOLD
     // router iterations (router_iteration_args args from [10]; iterating only)
     bool router_core_zero;             // am I router core 0
     uint32_t iteration_word;           // my chip's iteration word ("rit")
@@ -71,10 +71,9 @@ struct OutputWriterArgs {
     const volatile tt_l1_ptr uint32_t* engine_column_noc_x;
     uint32_t engine_rows;  // the matmul cores' rows, then their NoC y's
     const volatile tt_l1_ptr uint32_t* engine_row_noc_y;
-    // the routing exchange (after the iteration args): every planner core's rows words, my planner instance's region
+    // the routing exchange (after the iteration args): the planners' rows counter, my planner instance's region
     // (0: none here), the planner cores' NoC (x, y) [routing_exchange_router_cores], then routing_planner's args
     uint32_t planner_rows_word;
-    uint32_t planner_second_rows_word;
     uint32_t planner_region_base;
     const volatile tt_l1_ptr uint32_t* planner_core_noc;
     routing_planner::PlannerArgs planner;
@@ -112,14 +111,13 @@ OutputWriterArgs read_output_writer_args(const volatile tt_l1_ptr uint32_t* args
     }
     constexpr uint32_t routing_at = 10 + router_iteration_args;
     result.planner_rows_word = args[routing_at];
-    result.planner_second_rows_word = args[routing_at + 1];
-    result.planner_region_base = args[routing_at + 2];
-    result.planner_core_noc = args + routing_at + 3;
+    result.planner_region_base = args[routing_at + 1];
+    result.planner_core_noc = args + routing_at + 2;
     if (result.planner_region_base) {  // (no instance here: no planner args follow)
         result.planner = routing_planner::read_planner_args(
-            args + routing_at + 3 + 2 * routing_exchange_router_cores, moe_block_args::common_pointer(2));
-        // (my NCRISC takes part of step 6 if the host says: it polls this word)
-        routing_planner::set_step6_helper_word(result.planner, result.done_words + router_done_words::kStep6Helper);
+            args + routing_at + 2 + 2 * routing_exchange_router_cores, moe_block_args::common_pointer(2));
+        // (my NCRISC helps stage and place entries if the host says: it polls this word)
+        routing_planner::set_planner_helper_word(result.planner, result.done_words + router_done_words::kPlannerHelper);
     }
     if constexpr (padded_chunk) {
         result.padding = read_router_padding_args(moe_block_args::common_pointer(2));
@@ -182,7 +180,7 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         while (*route_words_ready == 0) {
             invalidate_l1_cache();
         }
-        *route_words_ready = 0;  // (re-arm)
+        *route_words_ready = 0;                                         // (re-arm)
         const uint32_t first_token = iteration_first_token(iteration);  // (my row tile of iteration `iteration`)
         if constexpr (padded_chunk) {
             // (padding tokens - their rows not real - get no route: not dispatched)
@@ -215,6 +213,60 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
             live_tiles;
     }
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
+        if (iteration + 1 < router_iterations) {
+            // Credit the next transfer while the SFPU sorts this iteration.
+            volatile tt_l1_ptr uint32_t* consumed =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kInputsConsumed);
+            while (*consumed == 0) {
+                invalidate_l1_cache();
+            }
+            *consumed = 0;
+            // (every port: the chips sending me logits may send iteration + 1)
+            for (uint32_t port = 0; port < args.ports; ++port) {
+                const uint32_t port_noc_xy = args.port_noc_xy[port];
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        moe_head_port_words::kNocXyX.get(port_noc_xy),
+                        moe_head_port_words::kNocXyY.get(port_noc_xy),
+                        args.iteration_word + 16),
+                    1);
+            }
+            // Peer credits above still guard the remote arrival zones. Only shared
+            // local slots need the chip-wide barrier and the engine broadcast.
+            if constexpr (!get_named_compile_time_arg_val(names::kBufferedLogits)) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        moe_head_port_words::kNocXyX.get(args.router_core_zero_noc_xy),
+                        moe_head_port_words::kNocXyY.get(args.router_core_zero_noc_xy),
+                        args.iteration_word),
+                    1);
+                if (args.router_core_zero) {  // (router core 0: every router core and logits port done with it -> every
+                                              // matmul core's go)
+                    volatile tt_l1_ptr uint32_t* iteration_count =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.iteration_word);
+                    while (*iteration_count <
+                           (router_row_tiles_per_iteration + args.active_logits_ports) * (iteration + 1)) {
+                        invalidate_l1_cache();
+                    }
+                    for (uint32_t column = 0; column < args.engine_columns; ++column) {
+                        for (uint32_t row = 0; row < args.engine_rows; ++row) {
+                            noc_semaphore_inc(
+                                get_noc_addr(
+                                    args.engine_column_noc_x[column],
+                                    args.engine_row_noc_y[row],
+                                    args.engine_phase_words + router_go_flag_id),
+                                1);
+                        }
+                    }
+                    if (iteration + 2 == router_iterations) {  // (re-arm: the last count came)
+                        noc_semaphore_inc(
+                            get_noc_addr(args.iteration_word),
+                            0u - (router_row_tiles_per_iteration + args.active_logits_ports) * (router_iterations - 1));
+                    }
+                }
+            }
+            noc_async_atomic_barrier();
+        }
         volatile tt_l1_ptr uint32_t* top_k_done =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kTopKDone);
         while (*top_k_done == 0) {
@@ -255,58 +307,17 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
                 iterating ? owner_page + iteration * router_row_tiles_per_iteration : owner_page),
             tt::constants::TILE_HEIGHT * sizeof(uint32_t) * top_k);  // (my row tile of iteration `iteration`)
         noc_async_write_barrier();
-        {  // (my rows of this iteration are written: every router core's two planner RISCs told - always here)
-            for (uint32_t core = 0; core < routing_exchange_router_cores; ++core) {
-                const uint32_t noc_x = args.planner_core_noc_x(core), noc_y = args.planner_core_noc_y(core);
-                noc_semaphore_inc(get_noc_addr(noc_x, noc_y, args.planner_rows_word), 1);
-                noc_semaphore_inc(get_noc_addr(noc_x, noc_y, args.planner_second_rows_word), 1);
-            }
+        for (uint32_t core = 0; core < routing_exchange_router_cores; ++core) {
+            noc_semaphore_inc(
+                get_noc_addr(args.planner_core_noc_x(core), args.planner_core_noc_y(core), args.planner_rows_word), 1);
         }
         if (iteration + 1 < router_iterations) {  // (not the last iteration: its route words now - the L1 is reused -
                                                   // then this core is free)
             write_route_words(iteration);
             noc_async_atomic_barrier();
-            // (every port: the chips sending me logits may send iteration + 1)
-            for (uint32_t port = 0; port < args.ports; ++port) {
-                const uint32_t port_noc_xy = args.port_noc_xy[port];
-                noc_semaphore_inc(
-                    get_noc_addr(
-                        moe_head_port_words::kNocXyX.get(port_noc_xy),
-                        moe_head_port_words::kNocXyY.get(port_noc_xy),
-                        args.iteration_word + 16),
-                    1);
-            }
-            noc_semaphore_inc(
-                get_noc_addr(
-                    moe_head_port_words::kNocXyX.get(args.router_core_zero_noc_xy),
-                    moe_head_port_words::kNocXyY.get(args.router_core_zero_noc_xy),
-                    args.iteration_word),
-                1);
-            if (args.router_core_zero) {  // (router core 0: every router core and logits port done with it -> every
-                                          // matmul core's go)
-                volatile tt_l1_ptr uint32_t* iteration_count =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.iteration_word);
-                while (*iteration_count <
-                       (router_row_tiles_per_iteration + args.active_logits_ports) * (iteration + 1)) {
-                    invalidate_l1_cache();
-                }
-                for (uint32_t column = 0; column < args.engine_columns; ++column) {
-                    for (uint32_t row = 0; row < args.engine_rows; ++row) {
-                        noc_semaphore_inc(
-                            get_noc_addr(
-                                args.engine_column_noc_x[column],
-                                args.engine_row_noc_y[row],
-                                args.engine_phase_words + router_go_flag_id),
-                            1);
-                    }
-                }
-                if (iteration + 2 == router_iterations) {  // (re-arm: the last count came)
-                    noc_semaphore_inc(
-                        get_noc_addr(args.iteration_word),
-                        0u - (router_row_tiles_per_iteration + args.active_logits_ports) * (router_iterations - 1));
-                }
-            }
-            noc_async_atomic_barrier();
+            // Let the feeder publish the next ready page only after both
+            // output buffers are free. Its input transfers may already have landed.
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kOutputsWritten) = 1;
         }
     }
     {  // the routing exchange + planner: every router core's rows written, then the routing planner (always here)
@@ -314,6 +325,15 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         noc_semaphore_wait(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word), routing_exchange_router_row_tiles);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word) = 0;  // (re-arm: all increments landed)
+        if constexpr (routing_planner::compute_helpers) {
+            if (!args.planner_region_base || !routing_planner::has_helper(args.planner) ||
+                routing_exchange::barrier_only()) {
+                for (uint32_t i = 0; i < 2; ++i) {
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        args.done_words + routing_planner::helper_offset(i)) = routing_planner::no_job;
+                }
+            }
+        }
         if (args.planner_region_base) {  // (no instance here: fewer planner instances than router cores)
             routing_planner::plan(args.planner, args.planner_region_base);
         }

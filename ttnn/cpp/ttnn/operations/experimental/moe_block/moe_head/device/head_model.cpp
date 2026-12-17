@@ -57,33 +57,6 @@ uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
     return rows * k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
 }
 
-HeadModel::PortPlan HeadModel::port_plan(const Coord& coord, XDirection direction, uint32_t link) const {
-    auto increments = [](uint32_t packets) {
-        return packets / kArrivalIncrementEvery + (packets % kArrivalIncrementEvery ? 1 : 0);
-    };
-    const auto& gather_ring = chips.at(coord).gather_ring;
-    PortPlan plan;
-    plan.peer = gather_ring.peer(direction);
-    plan.upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
-    std::vector<Coord> mine = plan.peer ? gather_ring.schedule[static_cast<int>(direction)] : std::vector<Coord>{};
-    std::vector<Coord> upstream_schedule =
-        plan.upstream ? chips.at(*plan.upstream).gather_ring.schedule[static_cast<int>(direction)]
-                      : std::vector<Coord>{};
-    std::vector<uint32_t> upstream_base;
-    uint32_t total_increments = 0;
-    for (const auto& [_, part] : upstream_schedule) {
-        upstream_base.push_back(total_increments);
-        total_increments += increments(chunk_packets(link, part));
-    }
-    for (size_t k = 0; k < mine.size(); ++k) {
-        const auto [shard, part] = mine[k];
-        plan.mine.emplace_back(shard, part, k > 0 ? upstream_base[k - 1] : 0, chunk_packets(link, part));
-    }
-    plan.upstream_increments = total_increments;
-    plan.expected_increments = upstream_schedule.empty() ? 0 : sizing->row_chunks * total_increments;
-    return plan;
-}
-
 std::pair<std::vector<uint32_t>, std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
 HeadModel::shard_order(const Coord& coord) const {
     const auto& gather_ring = chips.at(coord).gather_ring;
@@ -174,16 +147,6 @@ std::vector<uint32_t> HeadModel::tables(const Coord& coord) const {
     }
     for (uint32_t core_y = 0; core_y < engine_sizing.engine_rows; ++core_y) {
         out.push_back(u32(engine_virtual_core(0, core_y).y));
-    }
-    return out;
-}
-
-std::vector<uint32_t> HeadModel::port_layout(uint32_t link) const {
-    std::vector<uint32_t> out;
-    for (uint32_t j = 0; j < router_cores.size(); ++j) {
-        if (j % gather_links == link) {
-            out.push_back(j);
-        }
     }
     return out;
 }
@@ -346,46 +309,37 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.ring = shape.ring && shape.tp_size > 2;
     model.wrap_y = shape.sp_ring && shape.sp_rows > 2;
     model.gather_links = shape.links;
-    model.payload = u32(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    model.payload = shape.payload;
+    model.tiles_per_packet = port_packet_tiles(layout.k_step_tiles, model.payload);
     model.luts = luts;
-    const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows,
-                   row_tiles_per_core = layout.row_tiles_per_core;
-
-    // the engine: the reduce-scatter plan and the shared expert's sizing at the planned layout
-    model.reduce_scatter.emplace(
-        tp_size,
-        model.ring,
-        engine_columns,
-        engine_rows,
-        row_tiles_per_core,
-        shape.hidden_dim / 32,
-        shape.reduce_scatter_dim(),
-        shape.links,
-        kWidePassTiles / row_tiles_per_core,
-        layout.compact_reduce_scatter_zones,
-        !shape.gate_up_holds_dest);
-    SharedExpertArgs sizing_args;
-    sizing_args.rows = shape.rows;
-    sizing_args.hidden_dim = shape.hidden_dim;
-    sizing_args.shared_expert_dim = shape.shared_expert_dim;
-    sizing_args.engine_columns = engine_columns;
-    sizing_args.engine_rows = engine_rows;
-    sizing_args.row_tiles_per_core = row_tiles_per_core;
-    sizing_args.k_step_tiles = layout.k_step_tiles;
-    sizing_args.shards = tp_size;
-    sizing_args.reduce_scatter = &*model.reduce_scatter;
-    if (shape.latent) {
-        sizing_args.latent = *shape.latent / 32 / tp_size;
-    }
-    sizing_args.router = std::make_pair(
-        shape.router_candidates / 32, shape.hidden_dim / tp_size / 32);  // (the router logits on the matmul cores)
-    sizing_args.router_iterations = layout.router_iterations;
-    sizing_args.arena_max = arena_cap_of(config.l1_free, config.cb_floor);
-    sizing_args.w_dtype = shape.w_dtype;
-    sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
-    sizing_args.whole_k_families = layout.whole_k_families;
-    model.sizing.emplace(sizing_args);
+    const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows;
+    model.reduce_scatter = make_reduce_scatter_plan(shape, layout);
+    model.sizing =
+        size_shared_expert(shape, layout, *model.reduce_scatter, arena_cap_of(config.l1_free, config.cb_floor));
     const SharedExpertSizing& sizing = *model.sizing;
+
+    // Each bank packs its own regions consecutively.
+    model.weight_banks = u32(mesh.dram_grid_size().x);
+    std::vector<int64_t> bank_tiles(model.weight_banks), down_tiles(model.weight_banks);
+    model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
+    if (layout.separate_down) {
+        TT_FATAL(model.weight_banks == owner::banks, "Unexpected DRAM grid for shared gate/up weights");
+        model.down_region_offsets.resize(model.weight_region_offsets.size());
+    }
+    for (size_t region = 0; region < sizing.weight_region_tiles.size(); ++region) {
+        const auto bank = region % model.weight_banks;
+        model.weight_region_offsets[region] = u32(bank_tiles[bank]);
+        auto tiles = sizing.weight_region_tiles[region];
+        if (layout.separate_down) {
+            model.down_region_offsets[region] = u32(down_tiles[bank]);
+            down_tiles[bank] += tiles - sizing.gate_up_region_tiles[region];
+            tiles = sizing.gate_up_region_tiles[region];
+        }
+        bank_tiles[bank] += tiles;
+    }
+    model.weight_bank_pages = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
+    model.down_bank_pages =
+        layout.owner_down ? owner::weight_pages_per_bank : u32(*std::max_element(down_tiles.begin(), down_tiles.end()));
 
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;
@@ -411,25 +365,9 @@ std::shared_ptr<const HeadModel> make_head_model(
     // the gather: the TP rings, simple placement in the mover column
     model.k_shard_tiles = sizing.hidden_tiles / tp_size;
     model.k_steps_per_shard = model.k_shard_tiles / sizing.k_step_tiles;
-    // (the smallest segment of whole x0 / x1 step pairs that divides the shard. With several gate / up passes the x
-    // families' multicast rounds run (segment, pass, step pair); a receiver picks a round's sender by its position
-    // (shared_expert_row_dataflow: receive(j / 2), Flag readiness), and the families' columns divide half the whole K
-    // with whole_k_families, half a shard's steps otherwise. The rule below, a segment's step pairs a multiple of both
-    // families' columns with several passes, predates picking the sender by position and is kept as planned and
-    // measured. No such segment: the shard is one segment)
-    model.x_segment_steps = model.k_steps_per_shard;
-    for (uint32_t steps = 2; steps < model.k_steps_per_shard; steps += 2) {
-        const uint32_t pairs = steps / 2;
-        if (model.k_steps_per_shard % steps == 0 &&
-            (sizing.gate_up_passes == 1 || (pairs % sizing.family0_size == 0 && pairs % sizing.family1_size == 0))) {
-            model.x_segment_steps = steps;
-            break;
-        }
-    }
+    model.x_segment_steps = sizing.x_segment_steps();
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.group = port_group(shape);
-    model.tiles_per_packet =
-        std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
         for (uint32_t ring_position = 0; ring_position < tp_size; ++ring_position) {
             GatherChip gather_chip;
@@ -445,6 +383,25 @@ std::shared_ptr<const HeadModel> make_head_model(
             gather_chip.gather_ring.schedule = {forward, backward};
             model.chips[{row, ring_position}] = gather_chip;
         }
+    }
+    // Shapes alone cannot distinguish two permutations of the same tiles. Exclude
+    // only the down stream, which is repacked for the new schedule.
+    if (layout.separate_down) {
+        std::vector<uint32_t> positions;
+        for (const auto& [coord, chip] : model.chips) {
+            positions.push_back(chip.gather_ring.position);
+        }
+        model.shared_layout = ttsl::hash::hash_objects_with_default_seed(
+            tp_size,
+            shape.shared_expert_dim,
+            shape.latent.value_or(0),
+            sizing.k_step_tiles,
+            sizing.column_first_pair,
+            sizing.latent_column_first_tile,
+            sizing.gate_up_pass_widths,
+            sizing.gate_up_pass_latent,
+            model.weight_region_offsets,
+            positions);
     }
     for (auto& [coord, gather_chip] : model.chips) {
         for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
@@ -565,12 +522,6 @@ std::shared_ptr<const HeadModel> make_head_model(
     // (the logits words: past both hand-off arrays and the latent's gap, kFlagWords aligned - head_program_common.hpp)
     const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
     model.logits_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
-    // (a port's logits sub-block words: a destination a direction x the link's router cores - head_gather_program.cpp
-    // checks the bound; every flag is a persistent word on the port cores, so no more than that)
-    model.port_words = std::max<uint32_t>(1, (tp_size - 1) * u32(ceil_div(router_cores_needed, model.gather_links)));
-    model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
-    model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
-
     // the router cores
     model.router_row_tiles = shape.rows / 32 / tp_size;
     TT_FATAL(
@@ -596,10 +547,11 @@ std::shared_ptr<const HeadModel> make_head_model(
             "moe_head: router cores need {} B of the arena's {}",
             model.router_bytes,
             model.arena_bytes);
-        model.router_cores_per_link = u32(ceil_div(model.router_cores.size(), model.gather_links));
-        model.logits_partials_bytes =
-            int64_t(tp_size - 1) * model.router_cores_per_link * model.expert_tiles * kFp32TileBytes;
     }
+    // Link zero carries the largest stripe. Reserve space for the busiest direction.
+    const auto logits = model.logits_layout(max_direction_destinations(tp_size, model.ring));
+    model.port_words = std::max(1u, logits.slots(0, 1));
+    model.logits_partials_bytes = int64_t(logits.slots(0, 1)) * model.expert_tiles * kFp32TileBytes;
 
     // the routing exchange
     model.tokens_per_chip = shape.rows / tp_size;
@@ -637,39 +589,12 @@ std::shared_ptr<const HeadModel> make_head_model(
             bias,
             model.router_bytes,
             model.arena_bytes,
-            0,
             num_planner_only);
         TT_FATAL(placement.ok, "moe_head: routing planner: no room ({})", placement.sizes.reason);
         model.planner_instances = placement.planner_instances;
         model.entries_capacity = u32(placement.sizes.entries_capacity);
         for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
             model.planner_bases.push_back(placement.planner_base(instance));
-        }
-        if (model.row_blocks >
-            1) {  // (an earlier row block's planner: the same instances, no token, past the router's bytes)
-            const int64_t arrivals_offset = region_bytes(model.router_offsets, "arr");
-            const auto idle_placement = place_planner(
-                model.num_chips,
-                kPlannerIdleTokens,
-                model.top_k,
-                model.experts_per_chip,
-                model.accumulators,
-                router_core_count,
-                arrivals_offset,
-                model.router_bytes,
-                model.arena_bytes,
-                model.planner_instances,
-                num_planner_only);
-            TT_FATAL(
-                idle_placement.ok,
-                "moe_head: an earlier row block's routing planner: no room ({})",
-                idle_placement.sizes.reason);
-            model.idle_rows_capacity =
-                u32(routing_worst_rows(model.num_chips, kPlannerIdleTokens, model.top_k, model.experts_per_chip));
-            model.idle_entries_capacity = u32(idle_placement.sizes.entries_capacity);
-            for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
-                model.idle_planner_bases.push_back(idle_placement.planner_base(instance));
-            }
         }
     }
     model.routing_header_padded_bytes = routing_header_bytes(model.experts_per_chip, model.planner_instances);
@@ -695,26 +620,41 @@ std::shared_ptr<const HeadModel> make_head_model(
                 std::max<uint32_t>(key.y ? model.max_y_packets : model.max_x_packets, u32(targets.size()));
         }
     }
+    // A second set of slots lets each engine publish both iterations before starting gate/up.
+    // Count destinations per direction, then stripe the two iterations as one sequence of rows.
+    // Each link must stay active in both iterations for the existing peer credits to apply.
+    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
+    const int64_t routing_bytes = int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes;
+    // A single gate/up pass has little weight traffic left to overlap with the second send.
+    if (sizing.gate_up_passes > 1 && model.router_iterations == 2 && sizing.row_chunks == model.router_iterations &&
+        tp_size >= 3 && model.router_cores.size() >= model.gather_links && sizing.router_out_deferred) {
+        const uint32_t slots = logits.slots(0, model.router_iterations);
+        const int64_t bytes = int64_t(slots) * model.expert_tiles * kFp32TileBytes;
+        if (align_to_64(bytes + routing_bytes) + model.x_gather_cb_bytes <= model.arena_bytes) {
+            model.buffered_logits = true;
+            model.logits_partials_bytes = bytes;
+            model.port_words = slots;
+        }
+    }
+    model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
+    model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
     model.port_routing_offset = align_to_64(model.logits_partials_bytes);
     // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
     // head_plan's cores_check)
     for (const int64_t grown :
-         {model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes,
+         {model.port_routing_offset + routing_bytes,
           2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes}) {
         if (model.arena_bytes < grown && grown <= sizing.args.arena_max) {
             model.arena_bytes = align_to_64(grown);
         }
     }
     TT_FATAL(
-        model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes <=
-            model.arena_bytes,
+        model.port_routing_offset + routing_bytes <= model.arena_bytes,
         "moe_head: ports: no L1 for the routing buffers");
     // the x-gather's packet staging (kXGatherCb): an arena region on the port cores, after their routing buffers (the
     // ports hold nothing else in the arena: logits partials [0, logits_partials_bytes), routing [port_routing_offset, +
     // max_x_packets routing_slot_capacity_bytes))
-    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
-    model.x_gather_cb_offset =
-        align_to_64(model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes);
+    model.x_gather_cb_offset = align_to_64(model.port_routing_offset + routing_bytes);
     if (model.arena_bytes < model.x_gather_cb_offset + model.x_gather_cb_bytes &&
         model.x_gather_cb_offset + model.x_gather_cb_bytes <= sizing.args.arena_max) {
         model.arena_bytes = align_to_64(model.x_gather_cb_offset + model.x_gather_cb_bytes);
@@ -753,20 +693,17 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         {"arr", model.engine_cores(), kFlagWords * 4},
         // (the x gather's: arrival, ready, a watch word a direction and link, X loaded)
         {"xg", cells(ports_and_watcher), kFlagWords * (3 + 2 * model.gather_links)},
-        // (the router arrival words: router_arrival1 the second; no host arg addresses the first)
+        // A separate local completion counter for each live logits buffer.
         {"rt", cells(model.router_cores), kFlagWords * 2},
         // (the logits arrivals: a word a peer slot, TP - 1)
         {"slot_words", cells(model.router_cores), kFlagWords * std::max<uint32_t>(1, model.tp_size - 1)},
-        // (the slot-free words: a direction's kSlotFreeUnits flags, a unit's each; two X directions)
-        {"sfree", cells(model.router_cores), kFlagWords * kSlotFreeUnits * 2},
-        // (the routing exchange's: c0, c1 / the planner's 9 - calls_p .. rows2 / the senders' 4 - calls_s .. ready2)
         {"ra_c", cells({model.first_planner_core()}), kFlagWords * 2},
-        {"ra_p", cells(model.planner_cores), kFlagWords * 9},
+        {"ra_p", cells(model.planner_cores), kFlagWords * u32(model.planner_word_keys.size())},
         {"ra_s", cells(ports_and_watcher), kFlagWords * 4},
         // (the Y hello word: one flag, 64 B taken)
         {"yhello", cells({model.watcher}), 16},
     };
-    // (the matmul cores' phase words: kRouterXReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
+    // (the matmul cores' phase words: kRouterWReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
     out.push_back({"ewords", model.engine_cores(), kEngineWordsBytes / 4});
     // a padded forward's metadata, read by the kernels that skip its row chunks past the last real one
     // (the named arg skip_padding_chunks: padded_rows.hpp padded_live_chunks): a 128 B slot at a 64 B aligned address

@@ -19,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 H, IS, E, LAT = 64, 32, 32, 48  # (small dims: the fakes only read them)
 
 
-def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
+def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11, separate_down=False, owner_down=False):
     return SimpleNamespace(
         engine_columns=GX,
         engine_rows=GY,
@@ -27,6 +27,8 @@ def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
         k_step_tiles=KB,
         row_chunks=NCH,
         router_iterations=NIT,
+        separate_down=separate_down,
+        owner_down=owner_down,
         compact_reduce_scatter_zones=False,
     )
 
@@ -63,17 +65,23 @@ class _FakeOps:
             ok=True, planned=[SimpleNamespace(layout=resources.head_lay, predicted_us=1.0)], reason="", note=""
         )
 
-    def prepare_moe_head_weights(self, gate, up, down, latent_down, rw, rb, *, resources, dtypes, accumulators):
+    def prepare_moe_head_weights(
+        self, gate, up, down, latent_down, rw, rb, *, resources, dtypes, accumulators, shared=None
+    ):
         lay = resources.head_lay
+        if shared is not None:
+            assert gate is up is latent_down is rw is rb is None
+            assert down is not None
         packed = (
             "head",
             lay.engine_columns,
             lay.engine_rows,
             lay.row_tiles_per_core,
             lay.k_step_tiles,
-            round(float(gate.sum()), 3),
+            lay.owner_down,
+            shared[-1] if shared is not None else round(float(gate.sum()), 3),
         )
-        self.heads.append(packed)
+        self.heads.append((packed, shared))
         return packed
 
     def prepare_moe_tail_weights(self, latent_up, latent_norm, *, resources, row_blocks=1):
@@ -165,6 +173,20 @@ def test_two_head_plans_one_adapter_vs_fresh(ops, latent):
     assert wb.gate_up is wa.gate_up, "the routed experts (same flat plan) were laid out again"
     if latent:
         assert wb.w_up is wa.w_up, "the tail's W' (chunk-independent) was prepared again"
+
+
+@pytest.mark.parametrize("short_first", [True, False])
+def test_down_ownership_changes_head_packing(ops, short_first):
+    """Kimi uses the same grid and K step for both shardings of the down matrix."""
+    ffn = _ffn(True)
+    short = _block(_lay(KB=14, separate_down=True, owner_down=True))
+    long = _block(_lay(KB=14, separate_down=True, NCH=2))
+    for block in (short, long) if short_first else (long, short):
+        assert ffn._weights(block).head[5] == block.resources.head_lay.owner_down
+    assert ffn._weights(_block(_lay(KB=14, separate_down=True, NCH=4))) is ffn._weights(long)
+    assert len(ops.heads) == 2 and len(ops.routed) == 1 and ops.tails == 1
+    (first, shared), (_, reused) = ops.heads
+    assert shared is None and reused is first
 
 
 def test_same_packing_reused(ops):

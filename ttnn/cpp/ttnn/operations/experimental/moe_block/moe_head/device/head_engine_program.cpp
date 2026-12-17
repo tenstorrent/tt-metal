@@ -8,15 +8,6 @@
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
-// The engine's K order: K steps a segment, the segments, then the segment order (K segment ids - shard x segments a
-// shard + segment: my own shard's, then each arrival wave's shards a segment at a time; HeadModel::segment_order)
-std::vector<uint32_t> ChipProgram::shard_order_args() const {
-    const std::vector<uint32_t> order = model.segment_order(coord);
-    std::vector<uint32_t> out = {model.x_segment_steps, u32(order.size())};
-    out.insert(out.end(), order.begin(), order.end());
-    return out;
-}
-
 // ---- the matmul cores' (shared expert's) kernels ----
 
 Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const {
@@ -66,25 +57,21 @@ Args ChipProgram::latent_column_dataflow_args(uint32_t core_y) const {
     if (!sizing.latent_tiles) {
         return {};
     }
-    const uint32_t num_latent_rows = sizing.latent_rows(core_y, position).second;
-    return {num_latent_rows, num_latent_rows ? model.tp_size - 1 : 0u, engine_arrival_words[2]};
+    // One arrival per nonempty remote slice, even when it spans two tile rows.
+    uint32_t arrivals = 0;
+    for (uint32_t slot = 0; slot + 1 < sizing.shards; ++slot) {
+        const auto sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
+        arrivals += sizing.latent_rows(sender, position).second != 0;
+    }
+    return {arrivals, engine_arrival_words[2]};
 }
 
 Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t core_y) const {
-    const auto arrivals = reduce_scatter.arrivals(position, core_x, core_y);
-    const std::vector<std::pair<uint32_t, uint32_t>> zone_slots[] = {
-        reduce_scatter.zone_slots(position, core_x, core_y, ReduceScatterDirection::Forward),
-        reduce_scatter.zone_slots(position, core_x, core_y, ReduceScatterDirection::Backward)};
     auto [first_output_tile, stride, width] = reduce_scatter.final_map(position, core_x, core_y);
-    Args out;
-    for (int d = 0; d < 2; ++d) {
-        out.push_back(u32(arrivals[d].size()));
-        for (const auto& scatter_arrival : arrivals[d]) {
-            out.push_back(
-                moe_head_reduce_scatter_words::kArrivalThreshold.pack(scatter_arrival.threshold) |
-                moe_head_reduce_scatter_words::kArrivalZonePages.pack(zone_slots[d][scatter_arrival.slot].second));
-        }
-    }
+    const uint32_t arrivals[] = {
+        reduce_scatter.arrival_tiles(position, core_x, core_y, ReduceScatterDirection::Forward),
+        reduce_scatter.arrival_tiles(position, core_x, core_y, ReduceScatterDirection::Backward)};
+    Args out{arrivals[0], arrivals[1]};
     const size_t first_output_tile_at = out.size() + 1;  // (its arg below)
     for (const Arg& value : std::initializer_list<Arg>{
              reduce_scatter.count(core_x, core_y, position),
@@ -119,7 +106,7 @@ Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t 
     }
     const uint32_t link = reduce_scatter.link(reduce_scatter.core_index(core_x, core_y));
     auto facing = [&](int direction_index) -> uint32_t {
-        if (arrivals[direction_index].empty()) {
+        if (arrivals[direction_index] == 0) {
             return 0;
         }
         const auto& port_core =
@@ -155,34 +142,35 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     // (the dispatch buffer's slots: chip my_chip's at my_chip x tokens_per_chip_all_blocks, this row block's at
     // block x tokens_per_chip in them)
     const uint32_t first_row = my_chip * model.tokens_per_chip_all_blocks + buffers.block * model.tokens_per_chip;
-    const uint32_t owner_row_tiles = sizing.rows / 32 / num_shards;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> out;
     if (sizing.latent_tiles) {
-        const auto [first_latent_row, num_latent_rows] = sizing.latent_rows(core_y, position);
         const uint32_t latent_zone_offset = u32(sizing.at("latz") - sizing.at("lat"));
         const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
+        const uint32_t row_bytes = sizing.max_latent_column_tiles * kBf16TileBytes;
         for (uint32_t chunk = 0; chunk < sizing.row_chunks; ++chunk) {
             const uint32_t chunk_offset = u32(chunk * sizing.latent_pages * kBf16TileBytes);
-            const uint32_t owner_row_tile = core_y * row_tiles_per_core + first_latent_row -
-                                            position * owner_chunk_row_tiles + chunk * owner_chunk_row_tiles;
-            for (uint32_t i = 0; i < num_latent_rows; ++i) {
-                const uint32_t row_offset = (first_latent_row + i) * sizing.max_latent_column_tiles * kBf16TileBytes,
-                               column_tiles = sizing.latent_column_tiles[core_x];
-                out.emplace_back(
-                    chunk_offset + row_offset,
-                    column_tiles,
-                    0,
-                    first_row + (owner_row_tile + i) * 32,
-                    (position * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
-                for (uint32_t slot = 0; slot < num_shards - 1; ++slot) {
-                    const uint32_t source_position = slot < position ? slot : slot + 1;
+            for (uint32_t i = 0; i < row_tiles_per_core; ++i) {
+                auto append = [&](uint32_t source, uint32_t sender, uint32_t zone) {
+                    // The sender still determines the token. Only the worker writing it changes.
+                    const uint32_t row = sender * row_tiles_per_core + i;
+                    if (row / owner_chunk_row_tiles != position) {
+                        return;
+                    }
+                    const uint32_t tile = chunk * owner_chunk_row_tiles + row % owner_chunk_row_tiles;
                     out.emplace_back(
-                        chunk_offset + latent_zone_offset +
-                            slot * row_tiles_per_core * sizing.max_latent_column_tiles * kBf16TileBytes + row_offset,
-                        column_tiles,
-                        1,
-                        first_row + (owner_row_tile + i) * 32,
-                        (source_position * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
+                        chunk_offset + zone + i * row_bytes,
+                        sizing.latent_column_tiles[core_x],
+                        source != position,
+                        first_row + tile * 32,
+                        (source * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
+                };
+                append(position, core_y, 0);
+                for (uint32_t slot = 0; slot + 1 < num_shards; ++slot) {
+                    const uint32_t sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
+                    append(
+                        slot < position ? slot : slot + 1,
+                        sender,
+                        latent_zone_offset + slot * row_tiles_per_core * row_bytes);
                 }
             }
         }
@@ -191,17 +179,10 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     const std::vector<uint32_t> segment_ranks = model.ranks(coord);  // (per K segment: its index in the order)
     const uint32_t segment_steps = model.x_segment_steps;
     const uint32_t family0_slots = sizing.family0_slots(core_x), owned_slots = sizing.owned_slots(core_x);
-    const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
-    for (uint32_t owner_row = 0; owner_row < owner_row_tiles; ++owner_row) {
-        uint32_t chunk, local_row_tile;
-        if (sizing.row_chunks > 1) {
-            chunk = owner_row / owner_chunk_row_tiles;
-            local_row_tile = position * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
-        } else {
-            chunk = (position * owner_row_tiles + owner_row) / sizing.chunk_row_tiles;
-            local_row_tile = (position * owner_row_tiles + owner_row) % sizing.chunk_row_tiles;
-        }
-        const uint32_t owner_global_row = position * owner_row_tiles + owner_row;
+    const uint32_t owner_chunk_row_tiles = reduce_scatter.block_row_tiles;
+    for (uint32_t owner_row = 0; owner_row < model.router_row_tiles; ++owner_row) {
+        const uint32_t chunk = owner_row / owner_chunk_row_tiles;
+        const uint32_t local_row_tile = position * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
         if (local_row_tile / row_tiles_per_core != core_y) {
             continue;
         }
@@ -220,34 +201,31 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
                 ((chunk * owned_slots + slot) * row_tiles_per_core + core_row_tile) * k_step_tiles * kBf16TileBytes,
                 k_step_tiles,
                 0,
-                first_row + (owner_global_row - position * owner_row_tiles) * 32,
+                first_row + owner_row * 32,
                 j * k_step_tiles * 64);
         }
     }
     return out;
 }
 
-std::vector<uint32_t> ChipProgram::prep_compute(
-    const std::vector<uint32_t>& compute_args, size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const {
-    const uint32_t num_operations = compute_args[0];
-    std::vector<uint32_t> operations(compute_args.begin() + 1, compute_args.begin() + 1 + num_operations),
-        rest(compute_args.begin() + 1 + num_operations, compute_args.end());
-    uint32_t last_down_pass = 0;
-    for (uint32_t i = 0; i < operations.size(); ++i) {
-        if (moe_head_reduce_scatter_words::kOperationKind.get(operations[i]) == 0) {
-            last_down_pass = i;
+std::vector<uint32_t> ChipProgram::prep_compute(size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const {
+    // The owner projection has no down passes or scatter entries. It only needs dispatch prep.
+    std::vector<uint32_t> out{0};
+    if (!model.config.layout.owner_down) {
+        out = reduce_scatter.compute_args(position, core_x, core_y);
+    }
+    namespace words = moe_head_reduce_scatter_words;
+    uint32_t insert_at = 1;
+    for (uint32_t i = 1; i <= out.front(); ++i) {
+        if (words::kOperationKind.get(out[i]) == 0) {
+            insert_at = i + 1;
         }
     }
-    const uint32_t prep_units_index = u32(num_prefix_args + 1 + num_operations + 1 + rest.size());
+    const uint32_t prep_units_index = u32(num_prefix_args + out.size() + 1);
+    ++out.front();
+    out.insert(out.begin() + insert_at, words::kOperationKind.pack(3) | words::kOperationIndex.pack(prep_units_index));
     const auto units = prep_units(core_x, core_y);
-    operations.insert(
-        operations.begin() + last_down_pass + 1,
-        moe_head_reduce_scatter_words::kOperationKind.pack(3) |
-            moe_head_reduce_scatter_words::kOperationIndex.pack(prep_units_index));  // (DispatchPrep)
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
-    std::vector<uint32_t> out = {num_operations + 1};
-    out.insert(out.end(), operations.begin(), operations.end());
-    out.insert(out.end(), rest.begin(), rest.end());
     out.push_back(u32(units.size() / sizing.row_chunks));
     for (const auto& [offset, tiles, latent, _row, _column] : units) {
         out.push_back(offset);
@@ -273,23 +251,23 @@ std::vector<Args> ChipProgram::engine_destinations() const {
         // router_row_tiles_per_iteration, its router core that % router_row_tiles_per_iteration)
         const uint32_t owner = row_tile / model.router_row_tiles,
                        router_core = (row_tile % model.router_row_tiles) % model.router_row_tiles_per_iteration;
+        const uint32_t bank =
+            model.buffered_logits ? (row_tile % model.router_row_tiles) / model.router_row_tiles_per_iteration : 0;
         Args row_destinations;
         if (owner == position) {
             const auto target_core = model.virtual_core(model.router_cores[router_core]);
             row_destinations.push_back(noc_xy_word(target_core));
-            row_destinations.push_back(router_arena_arg("hold") + owner * model.expert_tiles * kFp32TileBytes);
-            row_destinations.push_back(router_arrival1);
+            row_destinations.push_back(
+                router_arena_arg("hold") +
+                router_partial_block(owner, model.tp_size, bank) * model.expert_tiles * kFp32TileBytes);
+            row_destinations.push_back(local_logit_counters + bank * kFlagBytes);
         } else {
-            const uint32_t link = router_core % model.gather_links;
-            const auto router_core_indices = model.port_layout(link);
             const XDirection direction = model.direction_toward(position, owner);
-            const auto direction_destinations = model.destinations(position, direction);
-            const uint32_t sub_block =
-                u32(std::find(direction_destinations.begin(), direction_destinations.end(), owner) -
-                    direction_destinations.begin()) *
-                    u32(router_core_indices.size()) +
-                u32(std::find(router_core_indices.begin(), router_core_indices.end(), router_core) -
-                    router_core_indices.begin());
+            const auto destinations = model.destinations(position, direction);
+            const uint32_t unit =
+                u32(std::find(destinations.begin(), destinations.end(), owner) - destinations.begin());
+            const auto [link, sub_block] =
+                model.logits_layout(u32(destinations.size())).port_slot(bank, unit, router_core);
             const auto& target_core = port_virtual_cores.at({direction, link});
             row_destinations.push_back(noc_xy_word(target_core));
             row_destinations.push_back(arena_base + sub_block * model.expert_tiles * kFp32TileBytes);
@@ -303,6 +281,17 @@ std::vector<Args> ChipProgram::engine_destinations() const {
 std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs) {
     const uint32_t engine_columns = sizing.engine_columns, engine_rows = sizing.engine_rows,
                    row_tiles_per_core = sizing.row_tiles_per_core;
+    // Keep the shortest router projections at the front for the first H multicasts.
+    // A single chunk also waits for the far columns to release X after sending logits.
+    // Center the extra tiles in that case, keeping idle columns together on sparse layouts.
+    const uint32_t base_tiles = model.expert_tiles / engine_columns;
+    const uint32_t extra_columns = model.expert_tiles % engine_columns;
+    const uint32_t short_columns = engine_columns - extra_columns;
+    const uint32_t leading = sizing.row_chunks == 1 && base_tiles > 0 ? short_columns / 2 : short_columns;
+    const auto expert_start = [&](uint32_t column) {
+        const uint32_t extra_tiles = std::clamp(column, leading, leading + extra_columns) - leading;
+        return column * base_tiles + extra_tiles;
+    };
     const auto all_cores = model.engine_cores();
     Buffer* x_buffer = buffers[SOURCE_X];
     const Arg x_address = source_arg(SOURCE_X);
@@ -312,8 +301,14 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             cbs.push_back(
                 arena_cb(buffers[SOURCE_ARENA], cb_index, sizing.at(key), u32(size), data_format, page, all_cores));
         };
-    add_cb(
-        SHARED_EXPERT_CB_X, "xin", 2 * row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+    const uint32_t x_step_bytes = row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes;
+    const int64_t x_end = sizing.at("xin") + 2 * x_step_bytes;
+    const bool retain_x = sizing.can_retain_x_segment();
+    const uint32_t x_steps = retain_x ? model.x_segment_steps : 2;
+    const uint32_t x_bytes = x_steps * x_step_bytes;
+    const uint32_t x_offset = u32(x_end - x_bytes);
+    cbs.push_back(
+        arena_cb(buffers[SOURCE_ARENA], SHARED_EXPERT_CB_X, x_offset, x_bytes, bf16, kBf16TileBytes, all_cores));
     add_cb(
         SHARED_EXPERT_CB_W,
         "win",
@@ -329,9 +324,41 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     add_cb(
         SHARED_EXPERT_CB_H_GATHERED,
         "hall",
-        sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
+        sizing.h_slots * row_tiles_per_core * sizing.shared_expert_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
+    constexpr uint32_t owner_cb_base = kReduceScatterFinalFreeCb + 1;
+    auto buffer = [&](owner::Buffer index, uint32_t offset, uint32_t count, tt::DataFormat format, uint32_t bytes) {
+        cbs.push_back(
+            arena_cb(buffers[SOURCE_ARENA], owner_cb_base + index, offset, count * bytes, format, bytes, all_cores));
+        return offset + count * bytes;
+    };
+    if (model.config.layout.owner_down) {
+        // The first two W slots fit entirely in the old W source. Gate/up
+        // drains the input queue before the remaining slots overwrite it.
+        const auto w_start = u32(sizing.at("wown"));
+        const auto w_end = buffer(
+            owner::Weights,
+            w_start,
+            owner::slots * owner::slot_tiles,
+            weight_format(model.config.w_dtype),
+            sizing.w_tile_bytes);
+        TT_FATAL(
+            w_start + 2 * owner::slot_tiles * sizing.w_tile_bytes <= sizing.at("win") && w_end <= sizing.at("hown"),
+            "Output-owner down panel ring overlaps live gate/up data");
+        constexpr uint32_t outputs = owner::tile_rows * owner::max_width;
+        auto offset = u32(sizing.at("xown"));
+        for (auto id : {owner::Scratch, owner::Held}) {
+            offset = buffer(id, offset, 2 * outputs, fp32, kFp32TileBytes);
+        }
+        offset = buffer(owner::Output, offset, outputs, bf16, kBf16TileBytes);
+        TT_FATAL(offset <= w_start, "Output-owner reduction exceeds X storage");
+        offset = buffer(owner::Packed, u32(sizing.at("acc")), 2 * outputs, bf16, kBf16TileBytes);
+        offset = buffer(owner::Relay, offset, outputs, bf16, kBf16TileBytes);
+        TT_FATAL(
+            offset <= sizing.at("words") && sizing.at("arrf") + owner::slot(owner::groups) <= sizing.at("outf"),
+            "Output-owner down exceeds gate/up or arrival storage");
+    }
     auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
     add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
     add_cb(kReduceScatterFinalBlockCb, "finb", reduce_scatter_size("finb"), bf16, kBf16TileBytes);
@@ -355,38 +382,68 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                                            int64_t(sizing.row_chunks - 1) * sizing.latent_pages * kBf16TileBytes
                                      : sizing.at("xown") + sizing.x_own_tiles * kBf16TileBytes;
         add_cb(kDispatchPrepUnitCb, prep_region, prep_end - sizing.at(prep_region), bf16, kBf16TileBytes);
-        add_cb(kDispatchPrepOutCb, "po", 2 * sizing.prep_full_column_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+
+        const uint32_t prep_bytes = 2 * sizing.prep_full_column_tiles * kBf16TileBytes;
+        cbs.push_back(arena_cb(
+            buffers[SOURCE_ARENA], kDispatchPrepOutCb, sizing.at("po"), prep_bytes, bf16, kBf16TileBytes, all_cores));
         if (sizing.latent_tiles) {
             add_cb(kLatentReadyCb, "lrdy", sizing.latent_ready_bytes(), bf16, kFlagBytes);
         }
     }
     const uint32_t router_core_row_tiles =
         row_tiles_per_core * sizing.row_chunks / model.router_iterations;  // (a core's rows of one router iteration)
+    // Whole steps already have the gate/up [row, K] layout. A single-row
+    // router matmul can consume them without transposing or gathering tiles.
+    const bool router_x_by_step = sizing.router_k_chunk_tiles == sizing.k_step_tiles &&
+                                  router_core_row_tiles == row_tiles_per_core && sizing.router_row_tiles_per_group == 1;
+    constexpr uint32_t router_x_slots = 2;
+    // Each live slot needs a distinct multicast flag. Later iterations use
+    // the streaming buffer and must not overwrite the retained first shard.
+    const bool reuse_router_x = router_x_by_step && retain_x && model.router_k_tiles == x_steps * sizing.k_step_tiles &&
+                                x_steps + router_x_slots <= kMaxEngineColumns &&
+                                (model.router_iterations == 1 || sizing.at("rx") >= x_end);
     add_cb(
         kRouterXCb,
         "rx",
-        2 * sizing.router_k_chunk_tiles * router_core_row_tiles * kBf16TileBytes,
+        router_x_slots * sizing.router_k_chunk_tiles * router_core_row_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
+    // Before gate/up, router weights can borrow W and H storage up to the first live X or router buffer.
+    const int64_t router_weight_bytes =
+        int64_t(sizing.router_expert_tiles_per_column) * model.router_k_tiles * kBf16TileBytes;
+    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), int64_t(x_offset)) - sizing.at("wown");
+    const bool cache_router_weights = router_weight_bytes <= router_scratch_bytes;
+    const uint32_t logit_bytes = sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes;
+    // With the full local X shard resident, keep its router weights resident
+    // too so the column can stream them without waiting for slot credits.
+    // Multiple iterations can reuse the weights and store earlier logits
+    // in the vacated slots. Keep the final logits at ro during gate/up.
+    const int64_t earlier_logit_bytes = int64_t(model.router_iterations - 1) * logit_bytes;
+    const bool retain_router_weights = (reuse_router_x || model.router_iterations > 1) && cache_router_weights &&
+                                       earlier_logit_bytes <= sizing.at("ro") - sizing.at("rw");
+    const uint32_t output_prefix = retain_router_weights ? u32(earlier_logit_bytes) : 0;
     add_cb(
         kRouterWCb,
-        "rw",
-        2 * sizing.router_expert_tiles_per_column * sizing.router_k_chunk_tiles * kBf16TileBytes,
+        retain_router_weights ? "wown" : "rw",
+        retain_router_weights
+            ? router_weight_bytes
+            : 2 * sizing.router_expert_tiles_per_column * sizing.router_k_chunk_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
-    add_cb(
+    cbs.push_back(arena_cb(
+        buffers[SOURCE_ARENA],
         kRouterOutCb,
-        "ro",
-        sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes,
+        u32(sizing.at("ro")) - output_prefix,
+        output_prefix + logit_bytes,
         fp32,
-        kFp32TileBytes);
+        kFp32TileBytes,
+        all_cores));
     add_cb(SHARED_EXPERT_CB_PARTIAL_SUMS, "acc", sizing.accumulator_pages * kFp32TileBytes, fp32, kFp32TileBytes);
 
-    std::vector<uint32_t> x_accessor_args, w_accessor_args, y_accessor_args;
+    std::vector<uint32_t> x_accessor_args, y_accessor_args;
     append_accessor(x_accessor_args, x_buffer);
-    append_accessor(w_accessor_args, buffers[SOURCE_W]);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
-    const auto shard_order = shard_order_args();
+    const auto shard_order = model.segment_order(coord);
     // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
     // "router done" word
     const Arg router_done = sizing.router_overlay ? zone_free + kRouterDoneWord : Arg(0u);
@@ -399,71 +456,69 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     tail.push_back(router_done);
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
-    const uint32_t num_dram_banks = u32(model.mesh->dram_grid_size().x);
+    const uint32_t engine_tiles = sizing.rows / 32;
+    const bool trimmed = engine_tiles < logits_destinations.size();
     std::vector<std::pair<CoreCoord, Args>> row_args, column_args;
-    // (core_x's index in a family's columns; engine_columns when it is not one of them)
-    const auto family_index = [&](const std::vector<uint32_t>& columns, uint32_t core_x) {
-        const auto it = std::find(columns.begin(), columns.end(), core_x);
-        return it != columns.end() ? u32(it - columns.begin()) : engine_columns;
-    };
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
-        const uint32_t family0_index = family_index(sizing.family0_columns, core_x),
-                       family1_index = family_index(sizing.family1_columns, core_x);
+        const auto down_passes = reduce_scatter.column_passes(position, core_x);
+        // Concurrent weight reads on NoC 1 return along the reader's row.
+        // Move the reader up two rows per column to spread those responses.
+        // One row per column would put adjacent router weight leads on the same row.
+        constexpr uint32_t weight_row_stride = 2;
+        const uint32_t shift = weight_row_stride * core_x % engine_rows;
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-            Args brisc_args = {
-                core_x, core_y, family0_index, family1_index, u32(model.engine_virtual_core(core_x, core_y).y)};
+            Args brisc_args = {core_x, core_y, u32(model.engine_virtual_core(core_x, core_y).y)};
             add(brisc_args, x_address);
             add(brisc_args,
                 Args{
-                    model.k_shard_tiles,
-                    position * model.k_shard_tiles,
                     arena_arg("xown"),
-                    arena_arg("xin"),
-                    arena_arg("hown"),
-                    arena_arg("hall"),
+                    arena_base + x_offset,
                     u32(model.engine_virtual_core(0, core_y).x),
                     u32(model.engine_virtual_core(engine_columns - 1, core_y).x)});
-            add(brisc_args, arena_arg("rx"));
             add(brisc_args, family_table);
             for (uint32_t column = 0; column < engine_columns; ++column) {
                 add(brisc_args, u32(model.engine_virtual_core(column, core_y).x));
             }
-            add(brisc_args, shard_order);
+            add(brisc_args, sizing.column_pairs);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
+            if (model.config.layout.owner_down) {
+                add(brisc_args, position);
+            }
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
-            Args router_logits_args;
             // (the router logits' args)
-            const uint32_t first_expert_tile = core_x * sizing.router_expert_tiles_per_column;
-            const uint32_t num_expert_tiles = u32(std::max<int64_t>(
-                0,
-                std::min<int64_t>(
-                    sizing.router_expert_tiles_per_column, int64_t(model.expert_tiles) - first_expert_tile)));
-            router_logits_args = {
-                source_arg(SOURCE_X),
-                source_arg(SOURCE_ROUTER_W),
-                num_expert_tiles,
-                first_expert_tile,
-                arena_arg("rx"),
-                arena_arg("rw"),
-                u32(model.engine_virtual_core(engine_columns - 1, core_y).x),
-                u32(model.engine_virtual_core(0, core_y).x),
-                u32(model.engine_virtual_core(0, core_y).y),
-                u32(num_expert_tiles > 0)};
+            const uint32_t first_expert_tile = expert_start(core_x);
+            const uint32_t num_expert_tiles = expert_start(core_x + 1) - first_expert_tile;
+            Args router_logits_args = {source_arg(SOURCE_ROUTER_W), num_expert_tiles, first_expert_tile};
             for (uint32_t row_tile = 0; row_tile < row_tiles_per_core * sizing.row_chunks; ++row_tile) {
                 add(router_logits_args,
                     logits_destinations[sizing.global_row_tile(
                         row_tile / row_tiles_per_core, core_y * row_tiles_per_core + row_tile % row_tiles_per_core)]);
             }
+            if (trimmed) {
+                // Send one extra partial to each masked router row. The router
+                // still expects every TP rank to publish every destination.
+                if (core_y + engine_tiles < logits_destinations.size()) {
+                    add(router_logits_args, logits_destinations[core_y + engine_tiles]);
+                } else {
+                    add(router_logits_args, Args{0u, 0u, 0u});
+                }
+            }
+            // Only the weight stream moves. Keep the original DRAM layout
+            // and use the inverse permutation for the owners' credit addresses.
+            const uint32_t weight_row = (core_y + shift) % engine_rows;
+            const uint32_t region = core_x * engine_rows + weight_row;
             Args ncrisc_args = {
-                core_y,
+                weight_row,
                 u32(model.engine_virtual_core(core_x, core_y).x),
-                u32(((core_x * engine_rows + core_y) / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
-                (core_x * engine_rows + core_y) % num_dram_banks};
+                model.weight_region_offsets[region] * sizing.w_tile_bytes,
+                region % model.weight_banks};
             add(ncrisc_args, router_logits_args);
             add(ncrisc_args, sizing.gate_up_pass_words(core_x));
-            add(ncrisc_args, sizing.down_pass_widths[core_x]);
+            for (const auto& pass : down_passes) {
+                ncrisc_args.push_back(pass.width);
+            }
             add(ncrisc_args,
                 Args{
                     u32(model.engine_virtual_core(core_x, 0).y),
@@ -472,12 +527,26 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, Args{arena_arg("wown"), arena_arg("win"), arena_arg("words")});
             add(ncrisc_args, source_arg(SOURCE_Y));
             for (uint32_t row = 0; row < engine_rows; ++row) {
-                add(ncrisc_args, u32(model.engine_virtual_core(core_x, row).y));
+                const uint32_t owner = (row + engine_rows - shift) % engine_rows;
+                add(ncrisc_args, u32(model.engine_virtual_core(core_x, owner).y));
             }
             add(ncrisc_args, shard_order);
             add(ncrisc_args, tail);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
             add(ncrisc_args, latent_column_dataflow_args(core_y));
+            if (model.config.layout.separate_down) {
+                // The read index is relative to the whole logical weight stream.
+                // Subtract its gate/up prefix once, outside the device loop.
+                const uint32_t offset =
+                    model.config.layout.owner_down
+                        ? 0
+                        : (model.down_region_offsets[region] - u32(sizing.gate_up_region_tiles[region])) *
+                              sizing.w_tile_bytes;
+                add(ncrisc_args, source_arg(SOURCE_DOWN) + offset);
+            }
+            if (model.config.layout.owner_down) {
+                add(ncrisc_args, core_x);
+            }
             add(ncrisc_args, prep_column_dataflow_args(core_x, core_y));
             row_args.emplace_back(CoreCoord(core_x, core_y), brisc_args);
             column_args.emplace_back(CoreCoord(core_x, core_y), ncrisc_args);
@@ -490,17 +559,22 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     // the accessors' positional compile-time args (TensorAccessorArgs): the kernels' only ones - their own values are
     // named args (kernels/head_named_args.hpp), the one list every engine kernel takes (a kernel reads what it needs)
     namespace names = moe_head_named_args;
-    const size_t prep_accessor_offset = w_accessor_args.size() + y_accessor_args.size();
+    const size_t prep_accessor_offset = y_accessor_args.size();
     const size_t router_accessor_offset = prep_accessor_offset + accessor_length(buffers[SOURCE_DISPATCH_BUFFER]);
     const bool owner_form = sizing.row_chunks > 1 && sizing.shards > 1;
     const bool latent = sizing.latent_tiles != 0;
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
+        {owner::cb_base, owner_cb_base},
+        {owner::enabled, model.config.layout.owner_down},
+        {owner::separate, model.config.layout.separate_down},
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
         {names::kEngineRows, engine_rows},
         {names::kRowTilesPerCore, row_tiles_per_core},
         {names::kKStepTiles, sizing.k_step_tiles},
+        {names::kGateUpAccumulationTiles, model.config.layout.gate_up_accumulation_tiles},
         {names::kGateUpKSteps, sizing.num_k_steps},
+        {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
         {names::kRowChunks, sizing.row_chunks},
         {names::kMaxColumnPairs, sizing.max_column_pairs},
@@ -516,9 +590,10 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kWValidSemaphoreId, kWValidSemaphore},
         {names::kWFreeSemaphoreId, kWFreeSemaphore},
         // (the compute's accumulation units: the segments and their K steps)
-        {names::kKShards, shard_order[1]},
-        {names::kKStepsPerShard, shard_order[0]},
+        {names::kKShards, u32(shard_order.size())},
+        {names::kKStepsPerShard, model.x_segment_steps},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
+        {names::kXGatherSteps, model.x_gather_steps()},
         // (the shared expert's sizes; global_row_tile's owner form - row chunks over TP shards - or its chunk-major
         // form, the other's values 0)
         {names::kSharedExpertHSlots, sizing.h_slots},
@@ -560,18 +635,22 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterCoreRowTiles,
          row_tiles_per_core * sizing.row_chunks / model.router_iterations},  // (a core's rows of one iteration)
         {names::kRouterIterations, model.router_iterations},
+        {names::kBufferedLogits, model.buffered_logits},
         {names::kRouterGoFlagId, model.router_iterations > 1 ? kRouterGoFlag : 0},
         {names::kRouterRowTilesPerGroup, sizing.router_row_tiles_per_group},
-        {names::kRouterDepth, 3},
-        {names::kXAcknowledgeFlagId, kXAckFlag},
+        {names::kRouterDestinations, row_tiles_per_core * sizing.row_chunks + uint32_t(trimmed)},
         {names::kWAcknowledgeFlagId, kWAckFlag},
-        {names::kRouterXReadyFlagId, kRouterXReadyFlag},
         {names::kRouterWReadyFlagId, kRouterWReadyFlag},
         {names::kRouterDoneCredit, sizing.router_overlay},
         {names::kRouterOutDeferred, sizing.router_out_deferred},
-        {names::kRouterXSentFlagId, kRouterXSentFlag},
+        {names::kCacheRouterWeights, cache_router_weights},
+        {names::kRetainRouterWeights, retain_router_weights},
+        {names::kRouterXByStep, router_x_by_step},
+        {names::kReuseRouterX, reuse_router_x},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
-        {names::kXReadLocalFlagId, kXReadLocalFlag},
+        {names::kRowCreditFlag, kRowCreditFlag},
+        {names::kRowSentFlags, kRowSentFlags},
+        {names::kRowReadyFlags, kRowReadyFlags},
         {names::kRouterAccessorOffset, router_accessor_offset},
         // (the dispatch prep)
         {names::kDispatchPrepUnitCb, kDispatchPrepUnitCb},
@@ -591,7 +670,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         "dataflow/shared_expert_row_dataflow.cpp",
         all_cores,
         data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
-    row_dataflow.compile_time_args = x_accessor_args;
+    row_dataflow.compile_time_args = std::move(x_accessor_args);
+    append_accessor(row_dataflow.compile_time_args, buffers[SOURCE_Y]);
     set_engine_named_args(row_dataflow);
     for (const auto& [core, args] : row_args) {
         set_runtime_args(row_dataflow, core, args);
@@ -612,12 +692,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         all_cores,
         data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_1));
     auto& column_dataflow_compile_time_args = column_dataflow.compile_time_args;
-    column_dataflow_compile_time_args.insert(
-        column_dataflow_compile_time_args.end(), w_accessor_args.begin(), w_accessor_args.end());
-    column_dataflow_compile_time_args.insert(
-        column_dataflow_compile_time_args.end(), y_accessor_args.begin(), y_accessor_args.end());
+    column_dataflow_compile_time_args = std::move(y_accessor_args);
     append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_DISPATCH_BUFFER]);
-    append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_X]);
     append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_ROUTER_W]);
     set_engine_named_args(column_dataflow);
     // (skip_padding_chunks: NCRISC reads the live chunks from ewords)
@@ -632,7 +708,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     // (the activation: common/kernels/expert_activation.hpp - its kind and its constants named compile-time args)
     const uint32_t activation_code = expert_activation_code(model.config.activation.kind);
     const auto activation_constant_args = expert_activation_constant_args(model.config.activation);
-    for (const auto& [key, columns] : sizing.groups) {
+    {
         ComputeConfigDescriptor compute_config{
             .math_fidelity = model.config.fidelity,
             .fp32_dest_acc_en = true,
@@ -642,30 +718,34 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[SHARED_EXPERT_CB_PARTIAL_SUMS] =
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        std::vector<uint32_t> prefix_args = key.first;
-        prefix_args.insert(prefix_args.end(), key.second.begin(), key.second.end());
-        prefix_args.insert(prefix_args.end(), sizing.column_first_pair.begin(), sizing.column_first_pair.end());
-        prefix_args.push_back(sizing.shared_expert_tiles);
-        // each core's full list: prefix_args + its own (SharedExpertComputeArgs' indices)
-        std::vector<std::pair<CoreCoord, Args>> core_args;
-        for (uint32_t column : columns) {
-            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-                Args full;
-                add(full, prefix_args);
-                add(full,
-                    prep_compute(
-                        reduce_scatter.compute_args(position, column, core_y), prefix_args.size(), column, core_y));
-                core_args.emplace_back(CoreCoord(column, core_y), std::move(full));
-            }
+        if (model.config.layout.owner_down) {
+            compute_config.unpack_to_dest_mode[owner_cb_base + owner::Scratch] =
+                tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         }
-        auto compute = kernel("compute/shared_expert_compute.cpp", model.column_cores(columns), compute_config);
+        auto compute = kernel("compute/shared_expert_compute.cpp", all_cores, compute_config);
         set_engine_named_args(compute);
         compute.named_compile_time_args.emplace_back(kExpertActivationArgName, activation_code);
         compute.named_compile_time_args.insert(
             compute.named_compile_time_args.end(), activation_constant_args.begin(), activation_constant_args.end());
 
-        for (const auto& [core, args] : core_args) {
-            set_runtime_args(compute, core, args);
+        // Gate/up widths, router widths and rank-specific down passes are per-core runtime arguments.
+        for (uint32_t column = 0; column < engine_columns; ++column) {
+            const auto gate_up = sizing.gate_up_pass_words(column);
+            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
+                Args full;
+                add(full, gate_up);
+                add(full, expert_start(column + 1) - expert_start(column));
+                if (model.config.layout.owner_down) {
+                    const bool forward = core_y < owner::lanes;
+                    const bool direct = (position % 2 == 0) == forward;
+                    // Local contribution is held to the end. Reproduce the two
+                    // neighbor and opposite rank BF16 roundings of the ring.
+                    const uint32_t slots = 3 | ((direct ? 1u : 2u) << 2) | ((direct ? 2u : 1u) << 4);
+                    add(full, Args{owner::width(column) * owner::tile_rows, slots, u32(forward)});
+                }
+                add(full, prep_compute(full.size(), column, core_y));
+                set_runtime_args(compute, CoreCoord(column, core_y), full);
+            }
         }
         skip_padding_args(compute, skip_padding() ? std::optional<uint32_t>(0) : std::nullopt);
         if (skip_padding()) {  // (the live chunks from ewords: its address, common arg 0)

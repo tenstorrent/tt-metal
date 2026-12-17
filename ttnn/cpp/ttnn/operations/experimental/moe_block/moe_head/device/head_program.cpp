@@ -17,6 +17,14 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
         program_descriptor.semaphores.push_back(
             SemaphoreDescriptor{.id = i, .core_ranges = semaphore_cores, .initial_value = 0});
     }
+    if (model.config.layout.owner_down) {
+        static_assert(kNumOwnSemaphores == owner::group_ready);
+        const auto all = model.engine_cores().merge(cells(model.all_ports()));
+        for (uint32_t i = owner::group_ready; i < owner::sem_end; ++i) {
+            program_descriptor.semaphores.push_back(
+                SemaphoreDescriptor{.id = i, .core_ranges = all, .initial_value = 0});
+        }
+    }
     std::vector<CBDescriptor> gather_cbs, router_cbs, engine_cbs;
     take_pushed();
     auto gather_kernels = gather(gather_cbs);
@@ -35,7 +43,6 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
     for (auto* role_cbs : {&gather_cbs, &router_cbs, &engine_cbs}) {
         program_descriptor.cbs.insert(program_descriptor.cbs.end(), role_cbs->begin(), role_cbs->end());
     }
-    // (the engine BRISC's kernel_lib mcast families attach after the args go to DRAM: attach_engine_mcasts)
     for (auto [role_kernels, role_patches] :
          {std::pair{&gather_kernels, &gather_patches},
           std::pair{&router_kernels, &router_patches},

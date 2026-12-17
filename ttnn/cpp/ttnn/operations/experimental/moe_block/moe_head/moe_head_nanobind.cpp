@@ -30,6 +30,8 @@ void bind_head_plan(nb::module_& mod) {
         .def_ro("row_chunks", &HeadLayout::row_chunks)
         .def_ro("k_step_tiles", &HeadLayout::k_step_tiles)
         .def_ro("engine_columns", &HeadLayout::engine_columns)
+        .def_ro("separate_down", &HeadLayout::separate_down)
+        .def_ro("owner_down", &HeadLayout::owner_down)
         .def(nb::self == nb::self)  // NOLINT(misc-redundant-expression): binds operator==
         .def("__repr__", [](const HeadLayout& layout) { return describe_layout(layout); });
 
@@ -70,11 +72,13 @@ void bind_moe_head(nb::module_& mod) {
     nb::class_<MoEHeadWeights>(
         mod, "MoEHeadWeights", "The shared expert's and the router's weights in the head's layouts.")
         .def(
-            nb::init<Tensor, Tensor, Tensor, Tensor>(),
+            nb::init<Tensor, Tensor, Tensor, Tensor, std::optional<Tensor>>(),
             nb::arg("w"),
             nb::arg("w_router"),
             nb::arg("router_bias"),
-            nb::arg("router_index"))
+            nb::arg("router_index"),
+            nb::arg("down") = nb::none())
+        .def_rw("down", &MoEHeadWeights::down)
         .def_rw("w", &MoEHeadWeights::w)
         .def_rw("w_router", &MoEHeadWeights::w_router)
         .def_rw("router_bias", &MoEHeadWeights::router_bias)
@@ -104,6 +108,8 @@ void bind_moe_head(nb::module_& mod) {
 
         Keyword args:
             resources, dtypes, accumulators, l1_free: as moe_head.
+            shared: reuse a compatible pack from the same layer and mesh. Only down is packed again.
+                Pass None for the other host tensors when reusing a pack.
 
         Returns:
             MoEHeadWeights (device tensors).
@@ -119,7 +125,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("resources"),
         nb::arg("dtypes"),
         nb::arg("accumulators"),
-        nb::arg("l1_free") = nb::none());
+        nb::arg("l1_free") = nb::none(),
+        nb::arg("shared") = nb::none());
 
     ttnn::bind_function<"moe_head", "ttnn.experimental.moe_block.">(
         mod,

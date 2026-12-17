@@ -60,6 +60,52 @@ std::vector<uint32_t> split_even(uint32_t total, uint32_t parts) {
     return out;
 }
 
+// Each producer sends a contiguous block of rows x width tiles. A packet
+// cannot straddle producers. Spread whole packet-aligned column groups over
+// the engine and put any remaining columns on one of the shorter producers.
+std::vector<uint32_t> scatter_widths(
+    uint32_t total, uint32_t columns, uint32_t rows, uint32_t packet_tiles, uint32_t pass_width, uint32_t links) {
+    auto widths = split_even(total, columns);
+    const uint32_t peak = widths.front();
+    const uint32_t unit = packet_tiles / std::gcd(rows, packet_tiles);
+    const uint32_t groups = total / unit;
+    // Keep the same maximum width, and leave at least one column per
+    // pass on the narrowest producer. All producers run the same pass count.
+    if (unit == 1 || peak % unit != 0 || groups / columns * unit < ceil_div(peak, pass_width)) {
+        return widths;
+    }
+    uint32_t packets = 0;
+    for (uint32_t width : widths) {
+        packets += ceil_div(width * rows, packet_tiles);
+    }
+    if (packets == ceil_div(total * rows, packet_tiles)) {
+        return widths;
+    }
+    std::vector<uint32_t> aligned(columns);
+    for (uint32_t x = 0; x < columns; ++x) {
+        aligned[x] = ((x + 1) * groups / columns - x * groups / columns) * unit;
+    }
+    *std::min_element(aligned.begin(), aligned.end()) += total % unit;
+
+    // A row stripes consecutive producers across the links. Do not trade
+    // fewer packets for a larger payload on the busiest stripe.
+    auto peak_stripe = [&](const std::vector<uint32_t>& split) {
+        uint32_t busiest = 0;
+        for (uint32_t link = 0; link < std::min(columns, links); ++link) {
+            uint32_t sum = 0;
+            for (uint32_t x = link; x < columns; x += links) {
+                sum += split[x];
+            }
+            busiest = std::max(busiest, sum);
+        }
+        return busiest;
+    };
+    if (peak_stripe(aligned) > peak_stripe(widths)) {
+        return widths;
+    }
+    return aligned;
+}
+
 std::vector<uint32_t> prefix_sums(const std::vector<uint32_t>& values) {
     std::vector<uint32_t> out(values.size());
     uint32_t sum = 0;
@@ -102,12 +148,33 @@ std::pair<uint32_t, uint32_t> subsets(uint32_t family_steps, uint32_t engine_col
     return best;
 }
 
-std::string nested_list_string(const std::vector<std::vector<uint32_t>>& lists) {
-    std::string text = "[";
-    for (size_t i = 0; i < lists.size(); ++i) {
-        text += (i ? ", " : "") + list_string(lists[i]);
+// Packet alignment can leave some producers with full passes for every destination.
+// Rotate the same widths across destinations to minimize the busiest producer's total
+// output width. Break ties by the largest per-row link payload.
+uint32_t scatter_rotation(const std::vector<uint32_t>& widths, uint32_t blocks, uint32_t links) {
+    const uint32_t columns = widths.size();
+    uint32_t best = 0;
+    auto best_cost = std::make_pair(blocks * max_of(widths), 0u);
+    std::vector<uint32_t> work(columns), stripe(links);
+    for (uint32_t shift = 1; shift < columns; ++shift) {
+        std::fill(work.begin(), work.end(), 0);
+        uint32_t busiest = 0;
+        for (uint32_t block = 0; block < blocks; ++block) {
+            std::fill(stripe.begin(), stripe.end(), 0);
+            for (uint32_t x = 0; x < columns; ++x) {
+                const uint32_t width = widths[(x + block * shift) % columns];
+                work[x] += width;
+                stripe[x % links] += width;
+            }
+            busiest = std::max(busiest, max_of(stripe));
+        }
+        const auto cost = std::make_pair(max_of(work), busiest);
+        if (cost < best_cost) {
+            best = shift;
+            best_cost = cost;
+        }
     }
-    return text + "]";
+    return best;
 }
 
 void set_region(Regions& regions, const std::string& name, int64_t bytes) {
@@ -147,9 +214,12 @@ std::string list_string(const std::vector<uint32_t>& values) {
     return text + "]";
 }
 
+uint32_t port_packet_tiles(uint32_t k_step_tiles, uint32_t payload) {
+    return std::max<uint32_t>(1, std::min<uint32_t>(k_step_tiles, payload / kBf16TileBytes));
+}
+
 int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group) {
-    int64_t tiles_per_packet = std::max<int64_t>(1, std::min<int64_t>(k_step_tiles, payload / kBf16TileBytes));
-    return 2 * int64_t(group) * tiles_per_packet * kBf16TileBytes;
+    return 2 * int64_t(group) * port_packet_tiles(k_step_tiles, payload) * kBf16TileBytes;
 }
 
 int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor) {
@@ -268,15 +338,14 @@ ReduceScatterTransport plan_transport(uint32_t tp_size, ReduceScatterKind kind) 
                  {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
                 auto upstream_position = upstream(position, direction);
                 std::vector<uint32_t> arrival_blocks;
-                for (uint32_t block : chip.entries[half_index]) {
-                    const auto& block_role = chip.roles.at({block, half_index});
-                    // (a block of this direction past its start, or a final block whose upstream sent it this way)
-                    const bool arrives =
-                        (block_role.direction == direction && !block_role.start) ||
-                        (block_role.direction == ReduceScatterDirection::Final && upstream_position &&
-                         out.chips[*upstream_position].roles.at({block, half_index}).direction == direction);
-                    if (arrives) {
-                        arrival_blocks.push_back(block);
+                // The sender walks its entries in order. Pack that same stream into a single
+                // arrival buffer so each notification releases a contiguous prefix.
+                if (upstream_position) {
+                    const auto& sender = out.chips[*upstream_position];
+                    for (uint32_t block : sender.entries[half_index]) {
+                        if (sender.roles.at({block, half_index}).direction == direction) {
+                            arrival_blocks.push_back(block);
+                        }
                     }
                 }
                 chip.arrivals[{half_index, direction}] = arrival_blocks;
@@ -308,8 +377,10 @@ ReduceScatterPlan::ReduceScatterPlan(
     int scatter_,
     uint32_t links_,
     uint32_t max_pass_width_,
+    uint32_t packet_tiles,
     bool compact_reduce_scatter_zones_,
-    bool defer_relay_finishes_) :
+    bool defer_relay_finishes_,
+    uint32_t owner_chunk_tiles) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -329,7 +400,8 @@ ReduceScatterPlan::ReduceScatterPlan(
             fail("");
         }
         block_columns = hidden_tiles / tp_size;
-        block_column_widths = split_even(block_columns, engine_columns);
+        block_column_widths =
+            scatter_widths(block_columns, engine_columns, row_tiles_per_core, packet_tiles, max_pass_width, links);
         if (min_of(block_column_widths) < 1) {
             fail("");
         }
@@ -338,11 +410,19 @@ ReduceScatterPlan::ReduceScatterPlan(
             passes_per_block = std::max<uint32_t>(passes_per_block, ceil_div(width, max_pass_width));
         }
         core_block_tiles = row_tiles_per_core * max_of(block_column_widths);
-    } else {
-        if (chunk_row_tiles % tp_size) {
-            fail("");
+        // Only move whole columns when each row lies in one reduction half and
+        // the link stripes repeat exactly across the grid. Preserve the even split.
+        if (overlap_ring_relay() && engine_rows % 2 == 0 && std::gcd(engine_columns, links) == 1 &&
+            engine_rows % links == 0 && max_of(block_column_widths) > min_of(block_column_widths) + 1) {
+            column_rotation = scatter_rotation(block_column_widths, tp_size, links);
         }
-        block_row_tiles = chunk_row_tiles / tp_size;
+    } else {
+        // Keep the original TP row stride when the engine omits trailing padding.
+        if (!owner_chunk_tiles || chunk_row_tiles > owner_chunk_tiles * tp_size ||
+            chunk_row_tiles <= owner_chunk_tiles * (tp_size - 1)) {
+            fail("invalid row scatter capacity");
+        }
+        block_row_tiles = owner_chunk_tiles;
         column_widths = split_even(hidden_tiles, engine_columns);
         column_starts = prefix_sums(column_widths);
         for (uint32_t width : column_widths) {
@@ -351,6 +431,21 @@ ReduceScatterPlan::ReduceScatterPlan(
         core_block_tiles = row_tiles_per_core * max_of(column_widths);
     }
     pass_major = scatter == -2;
+    if (pass_major) {
+        piece_columns = column_widths;
+    } else if (
+        overlap_ring_relay() && max_of(block_column_widths) < moe_head_reduce_scatter_words::kCorePassColumns.limit()) {
+        // Stream only producers whose pass boundaries do not create extra packets.
+        for (uint32_t width : block_column_widths) {
+            uint32_t packets = 0;
+            for (uint32_t part : split_even(width, passes_per_block)) {
+                packets += ceil_div(part * row_tiles_per_core, packet_tiles);
+            }
+            piece_columns.push_back(packets == ceil_div(width * row_tiles_per_core, packet_tiles) ? width : 0);
+        }
+        pass_major = max_of(piece_columns) > 0;
+        num_passes = passes_per_block;
+    }
     if (scatter == -2 && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
         uint32_t best = 0;
         int64_t best_imbalance = -1;
@@ -367,6 +462,17 @@ ReduceScatterPlan::ReduceScatterPlan(
         }
         half_split_column = 1 + best;
     }
+}
+
+uint32_t ReduceScatterPlan::link(uint32_t core) const {
+    if (!half_split_column) {
+        return core % links;
+    }
+    // Repeat the stripe when the producer rows and scatter blocks realign. Give the extra
+    // core to the last link since the router distributes its extra rows from link zero.
+    const uint32_t rows = block_row_tiles / std::gcd(block_row_tiles, row_tiles_per_core);
+    const uint32_t stripe = core % (rows * engine_columns);
+    return links - 1 - stripe % links;
 }
 
 uint32_t ReduceScatterPlan::half(uint32_t core) const {
@@ -391,7 +497,7 @@ std::pair<uint32_t, uint32_t> ReduceScatterPlan::rows_in(uint32_t core_y, uint32
 
 uint32_t ReduceScatterPlan::count(uint32_t core_x, uint32_t core_y, uint32_t block) const {
     if (scatter == -1) {
-        return row_tiles_per_core * block_column_widths[core_x];
+        return row_tiles_per_core * block_column_widths[block_column(core_x, block)];
     }
     return rows_in(core_y, block).second * column_widths[core_x];
 }
@@ -404,9 +510,17 @@ std::vector<ReduceScatterPlan::Pass> ReduceScatterPlan::column_passes(uint32_t p
     std::vector<Pass> out;
     if (scatter == -1) {
         const auto& chip_entries = entries(position);
-        for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
-            uint32_t first_column = chip_entries[entry] * block_columns + block_column_starts[core_x];
-            for (uint32_t width : split_even(block_column_widths[core_x], passes_per_block)) {
+        // On a four-rank ring the two middle entries are the neighbors. Alternate
+        // which neighbor is ready first across the two groups of columns so both
+        // directions can start sending after the second block. Keep the opposite
+        // rank first and the local output last. Weight packing uses this same order.
+        const bool reverse_neighbors = overlap_ring_relay() && backward_neighbor_first(core_x);
+        for (uint32_t i = 0; i < chip_entries.size(); ++i) {
+            const bool neighbor = i > 0 && i + 1 < tp_size;
+            const uint32_t entry = reverse_neighbors && neighbor ? tp_size - 1 - i : i;
+            const uint32_t column = block_column(core_x, chip_entries[entry]);
+            uint32_t first_column = chip_entries[entry] * block_columns + block_column_starts[column];
+            for (uint32_t width : split_even(block_column_widths[column], passes_per_block)) {
                 out.push_back({first_column, width, entry});
                 first_column += width;
             }
@@ -581,18 +695,27 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     std::vector<uint32_t> piece_entries;
     for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
         auto piece = piece_entry(position, half_index, direction);
-        if (piece && count(core_x, core_y, chip_entries[*piece])) {
+        if (piece && piece_columns[block_column(core_x, chip_entries[*piece])] != 0 &&
+            count(core_x, core_y, chip_entries[*piece])) {
             piece_entries.push_back(*piece);
         }
     }
     std::vector<std::pair<Operation, uint32_t>> out;
     std::vector<uint32_t> pending;
+    // With four ranks each half sends two independent blocks and relays one. Start both
+    // sends before waiting for the relay, then overlap its transfer with the last local
+    // pass. Earlier chunks can relay after the next chunk starts.
+    const bool relay_before_last_pass = overlap_ring_relay();
     // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
     // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
         out.emplace_back(Operation::Pass, i);
+        // Row scatter contributes to every destination on each pass. A column
+        // pass only contributes to its own entry.
         for (uint32_t entry : piece_entries) {
-            out.emplace_back(Operation::Handoff, entry);
+            if (!passes[i].entry || *passes[i].entry == entry) {
+                out.emplace_back(Operation::Handoff, entry);
+            }
         }
         std::vector<uint32_t> finished;
         for (const auto& [entry, last_index] : last_pass) {
@@ -600,7 +723,8 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
                 finished.push_back(entry);  // (std::map: sorted)
             }
         }
-        if (!pending.empty() && !finished.empty()) {
+        const bool flush_pending = relay_before_last_pass ? i + 2 == passes.size() : !finished.empty();
+        if (flush_pending) {
             for (uint32_t entry : pending) {
                 out.emplace_back(Operation::Final, entry);
             }
@@ -654,18 +778,25 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
 std::vector<bool> ReduceScatterPlan::deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const {
     const auto core_operations = operations(position, core_x, core_y);
     std::vector<bool> out(core_operations.size(), false);
-    if (!defer_relay_finishes) {
+    const bool ring_relay = overlap_ring_relay();
+    if (!defer_relay_finishes && !ring_relay) {
         return out;
     }
     const uint32_t half_index = half(core_index(core_x, core_y));
     const auto& chip_entries = entries(position, half_index);
-    // (the trailing finishes' relays: their hand-offs are the core's last)
+    // On the four-rank ring the only relay is the last handoff, just before the
+    // last local pass. Its input comes from an independent send, so no peer
+    // needs a deferred relay to start the next chunk. Both HOLD blocks are
+    // already live at this point. Other plans defer only trailing finishes.
     for (size_t i = core_operations.size(); i-- > 0;) {
-        if (core_operations[i].first != Operation::Final) {
+        const auto [operation, entry] = core_operations[i];
+        if (ring_relay && operation == Operation::Pass) {
+            continue;
+        }
+        if (operation != Operation::Final) {
             break;
         }
-        out[i] = role(position, chip_entries[core_operations[i].second], half_index).direction !=
-                 ReduceScatterDirection::Final;
+        out[i] = role(position, chip_entries[entry], half_index).direction != ReduceScatterDirection::Final;
     }
     return out;
 }
@@ -688,28 +819,14 @@ std::vector<std::pair<uint32_t, ReduceScatterDirection>> ReduceScatterPlan::hand
     return out;
 }
 
-std::vector<std::pair<uint32_t, uint32_t>> ReduceScatterPlan::zone_slots(
+uint32_t ReduceScatterPlan::arrival_tiles(
     uint32_t position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection direction) const {
-    const auto& chip_arrivals = transport.chips[position].arrivals;
-    auto found = chip_arrivals.find({half(core_index(core_x, core_y)), direction});
-    std::vector<std::pair<uint32_t, uint32_t>> out;
-    if (found == chip_arrivals.end()) {
-        return out;
+    const auto& blocks = transport.chips[position].arrivals.at({half(core_index(core_x, core_y)), direction});
+    uint32_t tiles = 0;
+    for (uint32_t block : blocks) {
+        tiles += count(core_x, core_y, block);
     }
-    const auto& arrival_blocks = found->second;
-    if (!compact_reduce_scatter_zones) {
-        for (uint32_t slot = 0; slot < arrival_blocks.size(); ++slot) {
-            out.emplace_back(slot * core_block_tiles, core_block_tiles);
-        }
-        return out;
-    }
-    uint32_t offset = 0;
-    for (uint32_t block : arrival_blocks) {
-        uint32_t tiles = count(core_x, core_y, block);
-        out.emplace_back(offset, tiles);
-        offset += tiles;
-    }
-    return out;
+    return tiles;
 }
 
 uint32_t ReduceScatterPlan::zone_tiles(ReduceScatterDirection direction) const {
@@ -720,62 +837,16 @@ uint32_t ReduceScatterPlan::zone_tiles(ReduceScatterDirection direction) const {
     for (uint32_t position = 0; position < tp_size; ++position) {
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
             for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
-                uint32_t tiles = 0;
-                for (const auto& [_, slot_tiles] : zone_slots(position, core_x, core_y, direction)) {
-                    tiles += slot_tiles;
-                }
-                most_tiles = std::max(most_tiles, tiles);
+                most_tiles = std::max(most_tiles, arrival_tiles(position, core_x, core_y, direction));
             }
         }
     }
     return most_tiles;
 }
 
-std::optional<uint32_t> ReduceScatterPlan::up(uint32_t position, ReduceScatterDirection direction) const {
-    int64_t neighbor = direction == ReduceScatterDirection::Forward ? int64_t(position) - 1 : int64_t(position) + 1;
-    if (kind != ReduceScatterKind::Line) {
-        return uint32_t(positive_modulo(neighbor, tp_size));
-    }
-    if (neighbor >= 0 && neighbor < tp_size) {
-        return uint32_t(neighbor);
-    }
-    return std::nullopt;
-}
-
-std::array<std::vector<ReduceScatterPlan::Arrival>, 2> ReduceScatterPlan::arrivals(
-    uint32_t position, uint32_t core_x, uint32_t core_y) const {
-    const uint32_t half_index = half(core_index(core_x, core_y));
-    const auto& chip = transport.chips[position];
-    const auto& chip_entries = chip.entries[half_index];
-    std::array<std::vector<Arrival>, 2> out;
-    for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-        const auto& arrival_blocks = chip.arrivals.at({half_index, direction});
-        if (arrival_blocks.empty()) {
-            continue;
-        }
-        const uint32_t upstream_position = *up(position, direction);
-        std::vector<uint32_t> upstream_blocks;
-        for (uint32_t block : transport.chips[upstream_position].entries[half_index]) {
-            if (transport.chips[upstream_position].roles.at({block, half_index}).direction == direction &&
-                count(core_x, core_y, block) > 0) {
-                upstream_blocks.push_back(block);
-            }
-        }
-        for (uint32_t slot = 0; slot < arrival_blocks.size(); ++slot) {
-            const uint32_t block = arrival_blocks[slot];
-            out[static_cast<int>(direction)].push_back(
-                {index_of(chip_entries, block),
-                 slot,
-                 count(core_x, core_y, block) > 0 ? index_of(upstream_blocks, block) + 1 : 0});
-        }
-    }
-    return out;
-}
-
 std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
     uint32_t position, ReduceScatterDirection direction) const {
     const auto& chip = transport.chips[position];
-    const auto downstream_position = down(position, direction);
     std::vector<PortUnit> out;
     const auto& chip_entries = chip.entries[0];
     for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
@@ -789,37 +860,46 @@ std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
         if (!mask) {
             continue;
         }
-        uint32_t slots[2] = {0, 0};
-        for (uint32_t half_index = 0; half_index < 2; ++half_index) {
-            if ((mask >> half_index) & 1) {
-                slots[half_index] =
-                    index_of(transport.chips[*downstream_position].arrivals.at({half_index, direction}), block);
-            }
-        }
         bool pieces = pass_major && out.empty();
         for (uint32_t half_index = 0; half_index < 2; ++half_index) {
             if ((mask >> half_index) & 1) {
                 pieces = pieces && role(position, block, half_index).start;
             }
         }
-        out.push_back({entry, block, mask, slots[0], slots[1], pieces});
+        out.push_back({entry, block, mask, pieces});
     }
     return out;
 }
 
+bool ReduceScatterPlan::reads_final_block(const PortUnit& unit, uint32_t core_x, uint32_t core_y) const {
+    const uint32_t half_index = half(core_index(core_x, core_y));
+    return ((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0;
+}
+
+bool ReduceScatterPlan::reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const {
+    return std::any_of(
+        units.begin(), units.end(), [&](const PortUnit& unit) { return reads_final_block(unit, core_x, core_y); });
+}
+
+// The port orders producers by half. The first and last contributors
+// bound the unit's work. Row scatter can leave empty rows between them.
+std::pair<uint32_t, uint32_t> ReduceScatterPlan::producer_range(
+    const PortUnit& unit, const std::vector<std::pair<uint32_t, uint32_t>>& cores) const {
+    const auto sends = [&](const auto& core) { return reads_final_block(unit, core.first, core.second); };
+    const auto first = std::find_if(cores.begin(), cores.end(), sends);
+    if (first == cores.end()) {
+        return {};
+    }
+    const auto end = std::find_if(cores.rbegin(), cores.rend(), sends).base();
+    return {first - cores.begin(), end - cores.begin()};
+}
+
 std::vector<ReduceScatterDirection> ReduceScatterPlan::final_block_readers(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
-    const uint32_t half_index = half(core_index(core_x, core_y));
     std::vector<ReduceScatterDirection> out;
     for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-        if (!down(position, direction)) {
-            continue;
-        }
-        for (const auto& unit : port_units(position, direction)) {
-            if (((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0) {
-                out.push_back(direction);
-                break;
-            }
+        if (down(position, direction) && reads_final_block(port_units(position, direction), core_x, core_y)) {
+            out.push_back(direction);
         }
     }
     return out;
@@ -840,10 +920,11 @@ std::vector<std::pair<uint32_t, uint32_t>> ReduceScatterPlan::port_cores(uint32_
 std::tuple<uint32_t, uint32_t, uint32_t> ReduceScatterPlan::final_map(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
     if (scatter == -1) {
+        const uint32_t column = block_column(core_x, position);
         return {
-            core_y * row_tiles_per_core * block_columns + block_column_starts[core_x],
+            core_y * row_tiles_per_core * block_columns + block_column_starts[column],
             block_columns,
-            block_column_widths[core_x]};
+            block_column_widths[column]};
     }
     const auto [first_row, row_count] = rows_in(core_y, position);
     if (row_count == 0) {
@@ -853,19 +934,6 @@ std::tuple<uint32_t, uint32_t, uint32_t> ReduceScatterPlan::final_map(
         (core_y * row_tiles_per_core + first_row - position * block_row_tiles) * hidden_tiles + column_starts[core_x],
         hidden_tiles,
         column_widths[core_x]};
-}
-
-uint32_t ReduceScatterPlan::prefix_mask(
-    uint32_t position, uint32_t half_index, ReduceScatterDirection direction, uint32_t slot) const {
-    const auto& chip_arrivals = transport.chips[position].arrivals;
-    auto found = chip_arrivals.find({half_index, direction});
-    uint32_t mask = 0;
-    if (found != chip_arrivals.end()) {
-        for (uint32_t i = 0; i < slot && i < found->second.size(); ++i) {
-            mask |= 1u << found->second[i];
-        }
-    }
-    return mask;
 }
 
 uint32_t ReduceScatterPlan::counts_word(uint32_t core_x, uint32_t core_y) const {
@@ -908,14 +976,6 @@ uint32_t ReduceScatterPlan::final_block_offset(
     return offset;
 }
 
-std::vector<uint32_t> ReduceScatterPlan::pass_widths(uint32_t core_x) const {
-    std::vector<uint32_t> out;
-    for (const auto& pass : column_passes(0, core_x)) {
-        out.push_back(pass.width);
-    }
-    return out;
-}
-
 std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_bases(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> out;
@@ -932,9 +992,13 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
         std::vector<uint32_t> bases;
         if (scatter == -1) {
             const uint32_t entry = *pass.entry, block = chip_entries[entry];
-            const uint32_t offset_in_block = pass.first_column - block * block_columns - block_column_starts[core_x];
+            const uint32_t column = block_column(core_x, block);
+            const uint32_t offset_in_block = pass.first_column - block * block_columns - block_column_starts[column];
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                bases.push_back(base_of(entry, row * block_column_widths[core_x] + offset_in_block));
+                bases.push_back(base_of(
+                    entry,
+                    pass_major ? row_tiles_per_core * offset_in_block + row * pass.width
+                               : row * block_column_widths[column] + offset_in_block));
             }
         } else {
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
@@ -968,30 +1032,28 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
     const uint32_t half_index = half(core_index(core_x, core_y));
     const auto& chip_entries = entries(position, half_index);
     const auto hold = hold_offsets(position, core_x, core_y).first;
-    const auto core_arrivals = arrivals(position, core_x, core_y);
-    const auto forward_zones = zone_slots(position, core_x, core_y, ReduceScatterDirection::Forward),
-               backward_zones = zone_slots(position, core_x, core_y, ReduceScatterDirection::Backward);
+    auto arrival_offset = [&](uint32_t block, ReduceScatterDirection direction) -> std::optional<uint32_t> {
+        uint32_t offset = 0;
+        for (uint32_t incoming : transport.chips[position].arrivals.at({half_index, direction})) {
+            if (incoming == block) {
+                return offset;
+            }
+            offset += count(core_x, core_y, incoming);
+        }
+        return std::nullopt;
+    };
     for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
         const uint32_t block = chip_entries[entry];
         const ReduceScatterDirection direction = role(position, block, half_index).direction;
-        std::optional<uint32_t> forward_slot, backward_slot;
-        for (const auto& arrival : core_arrivals[0]) {
-            if (arrival.entry == entry && !forward_slot) {
-                forward_slot = arrival.slot;
-            }
-        }
-        for (const auto& arrival : core_arrivals[1]) {
-            if (arrival.entry == entry && !backward_slot) {
-                backward_slot = arrival.slot;
-            }
-        }
+        const auto forward_slot = arrival_offset(block, ReduceScatterDirection::Forward);
+        const auto backward_slot = arrival_offset(block, ReduceScatterDirection::Backward);
         const uint32_t mode =
             (forward_slot ? 1 : 0) | (backward_slot ? 2 : 0) | (direction == ReduceScatterDirection::Final ? 4 : 0);
         auto found = hold.find(entry);
         out.push_back(count(core_x, core_y, block));
         out.push_back(mode);
-        out.push_back(forward_slot ? forward_zones[*forward_slot].first : 0);
-        out.push_back(backward_slot ? backward_zones[*backward_slot].first : 0);
+        out.push_back(forward_slot.value_or(0));
+        out.push_back(backward_slot.value_or(0));
         out.push_back(found != hold.end() ? found->second : 0);
         out.push_back(final_block_offset(position, core_x, core_y, entry));
     }
@@ -1001,8 +1063,9 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
 // ---------------------------------------------------------------------------------------------------------------------
 // SharedExpertSizing
 
-SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
+SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, const ReduceScatterPlan& reduce_scatter) :
     args(sizing_args),
+    scatter_columns(reduce_scatter.scatter == -1),
     engine_columns(sizing_args.engine_columns),
     engine_rows(sizing_args.engine_rows),
     row_tiles_per_core(sizing_args.row_tiles_per_core),
@@ -1041,7 +1104,12 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     for (uint32_t column = engine_columns - family1_size; column < engine_columns; ++column) {
         family1_columns.push_back(column);
     }
-    const auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
+    auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
+    // The row sends H in K order. Give the first senders less activation work
+    // unless the latent projection already fills their spare slots.
+    if (!sizing_args.latent) {
+        std::reverse(pairs.begin(), pairs.end());
+    }
     if (min_of(pairs) < 1) {
         fail(
             "moe_head shared expert: shared_expert_dim's " + std::to_string(shared_expert_tiles) +
@@ -1061,9 +1129,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
         gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
-    // (several row chunks: a column's pairs and latent tiles share passes - fewer passes, so fewer x / W rounds a chunk
-    // (a round costs at least its hand-off latency, however narrow the pass); one chunk keeps latent-only passes -
-    // there the routing chain is the tail and an earlier latent all-to-all only adds link contention to it)
+    // Fill unused gate/up slots with latent tiles to save X and weight rounds, even for a single chunk.
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
         latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
@@ -1076,7 +1142,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             std::vector<std::vector<uint32_t>> widths, latent;
         };
         auto mixed = [&]() -> std::optional<MixedPasses> {
-            if (row_chunks == 1 || *sizing_args.latent < engine_columns) {
+            if (*sizing_args.latent < engine_columns) {
                 return std::nullopt;
             }
             MixedPasses out;
@@ -1150,51 +1216,41 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             gate_up_passes += latent_passes;
         }
     }
+    if (sizing_args.latent && sizing_args.gate_up_holds_dest) {
+        // Overlap longer latent projections with the ordered H multicast.
+        // Rotate only a contiguous suffix of pure latent passes. This keeps
+        // the order of the pairs and of the latent tiles within each column.
+        for (uint32_t x = 0; x < engine_columns; ++x) {
+            auto& widths = gate_up_pass_widths[x];
+            auto& latent = gate_up_pass_latent[x];
+            const auto first = std::find_if(latent.begin(), latent.end(), [](auto tiles) { return tiles != 0; });
+            const auto start = first - latent.begin();
+            if (latent.end() - first > 1 && *first == widths[start]) {
+                std::rotate(widths.begin(), widths.begin() + start, widths.end());
+                std::rotate(latent.begin(), first, latent.end());
+            }
+        }
+    }
     latent_pages = sizing_args.latent
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
                        : 0;
-    const auto down_column_tiles = column_split(hidden_tiles, engine_columns, 1);
-    max_down_pass_width = kWidePassTiles / row_tiles_per_core;
-    down_passes = 0;
-    for (uint32_t column_tiles : down_column_tiles) {
-        down_passes = std::max<uint32_t>(down_passes, ceil_div(column_tiles, max_down_pass_width));
-    }
-    for (uint32_t column_tiles : down_column_tiles) {
-        down_pass_widths.push_back(split_units(column_tiles, down_passes, 1));
-    }
-    const ReduceScatterPlan* reduce_scatter = sizing_args.reduce_scatter;
-    if (reduce_scatter == nullptr) {
-        fail("moe_head shared expert: no reduce-scatter plan");
-    }
+    const uint32_t max_down_pass_width = kWidePassTiles / row_tiles_per_core;
     {
-        if (!(reduce_scatter->max_pass_width == max_down_pass_width &&
-              reduce_scatter->row_tiles_per_core == row_tiles_per_core &&
-              reduce_scatter->engine_columns == engine_columns && reduce_scatter->engine_rows == engine_rows)) {
+        if (!(reduce_scatter.max_pass_width == max_down_pass_width &&
+              reduce_scatter.row_tiles_per_core == row_tiles_per_core &&
+              reduce_scatter.engine_columns == engine_columns && reduce_scatter.engine_rows == engine_rows)) {
             fail(
                 "moe_head shared expert: the RS plan's tiling (engine_columns " +
-                std::to_string(reduce_scatter->engine_columns) + " engine_rows " +
-                std::to_string(reduce_scatter->engine_rows) + " row_tiles_per_core " +
-                std::to_string(reduce_scatter->row_tiles_per_core) + " pwmax " +
-                std::to_string(reduce_scatter->max_pass_width) + ") is not the matmul cores' (engine_columns " +
+                std::to_string(reduce_scatter.engine_columns) + " engine_rows " +
+                std::to_string(reduce_scatter.engine_rows) + " row_tiles_per_core " +
+                std::to_string(reduce_scatter.row_tiles_per_core) + " pwmax " +
+                std::to_string(reduce_scatter.max_pass_width) + ") is not the matmul cores' (engine_columns " +
                 std::to_string(engine_columns) + " engine_rows " + std::to_string(engine_rows) +
                 " row_tiles_per_core " + std::to_string(row_tiles_per_core) + " pwmax " +
                 std::to_string(max_down_pass_width) + ")");
         }
-        down_pass_widths.clear();
-        for (uint32_t column = 0; column < engine_columns; ++column) {
-            std::vector<uint32_t> widths;
-            for (const auto& pass : reduce_scatter->column_passes(0, column)) {
-                widths.push_back(pass.width);
-            }
-            down_pass_widths.push_back(widths);
-        }
-        down_passes = down_pass_widths[0].size();
-        for (const auto& widths : down_pass_widths) {
-            if (widths.size() != down_passes) {
-                fail("moe_head shared expert: uneven down passes " + nested_list_string(down_pass_widths));
-            }
-        }
     }
+    down_passes = reduce_scatter.column_passes(0, 0).size();
     down_k_step_tiles = 1;
     for (uint32_t divisor = 1; divisor <= 8; ++divisor) {
         if (shared_expert_tiles % divisor == 0) {
@@ -1214,25 +1270,48 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     for (const auto& widths : gate_up_pass_widths) {
         max_gate_up_width = std::max(max_gate_up_width, max_of(widths));
     }
-    for (const auto& widths : down_pass_widths) {
-        max_down_width = std::max(max_down_width, max_of(widths));
-    }
-    w_slot_tiles = std::max(k_step_tiles * max_gate_up_width, down_k_step_tiles * max_down_width);
     switch (sizing_args.w_dtype) {
         case WeightDtype::Bf8: w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp8_b); break;
         case WeightDtype::Bf4: w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b); break;
         case WeightDtype::Bf16: w_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b); break;
     }
-    w_own_tiles = 0;
-    for (uint32_t column = 0; column < engine_columns; ++column) {
-        for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-            int64_t sum = 0;
-            for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
-                sum += w_block_tiles(column, block);
+    // A rotation changes the down-pass widths in stream order on each rank.
+    // Only the L1 buffers need the grid-wide maximum. Each DRAM region
+    // holds the largest assignment for its own stream across ring positions.
+    weight_region_tiles.resize(engine_columns * engine_rows);
+    gate_up_region_tiles.resize(weight_region_tiles.size());
+    const uint32_t positions = reduce_scatter.column_rotation ? reduce_scatter.tp_size : 1;
+    const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
+    for (uint32_t position = 0; position < positions; ++position) {
+        for (uint32_t column = 0; column < engine_columns; ++column) {
+            const auto passes = reduce_scatter.column_passes(position, column);
+            if (passes.size() != down_passes) {
+                fail("moe_head shared expert: uneven down pass count");
             }
-            w_own_tiles = std::max(w_own_tiles, sum);
+            uint32_t column_tiles = 0;
+            for (const auto& pass : passes) {
+                column_tiles += pass.width;
+                max_down_width = std::max(max_down_width, pass.width);
+            }
+            max_down_column_tiles = std::max(max_down_column_tiles, column_tiles);
+            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
+                int64_t sum = 0, gate_up_tiles = 0;
+                for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
+                    sum += block < gate_up_blocks
+                               ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
+                               : down_k_step_tiles * passes[(block - gate_up_blocks) / down_k_steps].width;
+                    if (block < gate_up_blocks) {
+                        gate_up_tiles = sum;
+                    }
+                }
+                const uint32_t region = column * engine_rows + core_y;
+                gate_up_region_tiles[region] = gate_up_tiles;
+                weight_region_tiles[region] = std::max(weight_region_tiles[region], sum);
+                w_own_tiles = std::max(w_own_tiles, sum);
+            }
         }
     }
+    w_slot_tiles = std::max(k_step_tiles * max_gate_up_width, down_k_step_tiles * max_down_width);
     uint32_t owned_steps_per_chunk = 0;
     for (uint32_t column = 0; column < engine_columns; ++column) {
         owned_steps_per_chunk = std::max(owned_steps_per_chunk, owned_slots(column));
@@ -1251,26 +1330,26 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     {
         uint32_t max_hold_tiles = 0, max_final_block_tiles = 0;
         size_t max_handoffs = 0;
-        for (uint32_t position = 0; position < reduce_scatter->tp_size; ++position) {
+        for (uint32_t position = 0; position < reduce_scatter.tp_size; ++position) {
             for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
                 for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                     max_hold_tiles =
-                        std::max(max_hold_tiles, reduce_scatter->hold_offsets(position, core_x, core_y).second);
-                    max_handoffs = std::max(max_handoffs, reduce_scatter->handoffs(position, core_x, core_y).size());
+                        std::max(max_hold_tiles, reduce_scatter.hold_offsets(position, core_x, core_y).second);
+                    max_handoffs = std::max(max_handoffs, reduce_scatter.handoffs(position, core_x, core_y).size());
                 }
             }
         }
         for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                 max_final_block_tiles =
-                    std::max(max_final_block_tiles, reduce_scatter->final_block_tiles(core_x, core_y));
+                    std::max(max_final_block_tiles, reduce_scatter.final_block_tiles(core_x, core_y));
             }
         }
         reduce_scatter_regions = {
             {"hold", int64_t(std::max(1u, max_hold_tiles)) * kFp32TileBytes},
             {"finb", int64_t(std::max(1u, max_final_block_tiles)) * kBf16TileBytes},
-            {"arrf", int64_t(reduce_scatter->zone_tiles(ReduceScatterDirection::Forward)) * kBf16TileBytes},
-            {"arrb", int64_t(reduce_scatter->zone_tiles(ReduceScatterDirection::Backward)) * kBf16TileBytes},
+            {"arrf", int64_t(reduce_scatter.zone_tiles(ReduceScatterDirection::Forward)) * kBf16TileBytes},
+            {"arrb", int64_t(reduce_scatter.zone_tiles(ReduceScatterDirection::Backward)) * kBf16TileBytes},
             {"outf", 8 * kBf16TileBytes},
             {"finc", kFlagBytes * int64_t(std::max<size_t>(8, max_handoffs))},
             {"psync", kFlagBytes * int64_t(std::max<uint32_t>(8, down_passes))},
@@ -1310,11 +1389,10 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             {"wown", (w_ring_slots ? int64_t(w_ring_slots) * w_slot_tiles : w_own_tiles) * w_tile_bytes},
             {"win", int64_t(3) * w_slot_tiles * w_tile_bytes},  // (kWSlots W slots)
             {"hown", int64_t(row_tiles_per_core) * max_column_pairs * kBf16TileBytes},
-            {"hall", int64_t(h_slots) * engine_columns * row_tiles_per_core * max_column_pairs * kBf16TileBytes},
+            {"hall", int64_t(h_slots) * row_tiles_per_core * shared_expert_tiles * kBf16TileBytes},
             {"xin", int64_t(2) * row_tiles_per_core * k_step_tiles * kBf16TileBytes},
             {"acc", accumulator_pages * kFp32TileBytes},
-            // (the W-valid source words: 4 flags, kFlagBytes apart - shared_expert_column_dataflow.cpp w_valid_words;
-            // then y's fence words, 16 B a DRAM bank: 192 B of the 256 used)
+            // The first 64 B hold the W-valid source word. The rest holds one 16 B y fence per DRAM bank.
             {"words", 256},
         };
         sequential.insert(sequential.end(), reduce_scatter_sequential.begin(), reduce_scatter_sequential.end());
@@ -1371,12 +1449,12 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 fail("the router logits on the engine: router_expert_tiles_per_column x its row group in DEST");
             }
             int64_t zone_growth = 0;
-            if (reduce_scatter->compact_reduce_scatter_zones) {
+            if (reduce_scatter.compact_reduce_scatter_zones) {
                 for (ReduceScatterDirection direction :
                      {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-                    zone_growth += (int64_t(reduce_scatter->transport.slots[static_cast<int>(direction)]) *
-                                        reduce_scatter->core_block_tiles -
-                                    reduce_scatter->zone_tiles(direction)) *
+                    zone_growth += (int64_t(reduce_scatter.transport.slots[static_cast<int>(direction)]) *
+                                        reduce_scatter.core_block_tiles -
+                                    reduce_scatter.zone_tiles(direction)) *
                                    kBf16TileBytes;
                 }
             }
@@ -1476,16 +1554,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     if (arena_end > arena_max) {
         throw ArenaTooLarge("moe_head shared expert: arena too large", arena_end, arena_max);
     }
-    for (uint32_t column = 0; column < engine_columns; ++column) {
-        auto widths_key = std::make_pair(gate_up_pass_words(column), down_pass_widths[column]);
-        auto found =
-            std::find_if(groups.begin(), groups.end(), [&](const auto& group) { return group.first == widths_key; });
-        if (found == groups.end()) {
-            groups.push_back({widths_key, {column}});
-        } else {
-            found->second.push_back(column);
-        }
-    }
 }
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
@@ -1494,6 +1562,29 @@ bool SharedExpertSizing::in_family0(uint32_t column) const {
 }
 bool SharedExpertSizing::in_family1(uint32_t column) const {
     return std::find(family1_columns.begin(), family1_columns.end(), column) != family1_columns.end();
+}
+uint32_t SharedExpertSizing::x_segment_steps() const {
+    if (args.segment_steps) {
+        return args.segment_steps;
+    }
+    // Keep complete step pairs. For repeated gate/up passes, prefer a whole
+    // number of rotations of both owner families within each segment.
+    for (uint32_t steps = 2; steps < k_steps_per_shard; steps += 2) {
+        const uint32_t pairs = steps / 2;
+        if (k_steps_per_shard % steps == 0 &&
+            (gate_up_passes == 1 || (pairs % family0_size == 0 && pairs % family1_size == 0))) {
+            return steps;
+        }
+    }
+    return k_steps_per_shard;
+}
+
+bool SharedExpertSizing::can_retain_x_segment() const {
+    // Use the two streaming slots plus the tail of the H gather buffer to retain a whole
+    // segment of X for every gate/up pass. The H exchange starts only after X is consumed.
+    // The router may already be using H when X starts arriving.
+    const int64_t step_bytes = int64_t(row_tiles_per_core) * k_step_tiles * kBf16TileBytes;
+    return at("rx") >= at("xin") && at("xin") + 2 * step_bytes - at("hall") >= x_segment_steps() * step_bytes;
 }
 uint32_t SharedExpertSizing::family0_slots(uint32_t column) const {
     return in_family0(column) ? num_k_steps / 2 / family0_size : 0;
@@ -1539,16 +1630,8 @@ std::pair<uint32_t, uint32_t> SharedExpertSizing::latent_rows(uint32_t core_y, u
     return {row_count ? first_row : 0, row_count};
 }
 
-uint32_t SharedExpertSizing::w_block_tiles(uint32_t column, uint32_t block) const {
-    return block < gate_up_passes * num_k_steps
-               ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
-               : down_k_step_tiles * down_pass_widths[column][(block - gate_up_passes * num_k_steps) / down_k_steps];
-}
-
 bool SharedExpertSizing::final_rows() const {
-    const ReduceScatterPlan* reduce_scatter = args.reduce_scatter;
-    return reduce_scatter->scatter == -1 && row_chunks > 1 && shards > 1 &&
-           (chunk_row_tiles / shards) % row_tiles_per_core != 0;
+    return scatter_columns && row_chunks > 1 && shards > 1 && (chunk_row_tiles / shards) % row_tiles_per_core != 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1568,9 +1651,8 @@ std::pair<Regions, int64_t> router_layout(
         {"arr", int64_t(tp_size - 1) * expert_tiles * kFp32TileBytes},
         // (8 flags: no router kernel addresses it now - kept, the offsets past it stay)
         {"finc", kFlagBytes * 8},
-        // (CB pages: ROUTER_CB_PACK_TO_UNPACK 2, ROUTER_CB_ARRIVAL_ORDER TP - 1, ROUTER_CB_READY 2)
+        // (CB pages: ROUTER_CB_PACK_TO_UNPACK 2, ROUTER_CB_READY 2)
         {"psync", kFlagBytes * 2},
-        {"arrb", kFlagBytes * int64_t(std::max<uint32_t>(1, tp_size - 1))},
         {"rdy", kFlagBytes * 2},
         // (the joint routing rows: 32 token columns x top_k x a uint16 expert id and a bf16 weight)
         {"out", 32 * 4 * int64_t(top_k)},
@@ -1631,7 +1713,8 @@ RoutingSizes routing_exchange_sizes(
     const int64_t routing_header_padded_bytes = routing_header_bytes(experts_per_chip, instances);
     const int64_t routing_slot_capacity_bytes = routing_slot_bytes(tokens_per_chip, top_k, experts_per_chip, instances);
     const int64_t owned_accumulators_max = (accumulators + instances - 1) / instances;
-    const int64_t home_tokens_max = owned_accumulators_max * ((tokens_per_chip + accumulators - 1) / accumulators);
+    const int64_t slice_tokens = moe_head_routing_words::max_slice_tokens(tokens_per_chip, instances);
+    const int64_t cursor_stride = moe_head_routing_words::cursor_stride(tokens_per_chip, instances);
     const int64_t instance_block_bytes = align_to_16(2 * (int64_t(experts_per_chip) + 1));
     const int64_t max_picks_per_chip = std::min(top_k, experts_per_chip);
     const int64_t uncapped_entries = (ceil_div(int64_t(num_chips) * tokens_per_chip * max_picks_per_chip, instances) +
@@ -1645,11 +1728,11 @@ RoutingSizes routing_exchange_sizes(
         align_to_64(4 * int64_t(instances) * num_chips) + align_to_64(4 * num_chips) +
         num_chips * instance_block_bytes +
         align_to_64(std::max(
-            4 * home_tokens_max * top_k + 16 * int64_t(num_chips),
+            4 * slice_tokens * top_k + 16 * int64_t(num_chips),
             int64_t(moe_head_routing_words::kStep6BlockBytes))) +  // (the staging: also step 6's hand-off block)
         num_chips * routing_header_padded_bytes +
         align_to_64(4 * entries_capacity + 128 * int64_t(num_chips) * instances) +
-        align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * tokens_per_chip) +
+        align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * cursor_stride) +
         align_to_64(4 * instance_rows) + align_to_64(8 * instance_rows) + align_to_64(128 * owned_accumulators_max) +
         instances * 64 + moe_block_plan_words::kPlanHeadBytes + 2 * align_to_64(4 * (int64_t(experts_per_chip) + 32)) +
         64 + num_chips * align_to_16(2 * int64_t(experts_per_chip)) +
@@ -1701,36 +1784,22 @@ PlannerPlace place_planner(
     int64_t overlay,
     int64_t router_bytes,
     int64_t arena,
-    uint32_t fixed_instances,
     uint32_t num_planner_only_cores) {
     PlannerPlace place;
-    place.num_router_cores = num_router_cores;
     place.num_planner_only_cores = num_planner_only_cores;
     const int64_t rows_capacity = routing_worst_rows(num_chips, tokens_per_chip, top_k, experts_per_chip);
-    uint32_t instances = fixed_instances ? fixed_instances
-                                         : std::min(
-                                               {num_router_cores + num_planner_only_cores,
-                                                experts_per_chip,
-                                                accumulators,
-                                                kPlannerCores});  // (one instance a core: planner_slot)
+    uint32_t instances =
+        std::min({num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores});
     for (; instances > 0; --instances) {
         place.sizes = routing_exchange_sizes(
             num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, rows_capacity, instances);
         place.step = align_to_64(place.sizes.planner_l1_bytes);
-        // (the regions a planner-only core and a router core hold at most)
-        const int64_t planner_only_core_regions = num_planner_only_cores && instances ? 1 : 0;
-        const int64_t router_core_instances =
-            std::max<int64_t>(0, int64_t(instances) - int64_t(num_planner_only_cores));
-        const int64_t router_core_regions = ceil_div(router_core_instances, int64_t(num_router_cores));
-        place.router_region_start = router_core_regions * place.step <= overlay ? 0 : align_to_64(router_bytes);
-        if (place.sizes.fits && place.router_region_start + router_core_regions * place.step <= arena &&
-            planner_only_core_regions * place.step <= arena) {
+        const bool uses_routers = instances > num_planner_only_cores;
+        place.router_region_start = uses_routers && place.step > overlay ? align_to_64(router_bytes) : 0;
+        if (place.sizes.fits && place.router_region_start + place.step <= arena) {
             place.ok = true;
             place.planner_instances = instances;
             return place;
-        }
-        if (fixed_instances) {
-            break;
         }
     }
     place.planner_instances = instances;

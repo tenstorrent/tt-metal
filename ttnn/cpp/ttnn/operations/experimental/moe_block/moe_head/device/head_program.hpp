@@ -82,13 +82,15 @@ struct HeadWordsSpec {
     std::string name;
     CoreRangeSet cores;
     uint32_t words;
-    uint32_t align = 0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
+    uint32_t align =
+        0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
 };
 
 // The buffers the programs address. Every address argument is one of these plus an offset.
 enum HeadSource : uint16_t {
     SOURCE_X = 0,            // [rows, H / TP] this chip's shard
     SOURCE_W,                // the shared expert's weights in the engine's layout
+    SOURCE_DOWN,             // down projection when stored separately
     SOURCE_Y,                // the shared expert's reduced output
     SOURCE_ROWS,             // the owners' joint routing rows
     SOURCE_DISPATCH_BUFFER,  // the dispatch buffer
@@ -168,17 +170,25 @@ HeadTensorShapes head_tensor_shapes(const HeadModel& model);
 
 // The shared expert's and the router's weights in the head's layouts: host row-major floats - gate / up [Is, H],
 // down [H, Is], latent_down [Hr, H] (or empty), router_w [E, H], router_b [E].
-struct HeadDeviceWeights {
-    Tensor w, router_w, router_bias, router_index;
+struct MoEHeadWeights {
+    Tensor w;                    // the engine's per-core W regions, bank-sharded (DRAM)
+    Tensor w_router;             // W_r^T [E, H / TP] a chip, bf16 TILE
+    Tensor router_bias;          // [E, 32] fp32 TILE
+    Tensor router_index;         // [E, 32] uint16 TILE
+    std::optional<Tensor> down;  // only for a layout with separate down weights
+    // Only the packer can certify the gate/up and latent tile order for reuse.
+    std::optional<ttsl::hash::hash_t> shared_layout = std::nullopt;
 };
-HeadDeviceWeights prepare_head_weights(
+
+MoEHeadWeights prepare_head_weights(
     const HeadModel& model,
     const std::vector<float>& gate,
     const std::vector<float>& up,
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b);
+    const std::vector<float>& router_b,
+    const std::optional<MoEHeadWeights>& shared);
 
 // The cores the arena spans (the matmul cores, the router cores, the ports, the watcher) and its bytes a core.
 CoreRangeSet head_arena_cores(const HeadModel& model);
