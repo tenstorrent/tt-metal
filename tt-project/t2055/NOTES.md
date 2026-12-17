@@ -116,3 +116,26 @@ Next steps, in order:
    (a subagent), per-seed table in that folder.
 3. `ttp note "ROWS ..."` per recipe, TABLE.md, tp-commit, `ttp obligation receipt o1126`, result.json
    (`cells`, `message` = the table, `no_push`).
+
+## State 23:07 PST 12-16 (run 8327, after the 4th compaction)
+
+Done since 22:58: the look (model subagents on stills, 2x crops and motion sheets; `$Q/read/look-j1.md`, copy `P/LOOK.md`;
+sheets by `look2055.sh` in `P/sheets/`), ledger #11386 for the pairs folder P, `misses2055.py` (the missed lines of an arm
+as a markdown table, copied from the judge file; `--cpu` takes `judge-<arm>-cpu.txt` where it exists).
+
+Running: detached `t2055-cpuvb` (CPU rescore of the 12 clips, background_consistency and motion_smoothness, on
+yyz2-d26u08 since about 22:59 PST; rc file `tt-project/state/runs/8327/t2055-cpuvb.rc`, logs `$Q/score/cpu-j1-<arm>-s<seed>.log`,
+symlinks `cpu-<arm>-s<seed>.log`). At 23:06 PST: no log has its VB line yet.
+
+Verdict in hand (device-backend VBench): none of fast 3 + 1, 3 + 2 (as the tree runs it) and 3 + 2 with colour step and
+refine sound holds every written line; only 3 + 1 is under 8.0 s (6.73 s a clip, 10 at once); 3 + 2 is 8.66 s.
+
+Next, in order:
+1. `ttp note "ROWS ..."` for fast 3 + 1 and 3 + 2.
+2. TABLE.md: header and seconds by hand from `read/secs-j1.txt` and `read2021.py $Q/out/j2`; the missed lines by
+   `python_env/bin/python tt-project/t2055/misses2055.py fast31a="fast 3 + 1" fast32a="3 + 2" fast32r="3 + 2 + colour step + refine sound"`;
+   sound floor from `read/<arm>/table-<arm>.md`; the look from `read/look-j1.md`; the card from t2053/WEB-DEFAULT-BEYOND.md 79-90.
+3. When the rescore's rc is 0: `judge2055.py <arm> --vb-left "$Q/score/cpu-j1-srv-s%s.log" --vb-right "$Q/score/cpu-j1-<arm>-s%s.log"
+   > $Q/read/<arm>/judge-<arm>-cpu.txt`, the two near lines into TABLE.md, `index2055.py` for the per-seed tables in P.
+   Not done by the time the table is written: hand off `waiting` on the rc file with the table already in `message`.
+4. tp-commit, `ttp obligation receipt o1126`, result.json (`cells`, `message` = the table, `no_push`).
