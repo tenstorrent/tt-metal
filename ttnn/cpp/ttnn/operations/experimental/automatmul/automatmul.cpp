@@ -144,12 +144,16 @@ Tensor automatmul_bands(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
     bool arg_tables,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    uint32_t koff,
+    uint32_t ktf) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
+    L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
+    L.epi.ktf = ktf;
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
@@ -304,10 +308,14 @@ Tensor automatmul_rows(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
     bool arg_tables,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    uint32_t koff,
+    uint32_t ktf) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
+    L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
+    L.epi.ktf = ktf;
     L.epi.bias = bias.has_value();  // NAT5: ROWS fuses a row bias
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.weight = layout;

@@ -316,6 +316,8 @@ Tensor launch(
     const bool fuse = bias_in.has_value() && bias_fusable(e, activation_in);
     const std::optional<Tensor> bias = fuse ? bias_in : std::nullopt;
     const std::optional<std::string> activation = (bias_in.has_value() && !fuse) ? std::nullopt : activation_in;
+    // NAT5: an in0_column_offset window is read only by the interleaved families' programs (never the L1S paths)
+    TT_FATAL(!ktf || !e.l1s, "automatmul: in0_column_offset reached the L1S path");
     if (e.l1s) {
         const auto& c = e.l1s_choice;
         if (c.gather) {
@@ -404,7 +406,7 @@ Tensor launch(
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
-                                bt, e.cb_room, kernel_dir, output, arg_tables, bias);
+                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
@@ -441,7 +443,7 @@ Tensor launch(
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
-                               kernel_dir, output, arg_tables, bias);
+                               kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     TT_THROW("automatmul: no C++ launch for plan mode {}", p.mode);
 }
