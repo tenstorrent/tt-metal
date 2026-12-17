@@ -1,0 +1,530 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Task 2058: one driver for both trees, kept outside them (no file is written into either tree).
+
+T2058_STACK=his  : tt-metal main a1a797985f28 (Parshwa's changes 69002, 69403, 69404), unchanged. The pipeline is
+                   built the way his bench and his turbo test build it; `sol_kwargs_from_env()` / `MiniMaxH3SolConfig
+                   .from_env()` decide the arm. Every row of this stack is a PROXY for Console's deployment.
+T2058_STACK=ours : ltx-rt tip 0f426385c2fe, built the way task 2056's driver builds it (serving's ladder for Flash).
+T2058_MODEL=flash (6 forwards) | hf (HyperFlow, 8 forwards). The forward count is passed explicitly.
+
+Differences from his own runs, named in the report: `warmup=False` (the constructor's warm-up walk does not fit a
+570 s job; the first clip of each length and kind in a process is the warm-up, seed 41, and gives no seconds row),
+and the mp4 is written by this driver from the raw frames (libx264 ultrafast, crf 20) for both stacks.
+
+A clip whose json exists is skipped, so a job resumes. Plan tokens: <case>-n<frames>-<t|i|e>-s<seed>
+(t text, i start picture only, e first + last picture).
+"""
+import faulthandler
+import hashlib
+import json
+import os
+import signal
+import statistics
+import sys
+import threading
+import time
+from glob import glob
+from pathlib import Path
+
+import _thread
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+from PIL import Image
+
+from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
+from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
+
+STACK = os.environ.get("T2058_STACK", "his")
+MODEL = os.environ.get("T2058_MODEL", "flash")
+ROOT = Path(os.environ.get("T2058_ROOT", "t2058-out"))
+KEEP = Path(os.environ.get("T2058_KEEP") or ROOT)
+LABEL = os.environ.get("T2058_LABEL", "x")
+JOB = os.environ.get("T2058_JOB", "x")
+PLAN = [t for t in os.environ.get("T2058_PLAN", "").split(",") if t]
+DEADLINE = float(os.environ.get("T2058_DEADLINE", "0") or 0) or time.time() + 500
+STOP_FILE = Path(os.environ.get("T2058_STOP_FILE") or (ROOT / "stop-request"))
+WIDTH, HEIGHT, FPS = 1344, 768, 24
+FORWARDS = {"flash": 6, "hf": 8}[MODEL]
+STILLS = (0, 8, 24, 120)
+_STOP = {"armed": True, "why": None}
+_NOISE = []
+
+if STACK == "ours" and MODEL == "hf":
+    from models.tt_dit.utils.test import ring_params
+
+    _MESHES = [
+        pytest.param(
+            (4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving"
+        )
+    ]
+else:
+    _MESHES = GALAXY_MESHES[:1]
+
+_randn = torch.randn
+
+
+def _randn_logged(*args, **kwargs):
+    out = _randn(*args, **kwargs)
+    if kwargs.get("generator") is not None:
+        data = out.detach().to(torch.float32).cpu().numpy().tobytes()
+        _NOISE.append({"shape": list(out.shape), "sha": hashlib.sha256(data).hexdigest()[:16]})
+    return out
+
+
+torch.randn = _randn_logged
+
+
+class OutOfTime(Exception):
+    pass
+
+
+def _term(signum, frame):
+    global DEADLINE
+    DEADLINE = 0.0
+    if _STOP["why"] is None:
+        _STOP["why"] = f"signal {signum}"
+    if _STOP["armed"]:
+        raise KeyboardInterrupt(_STOP["why"])
+
+
+def _watch_stop_file():
+    while True:
+        if _STOP["armed"] and STOP_FILE.exists():
+            if _STOP["why"] is None:
+                _STOP["why"] = "stop file"
+            try:
+                _thread.interrupt_main(signal.SIGTERM)
+            except TypeError:
+                _thread.interrupt_main()
+            time.sleep(2.0)
+        time.sleep(0.1)
+
+
+def _left():
+    return DEADLINE - time.time()
+
+
+_HWMON = [Path(p).parent for p in glob("/sys/class/hwmon/hwmon*/name") if Path(p).read_text().strip() == "blackhole"]
+
+
+def _watts():
+    vals = []
+    for d in _HWMON:
+        try:
+            vals.append(int((d / "power1_input").read_text()) / 1e6)
+        except (OSError, ValueError):
+            pass
+    return vals
+
+
+class _Power(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.rows, self._halt = [], threading.Event()
+
+    def run(self):
+        while not self._halt.is_set():
+            vals = _watts()
+            if vals:
+                self.rows.append((time.time(), sum(vals) / len(vals), max(vals)))
+            self._halt.wait(1.0)
+
+    def summary(self, lo=None, hi=None):
+        self._halt.set()
+        rows = [r for r in self.rows if (lo is None or r[0] >= lo) and (hi is None or r[0] <= hi)] or self.rows
+        if not rows:
+            return None
+        return {
+            "chips": len(_HWMON),
+            "samples": len(rows),
+            "w_chip_mean": round(sum(r[1] for r in rows) / len(rows), 1),
+            "w_chip_peak_mean": round(max(r[1] for r in rows), 1),
+            "w_chip_max": round(max(r[2] for r in rows), 1),
+        }
+
+
+def _host():
+    mem = {}
+    for line in Path("/proc/meminfo").read_text().splitlines()[:6]:
+        key, _, rest = line.partition(":")
+        mem[key] = int(rest.split()[0]) // 1024
+    clk = []
+    for p in glob("/sys/class/tenstorrent/*/tt_aiclk"):
+        try:
+            clk.append(int(Path(p).read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return {
+        "box": "blx04",
+        "load1": os.getloadavg()[0],
+        "mem_available_mb": mem.get("MemAvailable"),
+        "mem_free_mb": mem.get("MemFree"),
+        "aiclk_min": min(clk) if clk else None,
+        "aiclk_max": max(clk) if clk else None,
+    }
+
+
+def _append(path, row):
+    with open(path, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def _say(text):
+    print(f"T2058 {time.strftime('%H:%M:%S')} {text}", flush=True)
+
+
+NAMES = (
+    "MINIMAX_H3_SOL_ATTN MINIMAX_H3_SOL_TAU MINIMAX_H3_SOL_SINK MINIMAX_H3_SOL_PREFIX MINIMAX_H3_SOL_LENGTH_TENSOR "
+    "MINIMAX_H3_SOL_K_CHUNK MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE MINIMAX_H3_DYNAMIC_LENGTH MINIMAX_H3_DIT_FSDP "
+    "MINIMAX_H3_TOPOLOGY MINIMAX_H3_MODEL_PATH MINIMAX_H3_FLASH_PATH MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_AUDIO_T_SHARD "
+    "MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_WARMUP_SKIP_DECODE_WARM TT_DIT_HOST_WEIGHT_CACHE H3_SOL_ATTN H3_SOL_TAU "
+    "H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_DENSE_BLOCKS TT_DIT_CACHE_DIR TT_METAL_HOME TT_METAL_CACHE "
+    "LTX_TRACED TT_METAL_OPERATION_TIMEOUT_SECONDS"
+).split()
+
+
+def _switches():
+    return {k: os.environ[k] for k in NAMES if k in os.environ}
+
+
+def _parse(token):
+    case, frames, kind, seed = token.split("-")
+    assert frames[0] == "n" and kind in ("t", "i", "e") and seed[0] == "s", token
+    return case, int(frames[1:]), kind, int(seed[1:])
+
+
+def _forget(pipeline):  # kept prompt and picture encodes are cleared before every clip (our tree keeps them)
+    done = []
+    for name in ("_prompt_reuse", "_keyframe_reuse", "_reference_rows"):
+        store = getattr(pipeline, name, None)
+        if hasattr(store, "clear"):
+            store.clear()
+            done.append(name)
+    return done
+
+
+def _no_leaf(tt_model, cache_dir, key):
+    raise RuntimeError(f"t2058 writes no cache leaf into another task's cache: {cache_dir} lacks {key}")
+
+
+def _serve_ladder(pipeline):  # serving's rung rule for a bucketed job (task 2052's), as task 2056's driver has it
+    ladder, sp, step = pipeline.bucket_ladder, pipeline.sp_factor, 2048
+    if pipeline.bucket_denoise and not pipeline.trace_denoise and not pipeline.dynamic_length and not step % (sp * 32):
+        top = min(131072, ladder[-1])
+        pipeline.bucket_ladder = tuple(sorted(set(ladder) | set(range(step * -(-ladder[0] // step), top + 1, step))))
+    return list(pipeline.bucket_ladder)
+
+
+def _build(mesh_device):
+    info = {}
+    if STACK == "his":
+        from models.tt_dit.models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
+
+        if MODEL == "flash":
+            from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+                FLASH_REPO_ID,
+                FLASH_SNAPSHOT,
+                FLASH_SUBFOLDERS,
+                MiniMaxH3FlashPipeline,
+            )
+            from models.tt_dit.pipelines.minimax_h3.weights_minimax_h3 import resolve_snapshot
+            from models.tt_dit.tests.models.minimax_h3.common_av import sol_kwargs_from_env
+
+            flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS["t2va"], **FLASH_SNAPSHOT)
+            sol_kwargs = sol_kwargs_from_env()
+            info = {"flash_dir": str(flash_dir), "sol_config": repr(sol_kwargs.get("sol_config")),
+                    "sol_kwargs": sorted(sol_kwargs)}
+            pipeline = MiniMaxH3FlashPipeline.create_pipeline(
+                mesh_device=mesh_device,
+                weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+                flash_path=flash_dir,
+                task="t2va",
+                dit_fsdp=False,
+                vae_output_type="yuv420",
+                warmup=False,
+                **sol_kwargs,
+            )
+        else:
+            from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3HyperFlowPipeline
+
+            cfg = MiniMaxH3SolConfig.from_env()
+            sol_kwargs = {"dynamic_length": False, "trace_denoise": False} if cfg else {}
+            info = {"sol_config": repr(cfg), "sol_kwargs": sorted(sol_kwargs)}
+            pipeline = MiniMaxH3HyperFlowPipeline.create_pipeline(
+                mesh_device=mesh_device,
+                weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+                task="t2va",
+                dit_fsdp=False,
+                vae_output_type="yuv420",
+                lora_path=os.environ["T2058_ADAPTER"],
+                video_shift=None,
+                audio_shift=None,
+                warmup=False,
+                sol_config=cfg,
+                **sol_kwargs,
+            )
+        return pipeline, info
+    from models.tt_dit.utils import cache
+
+    if os.environ.get("T2058_NO_LEAF", "1") == "1":
+        cache._publish_cache = _no_leaf
+    common = dict(mesh_device=mesh_device, vae_output_type="yuv420", warmup=False, dit_fsdp=False)
+    if MODEL == "flash":
+        from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
+
+        pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
+            **common,
+            weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+            task="t2va",
+            flash_path=os.environ["T2058_FLASH"],
+        )
+        info["ladder"] = _serve_ladder(pipeline)
+    else:
+        from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+
+        pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
+            **common,
+            weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+            task="t2va",
+            lora_path=os.environ["T2058_ADAPTER"],
+            lora_strength=1.0,
+        )
+    return pipeline, info
+
+
+def _render(pipeline, prompt, pics, frames, seed):
+    marks, steps, lines = {}, [], []
+
+    def on_event(ev):
+        now = time.time()
+        what = type(ev).__name__
+        if what == "DenoiseStep":
+            steps.append({"step": ev.step, "total": ev.total, "sigma": float(ev.sigma), "t": now})
+        elif hasattr(ev, "name"):
+            marks.setdefault(f"{ev.name}:{'start' if what == 'SectionStart' else 'end'}", []).append(now)
+
+    def sink(message):
+        text = message.record["message"]
+        if len(lines) < 12 and ("sol" in text.lower() or "sparse" in text.lower()):
+            lines.append(text[:220])
+
+    forgot = _forget(pipeline)
+    del _NOISE[:]
+    host = _host()
+    power = _Power()
+    power.start()
+    handle = logger.add(sink, level="INFO")
+    t0 = time.time()
+    try:
+        out = pipeline(
+            prompt,
+            on_event=on_event,
+            **pics,
+            num_frames=frames,
+            height=HEIGHT,
+            width=WIDTH,
+            num_inference_steps=FORWARDS + 1,
+            seed=seed,
+        )
+        video = out.video
+        video = video.result() if hasattr(video, "result") else video
+    finally:
+        t1 = time.time()
+        logger.remove(handle)
+        power._halt.set()
+    sections = {}
+    for key, starts in marks.items():
+        name, _, edge = key.rpartition(":")
+        if edge == "start":
+            ends = marks.get(f"{name}:end", [])
+            sections[name] = [round(e - s, 3) for s, e in zip(starts, ends)]
+    rel = [round(s["t"] - t0, 3) for s in steps]
+    gaps = [round(b - a, 3) for a, b in zip(rel, rel[1:])]
+    lo = (marks.get("denoising:start") or [None])[0]
+    hi = (marks.get("denoising:end") or [None])[-1]
+    return {
+        "out": out,
+        "video": np.ascontiguousarray(video),
+        "call_s": round(t1 - t0, 3),
+        "t0": t0,
+        "sections": sections,
+        "step_end_rel": rel,
+        "step_gaps": gaps,
+        "forward_s": round(statistics.median(gaps[1:] or gaps), 3) if gaps else None,
+        "steps_seen": len(steps),
+        "sigmas": [round(s["sigma"], 5) for s in steps],
+        "noise": list(_NOISE),
+        "host": host,
+        "forgot": forgot,
+        "power_denoise": power.summary(lo, hi),
+        "sol_lines": lines,
+    }
+
+
+def _write_mp4(video, path):
+    import av
+
+    container = av.open(str(path), mode="w", format="mp4")
+    stream = container.add_stream("libx264", rate=FPS)
+    stream.width, stream.height, stream.pix_fmt = WIDTH, HEIGHT, "yuv420p"
+    stream.options = {"preset": "ultrafast", "crf": "20"}
+    stream.thread_type = "AUTO"
+    for plane in video:
+        for packet in stream.encode(av.VideoFrame.from_ndarray(plane, format="yuv420p")):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+
+
+def _stills(video, name):
+    import av
+
+    paths = []
+    for idx in sorted(set(i for i in STILLS if i < len(video)) | {len(video) - 1}):
+        path = KEEP / f"{name}-f{idx:03d}.png"
+        av.VideoFrame.from_ndarray(video[idx], format="yuv420p").to_image().save(path)
+        paths.append(str(path))
+    return paths
+
+
+def _clip(pipeline, token, cases, pictures, state):
+    case_id, frames, kind, seed = _parse(token)
+    name = f"{LABEL}-{token}"
+    if (ROOT / f"{name}.json").exists():
+        _say(f"clip {name}: on disk, skipped")
+        return
+    prompt = cases[case_id]["video_prompt"]
+    pics = {} if kind == "t" else {"image": pictures["image"]}
+    if kind == "e":
+        pics["last_image"] = pictures["last_image"]
+    shape = (frames, kind)
+    cold = shape not in state["warm"]
+    need = (120.0 if cold else state.get("last_s", 30.0) * (2 if cold else 1)) + 15.0
+    if _left() < need:
+        raise OutOfTime(f"{_left():.0f} s left, {name} needs {need:.0f} s")
+    if cold and seed != 41:
+        # a resumed job: the warm-up clip of this length and kind is on disk, so render it again, unsaved
+        r = _render(pipeline, prompt, pics, frames, 41)
+        state["decodes"] += 1
+        _say(f"warm-up {LABEL} n{frames} {kind}: call {r['call_s']} s (no row), {_left():.0f} s left")
+        del r
+        if _left() < state.get("last_s", 30.0) + 15.0:
+            state["warm"].add(shape)
+            raise OutOfTime(f"{_left():.0f} s left after the warm-up of {name}")
+    r = _render(pipeline, prompt, pics, frames, seed)
+    t1 = time.time()
+    video, out = r.pop("video"), r.pop("out")
+    assert video.dtype == np.uint8 and video.shape == (frames, HEIGHT * 3 // 2, WIDTH), (video.dtype, video.shape)
+    (ROOT / "frames").mkdir(exist_ok=True)
+    raw = ROOT / "frames" / f"{name}.yuv"
+    video.tofile(str(raw) + ".tmp")
+    os.replace(str(raw) + ".tmp", raw)
+    audio = {}
+    try:
+        wave = out.audio[0].detach().float().cpu().numpy()
+        np.save(ROOT / f"{name}.audio.npy", wave)
+        audio = {"audio_shape": list(wave.shape), "sampling_rate": int(out.sampling_rate)}
+    except Exception as e:  # the sound is kept where the output has it in this form
+        audio = {"audio_error": f"{type(e).__name__}: {e}"[:200]}
+    t2 = time.time()
+    _write_mp4(video, KEEP / f"{name}.mp4.tmp")
+    os.replace(KEEP / f"{name}.mp4.tmp", KEEP / f"{name}.mp4")
+    t3 = time.time()
+    stills = _stills(video, name)
+    seq = getattr(pipeline, "last_seq_len", None)
+    timed = not cold and seed != 41
+    row = {
+        "name": name,
+        "label": LABEL,
+        "stack": STACK,
+        "baseline_role": "proxy for Console (identity unverified)" if STACK == "his" else "ours",
+        "model": MODEL,
+        "job": JOB,
+        "token": token,
+        "case": case_id,
+        "frames": frames,
+        "kind": {"t": "text", "i": "start picture", "e": "first+last"}[kind],
+        "seed": seed,
+        "forwards": FORWARDS,
+        "timed": timed,
+        "decodes_before": state["decodes"],
+        **r,
+        "export_s": round(t3 - t2, 3),
+        "raw_write_s": round(t2 - t1, 3),
+        "padded": getattr(seq, "padded", None),
+        "logical": getattr(seq, "logical", None),
+        "cache_misses": dict(getattr(pipeline, "last_program_cache_misses", {}) or {}),
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:12],
+        "frames_sha256": hashlib.sha256(video.tobytes()).hexdigest(),
+        "luma_raw": [round(float(v), 4) for v in video[:, :HEIGHT, :].mean(axis=(1, 2))],
+        "clip": str(KEEP / f"{name}.mp4"),
+        "stills": stills,
+        "sha": os.environ.get("T2058_SHA", ""),
+        "leaf_note": os.environ.get("T2058_LEAF_NOTE", ""),
+        **audio,
+    }
+    (ROOT / f"{name}.json").write_text(json.dumps(row) + "\n")
+    short = {k: v for k, v in row.items() if k not in ("luma_raw", "stills", "step_end_rel", "sigmas")}
+    _append(ROOT / "results.jsonl", short)
+    state["warm"].add(shape)
+    state["decodes"] += 1
+    state["last_s"] = time.time() - r["t0"]
+    print("T2058 ROW " + json.dumps({k: short[k] for k in (
+        "name", "stack", "model", "kind", "frames", "seed", "timed", "call_s", "forward_s", "steps_seen", "sections",
+        "export_s", "padded", "noise", "host", "power_denoise", "job")}), flush=True)
+    _say(f"clip {name}: call {row['call_s']} s, timed {timed}, {_left():.0f} s left")
+
+
+def _run(mesh_device):
+    cases = json.loads(Path(os.environ["T2058_CASES"]).read_text())
+    pictures = {}
+    if any(_parse(t)[2] != "t" for t in PLAN):
+        for key, env in (("image", "T2058_FRAME"), ("last_image", "T2058_END")):
+            pictures[key] = Image.open(os.environ[env]).convert("RGB")
+            assert pictures[key].size == (WIDTH, HEIGHT), pictures[key].size
+    todo = [t for t in PLAN if not (ROOT / f"{LABEL}-{t}.json").exists()]
+    _say(f"{LABEL} ({STACK} {MODEL}): plan {len(PLAN)} clips, {len(todo)} to do, {_left():.0f} s left")
+    if not todo:
+        (ROOT / "done").write_text("all on disk\n")
+        return
+    t0 = time.time()
+    pipeline, info = _build(mesh_device)
+    load_s = round(time.time() - t0, 1)
+    _append(
+        ROOT / "setup.jsonl",
+        {"job": JOB, "label": LABEL, "stack": STACK, "model": MODEL, "load_s": load_s, **info,
+         "switches": _switches(), "mesh": str(mesh_device.shape), "sha": os.environ.get("T2058_SHA", ""),
+         "host": _host(), "watts_idle": _watts()[:4]},
+    )
+    _say(f"load {load_s} s, {info}, {_left():.0f} s left")
+    state = {"warm": set(), "decodes": 0}
+    for token in todo:
+        _clip(pipeline, token, cases, pictures, state)
+    (ROOT / "done").write_text(f"{JOB}\n")
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
+def test_t2058(mesh_device, reset_seeds):
+    for _s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_s, _term)
+    faulthandler.register(signal.SIGUSR1, file=sys.__stderr__, all_threads=True)
+    threading.Thread(target=_watch_stop_file, daemon=True).start()
+    ROOT.mkdir(parents=True, exist_ok=True)
+    KEEP.mkdir(parents=True, exist_ok=True)
+    (ROOT / "stopped").unlink(missing_ok=True)
+    (ROOT / "done").unlink(missing_ok=True)
+    try:
+        _run(mesh_device)
+    except (OutOfTime, KeyboardInterrupt) as e:
+        _STOP["armed"] = False
+        (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
+        _say(f"stop: {type(e).__name__}: {e}")
+    finally:
+        _STOP["armed"] = False
+
+
+# READY2058

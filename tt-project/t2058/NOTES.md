@@ -77,3 +77,42 @@ tracker: st1-n243-t-s41 (warm), st1-n243-t-s42..44, ex4-n243-e-s41 (warm), ex4-n
 ### Next
 write drive2058.py (still an unedited t1791 copy at 02:00), job2058.sh, chain2058.sh, env2058.yaml, blx04-submit.sh;
 device-lint; `ttp detach chain2058 --idle-ok "waits on the blx04 broker"`; hand off waiting on the chain.
+
+## State at 02:25 PST 12-17 (run 8352): chain launched
+
+Kit (this folder; copied by the chain to `/home/smarton/fasth3/data/t2058/job/`):
+- `drive2058.py`: one driver for both trees (`T2058_STACK=his|ours`, `T2058_MODEL=flash|hf`, plan tokens
+  `<case>-n<frames>-<t|i|e>-s<seed>`: t text, i start picture, e first + last). Passes the step count itself
+  (forwards + 1), clears kept encodes before every clip, hashes every start-noise tensor, reads AICLK, 1-minute load
+  and chip watts (32 hwmon `blackhole`, `power1_input`), writes row json, `results.jsonl`, `setup.jsonl`, mp4 and
+  stills at frames 0, 8, 24, 120, last into `/home/smarton/fasth3/private/t2058/<arm>/`.
+  A (frames, kind) not yet rendered in the process is cold: a seed-41 clip runs first and is not timed.
+- `job2058.sh <arm> <phase> <budget>`: one broker job (exit 0 complete, 7 send again, 6 failed).
+  Arms: hfs his Flash Sol (5712's env: tau 1.25, length tensor), hfd his Flash dense, hhs his HyperFlow Sol,
+  hhd his HyperFlow dense, ofd ours Flash as served (dense), ofc ours Flash with Console-proxy Sol settings
+  (tau 1.25, no dense steps, no dense blocks), ohd ours HyperFlow as served (dense), ohc ours HyperFlow with the
+  proxy's settings, ohk ours HyperFlow with the card's set-up (2 dense steps, blocks 0, 1 dense, tau 1.0).
+  Phases: p4 = 4 s (107 frames): cafe / library / doorstep text seeds 42-44 + hedgehog ex4 start picture seed 44;
+  p10 = 10 s (243 frames): text st1 seeds 42-44 + ex4 first + last seeds 42-44.
+- `chain2058.sh`: all p4 jobs, then all p10 jobs, each through `chain_job` and `blx04-submit.sh`; state
+  `/home/smarton/fasth3/data/t2058/chain.state`, log `chain.log`, per job line `chain-steps.log`, end `chain.done`.
+- `check2058.py`: import check of both trees with no device (passed 02:19 PST).
+- Trees (unedited archives): `/home/smarton/fasth3/data/t2058/tree-a1a797985f28` (his: main with 69002, 69403,
+  69404; build `/home/smarton/fasth3/data/builds/1494da6f215e`), `tree-0f426385c2fe` (ours, ltx-rt tip; build
+  `.../builds/91b739f8f40b`). Caches: `dit_his` (hardlinks of t1642's cache-a, no HyperFlow leaf: built cold, or
+  our leaf borrowed at try 3 and labelled), `dit_ours` (hardlinks of t2028's).
+- Both stacks cannot share one 600 s job (two trees = two processes, two loads): arms run as adjacent jobs on
+  blx04, each with AICLK, load and watts recorded.
+
+Launched 02:22 PST: `ttp detach chain2058` (pid 1771499), first broker job 357 (hfs p4).
+Wake check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/8352/chain2058.rc`.
+
+Not done yet:
+- Read `/home/smarton/sulphur/ltx-server/tt-project/state/runs/36420/console_identity.json` (serving side's
+  identity, the request body for the matched cases); Console's own seconds are quoted as Console's, never mixed in.
+- Settings table (his tree / 5712 / card / ours) from `setup.jsonl` of each arm + the records above.
+- Rows: `python fasth3_ab.py table /home/smarton/fasth3/data/t2058/out/<arm>/results.jsonl`; pair his against ours
+  per case and seed (same noise hash), reconcile forwards x s/forward + stages against the whole clip.
+- Cells mode-fl2va, mode-ref2va, mode-fl-voice: not in the chain (5712 serves Flash FL2VA and Ref2VA only).
+- Scoring only through `harness/bin/fasth3-score`; criteria and verdict are ltx-rt-mac's.
+- Every his-stack row: 'proxy; Console's deployed identity unverified'.
