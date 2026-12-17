@@ -14,8 +14,8 @@
 #include "api/buffer_types.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
-#include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "cpp/ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 #include "reshard_writer.hpp"
@@ -23,69 +23,51 @@
 #include <optional>
 #include <utility>
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 void kernel_main() {
-    constexpr bool is_all_to_all_worker = get_compile_time_arg_val(0) == 1;
-    constexpr uint32_t cb_in_2 = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_in_4 = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_to_allgather_writer = get_compile_time_arg_val(3);
-    // Todo add these CBs
-    constexpr uint32_t reserved_packet_header_cb_id = get_compile_time_arg_val(4);
-    constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(5);
-    constexpr uint32_t tensor0_page_size = get_compile_time_arg_val(6);
-    constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(7);
-    constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(8);
-    constexpr uint32_t num_links = get_compile_time_arg_val(9);
+    constexpr bool is_all_to_all_worker = get_arg(args::is_all_to_all_worker) == 1;
+    constexpr uint32_t cb_in_2 = dfb::scaler;
+    constexpr uint32_t cb_in_4 = dfb::scaler_global;
+    constexpr uint32_t tensor0_page_size = get_arg(args::tensor0_page_size);
+    constexpr uint32_t num_targets_forward_direction = get_arg(args::num_targets_forward_direction);
+    constexpr uint32_t num_targets_backward_direction = get_arg(args::num_targets_backward_direction);
+    constexpr uint32_t num_links = get_arg(args::num_links);
 
-    constexpr bool fuse_gamma = get_compile_time_arg_val(10) == 1;
-    constexpr uint32_t block_w = get_compile_time_arg_val(11);
+    constexpr uint32_t block_w = get_arg(args::block_w);
 
     // Circular Buffer CTs
-    constexpr uint32_t cb_out_resharded = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(13);
-    constexpr uint32_t eps_cb_id = get_compile_time_arg_val(14);
-    constexpr uint32_t post_cb_in_4 = get_compile_time_arg_val(15);
-    constexpr uint32_t cb_gamma = get_compile_time_arg_val(16);
+    constexpr uint32_t post_cb_in_4 = dfb::post_scaler_global;
 
     // Data type CTs
-    constexpr bool FLOAT32_DTYPE_GAMMA = get_compile_time_arg_val(18) == 1;
+    constexpr bool FLOAT32_DTYPE_GAMMA = get_arg(args::float32_dtype_gamma) == 1;
 
     // Reshard writer
-    constexpr uint32_t worker_core_stride_w_bytes = get_compile_time_arg_val(19);
-    constexpr uint32_t storage_core_stride_w_bytes = get_compile_time_arg_val(20);
-    constexpr uint32_t stats_set_semaphore_id = get_compile_time_arg_val(21);
-    constexpr uint32_t signaling_cb = get_compile_time_arg_val(22);
-    constexpr uint32_t num_blocks = get_compile_time_arg_val(23);
+    constexpr uint32_t worker_core_stride_w_bytes = get_arg(args::worker_core_stride_w_bytes);
+    constexpr uint32_t storage_core_stride_w_bytes = get_arg(args::storage_core_stride_w_bytes);
     // num_mcast_dests = num_x * num_y, the cell count of the multicast bounding
     // box. For non-rectangular shard grids this differs from num_blocks (the
     // worker count). The NoC ack counter must be credited against the
     // rectangle size or noc_async_write_barrier() will wait forever.
-    constexpr uint32_t num_mcast_dests = get_compile_time_arg_val(24);
-    constexpr auto gamma_args = TensorAccessorArgs<25>();
-    constexpr auto stats_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+    constexpr uint32_t num_mcast_dests = get_arg(args::num_mcast_dests);
 
     Noc noc_obj;
-    DataflowBuffer cb_packet_header(reserved_packet_header_cb_id);
-    DataflowBuffer cb_to_allgather_writer_obj(cb_to_allgather_writer);
-    DataflowBuffer cb_signaling(signaling_cb);
-    DataflowBuffer cb_gamma_obj(cb_gamma);
-    DataflowBuffer cb_eps_obj(eps_cb_id);
-    DataflowBuffer cb_in_2_obj(cb_in_2);
+    DataflowBuffer cb_to_allgather_writer_obj(dfb::to_allgather);
+    DataflowBuffer cb_signaling(dfb::signaling);
+    DataflowBuffer cb_gamma_obj(dfb::gamma);
+    DataflowBuffer cb_eps_obj(dfb::eps);
+    DataflowBuffer cb_in_2_obj(dfb::scaler);
 #ifndef SKIP_WRITE_BACK
-    DataflowBuffer cb_out_obj(cb_out);
-    DataflowBuffer cb_out_resharded_obj(cb_out_resharded);
+    DataflowBuffer cb_out_obj(dfb::out);
 #endif
     std::optional<DataflowBufferAnyPattern> cb_in_4_obj;
     std::optional<DataflowBufferAnyPattern> post_cb_in_4_obj;
 
-    Semaphore<> stats_set_sem(stats_set_semaphore_id);
+    Semaphore<> stats_set_sem(sem::stats_filled);
 
-    size_t arg_idx = 0;
-    const uint32_t base_post_rt =
-        get_arg_val<uint32_t>(arg_idx++);  // RT 0 holds how many pre RTs there are (which can vary core by core)
-    const uint32_t mcast_dest_noc_start_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_start_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_end_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_end_y = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t mcast_dest_noc_start_x = get_arg(args::mcast_dest_noc_start_x);
+    const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
+    const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
+    const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_in_2,
         ckernel::PoolType::AVG,
@@ -95,59 +77,44 @@ void kernel_main() {
     if constexpr (is_all_to_all_worker) {
         cb_in_4_obj.emplace(cb_in_4);
         post_cb_in_4_obj.emplace(post_cb_in_4);
-        const uint32_t scalar_c_bits = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t scalar_c_bits = get_arg(args::scalar_c);
         float scalar_c_f = __builtin_bit_cast(float, scalar_c_bits);
         dataflow_kernel_lib::prepare_reduce_scaler<cb_in_4, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
             *cb_in_4_obj, scalar_c_f);
-        const uint32_t post_scalar_c_bits = get_arg_val<uint32_t>(base_post_rt + 0);
+        const uint32_t post_scalar_c_bits = get_arg(args::post_scalar_c);
         float post_scalar_c_f = __builtin_bit_cast(float, post_scalar_c_bits);
         dataflow_kernel_lib::
             prepare_reduce_scaler<post_cb_in_4, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
                 *post_cb_in_4_obj, post_scalar_c_f);
-    } else {
-        arg_idx++;
     }
-    const uint32_t gamma_addr = get_arg_val<uint32_t>(base_post_rt + 2);
-    const uint32_t gamma_tile_start_id = get_arg_val<uint32_t>(base_post_rt + 3);
+    const uint32_t gamma_tile_start_id = get_arg(args::gamma_tile_start_id);
 
     // Reshard writer
 #ifndef SKIP_WRITE_BACK
-    const uint32_t num_segments_to_write_back = get_arg_val<uint32_t>(base_post_rt + 4);
-    const uint32_t storage_core_start_offset = get_arg_val<uint32_t>(base_post_rt + 5);
-    tt_l1_ptr uint32_t* segment_args = (tt_l1_ptr uint32_t*)(get_arg_addr(base_post_rt + 6));
+    const uint32_t num_segments_to_write_back = get_arg(args::num_segments_to_write_back);
+    const uint32_t storage_core_start_offset = get_arg(args::storage_core_start_offset);
 #endif
 
-    const uint32_t eps = get_arg_val<uint32_t>(base_post_rt + 1);
+    const uint32_t eps = get_arg(args::eps);
     generate_bcast_col_scalar(cb_eps_obj, eps);
-    const uint32_t iteration_number = get_arg_val<uint32_t>(arg_idx++);
-    GlobalSemaphore out_ready_sem(get_arg_val<uint32_t>(arg_idx++));
-    uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stats_address = get_arg_val<uint32_t>(arg_idx++);
-    // Start the all gather part
-    if (iteration_number == 0) {
-        // Do this only on one of the cores
-        const uint32_t stats_shard_id = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t stats_shard_offset_bytes = get_arg_val<uint32_t>(arg_idx++) * tensor0_page_size;
-        const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-        const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-        auto fabric_connection =
-            FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
-                arg_idx);
+    // Start the all gather part: only on the sender core
+#ifdef ALL_GATHER_CORE
+    {
+        GlobalSemaphore out_ready_sem(global_sem::out_ready);
+        const uint32_t out_ready_sem_wait_value = get_arg(args::out_ready_sem_wait_value);
+        const uint32_t stats_shard_id = get_arg(args::stats_shard_id);
+        const uint32_t stats_shard_offset_bytes = get_arg(args::stats_shard_tile_offset) * tensor0_page_size;
+        const uint8_t out_ready_sem_noc0_x = get_arg(args::out_ready_sem_noc0_x);
+        const uint8_t out_ready_sem_noc0_y = get_arg(args::out_ready_sem_noc0_y);
+        auto fabric_connection = FabricConnectionManager::build_from_optional_bindings<
+            FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
+            fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
 
-        // packet header cb
-        cb_packet_header.reserve_back(1);
-        auto packet_header_buffer_addr_forward = cb_packet_header.get_write_ptr();
-        cb_packet_header.push_back(1);
-        cb_packet_header.reserve_back(1);
-        auto packet_header_buffer_addr_backward = cb_packet_header.get_write_ptr();
-        cb_packet_header.push_back(1);
-        volatile PACKET_HEADER_TYPE* pkt_hdr_forward =
-            reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_forward);
-        volatile PACKET_HEADER_TYPE* pkt_hdr_backward =
-            reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_backward);
+        volatile PACKET_HEADER_TYPE* pkt_hdr_forward = PacketHeaderPool::allocate_header();
+        volatile PACKET_HEADER_TYPE* pkt_hdr_backward = PacketHeaderPool::allocate_header();
         fabric_connection.open_finish();
         // 1. mcast via fabric to remote tensor addresses: data and the semaphore increment in one packet
-        const auto stats = TensorAccessor(stats_args, stats_address);
+        const auto stats = TensorAccessor(tensor::stats);
         const ShardView stats_shards(stats);
         // Fabric packets carry NOC0 addresses.
         const Noc fabric_noc(0);
@@ -221,17 +188,18 @@ void kernel_main() {
             num_mcast_dests);
         noc_obj.async_write_barrier();
         fabric_connection.close_finish();  // Includes a noc async write barrier
-    } else {
-        // Wait for the signal that the stats semaphore was written in the all gather core
-        stats_set_sem.wait(VALID);
     }
+#else
+    // Wait for the signal that the stats semaphore was written in the all gather core
+    stats_set_sem.wait(VALID);
+#endif
     // Tell the compute kernel it is ok to proceed
     cb_signaling.reserve_back(1);
     cb_signaling.push_back(1);
 
-    if constexpr (fuse_gamma) {
+    {
         const uint32_t gamma_tile_bytes = cb_gamma_obj.get_tile_size();
-        const auto gamma = TensorAccessor(gamma_args, gamma_addr);
+        const auto gamma = TensorAccessor(tensor::gamma);
 
         constexpr uint32_t bytes_in_faceline = FLOAT32_DTYPE_GAMMA ? 64 : 32;
         constexpr uint32_t bytes_in_two_facelines = bytes_in_faceline * 2;
@@ -262,7 +230,7 @@ void kernel_main() {
     }
 
 #ifndef SKIP_WRITE_BACK
-    write_minimal_resharded_data<cb_out, cb_out_resharded, worker_core_stride_w_bytes, storage_core_stride_w_bytes>(
-        noc_obj, cb_out_obj, cb_out_resharded_obj, num_segments_to_write_back, storage_core_start_offset, segment_args);
+    write_minimal_resharded_data<worker_core_stride_w_bytes, storage_core_stride_w_bytes>(
+        noc_obj, cb_out_obj, TensorAccessor(tensor::output), num_segments_to_write_back, storage_core_start_offset);
 #endif
 }
