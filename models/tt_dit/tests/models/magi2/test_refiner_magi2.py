@@ -435,3 +435,30 @@ def test_prepare_text_text_rows(mesh_device, latent, n_text):
                 f"bit-identical {torch.equal(got, expected)}")  # fmt: skip
     assert got.shape == expected.shape
     assert_quality(expected, got, pcc=0.99999, relative_rmse=0.005)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(("latent", "n_text"), [(LATENT, N_TEXT), pytest.param((63, 68, 120), 766, marks=FULL_SIZE)],
+                         ids=["test-size", "1088x1920"])  # fmt: skip
+def test_embed_text_blocks(mesh_device, latent, n_text):
+    """The refiner's embedding with prepare_text's blocks_only rows (added on the text blocks) vs its row-split rows:
+    the same values (only a zero's sign may differ, on padding rows)."""
+    layout = mesh_layout(mesh_device)
+    gen = torch.Generator().manual_seed(82)
+    model = tr.Magi2RefinerTransformer(layout, num_layers=0)
+    state = {}
+    for name, c in (("video_embedder", 48), ("audio_embedder", 64), ("text_embedder", 5120)):
+        state[f"pre_adapter.{name}.weight"] = torch.randn(tr.HIDDEN, c, generator=gen) / c**0.5
+        state[f"pre_adapter.{name}.bias"] = 0.1 * torch.randn(tr.HIDDEN, generator=gen)
+    model.load_torch_state_dict(state, strict=False)
+    seq = model.sequence(latent, n_text)
+    text = torch.randn(n_text, 5120, generator=gen).bfloat16()
+    tokens = torch.randn(seq.n_video, 48, generator=gen)
+    axes = tr.rs_axes(layout)
+    full = tensor.to_torch(model.embed(seq, model.prepare_text(seq, text), tokens), mesh_axes=axes).float()
+    blocks = model.prepare_text(seq, text, blocks_only=True)
+    got = tensor.to_torch(model.embed(seq, blocks, tokens), mesh_axes=axes).float()
+    logger.info(f"REFINER TEXT BLOCKS embedding: blocks rows {blocks.shape[-2]}, equal {torch.equal(full, got)}, "
+                f"max |diff| {(full - got).abs().max():.3g}")  # fmt: skip
+    assert torch.equal(full, got)

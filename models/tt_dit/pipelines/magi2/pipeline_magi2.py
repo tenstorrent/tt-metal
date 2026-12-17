@@ -487,7 +487,7 @@ class Magi2Pipeline:
             if rc.equal_layouts and seqs[0].rows.rows_per_shard != seqs[1].rows.rows_per_shard:
                 seqs[1] = model.sequence(thw, null_text.shape[0], text_slots(text.shape[0]))
             t_seqs = time.time()
-            text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
+            text_rows = [model.prepare_text(s, t, blocks_only=True) for s, t in zip(seqs, (text, null_text))]
             ttnn.synchronize_device(self.mesh_device)  # the setup's device work in its own time, not the first step's
             t_end = time.time()
             self.timings["refiner_setup_s"] = t_end - t_setup

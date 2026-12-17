@@ -612,11 +612,13 @@ class Magi2RefinerTransformer(Module):
             self.rope_bands = bands.float().clone()
         self._mark_loaded()
 
-    def prepare_text(self, seq: RefinerSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
+    def prepare_text(self, seq: RefinerSequence, text_feat: torch.Tensor, *, blocks_only: bool = False) -> ttnn.Tensor:
         """Text rows of the PreAdapter output (row-split fp32 [.., 4096], zero on other rows), once per prompt. Only
         the rows of the text blocks' local offsets go to the device and through the embedder (on the shard holding the
         text those are the text rows; elsewhere masked to zero), then into a zero tensor: not the whole sequence's
-        [rows, 5120] input (about 10 GB at full size)."""
+        [rows, 5120] input (about 10 GB at full size). `blocks_only`: the text blocks' rows only ([1, 1, blocks *
+        BLOCK, 4096] per device, at the local blocks `seq.rows.tail_local`), not the row-split zero tensor (velocity
+        adds them to those rows)."""
         lay, rows = self.layout, seq.rows
         sp, tp, c = lay.sp, lay.tp, self.pre_adapter.channels[2]
         rq = rows.padded_len // (sp * tp)  # a device's rows: part t of shard s
@@ -636,6 +638,8 @@ class Magi2RefinerTransformer(Module):
         y = ttnn.multiply(yt, mt)
         for t_ in (yt, mt):
             ttnn.deallocate(t_)
+        if blocks_only:
+            return y
         out = ttnn.moreh_full([1, 1, rq, y.shape[-1]], 0.0, lay.mesh_device, dtype=ttnn.float32)
         patch_row_blocks(out, y, [b * BLOCK // TILE for b in rows.tail_local], BLOCK // TILE)
         ttnn.deallocate(y)
@@ -648,13 +652,34 @@ class Magi2RefinerTransformer(Module):
         ttnn.deallocate(out)
         return v
 
+    def embed(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> ttnn.Tensor:
+        """The PreAdapter: video tokens through the video embedder, plus the text rows (prepare_text's row-split rows,
+        or its blocks_only rows added on the text blocks), rounded to bf16: row-split [1, 1, rows / 32, 4096]."""
+        v = self.pre_adapter.video_embedder(seq.upload_video(video_tokens, self.pre_adapter.channels[0]),
+                                            dtype=ttnn.float32)  # fmt: skip
+        vm = ttnn.multiply(v, seq.masks[0])
+        ttnn.deallocate(v)
+        rq = vm.padded_shape[-2]
+        if text_rows.padded_shape[-2] == rq:  # prepare_text's row-split rows
+            h = to_bf16(ttnn.add(vm, text_rows))  # x.to(params_dtype) after the adapter
+        else:  # the text blocks' rows only (prepare_text blocks_only): added on those rows, the rest + 0 as is
+            starts = [b * BLOCK for b in seq.rows.tail_local]
+            parts = [ttnn.slice(vm, [0, 0, a, 0], [1, 1, a + BLOCK, vm.shape[-1]]) for a in starts]
+            tv = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+            hb = to_bf16(ttnn.add(tv, text_rows))
+            for t_ in {id(t_): t_ for t_ in (*parts, tv)}.values():
+                ttnn.deallocate(t_)
+            h = to_bf16(vm)
+            patch_row_blocks(h, hb, [a // TILE for a in starts], BLOCK // TILE)
+            ttnn.deallocate(hb)
+        ttnn.deallocate(vm)
+        return h
+
     def velocity(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> ttnn.Tensor:
         """`forward` without the download: the velocity's row-split device rows (`seq.download_video` reads them), so
         the device can run the next forward while the host waits for this one's."""
-        v = self.pre_adapter.video_embedder(seq.upload_video(video_tokens, self.pre_adapter.channels[0]),
-                                            dtype=ttnn.float32)  # fmt: skip
         lay = self.layout
-        h = to_bf16(ttnn.add(ttnn.multiply(v, seq.masks[0]), text_rows))  # x.to(params_dtype) after the adapter
+        h = self.embed(seq, text_rows, video_tokens)
         rows = lay.rows_full(h)
         h = ttnn.mesh_partition(rows, 3, cluster_axis=lay.tp_axis)
         ttnn.deallocate(rows)
