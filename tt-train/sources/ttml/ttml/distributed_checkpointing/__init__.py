@@ -36,8 +36,17 @@ Topology labels are trusted. The one fact a label cannot carry, the segment orde
 declared by the layer that fuses it, each segment by name (``ColumnParallelLinear(fused_segments=(("q", 4096), ...))``);
 the checkpoint records the names, and a load into a weight declaring other segments or another order is refused. A
 padded vocab weight declares its logical row count; see ``_layouts``.
+
+Exporters read parameters in canonical layout, the arrays a single-device, TP=1 model holds, from a live model
+(``canonical_parameters``) or from a checkpoint on the host with no device (``iter_canonical``); importers write such
+arrays into a live model of any parallelism (``assign_canonical``). A LoRA run saves and loads only the parameters it
+trains, and their optimizer state, with ``trainable_only``:
+
+    dcp.save(ckpt_dir, model=model, optimizer=optimizer, trainable_only=True)
+    for name, array in dcp.iter_canonical(ckpt_dir): ...
 """
 
+from ._canonical import assign_canonical, canonical_parameters, iter_canonical
 from ._errors import (
     CheckpointError,
     CheckpointFatalError,
@@ -76,9 +85,12 @@ __all__ = [
     "TopologyError",
     "UnexpectedKeyError",
     "VersionError",
+    "assign_canonical",
+    "canonical_parameters",
     "capture_rng",
     "find_latest",
     "is_complete",
+    "iter_canonical",
     "load",
     "read_header",
     "read_index",

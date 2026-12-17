@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
 
     const int pci_device_id = pci_device_ids.at(device_index);
     std::unique_ptr<tt::umd::TTDevice> tt_device = tt::umd::TTDevice::create(pci_device_id);
-    tt_device->init_tt_device();
+    tt_device->init_device();
 
     tt::tt_metal::DispatchTelemetry telemetry(*tt_device);
     while (true) {

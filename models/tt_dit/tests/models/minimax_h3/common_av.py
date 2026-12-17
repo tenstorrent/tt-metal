@@ -28,6 +28,7 @@ from loguru import logger
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.policy import get_num_frames
@@ -625,6 +626,17 @@ def _allgather_host_int(value: int) -> int:
     return int(gathered[0])
 
 
+def sol_kwargs_from_env() -> dict:
+    """`create_pipeline` kwargs for the Sol-Attn the environment asks for (`MINIMAX_H3_SOL_ATTN=1`), else none.
+
+    Sol-Attn runs on the eager bucketed denoise path only.
+    """
+    sol_config = MiniMaxH3SolConfig.from_env()
+    if sol_config is None:
+        return {}
+    return {"sol_config": sol_config, "dynamic_length": False, "trace_denoise": False}
+
+
 def _parse_aspect(text: str, default: tuple[int, int]) -> tuple[int, int]:
     text = text.strip()
     if not text:
@@ -1110,7 +1122,7 @@ def run_user_generations(
                     num_frames=num_frames,
                     height=height,
                     width=width,
-                    aspect_ratio=aspect_ratio,
+                    aspect_ratio=aspect_ratio if image is None and last is None else None,
                     num_inference_steps=num_steps,
                     seed=seed,
                     on_event=profiler_event_callback(profiler, 0),

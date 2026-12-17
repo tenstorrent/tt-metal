@@ -33,6 +33,7 @@
 #include "tt_fabric_test_code_profiler.hpp"
 #include "tt_fabric_telemetry_manager.hpp"
 #include "tt_fabric_test_constants.hpp"
+#include "tt_fabric_test_host_rdma.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -143,6 +144,13 @@ public:
 
     void launch_programs() { fixture_->run_programs(); }
 
+    // Host RDMA traffic (source: host_rdma). Both do nothing for a test without any.
+    // - start_host_traffic_services: call before launch_programs, with the programs compiled.
+    // - drive_host_traffic: call between launch_programs and wait_for_programs. The host issues the requests while
+    //   the kernels run, and returns once every request has completed.
+    void start_host_traffic_services();
+    void drive_host_traffic() { host_rdma_driver_.drive(); }
+
     void wait_for_programs() { fixture_->wait_for_programs(); }
 
     void set_show_workers(bool show_workers) { show_workers_ = show_workers; }
@@ -249,6 +257,10 @@ private:
     LatencyResultsManager::LatencyWorkerLocation get_latency_receiver_location();
 
     void add_traffic_config(const TestTrafficConfig& traffic_config);
+    void add_host_rdma_traffic_config(
+        const TestTrafficConfig& traffic_config,
+        const FabricNodeId& dst_node_id,
+        tt::tt_fabric::fabric_tests::TestTrafficReceiverConfig receiver_config);
 
     void initialize_memory_maps();
 
@@ -306,6 +318,14 @@ private:
     std::unique_ptr<EthCoreBufferReadback> eth_readback_;
     std::unique_ptr<CodeProfiler> code_profiler_;
     std::unique_ptr<TelemetryManager> telemetry_manager_;
+    tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
+    // A host RDMA flow whose stimulus core may still get more flows, which decides where the flow's ring lies.
+    struct PendingHostRdmaFlow {
+        tt::tt_fabric::fabric_tests::HostRdmaFlow flow;
+        CoreCoord src_logical_core;
+        uint32_t stimulus_flow_idx = 0;
+    };
+    std::vector<PendingHostRdmaFlow> pending_host_rdma_flows_;
 
     // Getter for lazy initialization of eth_readback_
     EthCoreBufferReadback& get_eth_readback() {

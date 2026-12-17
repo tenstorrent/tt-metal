@@ -43,11 +43,15 @@ void bind_reshape_view_operation(nb::module_& mod) {
             The reshape is a zero-cost view, with no data movement, when all of these hold:
                 * the last dimension does not change
                 * ``memory_config``, if given, matches the input in being sharded or interleaved and in DRAM or L1 placement
-                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape
+                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape and the input is not padded past the next multiple of 32 in either of its last two dimensions, as ``ttnn.tilize_with_val_padding`` can give
 
             A view keeps the input's memory configuration. If the shape does not change, a ``memory_config`` that
             differs from the input's is applied with a copy. ND sharded tensors are staged through DRAM instead of
             viewed, unless only the logical shape changes.
+
+            Given only `shape`, a host tensor in TILE layout that fails these conditions is re-tiled on the host, where
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` data is decoded to ``FLOAT32`` and re-quantized into the new blocks. The
+            dtype notes below are for device tensors.
 
             Args:
                 input_tensor (ttnn.Tensor): the input tensor.

@@ -38,10 +38,7 @@ namespace experimental {
 struct BlackholeTensorPrefetcherConfig {
     // GDDR Memory Controller Multi-Port Front End (MPFE) weighted round-robin service levels.
     // Higher relative values receive more arbitration service; valid weights are 0 through 7.
-    //
-    // The controller register names use slots P1/P2/P3, which correspond to the Blackhole
-    // DRAM tile names D0/D1/D2, respectively. These config fields name traffic roles rather
-    // than fixed D tiles because each DRAM bank's SoC descriptor assigns those roles:
+    // Each field weights one traffic role, and Metal applies it to that role's DRAM tile in every bank:
     //   - free_sender_mpfe_weight: the unreserved D tile selected for the first prefetch sender.
     //   - noc1_sender_mpfe_weight: the D tile named by worker_endpoint[1].
     //   - ordinary_mpfe_weight: the D tile named by worker_endpoint[0].
@@ -83,16 +80,26 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device);
 // device is what lets a traced request follow a mask the device rewrites between replays.
 //
 // `mask` must be a ROW_MAJOR, BFLOAT16 or UINT16 tensor of exactly G elements in one page (every dim
-// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1 on a
-// single core. It must be written before the prefetcher reaches the request and must not change until
-// the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
+// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1
+// (interleaved, or sharded onto a single core). It must be written before the prefetcher reaches the request and must
+// not change until the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
 // groups arrive and the delivery target deadlocks. Order the prefetcher after the write with
 // WaitForCqOnTensorPrefetcher when the host enqueues it, or with QueueTensorPrefetcherWaitForSignal
 // and a signaling op after the write when the write is device work captured into a trace. Neither
 // wait can be recorded into a CommandList, so a mask written by an op inside the same list is not
 // ordered on replay: write it, and fence it, before EnqueueCommandList.
+//
+// With mode IndexList, `mask` instead names the groups to stream: k UINT16 group ids, streamed in list
+// order (not sorted; duplicates stream the group again), 1 <= k <= 256 -- e.g. the expert ids ttnn.topk
+// returns, so the consumer's output slot i holds group ids[i]. It is a single row (every dim but the last
+// is 1), ROW_MAJOR, or TILE with k no wider than a tile face and a tile that does not transpose within its
+// faces. An id out of range streams group 0 rather than reading past the weight. Placement and ordering
+// are as above.
+enum class TensorPrefetcherGroupSelectorMode : uint8_t { NonzeroMask, IndexList };
+
 struct TensorPrefetcherGroupSelector {
     std::reference_wrapper<const MeshTensor> mask;
+    TensorPrefetcherGroupSelectorMode mode = TensorPrefetcherGroupSelectorMode::NonzeroMask;
 };
 
 // One prefetch work item: a weight tensor plus the number of K-blocks to split
@@ -179,8 +186,8 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
 //     request is captured into the trace instead of being sent, and is (re)sent on
 //     every replay of that trace (ReplayTrace / ttnn.execute_trace). Otherwise — a
 //     non-capturing queue, or null (the default) — the request is sent immediately,
-//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue()`
-//     to opt into capture on the calling thread's current queue. To record a request
+//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue(cq_id)`
+//     to opt into capture on that queue. To record a request
 //     into a CommandList, use AddTensorPrefetcherRequest.
 //
 // Further preconditions, all TT_FATAL with the offending values:
@@ -217,7 +224,8 @@ void QueueTensorPrefetcherRequest(
 // replay.
 //
 // Built lists can be replayed only while the prefetcher that was active here is still running. Keep the
-// tensors and pipes alive until it stops.
+// tensors alive until it stops, and the pipes alive until it stops or until CommandList::update_args() replaces
+// them through a PrefetcherPipe parameter.
 void AddTensorPrefetcherRequest(
     CommandListBuilder& builder,
     const std::vector<std::reference_wrapper<const PrefetcherPipe>>& prefetcher_pipes,

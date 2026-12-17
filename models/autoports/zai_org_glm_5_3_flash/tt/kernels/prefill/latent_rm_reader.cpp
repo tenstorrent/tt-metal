@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Stage 16 GLM53_PF_LAT_BOUND (tt/prefill_tp.py SparseCtx.local_latents_rm): the BQ attention's key store bounded to
-// the VISIBLE local blocks. Reader: the device word (this chip's visible local shard units, ChunkInputs.pool_units_u;
-// x BPU blocks per unit) clamps this core's static block range; the count goes to compute through CB_META; then every
-// visible block's TROWS tile rows (TPR tiles each) are read from the paged TILE cache through the slot's LOCAL table.
-// Blocks are STRIDED over the cores (core i: blocks i, i + NC, ...) so the visible prefix spreads over all of them.
-// Compile-time: TILE_BYTES, TABLE_BYTES, TABLE_ALIGNED, TPR, TROWS, TPP, BPU. Runtime: cache, table, bound, core i,
-// total local blocks NB, core count NC.
+// Stage 16 latents_rm_bounded (tt/prefill_tp.py): a paged bf16 TILE latent store -> a ROW_MAJOR key store, for the
+// blocks below a device word (units; x BPU blocks per unit). GLM53_PF_LAT_BOUND (SparseCtx.local_latents_rm): the BQ
+// attention's store, the VISIBLE local blocks of the cache through the slot's LOCAL table (word =
+// ChunkInputs.pool_units_u); GLM53_PF_LAT_FUSED (SparseCtx.latents_rm): the all-gathered window through lat_g2l (word =
+// the window's units). Reader: the word clamps this core's static block range; the count goes to compute through
+// CB_META; then every block's TROWS tile rows (TPR tiles each) are read from page table[lb].
+// Blocks are STRIDED over the cores (core i: blocks i, i + NC, ...) so the blocks below the word spread over all of
+// them. Compile-time: TILE_BYTES, TABLE_BYTES, TABLE_ALIGNED, TPR, TROWS, TPP, BPU. Runtime: source store, table,
+// bound, core i, total blocks NB (the table's), core count NC.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"

@@ -20,6 +20,7 @@ from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.tests.hf_reference_cache import hf_reference_cache_dir, hf_reference_key, hf_reference_logits
 from models.demos.gemma4.tt.async_decode import merge_async_ahead_decode_tokens
 from models.demos.gemma4.tt.attention import operations as ops
+from models.demos.gemma4.tt.attention.prefill import pair_prefill_k_chunk
 from models.demos.gemma4.tt.capacity import (
     BFP8_TILE_BYTES,
     core_split,
@@ -681,7 +682,7 @@ def test_second_request_gets_its_own_full_attention_row():
     assert model._sequential_row_cursor == 0
 
 
-def test_nested_activation_within_one_request_is_a_noop():
+def test_nested_activation_within_one_request_is_a_noop(monkeypatch):
     model = _Model_sequential_row_activation(_tables_sequential_row_activation())
     gen = _Generator_sequential_row_activation(model)
     gen._activate_sequential_per_layer_row(_slice_sequential_row_activation())
@@ -689,6 +690,75 @@ def test_nested_activation_within_one_request_is_a_noop():
     gen._activate_sequential_per_layer_row(_slice_sequential_row_activation())
     assert model._active_page_tables_per_layer[1].tolist() == [[101, 102, 0, 0]]
     assert model._sequential_row_cursor == 1
+    model._sequential_row_active = False
+    # GEMMA4_PREFILL_SPLIT: a request run as pieces re-enters the single-user call once per piece; all of its
+    # pieces see its own row and the cursor moves on by one
+    seen = []
+
+    def piece_call(tokens, page_table, *, kv_cache=None, num_cached_tokens=0, **kwargs):
+        gen._activate_sequential_per_layer_row(page_table)  # what the real call does first
+        seen.append(
+            (
+                int(tokens.shape[-1]),
+                num_cached_tokens,
+                kwargs["last_token_idx"],
+                model._active_page_tables_per_layer[1].tolist(),
+                model._sequential_row_active,
+            )
+        )
+        return None
+
+    gen.prefill_forward_single_user_text = piece_call
+    tokens = torch.ones(1, 4096, dtype=torch.long)
+    kwargs = dict(last_token_idx=100 + 3000 - 1, model_id=0, user_id=0)
+    gen._g4_prefill_in_pieces(
+        tokens, [(2048, 2048), (1024, 952)], _slice_sequential_row_activation(), object(), 100, kwargs
+    )
+    row = [[201, 202, 0, 0]]
+    assert seen == [(2048, 100, 2147, row, True), (1024, 2148, 3099, row, True)], seen
+    assert model._sequential_row_cursor == 2 and not model._sequential_row_active
+    # _g4_prefill_pieces plans pieces for an eager single-user text call over a paged KV cache only
+    gen.model_args = [SimpleNamespace(max_prefill_chunk_size=2048)]
+    gen._uses_bounded_sliding_kv = lambda model_id=-1: False
+    model.hidden_size_per_layer_input, model.mesh_config = 0, SimpleNamespace(lane_sharded=False)
+    monkeypatch.delenv("GEMMA4_CHUNKED_PREFILL_TRACE", raising=False)
+    monkeypatch.delenv("GEMMA4_PREFILL_SPLIT", raising=False)
+
+    def plan(page_table="slice", kv_cache="kv", **kw):
+        page_table = _slice_sequential_row_activation() if page_table == "slice" else page_table
+        kv_cache = object() if kv_cache == "kv" else kv_cache
+        return gen._g4_prefill_pieces(tokens, page_table, kv_cache, 100, dict(kwargs, **kw))
+
+    assert plan() == [(2048, 2048), (1024, 952)]
+    excluded = (
+        dict(kv_cache=None),
+        dict(page_table=None),
+        dict(last_token_idx=[3099]),
+        dict(batch_size=2),
+        dict(user_id=[0]),
+        dict(pixel_values=torch.zeros(1)),
+    )
+    for kw in excluded:
+        assert plan(**kw) is None, kw
+    for attr, value in (
+        ("hidden_size_per_layer_input", 256),
+        ("mesh_config", SimpleNamespace(lane_sharded=True)),
+        ("_g4_mm_prefill_embeds", (torch.zeros(1), 0)),
+    ):
+        saved = getattr(model, attr, None)
+        setattr(model, attr, value)
+        assert plan() is None, attr
+        setattr(model, attr, saved)
+    for gen_attr, value in (("_uses_bounded_sliding_kv", lambda model_id=-1: True), ("_g4_in_prefill_pieces", True)):
+        saved = getattr(gen, gen_attr, None)
+        setattr(gen, gen_attr, value)
+        assert plan() is None, gen_attr
+        setattr(gen, gen_attr, saved)
+    monkeypatch.setenv("GEMMA4_CHUNKED_PREFILL_TRACE", "1")
+    assert plan() is None
+    monkeypatch.delenv("GEMMA4_CHUNKED_PREFILL_TRACE")
+    monkeypatch.setenv("GEMMA4_PREFILL_SPLIT", "0")
+    assert plan() is None
 
 
 def test_more_requests_than_rows_raises(expect_error):
@@ -960,6 +1030,7 @@ KNOBS = (
     "GEMMA4_PREFILL_SDPA_PROGCFG",
     "GEMMA4_PREFILL_SDPA_NARROW",
     "GEMMA4_PREFILL_SDPA_GLOBAL_FIDELITY",
+    "GEMMA4_KV_PAIR_PREFILL_KCHUNK",
     "GEMMA4_TEST_GRID",
 )
 
@@ -1032,6 +1103,22 @@ def test_wide_on_the_galaxy_grid_and_the_12b_defaults(monkeypatch):
     assert _grid(pc) == (8, 8) and (pc.q_chunk_size, pc.k_chunk_size) == (256, 128)
     pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10))
     assert _grid(pc) == ((12, 10) if is_blackhole() else (8, 4)) and (pc.q_chunk_size, pc.k_chunk_size) == (128, 128)
+    # an explicit attention mask (prompts with images or video): k 64 leaves L1 room for the mask CBs, and the
+    # single-chunk prefill passes it
+    pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10), masked=True)
+    assert (pc.q_chunk_size, pc.k_chunk_size) == (128, 64)
+    from models.demos.gemma4.tt.attention import prefill as prefill_mod
+
+    seen = {}
+    monkeypatch.setattr(prefill_mod, "sdpa_device_grid", lambda t: (12, 10))
+    monkeypatch.setattr(
+        prefill_mod.ttnn.transformer,
+        "scaled_dot_product_attention",
+        lambda *a, program_config=None, **k: seen.setdefault("k_chunk", program_config.k_chunk_size),
+    )
+    q = SimpleNamespace(shape=(1, 4, 4096, 512))
+    prefill_mod._sdpa_single_chunk(q, q, q, SimpleNamespace(head_dim=512), 4096, None, None, mm_attn_mask=object())
+    assert seen["k_chunk"] == 64
     monkeypatch.setenv("GEMMA4_PREFILL_SDPA_WIDE", "0")  # the fixed (8,4) global config
     pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10))
     assert _grid(pc) == (8, 4) and (pc.q_chunk_size, pc.k_chunk_size) == (128, 128)
@@ -1055,6 +1142,17 @@ def test_wide_on_the_galaxy_grid_and_the_12b_defaults(monkeypatch):
     with pytest.raises(ValueError):  # allow-pytest.raises (pure)
         global_prefill_sdpa_fidelity()
     monkeypatch.delenv("GEMMA4_PREFILL_SDPA_GLOBAL_FIDELITY")
+    # GEMMA4_KV_PAIR_PREFILL_KCHUNK: the pair-sharded global layer's K chunk (128 tokens) where it is a page multiple
+    # dividing the keys and, on the causal call, its q chunk; else one page
+    assert [pair_prefill_k_chunk(t, 64) for t in (64, 128, 192, 32768, 4096)] == [64, 128, 64, 128, 128]
+    assert pair_prefill_k_chunk(4096, 64, q_chunk=128) == 128
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "64")
+    assert pair_prefill_k_chunk(32768, 64) == 64
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "96")  # not a page multiple: one page
+    assert pair_prefill_k_chunk(32768, 64) == 64
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "256")  # the prefix call takes it; 256 does not divide q 128
+    assert pair_prefill_k_chunk(32768, 64) == 256 and pair_prefill_k_chunk(4096, 64, q_chunk=128) == 64
+    monkeypatch.delenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK")
     monkeypatch.setenv("GEMMA4_PREFILL_SDPA_PROGCFG", "0")  # the op defaults everywhere
     assert ops.prefill_sdpa_program_config(256, 2048, sliding_window=None, num_heads=8, device_grid=(13, 10)) is None
 

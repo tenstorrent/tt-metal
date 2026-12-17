@@ -17,6 +17,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/noc_debugging_profiler.hpp"  // RECORD_DFB_REGION_CLEAR
+#include "internal/profiler/riscv_pmc.hpp"
 #include "internal/debug/stack_usage.h"
 #include "internal/tt-2xx/quasar/semaphore_cached_pool.h"
 #include <kernel_includes.hpp>
@@ -105,6 +106,9 @@ std::uint32_t _start() {
     // text, so every thread of a kernel derives the same slot and two co-resident kernels derive
     // different ones, keeping their sync_threads() rendezvous separate.
     my_barrier_id = thread_0_hartid;
+#if defined(NOC_API_V1)
+    noc_cmd_buf_trids_reset();
+#endif
 
     // Paint stack after all thread_local writes and CRT init are done.
     mark_stack_usage();
@@ -118,7 +122,9 @@ std::uint32_t _start() {
         sem_internal::init_dm_local_cached<static_cast<ProgrammableCoreType>(PROGRAMMABLE_CORE_TYPE)>(
             sem_internal::kCachedSemaphores);
         WAYPOINT("K");
+        RiscvPmcBegin();
         kernel_main();
+        RiscvPmcEnd();
         WAYPOINT("KD");
         sem_internal::finish_dm_local_cached(sem_internal::kCachedSemaphores);
         // Unregister all the DFB L1 extents this RISC declared in the DFB ctor. Done here rather than in the dtor so

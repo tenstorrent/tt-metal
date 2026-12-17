@@ -11,8 +11,12 @@
 #include "cpp/ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include <cstdint>
 #include <utility>
-#include "ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
-#include "ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 
@@ -23,20 +27,17 @@ using namespace tt::tt_fabric::linear::experimental;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-constexpr uint32_t page_size = get_compile_time_arg_val(1);
-constexpr uint32_t max_packet_size = get_compile_time_arg_val(3);
-constexpr uint32_t num_rows_per_packet = get_compile_time_arg_val(4);
-constexpr uint32_t num_packets_per_row = get_compile_time_arg_val(5);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(6);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(7);
-constexpr uint32_t is_sender = get_compile_time_arg_val(8);
-constexpr uint32_t start_distance_in_hops_forward = get_compile_time_arg_val(9);
-constexpr uint32_t range_hops_forward = get_compile_time_arg_val(10);
-constexpr uint32_t start_distance_in_hops_backward = get_compile_time_arg_val(11);
-constexpr uint32_t range_hops_backward = get_compile_time_arg_val(12);
-
-inline constexpr uint32_t sharded_args_start_idx = 13;
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t max_packet_size = get_arg(args::max_packet_size);
+constexpr uint32_t num_rows_per_packet = get_arg(args::num_rows_per_packet);
+constexpr uint32_t num_packets_per_row = get_arg(args::num_packets_per_row);
+constexpr uint32_t num_targets_forward_direction = get_arg(args::num_targets_forward_direction);
+constexpr uint32_t num_targets_backward_direction = get_arg(args::num_targets_backward_direction);
+constexpr uint32_t is_sender = get_arg(args::is_sender);
+constexpr uint32_t start_distance_in_hops_forward = get_arg(args::start_distance_in_hops_forward);
+constexpr uint32_t range_hops_forward = get_arg(args::range_hops_forward);
+constexpr uint32_t start_distance_in_hops_backward = get_arg(args::start_distance_in_hops_backward);
+constexpr uint32_t range_hops_backward = get_arg(args::range_hops_backward);
 
 /*
  * CCL Send will present various operating modes. Although there is only a single send kernel, it may (compile time)
@@ -47,49 +48,30 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
 
-    size_t arg_idx = 0;
     // Load the input tensor spec
-    address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
-    const address_t out_ready_sem_bank_addr = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t row_id_start = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t row_id_end = get_arg_val<uint32_t>(arg_idx++);
-    bool wait_output_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    bool reset_global_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_connections = get_arg_val<uint32_t>(arg_idx++);
-    size_t arg_for_fab = arg_idx;
+    const address_t out_ready_sem_bank_addr = GlobalSemaphore(global_sem::out_ready).address();
+    uint32_t row_id_start = get_arg(args::row_id_start);
+    uint32_t row_id_end = get_arg(args::row_id_end);
+    bool wait_output_semaphore = get_arg(args::wait_output_semaphore);
+    bool reset_global_semaphore = get_arg(args::reset_global_semaphore);
+    const uint8_t out_ready_sem_noc0_x = get_arg(args::out_ready_sem_noc0_x);
+    const uint8_t out_ready_sem_noc0_y = get_arg(args::out_ready_sem_noc0_y);
+    uint32_t out_ready_sem_wait_value = get_arg(args::out_ready_sem_wait_value);
+    size_t barrier_sem = GlobalSemaphore(global_sem::barrier).address();
+    const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
+    const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
+    const uint32_t num_connections = get_arg(args::num_connections);
 
     auto unicast_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     auto scatter_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     auto sem_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
-#ifdef SHARDED
-    typedef ShardedInfo<
-        get_compile_time_arg_val(sharded_args_start_idx),
-        get_compile_time_arg_val(sharded_args_start_idx + 1),
-        get_compile_time_arg_val(sharded_args_start_idx + 2),
-        get_compile_time_arg_val(sharded_args_start_idx + 3),
-        get_compile_time_arg_val(sharded_args_start_idx + 4),
-        get_compile_time_arg_val(sharded_args_start_idx + 5),
-        get_compile_time_arg_val(sharded_args_start_idx + 6)>
-        tensor_shard_info;
+    // Interleaved and sharded tensors both go through the TensorAccessor.
+    auto tensor0_addrgen = TensorAccessor(tensor::dst);
+    open_connections(fabric_connection, fabric::routes);
 
-    const auto [mapping_table, rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<tensor_shard_info> tensor0_addrgen = {
-        .bank_base_address = tensor_address0, .shard_array = mapping_table};
-    size_t fab_idx = arg_for_fab + rt_increment;
-    open_connections(fabric_connection, num_connections, fab_idx);
-#else
-    constexpr auto tensor0_args = TensorAccessorArgs<sharded_args_start_idx>();
-    auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
-    open_connections(fabric_connection, num_connections, arg_for_fab);
-#endif
+    Noc noc;
+    DataflowBuffer dfb0(dfb::in0);
     uint8_t starts[] = {
         static_cast<uint8_t>(start_distance_in_hops_forward), static_cast<uint8_t>(start_distance_in_hops_backward)};
     uint8_t ranges[] = {static_cast<uint8_t>(range_hops_forward), static_cast<uint8_t>(range_hops_backward)};
@@ -134,8 +116,8 @@ void kernel_main() {
     if (is_sender) {
         uint32_t row_id = row_id_start;
         while (row_id < row_id_end) {
-            size_t l1_read_addr = get_read_ptr(cb0_id);
-            cb_wait_front(cb0_id, num_rows_per_packet);
+            size_t l1_read_addr = dfb0.get_read_ptr();
+            dfb0.wait_front(num_rows_per_packet);
 
             if constexpr (num_rows_per_packet == 1) {
                 uint32_t offset = 0;
@@ -143,7 +125,12 @@ void kernel_main() {
                 for (uint32_t j = 0; j < num_packets_per_row && bytes_remaining > 0; j++) {
                     uint32_t packet_size = std::min(max_packet_size, bytes_remaining);
 
-                    noc_async_write(l1_read_addr + offset, tensor0_addrgen.get_noc_addr(row_id, offset), packet_size);
+                    noc.async_write(
+                        CoreLocalMem<uint8_t>(l1_read_addr + offset),
+                        tensor0_addrgen,
+                        packet_size,
+                        {},
+                        {.page_id = row_id, .offset_bytes = offset});
                     fabric_multicast_noc_unicast_write_with_state<
                         UnicastWriteUpdateMask::DstAddr | UnicastWriteUpdateMask::PayloadSize>(
                         fabric_connection,
@@ -152,7 +139,7 @@ void kernel_main() {
                         tt::tt_fabric::NocUnicastCommandHeader{
                             linear::addrgen_detail::get_noc_address(tensor0_addrgen, row_id, offset)},
                         packet_size);
-                    noc_async_writes_flushed();
+                    noc.async_writes_flushed();
                     offset += packet_size;
                     bytes_remaining -= packet_size;
                 }
@@ -160,7 +147,8 @@ void kernel_main() {
             } else {
                 uint32_t num_pages_for_current_packet = std::min<uint32_t>(row_id_end - row_id, num_rows_per_packet);
                 if (num_pages_for_current_packet == 1) {
-                    noc_async_write(l1_read_addr, tensor0_addrgen.get_noc_addr(row_id, 0), page_size);
+                    noc.async_write(
+                        CoreLocalMem<uint8_t>(l1_read_addr), tensor0_addrgen, page_size, {}, {.page_id = row_id});
                     fabric_multicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
                         fabric_connection,
                         unicast_route_id,
@@ -168,12 +156,18 @@ void kernel_main() {
                         tt::tt_fabric::NocUnicastCommandHeader{
                             linear::addrgen_detail::get_noc_address(tensor0_addrgen, row_id, 0)},
                         page_size);
-                    noc_async_writes_flushed();
+                    noc.async_writes_flushed();
                     l1_read_addr += page_size;
                     row_id++;
                 } else if (num_pages_for_current_packet == 2) {
-                    noc_async_write(l1_read_addr, tensor0_addrgen.get_noc_addr(row_id, 0), page_size);
-                    noc_async_write(l1_read_addr + page_size, tensor0_addrgen.get_noc_addr(row_id + 1, 0), page_size);
+                    noc.async_write(
+                        CoreLocalMem<uint8_t>(l1_read_addr), tensor0_addrgen, page_size, {}, {.page_id = row_id});
+                    noc.async_write(
+                        CoreLocalMem<uint8_t>(l1_read_addr + page_size),
+                        tensor0_addrgen,
+                        page_size,
+                        {},
+                        {.page_id = row_id + 1});
                     fabric_multicast_noc_scatter_write_with_state<UnicastScatterWriteUpdateMask::DstAddrs>(
                         fabric_connection,
                         scatter_route_id,
@@ -182,14 +176,14 @@ void kernel_main() {
                             {linear::addrgen_detail::get_noc_address(tensor0_addrgen, row_id, 0),
                              linear::addrgen_detail::get_noc_address(tensor0_addrgen, row_id + 1, 0)}),
                         page_size * 2);
-                    noc_async_writes_flushed();
+                    noc.async_writes_flushed();
                     l1_read_addr += page_size * 2;
                     row_id += 2;
                 } else {
                     ASSERT(false);
                 }
             }
-            cb_pop_front(cb0_id, num_rows_per_packet);
+            dfb0.pop_front(num_rows_per_packet);
         }
 
         // 2. mcast output ready semaphore
@@ -219,9 +213,9 @@ void kernel_main() {
 
         close_connections(fabric_connection);
 
-        noc_async_write_barrier();
+        noc.async_write_barrier();
         // Drain the local out_ready increment; the write barrier does not wait for atomics.
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
     } else {
         if (wait_output_semaphore) {
             volatile tt_l1_ptr uint32_t* sem_ptr =
@@ -235,6 +229,6 @@ void kernel_main() {
 
         close_connections(fabric_connection);
 
-        noc_async_write_barrier();
+        noc.async_write_barrier();
     }
 }

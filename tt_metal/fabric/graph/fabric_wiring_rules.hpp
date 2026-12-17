@@ -51,6 +51,13 @@ inline EdgeCapability stock_capability(EdgeCapability c, RoutingDirection direct
     return c;
 }
 
+// An inter-domain router on a Z port reuses the stock inter-mesh boundary router (stock_capability above). That router
+// needs VC1 for traffic arriving from another mesh, or intermesh_vc_disabled to carry it on VC0 (router_vc_shape). A
+// fabric with neither (one mesh per domain) can't build it.
+inline bool stock_z_boundary_router_fits(const IntermeshVCConfig& vc_config) {
+    return vc_config.requires_vc1 || vc_config.intermesh_vc_disabled;
+}
+
 // Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.
 std::unique_ptr<WiringRules> stock_wiring_rules(const std::vector<Port>& ports, const WiringOptions& options);
 
