@@ -818,6 +818,17 @@ bool owl1_enabled() {
     }
     return on;
 }
+// W32 (DESIGN §2.46): the read-ahead in1 sender at any pcm. Debug hook 2D_RAPCM=0: only at pcm <= 2 (the earlier
+// candidate set, A / B only). Read once per debug::set generation, per thread.
+bool rapcm_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_RAPCM", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 // W32 (DESIGN §2.46 BLK-2): debug hook 2D_SHN=1 adds subblocks taller than one row at pcn > 1 (grid_subs). Read once
 // per debug::set generation, per thread.
 bool shn_enabled() {
@@ -3741,8 +3752,9 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
     std::vector<bool> ras{false};
-    // the read-ahead in1 sender is a candidate only at pcm <= 2, pcn > 1, Mt >= 4, untransposed (DESIGN §2.4 CB depths)
-    if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
+    // the read-ahead in1 sender (strips) is a candidate at pcn > 1, Mt >= 4, untransposed (DESIGN §2.4 CB depths); W32
+    // (DESIGN §2.46): at any pcm (was pcm <= 2; debug hook 2D_RAPCM=0 restores that)
+    if ((pcm <= 2 || rapcm_enabled()) && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
         ras = {false, true};
     }
     for (const auto& [sh_, sw_, pad, rw] : all) {
