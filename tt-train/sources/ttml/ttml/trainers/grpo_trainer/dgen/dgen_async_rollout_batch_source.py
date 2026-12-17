@@ -51,6 +51,7 @@ from ..rollout_batch_source import (
     validate_rollout_batch,
 )
 from .dgen_rollout_batch_source import DGenSyncStats, _http_json
+from .frontend_client import generate_tokens, resolve_frontend_kind
 from .kvm_weight_bridge import KvmWeightSender
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         agent_orchestrator_url: Optional[str] = None,
         env_id: str = "calc",
         max_turns: int = 4,
+        frontend_kind: str = "sglang",
+        frontend_model: Optional[str] = None,
         rollout_fn: Optional[Callable[[List[List[int]], Dict[str, list]], RolloutBatch]] = None,
     ) -> None:
         if rollout_queue_capacity < 1:
@@ -102,6 +105,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
+        self._frontend_kind = resolve_frontend_kind(self.worker_url, frontend_kind)
+        self._frontend_model = frontend_model
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -163,39 +168,21 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             wver = int(resp.get("weight_version", self._pushed_version or 0))
             return output_ids, logprobs, wver, loss_mask
 
-        payload = {
-            "input_ids": [int(t) for t in prompt_ids],
-            "sampling_params": {
+        output_ids, logprobs, wver = generate_tokens(
+            self.worker_url,
+            prompt_ids,
+            {
                 "max_new_tokens": self._max_completion_length,
                 "temperature": self._temperature,
                 "top_k": self._top_k,
                 "top_p": self._top_p,
                 "n": 1,
             },
-            "return_logprob": True,
-            "stream": False,
-        }
-        resp = _http_json(
-            f"{self.worker_url}/generate",
-            payload,
-            method="POST",
+            frontend_kind=self._frontend_kind,
+            frontend_model=self._frontend_model,
             timeout_s=self._request_timeout_s,
         )
-        output_ids = [int(t) for t in resp.get("output_ids", [])]
-        meta = resp.get("meta_info") or {}
-        raw_lps = meta.get("output_token_logprobs")
-        if raw_lps is None:
-            raise RuntimeError(f"/generate response missing meta_info.output_token_logprobs: {resp}")
-        logprobs = []
-        for item in raw_lps:
-            if isinstance(item, (list, tuple)):
-                logprobs.append(float(item[0]))
-            else:
-                logprobs.append(float(item))
-        if len(logprobs) != len(output_ids):
-            raise RuntimeError(f"/generate returned {len(logprobs)} logprobs for {len(output_ids)} output_ids")
-        wver = int(meta.get("weight_version", self._pushed_version or 0))
-        return output_ids, logprobs, wver, None
+        return output_ids, logprobs, (int(self._pushed_version or 0) if wver is None else int(wver)), None
 
     def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
         if self._rollout_fn is not None:
@@ -305,7 +292,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self._raise_if_background_error()
         return time.perf_counter() - t0
 
-    def _query_landing_slot(self) -> int:
+    def _query_landing_info(self) -> Tuple[int, Optional[List[Dict[str, Any]]]]:
         try:
             resp = _http_json(
                 f"{self.control_url}/landing_slot",
@@ -314,7 +301,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
                 timeout_s=self._request_timeout_s,
             )
             if "landing_slot" in resp:
-                return int(resp["landing_slot"])
+                return int(resp["landing_slot"]), resp.get("targets")
         except Exception:  # noqa: BLE001
             pass
         resp = _http_json(
@@ -324,10 +311,12 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             timeout_s=self._request_timeout_s,
         )
         if "landing_slot" in resp:
-            return int(resp["landing_slot"])
-        return (int(resp.get("active_slot", 0)) + 1) % 2
+            return int(resp["landing_slot"]), resp.get("targets")
+        return (int(resp.get("active_slot", 0)) + 1) % 2, None
 
-    def _commit_and_swap(self, landing_slot: int, version: int) -> Tuple[float, float, float, float]:
+    def _commit_and_swap(
+        self, landing_slot: int, version: int, *, use_control_flush: bool = False
+    ) -> Tuple[float, float, float, float]:
         t0 = time.perf_counter()
         if self.agent_orchestrator_url is not None:
             _http_json(
@@ -359,8 +348,9 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         commit_s = time.perf_counter() - t0
 
         t0 = time.perf_counter()
+        flush_base = self.control_url if (use_control_flush or self._frontend_kind == "dynamo") else self.worker_url
         _http_json(
-            f"{self.worker_url}/flush_cache",
+            f"{flush_base}/flush_cache",
             {},
             method="POST",
             timeout_s=self._request_timeout_s,
@@ -397,7 +387,12 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         pause_s = time.perf_counter() - t0
 
         weights = weights_ref_hf_dict(model)
-        transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
+        pd_targets = pause_resp.get("targets")
+        if pd_targets:
+            target_pairs = [(t.get("kvm_id"), int(t["landing_slot"])) for t in pd_targets]
+            transfer_stats = self.weight_sender.send_weights_multi(weights, target_pairs)
+        else:
+            transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
 
         t0 = time.perf_counter()
         _http_json(
@@ -409,8 +404,9 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         commit_s = time.perf_counter() - t0
 
         t0 = time.perf_counter()
+        flush_base = self.control_url if (pd_targets or self._frontend_kind == "dynamo") else self.worker_url
         _http_json(
-            f"{self.worker_url}/flush_cache",
+            f"{flush_base}/flush_cache",
             {},
             method="POST",
             timeout_s=self._request_timeout_s,
@@ -477,12 +473,18 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         def _bg_publish() -> None:
             t_bg = time.perf_counter()
             try:
-                # 1. Discover inactive ping-pong slot WITHOUT pausing rollout generation.
-                landing_slot = self._query_landing_slot()
+                # 1. Discover inactive ping-pong slot(s) WITHOUT pausing rollout generation.
+                landing_slot, pd_targets = self._query_landing_info()
                 # 2. Stream full weights via kv_manager while active slot continues serving rollouts.
-                transfer_stats = self.weight_sender.migrate_packed(dst_slot=landing_slot, pad_copy_s=pad_copy_s)
+                if pd_targets:
+                    target_pairs = [(t.get("kvm_id"), int(t["landing_slot"])) for t in pd_targets]
+                    transfer_stats = self.weight_sender.migrate_packed_multi(target_pairs, pad_copy_s=pad_copy_s)
+                else:
+                    transfer_stats = self.weight_sender.migrate_packed(dst_slot=landing_slot, pad_copy_s=pad_copy_s)
                 # 3. Micro-pause + atomic slot commit + prefix cache flush + resume.
-                pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(landing_slot, next_version)
+                pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(
+                    landing_slot, next_version, use_control_flush=bool(pd_targets)
+                )
                 total_s = pad_copy_s + (time.perf_counter() - t_bg)
                 stats = DGenAsyncSyncStats(
                     version=next_version,
