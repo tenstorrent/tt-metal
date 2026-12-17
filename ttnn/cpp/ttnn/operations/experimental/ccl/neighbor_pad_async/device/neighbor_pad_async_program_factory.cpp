@@ -157,6 +157,7 @@ struct NeighborPadShapeRuntimeArgs {
     uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the padded dim, input
     uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by the W padding for 2D)
     uint32_t t_front_pad_stick_offset = 0;        // output sticks before the first input T batch
+    uint32_t logical_h = 0;                       // image rows; rows past it are masked to zero (0: no masking)
     uint32_t mask_device_h_offset = 0;            // global index of this device's first row, for logical_h masking
     uint32_t local_copy_units = 0;                // rows the local-copy cores split
 };
@@ -177,6 +178,7 @@ NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
                                               : 0);
     values.t_front_pad_stick_offset =
         operation_attributes.t_front_pad * values.output_halo_dim_size * values.output_num_sticks_per_halo_dim;
+    values.logical_h = operation_attributes.logical_h;
     values.mask_device_h_offset =
         (operation_attributes.logical_h > 0) ? (device_index * values.input_halo_dim_size) : 0u;
     values.local_copy_units = (operation_attributes.dim > 0) ? (layout.outer_dim_size * values.input_halo_dim_size)
@@ -210,6 +212,7 @@ constexpr uint32_t input_halo_dim_size = 3;
 constexpr uint32_t output_halo_dim_size = 4;
 constexpr uint32_t num_sticks_to_read = 6;
 constexpr uint32_t num_sticks_per_halo_dim = 7;
+constexpr uint32_t logical_h = 8;
 constexpr uint32_t device_h_offset = 9;
 constexpr uint32_t t_front_pad_stick_offset = 10;
 }  // namespace local_writer_crta
@@ -217,6 +220,7 @@ namespace w_reader_arg {
 constexpr uint32_t output_row_width = 4;
 constexpr uint32_t num_interior_sticks = 6;
 constexpr uint32_t h_in = 11;
+constexpr uint32_t logical_h = 14;
 constexpr uint32_t device_h_offset = 15;
 }  // namespace w_reader_arg
 // The W writer's fabric args sit between its leading and its trailing shape
@@ -268,6 +272,7 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeRuntimeArgs& 
     args[a::output_halo_dim_size] = v.output_halo_dim_size;
     args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
     args[a::num_sticks_per_halo_dim] = v.output_num_sticks_per_halo_dim;
+    args[a::logical_h] = v.logical_h;
     args[a::device_h_offset] = v.mask_device_h_offset;
     args[a::t_front_pad_stick_offset] = v.t_front_pad_stick_offset;
 }
@@ -289,6 +294,7 @@ void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v) {
     args[a::output_row_width] = v.output_num_sticks_per_halo_dim;
     args[a::num_interior_sticks] = v.num_sticks_per_halo_dim;
     args[a::h_in] = v.input_halo_dim_size;
+    args[a::logical_h] = v.logical_h;
     args[a::device_h_offset] = v.mask_device_h_offset;
 }
 
