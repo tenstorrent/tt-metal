@@ -110,7 +110,8 @@ def _make_torch(shape, torch_dtype, values, seed):
     gen = torch.Generator().manual_seed(seed)
     if torch_dtype == torch.int32:
         lo, hi = {"positive": (1, 100), "small": (-10, 10), "unit": (0, 2)}.get(values, (-1000, 1000))
-        return torch.randint(lo, hi, shape, dtype=torch_dtype, generator=gen)
+        out = torch.randint(lo, hi, shape, dtype=torch_dtype, generator=gen)
+        return _with_zero_lanes(out, seed) if values == "with_zeros" else out
     raw = torch.rand(shape, dtype=torch.float32, generator=gen)
     if values == "positive":  # (0.1, 100]  -- log, sqrt, reciprocal, divisors
         out = raw * 99.9 + 0.1
@@ -131,9 +132,21 @@ def _make_torch(shape, torch_dtype, values, seed):
         flat = out.view(-1)
         for offset, value in enumerate((float("nan"), float("inf"), -float("inf"))):
             flat[offset::7] = value
+    elif values == "with_zeros":  # (-100, 100) with zero lanes -- the predicates and where's condition
+        out = _with_zero_lanes(raw * 200.0 - 100.0, seed)
     else:  # "range": (-100, 100)
         out = raw * 200.0 - 100.0
     return out.to(torch_dtype)
+
+
+def _with_zero_lanes(t, seed):
+    """Zeroes alternate runs of 2**k elements, k = seed - 1000 (the operand index), so the first operand is zero on
+    even elements and the second on elements 0, 1 mod 4: together they cover every pair of truth values."""
+    t = t.clone()
+    flat = t.view(-1)
+    run = 1 << max(seed - 1000, 0)
+    flat[(torch.arange(flat.numel()) // run) % 2 == 0] = 0
+    return t
 
 
 @dataclass(frozen=True)
@@ -211,7 +224,7 @@ UNARY_OPS = [
     OpSpec("deg2rad", ttnn.deg2rad, torch.deg2rad),
     OpSpec("digamma", ttnn.digamma, torch.digamma, values="gamma"),
     OpSpec("elu", ttnn.elu, lambda x: torch.nn.functional.elu(x, alpha=1.0), kwargs={"alpha": 1.0}),
-    OpSpec("eqz", ttnn.eqz, lambda x: x == 0),
+    OpSpec("eqz", ttnn.eqz, lambda x: x == 0, values="with_zeros"),
     OpSpec("erf", ttnn.erf, torch.erf),
     OpSpec("erfc", ttnn.erfc, torch.erfc),
     OpSpec("erfinv", ttnn.erfinv, torch.erfinv, values="unit"),
@@ -240,13 +253,13 @@ UNARY_OPS = [
     OpSpec("log1p", ttnn.log1p, torch.log1p, values="small"),
     OpSpec("log2", ttnn.log2, torch.log2, values="positive"),
     OpSpec("log_sigmoid", ttnn.log_sigmoid, torch.nn.functional.logsigmoid, values="small"),
-    OpSpec("logical_not", ttnn.logical_not, torch.logical_not),
+    OpSpec("logical_not", ttnn.logical_not, torch.logical_not, values="with_zeros"),
     OpSpec("ltz", ttnn.ltz, lambda x: x < 0),
     OpSpec("mish", ttnn.mish, lambda x: x * torch.tanh(torch.nn.functional.softplus(x))),
     # ttnn.multigammaln is the p=4 multivariate log-gamma, defined for x > 1.5.
     OpSpec("multigammaln", ttnn.multigammaln, lambda x: torch.mvlgamma(x, 4), values="well_above_one"),
     OpSpec("neg", ttnn.neg, torch.neg),
-    OpSpec("nez", ttnn.nez, lambda x: x != 0),
+    OpSpec("nez", ttnn.nez, lambda x: x != 0, values="with_zeros"),
     OpSpec("rad2deg", ttnn.rad2deg, torch.rad2deg),
     OpSpec("reciprocal", ttnn.reciprocal, torch.reciprocal, values="positive"),
     OpSpec("relu", ttnn.relu, torch.relu),
@@ -312,9 +325,9 @@ BINARY_OPS = [
     OpSpec("le", ttnn.le, torch.le, arity=2),
     OpSpec("logaddexp", ttnn.logaddexp, torch.logaddexp, arity=2, values="small"),
     OpSpec("logaddexp2", ttnn.logaddexp2, torch.logaddexp2, arity=2, values="small"),
-    OpSpec("logical_and", ttnn.logical_and, torch.logical_and, arity=2),
-    OpSpec("logical_or", ttnn.logical_or, torch.logical_or, arity=2),
-    OpSpec("logical_xor", ttnn.logical_xor, torch.logical_xor, arity=2),
+    OpSpec("logical_and", ttnn.logical_and, torch.logical_and, arity=2, values="with_zeros"),
+    OpSpec("logical_or", ttnn.logical_or, torch.logical_or, arity=2, values="with_zeros"),
+    OpSpec("logical_xor", ttnn.logical_xor, torch.logical_xor, arity=2, values="with_zeros"),
     OpSpec("lt", ttnn.lt, torch.lt, arity=2),
     OpSpec("maximum", ttnn.maximum, torch.maximum, arity=2),
     OpSpec("minimum", ttnn.minimum, torch.minimum, arity=2),
@@ -353,7 +366,9 @@ TERNARY_OPS = [
     ),
     OpSpec("lerp", ttnn.lerp, torch.lerp, arity=3, values=("range", "range", "small")),
     OpSpec("mac", ttnn.mac, lambda a, b, c: a * b + c, arity=3),
-    OpSpec("where", ttnn.where, lambda c, a, b: torch.where(c != 0, a, b), arity=3),
+    OpSpec(
+        "where", ttnn.where, lambda c, a, b: torch.where(c != 0, a, b), arity=3, values=("with_zeros", "range", "range")
+    ),
 ]
 
 # Backward ops take (grad, *inputs) and return a tuple of gradients. Their goldens are the ones
@@ -631,6 +646,11 @@ def test_eltwise_deterministic_and_correct(device, spec, dtype):
             elif want.dtype == torch.bool or got_torch.dtype == torch.bool:
                 assert torch.equal(got_torch.to(torch.float32), want.to(torch.float32)), "differs from the golden"
             else:
+                # comp_pcc zeroes NaN and inf before correlating, so their positions are compared first.
+                want_f, got_f = want.float(), got_torch.float()
+                assert torch.equal(torch.isnan(want_f), torch.isnan(got_f)), "NaN positions differ from the golden"
+                assert torch.equal(torch.isposinf(want_f), torch.isposinf(got_f)), "+inf positions differ"
+                assert torch.equal(torch.isneginf(want_f), torch.isneginf(got_f)), "-inf positions differ"
                 assert_with_pcc(want, got_torch, spec.pcc)
             stats.golden_matches += 1
         except AssertionError as exc:
