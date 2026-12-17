@@ -1037,6 +1037,9 @@ def _thin_sweep(config, items):
 
     On that runner a module's perf_gate_keep(params) -> bool also turns down the ids it returns False for, marked or not (the Blackhole
     matmul perf sweeps, helpers/matmul_prod_census.py). LLK_SWEEP_ALL=1 keeps every id, the gate's included.
+
+    Under LLK_SWEEP_STRIDE a module's LLK_SWEEP_KEEP (a collection of test names with their parameter ids, as `item.name` spells them) keeps
+    those ids besides the hashed one in n: the ids that cover each swept dimension the hashed subset misses.
     """
     if os.environ.get("LLK_SWEEP_ALL") == "1":
         return
@@ -1077,7 +1080,11 @@ def _thin_sweep(config, items):
         ):
             dropped.append(item)
         elif not thinned(item) or (
-            stride and zlib.crc32(item.nodeid.encode()) % stride == 0
+            stride
+            and (
+                zlib.crc32(item.nodeid.encode()) % stride == 0
+                or item.name in getattr(item.module, "LLK_SWEEP_KEEP", ())
+            )
         ):
             kept.append(item)
         else:

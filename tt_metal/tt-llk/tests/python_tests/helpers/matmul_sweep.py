@@ -180,6 +180,20 @@ def matmul_config_from_axes(
     )
 
 
+# The perf ring the stack's matmul speed sweeps (perf_matmul_forms, _grid, _grid2, _llkx, _llkx_a4, _row_mop, _ttsync_excl, _unpack_ttsync) size their stimuli by. Main's matmul_test.cpp
+# (#68413) no longer rings its perf addresses; the names are kept so that those sweeps stay importable.
+PERF_RING_TILES = 16
+
+
+def unpack_matmul_fits_perf_ring(
+    rt_dim: int, ct_dim: int, kt_dim: int, ring_tiles: int = PERF_RING_TILES
+) -> bool:
+    """True when one `_llk_unpack_AB_matmul_` from index 0 stays inside `ring_tiles` tiles (last A index (rt-1)*kt, last B index ct-1)."""
+    last_a = (rt_dim - 1) * kt_dim
+    last_b = ct_dim - 1
+    return last_a < ring_tiles and last_b < ring_tiles
+
+
 def matmul_fits_l1(
     formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int
 ) -> bool:

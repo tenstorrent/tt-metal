@@ -4,6 +4,7 @@
 
 #pragma once
 #include <cstdint>
+#include "llk_matmul_forms.h"
 #include "llk_pack_common_api.h"
 #include "sanitizer/api.h"
 
