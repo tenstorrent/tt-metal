@@ -25,6 +25,7 @@ x = motion of the static background against dense; the line is 1.10, set before 
 
 - The seed 52 miss is in the first second only: +0.03 grey levels a frame pair on a bump the dense clip has too, not visible in stills. It is over the line, so I propose neither arm as a default.
 - Full attention at the end (NE against N) buys little, for half the saving.
+- In N and NE the fine-detail region moves 5-10% more than dense over the clip and 14-28% more in its last 2 s, on every seed. Reported, not part of the line.
 - A sparse forward takes 1.52 s against 2.26 s dense (-33%).
 - VBench, arm minus dense: imaging_quality -0.006 to -0.009 on seed 42. {vb} No noise band is measured for these.
 - Sound is a different take in every arm: voice likeness a little above dense on every seed, wrong words lower on two seeds and higher on one. Lips not measured.
