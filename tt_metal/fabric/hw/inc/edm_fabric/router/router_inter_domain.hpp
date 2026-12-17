@@ -83,8 +83,9 @@ __attribute__((noinline)) void restart_worker_channels(
     });
 }
 
-FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
-    if (polls++ == POLLS_PER_ROUTING_RUN) {
+// The teardown master yields to routing after limit polls and restarts its local count.
+FORCE_INLINE void run_routing_now_and_then(uint32_t& polls, uint32_t limit = POLLS_PER_ROUTING_RUN) {
+    if (polls++ == limit) {
         polls = 0;
         fabric_run_routing();
     }
@@ -147,26 +148,28 @@ FORCE_INLINE bool wait_until(Done done, Aborted aborted) {
     return true;
 }
 
-// Zero denotes an absent flag, so each attempt uses a nonzero 16-bit encoding.
-FORCE_INLINE uint32_t flag_word(uint32_t echo, uint32_t own) { return (echo % 65535 + 1) | ((own % 65535 + 1) << 16); }
-
 // The flags share the credit queue to establish a boundary between credit updates from successive sessions.
 // Each peer echoes the other's attempt because the two hosts can retry independently.
 template <typename Aborted>
 FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborted aborted) {
+    using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
+    auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
+    const auto cancelled = [=] { return aborted() || info->padding[0] != peer_attempt; };
     // The disconnect marker and connect flag share a transmit line but occupy separate words.
     ckernel::store_blocking(&c->marker[1], flag_word(peer_attempt, attempt));
-    const uint32_t expected = flag_word(attempt, peer_attempt);
-    const auto flag_landed = [c, expected] { return c->peer_flag == expected; };
-    return ReceiverLinkTransport::send_with_context_switch(
+    return !cancelled() &&
+           ReceiverLinkTransport::send_with_context_switch(
                reinterpret_cast<uint32_t>(&c->marker[0]),
                reinterpret_cast<uint32_t>(&c->peer_flag_reserved),
                PACKET_WORD_SIZE_BYTES,
-               aborted) &&
+               cancelled) &&
            wait_until(
-               [flag_landed] { return flag_landed() && rx_queue_committed(receiver_txq_id) && flag_landed(); },
-               aborted);
+               [=] {
+                   return flag_landed(
+                       info, &c->peer_flag, attempt, peer_attempt, [] { return rx_queue_committed(receiver_txq_id); });
+               },
+               cancelled);
 }
 
 FORCE_INLINE bool abandoned(uint32_t request) { return terminating() || inter_domain_request() != request; }
@@ -197,35 +200,38 @@ __attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
         PeerReceiverChannelProgress::set_peer(first, slots, slot_size);
         const auto& rt = l1_routing_table();
         const auto aborted = [request] { return abandoned(request); };
-        auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
-        // Handshake word 2 maps local scratch[2] to the peer's padding[0].
-        ckernel::store_blocking(&info->scratch[2], attempt_number());
-        if (c->local_domain_id < c->peer_domain_id) {
-            fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                rt.my_mesh_id,
-                rt.my_device_id,
-                termination_signal(),
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-                aborted);
-        } else {
-            fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                rt.my_mesh_id,
-                rt.my_device_id,
-                termination_signal(),
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-                aborted);
+        auto* info = init_handshake_info(handshake_addr, rt.my_mesh_id, rt.my_device_id);
+        const uint32_t attempt = attempt_number();
+        if (attempt == 0) {
+            return 0;
         }
-        connected = info->local_value == MAGIC_HANDSHAKE_VALUE && !aborted();
-        if (connected) {
+        ckernel::store_blocking(&info->scratch[3], 0u);
+        ckernel::store_blocking(&info->scratch[2], attempt);
+        const auto send = [info, aborted](uint32_t echo) {
+            ckernel::store_blocking(&info->scratch[3], echo);
+            return SenderLinkTransport::send_with_context_switch(
+                reinterpret_cast<uint32_t>(&info->scratch[0]),
+                reinterpret_cast<uint32_t>(&info->local_value),
+                PACKET_WORD_SIZE_BYTES,
+                aborted);
+        };
+        uint32_t polls = 0;
+        const uint32_t peer_attempt = exchange_attempts(
+            info,
+            attempt,
+            c->local_domain_id < c->peer_domain_id,
+            send,
+            [] { return rx_queue_committed(sender_txq_id); },
+            [&] {
+                run_routing_now_and_then(polls, DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+                invalidate_l1_cache();
+                return !aborted();
+            });
+        if (peer_attempt != 0) {
             telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
             telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
-            // The disconnect marker shares the sender queue, so its writes must settle before reusing peer_marker.
-            if (wait_until([] { return rx_queue_committed(sender_txq_id); }, aborted)) {
-                return info->padding[0];
-            }
         }
+        return peer_attempt;
     }
     return 0;
 }

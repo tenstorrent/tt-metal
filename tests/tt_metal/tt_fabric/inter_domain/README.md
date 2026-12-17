@@ -30,8 +30,19 @@ The reopening side sends `Up` once before exchanging records, without waiting fo
 A missed lifecycle deadline stops the job. MPI may still own the receive buffer, so the rank cannot retry
 or unwind safely.
 
-The seven host tests run without opening devices. With one rank, the payload and idle-count checks run and the
-five MPI exchange tests skip. The commands below exercise every split of two, four and five ranks into two
+The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
+and the five MPI exchange tests skip. The link tests drive the router's handshake with independent sender and
+credit queues. A surviving router on attempt 2 discards a delayed attempt-1 announcement from its restarted
+peer while it waits for the peer to echo 2 on the sender queue. Both roles require that echo and committed
+writes before ending the receiver drain. Service also requires a committed credit flag naming both attempts.
+If the sender queue switches attempts during the flag wait, the connect fails and the hosts can retry.
+
+An attempt number is local to a running router. `SimultaneousRestartCanReuseBothEchoes` shows why an old
+exchange can match after both routers reopen at attempt 1. Neither queue establishes freshness when numbers
+repeat. There is no assumed bound on delayed traffic across relaunch or retraining. A retransmission can also
+reread an updated handshake from L1. The delayed-frame test models delivery of the original bytes.
+
+The commands below exercise every split of two, four and five ranks into two
 nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
 
 ```bash

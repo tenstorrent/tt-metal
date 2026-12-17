@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "domain_traffic.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_handshake_types.hpp"
 
 namespace tt::tt_fabric::inter_domain_test {
 namespace {
@@ -115,6 +117,154 @@ TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
         protocol.announce(Lifecycle::Finished);
         protocol.announce(Lifecycle::Drained);
         protocol.announce(Lifecycle::Disconnected);
+    }
+}
+
+namespace handshake = erisc::datamover::handshake;
+
+TEST(InterDomainProtocol, DrainUntilPeerEchoesCurrentAttempt) {
+    for (bool initiator : {false, true}) {
+        for (bool credit_first : {false, true}) {
+            SCOPED_TRACE(initiator);
+            SCOPED_TRACE(credit_first);
+            constexpr uint32_t old_packet = 0x1234;
+            constexpr uint32_t new_packet = 0x5678;
+            struct Frame {
+                uint32_t attempt;
+                uint32_t echo;
+                uint32_t packet;
+            };
+            std::deque<Frame> sender{{1, 1, 0}, {0, 0, old_packet}, {1, 2, 0}};
+            struct CreditFrame {
+                uint32_t flag;
+                uint32_t outstanding_writes;
+            };
+            std::deque<CreditFrame> credits{{handshake::flag_word(1, 1), 0}, {handshake::flag_word(2, 1), 1}};
+            handshake::handshake_info_t info{};
+            std::vector<uint32_t> echoes;
+            std::vector<uint32_t> dropped;
+            std::vector<uint32_t> delivered;
+            CreditFrame credit{};
+            bool sender_committed = true;
+            const auto receive = [&](auto& packets) {
+                const auto frame = sender.front();
+                sender.pop_front();
+                if (frame.packet != 0) {
+                    packets.push_back(frame.packet);
+                } else {
+                    info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+                    info.padding[0] = frame.attempt;
+                    info.padding[1] = frame.echo;
+                }
+            };
+            const auto receive_flag = [&] {
+                credit = credits.front();
+                credits.pop_front();
+            };
+            const auto send = [&](uint32_t echo) {
+                echoes.push_back(echo);
+                return true;
+            };
+            bool first_poll = true;
+            const auto poll = [&] {
+                if (std::exchange(first_poll, false)) {
+                    return true;
+                }
+                if (!sender_committed) {
+                    sender_committed = true;
+                    return true;
+                }
+                if (sender.empty()) {
+                    return false;
+                }
+                if (sender.size() == 3) {
+                    EXPECT_EQ(echoes.size(), initiator ? 1u : 0u);
+                    receive_flag();
+                }
+                if (sender.front().echo == 2) {
+                    EXPECT_TRUE(!echoes.empty() && echoes.back() == 1u);
+                    if (credit_first) {
+                        receive_flag();
+                    }
+                }
+                receive(dropped);
+                sender_committed = !sender.empty();
+                return true;
+            };
+            const uint32_t peer =
+                handshake::exchange_attempts(&info, 2, initiator, send, [&] { return sender_committed; }, poll);
+            ASSERT_EQ(peer, 1u);
+            EXPECT_TRUE(sender_committed);
+            ASSERT_FALSE(echoes.empty());
+            EXPECT_EQ(echoes.back(), 1u);
+            EXPECT_EQ(dropped, std::vector{old_packet});
+
+            const auto ready = [&] {
+                return handshake::flag_landed(
+                    &info, &credit.flag, 2, peer, [&] { return credit.outstanding_writes == 0; });
+            };
+            if (!credit_first) {
+                EXPECT_FALSE(ready());
+                receive_flag();
+            }
+            EXPECT_FALSE(ready());
+            credit.outstanding_writes = 0;
+            ASSERT_TRUE(ready());
+            ASSERT_TRUE(credits.empty());
+            sender.push_back({0, 0, new_packet});
+            while (!sender.empty()) {
+                receive(delivered);
+            }
+            EXPECT_EQ(delivered, std::vector{new_packet});
+        }
+    }
+}
+
+TEST(InterDomainProtocol, CancelAndRetrySenderHandshake) {
+    for (bool initiator : {false, true}) {
+        handshake::handshake_info_t info{};
+        info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+        info.padding[0] = 1;
+        info.padding[1] = 1;
+        bool pending = true;
+        auto poll = [&] { return std::exchange(pending, false); };
+        const auto committed = [] { return true; };
+        const auto send = [](uint32_t echo) { return echo == 1; };
+        EXPECT_EQ(handshake::exchange_attempts(&info, 2, initiator, send, committed, poll), 0u);
+        info.padding[1] = 2;
+        pending = true;
+        EXPECT_EQ(
+            handshake::exchange_attempts(&info, 2, initiator, [](uint32_t) { return false; }, committed, poll), 0u);
+        pending = true;
+        EXPECT_EQ(handshake::exchange_attempts(&info, 3, initiator, send, committed, poll), 0u);
+        info.padding[1] = 3;
+        pending = true;
+        EXPECT_EQ(handshake::exchange_attempts(&info, 3, initiator, send, committed, poll), 1u);
+
+        uint32_t flag = handshake::flag_word(3, 1);
+        info.padding[0] = 2;
+        EXPECT_FALSE(handshake::flag_landed(&info, &flag, 3, 1, committed));
+    }
+}
+
+TEST(InterDomainProtocol, SimultaneousRestartCanReuseBothEchoes) {
+    handshake::handshake_info_t delayed{};
+    delayed.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+    delayed.padding[0] = 1;
+    delayed.padding[1] = 1;
+    uint32_t delayed_flag = handshake::flag_word(1, 1);
+    for (bool initiator : {false, true}) {
+        bool pending = true;
+        const auto committed = [] { return true; };
+        const auto peer = handshake::exchange_attempts(
+            &delayed,
+            1,
+            initiator,
+            [](uint32_t echo) { return echo == 1; },
+            committed,
+            [&] { return std::exchange(pending, false); });
+        ASSERT_EQ(peer, 1u);
+        EXPECT_TRUE(handshake::flag_landed(&delayed, &delayed_flag, 1, peer, committed));
     }
 }
 
