@@ -371,9 +371,7 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
     // per_head_norm skips the AG entirely; the kernel does NOT need a fabric
     // sem when this path is active, even for ring_size > 1.
     if (args.ring_size > 1 && !args.per_head_norm) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
     if (args.per_head_norm) {
         TT_FATAL(
@@ -496,7 +494,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
     const auto map_hash = map.has_value() ? ttsl::hash::hash_objects_with_default_seed(
                                                 true, map->dtype(), map->layout(), map->memory_config())
                                           : ttsl::hash::hash_objects_with_default_seed(false);
-    // multi_device_global_semaphore is excluded: callers ping-pong it per launch, and
+    // global_semaphores is excluded: callers ping-pong it per launch, and
     // DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments re-applies it on every hit.
     return tt::tt_metal::operation::hash_operation<DitFusedDistributedRmsnormDeviceOperation>(
         args.epsilon,

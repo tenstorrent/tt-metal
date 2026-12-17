@@ -15,15 +15,16 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/experimental/ccl/dit_fused_norm_common/dit_fused_norm_fabric.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/normalization/groupnorm/device/groupnorm_program_utils.hpp"
@@ -34,40 +35,6 @@ using namespace tt::tt_metal;
 using namespace tt::constants;
 
 namespace ttnn::experimental::prim {
-
-namespace {
-namespace CMAKE_UNIQUE_NAMESPACE {
-// Push order of the kernels in each ProgramDescriptor; override_runtime_arguments() patches by these indices.
-constexpr uint32_t kSenderReaderKernelIdx = 0;
-constexpr uint32_t kWriterKernelIdx = 1;
-constexpr uint32_t kComputeKernelIdx = 2;
-constexpr uint32_t kForwarderKernelIdx = 3;  // ring_size > 1 only
-// The receiver reader follows the forwarder, or the compute kernel when there is no forwarder.
-constexpr uint32_t receiver_reader_kernel_idx(bool use_mux) { return use_mux ? 4u : 3u; }
-// The sender reader's fabric block (ring_size > 1) is the last 5 runtime args; the stats DRAM address leads it.
-constexpr uint32_t kSenderFabricBlockArgs = 5;
-
-void check_kernel_index(size_t pushed_idx, uint32_t expected_idx, const char* kernel_name) {
-    TT_FATAL(
-        pushed_idx == expected_idx,
-        "dit_fused_distributed_groupnorm {} kernel was pushed at index {}, but override_runtime_arguments() patches "
-        "index {}",
-        kernel_name,
-        pushed_idx,
-        expected_idx);
-}
-
-uint32_t count_cores_with_runtime_args(const Program& program, uint32_t kernel_idx) {
-    uint32_t count = 0;
-    for (const auto& args_by_y : GetRuntimeArgs(program, kernel_idx)) {
-        for (const auto& core_args : args_by_y) {
-            count += core_args.size() != 0 ? 1u : 0u;
-        }
-    }
-    return count;
-}
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
 
 // Multi-core mcast GroupNorm across the device grid — the on-device reduction is identical to the
 // stock ttnn::group_norm mcast path (groupnorm_mcast_program_factory.cpp): cores split into
@@ -80,14 +47,14 @@ uint32_t count_cores_with_runtime_args(const Program& program, uint32_t kernel_i
 // device-local one) back to its column. Compute + writer run verbatim on every reduction core and
 // are agnostic to sender/receiver role and to whether the stat is device-local or global. At
 // ring_size==1 there is no fabric and the result is bit-exact with stock local GroupNorm.
-ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descriptor(
+namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const DitFusedDistributedGroupnormParams& args,
+    const ttnn::MeshCoordinate& mesh_coordinate,
+    const ttnn::MeshCoordinateRange& program_range,
     const DitFusedDistributedGroupnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
-    TT_FATAL(mesh_dispatch_coordinate.has_value(), "dit_fused_distributed_groupnorm builds one program per coordinate");
-    const ttnn::MeshCoordinate& mesh_coordinate = *mesh_dispatch_coordinate;
+    std::vector<Tensor>& tensor_return_value) {
     Tensor& output_tensor = tensor_return_value.at(0);
     Tensor* stats_dram_tensor = tensor_return_value.size() > 1 ? &tensor_return_value[1] : nullptr;
     const auto& input_tensor = tensor_args.input;
@@ -97,7 +64,6 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
 
     MeshDevice* device = input_tensor.device();
     auto* mesh_device = input_tensor.device();
-    ProgramDescriptor desc;
 
     const bool is_local = (args.ring_size <= 1);
     const bool use_mux = !is_local;
@@ -205,7 +171,6 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
     // Pinned to bf16: the cross-device gather packs each group's [mean, var] as a bf16 pair
     // (stick_bytes = num_groups_per_core * 4), so fp32 stats would need a different stick layout.
     const tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
-    const tt::DataFormat fp32_df = tt::DataFormat::Float32;
     tt::DataFormat gamma_beta_cb_data_format = tt::DataFormat::Float16_b;
     if (gamma.has_value()) {
         gamma_beta_cb_data_format = datatype_to_dataformat_converter(gamma->dtype());
@@ -226,14 +191,10 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
 
     const bool welford_unpack_fp32_active = (in_data_format == tt::DataFormat::Float32) && fp32_dest_acc_en;
     const bool welford_fp32_alias = welford_unpack_fp32_active;  // tilize_in == false
-    const uint32_t cb_in0_welford_index =
-        welford_fp32_alias ? static_cast<uint32_t>(tt::CBIndex::c_19) : static_cast<uint32_t>(tt::CBIndex::c_0);
     // V1 accepts tiled BF16 input, so the FP32 aliases remain inactive. Its input CB holds one streamed
     // block rather than the complete local input, requiring the reader to supply both statistics passes.
     // V1 has no dedicated FP32 normalization aliases; keep its standard FPU finalizer even if FP32 input is added.
     constexpr bool fp32_sfpu_normalizer = false;
-    constexpr uint32_t cb_ex_global_index = tt::CBIndex::c_15;
-    constexpr uint32_t cb_ex2pe_index = tt::CBIndex::c_27;
     constexpr bool sfpu_two_pass_l1_replay = false;
 
     const bool has_gamma = gamma.has_value();
@@ -374,8 +335,7 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
 
     TT_FATAL(
         !use_mux || stats_dram_tensor != nullptr,
-        "create_at requires stats DRAM scratch at tensor_return_value[1] when ring_size > 1");
-    tt::tt_metal::Buffer* stats_dram_buffer = use_mux ? stats_dram_tensor->buffer() : nullptr;
+        "dit_fused_distributed_groupnorm requires the stats DRAM scratch at tensor_return_value[1] when ring_size > 1");
 
     if (use_mux) {
         const uint32_t max_payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
@@ -389,297 +349,250 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
     }
 
     // ------------------------------------------------------------------------
-    // Circular buffers
+    // Dataflow buffers, scratchpads and semaphores
     // ------------------------------------------------------------------------
+    const KernelSpecName READER_SENDER{"reader_sender"};
+    const KernelSpecName READER_RECEIVER{"reader_receiver"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName FORWARDER{"forwarder"};
+
+    const SemaphoreSpecName REDUCE_SENDER_SEM{"reduce_sender"};
+    const SemaphoreSpecName REDUCE_RECEIVER_SEM{"reduce_receiver"};
+    const SemaphoreSpecName ARRIVAL_SEM{"arrival"};
+    const SemaphoreSpecName GO_SEM{"go"};
+
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const TensorParamName GAMMA{"gamma"};
+    const TensorParamName BETA{"beta"};
+    const TensorParamName INPUT_MASK{"input_mask"};
+    const TensorParamName STATS_DRAM{"stats_dram"};
+    const GlobalSemaphoreParamName OUT_READY{"out_ready"};
+
+    const ScratchpadSpecName PACKET{"packet"};
+    const ScratchpadSpecName STATS_LOCAL{"stats_local"};
+    const ScratchpadSpecName STATS_GATHERED{"stats_gathered"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName FORWARD{"forward"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
+
     const uint32_t in0_block_tiles = block_ht / num_out_blocks * block_wt;
     const uint32_t interm_block_tiles = in0_block_tiles;
 
-    // A CB of num_pages pages; several indices share one allocation.
-    const auto add_cb = [&desc](
-                            std::initializer_list<uint32_t> cb_indices,
-                            const CoreRangeSet& cores,
-                            uint32_t page_size,
-                            uint32_t num_pages,
-                            tt::DataFormat data_format) {
-        CBDescriptor cb{.total_size = num_pages * page_size, .core_ranges = cores};
-        for (const uint32_t cb_index : cb_indices) {
-            cb.format_descriptors.push_back(CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_index),
-                .data_format = data_format,
-                .page_size = page_size,
-            });
-        }
-        desc.cbs.push_back(std::move(cb));
-    };
-
-    // c_0 input (+ c_19 alias on fp32 path)
-    if (welford_fp32_alias) {
-        add_cb(
-            {tt::CBIndex::c_0, tt::CBIndex::c_19},
-            all_reduction_cores,
-            in_single_tile_size,
-            in0_block_tiles,
-            in_data_format);
-    } else {
-        add_cb({tt::CBIndex::c_0}, all_reduction_cores, in_single_tile_size, in0_block_tiles, in_data_format);
-    }
-    add_cb({tt::CBIndex::c_16}, all_reduction_cores, out_single_tile_size, in0_block_tiles, out_data_format);
-    add_cb({tt::CBIndex::c_29}, all_reduction_cores, in_single_tile_size, in0_block_tiles, in_data_format);
-    add_cb({tt::CBIndex::c_2}, all_reduction_cores, single_tile_size, 1, cb_data_format);
-    add_cb({tt::CBIndex::c_3}, all_reduction_cores, single_tile_size, 1, cb_data_format);  // eps
-    add_cb({tt::CBIndex::c_4}, all_reduction_cores, single_tile_size, 1, cb_data_format);
-    if (has_gamma) {
-        add_cb(
-            {tt::CBIndex::c_5},
-            all_reduction_cores,
-            gamma_beta_single_tile_size,
-            per_core_Nt,
-            gamma_beta_cb_data_format);
-    }
-    if (has_beta) {
-        add_cb(
-            {tt::CBIndex::c_6},
-            all_reduction_cores,
-            gamma_beta_single_tile_size,
-            per_core_Nt,
-            gamma_beta_cb_data_format);
-    }
-    add_cb(
-        {tt::CBIndex::c_28},
-        all_reduction_cores,
-        in_mask_single_tile_size,
-        input_mask_num_tiles_per_core,
-        in_mask_cb_data_format);
-    add_cb({tt::CBIndex::c_24}, all_reduction_cores, single_tile_size, 1, cb_data_format);                   // x
-    add_cb({tt::CBIndex::c_25}, all_reduction_cores, single_tile_size, 3, cb_data_format);                   // xmm
-    add_cb({tt::CBIndex::c_23}, all_reduction_cores, single_tile_size, interm_block_tiles, cb_data_format);  // xmm2
-    add_cb({tt::CBIndex::c_22}, all_reduction_cores, single_tile_size, interm_block_tiles, cb_data_format);  // xmm3
-    add_cb({tt::CBIndex::c_8}, all_reduction_cores, single_tile_size, 2, cb_data_format);  // ex_partial
-    // ex_global: dual buffer index c_15 / c_9.
-    add_cb(
-        {tt::CBIndex::c_15, tt::CBIndex::c_9},
-        all_reduction_cores,
-        single_tile_size,
-        2u * num_groups_per_core,
-        cb_data_format);
-    add_cb({tt::CBIndex::c_27}, all_reduction_cores, single_tile_size, num_groups_per_core, cb_data_format);  // ex2pe
-    // Per-channel mean and 1/std rows: welford_groupnorm.cpp uses c_1 for these when a tile holds several groups.
-    if (ttnn::prim::groupnorm_uses_row_stats_cb(
-            /*use_welford=*/true, fp32_sfpu_normalizer, num_channels_per_group, tile_w)) {
-        add_cb({tt::CBIndex::c_1}, all_reduction_cores, single_tile_size, 2 * per_core_Nt, cb_data_format);
-    }
-
-    // Fabric AG staging CBs (masters) + packet CB (grid-uniform L1 addr) + header CB (forwarder).
-    // fp32 is a byte container here; the payload is bf16 [mean, var] pairs (see stick_bytes).
-    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_12;  // c_1 holds the row stats
-    constexpr uint32_t stats_gathered_cb_id = tt::CBIndex::c_10;
-    constexpr uint32_t packet_cb_id = tt::CBIndex::c_7;
-    constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_11;
-    if (use_mux) {
-        add_cb({stats_local_cb_id}, mcast_sender_cores, stick_bytes, 2, fp32_df);
-        add_cb({stats_gathered_cb_id}, mcast_sender_cores, stick_bytes, args.ring_size, fp32_df);
-        // One coalesced packet = num_masters sub-sticks; ping-ponged (depth 2). Created on the whole
-        // grid so masters and the forwarder see the same L1 base address.
-        const uint32_t packet_bytes = num_masters * stick_bytes;
-        add_cb({packet_cb_id}, CoreRangeSet({core_grid}), packet_bytes, 2, fp32_df);
-        const uint32_t header_size = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
-        add_cb({reserved_packet_header_cb_id}, forwarder_core_set, header_size, 4, tt::DataFormat::RawUInt32);
-    }
-
-    // ------------------------------------------------------------------------
-    // Semaphores: reduce_sender (id 0) + reduce_receiver (id 1); fabric arrival / go on full grid.
-    // ------------------------------------------------------------------------
-    using ttnn::experimental::ccl::add_kernel_descriptor;
-    using ttnn::experimental::ccl::add_semaphore_descriptor;
-    const uint32_t reduce_sender_semaphore_id = add_semaphore_descriptor(desc, all_reduction_cores);
-    const uint32_t reduce_receiver_semaphore_id = add_semaphore_descriptor(desc, all_reduction_cores);
-    const uint32_t arrival_sem_id = use_mux ? add_semaphore_descriptor(desc, CoreRangeSet({core_grid})) : 0u;
-    const uint32_t go_sem_id = use_mux ? add_semaphore_descriptor(desc, CoreRangeSet({core_grid})) : 0u;
-
-    // Kernels are the stock welford GroupNorm kernels plus the shared fused-norm CCL forwarder. The
+    // Kernels are the stock welford GroupNorm _metal2 kernels plus the shared fused-norm CCL forwarder. The
     // only fused-specific behaviour lives behind GN_DISTRIBUTED_AG in the two reader kernels; the
-    // compute/writer kernels are used verbatim. At ring_size == 1 the define is not set, so the
-    // fused op compiles the exact stock kernel text.
+    // compute/writer kernels are used verbatim. At ring_size == 1 the define is not set.
     const std::string gn_kernel_base = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
     const std::string ccl_kernel_base = "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/";
 
-    // Refers to the welford stats CBs (ex_partial / ex_global / ex2pe), not the fabric staging CBs.
+    // Refers to the welford stats DFBs (ex_partial / ex_global / ex2pe), not the fabric staging scratchpads.
     const bool stats_is_fp32 = cb_data_format == tt::DataFormat::Float32;
-    // cb_reciprocals is excluded: it's fp32 here but the reconfigs never touch it.
     const bool enable_fp32_reconfig = ttnn::prim::groupnorm_needs_fp32_reconfig(
         {in_data_format, out_data_format, cb_data_format, gamma_beta_cb_data_format, in_mask_cb_data_format});
+    const bool row_stats_normalize = ttnn::prim::groupnorm_uses_row_stats_cb(
+        /*use_welford=*/true, fp32_sfpu_normalizer, num_channels_per_group, tile_w);
 
     // ------------------------------------------------------------------------
-    // Reader compile-time args. Named args mirror the stock welford GN reader exactly; the
-    // TensorAccessor blocks stay positional. The master appends the stats-DRAM accessor after
-    // src0 (the stock reader only declares src0, so the extra block is inert unless
-    // GN_DISTRIBUTED_AG is set).
+    // Readers. Named args mirror the stock welford GN readers.
     // ------------------------------------------------------------------------
-    const std::unordered_map<std::string, uint32_t> reader_named_ct = {
-        {"reduce_receiver_semaphore_id", reduce_receiver_semaphore_id},
-        {"reduce_sender_semaphore_id", reduce_sender_semaphore_id},
-        {"num_cores_per_mcast_group", num_cores_per_mcast_group},
-        {"num_batch_group", num_groups_per_core * num_batches_per_core},
-        {"num_batches", num_batches_per_core},
-        {"per_core_N", per_core_Nt},
-        {"per_core_N_bytes", per_core_N_bytes_padded},
-        {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
-        {"datum_size_bytes", datum_size_bytes},
-        {"per_core_M", per_core_Mt},
-        {"TILE_HEIGHT", tile_h},
-        {"TILE_WIDTH", tile_w},
-        {"block_h", block_ht},
-        {"block_w", block_wt},
-        {"block_hw", block_ht * block_wt},
-        {"num_cols_per_group", num_channels_per_group_mod_tile_w},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
-        {"block_w_last", block_wt_last},
-        {"GROUP_SIZE_IS_POWER_OF_2",
-         static_cast<uint32_t>((num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
-        {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
-        {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
-        {"num_out_blocks", num_out_blocks},
-        {"num_channels_per_group", num_channels_per_group},
-        {"num_rows_per_group", num_rows_per_group},
-        {"welford_fp32_alias", static_cast<uint32_t>(welford_fp32_alias)},
-        {"cb_in0_welford", cb_in0_welford_index},
-        {"stats_is_fp32", static_cast<uint32_t>(stats_is_fp32)},
-        {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
-    };
-
-    std::map<std::string, std::string> reader_defines;
+    KernelSpec::CompilerOptions::Defines reader_defines;
     if (has_gamma) {
         reader_defines["FUSE_GAMMA"] = "1";
     }
     if (has_beta) {
         reader_defines["FUSE_BETA"] = "1";
     }
+    if (welford_fp32_alias) {
+        reader_defines["WELFORD_FP32_ALIAS"] = "1";
+    }
     // Only the cross-device path enables the fabric AG + batched handshake. ring_size == 1 leaves
-    // the stock per-group lock-step untouched, so the local path is bit-exact with ttnn.group_norm.
+    // the stock per-group lock-step untouched, so the local path matches ttnn.group_norm.
     if (use_mux) {
         reader_defines["GN_DISTRIBUTED_AG"] = "1";
     }
 
-    // Master / sender reader (fabric AG when distributed).
-    std::unordered_map<std::string, uint32_t> sender_reader_named_ct = reader_named_ct;
+    KernelSpec::CompileTimeArgs reader_receiver_ct = {
+        {"num_batch_group", num_groups_per_core * num_batches_per_core},
+        {"num_batches", num_batches_per_core},
+        {"per_core_N", per_core_Nt},
+        {"per_core_N_bytes", per_core_N_bytes_padded},
+        {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
+        {"per_core_M", per_core_Mt},
+        {"tile_height", tile_h},
+        {"tile_width", tile_w},
+        {"block_h", block_ht},
+        {"block_w", block_wt},
+        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
+        {"num_out_blocks", num_out_blocks},
+        {"num_channels_per_group", num_channels_per_group},
+        {"num_rows_per_group", num_rows_per_group},
+        {"stats_is_fp32", static_cast<uint32_t>(stats_is_fp32)},
+        {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
+    };
+    KernelSpec::CompileTimeArgs reader_sender_ct = reader_receiver_ct;
+    reader_sender_ct["num_mcast_cores"] = num_cores_per_mcast_group;
     if (use_mux) {
-        sender_reader_named_ct.emplace("ring_size", args.ring_size);
-        sender_reader_named_ct.emplace("stick_bytes", stick_bytes);
-        sender_reader_named_ct.emplace("num_chunks_per_device", num_chunks_per_device);
-        sender_reader_named_ct.emplace("fwd_arrival_sem_id", arrival_sem_id);
-        sender_reader_named_ct.emplace("go_sem_id", go_sem_id);
-        sender_reader_named_ct.emplace("packet_cb_id", packet_cb_id);
-        sender_reader_named_ct.emplace("stats_local_cb_id", stats_local_cb_id);
-        sender_reader_named_ct.emplace("stats_gathered_cb_id", stats_gathered_cb_id);
+        reader_sender_ct["ring_size"] = args.ring_size;
+        reader_sender_ct["stick_bytes"] = stick_bytes;
+        reader_sender_ct["num_chunks_per_device"] = num_chunks_per_device;
     }
-    std::vector<uint32_t> sender_reader_ct;
-    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_ct);
-    TensorAccessorArgs(use_mux ? stats_dram_buffer : input_tensor.buffer()).append_to(sender_reader_ct);
 
-    check_kernel_index(
-        add_kernel_descriptor(
-            desc,
-            gn_kernel_base + "dataflow/welford_reader_mcast_sender_unary_gn.cpp",
-            mcast_sender_cores,
-            ReaderDataMovementConfig(sender_reader_ct, reader_defines, sender_reader_named_ct)),
-        kSenderReaderKernelIdx,
-        "sender reader");
+    // The readers move data by address and count tiles with explicit push/pop: opt their DFBs out of
+    // implicit sync on Quasar (ignored on WH/BH).
+    KernelSpec reader_sender_spec{
+        .unique_id = READER_SENDER,
+        .source = gn_kernel_base + "dataflow/welford_reader_mcast_sender_unary_gn_metal2.cpp",
+        .compiler_options = {.defines = reader_defines},
+        .compile_time_args = reader_sender_ct,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {
+                        "start_id",
+                        "has_mcast_first_group",
+                        "has_mcast_last_group",
+                        "mcast_dest_noc_start_x",
+                        "mcast_dest_noc_start_y",
+                        "mcast_dest_noc_end_x",
+                        "mcast_dest_noc_end_y",
+                        "num_mcast_cores_mid_group",
+                        "mcast_first_group_dest_noc_start_x",
+                        "mcast_first_group_dest_noc_start_y",
+                        "mcast_first_group_dest_noc_end_x",
+                        "mcast_first_group_dest_noc_end_y",
+                        "num_mcast_cores_first_group",
+                        "mcast_last_group_dest_noc_start_x",
+                        "mcast_last_group_dest_noc_start_y",
+                        "mcast_last_group_dest_noc_end_x",
+                        "mcast_last_group_dest_noc_end_y",
+                        "num_mcast_cores_last_group",
+                    },
+                .common_runtime_arg_names = {"num_channels_tiles"},
+                // NOC x / y of every core in the mcast group (the sender first), read by index.
+                .runtime_array_args =
+                    {
+                        {.name = "noc_coord_x", .size = num_cores_per_mcast_group},
+                        {.name = "noc_coord_y", .size = num_cores_per_mcast_group},
+                    },
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+    if (use_mux) {
+        reader_sender_spec.runtime_arg_schema.runtime_arg_names.push_back("my_slot");
+        for (const char* name : {"fwd_noc_x", "fwd_noc_y", "my_forwarder_index"}) {
+            reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+        }
+    }
+
+    KernelSpec reader_receiver_spec{
+        .unique_id = READER_RECEIVER,
+        .source = gn_kernel_base + "dataflow/welford_reader_mcast_receiver_unary_gn_metal2.cpp",
+        .compiler_options = {.defines = reader_defines},
+        .compile_time_args = reader_receiver_ct,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"start_id", "mcast_sender_noc_x", "mcast_sender_noc_y"},
+                .common_runtime_arg_names = {"num_channels_tiles"},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+
+    for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
+        reader->semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = REDUCE_SENDER_SEM, .accessor_name = "reduce_sender"},
+            SemaphoreBinding{.semaphore_spec_name = REDUCE_RECEIVER_SEM, .accessor_name = "reduce_receiver"},
+        };
+        reader->tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"});
+    }
+    if (use_mux) {
+        reader_sender_spec.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"});
+        reader_sender_spec.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"});
+        reader_sender_spec.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = STATS_DRAM, .accessor_name = "stats_dram"});
+        for (const auto& name : {PACKET, STATS_LOCAL, STATS_GATHERED}) {
+            reader_sender_spec.scratchpad_bindings.push_back(
+                ScratchpadBinding{.scratchpad_spec_name = name, .accessor_name = name.get()});
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Writer (stock welford GN gamma/beta + output) — identical on every reduction core.
-    // Runtime args and CB indices already match stock, so this kernel is used unmodified.
     // ------------------------------------------------------------------------
-    const std::unordered_map<std::string, uint32_t> writer_named_ct = {
-        {"is_mcast_sender", 1u},  // stock hardcodes 1 on all cores
-        {"fuse_gamma", static_cast<uint32_t>(has_gamma)},
-        {"fuse_beta", static_cast<uint32_t>(has_beta)},
-        {"num_cols_tile_gamma_beta", per_core_Nt},
-        {"per_core_M", per_core_Mt},
-        {"per_core_N", per_core_Nt},
-        {"per_core_N_bytes", per_core_N * datum_size_bytes},
-        {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
-        {"num_groups_per_core", num_groups_per_core},
-        {"num_batches_per_core", num_batches_per_core},
-        {"num_cols_per_group", num_channels_per_group_mod_tile_w},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
-        {"block_w_last", block_wt_last},
-        {"GROUP_SIZE_IS_POWER_OF_2",
-         static_cast<uint32_t>((num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
-        {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
-        {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
-        {"num_out_blocks", num_out_blocks},
-        {"block_h", block_ht},
-        {"block_w", block_wt},
-        {"block_hw", block_ht * block_wt},
-        {"groupnorm_mode", groupnorm_mode},
-        {"TILE_WIDTH", tile_w},
-    };
-    std::vector<uint32_t> writer_ct;
-    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct);
-    TensorAccessorArgs(has_gamma ? &gamma->mesh_buffer() : nullptr).append_to(writer_ct);
-    TensorAccessorArgs(has_beta ? &beta->mesh_buffer() : nullptr).append_to(writer_ct);
-    TensorAccessorArgs(input_mask->mesh_tensor()).append_to(writer_ct);
-
-    check_kernel_index(
-        add_kernel_descriptor(
-            desc,
-            gn_kernel_base + "dataflow/welford_writer_unary_gn_rm_gb.cpp",
-            all_reduction_cores,
-            WriterDataMovementConfig(writer_ct, {}, writer_named_ct)),
-        kWriterKernelIdx,
-        "writer");
-
-    // ------------------------------------------------------------------------
-    // Forwarder (single fabric ring all-gather, coalescing all masters' sub-sticks).
-    // ------------------------------------------------------------------------
-    // The chip's fabric routes: forwarder runtime args (with the device index), as the fused rmsnorm passes them.
-    std::array<uint32_t, 6> forward_route{};
-    std::array<uint32_t, 6> backward_route{};
-    if (num_forwarders > 0) {
-        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
-        TT_FATAL(
-            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
-                ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
-            "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
-        std::tie(forward_route, backward_route) = ttnn::ccl::get_forward_backward_line_mcast_configuration(
-            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
+    KernelSpec::CompilerOptions::Defines writer_defines;
+    if (has_gamma) {
+        writer_defines["FUSE_GAMMA"] = "1";
     }
+    if (has_beta) {
+        writer_defines["FUSE_BETA"] = "1";
+    }
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = gn_kernel_base + "dataflow/welford_writer_unary_gn_rm_gb_metal2.cpp",
+        .compiler_options = {.defines = writer_defines},
+        .compile_time_args =
+            {
+                {"is_mcast_sender", 1u},  // stock hardcodes 1 on all cores
+                {"num_cols_tile_gamma_beta", per_core_Nt},
+                {"per_core_M", per_core_Mt},
+                {"per_core_N", per_core_Nt},
+                {"per_core_N_bytes", per_core_N * datum_size_bytes},
+                {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
+                {"num_groups_per_core", num_groups_per_core},
+                {"num_batches_per_core", num_batches_per_core},
+                {"num_cols_per_group", num_channels_per_group_mod_tile_w},
+                {"num_channels_per_group", num_channels_per_group},
+                {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
+                {"block_w_last", block_wt_last},
+                {"GROUP_SIZE_IS_POWER_OF_2",
+                 static_cast<uint32_t>(
+                     (num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
+                {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
+                {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
+                {"num_out_blocks", num_out_blocks},
+                {"block_h", block_ht},
+                {"block_w", block_wt},
+                {"block_hw", block_ht * block_wt},
+                {"groupnorm_mode", groupnorm_mode},
+                {"tile_width", tile_w},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"out_start_id", "gamma_tile_start_id", "beta_tile_start_id", "input_mask_tile_start_id"},
+                .common_runtime_arg_names = {"eps", "num_channels_tiles"},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+    writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"});
+    if (has_gamma) {
+        writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = GAMMA, .accessor_name = "gamma"});
+    }
+    if (has_beta) {
+        writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = BETA, .accessor_name = "beta"});
+    }
+    writer_spec.tensor_bindings.push_back(
+        TensorBinding{.tensor_parameter_name = INPUT_MASK, .accessor_name = "input_mask"});
 
     // ------------------------------------------------------------------------
     // Compute (stock welford GroupNorm PRE/POST) — identical on every reduction core.
     // ------------------------------------------------------------------------
-    const std::unordered_map<std::string, uint32_t> compute_named_ct = {
-        {"do_gamma", static_cast<uint32_t>(has_gamma)},
-        {"do_beta", static_cast<uint32_t>(has_beta)},
-        {"num_cores_per_mcast_group", num_cores_per_mcast_group},
-        {"batch", num_batches_per_core},
-        {"group", num_groups_per_core},
-        {"block_h", block_ht},
-        {"block_w", block_wt},
-        {"per_core_M", per_core_Mt},
-        {"per_core_N", per_core_Nt},
-        {"per_core_MN", per_core_Mt * per_core_Nt},
-        {"single_tile_size_bytes", single_tile_size},
-        {"num_tiles_input_mask", num_groups_per_core * block_wt},
-        {"num_out_blocks", num_out_blocks},
-        {"num_channels_per_group", num_channels_per_group},
-        {"TILE_WIDTH", tile_w},
-        {"cb_in0_welford", cb_in0_welford_index},
-        {"welford_fp32_alias", static_cast<uint32_t>(welford_fp32_alias)},
-        {"welford_unpack_fp32_active", static_cast<uint32_t>(welford_unpack_fp32_active)},
-        {"enable_fp32_reconfig", static_cast<uint32_t>(enable_fp32_reconfig)},
-        {"fp32_sfpu_normalizer", static_cast<uint32_t>(fp32_sfpu_normalizer)},
-        {"cb_normalize_in_fp32", cb_in0_welford_index},
-        {"cb_ex_global_fp32", cb_ex_global_index},
-        {"cb_ex2pe_fp32", cb_ex2pe_index},
-        {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
-        {"sfpu_two_pass_reciprocal",
-         std::bit_cast<uint32_t>(
-             1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
-    };
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (has_gamma) {
+        compute_defines["FUSE_GAMMA"] = "1";
+    }
+    if (has_beta) {
+        compute_defines["FUSE_BETA"] = "1";
+    }
+    if (welford_fp32_alias) {
+        compute_defines["WELFORD_FP32_ALIAS"] = "1";
+    }
+    if (row_stats_normalize) {
+        compute_defines["ROW_STATS_NORMALIZE"] = "1";
+    }
     // Optional fused unary activation. "dst0" is the DEST index the final output tile lives in
-    // when the compute kernel applies the activation (see welford_groupnorm.cpp).
-    std::map<std::string, std::string> compute_defines;
+    // when the compute kernel applies the activation (see welford_groupnorm_metal2.cpp).
     if (args.fused_activation.has_value()) {
         const auto& act = args.fused_activation.value();
         for (auto& [key, val] : ttnn::operations::unary::utils::get_defines(
@@ -687,90 +600,184 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
             compute_defines[key] = val;
         }
     }
-
-    ComputeConfig compute_config{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode,
-        .defines = compute_defines,
-        .named_compile_args = compute_named_ct,
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = gn_kernel_base + "compute/welford_groupnorm_metal2.cpp",
+        // A compute kernel with no explicit level built at O3 under the legacy API.
+        .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args =
+            {
+                {"num_cores_per_mcast_group", num_cores_per_mcast_group},
+                {"batch", num_batches_per_core},
+                {"group", num_groups_per_core},
+                {"block_h", block_ht},
+                {"block_w", block_wt},
+                {"per_core_M", per_core_Mt},
+                {"per_core_N", per_core_Nt},
+                {"per_core_MN", per_core_Mt * per_core_Nt},
+                {"single_tile_size_bytes", single_tile_size},
+                {"num_tiles_input_mask", num_groups_per_core * block_wt},
+                {"num_out_blocks", num_out_blocks},
+                {"num_channels_per_group", num_channels_per_group},
+                {"tile_width", tile_w},
+                {"welford_unpack_fp32_active", static_cast<uint32_t>(welford_unpack_fp32_active)},
+                {"enable_fp32_reconfig", static_cast<uint32_t>(enable_fp32_reconfig)},
+                {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
+                {"sfpu_two_pass_reciprocal",
+                 std::bit_cast<uint32_t>(
+                     1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
+            },
+        .hw_config = ttnn::to_compute_hardware_config(args.compute_kernel_config),
     };
-    if (welford_unpack_fp32_active) {
-        std::vector<UnpackToDestMode> unpack_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+
+    // ------------------------------------------------------------------------
+    // Dataflow buffers (the legacy CBs the welford kernels use)
+    // ------------------------------------------------------------------------
+    ProgramSpec spec{.name = "dit_fused_distributed_groupnorm"};
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+    auto add_dfb = [&](const char* name, uint32_t entry_size, uint32_t num_entries, tt::DataFormat data_format) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = entry_size,
+            .num_entries = num_entries,
+            .data_format_metadata = data_format,
+        });
+    };
+    auto bind = [](KernelSpec& kernel, const char* name, DFBEndpointType endpoint_type) {
+        kernel.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = DFBSpecName{name}, .accessor_name = name, .endpoint_type = endpoint_type});
+    };
+    auto bind_readers = [&](const char* name, DFBEndpointType endpoint_type) {
+        bind(reader_sender_spec, name, endpoint_type);
+        bind(reader_receiver_spec, name, endpoint_type);
+    };
+    auto self_loop_compute = [&](const char* name) {
+        bind(compute_spec, name, PRODUCER);
+        bind(compute_spec, name, CONSUMER);
+    };
+    auto writer_to_compute = [&](const char* name) {
+        bind(writer_spec, name, PRODUCER);
+        bind(compute_spec, name, CONSUMER);
+    };
+
+    // in0: the readers stream input tiles in, compute consumes them.
+    add_dfb("in0", in_single_tile_size, in0_block_tiles, in_data_format);
+    bind_readers("in0", PRODUCER);
+    bind(compute_spec, "in0", CONSUMER);
+    if (welford_fp32_alias) {
+        // Same allocation as in0, pushed by the readers in lockstep and unpacked to DEST by compute.
+        add_dfb("in0_welford", in_single_tile_size, in0_block_tiles, in_data_format);
+        bind_readers("in0_welford", PRODUCER);
+        bind(compute_spec, "in0_welford", CONSUMER);
+        spec.dataflow_buffers[spec.dataflow_buffers.size() - 2].advanced_options.alias_with.push_back(
+            DFBSpecName{"in0_welford"});
+        spec.dataflow_buffers.back().advanced_options.alias_with.push_back(DFBSpecName{"in0"});
+    }
+    // out0: the affine result, drained by the writer; reread_write_out: the normalized block before
+    // gamma / beta, drained by the writer when there is neither.
+    add_dfb("out0", out_single_tile_size, in0_block_tiles, out_data_format);
+    add_dfb("reread_write_out", single_tile_size, interm_block_tiles, cb_data_format);
+    if (has_gamma || has_beta) {
+        bind(compute_spec, "out0", PRODUCER);
+        bind(writer_spec, "out0", CONSUMER);
+        self_loop_compute("reread_write_out");
+    } else {
+        self_loop_compute("out0");
+        bind(compute_spec, "reread_write_out", PRODUCER);
+        bind(writer_spec, "reread_write_out", CONSUMER);
+    }
+    add_dfb("in", in_single_tile_size, in0_block_tiles, in_data_format);
+    self_loop_compute("in");
+    add_dfb("eps", single_tile_size, 1, cb_data_format);
+    writer_to_compute("eps");
+    if (has_gamma) {
+        add_dfb("gamma", gamma_beta_single_tile_size, per_core_Nt, gamma_beta_cb_data_format);
+        writer_to_compute("gamma");
+    }
+    if (has_beta) {
+        add_dfb("beta", gamma_beta_single_tile_size, per_core_Nt, gamma_beta_cb_data_format);
+        writer_to_compute("beta");
+    }
+    add_dfb("input_mask", in_mask_single_tile_size, input_mask_num_tiles_per_core, in_mask_cb_data_format);
+    writer_to_compute("input_mask");
+    add_dfb("x", single_tile_size, 1, cb_data_format);
+    self_loop_compute("x");
+    add_dfb("xmm", single_tile_size, 3, cb_data_format);
+    self_loop_compute("xmm");
+    // ex_partial: compute packs the local partial statistics, the readers read them.
+    add_dfb("ex_partial", single_tile_size, 2, cb_data_format);
+    bind(compute_spec, "ex_partial", PRODUCER);
+    bind_readers("ex_partial", CONSUMER);
+    // ex_global: the readers fill it on every core (the master multicasts it), compute reads it.
+    add_dfb("ex_global", single_tile_size, 2u * num_groups_per_core, cb_data_format);
+    bind_readers("ex_global", PRODUCER);
+    bind(compute_spec, "ex_global", CONSUMER);
+    add_dfb("ex2pe", single_tile_size, num_groups_per_core, cb_data_format);
+    self_loop_compute("ex2pe");
+    // row_stats: per-channel mean and 1/std rows, when a tile holds several groups.
+    if (row_stats_normalize) {
+        add_dfb("row_stats", single_tile_size, 2 * per_core_Nt, cb_data_format);
+        self_loop_compute("row_stats");
+    }
+
+    // UnpackToDest on the welford alias; every other Float32 DFB compute consumes keeps the default
+    // (unpack to SrcA/B), which Metal 2.0 requires to be stated under fp32 DEST.
+    {
+        auto& compute_hw = std::get<ComputeHardwareConfig>(compute_spec.hw_config);
         if (welford_fp32_alias) {
-            unpack_mode[static_cast<uint32_t>(tt::CBIndex::c_19)] = UnpackToDestMode::UnpackToDestFp32;
+            compute_hw.unpack_modes[DFBSpecName{"in0_welford"}] = UnpackMode::UnpackToDest;
         }
-        compute_config.unpack_to_dest_mode = unpack_mode;
-    }
-    check_kernel_index(
-        add_kernel_descriptor(
-            desc, gn_kernel_base + "compute/welford_groupnorm.cpp", all_reduction_cores, compute_config),
-        kComputeKernelIdx,
-        "compute");
-
-    for (uint32_t f = 0; f < num_forwarders; f++) {
-        std::vector<uint32_t> fwd_ct = {
-            packet_cb_id,
-            reserved_packet_header_cb_id,
-            args.ring_size,
-            f,
-            num_forwarders,
-            num_masters,  // group_size (masters coalesced by this forwarder)
-            max_rounds,
-            stick_bytes,
-            num_chunks_per_device,
-            arrival_sem_id,
-            go_sem_id,
-        };
-        TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
-        // The coalescing forwarder is fully parameterized by these CT args (stick_bytes,
-        // max_rounds, num_chunks_per_device), so it is shared verbatim with the fused rmsnorm op.
-        check_kernel_index(
-            add_kernel_descriptor(
-                desc,
-                ccl_kernel_base + "dataflow/dit_fused_norm_forwarder.cpp",
-                CoreRangeSet({CoreRange(forwarder_cores[f], forwarder_cores[f])}),
-                WriterDataMovementConfig(fwd_ct)),
-            kForwarderKernelIdx + f,
-            "forwarder");
-    }
-
-    // Receiver reader (signal + wait; no fabric).
-    if (has_receivers) {
-        std::vector<uint32_t> receiver_reader_ct;
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(receiver_reader_ct);
-        check_kernel_index(
-            add_kernel_descriptor(
-                desc,
-                gn_kernel_base + "dataflow/welford_reader_mcast_receiver_unary_gn.cpp",
-                mcast_receiver_cores,
-                ReaderDataMovementConfig(receiver_reader_ct, reader_defines, reader_named_ct)),
-            receiver_reader_kernel_idx(use_mux),
-            "receiver reader");
+        for (const auto& binding : compute_spec.dfb_bindings) {
+            if (binding.endpoint_type != CONSUMER) {
+                continue;
+            }
+            const auto dfb = std::find_if(
+                spec.dataflow_buffers.begin(), spec.dataflow_buffers.end(), [&](const DataflowBufferSpec& d) {
+                    return d.unique_id == binding.dfb_spec_name;
+                });
+            if (dfb->data_format_metadata == tt::DataFormat::Float32 &&
+                !compute_hw.unpack_modes.contains(binding.dfb_spec_name)) {
+                compute_hw.unpack_modes[binding.dfb_spec_name] = UnpackMode::UnpackToSrc;
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
-    // Runtime args
+    // Tensor parameters and run args
     // ------------------------------------------------------------------------
-    const uint32_t input_addr = input_tensor.mesh_buffer().address();
-    const uint32_t output_addr = output_tensor.mesh_buffer().address();
-    const uint32_t gamma_addr = has_gamma ? gamma->mesh_buffer().address() : 0u;
-    const uint32_t beta_addr = has_beta ? beta->mesh_buffer().address() : 0u;
-    const uint32_t input_mask_addr = input_mask->mesh_buffer().address();
-    const uint32_t stats_dram_addr = use_mux ? stats_dram_buffer->address() : 0u;
-
-    uint32_t out_ready_sem_bank_addr = 0;
-    if (use_mux) {
-        TT_FATAL(!args.multi_device_global_semaphore.empty(), "ring_size>1 requires a GlobalSemaphore");
-        out_ready_sem_bank_addr = args.multi_device_global_semaphore.at(0).address();
+    ProgramRunArgs run_args;
+    auto add_tensor = [&](const TensorParamName& name, const Tensor& tensor) {
+        const auto& mesh_tensor = tensor.mesh_tensor();
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = name, .spec = mesh_tensor.tensor_spec()});
+        run_args.tensor_args.emplace(name, mesh_tensor);
+    };
+    add_tensor(INPUT, input_tensor);
+    add_tensor(OUTPUT, output_tensor);
+    if (has_gamma) {
+        add_tensor(GAMMA, gamma.value());
     }
+    if (has_beta) {
+        add_tensor(BETA, beta.value());
+    }
+    add_tensor(INPUT_MASK, input_mask.value());
 
     const tt::tt_metal::NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
 
     CoreCoord forwarder_virtual = {};
     if (use_mux) {
         forwarder_virtual = mesh_device->worker_core_from_logical_core(forwarder_cores[0]);
+    }
+
+    KernelRunArgs reader_sender_run_args{.kernel = READER_SENDER};
+    KernelRunArgs reader_receiver_run_args{.kernel = READER_RECEIVER};
+    for (auto* reader_run_args : {&reader_sender_run_args, &reader_receiver_run_args}) {
+        reader_run_args->common_runtime_arg_values = {{"num_channels_tiles", Wt}};
+    }
+    if (use_mux) {
+        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_x", forwarder_virtual.x);
+        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_y", forwarder_virtual.y);
+        reader_sender_run_args.common_runtime_arg_values.emplace("my_forwarder_index", 0u);  // single forwarder
     }
 
     for (size_t i = 0; i < mcast_groups.size(); ++i) {
@@ -782,7 +789,6 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
             const CoreCoord core = group[j];
             const CoreCoord virtual_core = virtual_group[j];
             const uint32_t in0_start_id = per_core_Mt * Wt * virtual_core.y + per_core_Nt * virtual_core.x;
-            const uint32_t out_tile_start_id = in0_start_id;
 
             if (j == 0) {  // mcast-group master (sender reader + fabric)
                 std::vector<CoreCoord> mcast_group_first;
@@ -798,94 +804,92 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
                 if (reader_noc == NOC::NOC_1) {
                     std::swap(mcast_start, mcast_end);
                 }
-
-                std::vector<uint32_t> rt;
-                rt.push_back(input_addr);
-                rt.push_back(output_addr);
-                rt.push_back(in0_start_id);
-                rt.push_back(out_tile_start_id);
-                rt.push_back(Wt);
-                rt.push_back(static_cast<uint32_t>(!mcast_group_first.empty()));
-                rt.push_back(static_cast<uint32_t>(!mcast_group_last.empty()));
-                rt.push_back(mcast_start.x);
-                rt.push_back(mcast_start.y);
-                rt.push_back(mcast_end.x);
-                rt.push_back(mcast_end.y);
-                rt.push_back(mcast_group_first.empty() ? (mcast_group_mid.size() - 1) : mcast_group_mid.size());
-
+                // The first / last group rectangles are only read when their flag is set; nodes
+                // without one get zeros.
+                CoreCoord first_start{0, 0};
+                CoreCoord first_end{0, 0};
+                uint32_t num_mcast_cores_first_group = 0;
                 if (!mcast_group_first.empty()) {
-                    CoreCoord fs = device->worker_core_from_logical_core(mcast_group_first.front());
-                    CoreCoord fe = device->worker_core_from_logical_core(mcast_group_first.back());
-                    rt.push_back(fs.x);
-                    rt.push_back(fs.y);
-                    rt.push_back(fe.x);
-                    rt.push_back(fe.y);
-                    rt.push_back(mcast_group_first.size() - 1);
+                    first_start = device->worker_core_from_logical_core(mcast_group_first.front());
+                    first_end = device->worker_core_from_logical_core(mcast_group_first.back());
+                    num_mcast_cores_first_group = mcast_group_first.size() - 1;
                 }
+                CoreCoord last_start{0, 0};
+                CoreCoord last_end{0, 0};
+                uint32_t num_mcast_cores_last_group = 0;
                 if (!mcast_group_last.empty()) {
-                    CoreCoord ls = device->worker_core_from_logical_core(mcast_group_last.front());
-                    CoreCoord le = device->worker_core_from_logical_core(mcast_group_last.back());
-                    rt.push_back(ls.x);
-                    rt.push_back(ls.y);
-                    rt.push_back(le.x);
-                    rt.push_back(le.y);
-                    rt.push_back(mcast_group_last.size());
+                    last_start = device->worker_core_from_logical_core(mcast_group_last.front());
+                    last_end = device->worker_core_from_logical_core(mcast_group_last.back());
+                    num_mcast_cores_last_group = mcast_group_last.size();
                 }
-
-                std::vector<uint32_t> noc_x;
-                std::vector<uint32_t> noc_y;
-                for (const auto& gcore : group) {
-                    CoreCoord vc = device->worker_core_from_logical_core(gcore);
-                    noc_x.push_back(vc.x);
-                    noc_y.push_back(vc.y);
-                }
-                rt.insert(rt.end(), noc_x.begin(), noc_x.end());
-                rt.insert(rt.end(), noc_y.begin(), noc_y.end());
-
+                AddRuntimeArgsForNode(
+                    reader_sender_run_args.runtime_arg_values,
+                    core,
+                    {
+                        {"start_id", in0_start_id},
+                        {"has_mcast_first_group", static_cast<uint32_t>(!mcast_group_first.empty())},
+                        {"has_mcast_last_group", static_cast<uint32_t>(!mcast_group_last.empty())},
+                        {"mcast_dest_noc_start_x", mcast_start.x},
+                        {"mcast_dest_noc_start_y", mcast_start.y},
+                        {"mcast_dest_noc_end_x", mcast_end.x},
+                        {"mcast_dest_noc_end_y", mcast_end.y},
+                        {"num_mcast_cores_mid_group",
+                         static_cast<uint32_t>(
+                             mcast_group_first.empty() ? (mcast_group_mid.size() - 1) : mcast_group_mid.size())},
+                        {"mcast_first_group_dest_noc_start_x", first_start.x},
+                        {"mcast_first_group_dest_noc_start_y", first_start.y},
+                        {"mcast_first_group_dest_noc_end_x", first_end.x},
+                        {"mcast_first_group_dest_noc_end_y", first_end.y},
+                        {"num_mcast_cores_first_group", num_mcast_cores_first_group},
+                        {"mcast_last_group_dest_noc_start_x", last_start.x},
+                        {"mcast_last_group_dest_noc_start_y", last_start.y},
+                        {"mcast_last_group_dest_noc_end_x", last_end.x},
+                        {"mcast_last_group_dest_noc_end_y", last_end.y},
+                        {"num_mcast_cores_last_group", num_mcast_cores_last_group},
+                    });
                 if (use_mux) {
-                    // welford_reader_mcast_sender_unary_gn.cpp locates the fabric block from the
-                    // end of the noc_coord_x/y lists, whose offset depends on which optional mcast
-                    // sub-group blocks this core emitted. Keep the two layouts in agreement.
-                    const size_t kernel_noc_arg_base = (!mcast_group_first.empty() && !mcast_group_last.empty()) ? 22u
-                                                       : (!mcast_group_first.empty() || !mcast_group_last.empty())
-                                                           ? 17u
-                                                           : 12u;
-                    const size_t kernel_fabric_base = kernel_noc_arg_base + 2u * group.size();
-                    TT_FATAL(
-                        rt.size() == kernel_fabric_base,
-                        "sender reader runtime-arg layout mismatch: host writes the fabric block at index {}, "
-                        "the kernel reads it at index {}",
-                        rt.size(),
-                        kernel_fabric_base);
                     TT_FATAL(
                         group.size() == num_cores_per_mcast_group,
                         "mcast group {} has {} cores but the kernel is compiled with num_cores_per_mcast_group={}",
                         i,
                         group.size(),
                         num_cores_per_mcast_group);
-                    rt.push_back(stats_dram_addr);
-                    rt.push_back(static_cast<uint32_t>(forwarder_virtual.x));
-                    rt.push_back(static_cast<uint32_t>(forwarder_virtual.y));
-                    rt.push_back(static_cast<uint32_t>(i));  // my_slot = master index
-                    rt.push_back(0u);                        // my_forwarder_index (single forwarder)
+                    AddRuntimeArgsForNode(
+                        reader_sender_run_args.runtime_arg_values,
+                        core,
+                        {{"my_slot", static_cast<uint32_t>(i)}});  // master index
                 }
-                desc.kernels[kSenderReaderKernelIdx].runtime_args.emplace_back(core, std::move(rt));
+                std::vector<uint32_t> noc_x;
+                std::vector<uint32_t> noc_y;
+                noc_x.reserve(group.size());
+                noc_y.reserve(group.size());
+                for (const auto& gcore : group) {
+                    const CoreCoord vc = device->worker_core_from_logical_core(gcore);
+                    noc_x.push_back(vc.x);
+                    noc_y.push_back(vc.y);
+                }
+                reader_sender_run_args.runtime_array_arg_values["noc_coord_x"][core] = noc_x;
+                reader_sender_run_args.runtime_array_arg_values["noc_coord_y"][core] = noc_y;
             } else {  // receiver reader
-                CoreCoord sender_virtual = device->worker_core_from_logical_core(group.front());
-                std::vector<uint32_t> rt = {
-                    input_addr,
-                    output_addr,
-                    in0_start_id,
-                    out_tile_start_id,
-                    Wt,
-                    static_cast<uint32_t>(sender_virtual.x),
-                    static_cast<uint32_t>(sender_virtual.y)};
-                desc.kernels[receiver_reader_kernel_idx(use_mux)].runtime_args.emplace_back(core, std::move(rt));
+                const CoreCoord sender_virtual = device->worker_core_from_logical_core(group.front());
+                AddRuntimeArgsForNode(
+                    reader_receiver_run_args.runtime_arg_values,
+                    core,
+                    {
+                        {"start_id", in0_start_id},
+                        {"mcast_sender_noc_x", static_cast<uint32_t>(sender_virtual.x)},
+                        {"mcast_sender_noc_y", static_cast<uint32_t>(sender_virtual.y)},
+                    });
             }
         }
     }
 
-    // Writer RT args (welford GN) per reduction core, with per-column gamma/beta/mask offsets.
+    // Writer run args per reduction core, with per-column gamma/beta/mask offsets.
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    writer_run_args.common_runtime_arg_values = {
+        {"eps", std::bit_cast<uint32_t>(args.eps)},
+        {"num_channels_tiles", Wt},
+    };
     uint32_t gamma_tile_start_id = 0;
     uint32_t beta_tile_start_id = 0;
     uint32_t input_mask_tile_start_id = 0;
@@ -909,132 +913,189 @@ ProgramDescriptor DitFusedDistributedGroupnormMeshWorkloadFactory::create_descri
             input_mask_tile_start_id = (input_mask_tile_start_id + input_mask_num_tiles_per_core) %
                                        (input_mask->physical_volume() / (tile_h * tile_w));
         }
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"out_start_id", out_tile_start_id},
+                {"gamma_tile_start_id", gamma_tile_start_id},
+                {"beta_tile_start_id", beta_tile_start_id},
+                {"input_mask_tile_start_id", input_mask_tile_start_id},
+            });
+    }
 
-        std::vector<uint32_t> writer_rt = {
-            std::bit_cast<uint32_t>(args.eps),
-            output_addr,
-            gamma_addr,
-            beta_addr,
-            input_mask_addr,
-            out_tile_start_id,  // per-core output page start
-            gamma_tile_start_id,
-            beta_tile_start_id,
-            input_mask_tile_start_id,
-            Wt,
+    spec.semaphores = {
+        SemaphoreSpec{.unique_id = REDUCE_SENDER_SEM, .target_nodes = all_reduction_cores},
+        SemaphoreSpec{.unique_id = REDUCE_RECEIVER_SEM, .target_nodes = all_reduction_cores},
+    };
+    spec.kernels = {reader_sender_spec, writer_spec, compute_spec};
+    spec.work_units = {WorkUnitSpec{
+        .name = "senders",
+        .kernels = {READER_SENDER, WRITER, COMPUTE},
+        .target_nodes = mcast_sender_cores,
+    }};
+    run_args.kernel_run_args = {reader_sender_run_args, writer_run_args};
+    if (has_receivers) {
+        spec.kernels.push_back(reader_receiver_spec);
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "receivers",
+            .kernels = {READER_RECEIVER, WRITER, COMPUTE},
+            .target_nodes = mcast_receiver_cores,
+        });
+        run_args.kernel_run_args.push_back(reader_receiver_run_args);
+    }
+
+    // ------------------------------------------------------------------------
+    // Forwarder (single fabric ring all-gather, coalescing all masters' sub-sticks).
+    // ------------------------------------------------------------------------
+    if (use_mux) {
+        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
+        TT_FATAL(
+            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
+                ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
+            "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
+        const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
+            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
+        const CoreCoord forwarder_core = forwarder_cores[0];
+        const uint32_t packet_bytes = num_masters * stick_bytes;  // one coalesced packet
+
+        KernelSpec forwarder_spec{
+            .unique_id = FORWARDER,
+            .source = ccl_kernel_base + "dataflow/dit_fused_norm_forwarder.cpp",
+            .compile_time_args =
+                {
+                    {"ring_size", args.ring_size},
+                    {"num_forwarders", num_forwarders},
+                    {"stick_bytes", stick_bytes},
+                    {"packet_bytes", packet_bytes},
+                    {"max_rounds", max_rounds},
+                    {"num_chunks_per_device", num_chunks_per_device},
+                },
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names = {"forwarder_index", "group_size"},
+                    .common_runtime_arg_names = {"my_device_index"},
+                    .runtime_array_args =
+                        {
+                            {.name = "worker_noc_x", .size = num_masters},
+                            {.name = "worker_noc_y", .size = num_masters},
+                        },
+                    .common_runtime_array_args =
+                        {
+                            {.name = "forward_route", .size = static_cast<uint32_t>(forward_route.size())},
+                            {.name = "backward_route", .size = static_cast<uint32_t>(backward_route.size())},
+                            {.name = "present_count", .size = max_rounds},
+                        },
+                },
+            .hw_config = ttnn::create_writer_datamovement_config(),
         };
-        desc.kernels[kWriterKernelIdx].runtime_args.emplace_back(core, std::move(writer_rt));
-    }
+        forwarder_spec.semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"},
+            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"},
+        };
+        forwarder_spec.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = STATS_DRAM, .accessor_name = "stats_dram"});
+        forwarder_spec.global_semaphore_bindings.push_back(
+            GlobalSemaphoreBinding{.global_semaphore_parameter_name = OUT_READY, .accessor_name = "out_ready"});
+        forwarder_spec.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
 
-    // Forwarder RT args: gather all masters' NoC coords (slot order), present_count = num_masters.
-    if (num_forwarders > 0) {
+        // The chip's fabric connections, one spec per side it has.
         const auto local_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-        for (uint32_t f = 0; f < num_forwarders; f++) {
-            const auto& core = forwarder_cores[f];
-            std::vector<uint32_t> fwd_rt = {stats_dram_addr, out_ready_sem_bank_addr, device_index};
-            fwd_rt.insert(fwd_rt.end(), forward_route.begin(), forward_route.end());
-            fwd_rt.insert(fwd_rt.end(), backward_route.begin(), backward_route.end());
-            for (uint32_t m = 0; m < num_masters; m++) {
-                CoreCoord mv = device->worker_core_from_logical_core(mcast_groups[m].front());
-                fwd_rt.push_back(static_cast<uint32_t>(mv.x));
-                fwd_rt.push_back(static_cast<uint32_t>(mv.y));
+        for (const auto& [side, neighbor] :
+             {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
+            if (!neighbor.has_value()) {
+                continue;
             }
-            fwd_rt.push_back(num_masters);  // present_count[0]
-            fwd_rt.push_back(forward_fabric_node_id.has_value() ? 1u : 0u);
-            if (forward_fabric_node_id.has_value()) {
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    local_node_id,
-                    forward_fabric_node_id.value(),
-                    /*link_idx=*/f,
-                    desc,
-                    core,
-                    fwd_rt);
-            }
-            fwd_rt.push_back(backward_fabric_node_id.has_value() ? 1u : 0u);
-            if (backward_fabric_node_id.has_value()) {
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    local_node_id,
-                    backward_fabric_node_id.value(),
-                    /*link_idx=*/f,
-                    desc,
-                    core,
-                    fwd_rt);
-            }
-            desc.kernels[kForwarderKernelIdx + f].runtime_args.emplace_back(core, std::move(fwd_rt));
+            tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> links;
+            links.emplace(forwarder_core, 0u);
+            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                .unique_id = side,
+                .targets =
+                    ttnn::experimental::ccl::dit_fused_norm_fabric_target(*mesh_device, local_node_id, *neighbor),
+                .links = std::move(links),
+            });
+            forwarder_spec.advanced_options.fabric_connection_bindings.push_back(
+                tt::tt_metal::experimental::FabricConnectionBinding{
+                    .fabric_connections_spec_name = side,
+                    .accessor_name = side.get(),
+                });
         }
+
+        KernelRunArgs forwarder_run_args{.kernel = FORWARDER};
+        forwarder_run_args.common_runtime_arg_values = {{"my_device_index", device_index}};
+        std::vector<uint32_t> master_noc_x;
+        std::vector<uint32_t> master_noc_y;
+        for (uint32_t m = 0; m < num_masters; m++) {
+            const CoreCoord mv = device->worker_core_from_logical_core(mcast_groups[m].front());
+            master_noc_x.push_back(mv.x);
+            master_noc_y.push_back(mv.y);
+        }
+        // One forwarder coalescing every master.
+        AddRuntimeArgsForNode(
+            forwarder_run_args.runtime_arg_values,
+            forwarder_core,
+            {{"forwarder_index", 0u}, {"group_size", num_masters}});
+        forwarder_run_args.runtime_array_arg_values["worker_noc_x"][forwarder_core] = master_noc_x;
+        forwarder_run_args.runtime_array_arg_values["worker_noc_y"][forwarder_core] = master_noc_y;
+        forwarder_run_args.common_runtime_array_arg_values = {
+            {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
+            {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
+            {"present_count", std::vector<uint32_t>(max_rounds, num_masters)},
+        };
+
+        // The packet scratchpad is at one L1 address on every master and the forwarder; the arrival and go
+        // semaphores live on the same cores.
+        const CoreRangeSet fabric_cores = mcast_sender_cores.merge(forwarder_core_set);
+        tt::tt_metal::ScratchpadSpec packet_spec{.unique_id = PACKET, .size_per_node = 2 * packet_bytes};
+        packet_spec.advanced_options.override_placement = fabric_cores;
+        spec.scratchpads = {
+            std::move(packet_spec),
+            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_LOCAL, .size_per_node = stick_bytes},
+            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_GATHERED, .size_per_node = stick_bytes * args.ring_size},
+        };
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = ARRIVAL_SEM, .target_nodes = fabric_cores});
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = GO_SEM, .target_nodes = fabric_cores});
+        spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = OUT_READY});
+        run_args.global_semaphore_args.emplace(OUT_READY, std::cref(args.global_semaphores.at(0)));
+        add_tensor(STATS_DRAM, *stats_dram_tensor);
+
+        spec.kernels.push_back(std::move(forwarder_spec));
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "forwarder", .kernels = {FORWARDER}, .target_nodes = forwarder_core_set});
+        run_args.kernel_run_args.push_back(std::move(forwarder_run_args));
     }
 
-    return desc;
+    return {
+        .range = program_range,
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+}  // namespace
 
-void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+ttnn::device_operation::MeshWorkloadArtifacts
+DitFusedDistributedGroupnormMeshWorkloadFactory::create_mesh_workload_artifacts(
     const DitFusedDistributedGroupnormParams& operation_attributes,
     const DitFusedDistributedGroupnormInputs& tensor_args,
     std::vector<Tensor>& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
-    const bool use_mux = operation_attributes.ring_size > 1;
-    const uint32_t input_addr = tensor_args.input.mesh_buffer().address();
-    const uint32_t output_addr = tensor_return_value.at(0).mesh_buffer().address();
-    const uint32_t gamma_addr = tensor_args.gamma.has_value() ? tensor_args.gamma->mesh_buffer().address() : 0u;
-    const uint32_t beta_addr = tensor_args.beta.has_value() ? tensor_args.beta->mesh_buffer().address() : 0u;
-    const uint32_t input_mask_addr = tensor_args.input_mask->mesh_buffer().address();
-    const uint32_t stats_dram_addr = use_mux ? tensor_return_value.at(1).mesh_buffer().address() : 0u;
-    const uint32_t out_ready_sem_addr =
-        use_mux ? operation_attributes.multi_device_global_semaphore.at(0).address() : 0u;
-
-    // Master / sender reader: input, output, and (fabric) the stats DRAM address.
-    for (auto& args_by_y : GetRuntimeArgs(program, kSenderReaderKernelIdx)) {
-        for (auto& a : args_by_y) {
-            if (a.size() == 0) {
-                continue;
-            }
-            a[0] = input_addr;
-            a[1] = output_addr;
-            if (use_mux) {
-                a[a.size() - kSenderFabricBlockArgs] = stats_dram_addr;
-            }
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    for (const auto& range : tensor_coords.ranges()) {
+        // The local path (ring_size == 1) runs one program per range; the all-gather path one per chip, whose
+        // device index, fabric routes and fabric sides differ.
+        if (operation_attributes.ring_size <= 1) {
+            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
+                operation_attributes, range.start_coord(), range, tensor_args, tensor_return_value));
+            continue;
+        }
+        for (const auto& coord : range) {
+            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
+                operation_attributes, coord, ttnn::MeshCoordinateRange(coord), tensor_args, tensor_return_value));
         }
     }
-
-    // Writer (all reduction cores): output, gamma, beta, mask.
-    for (auto& args_by_y : GetRuntimeArgs(program, kWriterKernelIdx)) {
-        for (auto& a : args_by_y) {
-            if (a.size() == 0) {
-                continue;
-            }
-            a[1] = output_addr;
-            a[2] = gamma_addr;
-            a[3] = beta_addr;
-            a[4] = input_mask_addr;
-        }
-    }
-
-    if (use_mux) {
-        for (auto& args_by_y : GetRuntimeArgs(program, kForwarderKernelIdx)) {
-            for (auto& a : args_by_y) {
-                if (a.size() != 0) {
-                    a[0] = stats_dram_addr;
-                    a[1] = out_ready_sem_addr;
-                }
-            }
-        }
-    }
-
-    // Receiver reader (non-master reduction cores, present when the writer runs on more cores than the masters).
-    if (count_cores_with_runtime_args(program, kWriterKernelIdx) >
-        count_cores_with_runtime_args(program, kSenderReaderKernelIdx)) {
-        for (auto& args_by_y : GetRuntimeArgs(program, receiver_reader_kernel_idx(use_mux))) {
-            for (auto& a : args_by_y) {
-                if (a.size() != 0) {
-                    a[0] = input_addr;
-                    a[1] = output_addr;
-                }
-            }
-        }
-    }
+    return artifacts;
 }
 
 }  // namespace ttnn::experimental::prim

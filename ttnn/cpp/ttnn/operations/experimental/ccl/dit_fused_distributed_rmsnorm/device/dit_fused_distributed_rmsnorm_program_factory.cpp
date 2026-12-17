@@ -17,15 +17,17 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt_stl/small_vector.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/experimental/ccl/dit_fused_norm_common/dit_fused_norm_fabric.hpp"
 #include "ttnn/operations/math.hpp"
 
 using namespace tt::tt_metal;
@@ -397,36 +399,9 @@ tt::tt_metal::TensorSpec make_stats_tensor_spec(const DitFusedDistributedRmsnorm
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-namespace dyn = dit_fused_distributed_rmsnorm_dynamic;
-
 // Cores are placed row-major over the compute grid: worker w takes index w and forwarder f takes num_workers + f.
 CoreCoord placed_core(const CoreCoord& grid_size, uint32_t index) {
     return CoreCoord(index % grid_size.x, index / grid_size.x);
-}
-
-// Number of cores holding per-core runtime args for kernel_idx in a built program.
-uint32_t count_cores_with_runtime_args(const Program& program, uint32_t kernel_idx) {
-    uint32_t count = 0;
-    for (const auto& args_by_y : tt::tt_metal::GetRuntimeArgs(program, kernel_idx)) {
-        for (const auto& args : args_by_y) {
-            if (args.size() != 0) {
-                ++count;
-            }
-        }
-    }
-    return count;
-}
-
-// override_runtime_arguments() patches kernels by the dit_fused_distributed_rmsnorm_dynamic indices, so a push-order
-// change must fail here on the cache miss instead of patching the wrong kernel on every hit.
-void check_kernel_index(size_t pushed_idx, uint32_t expected_idx, const char* kernel_name) {
-    TT_FATAL(
-        pushed_idx == expected_idx,
-        "dit_fused_distributed_rmsnorm {} kernel was pushed at index {}, but override_runtime_arguments() patches "
-        "index {}",
-        kernel_name,
-        pushed_idx,
-        expected_idx);
 }
 
 bool fuses_rope(const DitFusedDistributedRmsnormInputs& tensor_args) {
@@ -438,124 +413,54 @@ bool uses_recip_lut(const DitFusedDistributedRmsnormParams& args, const DitFused
     return args.norm_type == DitFusedNormType::LAYERNORM && tensor_args.reciprocals.has_value();
 }
 
-Buffer* required_buffer(const Tensor& tensor, const char* name) {
-    Buffer* const buffer = tensor.buffer();
-    TT_FATAL(buffer != nullptr, "dit_fused_distributed_rmsnorm {} buffer is null", name);
-    return buffer;
-}
-
-Buffer* optional_buffer(const std::optional<const Tensor>& tensor, const char* name) {
-    return tensor.has_value() ? required_buffer(*tensor, name) : nullptr;
-}
-
-uint32_t address_of(const Buffer* buffer) { return buffer != nullptr ? static_cast<uint32_t>(buffer->address()) : 0u; }
-
-// The stats DRAM scratch at tensor_return_value[1]; allocated only on the all-gather path.
-Buffer* stats_scratch_buffer(const std::vector<Tensor>& tensor_return_value) {
-    TT_FATAL(
-        tensor_return_value.size() > 1,
-        "dit_fused_distributed_rmsnorm requires a stats DRAM scratch tensor at tensor_return_value[1] on the "
-        "all-gather path");
-    return required_buffer(tensor_return_value[1], "stats DRAM scratch");
-}
-
-uint32_t out_ready_semaphore_address(const DitFusedDistributedRmsnormParams& args) {
-    TT_FATAL(
-        !args.multi_device_global_semaphore.empty(),
-        "TP>1 requires at least one GlobalSemaphore in multi_device_global_semaphore");
-    return static_cast<uint32_t>(args.multi_device_global_semaphore.front().address());
-}
-
-// Reader and writer common runtime args in slot order. Buffer* entries become buffer bindings on the descriptor
-// and address patches on a hit; the one plain word is the live tile-row count, which the program hash excludes,
-// so override_runtime_arguments() re-applies it on every hit. Slot order and gating live only here; absent or
-// unused tensors stay null and read as 0.
-using CommonArg = std::variant<Buffer*, uint32_t>;
-using CommonArgs = ttsl::SmallVector<CommonArg>;
-
-CommonArgs reader_common_args(
+// Every tensor parameter of a program, by name: declared on a cache miss and rebound by name on every hit.
+std::vector<std::pair<TensorParamName, const MeshTensor*>> program_tensors(
     const DitFusedDistributedRmsnormParams& args,
     const DitFusedDistributedRmsnormInputs& tensor_args,
-    uint32_t num_tile_rows) {
-    const bool fuse_rope = fuses_rope(tensor_args);
-    CommonArgs slots = {
-        required_buffer(tensor_args.input, "input"),
-        optional_buffer(tensor_args.weight, "weight"),
-        optional_buffer(tensor_args.bias, "bias"),
-        fuse_rope ? optional_buffer(tensor_args.rope_cos, "rope_cos") : nullptr,
-        fuse_rope ? optional_buffer(tensor_args.rope_sin, "rope_sin") : nullptr,
-        uses_recip_lut(args, tensor_args) ? optional_buffer(tensor_args.reciprocals, "reciprocals") : nullptr,
-        // dyn::kReaderRowsSlot: before the optional map address so the slot is the same with and without it.
-        num_tile_rows,
+    const std::vector<Tensor>& tensor_return_value) {
+    std::vector<std::pair<TensorParamName, const MeshTensor*>> tensors = {
+        {TensorParamName{"input"}, &tensor_args.input.mesh_tensor()},
+        {TensorParamName{"output"}, &tensor_return_value.at(0).mesh_tensor()},
     };
-    if (tensor_args.affine_tile_row_map.has_value()) {
-        slots.push_back(required_buffer(*tensor_args.affine_tile_row_map, "affine_tile_row_map"));
-    }
-    return slots;
-}
-
-CommonArgs writer_common_args(
-    const DitFusedDistributedRmsnormInputs& tensor_args,
-    const std::vector<Tensor>& tensor_return_value,
-    bool use_mux,
-    uint32_t num_tile_rows) {
-    CommonArgs slots = {
-        required_buffer(tensor_return_value.at(0), "output"),
-        fuses_rope(tensor_args) ? optional_buffer(tensor_args.transformation_mat, "transformation_mat") : nullptr,
-    };
-    if (use_mux) {
-        slots.push_back(stats_scratch_buffer(tensor_return_value));
-    }
-    slots.push_back(num_tile_rows);  // dyn::kDrainWriterRowsSlot / dyn::kWorkerWriterRowsSlot
-    return slots;
-}
-
-// The kernels read the rows word at a pinned slot; a table change must fail here on the cache miss.
-void check_rows_slot(const CommonArgs& slots, uint32_t expected_slot, const char* kernel_name) {
-    TT_FATAL(
-        expected_slot < slots.size() && std::holds_alternative<uint32_t>(slots[expected_slot]),
-        "dit_fused_distributed_rmsnorm {} common args do not carry the tile-row count at slot {}",
-        kernel_name,
-        expected_slot);
-}
-
-uint32_t common_arg_value(const CommonArg& arg) {
-    if (const auto* buffer = std::get_if<Buffer*>(&arg)) {
-        return address_of(*buffer);
-    }
-    return std::get<uint32_t>(arg);
-}
-
-KernelDescriptor::RTArgList to_rt_arg_list(const CommonArgs& slots) {
-    KernelDescriptor::RTArgList args;
-    args.reserve(slots.size());
-    for (const auto& slot : slots) {
-        if (const auto* buffer = std::get_if<Buffer*>(&slot)) {
-            args.push_back(*buffer);
-        } else {
-            args.push_back(std::get<uint32_t>(slot));
+    const auto add = [&tensors](const char* name, const std::optional<const Tensor>& tensor) {
+        if (tensor.has_value()) {
+            tensors.emplace_back(TensorParamName{name}, &tensor->mesh_tensor());
         }
+    };
+    add("weight", tensor_args.weight);
+    add("bias", tensor_args.bias);
+    if (fuses_rope(tensor_args)) {
+        add("rope_cos", tensor_args.rope_cos);
+        add("rope_sin", tensor_args.rope_sin);
+        add("transformation_mat", tensor_args.transformation_mat);
     }
-    return args;
+    if (uses_recip_lut(args, tensor_args)) {
+        add("reciprocals", tensor_args.reciprocals);
+    }
+    add("affine_tile_row_map", tensor_args.affine_tile_row_map);
+    if (!is_local_norm(args)) {
+        TT_FATAL(
+            tensor_return_value.size() > 1,
+            "dit_fused_distributed_rmsnorm requires a stats DRAM scratch tensor at tensor_return_value[1] on the "
+            "all-gather path");
+        tensors.emplace_back(TensorParamName{"stats_dram"}, &tensor_return_value[1].mesh_tensor());
+    }
+    return tensors;
 }
 
-ProgramDescriptor build_program_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const DitFusedDistributedRmsnormParams& args,
     const ttnn::MeshCoordinate& mesh_coordinate,
+    const ttnn::MeshCoordinateRange& program_range,
     const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value) {
-    Tensor& output_tensor = tensor_return_value.at(0);
+    std::vector<Tensor>& tensor_return_value,
+    const std::vector<GlobalSemaphore>& global_semaphores) {
     const auto& input_tensor = tensor_args.input;
     const auto& weight = tensor_args.weight;
     const auto& bias = tensor_args.bias;
-    const auto& trans_mat = tensor_args.transformation_mat;
     const auto& rope_cos = tensor_args.rope_cos;
-    const auto& rope_sin = tensor_args.rope_sin;
-    const auto& reciprocals = tensor_args.reciprocals;
     const auto& tile_row_map = tensor_args.affine_tile_row_map;
     const bool use_tile_row_map = tile_row_map.has_value();
-
-    ProgramDescriptor desc;
 
     const auto& input_shape = input_tensor.padded_shape();
     const uint32_t W = input_shape[-1];                            // hidden dim per device
@@ -687,7 +592,6 @@ ProgramDescriptor build_program_descriptor(
         max_cores);
 
     const uint32_t workers_per_forwarder = use_mux ? tt::div_up(num_workers, num_forwarders) : num_workers;
-    const uint32_t max_rounds = sizing.max_rounds;  // forwarder round == tile-row, at capacity
 
     // [worker_0..N-1, forwarder_0..F-1] on the device grid (row-major).
     std::vector<CoreCoord> worker_cores;
@@ -709,11 +613,6 @@ ProgramDescriptor build_program_descriptor(
     for (const auto& c : forwarder_cores) {
         forwarder_core_set = forwarder_core_set.merge(CoreRangeSet({CoreRange(c, c)}));
     }
-    // Grid-wide set: the packet CB + sync semaphores are created here so their
-    // L1 address is identical on every worker and forwarder core — a worker
-    // learns its forwarder's packet base / sem addr from its OWN
-    // CircularBuffer(packet_cb).get_write_ptr() / Semaphore(id), no cross-core address args.
-    const CoreRangeSet all_core_set({core_grid});
 
     // Partition helpers: worker w -> forwarder (w / wpf), slot (w % wpf). The contiguous tile-row
     // split is derived on device from the runtime row count (runtime_length.hpp).
@@ -826,7 +725,7 @@ ProgramDescriptor build_program_descriptor(
     // welford_zero_cb is resident for LN regardless of layout; reserve it from the cap too.
     l1_cap_bytes -= welford_zero_bytes;
     l1_cap_bytes -= tile_row_map_bytes;
-    // weight/bias CB tile counts — MUST match the add_cb sizing below. All modes hold ONE
+    // weight/bias CB tile counts — MUST match the add_dfb sizing below. All modes hold ONE
     // row (num_tile_cols): broadcast resident, per-token / per-batch streamed per row.
     const uint32_t weight_cb_tiles_est = has_weight ? num_tile_cols : 0u;
     const uint32_t bias_cb_tiles_est = has_bias ? num_tile_cols : 0u;
@@ -887,10 +786,6 @@ ProgramDescriptor build_program_descriptor(
     // so the caller's stats buffer (window/pages) matches. feat-2048 per-head RoPE
     // still can't fit even one row -> clean compile-time CB-alloc OOM (needs
     // cos/sin streaming, a separate change), NOT a hang.
-    // Forwarder AG: DRAM pages per device = num_forwarders * max_rounds (one page
-    // per forwarder per row-round). Page idx = my_device*num_chunks_per_device +
-    // forwarder*max_rounds + round, with both counts derived on device from the live rows.
-    const uint32_t num_chunks_per_device = sizing.num_chunks_per_device;
     TT_FATAL(
         !streaming_low_l1 || (num_tile_cols % block_size == 0),
         "dit_fused_distributed_rmsnorm streaming low-L1 path requires num_tile_cols ({}) divisible by block_size "
@@ -933,71 +828,20 @@ ProgramDescriptor build_program_descriptor(
     // the matching tile on every remote chip. (A per-chip `tt_metal::CreateBuffer`
     // does NOT give that guarantee on submeshes; that mismatch caused TP=2
     // LINE NaN bugs where fabric mcasts landed at the wrong remote page.)
-    Buffer* const stats_dram_buffer = use_mux ? stats_scratch_buffer(tensor_return_value) : nullptr;
 
-    // Every CB below is an intermediate L1 buffer; none is tensor-backed.
-    const auto add_cb = [&desc](
-                            uint32_t cb_id,
-                            const CoreRangeSet& cores,
-                            uint32_t page_size,
-                            uint32_t num_pages,
-                            tt::DataFormat data_format) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = num_pages * page_size,
-            .core_ranges = cores,
-            .format_descriptors = {CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_id),
-                .data_format = data_format,
-                .page_size = page_size,
-            }},
+    // ------------------------------------------------------------------------
+    // Dataflow buffers (on worker cores). Names follow the kernels' dfb:: tokens; both compute kernels
+    // construct a subset, so every DFB is declared and stubs keep a one-tile size.
+    // ------------------------------------------------------------------------
+    ProgramSpec spec{.name = "dit_fused_distributed_rmsnorm"};
+    const auto add_dfb = [&spec](const char* name, uint32_t entry_size, uint32_t num_entries, tt::DataFormat df) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = entry_size,
+            .num_entries = num_entries,
+            .data_format_metadata = df,
         });
     };
-
-    // ------------------------------------------------------------------------
-    // CB allocations (on worker cores)
-    // ------------------------------------------------------------------------
-    constexpr uint32_t input_cb_id = tt::CBIndex::c_0;
-    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_1;
-    constexpr uint32_t stats_gathered_cb_id = tt::CBIndex::c_2;
-    constexpr uint32_t weight_cb_id = tt::CBIndex::c_3;
-    constexpr uint32_t reduce_scalar_sum_cb_id = tt::CBIndex::c_4;
-    constexpr uint32_t reduce_scalar_avg_cb_id = tt::CBIndex::c_5;
-    constexpr uint32_t epsilon_cb_id = tt::CBIndex::c_6;
-    constexpr uint32_t reduce_result_cb_id = tt::CBIndex::c_7;
-    constexpr uint32_t intermediate_cb_id = tt::CBIndex::c_8;
-    constexpr uint32_t pre_intermediate_cb_id = tt::CBIndex::c_9;
-    constexpr uint32_t output_cb_id = tt::CBIndex::c_10;
-    constexpr uint32_t transformation_mat_cb_id = tt::CBIndex::c_11;
-    constexpr uint32_t rope_cos_cb_id = tt::CBIndex::c_12;
-    constexpr uint32_t rope_sin_cb_id = tt::CBIndex::c_13;
-    constexpr uint32_t rotated_input_cb_id = tt::CBIndex::c_14;
-    constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_15;
-    // Forwarder all-gather CBs (use_mux path):
-    //   stats_transposed_local_cb : 1 fp32 tile, post-transpose. The per-token
-    //       sum-of-squares lives in row 0 (2 contiguous 64-byte spans at
-    //       face_00[0] and face_01[0]). Compute pushes; the worker writer pops it
-    //       to emit its 128 B stick.
-    //   packet_cb : the forwarder's coalesced fabric packet (grid-uniform L1
-    //       address, depth 2). Workers NoC-write their sticks into it; the
-    //       forwarder ring-mcasts it.
-    //   stats_transposed_gathered_cb : ring_size fp32 tiles. The worker writer
-    //       lands the ring gather in row 0 of these; compute transposes them back
-    //       to col 0 so the post-reduce<AVG,REDUCE_ROW> chain runs unchanged.
-    constexpr uint32_t stats_transposed_local_cb_id = tt::CBIndex::c_16;
-    constexpr uint32_t packet_cb_id = tt::CBIndex::c_17;  // forwarder coalesced packet (grid-wide, depth 2)
-    constexpr uint32_t stats_transposed_gathered_cb_id = tt::CBIndex::c_19;
-    constexpr uint32_t bias_cb_id = tt::CBIndex::c_20;
-    // Welford reciprocal LUT CB (LayerNorm; c_18 is otherwise free). One contiguous page
-    // of reduce_width fp32 reciprocals; the reader fills it once, compute reads it as a
-    // std::array<uint32_t, reduce_width>. A tiny stub when the LUT is unused.
-    constexpr uint32_t recip_lut_cb_id = tt::CBIndex::c_18;
-    // Holds a zeroed Welford state (mean=0 tile, M2=0 tile) captured ONCE at cold start while the
-    // SFPU is clean, then reloaded each row via copy_tile + welford_restore_state to reset the
-    // welford accumulator (mirrors the standard layernorm_large_tensor_welford fuse_pre_add path).
-    // copy_tile is an unpredicated L1->DST read, so it resets every token lane — unlike
-    // welford_init's SFPLOADI clear, which a prior row's combine can leave CC-predicated (ISSUE 3A).
-    constexpr uint32_t welford_zero_cb_id = tt::CBIndex::c_21;
-    constexpr uint32_t tile_row_map_cb_id = tt::CBIndex::c_22;
 
     // Double-buffer input_cb: reader can fill chunk N+1 while compute is in
     // chunk N's post phase. The cumulative wait_front in compute pairs
@@ -1019,7 +863,7 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t kStreamingInputBlocks = use_mux ? 2u : 4u;
     const uint32_t input_cb_tiles =
         streaming_low_l1 ? (kStreamingInputBlocks * block_size) : (kInputCbChunks * chunk_input_tiles);
-    add_cb(input_cb_id, worker_core_set, input_tile_size, input_cb_tiles, input_format);
+    add_dfb("input", input_tile_size, input_cb_tiles, input_format);
 
     // per_head_norm produces num_heads_per_device stat tiles per row instead
     // of one. is_tp_1 already captures the "no AG needed" path for both
@@ -1029,30 +873,24 @@ ProgramDescriptor build_program_descriptor(
     // per-head fan-out.
     const uint32_t per_row_stats_count = args.per_head_norm ? args.num_heads_per_device : args.ring_size;
     const uint32_t stats_local_tiles = (args.ring_size > 1 && !args.per_head_norm) ? chunk_size_rows : 1;
-    add_cb(stats_local_cb_id, worker_core_set, fp32_tile_size, stats_local_tiles, fp32_format);
+    add_dfb("stats_local", fp32_tile_size, stats_local_tiles, fp32_format);
     // Both paths (forwarder AG and is_tp_1) push gathered stats one chunk at a time,
     // so a chunk-sized CB suffices.
     const uint32_t stats_gathered_rows = chunk_size_rows;
     const uint32_t stats_gathered_tiles = stats_gathered_rows * per_row_stats_count;
-    add_cb(stats_gathered_cb_id, worker_core_set, fp32_tile_size, stats_gathered_tiles, fp32_format);
+    add_dfb("stats_gathered", fp32_tile_size, stats_gathered_tiles, fp32_format);
 
     // Transposed stat CBs on the worker cores. For is_tp_1 these are unused stubs
     // (that path keeps stats in col 0 and reduces locally). chunk==1 so local is
     // stats_per_token (1 RMS sum-sq, 2 LayerNorm mean+var); gathered is
     // stats_per_token * ring_size (the per-device partials to merge).
-    add_cb(stats_transposed_local_cb_id, worker_core_set, fp32_tile_size, stats_per_token, fp32_format);
-    add_cb(
-        stats_transposed_gathered_cb_id,
-        worker_core_set,
-        fp32_tile_size,
-        use_mux ? args.ring_size * stats_per_token : 1u,
-        fp32_format);
+    add_dfb("stats_transposed_local", fp32_tile_size, stats_per_token, fp32_format);
+    add_dfb("stats_transposed_gathered", fp32_tile_size, use_mux ? args.ring_size * stats_per_token : 1u, fp32_format);
     uint32_t unit_packet_bytes = 0u;
     if (use_mux) {
-        // Coalesced fabric packet, allocated on the WHOLE grid so its L1 address
-        // is identical on every worker + forwarder core (a worker writes its 128 B
-        // stick into its forwarder's copy at this same address; the forwarder reads
-        // its own). page == one fabric packet (sticks_per_packet * 128 B), depth 2.
+        // Coalesced fabric packet: a scratchpad at the same L1 address on every worker + forwarder
+        // core (a worker writes its 128 B stick into its forwarder's copy at this same address; the
+        // forwarder reads its own). One packet == sticks_per_packet * 128 B, two of them (r%2).
         const uint32_t sticks_per_packet =
             std::max<uint32_t>(1u, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stick_bytes);
         unit_packet_bytes = sticks_per_packet * stick_bytes;
@@ -1061,7 +899,6 @@ ProgramDescriptor build_program_descriptor(
             "dit_fused_distributed_rmsnorm: fabric packet holds {} sticks but a forwarder group has {} workers",
             sticks_per_packet,
             workers_per_forwarder);
-        add_cb(packet_cb_id, all_core_set, unit_packet_bytes, 2u, fp32_format);
     }
 
     // Per-token weight/bias is per-row: weight_cb holds chunk_size_rows
@@ -1071,34 +908,28 @@ ProgramDescriptor build_program_descriptor(
     // weight/bias CBs use the tensor's own dtype (bf16 or fp32) — fp32 affine keeps the
     // modulation precision adaLN needs; the reader derives its face-row stride from the
     // CB tile size, the compute reconfigs the FPU operand format, so no kernel change needed.
-    // (weight_format / bias_format / weight_tile_sz / bias_tile_sz computed earlier, by the
-    // L1-decision block, so the resident estimates see the true fp32 sizes.)
     // weight_cb / bias_cb hold ONE row's worth (num_tile_cols) for every mode:
     //  - broadcast [1,1,H]: the single row, resident (never popped).
     //  - per-token [.,N,H]: this row's slice, re-pushed + popped per row.
     //  - per-batch [batch,1,H] adaLN: this row's batch slice (face-row broadcast), re-pushed +
     //    popped per row (streamed, not all-batches-resident) — so a wide per-batch shard fits L1
     //    at TP=1 (the full unsharded width) instead of holding batch*num_tile_cols tiles.
-    // chunk_size_rows==1, so per-token's chunk_size_rows*num_tile_cols is also just num_tile_cols.
     const uint32_t weight_cb_tiles = has_weight ? num_tile_cols : 1;
-    add_cb(weight_cb_id, worker_core_set, weight_tile_sz, weight_cb_tiles, weight_format);
+    add_dfb("weight", weight_tile_sz, weight_cb_tiles, weight_format);
     const uint32_t bias_cb_tiles = has_bias ? num_tile_cols : 1;
-    add_cb(bias_cb_id, worker_core_set, bias_tile_sz, bias_cb_tiles, bias_format);
-    // Recip LUT CB: one contiguous page of reduce_width fp32 (== recip_lut_bytes). A 4 B
+    add_dfb("bias", bias_tile_sz, bias_cb_tiles, bias_format);
+    // Recip LUT: one contiguous page of reduce_width fp32 (== recip_lut_bytes). A 4 B
     // stub when unused (the reader/compute gate on use_recip and never touch it).
-    add_cb(recip_lut_cb_id, worker_core_set, use_recip_lut ? recip_lut_bytes : 4u, 1u, fp32_format);
-    if (use_tile_row_map) {
-        add_cb(tile_row_map_cb_id, worker_core_set, tile_row_map_bytes, 1u, tt::DataFormat::UInt32);
-    }
+    add_dfb("recip_lut", use_recip_lut ? recip_lut_bytes : 4u, 1u, fp32_format);
 
     // Zeroed welford-state scratch (LayerNorm only): 2 fp32 tiles (mean, M2). 1-tile stub otherwise.
-    add_cb(welford_zero_cb_id, worker_core_set, fp32_tile_size, is_layernorm ? 2u : 1u, fp32_format);
-    add_cb(reduce_scalar_sum_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
-    add_cb(reduce_scalar_avg_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
-    add_cb(epsilon_cb_id, worker_core_set, bf16_tile_size, 1, bf16_format);
-    add_cb(reduce_result_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
-    add_cb(pre_intermediate_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
-    add_cb(transformation_mat_cb_id, worker_core_set, bf16_tile_size, 1, bf16_format);
+    add_dfb("welford_zero", fp32_tile_size, is_layernorm ? 2u : 1u, fp32_format);
+    add_dfb("reduce_scalar_sum", fp32_tile_size, 1, fp32_format);
+    add_dfb("reduce_scalar_avg", fp32_tile_size, 1, fp32_format);
+    add_dfb("epsilon", bf16_tile_size, 1, bf16_format);
+    add_dfb("reduce_result", fp32_tile_size, 1, fp32_format);
+    add_dfb("pre_intermediate", fp32_tile_size, 1, fp32_format);
+    add_dfb("transformation_mat", bf16_tile_size, 1, bf16_format);
 
     // Block-major POST: fuse the matmul + RoPE finalize per block so
     // rotated_input_cb is block-local instead of whole-row (set below once the
@@ -1144,11 +975,11 @@ ProgramDescriptor build_program_descriptor(
         const uint32_t rope_cb_tiles = (per_head_rope && fuse_mm_rope && !block_major_post)
                                            ? std::min(rope_resident_tiles, kRopeStreamBlocks * block_size)
                                            : rope_resident_tiles;
-        add_cb(rope_cos_cb_id, worker_core_set, rope_tile_size, rope_cb_tiles, rope_format);
-        add_cb(rope_sin_cb_id, worker_core_set, rope_tile_size, rope_cb_tiles, rope_format);
+        add_dfb("rope_cos", rope_tile_size, rope_cb_tiles, rope_format);
+        add_dfb("rope_sin", rope_tile_size, rope_cb_tiles, rope_format);
     } else {
-        add_cb(rope_cos_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
-        add_cb(rope_sin_cb_id, worker_core_set, fp32_tile_size, 1, fp32_format);
+        add_dfb("rope_cos", fp32_tile_size, 1, fp32_format);
+        add_dfb("rope_sin", fp32_tile_size, 1, fp32_format);
     }
 
     // intermediate_cb and rotated_input_cb are compute-only (producer and
@@ -1165,20 +996,18 @@ ProgramDescriptor build_program_descriptor(
     // bf16 otherwise. With bf16 here, every sub-phase output gets rounded
     // to 8 mantissa bits — composite-vs-fused diverges noticeably when the
     // input distribution has high variance (e.g. matmul-output values).
-    // (intermediate_format / intermediate_tile_size are computed earlier for
-    // the streaming-low-L1 decision.)
     // Block-major POST collapses intermediate_cb to O(block_size) (double-buffered)
     // so wide low-TP shards fit L1; the resident/input-streaming paths keep the
     // whole (padded) row for sub-phase-major handoff.
     const uint32_t intermediate_cb_tiles =
         block_major_post ? (2u * block_size) : (tt::div_up(num_tile_cols, block_size) * block_size);
-    add_cb(intermediate_cb_id, worker_core_set, intermediate_tile_size, intermediate_cb_tiles, intermediate_format);
+    add_dfb("intermediate", intermediate_tile_size, intermediate_cb_tiles, intermediate_format);
     // Block-major POST fuses matmul+rope per block, so rotated_input_cb only needs
     // to hold a block (double-buffered for matmul->rope pipelining) instead of a
     // whole row — this is what reclaims the L1 for wide per-head shards. The
     // resident sub-phase-major path (everything else) keeps the whole-row buffer.
     const uint32_t rotated_cb_tiles = fuse_mm_rope ? (2u * block_size) : intermediate_cb_tiles;
-    add_cb(rotated_input_cb_id, worker_core_set, intermediate_tile_size, rotated_cb_tiles, intermediate_format);
+    add_dfb("rotated_input", intermediate_tile_size, rotated_cb_tiles, intermediate_format);
     // output_cb sized to 2 full padded rows so the writer can deep-drain a
     // whole row under ONE noc.async_writes_flushed() (instead of flushing every
     // block_size=2 tiles) while compute produces the next row. The shallow
@@ -1187,336 +1016,112 @@ ProgramDescriptor build_program_descriptor(
     // = shared DRAM-write contention). A row-deep CB lets writes pipeline at
     // DRAM depth (the writer drains the whole row under one flush).
     const uint32_t output_cb_tiles = 2u * intermediate_cb_tiles;
-    add_cb(output_cb_id, worker_core_set, output_tile_size, output_cb_tiles, output_format);
-
-    // Packet header CB. The forwarder reserves 2 header slots (fwd+bwd) from it,
-    // so on the AG path it lives on the FORWARDER cores. is_tp_1's drain-only
-    // writer never touches it (1-slot stub on the worker cores).
-    // get_tt_fabric_packet_header_size_bytes() reaches the fabric context (null at TP=1 on a
-    // single device with fabric uninitialized). Only the AG path (use_mux) uses this CB, so on
-    // the is_tp_1 path use a fixed stub page size instead of querying fabric — the stub is
-    // allocated for CB-index consistency but never read.
-    const uint32_t packet_header_size_bytes =
-        use_mux ? tt::tt_fabric::get_tt_fabric_packet_header_size_bytes() : sizeof(uint32_t);
-    {
-        const uint32_t header_tiles = use_mux ? 4u : 1u;
-        const CoreRangeSet& header_cores = use_mux ? forwarder_core_set : worker_core_set;
-        add_cb(
-            reserved_packet_header_cb_id,
-            header_cores,
-            packet_header_size_bytes,
-            header_tiles,
-            tt::DataFormat::RawUInt32);
-    }
-
-    // Sync semaphores for the worker<->forwarder handshake. arrival (workers inc,
-    // forwarder waits) + go (forwarder incs, workers wait) are on-chip; created on
-    // the WHOLE grid so their L1 address is identical across workers + forwarders
-    // (kernels resolve via Semaphore(id)). out_ready is the caller's GlobalSemaphore,
-    // fabric-inc'd by peer forwarders (resolved later).
-    const uint32_t arrival_sem_id =
-        use_mux ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, all_core_set) : 0u;
-    const uint32_t go_sem_id = use_mux ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, all_core_set) : 0u;
+    add_dfb("output", output_tile_size, output_cb_tiles, output_format);
 
     // ------------------------------------------------------------------------
-    // Reader kernel (on worker cores)
+    // Kernels: reader, writer and compute on the workers; one forwarder kernel on the forwarder cores.
     // ------------------------------------------------------------------------
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName FORWARDER{"forwarder"};
+    const SemaphoreSpecName ARRIVAL_SEM{"arrival"};
+    const SemaphoreSpecName GO_SEM{"go"};
+    const ScratchpadSpecName PACKET{"packet"};
+    const ScratchpadSpecName TILE_ROW_MAP{"tile_row_map"};
+    const GlobalSemaphoreParamName OUT_READY{"out_ready"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName FORWARD{"forward"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
+
     const uint32_t H_full = W * args.ring_size;
     // Per-head norm reduces over head_dim only, so the AVG scalar divides by
     // head_dim instead of H_full.
     const uint32_t reduce_factor = args.per_head_norm ? (W / args.num_heads_per_device) : H_full;
-    std::vector<uint32_t> reader_compile_args = {
-        input_cb_id,
-        weight_cb_id,
-        rope_cos_cb_id,
-        rope_sin_cb_id,
-        num_tile_cols,
-        block_size,
-        static_cast<uint32_t>(has_weight),
-        static_cast<uint32_t>(fuse_rope),
-        head_dim_tiles,
-        static_cast<uint32_t>(per_head_rope),
-        num_workers,  // CT 10: the row split is derived on device from the common row count
-        bias_cb_id,
-        static_cast<uint32_t>(has_bias),
-        static_cast<uint32_t>(per_token_weight),
-        static_cast<uint32_t>(per_token_bias),
-        static_cast<uint32_t>(streaming_low_l1),
-        // reader input_schedule (CT arg 17): WHERE the streaming input passes are read
-        // relative to the resident weight/bias/cos pushes that the block-major POST
-        // consumes mid-pass. 0=INPUT_FIRST (all input at top: resident, or streaming
-        // with a resident POST), 1=DEFER_ALL (side inputs then both passes: is_tp_1
-        // block-major — no AG, so delaying PRE is free), 2=SPLIT (PRE pass at top so the
-        // local stats / ring gather start ASAP, then side inputs, then the POST pass:
-        // the AG (ring>1) block-major path — fixes the deadlock without delaying the AG).
-        static_cast<uint32_t>(
-            (block_major_post && streaming_low_l1) ? (is_tp_1 ? 1u /*DEFER_ALL*/ : 2u /*SPLIT*/) : 0u /*INPUT_FIRST*/),
-        // CT 17/18: recip LUT (LayerNorm). use_recip gates a one-time DRAM read of the
-        // reciprocals tensor into recip_lut_cb at the top of the reader; compute then
-        // reads the CB as the Welford reciprocal_lut. recip accessor is appended last.
-        static_cast<uint32_t>(use_recip_lut),
-        recip_lut_cb_id,
-        // CT 19/20: broadcast affine read counts (always num_tile_cols: only TRUE broadcast
-        // [1,1,H] uses the one-shot resident read).
-        weight_bcast_tiles,
-        bias_bcast_tiles,
-        // CT 21: per-batch RoPE. 0 -> broadcast cos/sin across the input batch (reader reindexes
-        // by within-batch seq row); 1 -> each batch offsets by one batch's cos/sin block.
-        static_cast<uint32_t>(rope_per_batch),
-        // CT 22/23/24: per-batch adaLN weight/bias ([batch,1,H]) — streamed per row (face-row
-        // broadcast read at wbatch*num_tile_cols, wbatch = tile_row / (num_tile_rows / batch)),
-        // consumed + popped per row like per-token.
-        static_cast<uint32_t>(per_batch_weight),
-        static_cast<uint32_t>(per_batch_bias),
-        batch,
+    // reader input_schedule: WHERE the streaming input passes are read
+    // relative to the resident weight/bias/cos pushes that the block-major POST
+    // consumes mid-pass. 0=INPUT_FIRST (all input at top: resident, or streaming
+    // with a resident POST), 1=DEFER_ALL (side inputs then both passes: is_tp_1
+    // block-major — no AG, so delaying PRE is free), 2=SPLIT (PRE pass at top so the
+    // local stats / ring gather start ASAP, then side inputs, then the POST pass:
+    // the AG (ring>1) block-major path — fixes the deadlock without delaying the AG).
+    const uint32_t input_schedule =
+        (block_major_post && streaming_low_l1) ? (is_tp_1 ? 1u /*DEFER_ALL*/ : 2u /*SPLIT*/) : 0u /*INPUT_FIRST*/;
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/dataflow/"
+            "dit_rmsnorm_fused_reader.cpp",
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", block_size},
+                {"has_weight", static_cast<uint32_t>(has_weight)},
+                {"fuse_rope", static_cast<uint32_t>(fuse_rope)},
+                {"head_dim_tiles", head_dim_tiles},
+                {"per_head_rope", static_cast<uint32_t>(per_head_rope)},
+                {"num_workers", num_workers},
+                {"has_bias", static_cast<uint32_t>(has_bias)},
+                {"per_token_weight", static_cast<uint32_t>(per_token_weight)},
+                {"per_token_bias", static_cast<uint32_t>(per_token_bias)},
+                {"streaming_low_l1", static_cast<uint32_t>(streaming_low_l1)},
+                {"input_schedule", input_schedule},
+                {"use_recip_lut", static_cast<uint32_t>(use_recip_lut)},
+                {"weight_bcast_tiles", weight_bcast_tiles},
+                {"bias_bcast_tiles", bias_bcast_tiles},
+                {"rope_per_batch", static_cast<uint32_t>(rope_per_batch)},
+                {"per_batch_weight", static_cast<uint32_t>(per_batch_weight)},
+                {"per_batch_bias", static_cast<uint32_t>(per_batch_bias)},
+                {"batch", batch},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"worker_index"}, .common_runtime_arg_names = {"num_tile_rows"}},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-    if (has_weight) {
-        TensorAccessorArgs(weight.value().mesh_tensor()).append_to(reader_compile_args);
-    } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
-    }
-    if (has_bias) {
-        TensorAccessorArgs(bias.value().mesh_tensor()).append_to(reader_compile_args);
-    } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
-    }
-    if (fuse_rope) {
-        TensorAccessorArgs(rope_cos.value().mesh_tensor()).append_to(reader_compile_args);
-        TensorAccessorArgs(rope_sin.value().mesh_tensor()).append_to(reader_compile_args);
-    } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-    }
-    // Recip LUT accessor (last). Dummy=input when the LUT is unused.
-    if (use_recip_lut) {
-        TensorAccessorArgs(reciprocals.value().mesh_tensor()).append_to(reader_compile_args);
-    } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
-    }
-    std::map<std::string, std::string> reader_defines;
     if (use_tile_row_map) {
-        reader_defines["AFFINE_TILE_ROW_MAP"] = "1";
-        reader_compile_args.push_back(tile_row_map_cb_id);
-        TensorAccessorArgs(tile_row_map->mesh_tensor()).append_to(reader_compile_args);
+        reader_spec.compiler_options.defines["AFFINE_TILE_ROW_MAP"] = "1";
+        reader_spec.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = TILE_ROW_MAP, .accessor_name = "tile_row_map"});
+        spec.scratchpads.push_back(ScratchpadSpec{.unique_id = TILE_ROW_MAP, .size_per_node = tile_row_map_bytes});
     }
 
-    // Kernels are pushed in the order pinned by dit_fused_distributed_rmsnorm_dynamic (reader, writer,
-    // forwarders, compute); check_kernel_index() enforces it.
-    const size_t reader_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
-        desc,
-        "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/dataflow/"
-        "dit_rmsnorm_fused_reader.cpp",
-        worker_core_set,
-        ReaderDataMovementConfig(reader_compile_args, reader_defines));
-    check_kernel_index(reader_kernel_idx, dyn::kReaderKernelIdx, "reader");
-
-    // ------------------------------------------------------------------------
-    // Writer kernel (on worker cores). Two variants:
-    //   is_tp_1 (ring==1 / per_head_norm)  → drain-only writer (no fabric; stats
-    //                                         stay local in compute).
-    //   AG path (ring>1, !per_head_norm)   → forwarder-model worker writer; the
-    //                                         per-link forwarder cores hold the fabric.
-    // ------------------------------------------------------------------------
-    size_t writer_kernel_idx = 0;
-    if (!use_mux) {
-        // Drain-only writer for the is_tp_1 (no-AG) path.
-        std::vector<uint32_t> writer_compile_args = {
-            output_cb_id,
-            num_tile_cols,
-            block_size,
-            /*is_tp_1=*/static_cast<uint32_t>(is_tp_1 ? 1u : 0u),
-            stats_local_cb_id,
-            stats_gathered_cb_id,
-            reserved_packet_header_cb_id,
-            args.ring_size,
-            device_index,
-            num_targets_forward,
-            num_targets_backward,
-            head_dim_tiles,
-            num_workers,
-        };
-        TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
-        // Scalar/eps/trans_mat population args (the writer always populates these
-        // CBs so the reader starts the input read ASAP). Appended after the output
-        // accessor; the kernel reads them at output_args.next_compile_time_args_offset().
-        writer_compile_args.push_back(reduce_scalar_sum_cb_id);
-        writer_compile_args.push_back(reduce_scalar_avg_cb_id);
-        writer_compile_args.push_back(epsilon_cb_id);
-        writer_compile_args.push_back(transformation_mat_cb_id);
-        writer_compile_args.push_back(reduce_factor);
-        writer_compile_args.push_back(std::bit_cast<uint32_t>(args.epsilon));
-        writer_compile_args.push_back(static_cast<uint32_t>(fuse_rope));
-        if (fuse_rope) {
-            TensorAccessorArgs(trans_mat.value().mesh_tensor()).append_to(writer_compile_args);
-        } else {
-            TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_args);  // dummy
-        }
-
-        writer_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
-            desc,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/dataflow/"
-            "dit_rmsnorm_fused_writer.cpp",
-            worker_core_set,
-            WriterDataMovementConfig(writer_compile_args));
-    } else {
-        // Forwarder-model worker writer (AG path): no fabric. Per row it pushes
-        // its 128 B stick into the forwarder's grid-uniform packet CB, waits the
-        // go-sem, reads the coalesced ring gather from DRAM into row-0 of the
-        // transposed-gathered tiles, and drains output. my_forwarder_index /
-        // my_slot are per-core runtime args (set in the rt loop).
-        std::vector<uint32_t> writer_compile_args = {
-            output_cb_id,
-            num_tile_cols,
-            block_size,
-            stats_transposed_local_cb_id,
-            stats_transposed_gathered_cb_id,
-            args.ring_size,
-            head_dim_tiles,
-            num_workers,
-            num_forwarders,
-            stick_bytes,  // 128 (RMS, 1 stat) or 256 (LayerNorm, mean+M2)
-            packet_cb_id,
-            arrival_sem_id,
-            go_sem_id,
-        };
-        TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
-        TensorAccessorArgs(stats_dram_buffer).append_to(writer_compile_args);
-        writer_compile_args.push_back(reduce_scalar_sum_cb_id);
-        writer_compile_args.push_back(reduce_scalar_avg_cb_id);
-        writer_compile_args.push_back(epsilon_cb_id);
-        writer_compile_args.push_back(transformation_mat_cb_id);
-        writer_compile_args.push_back(reduce_factor);
-        writer_compile_args.push_back(std::bit_cast<uint32_t>(args.epsilon));
-        writer_compile_args.push_back(static_cast<uint32_t>(fuse_rope));
-        if (fuse_rope) {
-            TensorAccessorArgs(trans_mat.value().mesh_tensor()).append_to(writer_compile_args);
-        } else {
-            TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_args);  // dummy
-        }
-        writer_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
-            desc,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/dataflow/"
-            "dit_rmsnorm_fused_worker_writer.cpp",
-            worker_core_set,
-            WriterDataMovementConfig(writer_compile_args));
-    }
-    check_kernel_index(writer_kernel_idx, dyn::kWriterKernelIdx, "writer");
-
-    // ------------------------------------------------------------------------
-    // Forwarder kernels (AG path): one per forwarder core (per-core CT args). What differs between the chips (the
-    // device index and the fabric routes) is in runtime args, so a range's programs merge into one.
-    // ------------------------------------------------------------------------
-    std::array<uint32_t, 6> forward_route{};
-    std::array<uint32_t, 6> backward_route{};
-    if (num_forwarders > 0) {
-        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
-        TT_FATAL(
-            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
-                ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
-            "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
-        std::tie(forward_route, backward_route) = ttnn::ccl::get_forward_backward_line_mcast_configuration(
-            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
-    }
-    for (uint32_t f = 0; f < num_forwarders; f++) {
-        const uint32_t group_begin = f * workers_per_forwarder;
-        const uint32_t group_end = std::min(group_begin + workers_per_forwarder, num_workers);
-        const uint32_t group_size = group_end - group_begin;
-        std::vector<uint32_t> fwd_ct = {
-            packet_cb_id,
-            reserved_packet_header_cb_id,
-            args.ring_size,
-            f,  // forwarder_index
-            num_forwarders,
-            group_size,
-            max_rounds,
-            stick_bytes,  // 128 (RMS) or 256 (LayerNorm: mean+M2)
-            num_chunks_per_device,
-            arrival_sem_id,
-            go_sem_id,
-        };
-        TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
-        // DIT_NORM_RUNTIME_ROWS: rounds and present counts come from the common row count and
-        // these trailing args (the shared kernel keeps its host-counted layout for other callers).
-        fwd_ct.push_back(num_workers);
-        fwd_ct.push_back(workers_per_forwarder);
-        const size_t forwarder_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
-            desc,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/dataflow/"
-            "dit_fused_norm_forwarder.cpp",
-            CoreRangeSet({CoreRange(forwarder_cores[f], forwarder_cores[f])}),
-            WriterDataMovementConfig(fwd_ct, {{"DIT_NORM_RUNTIME_ROWS", "1"}}));
-        check_kernel_index(forwarder_kernel_idx, dyn::kFirstForwarderKernelIdx + f, "forwarder");
-    }
-
-    // ------------------------------------------------------------------------
-    // Compute kernel (on worker cores)
-    // ------------------------------------------------------------------------
-    std::vector<uint32_t> compute_compile_args = {
-        input_cb_id,
-        stats_local_cb_id,
-        stats_gathered_cb_id,
-        weight_cb_id,
-        reduce_scalar_sum_cb_id,
-        reduce_scalar_avg_cb_id,
-        epsilon_cb_id,
-        reduce_result_cb_id,
-        intermediate_cb_id,
-        pre_intermediate_cb_id,
-        output_cb_id,
-        transformation_mat_cb_id,
-        rope_cos_cb_id,
-        rope_sin_cb_id,
-        rotated_input_cb_id,
-        num_tile_cols,
-        block_size,
-        /*stats_tiles_cols=*/args.ring_size,
-        static_cast<uint32_t>(has_weight),
-        static_cast<uint32_t>(fuse_rope),
-        head_dim_tiles,
-        // is_tp_1 must match the factory-level is_tp_1 (== ring_size==1 ||
-        // per_head_norm). per_head_norm reduces locally per head (no AG), so the
-        // compute must take the is_tp_1 path too: push the num_heads per-row stat
-        // tiles straight into stats_gathered_cb (sized for num_heads) and consume
-        // them locally in POST. With the old (ring_size==1)-only form, per_head
-        // ring>1 routed PRE to stats_local_cb (sized 1 tile, no consumer) and
-        // wedged on the 2nd head's reserve_back.
-        /*is_tp_1=*/static_cast<uint32_t>(is_tp_1 ? 1u : 0u),
-        // Packed AG CBs (all-gather path). For is_tp_1 the compute kernel
-        // sidesteps the packed path entirely (pushes col-0 stats straight into
-        // stats_gathered_cb).
-        stats_transposed_local_cb_id,
-        stats_transposed_gathered_cb_id,
-        static_cast<uint32_t>(use_mux ? 1u : 0u),  // packed_ag_enabled
-        static_cast<uint32_t>(per_head_rope),
-        bias_cb_id,
-        static_cast<uint32_t>(has_bias),
-        static_cast<uint32_t>(args.per_head_norm ? 1u : 0u),
-        args.num_heads_per_device,
-        static_cast<uint32_t>(per_token_weight),
-        static_cast<uint32_t>(per_token_bias),
-        std::bit_cast<uint32_t>(args.epsilon),  // eps_bits: fp32 scalar for fused +eps in reduce post-op
-        static_cast<uint32_t>(streaming_low_l1),
-        static_cast<uint32_t>(fuse_mm_rope),      // block-major POST: fuse matmul+rope per block (rotated block-local)
-        static_cast<uint32_t>(block_major_post),  // full block-major POST (all sub-phases per block; wide low-TP)
-        static_cast<uint32_t>(args.norm_type),    // 0=RMS (sum-of-squares), 1=Welford LayerNorm (mean/variance)
-        // CT 37/38: recip LUT (LayerNorm). When use_recip the LN kernel reads recip_lut_cb
-        // as a std::array<uint32_t, reduce_width> and passes it to welford_update/finalize
-        // (array load vs soft-float 1/(N+1)); else it uses the runtime-division fallback.
-        recip_lut_cb_id,
-        static_cast<uint32_t>(use_recip_lut),
-        // CT 39: zeroed welford-state CB (LayerNorm warm-row accumulator reset).
-        welford_zero_cb_id,
-        // CT 40/41/42: per-batch adaLN. per_batch_weight/bias tell the compute to consume + POP
-        // weight_cb/bias_cb per row (the reader streams each row's batch slice, face-row broadcast)
-        // using mul_bcast_rows — same per-row consumption as per-token, broadcast op.
-        // batch is unused by compute (the reader owns batch indexing); kept for arg stability.
-        static_cast<uint32_t>(per_batch_weight),
-        static_cast<uint32_t>(per_batch_bias),
-        batch,
-        // CT 43: the worker's row range is derived on device from its index and the common row count.
-        num_workers,
+    // The writer fills compute's scalar DFBs and drains the output: the drain-only writer on the local
+    // path, the worker writer (stick to the forwarder, gathered stats back from DRAM) on the all-gather path.
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = use_mux ? "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/"
+                            "dataflow/dit_rmsnorm_fused_worker_writer.cpp"
+                          : "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/"
+                            "dataflow/dit_rmsnorm_fused_writer.cpp",
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", block_size},
+                {"head_dim_tiles", head_dim_tiles},
+                {"num_workers", num_workers},
+                {"reduce_factor", reduce_factor},
+                {"eps_bits", std::bit_cast<uint32_t>(args.epsilon)},
+                {"fuse_rope", static_cast<uint32_t>(fuse_rope)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"worker_index"}, .common_runtime_arg_names = {"num_tile_rows"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
+    if (use_mux) {
+        writer_spec.compile_time_args["ring_size"] = args.ring_size;
+        writer_spec.compile_time_args["num_forwarders"] = num_forwarders;
+        writer_spec.compile_time_args["stick_bytes"] = stick_bytes;  // 128 (RMS, 1 stat) or 256 (LayerNorm, mean+M2)
+        writer_spec.compile_time_args["packet_bytes"] = unit_packet_bytes;
+        for (const char* name : {"fwd_noc_x", "fwd_noc_y", "my_forwarder_index", "my_slot"}) {
+            writer_spec.runtime_arg_schema.runtime_arg_names.push_back(name);
+        }
+        writer_spec.semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"},
+            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"},
+        };
+        writer_spec.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
+        writer_spec.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = TensorParamName{"stats_dram"}, .accessor_name = "stats_dram"});
+    }
 
     // fp32 dest accumulation is REQUIRED, unconditionally — not just for fp32
     // input. It is what keeps every internal CB (stats, reduce, intermediate,
@@ -1534,139 +1139,316 @@ ProgramDescriptor build_program_descriptor(
         "dit_fused_distributed_rmsnorm requires fp32_dest_acc_en=true in the compute kernel config "
         "(internals are always fp32); got fp32_dest_acc_en=false.");
 
-    const std::string compute_kernel_path =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/compute/" +
-        std::string(is_layernorm ? "dit_layernorm_fused_compute.cpp" : "dit_rmsnorm_fused_compute.cpp");
-    const size_t compute_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
-        desc,
-        compute_kernel_path,
-        worker_core_set,
-        ComputeConfig{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .math_approx_mode = math_approx_mode,
-            .compile_args = compute_compile_args,
-        });
-    check_kernel_index(compute_kernel_idx, dyn::compute_kernel_idx(num_forwarders), "compute");
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source =
+            std::string(
+                "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/kernels/compute/") +
+            (is_layernorm ? "dit_layernorm_fused_compute.cpp" : "dit_rmsnorm_fused_compute.cpp"),
+        // A compute kernel with no explicit level built at O3 under the legacy API.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", block_size},
+                {"stats_tiles_cols", args.ring_size},
+                {"has_weight", static_cast<uint32_t>(has_weight)},
+                {"fuse_rope", static_cast<uint32_t>(fuse_rope)},
+                {"head_dim_tiles", head_dim_tiles},
+                // per_head_norm reduces locally per head (no AG): the compute pushes the num_heads per-row
+                // stat tiles straight into stats_gathered (sized for num_heads) and consumes them in POST.
+                {"is_tp_1", static_cast<uint32_t>(is_tp_1 ? 1u : 0u)},
+                {"packed_ag_enabled", static_cast<uint32_t>(use_mux ? 1u : 0u)},
+                {"per_head_rope", static_cast<uint32_t>(per_head_rope)},
+                {"has_bias", static_cast<uint32_t>(has_bias)},
+                {"per_head_norm", static_cast<uint32_t>(args.per_head_norm ? 1u : 0u)},
+                {"num_heads_per_device", args.num_heads_per_device},
+                {"per_token_weight", static_cast<uint32_t>(per_token_weight)},
+                {"per_token_bias", static_cast<uint32_t>(per_token_bias)},
+                // fp32 scalar for the fused +eps in the reduce post-op
+                {"eps_bits", std::bit_cast<uint32_t>(args.epsilon)},
+                {"streaming_low_l1", static_cast<uint32_t>(streaming_low_l1)},
+                // block-major POST: fuse matmul+rope per block (rotated block-local)
+                {"fuse_mm_rope", static_cast<uint32_t>(fuse_mm_rope)},
+                // full block-major POST (all sub-phases per block; wide low-TP)
+                {"block_major_post", static_cast<uint32_t>(block_major_post)},
+                // 0=RMS (sum-of-squares), 1=Welford LayerNorm (mean/variance)
+                {"norm_type", static_cast<uint32_t>(args.norm_type)},
+                {"use_recip_lut", static_cast<uint32_t>(use_recip_lut)},
+                // per-batch adaLN: consume + pop weight/bias per row
+                {"per_batch_weight", static_cast<uint32_t>(per_batch_weight)},
+                {"per_batch_bias", static_cast<uint32_t>(per_batch_bias)},
+                // the worker's row range is derived on device from its index and the common row count
+                {"num_workers", num_workers},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"worker_index"}, .common_runtime_arg_names = {"num_tile_rows"}},
+        .hw_config = ttnn::to_compute_hardware_config(args.compute_kernel_config),
+    };
 
-    // All kernels are pushed; references into desc.kernels stay valid from here on.
-    KernelDescriptor& reader_kernel = desc.kernels[reader_kernel_idx];
-    KernelDescriptor& writer_kernel = desc.kernels[writer_kernel_idx];
-    KernelDescriptor& compute_kernel = desc.kernels[compute_kernel_idx];
+    // DFB roles. Compute-only DFBs (and the transposed-stat DFBs on the local path) are compute self-loops.
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+    const auto bind = [](KernelSpec& kernel, const char* name, DFBEndpointType endpoint_type) {
+        kernel.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = DFBSpecName{name}, .accessor_name = name, .endpoint_type = endpoint_type});
+    };
+    for (const char* name : {"input", "weight", "bias", "rope_cos", "rope_sin", "recip_lut"}) {
+        bind(reader_spec, name, PRODUCER);
+        bind(compute_spec, name, CONSUMER);
+    }
+    for (const char* name : {"reduce_scalar_sum", "reduce_scalar_avg", "epsilon", "transformation_mat"}) {
+        bind(writer_spec, name, PRODUCER);
+        bind(compute_spec, name, CONSUMER);
+    }
+    bind(compute_spec, "output", PRODUCER);
+    bind(writer_spec, "output", CONSUMER);
+    if (use_mux) {
+        bind(compute_spec, "stats_transposed_local", PRODUCER);
+        bind(writer_spec, "stats_transposed_local", CONSUMER);
+        bind(writer_spec, "stats_transposed_gathered", PRODUCER);
+        bind(compute_spec, "stats_transposed_gathered", CONSUMER);
+    }
+    for (const char* name :
+         {"stats_local",
+          "stats_gathered",
+          "reduce_result",
+          "intermediate",
+          "pre_intermediate",
+          "rotated_input",
+          "welford_zero"}) {
+        bind(compute_spec, name, PRODUCER);
+        bind(compute_spec, name, CONSUMER);
+    }
+    if (!use_mux) {
+        for (const char* name : {"stats_transposed_local", "stats_transposed_gathered"}) {
+            bind(compute_spec, name, PRODUCER);
+            bind(compute_spec, name, CONSUMER);
+        }
+    }
+    // Metal 2.0 requires the unpack mode of every Float32 DFB compute consumes under fp32 DEST: the
+    // default (unpack to SrcA/B), as the legacy kernel had.
+    {
+        auto& compute_hw = std::get<ComputeHardwareConfig>(compute_spec.hw_config);
+        for (const auto& binding : compute_spec.dfb_bindings) {
+            if (binding.endpoint_type != CONSUMER) {
+                continue;
+            }
+            const auto dfb = std::find_if(
+                spec.dataflow_buffers.begin(), spec.dataflow_buffers.end(), [&](const DataflowBufferSpec& d) {
+                    return d.unique_id == binding.dfb_spec_name;
+                });
+            if (dfb->data_format_metadata == tt::DataFormat::Float32) {
+                compute_hw.unpack_modes[binding.dfb_spec_name] = UnpackMode::UnpackToSrc;
+            }
+        }
+    }
 
+    // Tensor bindings; absent weight / bias / RoPE / LUT tensors bind the input in their place (never read).
+    const auto bind_tensor = [](KernelSpec& kernel, const char* param, const char* accessor) {
+        kernel.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = TensorParamName{param}, .accessor_name = accessor});
+    };
+    bind_tensor(reader_spec, "input", "input");
+    bind_tensor(reader_spec, has_weight ? "weight" : "input", "weight");
+    bind_tensor(reader_spec, has_bias ? "bias" : "input", "bias");
+    bind_tensor(reader_spec, fuse_rope ? "rope_cos" : "input", "rope_cos");
+    bind_tensor(reader_spec, fuse_rope ? "rope_sin" : "input", "rope_sin");
+    bind_tensor(reader_spec, use_recip_lut ? "reciprocals" : "input", "reciprocals");
+    if (use_tile_row_map) {
+        bind_tensor(reader_spec, "affine_tile_row_map", "affine_tile_row_map");
+    }
+    bind_tensor(writer_spec, "output", "output");
+    bind_tensor(writer_spec, fuse_rope ? "transformation_mat" : "input", "transformation_mat");
+    ProgramRunArgs run_args;
+    for (const auto& [name, mesh_tensor] : program_tensors(args, tensor_args, tensor_return_value)) {
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = name, .spec = mesh_tensor->tensor_spec()});
+        run_args.tensor_args.emplace(name, *mesh_tensor);
+    }
+
+    // ------------------------------------------------------------------------
+    // Run args: the live tile-row count is a common arg; each worker's per-core args are its static
+    // index and forwarder routing.
+    // ------------------------------------------------------------------------
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    for (auto* kernel_run_args : {&reader_run_args, &writer_run_args, &compute_run_args}) {
+        kernel_run_args->common_runtime_arg_values = {{"num_tile_rows", num_tile_rows}};
+    }
     // Virtual (NoC) coords: workers write sticks / inc arrival on their forwarder;
     // forwarders inc the go-sem on their workers.
     std::vector<CoreCoord> forwarder_virtual(num_forwarders);
     for (uint32_t f = 0; f < num_forwarders; f++) {
         forwarder_virtual[f] = mesh_device->worker_core_from_logical_core(forwarder_cores[f]);
     }
-    std::vector<CoreCoord> worker_virtual(num_workers);
-    for (uint32_t i = 0; i < num_workers; i++) {
-        worker_virtual[i] = mesh_device->worker_core_from_logical_core(worker_cores[i]);
-    }
-
-    // ------------------------------------------------------------------------
-    // Runtime args: buffer bindings and the live tile-row count are common args; each worker's
-    // per-core args are its static index and forwarder routing.
-    // ------------------------------------------------------------------------
-    static_assert(
-        dyn::kComputeRowsSlot == 0u && dyn::kForwarderRowsSlot == 0u,
-        "the compute and forwarder kernels carry the tile-row count as their only common arg");
-    const CommonArgs reader_slots = reader_common_args(args, tensor_args, num_tile_rows);
-    const CommonArgs writer_slots = writer_common_args(tensor_args, tensor_return_value, use_mux, num_tile_rows);
-    check_rows_slot(reader_slots, dyn::kReaderRowsSlot, "reader");
-    check_rows_slot(writer_slots, use_mux ? dyn::kWorkerWriterRowsSlot : dyn::kDrainWriterRowsSlot, "writer");
-    reader_kernel.emplace_common_runtime_args(to_rt_arg_list(reader_slots));
-    writer_kernel.emplace_common_runtime_args(to_rt_arg_list(writer_slots));
-    compute_kernel.emplace_common_runtime_args({num_tile_rows});
     for (uint32_t i = 0; i < num_workers; i++) {
         const auto& core = worker_cores[i];
-        reader_kernel.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{i});
-        std::vector<uint32_t> writer_rt_args = {i};
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"worker_index", i}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"worker_index", i}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"worker_index", i}});
         if (use_mux) {
-            // Worker index followed by forwarder NoC x/y, group index, and slot.
+            // Forwarder NoC x/y, group index, and slot.
             const uint32_t f = worker_forwarder(i);
-            writer_rt_args.push_back(static_cast<uint32_t>(forwarder_virtual[f].x));
-            writer_rt_args.push_back(static_cast<uint32_t>(forwarder_virtual[f].y));
-            writer_rt_args.push_back(f);
-            writer_rt_args.push_back(worker_slot(i));
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {
+                    {"fwd_noc_x", static_cast<uint32_t>(forwarder_virtual[f].x)},
+                    {"fwd_noc_y", static_cast<uint32_t>(forwarder_virtual[f].y)},
+                    {"my_forwarder_index", f},
+                    {"my_slot", worker_slot(i)},
+                });
         }
-        writer_kernel.runtime_args.emplace_back(core, std::move(writer_rt_args));
-        compute_kernel.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{i});
     }
 
+    spec.kernels = {reader_spec, writer_spec, compute_spec};
+    spec.work_units = {
+        WorkUnitSpec{.name = "workers", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = worker_core_set}};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+
     // ------------------------------------------------------------------------
-    // Per-forwarder runtime args: stats_dram, out_ready GlobalSemaphore, the group's worker NoC
-    // coords, then fwd+bwd fabric-connection args on this forwarder's routing plane (link_idx = f).
-    // The live tile-row count is the forwarder's one common arg.
-    //
-    // Guarded on num_forwarders>0 (== use_mux == !is_tp_1): the TP=1 / per_head_norm
-    // path has no forwarders and no all-gather, and may run on a single device with
-    // fabric NOT initialized. get_fabric_node_id() reaches into the fabric context
-    // (null when fabric is down), so it must not be called on the no-fabric path.
+    // Forwarders (AG path): one per independent routing plane, each owning a contiguous worker group
+    // and the fwd+bwd fabric connections of its link (link_idx = f). Guarded on use_mux: the local
+    // path may run on a single device with fabric NOT initialized, where get_fabric_node_id() fails.
     // ------------------------------------------------------------------------
-    if (num_forwarders > 0) {
+    if (use_mux) {
+        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
+        TT_FATAL(
+            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
+                ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
+            "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
+        const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
+            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
+
+        KernelSpec forwarder_spec{
+            .unique_id = FORWARDER,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/dataflow/"
+                "dit_fused_norm_forwarder.cpp",
+            // Rounds and present counts come from the common row count, num_workers and workers_per_forwarder.
+            .compiler_options = {.defines = {{"DIT_NORM_RUNTIME_ROWS", "1"}}},
+            .compile_time_args =
+                {
+                    {"ring_size", args.ring_size},
+                    {"num_forwarders", num_forwarders},
+                    {"stick_bytes", stick_bytes},  // 128 (RMS) or 256 (LayerNorm: mean+M2)
+                    {"packet_bytes", unit_packet_bytes},
+                    {"num_workers", num_workers},
+                    {"workers_per_forwarder", workers_per_forwarder},
+                },
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names = {"forwarder_index", "group_size"},
+                    .common_runtime_arg_names = {"num_tile_rows", "my_device_index"},
+                    .runtime_array_args =
+                        {
+                            {.name = "worker_noc_x", .size = workers_per_forwarder},
+                            {.name = "worker_noc_y", .size = workers_per_forwarder},
+                        },
+                    .common_runtime_array_args =
+                        {
+                            {.name = "forward_route", .size = static_cast<uint32_t>(forward_route.size())},
+                            {.name = "backward_route", .size = static_cast<uint32_t>(backward_route.size())},
+                        },
+                },
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        };
+        forwarder_spec.semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"},
+            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"},
+        };
+        bind_tensor(forwarder_spec, "stats_dram", "stats_dram");
+        forwarder_spec.global_semaphore_bindings.push_back(
+            GlobalSemaphoreBinding{.global_semaphore_parameter_name = OUT_READY, .accessor_name = "out_ready"});
+        forwarder_spec.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
+
+        // Each forwarder's fwd+bwd connections on its own routing plane: forwarder f uses link f.
         const auto local_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-        const uint32_t out_ready_sem_address = out_ready_semaphore_address(args);
+        tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> links;
+        for (uint32_t f = 0; f < num_forwarders; f++) {
+            links.emplace(forwarder_cores[f], f);
+        }
+        for (const auto& [side, neighbor] :
+             {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
+            if (!neighbor.has_value()) {
+                continue;
+            }
+            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                .unique_id = side,
+                .targets =
+                    ttnn::experimental::ccl::dit_fused_norm_fabric_target(*mesh_device, local_node_id, *neighbor),
+                .links = links,
+            });
+            forwarder_spec.advanced_options.fabric_connection_bindings.push_back(
+                tt::tt_metal::experimental::FabricConnectionBinding{
+                    .fabric_connections_spec_name = side,
+                    .accessor_name = side.get(),
+                });
+        }
+
+        KernelRunArgs forwarder_run_args{.kernel = FORWARDER};
+        forwarder_run_args.common_runtime_arg_values = {
+            {"num_tile_rows", num_tile_rows}, {"my_device_index", device_index}};
+        forwarder_run_args.common_runtime_array_arg_values = {
+            {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
+            {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
+        };
+        std::vector<CoreCoord> worker_virtual(num_workers);
+        for (uint32_t i = 0; i < num_workers; i++) {
+            worker_virtual[i] = mesh_device->worker_core_from_logical_core(worker_cores[i]);
+        }
         for (uint32_t f = 0; f < num_forwarders; f++) {
             const auto& core = forwarder_cores[f];
             const uint32_t group_begin = f * workers_per_forwarder;
             const uint32_t group_end = std::min(group_begin + workers_per_forwarder, num_workers);
-            // This chip's device index and fabric routes, the worker NoC coords, then the fabric connections;
-            // appended after the two address slots (dit_fused_distributed_rmsnorm_dynamic::kForwarder*Arg).
-            std::vector<uint32_t> fwd_rt_tail = {device_index};
-            fwd_rt_tail.insert(fwd_rt_tail.end(), forward_route.begin(), forward_route.end());
-            fwd_rt_tail.insert(fwd_rt_tail.end(), backward_route.begin(), backward_route.end());
+            // The group's worker NoC coords; entries past the group size are never read.
+            std::vector<uint32_t> worker_noc_x(workers_per_forwarder, 0u);
+            std::vector<uint32_t> worker_noc_y(workers_per_forwarder, 0u);
             for (uint32_t w = group_begin; w < group_end; w++) {
-                fwd_rt_tail.push_back(static_cast<uint32_t>(worker_virtual[w].x));
-                fwd_rt_tail.push_back(static_cast<uint32_t>(worker_virtual[w].y));
+                worker_noc_x[w - group_begin] = worker_virtual[w].x;
+                worker_noc_y[w - group_begin] = worker_virtual[w].y;
             }
-            fwd_rt_tail.push_back(forward_fabric_node_id.has_value() ? 1u : 0u);
-            if (forward_fabric_node_id.has_value()) {
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    local_node_id,
-                    forward_fabric_node_id.value(),
-                    /*link_idx=*/f,
-                    desc,
-                    core,
-                    fwd_rt_tail);
-            }
-            fwd_rt_tail.push_back(backward_fabric_node_id.has_value() ? 1u : 0u);
-            if (backward_fabric_node_id.has_value()) {
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    local_node_id,
-                    backward_fabric_node_id.value(),
-                    /*link_idx=*/f,
-                    desc,
-                    core,
-                    fwd_rt_tail);
-            }
-            KernelDescriptor::RTArgList fwd_rt;
-            fwd_rt.reserve(2 + fwd_rt_tail.size());
-            fwd_rt.push_back(stats_dram_buffer);
-            fwd_rt.push_back(  // smuggled-rta-ok: caller-supplied GlobalSemaphore, hash-excluded and re-applied via
-                               // override_runtime_arguments()
-                out_ready_sem_address);
-            fwd_rt.append(fwd_rt_tail);
-            KernelDescriptor& forwarder_kernel = desc.kernels[dyn::kFirstForwarderKernelIdx + f];
-            forwarder_kernel.emplace_runtime_args(core, fwd_rt);
-            forwarder_kernel.emplace_common_runtime_args({num_tile_rows});  // dyn::kForwarderRowsSlot
+            AddRuntimeArgsForNode(
+                forwarder_run_args.runtime_arg_values,
+                core,
+                {{"forwarder_index", f}, {"group_size", group_end - group_begin}});
+            forwarder_run_args.runtime_array_arg_values["worker_noc_x"][core] = worker_noc_x;
+            forwarder_run_args.runtime_array_arg_values["worker_noc_y"][core] = worker_noc_y;
         }
+
+        // The packet scratchpad is at one L1 address on every worker and forwarder; the arrival and go
+        // semaphores live on the same cores.
+        const CoreRangeSet fabric_cores = worker_core_set.merge(forwarder_core_set);
+        ScratchpadSpec packet_spec{.unique_id = PACKET, .size_per_node = 2u * unit_packet_bytes};
+        packet_spec.advanced_options.override_placement = fabric_cores;
+        spec.scratchpads.push_back(std::move(packet_spec));
+        spec.semaphores = {
+            SemaphoreSpec{.unique_id = ARRIVAL_SEM, .target_nodes = fabric_cores},
+            SemaphoreSpec{.unique_id = GO_SEM, .target_nodes = fabric_cores},
+        };
+        spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = OUT_READY});
+        run_args.global_semaphore_args.emplace(OUT_READY, std::cref(global_semaphores.at(0)));
+
+        spec.kernels.push_back(std::move(forwarder_spec));
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "forwarders", .kernels = {FORWARDER}, .target_nodes = forwarder_core_set});
+        run_args.kernel_run_args.push_back(std::move(forwarder_run_args));
     }
-    return desc;
+
+    return {.range = program_range, .spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor DitFusedDistributedRmsnormProgramFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts
+DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload_artifacts(
     const DitFusedDistributedRmsnormParams& operation_attributes,
     const DitFusedDistributedRmsnormInputs& tensor_args,
     std::vector<Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
 
     // The physical route is fixed for a cached workload. Resolve ring
     // availability only here, not on every invocation of the operator.
@@ -1677,122 +1459,53 @@ tt::tt_metal::WorkloadDescriptor DitFusedDistributedRmsnormProgramFactory::creat
     } else {
         resolved_args.topology = ttnn::ccl::Topology::Linear;
     }
+    // The GlobalSemaphore is bound from the caller's attributes, where a cache hit finds it again.
+    const auto& global_semaphores = operation_attributes.global_semaphores;
 
     for (const auto& range : tensor_coords.ranges()) {
         // Local normalization has no device-specific routing or runtime arguments.
         // Reuse one program across each participating range, including per-head TP>1.
-        if (resolved_args.ring_size == 1 || resolved_args.per_head_norm) {
-            workload_descriptor.programs.push_back(
-                {range,
-                 CMAKE_UNIQUE_NAMESPACE::build_program_descriptor(
-                     resolved_args, range.start_coord(), tensor_args, tensor_return_value)});
+        if (is_local_norm(resolved_args)) {
+            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
+                resolved_args, range.start_coord(), range, tensor_args, tensor_return_value, global_semaphores));
             continue;
         }
-        // One descriptor per chip: the framework merges a range's into one program with per-device runtime args
-        // (merge_per_device_programs), or keeps them per chip where they differ in more than that.
+        // One program per chip: the chip's device index, fabric routes and fabric sides differ.
         for (const auto& coord : range) {
-            workload_descriptor.programs.push_back(
-                {ttnn::MeshCoordinateRange(coord),
-                 CMAKE_UNIQUE_NAMESPACE::build_program_descriptor(
-                     resolved_args, coord, tensor_args, tensor_return_value)});
+            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
+                resolved_args,
+                coord,
+                ttnn::MeshCoordinateRange(coord),
+                tensor_args,
+                tensor_return_value,
+                global_semaphores));
         }
     }
-    return workload_descriptor;
+    return artifacts;
 }
 
-DitFusedDistributedRmsnormMeshWorkloadFactory::cached_mesh_workload_t
-DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload(
-    const DitFusedDistributedRmsnormParams& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value) {
-    // override_runtime_arguments patches values that are the same on every chip, so it handles merged ranges.
-    return descriptor_adapter_t::create_mesh_workload(
-        operation_attributes, tensor_coords, tensor_args, tensor_return_value, ttnn::MergePerDevicePrograms{});
-}
-
-void DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached,
+tt::tt_metal::ProgramRunArgs DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments(
     const DitFusedDistributedRmsnormParams& operation_attributes,
     const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value) {
-    for (auto& [range, program] : cached.workload.get_programs()) {
-        patch_program(program, operation_attributes, tensor_args, tensor_return_value);
-    }
-}
-
-void DitFusedDistributedRmsnormMeshWorkloadFactory::patch_program(
-    tt::tt_metal::Program& program,
-    const DitFusedDistributedRmsnormParams& operation_attributes,
-    const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value) {
+    std::vector<Tensor>& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
-
-    // The kernel set and core layout come from the cached program, never from a fresh compute_sizing: sizing reads
-    // inputs outside the program hash (WAN_RMSNORM_WORKER_CAP), so recomputing it here could disagree with the cache.
-    const bool use_mux = !is_local_norm(operation_attributes);
+    ProgramRunArgs run_args;
+    for (const auto& [name, mesh_tensor] : program_tensors(operation_attributes, tensor_args, tensor_return_value)) {
+        run_args.tensor_args.emplace(name, *mesh_tensor);
+    }
     // The live tile-row count is excluded from the program hash (a cached program serves every row count up to
-    // its capacity), so every kernel's rows word is re-applied here along with the addresses.
+    // its capacity), so every kernel's copy is re-applied here.
     const auto& input = tensor_args.input;
     const uint32_t num_tile_rows = input.physical_volume() / input.padded_shape()[-1] / TILE_HEIGHT;
-    // Only worker cores carry reader runtime args, and num_links is part of the program hash.
-    const uint32_t num_forwarders =
-        use_mux ? forwarder_count(
-                      operation_attributes.num_links, count_cores_with_runtime_args(program, dyn::kReaderKernelIdx))
-                : 0u;
-
-    const auto patch_common_args = [&program](uint32_t kernel_idx, const CommonArgs& slots) {
-        auto& common_args = tt::tt_metal::GetCommonRuntimeArgs(program, kernel_idx);
-        TT_ASSERT(
-            common_args.size() >= slots.size(),
-            "dit_fused_distributed_rmsnorm kernel {} has {} common runtime args, expected at least {}",
-            kernel_idx,
-            common_args.size(),
-            slots.size());
-        for (size_t slot = 0; slot < slots.size(); ++slot) {
-            common_args[slot] = common_arg_value(slots[slot]);
-        }
-    };
-    patch_common_args(dyn::kReaderKernelIdx, reader_common_args(operation_attributes, tensor_args, num_tile_rows));
-    patch_common_args(
-        dyn::kWriterKernelIdx, writer_common_args(tensor_args, tensor_return_value, use_mux, num_tile_rows));
-    patch_common_args(dyn::compute_kernel_idx(num_forwarders), CommonArgs{num_tile_rows});  // dyn::kComputeRowsSlot
-
-    // Forwarders read the stats DRAM scratch base and the out_ready GlobalSemaphore
-    // address. BOTH must be refreshed on cache hits: the caller ping-pongs a distinct
-    // semaphore per launch and the semaphore is NOT part of compute_program_hash, so a
-    // cache hit that skipped this refresh would silently keep using the semaphore baked
-    // at first compile — defeating the ping-pong isolation and racing the in-kernel sem
-    // reset against peers' in-flight fabric atomic-incs (AG desync / hang).
-    if (use_mux) {
-        const uint32_t stats_address = address_of(stats_scratch_buffer(tensor_return_value));
-        const uint32_t out_ready_sem_address = out_ready_semaphore_address(operation_attributes);
-        for (uint32_t f = 0; f < num_forwarders; f++) {
-            const uint32_t kernel_idx = dyn::kFirstForwarderKernelIdx + f;
-            patch_common_args(kernel_idx, CommonArgs{num_tile_rows});  // dyn::kForwarderRowsSlot
-            uint32_t patched_cores = 0;
-            for (auto& args_by_y : tt::tt_metal::GetRuntimeArgs(program, kernel_idx)) {
-                for (auto& forwarder_args : args_by_y) {
-                    if (forwarder_args.size() == 0) {
-                        continue;
-                    }
-                    TT_ASSERT(
-                        forwarder_args.size() > dyn::kForwarderOutReadySemArg,
-                        "dit_fused_distributed_rmsnorm forwarder kernel {} has {} runtime args, expected more than {}",
-                        kernel_idx,
-                        forwarder_args.size(),
-                        dyn::kForwarderOutReadySemArg);
-                    forwarder_args[dyn::kForwarderStatsAddrArg] = stats_address;
-                    forwarder_args[dyn::kForwarderOutReadySemArg] = out_ready_sem_address;
-                    ++patched_cores;
-                }
-            }
-            TT_ASSERT(
-                patched_cores == 1,
-                "dit_fused_distributed_rmsnorm forwarder kernel {} has runtime args on {} cores, expected 1",
-                kernel_idx,
-                patched_cores);
-        }
+    std::vector<const char*> kernels = {"reader", "writer", "compute"};
+    if (!is_local_norm(operation_attributes)) {
+        kernels.push_back("forwarder");
     }
+    for (const char* kernel : kernels) {
+        run_args.kernel_run_args.push_back(KernelRunArgs{
+            .kernel = KernelSpecName{kernel}, .common_runtime_arg_values = {{"num_tile_rows", num_tile_rows}}});
+    }
+    return run_args;
 }
 }  // namespace ttnn::experimental::prim
