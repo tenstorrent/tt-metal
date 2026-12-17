@@ -61,6 +61,10 @@ comparison.
   `L1_TO_L1` value from the threads that have it, from their earliest start to
   their latest end. A thread with nothing to uninit need not open the zone,
   and a zone that holds no instruction measures nothing.
+  A zone empty on every thread times only skew and can report a negative
+  `L1_TO_L1`, which the runner rejects. End `UNINIT` with `PROFILER_SYNC()`
+  like every other zone; without the sync, the previous zone's undrained work
+  lands in `UNINIT`.
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
   `TILE_LOOP` down significantly even when its instructions are unchanged.
@@ -141,10 +145,16 @@ missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
 
 Differences that matter when comparing architectures:
 
-- The same matmul name carries three formulas: WH/BH `perf_matmul` and Quasar
-  count `rt * ct * kt`, `perf_math_matmul` multiplies by `num_blocks`, and
-  `perf_matmul_custom` counts only the output tiles `rt * ct`. A per-tile
-  cycle count from one is not comparable with another.
+- `matmul_tile_count(rt, ct, kt, num_blocks)` (`helpers/matmul_sweep.py`) is the
+  divisor of WH/BH `perf_matmul` and Quasar matmul; `num_blocks` is 1 outside the
+  dest hand-off rows. `perf_matmul_custom` keeps the output tile count
+  (`rt * ct`): its pack loop runs `TILE_CNT` times into `buffer_Res`, so `rt * ct * kt`
+  packs `kt` times the result tiles and the L1_TO_L1 cycles grow with K. Before
+  changing a divisor, grep the kernel for `TILE_CNT` and run the changed module
+  against its baseline.
+  `custom_mm` (`ct * kt`),
+  `compressed_custom_mm` (output tiles, so K cost stays visible) and the SDPA
+  ones (`ct`) count their own: check before comparing.
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile
   cycles are about half a result tile.
 - `tile_cnt` is not always operand A: `perf_sdpa_weighted_reduce` counts the

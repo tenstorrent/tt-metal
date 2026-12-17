@@ -8,7 +8,7 @@
 """
 Per-op test: ``ttnn.typecast`` (single device).
 
-36 case(s), one per distinct program-factory / code-path key (see ``_inventory/kernel_keys/eltwise.md``),
+35 case(s), one per distinct program-factory / code-path key (see ``_inventory/kernel_keys/eltwise.md``),
 merged from 534 statically extracted call(s) made by the tier-1 model tests of:
 deepseek-v3-tg, dit-common, dit-encoders, flux-multihost-tests, flux.1-dev, flux.1-schnell, flux.2-dev, glm53-flash,
 gpt-oss-120b, llama3.1-8b, llama3.1-8b-dp-galaxy, llama3.3-70b-galaxy, ltx-2.3, ltx-2.3-fast-i2v, ltx-2.3-fast-t2v,
@@ -820,8 +820,8 @@ CASES = [
     },
     {
         "op": "ttnn.typecast",
-        "models": ["tt-transformers-common"],
-        "phase": "unit",
+        "models": ["llama3.1-8b", "llama3.1-8b-dp-galaxy"],
+        "phase": "prefill",
         "mesh": {"shape": [1, 1], "model_mesh": [1, 1]},
         "multi_device": False,
         "args": [
@@ -834,20 +834,25 @@ CASES = [
             },
             {"k": "dtype", "v": "INT32"},
         ],
-        "kwargs": {"sub_core_grids": {"k": "lit", "v": None}},
+        "kwargs": {},
         "outs": [],
-        "notes": " | shrink: shrunk",
+        "notes": (
+            "_adjust_values_for_tiebreak elementwise chain on top-k values (gathered uint32 i"
+            "ndices -> int32, as traced in gpt_oss) | shrink: shrunk"
+        ),
         "id": "22_1x1x32x32_u32_i-dram_d42289",
         "kernel_key": ["TypecastProgramFactory", "UINT32", "INT32", "TILE", "TILE", "I:DRAM", "I:DRAM"],
         "covers": {
             "models": [
                 "deepseek-v3-tg",
                 "gpt-oss-120b",
+                "llama3.1-8b",
+                "llama3.1-8b-dp-galaxy",
                 "llama3.3-70b-galaxy",
                 "qwen3-32b-galaxy",
                 "tt-transformers-common",
             ],
-            "merged_calls": 5,
+            "merged_calls": 8,
             "sources": ["models/common/sampling/tt_sampling.py:1024", "models/common/sampling/tt_sampling.py:tiebreak"],
         },
     },
@@ -1220,43 +1225,6 @@ CASES = [
         "covers": {
             "models": ["tt-transformers-common"],
             "merged_calls": 2,
-            "sources": ["models/common/sampling/tt_sampling.py:1024"],
-        },
-    },
-    {
-        "op": "ttnn.typecast",
-        "models": ["llama3.1-8b", "llama3.1-8b-dp-galaxy"],
-        "phase": "prefill",
-        "mesh": {"shape": [1, 1], "model_mesh": [1, 1]},
-        "multi_device": False,
-        "args": [
-            {
-                "k": "t",
-                "shape": [1, 1, 32, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
-        "kwargs": {},
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 1, 32, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
-        "notes": (
-            "_adjust_values_for_tiebreak elementwise chain on top-k values (args approximate)"
-            " | shrink: unmodelled op/record, unchanged"
-        ),
-        "id": "35_1x1x32x64_bf16_i-dram_935497",
-        "kernel_key": ["UNMODELLED", "ttnn.typecast"],
-        "covers": {
-            "models": ["llama3.1-8b", "llama3.1-8b-dp-galaxy"],
-            "merged_calls": 3,
             "sources": ["models/common/sampling/tt_sampling.py:1024"],
         },
     },
