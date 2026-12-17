@@ -164,7 +164,7 @@ bool act_fastable(const ActKey& k) {
            (k.op == "SIGMOID" && k.p0 == 0 && k.p1 == 0);
 }
 
-std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt) {
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool exact) {
     if (!key.has_value() || key->op == "RELU") {
         return key;
     }
@@ -175,7 +175,8 @@ std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt) {
     static_assert(ACT_FAST_FORM == 4);
     // (the fast forms leave Dst in bf16 precision: an fp32 output keeps the exact form; bf8 / bf4 outputs are coarser
     // than bf16, so they take the fast forms as bf16 does)
-    const uint32_t fast = (odt != Dt::FP32 && act_fastable(*key)) ? debug::act_fast_form() : 0;
+    // math_approx_mode=False (exact): tt-metal's forms, the form ACT_FAST=0 selects
+    const uint32_t fast = (!exact && odt != Dt::FP32 && act_fastable(*key)) ? debug::act_fast_form() : 0;
     const bool rows = debug::act_rows();
     ActKey k = *key;
     k.p2 = (fast & 3) | ((fast & 4) ? 8 : 0) | (rows ? 4 : 0);

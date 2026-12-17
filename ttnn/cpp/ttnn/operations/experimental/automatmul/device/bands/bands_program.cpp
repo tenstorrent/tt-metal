@@ -311,7 +311,7 @@ BandsProgram build_bands_program(
     };
     uint32_t gather_cap = S_MAX;
     if (gather && !gather->s_force && guard::enabled()) {
-        for (const auto& geo : *cost::guard_geometries(w)) {  // HRV2: the column model and every die (DESIGN.md 2.47)
+        for (const auto& geo : *cost::guard_geometries(w)) {  // HRV2: the column model and every die (DESIGN.md 2.48)
             std::vector<guard::Mcast> mcs;
             for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
                 const auto& br = lay.rects[bi];

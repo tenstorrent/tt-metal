@@ -299,6 +299,7 @@ void bind_automatmul(nb::module_& mod) {
             nb::arg("gx"), nb::arg("gy"), nb::arg("co"), nb::arg("readers"), nb::arg("strips"))
         .def_prop_ro("content_hash", &prim::WeightLayout::content_hash)
         .def_ro("dst_fp32", &prim::WeightLayout::dst_fp32)
+        .def_ro("act_exact", &prim::WeightLayout::act_exact)
         .def_ro("K", &prim::WeightLayout::K)
         .def_ro("N", &prim::WeightLayout::N)
         .def_ro("Kt", &prim::WeightLayout::Kt)
@@ -658,6 +659,27 @@ void bind_automatmul(nb::module_& mod) {
         [](tt::tt_metal::distributed::MeshDevice* device) { return amm::new_device(device); }, nb::arg("device"),
         R"doc(Per-device setup (the dies' clock contour, the table store): -> (contour key, measured contour in use).)doc");
     mod.def(
+        "automatmul_set_clock",
+        [](tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) { amm::set_clock(device, mhz); },
+        nb::arg("device"), nb::arg("mhz") = nb::none(),
+        R"doc(CLK: price this device's plans at a pinned AICLK (MHz, 800..1350; ValueError outside), or clear the pin
+        (None). Over AMM_AICLK_MHZ and the contour. It does not set the device's clock.)doc");
+    mod.def(
+        "automatmul_clock",
+        [](tt::tt_metal::distributed::MeshDevice* device) -> std::map<std::string, nb::object> {
+            std::map<std::string, nb::object> out;
+            const auto p = amm::clock_pin(device);
+            out["pin_mhz"] = p ? nb::cast(p->first) : nb::none();
+            out["source"] = nb::cast(p ? p->second : std::string("contour"));
+            const auto g = prim::clk::pin();
+            out["model_pin_mhz"] = g ? nb::cast(g->f * 1e3) : nb::none();
+            out["model_all_pinned"] = nb::cast(g ? g->all : false);
+            return out;
+        },
+        nb::arg("device"),
+        R"doc(CLK: the device's pin (pin_mhz, source) and the process model's (model_pin_mhz: the lowest pin;
+        model_all_pinned: every seen device pinned, else the pin caps the contour).)doc");
+    mod.def(
         "automatmul_ccl_prices",
         [](amm::CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
             return amm::ccl_prices(w, S, activation);
@@ -761,7 +783,7 @@ void bind_automatmul(nb::module_& mod) {
             L.weight_hash = layout->content_hash();
             L.epi.odt = amm::odt_of(dtype);
             L.epi.idt = amm::dt_of(a.dtype());
-            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.odt);
+            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.odt, layout->act_exact);
             L.cb_room = cb_room;
             L.kernel_dir = kernel_dir;
             return prim::native_descriptor(L, prim::AutomatmulInputs{a, w, output}, output).program;
@@ -860,6 +882,22 @@ void bind_automatmul(nb::module_& mod) {
         },
         nb::arg("layout"), nb::arg("dst_fp32"),
         R"doc(ISR-7: the layout with the Dst accumulation format the caller asked for (compute_kernel_config).)doc");
+    mod.def(
+        "automatmul_layout_numerics",
+        [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32, bool act_exact) {
+            // ISR-7 + CLK task 2: a copy of a weight's layout with the caller's compute_kernel_config numerics:
+            // fp32_dest_acc_en (dst_fp32) and math_approx_mode=False (act_exact: tt-metal's fp32-accurate activation
+            // forms); its own plans
+            auto c = std::make_shared<prim::WeightLayout>(*layout);
+            c->dst_fp32 = dst_fp32;
+            c->act_exact = act_exact;
+            c->cached_hash_ = 0;
+            c->call_cache.reset();
+            return std::shared_ptr<const prim::WeightLayout>(c);
+        },
+        nb::arg("layout"), nb::arg("dst_fp32"), nb::arg("act_exact"),
+        R"doc(The layout with the numerics the caller asked for (compute_kernel_config fp32_dest_acc_en and
+        math_approx_mode).)doc");
     ttnn::bind_function<"automatmul_matmul", "ttnn.experimental.">(
         mod,
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
