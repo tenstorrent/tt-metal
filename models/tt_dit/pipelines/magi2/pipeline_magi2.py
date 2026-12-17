@@ -111,10 +111,10 @@ class Magi2Config:
     text_skip_layer: int = 2
     text_max_length: int = 7000
     ref_image_type: str = "original"  # reference images: long edge = the clip's long side ("original") or 320 x 320
-    # The most reference-image tokens (latent tokens + one special token per image) a call takes: measured at full size,
-    # lossless, all models resident, the whole pipeline with a ~2,000-token prompt: 4 square-aspect "original" images
-    # (56 x 56 latents; they ran out of DRAM until the text encoder freed its prefill buffers after encoding).
-    ref_max_tokens: int = 4 * (1 + 56 * 56)
+    # The most reference-image tokens (latent tokens + one special token per image) a call takes at full size with all
+    # models resident. Provisional (the capacity sweep sets it): 12 original-size 16:9 images (30 x 56 latents), past
+    # the 10 the pricing table runs; with the phase-1 memory fixes the MoE peak at 2 images leaves 2.5 GiB free.
+    ref_max_tokens: int = 12 * (1 + 30 * 56)
 
 
 @dataclass
