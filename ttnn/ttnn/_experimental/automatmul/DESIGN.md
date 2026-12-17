@@ -8600,6 +8600,12 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     transposed 2D instead would be 169.24 / 161.89; glx dt_dn_fp32_bf16_m1024 prep 141.09 -> 148.06, 170.51 without it);
     BANDS median 0, max +13.0 % (the activation's split issue binds: dt_dn_fp32_bf16_m32, l70_wo / qkv, notra_m128_k4096
     prep -> 2D); native 2D max +0.8 %. margin.py (INT4 measured ratios x price ratios): no release cell newly over tt.
+    Every change, by cause (runs, picks changed, price ratio median / min / max): transposed 2D, its weight split on
+    NoC1: 175, 24, 1.0028 / 1.0 / 1.115; BANDS activation split: 70, 59, 1.074 / 1.013 / 1.130; 1D in0 / il cross
+    split: 49, 13, 1.005 / 1.001 / 1.034; 1D dedicated sender picked: 26, 26, 1.0002 / 0.932 / 1.079 (where the bit's
+    split without it would cost more); 2D untransposed in0 split: 25, 16, 1.0001 / 1.0001 / 1.006; BANDS -> 2D (the
+    BANDS split costs more than the 2D pick): 10, 10, 1.053 / 1.009 / 1.123; native 2D transposed: 4, 2, 1.005 / 1.003 /
+    1.008. Per run: scratchpad/fab/on4_changes.txt.
     Fabric off: 830 / 830 prices and picks identical to ed7043f203c (the SIG lines differ only by the printed ded=0).
     Planning cold max 62 ms under the bit (81 ms off).
   - **Audit (krn_audit fabric=1, which plans and builds under the bit and applies apply_fabric_bit; grd=1 adds the
