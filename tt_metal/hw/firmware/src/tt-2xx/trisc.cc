@@ -112,12 +112,11 @@ namespace ckernel {
 thread_local std::uint32_t cfg_state_id __attribute__((used)) = 0;
 thread_local std::uint32_t op_info_offset __attribute__((used)) = 0;
 namespace trisc {
-// Flip between 0 and 1 to keep dest pointer between kernel calls. std::uint16_t, not std::uint32_t, so the per-tile
-// Dest addressing keeps it in a register; must match the extern declaration in ckernel_trisc_common.h.
+// Dest register offset (0, 256 or 512), kept between kernel calls to keep the dest pointer
 thread_local std::uint16_t dest_register_offset __attribute__((used)) = 0;
 // Tile-shape index (log2 Dest rows per tile) of the last math init; read on the per-tile Dest addressing path
 // instead of the TILE_SHAPE_IDX GPR. thread_local per TRISC (tt-llk#1678). Declared extern thread_local in
-// ckernel_trisc_common.h. std::uint16_t, not std::uint32_t, for the same reason as dest_register_offset.
+// ckernel_trisc_common.h.
 thread_local std::uint16_t dest_tile_shape_idx __attribute__((used)) = 0;
 }  // namespace trisc
 namespace pack {
