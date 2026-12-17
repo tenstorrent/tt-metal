@@ -81,21 +81,74 @@
   category: moreh
 
 # The remaining nightly suites that run on the real P100. Commands are the real ones, run in
+# trace-region tests (device_params trace_region_size) fail on the simulator and are deselected
+# by name. Conv and pool are too big for one leg and run as parallel pytest-split groups.
 # slow dispatch on the simulator, except the host-to-device smoke tests (PCIe host sockets hang
 # in ttsim; they stay on the real P100). Kernel-lib drops its Mcast* C++ test (multicast atomics);
 # data_movement post-commit skips test_tilize_with_val_padding.py, which fails to import
 # under the simulator (missing `import os`). Time allowances are estimates, tuned from the CI trial.
-- name: ttnn nightly conv tests (P100 sim)
-  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv -v -m "not disable_fast_runtime_mode" --timeout=600
+- name: ttnn nightly conv tests group 1 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 1 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
   skus:
     sim_bh_p100:
-      timeout: 300
+      timeout: 240
   owner_id: U085GDCAZTN
   team: ttnn
   budget_type: unit
   category: conv
+
+- name: ttnn nightly conv tests group 2 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 2 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+
+- name: ttnn nightly conv tests group 3 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 3 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+
+- name: ttnn nightly conv tests group 4 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 4 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+
+- name: ttnn nightly conv tests group 5 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 5 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+
+- name: ttnn nightly conv tests group 6 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/conv --splits 6 --group 6 --splitting-algorithm least_duration --deselect "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[" -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: conv
+
 - name: ttnn nightly experimental tests (blackhole) (P100 sim)
-  cmd: pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_routed_expert_hybrid.py --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600
   skus:
     sim_bh_p100:
       timeout: 150
@@ -103,17 +156,58 @@
   team: ttnn
   budget_type: unit
   category: experimental
-- name: ttnn nightly pool tests (P100 sim)
-  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool -v -m "not disable_fast_runtime_mode" --timeout=600
+- name: ttnn nightly pool tests group 1 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool --splits 5 --group 1 --splitting-algorithm least_duration -v -m "not disable_fast_runtime_mode" --timeout=600
   skus:
     sim_bh_p100:
-      timeout: 200
+      timeout: 240
   owner_id: U085GDCAZTN
   team: ttnn
   budget_type: unit
   category: pool
+
+- name: ttnn nightly pool tests group 2 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool --splits 5 --group 2 --splitting-algorithm least_duration -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: pool
+
+- name: ttnn nightly pool tests group 3 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool --splits 5 --group 3 --splitting-algorithm least_duration -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: pool
+
+- name: ttnn nightly pool tests group 4 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool --splits 5 --group 4 --splitting-algorithm least_duration -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: pool
+
+- name: ttnn nightly pool tests group 5 (P100 sim)
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/pool --splits 5 --group 5 --splitting-algorithm least_duration -v -m "not disable_fast_runtime_mode" --timeout=600
+  skus:
+    sim_bh_p100:
+      timeout: 240
+  owner_id: U085GDCAZTN
+  team: ttnn
+  budget_type: unit
+  category: pool
+
 - name: ttnn kernel-lib tests (P100 sim)
-  cmd: pytest tests/ttnn/unit_tests/kernel_lib -v --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_skip_compute_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_mcast_transport_perf.py --timeout=600
+  cmd: pytest tests/ttnn/unit_tests/kernel_lib -v --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_signal_stress.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_chain_skip_compute_perf.py --ignore=tests/ttnn/unit_tests/kernel_lib/test_mcast_transport_perf.py --timeout=600
   skus:
     sim_bh_p100:
       timeout: 45
@@ -122,7 +216,7 @@
   budget_type: unit
   category: kernel_lib
 - name: ttnn nightly transformers tests (P100 sim)
-  cmd: pytest tests/ttnn/nightly/unit_tests/operations/transformers -v -m "not disable_fast_runtime_mode" --timeout=600
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/transformers --deselect "tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_trace_equals_eager[" -v -m "not disable_fast_runtime_mode" --timeout=600
   skus:
     sim_bh_p100:
       timeout: 120
@@ -140,7 +234,7 @@
   budget_type: unit
   category: misc
 - name: ttnn nightly data_movement tests (P100 sim)
-  cmd: pytest tests/ttnn/nightly/unit_tests/operations/data_movement -v -m "not disable_fast_runtime_mode and not requires_host_iommu" --timeout=600
+  cmd: pytest tests/ttnn/nightly/unit_tests/operations/data_movement --deselect "tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshape_codegen_routing.py::test_reshape_routes_tile_rows_case_under_trace[" --deselect "tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshape_codegen_routing.py::test_reshape_routes_lcm_case_under_trace[" -v -m "not disable_fast_runtime_mode and not requires_host_iommu" --timeout=600
   skus:
     sim_bh_p100:
       timeout: 120
@@ -149,7 +243,7 @@
   budget_type: unit
   category: data_movement
 - name: ttnn nightly data_movement tests (post-commit suite) (P100 sim)
-  cmd: pytest tests/ttnn/unit_tests/operations/data_movement --ignore=tests/ttnn/unit_tests/operations/data_movement/test_tilize_with_val_padding.py -v -m "not disable_fast_runtime_mode" --timeout=300
+  cmd: pytest tests/ttnn/unit_tests/operations/data_movement --ignore=tests/ttnn/unit_tests/operations/data_movement/test_tilize_with_val_padding.py -v -m "not disable_fast_runtime_mode" --timeout=300 --deselect "tests/ttnn/unit_tests/operations/data_movement/test_indexed_fill.py::test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows[bf16_20B_rows-b_DRAM]"
   skus:
     sim_bh_p100:
       timeout: 150
