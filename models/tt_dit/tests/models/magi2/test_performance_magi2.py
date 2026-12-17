@@ -239,8 +239,10 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 
 # The configurations of test_pipeline_full_size_config: mode (reference images: none, 1, 2, 4), ref_image_type,
 # precision, refiner or preview only.
-# refmax: the supported maximum, the last image bucket of 896 x 896 "original" images (the most tokens per image).
-FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": Magi2Config.ref_image_buckets[-1]}
+# refmax: the supported maximum of 896 x 896 "original" images (the most tokens per image): 4 fit the preview at full
+# size with every model resident, 5 do not (test_ref_image_capacity, job 288199); Magi2Config.ref_max_tokens.
+REFMAX_IMAGES = 4
+FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
     for mode, n in FULL_MODES.items()
@@ -305,12 +307,12 @@ class DramPeak:
 @pytest.mark.parametrize(("mode", "ref_image_type", "precision", "refine"), FULL_CONFIGS,
                          ids=[_config_id(*c) for c in FULL_CONFIGS])  # fmt: skip
 def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision, refine, tmp_path, monkeypatch):
-    """One configuration of the pricing matrix at the production size (10 s clip): two clips in one process (the first
-    loads the models; the second is the steady-state run). Per clip a result line "MAGI2 RESULT {json}" (config,
-    every timing, call wall time and host other time, token counts, DRAM, CLIP, mp4), also appended to
-    $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs). Clip 2 (other
-    prompt, other images) must load nothing and make no program: every prompt and image set within the config's
-    limits has the same shapes."""
+    """One configuration of the pricing matrix at the production size (10 s clip): two clips in one process, the
+    second the same prompt and images as the first (steady state: the first loads the models and builds the
+    programs, the second must load nothing and make no program; a new prompt still builds programs for its shapes).
+    Per clip a result line "MAGI2 RESULT {json}" (config, every timing, call wall time and host other time, token
+    counts, DRAM, CLIP, mp4; on clip 2 also clip 1's program build per stage: first step minus steady step), also
+    appended to $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs)."""
     n_images = FULL_MODES[mode]
     low_precision = precision == "low_precision"
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(ref_image_type=ref_image_type),
@@ -321,18 +323,25 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     peak = DramPeak(mesh_device, monkeypatch)
     tag = _config_id(mode, ref_image_type, precision, refine)
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
-    failures = []
+    failures, clip_timings = [], {}
+    if n_images:
+        prompt, images = ref2vid_inputs(1, n_images, square=mode == "refmax")
+    else:
+        prompt, images = PROMPT, None
     for clip in (1, 2):
-        if n_images:
-            prompt, images = ref2vid_inputs(clip, n_images, square=mode == "refmax")
-        else:
-            prompt, images = (PROMPT if clip == 1 else PROMPT2), None
         pipe.timings = {}
         peak.start()
         programs_before = mesh_device.num_program_cache_entries()
         result = pipe(prompt, images=images, seed=SEED, refine=refine)
         new_programs = mesh_device.num_program_cache_entries() - programs_before
-        timings = dict(pipe.timings)
+        timings = clip_timings[clip] = dict(pipe.timings)
+        build = {}
+        if clip == 2:  # clip 1's program build per stage: its first step past clip 2's steady step
+            t1 = clip_timings[1]
+            for stage in ("preview", "refiner"):
+                if f"{stage}_first_step_s" in t1:
+                    build[stage] = t1[f"{stage}_first_step_s"] - timings[f"{stage}_s_per_step"]
+            build["call"] = t1["call_s"] - timings["call_s"] - sum(v for k, v in t1.items() if k.endswith("_load_s"))
         view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
         frames = result["video"]
         out_dir = output_dir(tmp_path, f"full_{tag}_{clip}")
@@ -344,7 +353,8 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         )
         line = {
             "config": tag, "mode": mode, "ref_images": n_images, "ref_image_type": ref_image_type if n_images else None,
-            "precision": precision, "refine": refine, "clip": clip, **pipe.run_info, "timings": timings,
+            "precision": precision, "refine": refine, "clip": clip, "steady_state_same_inputs": True,
+            **pipe.run_info, "timings": timings, "clip1_build_s": build or None,
             "stages_s": stages, "host_other_s": timings["call_s"] - stages,
             "run_s": sum(timings.get(k, 0.0) for k in RUN_PARTS),
             "dram_gib": {"preview_first_step_peak": round(peak.peak, 3),
