@@ -49,37 +49,29 @@ constexpr void copy_check() {
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_init(LLKOperand<Format, Shape> src) {
     copy_check<direct, Format, Shape>();
-    UNPACK((llk_unpack_A_init<
-            LLKOperand<Format, Shape>::descriptor,
-            DST_ACCUM_MODE,
-            BroadcastType::NONE,
-            false,
-            EltwiseBinaryReuseDestType::NONE,
-            direct>(0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, src.l1_address)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
-          LLKOperand<Format, Shape>::descriptor,
-          DataCopyType::A2D,
-          DST_ACCUM_MODE,
-          BroadcastType::NONE>()));
-    MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<LLKOperand<Format, Shape>::descriptor, DST_ACCUM_MODE>()));
+    constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
+    if constexpr (direct) {
+        UNPACK((llk_unpack_A_to_dest_init<DESC, DST_ACCUM_MODE>(src.l1_address)));
+        MATH((llk_math_unpack_to_dest_init<DESC, DST_ACCUM_MODE>()));
+    } else {
+        UNPACK((llk_unpack_A_init<DESC, DST_ACCUM_MODE>(
+            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, src.l1_address)));
+        MATH((llk_math_eltwise_unary_datacopy_init<DESC, DataCopyType::A2D, DST_ACCUM_MODE>()));
+        MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<DESC, DST_ACCUM_MODE>()));
+    }
 }
 
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
     copy_check<direct, Format, Shape>();
-    UNPACK((llk_unpack_A<
-            LLKOperand<Format, Shape>::descriptor,
-            DST_ACCUM_MODE,
-            BroadcastType::NONE,
-            false,
-            EltwiseBinaryReuseDestType::NONE,
-            direct>(detail::tile_address(src, itile), dst_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy<
-          LLKOperand<Format, Shape>::descriptor,
-          DataCopyType::A2D,
-          DST_ACCUM_MODE,
-          BroadcastType::NONE,
-          direct>(dst_tile_index)));
+    constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
+    if constexpr (direct) {
+        UNPACK((llk_unpack_A_to_dest<DESC, DST_ACCUM_MODE>(detail::tile_address(src, itile), dst_tile_index)));
+        MATH((llk_math_unpack_to_dest<DESC, DST_ACCUM_MODE>(dst_tile_index)));
+    } else {
+        UNPACK((llk_unpack_A<DESC, DST_ACCUM_MODE>(detail::tile_address(src, itile))));
+        MATH((llk_math_eltwise_unary_datacopy<DESC, DataCopyType::A2D, DST_ACCUM_MODE>(dst_tile_index)));
+    }
 }
 
 template <bool direct, std::uint32_t ntiles, DataFormat Format, TensorShape Shape>

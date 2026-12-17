@@ -62,3 +62,16 @@ inline void llk_math_eltwise_unary_datacopy(std::uint32_t dst_index) {
     llk_math_eltwise_unary_datacopy_impl<type, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest, acc_to_dest>(
         dst_index, static_cast<std::uint32_t>(DESC.format), RegFmt);
 }
+
+// Math side of an unpack-to-Dest copy (same names as Quasar). On BH math takes part: it hands Dest to the unpacker
+// and waits for each tile (the unpack-to-Dest semaphore inside the datacopy).
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_math_unpack_to_dest_init() {
+    llk_math_eltwise_unary_datacopy_init<DESC, DataCopyType::A2D, is_fp32_dest_acc_en>();
+    llk_math_eltwise_unary_datacopy_zero_flag_init<DESC, is_fp32_dest_acc_en>();
+}
+
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_math_unpack_to_dest(std::uint32_t dst_index) {
+    llk_math_eltwise_unary_datacopy<DESC, DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, true>(dst_index);
+}

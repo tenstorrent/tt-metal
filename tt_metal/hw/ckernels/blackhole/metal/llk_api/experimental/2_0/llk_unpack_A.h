@@ -51,3 +51,16 @@ inline void llk_unpack_A(
     llk_unpack_A_impl<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
         base_ptr, static_cast<std::uint32_t>(DESC.format), RegFmt);
 }
+
+// Unpack straight to Dest (same names as Quasar). The BH LLK takes this route only for a 32-bit input; the math side
+// pairs it with llk_math_unpack_to_dest (the BH unpack-to-Dest handshake).
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_unpack_A_to_dest_init([[maybe_unused]] const std::uint32_t l1_base = 0) {
+    llk_unpack_A_init<DESC, is_fp32_dest_acc_en, BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>();
+}
+
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_unpack_A_to_dest(std::uint32_t base_ptr, [[maybe_unused]] std::uint32_t dst_index) {
+    llk_unpack_A<DESC, is_fp32_dest_acc_en, BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
+        base_ptr);
+}
