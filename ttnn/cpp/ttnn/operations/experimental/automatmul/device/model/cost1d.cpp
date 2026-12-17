@@ -641,17 +641,20 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                 y = (y + 1) % noc::GY;
             }
         };
+        // FIT (DESIGN.md 2.47 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
+        // 1088 B = 17 data flits + 1), not its bytes / 64; "bytes" below are flit-bytes (flits x FLIT)
+        const double tile_b = double(noc::flits(double(w_tb)) * noc::FLIT);
         for (int64_t i = 0; i < n; ++i) {
             const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2 + g.oy};
             if (cfg.l1b) {
-                const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
+                const double row_b = double(std::min(Nt, (i + 1) * pcn) - i * pcn) * tile_b / double(src.size());
                 for (const XY& s : src) {
                     add(s, dst, row_b);
                 }
             } else {
                 for (int64_t c = i * pcn; c < std::min(Nt, (i + 1) * pcn); ++c) {
                     for (int64_t k = 0; k < 8; ++k) {
-                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, double(w_tb) / 8.0);
+                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, tile_b / 8.0);
                     }
                 }
             }

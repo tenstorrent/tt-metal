@@ -9548,7 +9548,7 @@ open (§4 NWT-3b).
 | IL_DT, IL_T_REF, IL_NPH, DOOR_HOL_N, KRESP_SAMPLES / PASSES, KRESP_F_STEP | numerics | M | | |
 | CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | open: strip_hol_cyc's piece time on a shared response link (the link's flits, as il_load does) |
 | DOOR_REF_BCLK, AXI_BURST | 47, 8192 | D / S | CH_GBPS / 1.35; the GDDR burst | |
-| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | open: still prices tt_cfg, L1, the sub-device il read (sub84, FIT-3) and 1D_ILQ=0 |
+| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | open: still prices tt_cfg, L1, the sub-device il read (sub84, FIT-3; its busiest response link binds there) and 1D_ILQ=0 |
 
 *1D (cost1d.cpp) and 2D (cost2d.cpp)*
 
@@ -9670,6 +9670,21 @@ tile n in bank n % 8, so a round reads one bank per column of the subblocks it c
   build) and price FE_ROUND = C_ISS_FLOOR + lines x 8, FE_READ = C_ISS_FLOOR. The same mechanism (cold code once per
   program) is a candidate for the other once-per-call K constants (C_RES_PRE, T_PRE_W_CYC, the writer's first page
   C_WPAGE0 66 vs 48) and for the wl1_m32 +0.25 % that tracks inert source changes (§2.41 KRN7: code layout).
+**FIT-3, the sub-device il read (sub84): the busiest response link, in flits.** 288011's zones (blk3 `zl.py`, QB2
+p01t01 d0) give every config the same block period, ~2.1-2.2 k cycles, whatever the reader chain: pcn 4 ibw 8 (16
+readers x 32 reads a block; issue of block k + 1 starts when block k lands) and pcn 2 ibw 8 (32 readers x 16 reads,
+half the chain) both land a block every 2.12-2.2 k. Both read 512 tiles a block, and with Nt = 64 column n sits wholly
+in bank n % 8; banks 0 and 4 have their NoC0 doors on row 11 ((0, 11), (9, 11)), so both doors' responses to every
+reader west of x = 9 cross the row-11 link east of x = 0: 15 of 16 columns of those two banks on QB2 (column 11 is
+east of 9), 15 x 8 x 18 flits = 2.16 k cycles a block, the measured period. NAT-4's term (l1_resp_link_row_bytes) has
+this link but counted a tile's bytes / 64 (17 cycles for 1088 B) instead of its flits (18: the header, ISA NoC
+README). Now flits (`noc::flits`, both the DRAM and the L1-bank branch). Offline (830 runs): 1 price moves, no pick:
+QB2 sub84_m32 in place 15.835 -> 16.224 us (pick pcn 4 ibw 16; measured 17.24). Forced (measured 286847 / 288011):
+pcn 4 ibw 8 16.26 (17.21), pcn 4 ibw 16 16.22 (17.56), pcn 2 ibw 8 15.85 -> 16.60 (18.08), pcn 2 ibw 16 16.22 -> 16.98
+(18.58): pcn 2 is now priced above pcn 4, as measured. 551-config accuracy: QB2 sub84 in place -0.085 -> -0.061, the
+whole set unchanged at three decimals (+0.006 / 0.057). The remaining ~1 us is in the fill (first request ~0.6 k after
+the kernel starts) and the tail (~4-5 k from the last landing to the end): FIT-3 in §4.
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
@@ -11620,9 +11635,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the banks per block, alternating (pcn 14 ibw 4 1 x 2: 50.70 measured, 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs
   40.40): the door bound per block is max over banks of that block's reads, summed over blocks, not the busiest bank's
   total over blocks. Not landed (door pricing is PLN's; no release pick or accuracy record is at ibw < 8 tile reads).
-- **FIT-3 (2026-12-17, §2.47): the sub-device il read (sub84).** Priced at CH_MED (F). Measured (286847 / 288011): every
-  pcn / ibw config ~23.5 k cycles, pcn 2 no faster than pcn 4 although its per-core chain is half: the bound is shared,
-  not the reader chain; ILCF2 (12.2-14.3 us) misses it. Open.
+- **FIT-3 (2026-12-17, §2.47): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
+  link (L1W). Part 1 landed: the link counts flits (header included), see §2.47 FIT-3. Open: the remaining ~1 us
+  (QB2 -6 %), the Galaxy's +6 % (pcn 2 ibw 8, 13.9 us measured, 14.76 priced; no Galaxy zones), and the term's
+  dependence on the readers' physical columns (east or west of the x = 9 doors), which the harvest-free planning
+  (HRV2) may have to replace by a bound.
 
 ## 5. Contradictions between sources (latest state)
 
