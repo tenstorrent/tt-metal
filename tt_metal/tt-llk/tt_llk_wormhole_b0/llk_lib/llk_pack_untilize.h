@@ -223,10 +223,6 @@ inline void _llk_pack_untilize_uninit_()
 {
 }
 
-// Widest block, in tiles, that _llk_pack_untilize_ packs to Float32 without draining the packer after every row.
-// Empirical: blocks of up to 4 tiles pass on Wormhole, blocks of 6 and 8 tiles write wrong data (tt-llk#1405).
-constexpr std::uint32_t PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM = 4;
-
 /**
  * @brief Untilize-pack one block of tiles from the destination register to L1.
  *
@@ -246,9 +242,8 @@ constexpr std::uint32_t PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM = 4;
  * @param tile_dst_rt_offset: Runtime row-tile offset into the destination register.
  * @note Call @ref _llk_pack_untilize_init_ with matching template/runtime args before this function, and
  *       @ref _llk_pack_untilize_uninit_ once all untilize-pack calls are complete.
- * @note When block_ct_dim != full_ct_dim, block_ct_dim > PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM, diagonal is false
- *       and pack_dst_format is Float32, the packer is drained (STALLWAIT on PACK) after every row before the next
- *       row's L1 address is set, which slows these packs (tt-llk#1405).
+ * @note When block_ct_dim != full_ct_dim, diagonal is false and pack_dst_format is Float32, the packer is drained
+ *       (STALLWAIT on PACK) after every row before the next row's L1 address is set, which slows these packs (tt-llk#1405).
  */
 template <
     std::uint32_t block_ct_dim,
@@ -276,9 +271,10 @@ inline void _llk_pack_untilize_(
         {
             set_dst_write_addr(tile_dst_ct_offset + tile_dst_rt_offset); // Clear tile counter
             ckernel::ckernel_template::run();
-            if constexpr (!diagonal && block_ct_dim != full_ct_dim && block_ct_dim > PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM)
+            if constexpr (!diagonal && block_ct_dim != full_ct_dim)
             {
-                // A wide Float32 MOP can still have PACRs in flight when it finishes issuing (tt-llk#1405).
+                // A Float32 MOP can still have PACRs in flight when it finishes issuing (tt-llk#1405). Blocks of 6
+                // and 8 tiles fail every run; blocks of 4 fail intermittently, so every block width takes the stall.
                 // Hold the next PACR and THCON (L1_Dest_addr update) instructions until all packers are idle,
                 // so the row replay cannot advance the L1 address underneath them.
                 // Only Float32 out of a 16-bit Dest has been seen to fail: Int32 and Float32 out of a 32-bit

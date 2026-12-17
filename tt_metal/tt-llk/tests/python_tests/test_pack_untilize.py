@@ -372,10 +372,10 @@ def test_pack_untilize_wide_blocks(formats, dest_acc, dest_sync, input_dimension
     )
 
 
-# Two blocks per row on each side of PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM
-# (tt-llk#1405): blocks of 4 tiles pack Float32 out of a 16-bit Dest without draining
-# the packer between rows, blocks of 5 tiles drain it. The block sizes are forced, as
-# pack_untilize_block_ct_dim would pick 8 and 5 for these rows.
+# Two blocks per row of 4 and 5 tiles packing Float32 out of a 16-bit Dest (tt-llk#1405):
+# blocks of 4 tiles failed intermittently before the packer was drained between rows for
+# every block width. The block sizes are forced, as pack_untilize_block_ct_dim would
+# pick 8 and 5 for these rows.
 @parametrize(
     formats=[
         InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
