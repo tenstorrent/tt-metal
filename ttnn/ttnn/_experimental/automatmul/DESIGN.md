@@ -11681,6 +11681,16 @@ uncommitted edits); USE2-2 the firmware field reads the first die only (a mesh o
 USE2-3 the env snapshot refuses a file whose `AMM_*` debugging variables differ even where they do not change a plan
 (conservative by choice).
 
+**REL fixes (2026-12-18, Python package only).** (1) `__all__` lists the four tt-metal-signature collectives
+(`all_gather_minimal_matmul_async`, `all_gather_matmul_async`, `minimal_matmul_strided_reduce_scatter_async`,
+`matmul_reduce_scatter_async`, §2.52): they were reachable as attributes but `from ... import *` skipped them.
+(2) `AMM_FALLBACK` is parsed as a boolean (`_env_bool`): unset, "", 0, false, no, off (any case) disable the fallback;
+1, true, yes, on enable it; any other value raises ValueError naming the variable. Before, every value but "" and "0"
+enabled it, so `AMM_FALLBACK=false` turned the fallback on. It is the package's only boolean environment switch (the
+others it reads: `AMM_KERNEL_DIR`, a path, and `AMM_DEBUG`, the hook string). The C++ op's own environment switches
+(`AMM_1D`, `AMM_GLX_WLAT`, ...) are experiment switches and keep their documented forms. Tests (no device):
+test_automatmul_use2.py test_use2_all_exports_collectives, test_use2_fallback_env_bool, test_use2_fallback_env_bad_value.
+
 ### 2.53 Planning does not depend on the die's harvest: the column model (HRV2, 2026-12-17)
 
 **Decision (user, 2026-12-17).** Planning must not depend on the die's harvest pattern. Harvest stays a known source of

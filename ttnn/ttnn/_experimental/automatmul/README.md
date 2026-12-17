@@ -496,7 +496,7 @@ Nothing needs setting. The user-relevant switches:
 
 | switch | effect |
 |---|---|
-| `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs") |
+| `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs"); a boolean: 1 / true / yes / on enable it, 0 / false / no / off or empty disable it (any case), any other value raises ValueError |
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
 | `AMM_CACHE_DIR=<dir>` | where the per-die contour cache is looked up (default `~/.cache/automatmul`) |
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
