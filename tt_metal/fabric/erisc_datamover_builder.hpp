@@ -231,9 +231,12 @@ struct FabricEriscDatamoverConfig {
 
     // Channel Allocations
     std::size_t max_l1_loading_size = 0;
-    // One past the last byte the router places below max_l1_loading_size.
-    std::size_t allocated_l1_end_address = 0;
+    // One past the last byte of this router's bottom-up channel buffers.
+    std::size_t channel_buffers_end_address = 0;
     std::vector<MemoryRegion> available_buffer_memory_regions;
+
+    // The unused L1 between the channel buffers and max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const;
 
     FabricEriscDatamoverConfig(
         const FabricContext& fabric_context,
@@ -459,7 +462,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     // fabric_context must outlive the returned builder.
     static FabricEriscDatamoverBuilder build(
@@ -481,7 +485,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_worker_channel() const;
     // Overload that accepts VC, absolute channel ID, and VC-relative channel ID
@@ -524,8 +529,8 @@ public:
 
     size_t get_configured_risc_count() const;
 
-    // One past the last byte the router places below config.max_l1_loading_size.
-    size_t get_allocated_l1_end_address() const { return config.allocated_l1_end_address; }
+    // The unused L1 between this router's channel buffers and config.max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const { return config.get_unallocated_l1_region(); }
 
     // This router's channel buffers, as its link peer and the routers feeding it address them.
     RouterChannelLayout get_channel_layout() const;
@@ -558,6 +563,8 @@ public:
     const std::optional<ChannelTrimmingOverrides>& get_channel_trimming_overrides() const {
         return channel_trimming_overrides_;
     }
+    // Whether the fabric's Tensix mux carries sender channel `channel` (its flat index) instead of this router.
+    bool is_sender_channel_carried_by_mux(size_t channel) const;
 
     //    protected:
     const FabricContext& fabric_context_;
@@ -598,9 +605,6 @@ public:
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_connection_semaphore_id = {};
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_buffer_index_semaphore_id = {};
 
-    std::array<size_t, builder_config::num_max_sender_channels>
-        downstream_vcs_sender_channel_buffer_index_semaphore_id = {};
-
     mutable std::array<bool, builder_config::num_max_sender_channels>
         sender_channel_connection_liveness_check_disable_array = {};
 
@@ -610,6 +614,8 @@ public:
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc_ = std::nullopt;
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc_ = std::nullopt;
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
+    // This router's host_rdma sender channel (its VC0 index), as its shape names it (RouterVcShape::host_rdma_channel)
+    std::optional<uint32_t> host_rdma_channel_;
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
@@ -636,6 +642,9 @@ private:
     // Per-RISC channel servicing flags [risc_id][channel_id]
     std::array<std::array<bool, builder_config::num_max_sender_channels>, builder_config::MAX_NUM_VCS> is_sender_channel_serviced_{};
     std::array<std::array<bool, builder_config::num_max_receiver_channels>, builder_config::MAX_NUM_VCS> is_receiver_channel_serviced_{};
+
+    // Whether the router runs in Tensix mux mode: the fabric's mux feeds its worker channel and takes its forwards.
+    bool is_mux_mode() const;
 
     // Apply channel trimming overrides: disables unused sender/receiver channels
     // and stores overrides for compile-time arg generation (RX forwarding disable flags).

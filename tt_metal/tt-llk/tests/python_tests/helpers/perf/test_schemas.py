@@ -615,32 +615,6 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_fast_tilize": {
-        "version": 4,
-        "columns": [
-            "block_ct_dim",
-            "block_rt_dim",
-            "dest_acc",
-            "formats.input_A",
-            "formats.input_B",
-            "formats.output",
-            "formats.register_A",
-            "formats.register_B",
-            "formats.sfpu_src",
-            "formats.sfpu_dst",
-            "full_ct_dim",
-            "full_rt_dim",
-            "loop_factor",
-            "marker",
-            "num_faces",
-            "num_faces_A",
-            "num_faces_B",
-            "tile_cnt",
-            "unpack_to_dest",
-        ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_fast_tilize": "perf_fast_tilize"},
-    },
-    "perf_fast_tilize_full": {
         "version": 5,
         "columns": [
             "block_ct_dim",
@@ -660,12 +634,45 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "reinit_per_row",
+            "tile_cnt",
+            "unpack_to_dest",
+        ],
+        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "test_name_aliases": {"perf_fast_tilize": "perf_fast_tilize"},
+        # A baseline without the column measured once-per-run init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False},
+    },
+    "perf_fast_tilize_full": {
+        "version": 6,
+        "columns": [
+            "block_ct_dim",
+            "block_rt_dim",
+            "configure_remap",
+            "dest_acc",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "full_ct_dim",
+            "full_rt_dim",
+            "loop_factor",
+            "marker",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
             "num_guard_tiles",
+            "reinit_per_row",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_fast_tilize_full": "perf_fast_tilize_full"},
+        # A baseline without the columns measured once-per-run init with the remap init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False, "configure_remap": True},
     },
     "perf_fast_tilize_metal_api": {
         "version": 1,
@@ -696,7 +703,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_fast_tilize_tiny_tiles": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -715,6 +722,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "reinit_per_row",
             "tile_cnt",
             "unpack_to_dest",
         ],
@@ -722,6 +730,8 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_fast_tilize_tiny_tiles": "perf_fast_tilize_tiny_tiles"
         },
+        # A baseline without the column measured once-per-run init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False},
     },
     "perf_fast_untilize": {
         "version": 6,
@@ -2819,7 +2829,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -2852,6 +2862,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {
@@ -2862,6 +2873,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"
         },
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_unary_datacopy_quasar": {
         "version": 6,
@@ -2983,6 +2996,45 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_fused_quasar": "perf_fused_quasar"},
+    },
+    "perf_matmul_custom_no_mop_quasar": {
+        "version": 1,
+        "columns": [
+            "c_dimm",
+            "dest_acc",
+            "dest_sync",
+            "enable_2x_format",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "in0_face_c_dim",
+            "in0_face_r_dim",
+            "in1_face_c_dim",
+            "in1_face_r_dim",
+            "k_dimm",
+            "loop_factor",
+            "marker",
+            "math_fidelity",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
+            "r_dimm",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+        ],
+        "aliases": {},
+        "test_name_aliases": {
+            "perf_matmul_custom_no_mop_quasar": "perf_matmul_custom_no_mop_quasar"
+        },
     },
     "perf_matmul_int4_dequant_quasar": {
         "version": 2,
