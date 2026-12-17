@@ -818,6 +818,17 @@ bool owl1_enabled() {
     }
     return on;
 }
+// W32 (DESIGN §2.46 BLK-2): debug hook 2D_SHN=1 adds subblocks taller than one row at pcn > 1 (grid_subs). Read once
+// per debug::set generation, per thread.
+bool shn_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_SHN", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 // PRV-3 (DESIGN §2.45): Q_RD per request path. Debug hook 2D_QPATH (_debug.py): "1" derives Q per request path instead
 // of the lumped Q_RD 48; default off until its pick moves are measured (§2.45). Read once per debug::set generation,
 // per thread.
@@ -3561,8 +3572,8 @@ struct SubOpt {
     bool pad;
     int64_t rem;
 };
-struct SubList {  // P7: at most three subblocks, no allocation
-    std::array<SubOpt, 3> v{};
+struct SubList {  // P7: at most eight subblocks (three + W32's taller ones), no allocation
+    std::array<SubOpt, 8> v{};
     size_t n = 0;
     void push_back(const SubOpt& o) { v[n++] = o; }
     void reserve(size_t) {}
@@ -3679,6 +3690,21 @@ SubList grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, 
     // NAT / NWT R2: matmul_block (transposed in1 tiles): no padded subblock
     if (swp > sw0 && fid != "HiFi4" && !kw.trb && !kw.mmb) {
         all.push_back({sh, swp, true, 0});
+    }
+    // W32 (DESIGN §2.46 BLK-2): taller subblocks at pcn > 1, sh x sw <= 4 tiles (the fp32 Dst half), whole widths only.
+    // sw < sh runs matmul_block with the weight tile reused down the rt rows (one SrcA unpack per column and K step);
+    // sw >= sh runs the row loop, a row at a time. Debug hook 2D_SHN=1 (experiment; default off).
+    if (pcn > 1 && !kw.trb && !kw.mmb && shn_enabled()) {
+        for (int64_t h = 2; h <= 4 && h <= pcm; ++h) {
+            if (pcm % h) {
+                continue;
+            }
+            for (int64_t w = 1; w * h <= 4 && w <= pcn; ++w) {
+                if (pcn % w == 0 && last % w == 0 && ev(w)) {
+                    all.push_back({h, w, false, 0});
+                }
+            }
+        }
     }
     if (kw.rem && !kw.trb && !kw.mmb && sh == 1) {  // REM_SUB
         int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
