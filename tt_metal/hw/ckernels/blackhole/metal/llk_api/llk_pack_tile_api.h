@@ -24,7 +24,7 @@ inline void llk_pack_dummy([[maybe_unused]] const std::uint32_t pack_output) {}
 
 #include "llk_pack_block_tile.h"
 
-// counted: the call passed a tile count.
+// counted: the call passed a tile count (llk_pack_init_of_output).
 // absent_geom: an absent output (llk_pack_init_body_absent_output): the format of output_id, the tile geometry of geom_id (the absent
 // output itself, read at run time so the init keeps sharing the out-of-line MOP config).
 template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted, bool absent_geom = false>
@@ -40,13 +40,24 @@ __attribute__((always_inline)) inline void llk_pack_init_body_of_output_inl(
     if constexpr (pack_mode == PackMode::Tilize) {
         is_input_8bit_format = IS_8BIT_FORMAT(static_cast<std::uint32_t>(unpack_src_format[input_operand]));
     }
-    llk_pack_init_impl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
-        pack_src_format[output_id],
-        get_output_face_r_dim(absent_geom ? geom_id : output_id),
-        get_output_tile_c_dim(absent_geom ? geom_id : output_id),
-        get_output_num_faces(absent_geom ? geom_id : output_id),
-        num_tiles,
-        is_input_8bit_format);
+    if constexpr (LLK_SIZE_MODE && !absent_geom) {
+        llk_pack_init_of_output<
+            pack_mode,
+            zero_output,
+            skip_addrmod_config,
+            skip_packer_strides,
+            counted,
+            DST_ACCUM_MODE>(output_id, num_tiles, is_input_8bit_format);
+    } else {
+        llk_pack_init_of_output_inl<
+            pack_mode,
+            zero_output,
+            skip_addrmod_config,
+            skip_packer_strides,
+            counted,
+            DST_ACCUM_MODE,
+            absent_geom>(output_id, num_tiles, is_input_8bit_format, geom_id);
+    }
 }
 
 // A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps the default init as one out-of-line unit.

@@ -78,6 +78,11 @@ inline void packer_addr_counter_init()
     adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0, .w = 0}, .channel1 = {.y = 0, .z = 0, .w = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
+// reconfigured: the reconfigure's state, stored by the caller of the noinline reconfigure (store_state false there),
+// so that call writes no memory and the caller keeps its registers across it. zero_ch1: hw_configure and the fast
+// untilize close; elsewhere a channel-1 stride left by the strided fast untilize (Y) or the W forms (W) is idle, as
+// they reset their channel-1 counter at the end of every block and no other pack program moves it. ch1_u2d: with an unpack
+// to DEST the inits keep them, and the reconfigures only with fp32 DEST.
 template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
@@ -87,10 +92,11 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
     const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
-    // Channel 1 is zeroed below: its cached W stride goes with it.
+    // The state stores first: behind the config writes they wait for them.
     if constexpr (store_state)
     {
-        llk_pack_state_store<true>(reconfigured ? LLK_PACK_RECONFIG_STATE() : 0);
+        llk_pack_state_store<zero_ch1 || (ch1_u2d && pack_strides_u2d<pack_mode>)>(reconfigured ? LLK_PACK_RECONFIG_STATE() : 0);
+        pack_strides_width = pack_mode == PackMode::Default ? x_stride : 0;
     }
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
@@ -108,11 +114,16 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
         hal::gpr<p_gpr_pack::TMP0>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
         hal::gpr<p_gpr_pack::TMP1>());
-    // Channel-1 (L1 output) strides are zero for every pack mode: output placement comes from
-    // L1_Dest_addr and the packer's write pointer. Only the fast-untilize strided pack sets a
-    // channel-1 (Y) stride, in its own init.
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
+    // A performance need, not an ordering one: the channel-1 strides are idle (no program moves the channel-1 counters), so skipping
+    // the writes is correct. With an unpack to DEST they stay as, like the NOPs below, they delay the pack start, which keeps it off
+    // the unpackers' L1 grants in a u2d loop's init and an fp32 reconfigure.
+    if constexpr (zero_ch1 || (ch1_u2d && pack_strides_u2d<pack_mode>))
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+            hal::gpr<p_gpr::ZERO>());
+        cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+            hal::gpr<p_gpr::ZERO>());
+    }
     hal::nop::thread();
     hal::nop::thread();
 }
@@ -252,7 +263,8 @@ inline void set_packer_config(
         hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
 }
 
-// size: LLK_SIZE_MODE.
+// size: LLK_SIZE_MODE, the channel-0 strides as main writes them and channel 1 left as it is (main zeroes it), the one copy every pack
+// program's strides then share.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool size = false>
 inline void configure_pack(
     const std::uint32_t pack_src_format,
@@ -283,9 +295,9 @@ inline void configure_pack(
 
     set_packer_strides<pack_mode, false, true, !size>(pack_src_format, tile_c_dim);
 
-    // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. It is
-    // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
-    // "inits own SETADCXX" contract.
+    // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. In a kernel whose default inits keep the live
+    // program, llk_pack_hw_configure_live sets it after hw-configure and a live init keeps it as it stands; otherwise a full _llk_pack_init_,
+    // run after hw-configure, sets its own value per the "inits own SETADCXX" contract.
 
     sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
 
@@ -500,7 +512,7 @@ inline void reconfig_packer_data_format_and_state(
     if constexpr (!size)
     {
         pack_strides_width = datum_size_in_bytes(pack_src_format);
-        llk_pack_state_store<true>(LLK_PACK_RECONFIG_STATE());
+        llk_pack_state_store<is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(LLK_PACK_RECONFIG_STATE());
     }
 }
 

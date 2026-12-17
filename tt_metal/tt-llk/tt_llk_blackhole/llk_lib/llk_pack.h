@@ -266,20 +266,24 @@ namespace llk_pack_internal_bh
  * @tparam skip_packer_strides: When true, do not re-program the packer strides.
  * @tparam mutex_ADC: When true, serialize the SETADCXX issue against mutex::THREAD2_ADC. Needed only
  *         when another thread borrows the pack thread's ADCs.
+ * @tparam live: Bit 0 (LLK_PACK_INIT_LIVE), the default program is live (llk_pack_init_live): leave the ADDR_MOD slots, strides and
+ *         X counter as hw_configure left them. Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where
+ *         pack_strides_width differs. 0 is the full init.
  * @param pack_src_format: Source (dest register) data format; only used when programming strides.
  * @param face_r_dim: Number of rows per face.
  * @param tile_c_dim: Tile column dimension (datums).
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param num_tiles: Number of tiles processed per MOP run.
- * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring
- *       the Wormhole contract. On Blackhole the value is always a single row (FACE_C_DIM - 1).
+ * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring the Wormhole contract;
+ *       with live != 0 it does not: the ADDR_MODs, strides and X counter stay hw_configure's and only the MOP and the state
+ *       word are written (bit 2: and the strides when the packer input width differs from pack_strides_width).
  * @note PackMode::Tilize with tile_c_dim < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
  *       narrow tilize unpack already leaves the faces in row-major order, and the Tilize MOP's row
  *       unswizzling assumes full-width tiles.
  * @note mutex_ADC has to match the value given to @ref _llk_pack_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only.
  */
-template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool mutex_ADC>
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool mutex_ADC, std::uint32_t live = 0>
 inline void pack_init_apply(
     const std::uint32_t pack_src_format,
     const std::uint32_t face_r_dim,
@@ -291,6 +295,7 @@ inline void pack_init_apply(
         !mutex_ADC || pack_mode == PackMode::Default,
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
+    static_assert(!live || pack_mode == PackMode::Default, "only the default program is kept live");
 
     if constexpr (pack_mode == PackMode::Tilize)
     {
@@ -298,12 +303,43 @@ inline void pack_init_apply(
         // the two-column row-unswizzling MOP.
         if (tile_c_dim < TILE_C_DIM)
         {
-            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC, live>(
                 pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
             return;
         }
     }
 
+    // live bit 0 (llk_pack_init_live): the address modes, strides and X counter are hw_configure's; the state store stays.
+    // Bit 2: the CBs differ in width, so the strides are written where pack_strides_width differs, unless the caller skips them.
+    if constexpr (live != 0)
+    {
+        if ((live & LLK_PACK_INIT_LIVE_WIDTHS) != 0 && !skip_packer_strides && datum_size_in_bytes(pack_src_format) != pack_strides_width)
+        {
+            hal_lib::set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
+        }
+        else
+        {
+            llk_pack_state_set_half(0);
+        }
+        _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        return;
+    }
+    // The flag store first: behind the config writes it waits for them. A default init that leaves the address modes alone (a caller that
+    // skips them reuses what is live, which may be another program's) does not make the default program live, so it keeps the flag. The
+    // strides are not part of the condition: the fast tilize uninit and the fast untilize close write them themselves and call this init
+    // with skip_packer_strides.
+    if constexpr (pack_mode == PackMode::Default)
+    {
+        if constexpr (!skip_addrmod_config)
+        {
+            LLK_PACK_OTHER_PROGRAM_CLEAR();
+        }
+    }
+    else
+    {
+        LLK_PACK_OTHER_PROGRAM_SET();
+        llk_pack_live_forget();
+    }
     if constexpr (!skip_addrmod_config)
     {
         _llk_pack_configure_addrmod_<pack_mode>();
@@ -313,7 +349,6 @@ inline void pack_init_apply(
     {
         hal_lib::set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
     }
-
     // Program the packer X (datum) counter. Per the "inits own SETADCXX" contract, every init sets its
     // own value; on Blackhole x_start/x_end must stay within a single row (0..FACE_C_DIM-1).
     {
@@ -409,6 +444,7 @@ inline void _llk_pack_hw_configure_(
  * the packer strides, and the packer X (datum) counter. Per the "inits own SETADCXX" contract, every
  * init sets its own X-counter value (FACE_C_DIM - 1 on Blackhole). When packing tilized 8-bit datums
  * the Blackhole row-unswizzle workaround can be skipped (the issue does not affect 8-bit datums).
+ * With live != 0 (see @tparam live) the init does not program the X counter, the ADDR_MODs or (mostly) the strides.
  *
  * @tparam pack_mode: Packing layout, values = <Default/Tilize/Untilize>
  * @tparam zero_output: When true, packer emits zeros instead of dest data.
@@ -418,6 +454,9 @@ inline void _llk_pack_hw_configure_(
  * @tparam mutex_ADC: When true, serialize the SETADCXX issue against mutex::THREAD2_ADC. Needed only
  *         when another thread borrows the pack thread's ADCs. Exposed upstream as
  *         llk_pack_init_mutex_ADC / pack_init_mutex_ADC.
+ * @tparam live: Bit 0 (LLK_PACK_INIT_LIVE), the default program is live (llk_pack_init_live): leave the ADDR_MOD slots, strides and
+ *         X counter as hw_configure left them. Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where
+ *         pack_strides_width differs. 0 is the full init.
  * @param pack_src_format: Source (dest register) data format. Only consulted when programming strides.
  * @param face_r_dim: Number of rows per face.
  * @param tile_c_dim: Tile column dimension (datums).
@@ -434,7 +473,8 @@ template <
     bool zero_output         = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false,
-    bool mutex_ADC           = false>
+    bool mutex_ADC           = false,
+    std::uint32_t live       = 0>
 inline void _llk_pack_init_(
     const std::uint32_t pack_src_format,
     const std::uint32_t face_r_dim,
@@ -469,7 +509,7 @@ inline void _llk_pack_init_(
     }
     else
     {
-        llk_pack_internal_bh::pack_init_apply<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+        llk_pack_internal_bh::pack_init_apply<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC, live>(
             pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
     }
 }
@@ -477,14 +517,14 @@ inline void _llk_pack_init_(
 /**
  * @brief Tear down the packer after a pack op (no-op on Blackhole).
  *
- * On Blackhole @ref _llk_pack_init_ always sets the PAC X counter to FACE_C_DIM - 1 (a single row),
- * which is also its default value, so there is no per-pack state for this teardown to restore.
+ * On Blackhole @ref _llk_pack_init_ sets the PAC X counter to FACE_C_DIM - 1 (a single row; a live init leaves the same value
+ * hw_configure wrote), which is also its default value, so there is no per-pack state for this teardown to restore.
  *
  * @note Pairs with @ref _llk_pack_init_.
  */
 inline void _llk_pack_uninit_()
 {
-    // No state to restore - Blackhole pack_init sets PAC X counter to FACE_C_DIM - 1 which is the default.
+    // No state to restore: pack_init sets (or, live, keeps) the PAC X counter at FACE_C_DIM - 1, which is the default.
 }
 
 /**
