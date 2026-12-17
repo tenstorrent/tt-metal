@@ -1,8 +1,8 @@
 # automatmul
 
-`ttnn.experimental.automatmul` is a single matmul op for one Blackhole die, `out[M, N] = a[M, K] @ W[K, N]`. It picks
-its own execution for every M from a cost model; there is no per-shape program config to tune. The weight's storage
-dtype and math fidelity are the only choices left to the model.
+`ttnn.experimental.automatmul` is a Blackhole matmul, `out[M, N] = act(a[M, K] @ W[K, N] + bias)`, on one die or SPMD
+on a mesh. It plans its own execution per call signature from a cost model; there is no program config to tune. The
+weight's storage dtype and math fidelity are the only choices left to the model.
 
 The op is C++ (`ttnn/cpp/ttnn/operations/experimental/automatmul`: the planner, the cost models, the program factories,
 the weight preparation); this package is its Python face (argument checks, the torch-side weight split, the weight
@@ -16,10 +16,10 @@ import ttnn
 amm = ttnn.experimental.automatmul
 
 w = amm.prepare_weight(device, torch_weight_KxN, dtype=ttnn.bfloat8_b, math_fidelity="LoFi")   # once, at load
-y = amm.matmul(a, w)                                    # a: [1, 1, M, K] bf16 TILE, DRAM or L1, interleaved or sharded
+y = amm.matmul(a, w)                                    # a: [..., M, K] TILE, DRAM or L1, interleaved or sharded
 y = amm.matmul(a, w, memory_config=ttnn.L1_MEMORY_CONFIG)
 y = amm.matmul(a, w, activation="silu")                 # fused activation epilogue ("relu", "silu", "gelu", ...)
-y = amm.matmul(a, w_ttnn)                               # a plain ttnn weight on device: DRAM-sharded or interleaved
+y = amm.matmul(a, w_ttnn)                               # a ttnn weight on device, read in place (no prepare step)
 w_gu = amm.prepare_weight(device, (w_gate, w_up), swiglu=True)          # gate / up paired in one weight
 y = amm.matmul(a, w_gu, activation="swiglu")            # silu(a @ W_gate) * (a @ W_up), fused (see "SwiGLU epilogue")
 y = amm.matmul(a, w, dtype=ttnn.float32)                # the fp32 accumulator as the output
@@ -28,74 +28,93 @@ y = amm.linear(x, w_ttnn, fallback=True)                # a call automatmul refu
 amm.warmup(w, [32, 128, 1024])                          # plan and build signatures before a trace capture
 ```
 
-Bringing up a model that uses `ttnn.linear`: read "Migrating from ttnn.linear" below first.
+Bringing up a model that uses `ttnn.linear`: read "Migrating from ttnn.linear" first. The sections from "Weight
+layout" on are dated design notes; where they and the sections above them differ, the sections above are current
+(tree ed7043f203c, 2026-12-17). Decisions and their evidence: DESIGN.md.
 
 ## Inputs and outputs
 
-Every input and output configuration is **native** (the kernels read / write it in place), **converted** (one ttnn op
-before or after the call, listed in `w.last_info["io"]`) or **refused** (`ValueError` before anything runs). The exact
-matrix, with the serving mode, the conversion cost and the test that proves each cell:
+Every configuration is one of:
+
+* **native**: the kernels read or write the tensor as given: no reshard, no copy, no weight preparation;
+* **converted**: one ttnn op runs before or after the call; each conversion costs one extra op (SUPPORT_MATRIX.md
+  "Costs") and is listed in `w.last_info["io"]`;
+* **refused**: an error before anything runs; the message names the fix where there is one.
+
+The full matrix, with the serving mode, the conversion cost and the test of each cell:
 [SUPPORT_MATRIX.md](../../../cpp/ttnn/operations/experimental/automatmul/SUPPORT_MATRIX.md).
 
-```python
-y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            # ttnn.linear's arguments
-               program_config=pc, compute_kernel_config=ckc)                     # (pc: accepted, no tuning needed)
-```
+### Native
 
-| | native | converted (one op) |
+| | native |
+|---|---|
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output |
+| weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), `[N, K]` with `transpose_b=True`, 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
+| batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
+| weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
+| output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 and 16x32 tiles), tiles of the input's height; DRAM (default) or L1 interleaved; L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec; `dtype=None` gives the input's dtype, as `ttnn.matmul` |
+| epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D |
+| arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace capture of warmed signatures, the program cache |
+| devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2 / p300c) or 12 x 10 (Galaxy) worker grid; one die or a mesh (one program on every die; weights replicated or split per device) |
+
+`program_config`: on the whole grid it is accepted; its `fused_activation` and `untilize_out` are used, and its
+blocking fields (`in0_block_w`, subblocks, `per_core_*`, `num_workers_per_dram_bank`, `hop_cores`, ...) are ignored,
+since automatmul plans those itself. A config with a smaller grid is refused (below).
+
+### Converted (one extra op each)
+
+* activation: fp32 in 8x32 / 16x32 tiles (typecast to bf16), ROW_MAJOR (tilize), bf16 / fp32 in 16x32 tiles above 256
+  rows (retile), DRAM sharded or an ND / unusual L1 shard spec (to interleaved), sharded / tiny-tile / batched `transpose_a`
+  (ttnn.transpose), `in0_column_offset` (one ttnn.slice of the K columns);
+* output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config), a
+  preallocated output of another dtype / placement / layout (copy), `untilize_out` (to_layout);
+* epilogue: a full `[M, N]` bias or a ROWS plan's bias (ttnn.add after the call, the activation after it); an
+  activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one ttnn.unary_chain after the call and its bias, as
+  ttnn.linear runs an activation it cannot fuse).
+
+### Refused
+
+| call | error | instead |
 |---|---|---|
-| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 TILE 32x32 (bf16 also 8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` read in place for an interleaved 32x32-tile input of one batch with an interleaved output | bf8 / bf4 / fp32 in tiny tiles (typecast), ROW_MAJOR (tilize), 16x32 tiles above M = 32 (retile), DRAM sharded / ND sharded (to interleaved), other `transpose_a` (transpose), `in0_column_offset` (slice) |
-| weight | `prepare_weight` (torch `[K, N]`, `K % 32 == 0`, any N; bf16 / bf8 / bf4 / fp32), or a ttnn weight read in place: DRAM WIDTH_SHARDED, DRAM interleaved (any N; strips when `ceil(N/32) % 8 == 0`, tile by tile otherwise), `[N, K]` with `transpose_b=True`, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched `[..., B, K, N]` in DRAM (interleaved or height-sharded by batch) | row-major, DRAM height-sharded (single), ND-sharded or non-32x32-tile weights through `prepare_weight(device, w)` once (host) |
-| output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 tiles), tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 in tiny tiles or with a bias (typecast), DRAM sharded (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
-| epilogue | fused activation (`activation=` or `program_config.fused_activation`; see "Fused activation"), SwiGLU on a paired weight, a row `bias` (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused in BANDS / GATHER / 2D / 1D: `act(a W + b)` as ttnn.linear | a full `[M, N]` bias or a ROWS plan's bias (`ttnn.add` after, the activation after it); an activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one `ttnn.unary_chain` after, as ttnn.linear) |
-| arguments | `compute_kernel_config` (fidelity of a plain weight; `fp32_dest_acc_en=False` runs a bf16 Dst, ISR-7), `program_config` on the whole grid (`fused_activation` / `untilize_out` taken, its tuning fields ignored), `sub_device_id` (a rectangular sub-device), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace (warmed signatures), program cache, any mesh shape | |
-| devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2) or 12 x 10 (Galaxy) worker grid, one or a mesh (same program on every die; weights replicated or split per device); anything else is refused | |
+| a batched second operand L1-sharded by batch (attention P·V's V, HEIGHT / BLOCK_SHARDED) | ValueError: `a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul` | L1 interleaved or DRAM; refused until it is at or below tt-metal (DESIGN §2.43 NWT-3) |
+| `ttnn.sparse_matmul` | not served: there is no `amm.sparse_matmul` (AttributeError), so the fallback cannot route it either | `ttnn.sparse_matmul`; a native one is designed, not built (DESIGN §2.43 R1) |
+| `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
+| `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
+| `global_cb`; a non-empty `prefetcher_pipes` | ValueError: `automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; ...` / `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the prefetcher for this call |
+| a weight that is row-major, DRAM HEIGHT_SHARDED (single), ND-sharded or not in 32x32 tiles | ValueError: `a ttnn weight is read in place only ...; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)` | `prepare_weight(device, w)` once (host, single device) |
+| an L1 HEIGHT_SHARDED single weight | ValueError: `an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); ...` | L1 interleaved / WIDTH / BLOCK_SHARDED |
+| `prepare_weight` from torch with a per-device K that is not a multiple of 32 | ValueError: `per-device K = ... must be a multiple of 32` | the ttnn weight read in place (K is padded to whole tiles) |
+| an unknown keyword argument | TypeError: `automatmul: unknown argument(s) [...] (pass fallback=True to run such a call as ttnn.linear / ttnn.matmul)` | |
+| an unknown activation string | ValueError: `activation '...' not supported; one of [...]` | |
+| 8x32-tile inputs above M = 32 (or with no 8-row plan); block-float inputs in 8x32 tiles or in 16x32 tiles above 256 rows; tile widths other than 32 | ValueError naming 16x32 or 32x32 tiles (tt-metal refuses block-float 8x32 too; for the others ttnn's retile returns wrong data on BH, NAT-5) | 16x32 or 32x32 tiles |
+| integer dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32; L1 height / block-sharded output configs without a shard spec; DRAM block sharding; a bias with `activation="swiglu"`; a preallocated output not `[..., M, N]` | ValueError | |
+| a call signature first seen inside a trace capture | ValueError: `automatmul: trace capture: ...: this call signature was not warmed up before the capture. ...` (never falls back) | one eager call or `amm.warmup(w, Ms, ...)` before `begin_trace_capture` |
+| any other device (Wormhole, p100-class parts, other grids) | ValueError: `automatmul: unsupported device: ...` | ttnn.linear / ttnn.matmul |
 
-`dtype=None` gives the input's dtype, as `ttnn.matmul` (bf16 in, bf16 out; bf8 in, bf8 out, packed by the kernels).
-NAT (2026-12-04): what tt-metal's own matmul takes natively, cell by cell, and automatmul's status for each:
-`SUPPORT_MATRIX.md` "tt-metal (main 21a3626) native support"; DESIGN.md §2.24.
+**The fallback (opt-in, off by default).** With `fallback=True` on the call, or `AMM_FALLBACK=1` for calls that do not
+pass `fallback`, a call that raises ValueError, TypeError or NotImplementedError (unknown keyword arguments included)
+runs `ttnn.linear` (with a bias, `in0_column_offset`, or from `amm.linear`) or `ttnn.matmul` with the caller's arguments.
+`last_info` then reads `{"mode": "ttnn.linear" | "ttnn.matmul", "fallback": "<type>: <message>"}`, and the refusal is
+logged once per (refusal, shapes). It needs a weight ttnn can read (a ttnn tensor, or `prepare_weight` of one read in
+place; not a strip weight from torch). It never catches the trace-capture refusal or a RuntimeError.
 
-**Not supported** (refused with `ValueError`, each message names the fix where there is one; with `fallback=True` or
-`AMM_FALLBACK=1` such a call runs ttnn.linear / ttnn.matmul instead, see "Migrating from ttnn.linear"):
-
-* a second operand in L1 (batched or runtime) and `ttnn.sparse_matmul`'s calls (no counterpart): being made native
-  by a separate agent (DRAM runtime operands are accepted as batched weights, re-planned per new address);
-* a single weight that is row-major, DRAM height-sharded, ND-sharded in DRAM or in non-32x32 tiles:
-  `prepare_weight(device, w)` converts it once; an L1 HEIGHT_SHARDED weight (tt-metal refuses it too);
-* `K % 32 != 0` (at `prepare_weight`);
-* `core_grid`, and a `program_config` whose `compute_with_storage_grid_size` is smaller than the device's worker grid
-  (automatmul plans its own grid over the whole device, so the cores left free would be used: a rectangular
-  `sub_device_id` keeps it on a rectangle, ttnn.matmul runs on a given grid); `global_cb` and a non-empty
-  `prefetcher_pipes` (the DRAM prefetcher);
-* 8x32-tile inputs above M = 32 (or with no 8-row plan for the weight), block-float activations in 8x32 tiles or in
-  16x32 tiles above 256 rows, and tile widths other than 32 (ttnn's device untilize / typecast returns wrong data for
-  those, measured 2026-12-01 / NAT-5); pass 16x32 or 32x32;
-* integer input or output dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32;
-* L1 height / block-sharded output configs without a shard spec; DRAM block sharding (ttnn has none);
-* a bias with `activation="swiglu"`; a preallocated output whose shape is not `[..., M, N]`;
-* a call signature first seen inside a trace capture (warm it up first; tt-metal loads no new program during a
-  capture, for ttnn.linear neither);
-* devices other than Blackhole dies with 8 DRAM banks and an 11 x 10 / 12 x 10 grid (Wormhole, p100-class parts).
-
-Conversions cost one ttnn op each (SUPPORT_MATRIX.md "Costs"); the kernels are unchanged. `mlp()` and the fused
-collectives keep their own narrower checks (SUPPORT_MATRIX.md).
-
-`prepare_weight` returns an `AutoMatmulWeight` that owns the converted device tensor. The layout is not tt-metal's
-interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each stored as one
-contiguous K-major byte range (`HEIGHT_SHARDED` `[8 * T * 32, 32]` tensor). Columns are dealt to the strips
-channel-interleaved (strip 0 of every channel, then strip 1, ...), so adjacent columns come from different channels. The
-K rows inside a strip are in natural order (the bank-major K order for small weights was removed on 2026-11-25).
-Convert from torch through `prepare_weight` only.
+`prepare_weight(device, torch_w)` returns an `AutoMatmulWeight` that owns the converted device tensor. The layout is
+not tt-metal's interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each
+stored as one contiguous K-major byte range (`HEIGHT_SHARDED` `[8 * T * 32, 32]` tensor). Columns are dealt to the
+strips channel-interleaved (strip 0 of every channel, then strip 1, ...), so adjacent columns come from different
+channels. Convert from torch through `prepare_weight` only. `mlp()` and the fused collectives keep their own narrower
+checks ("Fused collectives" below; SUPPORT_MATRIX.md).
 
 ## Using it in a ttnn model
 
-Weights are prepared at load time. Two ways in:
+Weights are prepared at load time, or not at all. Three ways in:
 
-* from the host (torch) weight, in the strip layout (fastest); a strip-layout weight works only with
-  `automatmul.matmul`;
-* from a ttnn DRAM-sharded weight that the model already has on device (`prepare_weight(device, ttnn_weight)`):
-  no copy, and the same tensor still works with `ttnn.linear`. The trade-off is in
-  "Weight layout" below.
+* a ttnn weight the model already has on device, passed as it is (`amm.matmul(x, w_ttnn)`): read in place, no copy,
+  and the same tensor still works with `ttnn.linear` (the native weight kinds are listed above);
+* `prepare_weight(device, ttnn_weight)`: the same in-place wrap, made explicit (and a one-time host conversion for the
+  few kinds that are not read in place);
+* from the host (torch) weight, in the strip layout (fastest for bf4, small weights and mid M); a strip-layout
+  weight works only with `automatmul.matmul`. The trade-off is in "Weight layout" below.
 
 ```python
 amm = ttnn.experimental.automatmul
@@ -115,19 +134,18 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
 * **Mesh:** `prepare_weight` on a `MeshDevice` with `mesh_shard_dim=1` gives device d columns
   `[d·N/D, (d+1)·N/D)`, the same split as `ttnn.ShardTensorToMesh(mesh, dim=-1)` on `[1, 1, K, N]`.
   `mesh_shard_dim=0` splits K, and `None` replicates; you can also pass a list of per-device `[K', N']` tensors.
-  One program runs on every device (SPMD), planned on the first die's geometry; the kernels address cores through
-  translated coordinates, so dies with different harvested columns run correctly (priced for die 0). There is no
-  per-die check of the core map or the DRAM bank table (SUPPORT_MATRIX "Not yet a drop-in" 9).
+  One program runs on every device (SPMD), planned and priced on die 0's harvested columns ("Performance model"); the
+  kernels address cores through translated coordinates, so dies with other harvested columns run correctly. There is
+  no per-die check of the core map or the DRAM bank table.
 * **Memory:** the converted weight takes the same DRAM bytes as the tiled weight (columns padded to whole tiles
   only). Drop the torch copy after conversion.
 * **Activations:** DRAM or L1 interleaved, or the previous op's L1-sharded tensor as it is (see "Sharded L1
   activations and outputs" below). 32x32 tiles always work; at M <= 16
   `amm.input_tile_height(w, M)` gives the tile height that saves activation bytes (8 or 16), if the producer can
   emit tiny tiles.
-* **Outputs:** bf16, DRAM interleaved by default; `memory_config=ttnn.L1_MEMORY_CONFIG` for L1, or an L1 sharded
-  config (any other placement / dtype is converted after the call: "Inputs and outputs"). `activation=` fuses an
-  activation (below); `bias=` is fused into the kernels (`act(a W + b)`, as ttnn.linear) except for a full `[M, N]`
-  bias or a ROWS plan, where `ttnn.add` runs after the call.
+* **Outputs:** DRAM interleaved by default, in the input's dtype; `memory_config=ttnn.L1_MEMORY_CONFIG` for L1, or an
+  L1 sharded config. `activation=` fuses an activation; `bias=` is fused into the kernels (`act(a W + b)`, as
+  ttnn.linear) except for a full `[M, N]` bias or a ROWS plan, where `ttnn.add` runs after the call.
 * **Host cost and tracing:** the first call of a call signature (weight, whole input tiles Mt and tile height, input /
   output placement, activation, dtypes, bias) plans it (~6 ms median, ~79 ms max offline; DESIGN.md §2.39-2.40),
   places its argument tables (one blocking L1 write per new table) and builds its programs (kernels compile once and
@@ -139,7 +157,7 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   eager call): a signature first seen inside a capture raises ValueError. That is tt-metal's rule for every op
   (ttnn.linear included): no new program can be loaded while a trace is captured. If the caller's L1 grows into the
   op's CB region, the next call re-plans by itself.
-* **Environment:** nothing needs setting; every switch is listed in "Environment switches" below.
+* **Environment:** nothing needs setting ("Environment switches" below).
 * **L1 used by the op outside its programs:** per-core arguments live in a persistent L1 table store. Its first chunk
   is 16 KB per core, made at the first `prepare_weight` / in-place wrap on a device (normally while L1 is still empty,
   so it sits at the top of L1); the fused collectives' weights ask 32 KB. It grows by doubling up to 64 KB per core.
@@ -153,10 +171,11 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   logs one warning. `amm.stats(device)` shows the store (held, used, largest, writes, refusals). The store is ordinary
   allocated L1, so the CB-room logic counts it.
 * **Fidelity and dtype** are fixed when the weight is prepared; prepare another copy to change them. A plain ttnn
-  weight takes its dtype from the tensor and the fidelity from `matmul(..., math_fidelity=)` (default HiFi2).
-* **Weight caching:** `prepare_weight` reorders tiles on the host (seconds for a large weight). If load time matters,
-  cache the host tensor it uploads (`AutoMatmulWeight.W` is a normal ttnn tensor, `HEIGHT_SHARDED` in DRAM over the
-  8 banks, shard `[T·32, 32]`) with the usual ttnn tensor cache, keyed by shape, dtype and mesh split.
+  weight takes its dtype from the tensor and the fidelity from `math_fidelity=` or `compute_kernel_config` (default
+  HiFi2, ttnn.linear's).
+* **Weight caching:** `prepare_weight` from torch reorders tiles on the host (seconds for a large weight). If load time
+  matters, cache the host tensor it uploads (`AutoMatmulWeight.W` is a normal ttnn tensor, `HEIGHT_SHARDED` in DRAM
+  over the 8 banks, shard `[T·32, 32]`) with the usual ttnn tensor cache, keyed by shape, dtype and mesh split.
 
 ## Migrating from ttnn.linear
 
@@ -169,67 +188,142 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   (`Cannot load new binaries during trace capture`, mesh_workload.cpp). A second weight of an already warmed shape
   needs no warm-up (its plan is host-only, its program is cached). Plans are shared per whole input tile, programs are
   per exact M: warm the Ms the trace runs.
-* **The fallback (opt-in).** `fallback=True` on a call (or `AMM_FALLBACK=1` for every call that does not pass
-  `fallback`) runs a call automatmul refuses as `ttnn.linear` (with a bias, `in0_column_offset`, or from `amm.linear`)
-  or `ttnn.matmul`, with the same arguments. It covers ValueError / TypeError / NotImplementedError, unknown keyword
-  arguments included. `amm.last_info(w)` (or `w.last_info`) then reads `{"mode": "ttnn.linear", "fallback": "<the
-  refusal>"}`, and the refusal is logged once per refusal and shapes. It needs a weight ttnn can read: a ttnn tensor, or
-  `prepare_weight` of one read in place, not a strip weight prepared from torch. A trace-capture refusal never falls
-  back. It is off by default (no silent conversion to another op). The operands automatmul does not serve yet (L1 or
-  runtime second operands, `sparse_matmul`) are being made native; the fallback is a bring-up aid, not their plan.
-* **Arguments.** `program_config`: `fused_activation` and `untilize_out` are taken; its tuning fields (blocking,
-  subblocks, `per_core_*`, `num_workers_per_dram_bank`, `hop_cores`, ...) are ignored silently, since automatmul plans
-  those itself; but a config whose `compute_with_storage_grid_size` is smaller than the device's worker grid raises
-  ValueError (the cores it leaves free would be used; not checked with a `sub_device_id`). Many tt_transformers
-  configs carry an 8 x 8 grid: on Blackhole's 11 x 10 / 12 x 10 grids those calls are refused; drop the config, give
-  it the whole grid, or pass a sub_device_id. `core_grid` raises ValueError: automatmul plans its own grid (a
-  rectangular `sub_device_id` keeps it on a rectangle; `ttnn.matmul` runs on a given grid). `in0_column_offset` is served by one `ttnn.slice` of the K columns (tt-metal
-  reads them in place). An empty `prefetcher_pipes` (ttnn's default) is accepted; the prefetcher (`global_cb`, a
-  non-empty `prefetcher_pipes`) is refused. Activations outside the fused list (`exp`, `sqrt`, `mish`, ...) run as one
-  `ttnn.unary_chain` after the call, as ttnn.linear runs them.
-* **Numerics depend on the plan.** `compute_kernel_config.fp32_dest_acc_en=False` is honoured (bf16 Dst and partials);
-  `math_approx_mode`, `packer_l1_acc` and `dst_full_sync_en` are the planner's; bf16 outputs use automatmul's form-H
-  SFPU activations (within 1 bf16 ulp of fp32-accurate). One plan replays bit-identically, but the plan depends on the
-  die, its contour (TDP) and the L1 left at the first call; another plan (a K split, another K block under a bf16 Dst)
-  rounds differently. Judge results by accuracy against fp32 (PCC 0.997-0.998 on quantized operands), not by bit
-  equality with ttnn.linear's output.
-* **Hang safety (in progress).** automatmul's kernels follow the DRAM door rule (BH-76 / BH-100): every DRAM access uses
-  tt-metal's bank-id addressing for the issuing RISC's own NoC, so each NoC enters a bank through its own door (DESIGN
-  §1.1). The response-VC lock found in the GLM QB2 hang (2026-12-16: a DRAM read reply stopped part-way, acked DRAM
-  writes to that tile, a second long reply on the same links) is still exposed in two places: the 1D in-place
-  interleaved read (NoC1 reads of whole tiles with acked NoC1 output writes, the default for in-place interleaved
-  weights at M 33-512) and the 2D writers derived from tt-metal's (as exposed as tt-metal's own 2D matmul). The kernel
-  agent is making every program safe by construction (reads and acked writes on different NoCs, posted writes with
-  their own completion, or reads of 1 KiB or less); until that lands, treat long soak runs of those paths like
-  tt-metal's 2D matmul.
-* **Supported devices.** Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2) or 12 x 10 (Galaxy) worker grid; any
-  other device (Wormhole, p100-class parts) raises ValueError at the first `prepare_weight` / call (with `fallback=True`
-  and a ttnn weight, the call runs ttnn).
+* **Refusals and the fallback.** "Inputs and outputs" lists what is refused and the opt-in fallback.
+* **Arguments.** `core_grid` and a `program_config` with a smaller grid raise ValueError (automatmul plans its own
+  grid over the whole device, so the cores left free would be used). Many tt_transformers configs carry an 8 x 8 grid:
+  on Blackhole's 11 x 10 / 12 x 10 grids those calls are refused; drop the config, give it the whole grid, or pass a
+  `sub_device_id`. A whole-grid config's blocking fields are ignored; its `fused_activation` and `untilize_out` are
+  used.
+* **Numerics** differ in the accumulation order and the activation code ("Numerics").
+* **Hang safety** ("Hang safety").
 * **L1.** A persistent argument-table store of 16-64 KB per core ("L1 used by the op outside its programs" above);
   `amm.reserve` / `amm.release` / `amm.stats(device)`.
 
+## Hang safety
+
+automatmul's programs are built to stay clear of the Blackhole DRAM hangs on record (DESIGN.md §1.1, §2.41):
+
+* **Posted DRAM writes with a read-back fence.** Every automatmul DRAM output write is posted (no ack). Each writer
+  completes its own writes: per DRAM bank it wrote, one 64 B read of the last 64 B it wrote there, through the same door
+  and on the same static VC, then a read barrier. No automatmul program issues an acked DRAM write, so the response-VC
+  lock found in the GLM QB2 hang (a DRAM read reply stopped part-way, acked DRAM writes to that tile, a second stopped
+  reply on the same links) cannot form from automatmul's own traffic. The 1D writer issues its fence reads early (a
+  per-program pick by price); the BANDS / ROWS writers flush first. Device race tests (a producer call writing DRAM, a
+  consumer on the other NoC reading it at once, 100 k calls per path on QB2 and Galaxy) found no stale word.
+* **The launch check.** Every program automatmul builds (matmul / linear, mlp, the fused collectives) is checked before
+  its first launch: the DRAM doors per (bank, NoC), any response-VC lock exposure, and the fence on every posted
+  writer (with the fabric routers' writes counted under the fabric bit), the door rules under both of tt-metal's door
+  tables, next to the K5-K7 multicast rules. A program that fails is refused with a RuntimeError and never reaches the
+  device. The check runs once per built program, never on a cached call.
+* **The DRAM door rule (BH-76 / BH-100).** Every DRAM access uses tt-metal's bank-id addressing for the issuing RISC's
+  own NoC: NoC0 enters a bank through its MRISC door, NoC1 through tt-metal's worker endpoint, the third door is never
+  used, NoC0 and NoC1 never share a door, and DRAM requests stay on static VCs. The offline audit found every built
+  program clean under both of tt-metal's door tables (legacy and firmware-relocated).
+* **Fabric-enabled meshes.** tt-metal's fabric routers write incoming payloads to local DRAM with acked writes on
+  NoC1, outside automatmul's control. So with fabric enabled on a mesh of more than one device (tt-metal's
+  `GetFabricConfig(mesh) != DISABLED`), every automatmul call is planned and built under the "fabric bit": every NoC1
+  DRAM read is at most 1 KiB per command (larger reads only on NoC0), the planner prices the split reads and picks
+  accordingly (the 1D path may then use a dedicated in0 sender core that reads the activation on NoC0), and the launch
+  check counts the routers' NoC1 writes. The bit is part of the plan and program-cache keys; one die, or fabric off,
+  plans and builds exactly as before. The fused collectives always run under it. DESIGN.md §2.41 item 4.
+* **Outside automatmul.** tt-metal's fast-dispatch dispatcher writes host data to DRAM acked on NoC0; with two command
+  queues those writes can run next to any program's large DRAM reads (tt-metal's own matmuls included). Nothing in
+  automatmul covers that case.
+
+## Performance model
+
+* **What is priced.** Each call signature is planned once on the host: every candidate configuration (BANDS, 1D, 2D,
+  ROWS, GATHER, the batched mode) is priced in closed form from the mechanisms it exercises (DRAM channels and doors,
+  NoC links and multicast, request issue, compute cycles, the clock), and the cheapest runs. There are no per-shape
+  tables and nothing is tuned per shape (~6 ms median per signature offline). Every constant in the cost model
+  carries its provenance in the code (DESIGN.md §2.42); those still tagged FITTED are open items, not the target.
+* **The clock contour.** The planner needs the AICLK the die sustains at each busy-core count and precision under its
+  TDP. It is chosen once per device, at first sight:
+  1. the file named by `AMM_DIE_CONTOUR`, if set;
+  2. else the cache `$AMM_CACHE_DIR/contour_<chip ids>.json` (default `~/.cache/automatmul`), used only when its
+     firmware version matches and its TDP is within 0.5 W of the die's cap (nothing in the op writes this cache today:
+     the calibration went with the Python planner, DESIGN.md §4 NPY-1);
+  3. else, on a Blackhole Galaxy whose cap reads 75 ± 0.5 W, the measured 75 W Galaxy record;
+  4. else the QB2 default (a 125 W p300c die, qb2-120-p03t08).
+
+  The cap is read once, from the first die's hwmon `power1_max`. Not modelled yet: Galaxies at 130-190 W and QB2s at a
+  lowered TDP (both priced on the QB2 default), and pinned (forced) clocks. Sustained times of TDP-limited calls also
+  lock to the firmware's DVFS loop, which the planner does not price (DESIGN.md §0.1 items 5-6).
+* **Mesh.** A mesh runs one program, SPMD, on every die. It is planned and priced on die 0's harvested columns; dies
+  that harvest other columns run it correctly through translated coordinates, possibly a little off their own best.
+  The contour is the pointwise minimum over every device opened in the process; opening a new one clears the cached
+  plans.
+* **Inspecting a decision.** `w.plan(M, th=32, io="dram" | "l1")` returns the pick and the priced candidates;
+  `w.last_info` says what the last call ran; `amm.stats(device)` gives the planning counters and the store.
+
+## Numerics
+
+* **Accumulation.** The Dst accumulates in fp32 by default; `compute_kernel_config.fp32_dest_acc_en=False` is honoured
+  (a bf16 Dst and bf16 partials; a float32 output keeps the fp32 Dst). automatmul sums K in its own K blocks (and some
+  plans split K and add the partial sums), so the accumulation order differs from ttnn's: results are not bit-exact
+  with ttnn.linear, but their accuracy against fp32 is equal or better. One plan replays bit-identically; the plan
+  depends on the die, its contour and the L1 left at the first call, and another plan rounds differently. Judge
+  results by accuracy against fp32 (PCC 0.997-0.998 on quantized operands), not by bit equality with ttnn.
+* **Fused activations.** For a bf16 (or bf8 / bf4) output, silu, sigmoid, gelu (erf), gelu_tanh and SwiGLU run
+  automatmul's form-H SFPU code, within 1 bf16 ulp of fp32-accurate, whatever `math_approx_mode` says. The other
+  activations, and every activation with a float32 output, run tt-metal's code ("Fused activation").
+* **Ignored arguments.** `math_approx_mode`, `packer_l1_acc` and `dst_full_sync_en` are accepted and ignored.
+* **Inputs.** fp32 activations are unpacked as tf32, as tt-metal does.
+
+## Logging and silent behaviours
+
+Logged (a warning, once):
+
+* a fallback to ttnn: once per (refusal, shapes);
+* an argument table that could not be placed (growth refused below the caller's L1 tensors, or the store full): once
+  per store, naming `reserve()`;
+* a die whose physical (harvested) columns could not be inferred from the NoC hop distances (no distances, or none or
+  several layouts fit): the planner then infers them from the DRAM anchor.
+
+Not logged (still silent):
+
+| behaviour | where to see it |
+|---|---|
+| which contour source is in use, and the TDP read | nowhere yet |
+| a cached contour rejected for a firmware or TDP mismatch | nowhere yet |
+| a re-plan after a CB clash with the caller's L1 | `amm.stats()["replanned"]` |
+| a conversion route taken | `w.last_info["io"]` |
+| `program_config` blocking fields, `math_approx_mode`, `packer_l1_acc`, `dst_full_sync_en` ignored | this README |
+| a plan evicted from the per-weight LRU | `amm.stats()["evicted"]` |
+
+## Fused collectives
+
+`amm.all_gather_matmul(x, w, activation=None, path=None)` and `amm.matmul_reduce_scatter(x, w, path=None)` fuse the
+tensor-parallel collective into the matmul (DESIGN.md §2.23). Limits:
+
+* x must be bf16 in TILE layout with 32x32 tiles (ValueError otherwise), shaped `[1, 1, S, K']` per die with S a
+  multiple of 32 (RuntimeError otherwise). An x not in DRAM interleaved is copied to DRAM first. The output is DRAM
+  interleaved bf16; there are no memory_config, dtype or bias arguments and no persistent output.
+* Weights are prepared from torch only: `prepare_ag_weight(mesh, ...)` / `prepare_rs_weight(mesh, ...)`.
+* The signatures differ from tt-metal's `all_gather_minimal_matmul_async` / `matmul_reduce_scatter_async`, so these
+  are not drop-ins for those calls.
+* Any group of either axis of a 2D mesh: QB2's (1, 4), and a Galaxy 8 x 4 on axis 0 (the 8-die columns) or axis 1
+  (the 4-die rows). Pass `cluster_axis` to the prepare call. Each group runs as a ring where the fabric closes it
+  (FABRIC_1D_RING) or as a line (FABRIC_1D); `_ccl.topology(mesh, axis)` says which. The kernels use the 1D fabric only
+  (no 2D fabric configs), and on a line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter).
+* After a fused collective ran on a device, `amm.release(device)` is refused.
+
 ## Environment switches
 
-Nothing needs setting. Every switch below is read where noted; those read when a signature is planned need
-`amm._debug.reset_caches()` after a change inside a running process (a newly prepared weight plans afresh anyway).
+Nothing needs setting. The user-relevant switches:
 
-| switch | default | effect | read |
-|---|---|---|---|
-| `AMM_FALLBACK` | off | `1`: refused calls run ttnn.linear / ttnn.matmul (above) | per call |
-| `AMM_CACHE_DIR` | `~/.cache/automatmul` | directory of the per-die clock-contour cache | first sight of a device |
-| `AMM_DIE_CONTOUR` | unset | a contour file that overrides the cache ("Clock model") | first sight of a device |
-| `AMM_GLX_WLAT` | on on a Galaxy | `0`: BANDS' first-fill door wait at busy fraction 1 off (DESIGN §2.21) | first sight of a device (not reset by reset_caches) |
-| `AMM_KERNEL_DIR` | the package's `kernels/` | directory the programs' kernel sources are read from (it is part of every program-cache key) | import |
-| `AMM_DEBUG` | unset | experiment hooks (`_debug.py`), e.g. `ARGTAB=0` | import (`_debug.force` inside a process) |
-| `AMM_1D`, `AMM_1D_IN0`, `_CORNER`, `_IBW`, `_PLACE`, `_NS1`, `_SUB` | unset | 1D planner experiments (`_debug.py` docstring); `AMM_1D` other than `1` takes 1D out | when a signature is planned |
-| `AMM_1D_PCN` | unset | only this 1D slice width (forced-config A / B runs) | when a signature is planned |
-| `AMM_2D_FORCE` | unset | `pcm:pcn:ibw:sh:sw:gx:gy:in0:rem` (`-` = any; in0 `amm` / `tt`): only matching 2D configurations (to time a given 2D pick) | when a signature is planned |
-| `AMM_BATCHED` | unset | `pcn:G:ibw` (0 = any): only those batched-mode configurations (measurement probes) | when a signature is planned |
-| `AMM_2D_OUT_LINKS` | on | `0`: the 2D DRAM output writes priced by the writer table instead of their links (A / B hook, DESIGN §2.25) | when a signature is planned (re-read after `reset_caches()`, DESIGN §2.42) |
+| switch | effect |
+|---|---|
+| `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs") |
+| `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
+| `AMM_CACHE_DIR=<dir>` | where the per-die contour cache is looked up (default `~/.cache/automatmul`) |
+| `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
+| `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 
-All but `AMM_FALLBACK`, `AMM_CACHE_DIR` and `AMM_DIE_CONTOUR` are experiment switches: they force or exclude choices the
-planner already prices and are never needed for speed or correctness.
-
+The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`, `AMM_GLX_WLAT`,
+`AMM_NWT3`) are experiment switches: they force or exclude choices the planner already prices, or lift a refusal for
+device rounds. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
+need `amm._debug.reset_caches()` after a change inside a running process.
 ## Weight layout: strips or tt-metal's DRAM-sharded weight
 
 `prepare_weight(device, torch_weight)` stores each of the 32 strips as one contiguous K-major range.
@@ -259,9 +353,10 @@ existing weight) for bf8/bf16 weights with at least ~128 columns per DRAM bank w
 
 A matmul moves the weight (K x N), moves the activation (M x K) and computes (M x K x N). Which of the three
 dominates depends on M and on the weight's shape, so automatmul has a few modes, each built to make one of them cheap.
-Each mode has a first-principles cost model (a simulation of what its kernels do, with measured Blackhole rates and
-latencies); for every call the planner prices every configuration that fits and runs the cheapest. Nothing is tuned per
-shape, and no estimate is scaled to measured times.
+Each mode has a first-principles cost model of what its kernels do, with measured Blackhole rates and latencies; for
+every call signature the planner prices every configuration that fits and runs the cheapest. Nothing is tuned per
+shape. (Since P6-P8, DESIGN.md §2.37-2.39, the prices are closed forms; the block-by-block simulations described below
+are offline A / B tools behind the debug hooks 2D_SIM / BANDS_SIM / 1D_SIM.)
 
 | mode | data movement | strong when | weak when |
 |---|---|---|---|
@@ -275,8 +370,8 @@ shape, and no estimate is scaled to measured times.
 
 **Cost models** (C++ `device/model/`: `cost2d.cpp`, `cost_bands*.cpp`, `cost_rows.cpp`, `cost1d*.cpp`, `clock.cpp`,
 `noc.cpp`; derivation, constants and validation in qwen38-mm-bw/fp_model
-REPORT_2D.md / REPORT_BANDS.md, constants in MEAS_dm.md / MEAS_cp.md). Every constant is a measured hardware rate,
-latency or cycle count with its source next to it; there are no fitted end-to-end factors.
+REPORT_2D.md / REPORT_BANDS.md, constants in MEAS_dm.md / MEAS_cp.md). Every constant carries its source and a
+provenance tag next to it (Measured / Derived / FITTED; DESIGN.md §2.42); the ones still tagged FITTED are open items.
 
 * 2D: program_2d simulated K block by K block: per grid row the activation sender (page reads, linked multicast from
   the far corner, flag; tt-metal's sender or automatmul's read-ahead one, with the CB slots program_2d allocates), per
@@ -289,17 +384,19 @@ latency or cycle count with its source next to it; there are no fitted end-to-en
   27 hops), compute with spill packs, output writes, the launch gap.
 * ROWS: per-core activation reads against the NoC links on their routes and the DRAM channels, the weight multicast per
   grid rectangle, compute, output.
-* AICLK: the die's TDP contour of busy core-cycles per second per precision (default: die qb2-120-p03t08), with DRAM
-  and NoC bytes counted as activity; solved as a fixed point per candidate.
+* AICLK: the die's TDP contour of busy core-cycles per second per precision (where it comes from: "Performance
+  model" above; default die qb2-120-p03t08), with DRAM and NoC bytes counted as activity; solved as a fixed point per
+  candidate.
 
 Measured / model on the 2026-11-13 sweep (off the throttle step, the plan that ran): BANDS 236 points median 0.996,
 median |err| 2.6 %; 2D 182 points median 1.009, median |err| 4.5 %.
 
 The search is exact but bounded: each candidate has a valid lower bound (compute, operand streams and writer at the
 highest clock the TDP allows for its activity); candidates are priced in order of the bound and the search stops when
-the bound passes the best time found. A plan is computed once per (M, tile height, I/O placement, L1 room) and cached;
-planning time on the 454 sweep points (offline): median ~50 ms, p90 ~100 ms, worst ~175 ms (M = 256, where BANDS
-variants and 2D configs with N chunks are all close).
+the bound passes the best time found. A plan is computed once per call signature (whole input tiles Mt, tile height,
+I/O placement, activation, dtypes, bias), with the L1 room of that first call, and cached (a CB clash later re-plans). Planning time (offline, one core, the 332 release cases,
+DESIGN.md §2.40): median 5.65 ms, p90 14.8 ms, max 78.7 ms. (The Python planner of 2026-11 took median ~50 ms, worst
+~175 ms on the 454 sweep points.)
 
 **Which candidates are listed**, and why:
 
@@ -340,8 +437,9 @@ offline (device-free) planner entry point in the package since the Python planne
 Tiny tiles: with M <= 16 the planner prefers 8- or 16-row tiles (`amm.input_tile_height(w, M)`). 32-row tiles always
 work; at decode they cost only the extra activation bytes.
 
-Plans are cached per (M, tile height, input / output placement, L1 room), program descriptors per (M, plan, variant,
-buffer types); later calls only patch tensor addresses, so the op can be traced like any other.
+Plans are cached per call signature on whole input tiles (an LRU of 256 per weight), program descriptors per (exact
+shape, plan, variant, buffer types); later calls only patch tensor addresses, so the op can be traced like any other
+once each signature is warmed up.
 
 ## Sharded L1 activations and outputs (decode in a model)
 
@@ -406,9 +504,11 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 ```
 
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
-`"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`, or
-the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's `get_activation_params`). Anything else
-raises `ValueError`. Every path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
+`"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
+`"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
+`get_activation_params`). ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...) and a UnaryOpType /
+UnaryWithParam of another op run after the call as one `ttnn.unary_chain`, not fused; an unknown string raises
+`ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
 GATHER and conversion paths, with DRAM or L1 I/O.
 
 **How.** As tt-metal's matmuls: relu is the packer's ReLU (`pack_relu_config`), enabled only for the final bf16 packs
@@ -426,9 +526,10 @@ defines (`AMM_SFPU_ACT`, `AMM_ACT_P0..2`). Where it runs:
 
 **Implementations (2026-11-18, `kernels/amm_act.h`, C++ `hw::act_variant`).** The epilogue form rides in P2 of the
 activation key (tt-metal's third kernel parameter, unused by every fused op), so plans, programs and prices are keyed
-on it. A bf16 output runs form 4 (since 2026-11-24: form H's instructions on an SFPLOADMACRO co-issue modulo schedule,
-at the issue-slot floor; see below and DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only);
-an fp32 output runs tt-metal's fp32-accurate code. (Form H in order, form 3, and tt-metal's code on a bf16 output stay
+on it. For silu, sigmoid, gelu (erf), gelu_tanh and SwiGLU, a bf16 (or bf8 / bf4) output runs form 4 (since
+2026-11-24: form H's instructions on an SFPLOADMACRO co-issue modulo schedule, at the issue-slot floor; see below and
+DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only), whatever `math_approx_mode` says; an
+fp32 output, and the other activations, run tt-metal's code. (Form H in order, form 3, and tt-metal's code on a bf16 output stay
 reachable as the tests' references; the earlier exp_21f forms 1 / 2 were removed 2026-11-25, DESIGN.md §3.)
 
 **FAST=4 (A3, measured on QB2, aa12bcf and 27250736).** SFPU cycles per 32-lane row, in-order form H -> co-issue
@@ -585,12 +686,14 @@ y = amm.matmul(x, w, math_fidelity="LoFi", activation="silu")
 y = amm.matmul(x, w_dram_sharded)                        # tt-metal's DRAM-sharded weight, read in place
 ```
 
-`matmul` accepts a device weight `[1, 1, K, N]` or `[K, N]`, TILE layout (32x32), bf16 / bf8 / bf4: dtype from the tensor,
+`matmul` accepts a device weight `[1, 1, K, N]` or `[K, N]` (or batched `[..., B, K, N]`) in TILE layout with 32x32
+tiles (stored transposed too), bf16 / bf8 / bf4 / fp32 (the native kinds: "Inputs and outputs"): dtype from the tensor,
 fidelity from `math_fidelity=` (default HiFi2, `ttnn.linear`'s for a bf16 activation without a program config). It is
-wrapped once (no copy) and the wrapper, with its plan and program caches, is cached per (device, buffer address, shape,
-dtype, memory layout, fidelity), LRU of 1024. The cache keeps no reference to the tensor between calls; another tensor
-allocated later at the same address with the same shape and dtype reuses the entry, which is correct because the weight
-is read in place on every call. `prepare_weight(device, ttnn_weight)` does the same wrap explicitly.
+wrapped once (no copy) and the wrapper, with its plan and program caches, is cached per tensor spec (device, shapes,
+dtype, layout, tile, memory config, fidelity, transpose_b; not the buffer address: NWT R3, DESIGN.md §2.43), LRU of 1024.
+The cache keeps no reference to the tensor between calls; every call reads the tensor it is given, at its own address,
+so same-spec weights and a runtime operand re-allocated every call share one entry and one plan per signature.
+`prepare_weight(device, ttnn_weight)` does the same wrap explicitly.
 
 **DRAM-sharded** (`WIDTH_SHARDED` in DRAM over the 8 banks, the `ttnn.linear` DRAM-sharded weight): see "Weight
 layout" above.
@@ -809,7 +912,8 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
   75 W contour and uses it for a Galaxy chip with no cached calibration. Under any other cap a chip needs its own
   contour in the cache (keyed by chip id, firmware and TDP limit) or `AMM_DIE_CONTOUR`; the probe that measured one,
   `calibrate_clock`, was Python and went with the Python planner (DESIGN.md §2.34, §4 NPY-1): until the C++ op has
-  one, such a chip is priced on the default contour.
+  one, such a chip is priced on the QB2 default (a 125 W p300c die), so Galaxies at 130-190 W are not modelled yet
+  ("Performance model").
 * **Fused collectives (GCL, 2026-12-01).** `all_gather_matmul` / `matmul_reduce_scatter` run on the 8 x 4 mesh on
   either axis: pass `cluster_axis` to `prepare_ag_weight` / `prepare_rs_weight` (0: the four 8-die columns, the TP8
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x

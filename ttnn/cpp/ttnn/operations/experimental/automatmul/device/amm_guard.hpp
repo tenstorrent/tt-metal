@@ -415,7 +415,7 @@ inline std::optional<int> dm_noc(const tt::tt_metal::KernelDescriptor& kd) {
 inline std::vector<Mcast> program_mcasts(const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g) {
     static const std::map<std::string, uint32_t> in0{
         {"mm2d_in0_sender.cpp", 18}, {"in0s_wr.cpp", 18}, {"xfu_in0_sender.cpp", 18}, {"tt_mm2d_in0_sender.cpp", 18},
-        {"in0s_tt_wr.cpp", 18}, {"mm2d_in1_sender_writer.cpp", 13}};
+        {"in0s_tt_wr.cpp", 18}, {"mm2d_in1_sender_writer.cpp", 13}, {"in0d_mc.cpp", 18}};  // (FAB: in0d_mc)
     static const std::set<std::string> skippable{"mm2d_in0_sender.cpp", "in0s_wr.cpp", "mm2d_in1_sender_writer.cpp"};
     std::vector<Mcast> out;
     for (size_t ki = 0; ki < pd.kernels.size(); ++ki) {
