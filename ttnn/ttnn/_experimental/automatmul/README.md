@@ -502,9 +502,9 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
+| `AMM_GLX_WLAT=0` | Galaxy only: price the BANDS first fill's door wait the pre-11-27 way (`WLAT_START` off; DESIGN.md §2.21). `0` turns it off; unset or any other value leaves it on (the default); read at a device's first sight |
 
-The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`,
-`AMM_GLX_WLAT`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
+The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
 need `amm._debug.reset_caches()` after a change inside a running process.
 ## Weight layout: strips or tt-metal's DRAM-sharded weight
 
