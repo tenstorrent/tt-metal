@@ -1152,18 +1152,35 @@ def test_decode_step_host_overhead(mesh_device, reset_seeds, ensure_gc):
     assert replay_ms > 0 and full_ms >= replay_ms
 
 
+def _sample_bucket(model, logits, width, top_k, *, enable_trace):
+    """Update live rows before choosing the trace for this width and sampling program."""
+    from models.common.sampling import SamplingParams, format_sampling_params
+
+    sampler = model.sampling
+    sampler.set_trace_bucket(width)
+    params = SamplingParams(temperature=[1.0] * width, top_k=top_k, top_p=0.9)
+    sampler.reset_sampling_params(format_sampling_params(params, 32, clamp_top_k=False))
+    full = sampler.tt_sampling.ttnn_sampler
+    full.prepare(None, range(width))
+    tokens, _ = sampler.sample(logits, enable_trace=enable_trace, skip_precompile=True)
+    assert full.state.short == (0 < top_k <= 64)
+    return tokens
+
+
+def _check_sampling_replay(model, logits, width):
+    """Replay both programs. The general trace recorded at k=0 must also serve k=65."""
+    for top_k in (10, 65, 0):
+        tokens = _sample_bucket(model, logits, width, top_k, enable_trace=True)
+        ttnn.synchronize_device(model.mesh_device)
+        ids = ttnn.to_torch(tokens, mesh_composer=ttnn.ConcatMeshToTensor(model.mesh_device, dim=0)).reshape(-1)
+        ids = ids[:width].to(torch.int64)
+        assert ids.numel() == width and torch.all((ids >= 0) & (ids < model.args.vocab_size)), (width, top_k, ids)
+
+
 @torch.no_grad()
 @_parametrize_traced()
 def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc):
-    """Bucketing + ON-DEVICE sampling, alternating widths. This is the SERVED config.
-
-    The served spec sets ``sample_on_device_mode: decode_only``, and the bucketing branch's
-    own comment says this combination is untested. The stated failure mode is that
-    ``SamplingGenerator._validate_trace_inputs`` binds a captured sampling trace to ONE logits
-    tensor by IDENTITY (generator.py:298), so a per-bucket decode trace (each with its own
-    logits tensor) needs a per-bucket sampling trace. ``set_trace_bucket`` is meant to provide
-    that. Alternating 1 -> 8 -> 1 -> 8 is what would trip it.
-    """
+    """Each decode width owns a logits buffer. Replay both sampling programs against the correct buffer."""
     from models.tt_transformers.tt.common import copy_host_to_device
 
     BMAX = 8
@@ -1172,8 +1189,7 @@ def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc)
     )
     if model.sampling is None:
         pytest.skip("on-device sampling unsupported on this mesh/vocab; nothing to verify")
-    if not hasattr(model.sampling, "set_trace_bucket"):
-        pytest.fail("SamplingGenerator lacks set_trace_bucket -- the bucketing branch is not applied")
+    model.sampling.enable_full_vocab_sampling()
 
     num_blocks = BMAX * BPU
     kv_shape = (num_blocks, model.args.n_local_kv_heads, BLOCK, model.args.head_dim)
@@ -1207,11 +1223,11 @@ def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc)
             dev0[0], dev0[1], rot_mat_idxs=dev0[2], page_table=dev0[3], on_device_logits=True
         )
         ttnn.synchronize_device(mesh_device)
-        model.sampling.set_trace_bucket(width)
-        model.sampling.sample(lg0, enable_trace=False)
+        for top_k in (10, 0):
+            _sample_bucket(model, lg0, width, top_k, enable_trace=False)
         ttnn.synchronize_device(mesh_device)
 
-    # Per-width: a decode trace (stable logits tensor) + a sampling trace bound to it.
+    # Each width has one decode trace and two sampling traces bound to its logits.
     logits_of, dtrace_of, host_of, dev_of = {}, {}, {}, {}
     for width in (1, BMAX):
         model._reset_gdn_state_for_new_sequence()
@@ -1227,29 +1243,18 @@ def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc)
         logits_of[width], dtrace_of[width] = lg, tid
         host_of[width], dev_of[width] = host, dev
 
-        # capture the sampling trace for THIS bucket
-        model.sampling.set_trace_bucket(width)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh_device)
-        model.sampling.sample(lg, enable_trace=True, skip_precompile=True)
+        for top_k in (10, 0):
+            _sample_bucket(model, lg, width, top_k, enable_trace=True)
         ttnn.synchronize_device(mesh_device)
-        logger.info(f"captured decode+sampling trace for bucket width={width} (logits shape {list(lg.shape)})")
 
-    # Alternate widths. Without per-bucket namespacing this raises on the first switch.
-    for step, width in enumerate((1, BMAX, 1, BMAX, 1)):
-        model.sampling.set_trace_bucket(width)
+    assert len(model.sampling._trace_states) == 4
+    for width in (1, BMAX, 1, BMAX, 1):
         copy_host_to_device(host_tensors=host_of[width], device_tensors=dev_of[width])
         ttnn.execute_trace(mesh_device, dtrace_of[width], cq_id=0, blocking=False)
-        tok = model.sampling.sample(logits_of[width], enable_trace=True)
-        ttnn.synchronize_device(mesh_device)
-        if isinstance(tok, tuple):  # (tokens, log_probs) when log-probs are on
-            tok = tok[0]
-        t = ttnn.to_torch(tok, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).reshape(-1)
-        ids = t[:width].to(torch.int64)
-        assert (
-            int(ids.min()) >= 0 and int(ids.max()) < model.args.vocab_size
-        ), f"step {step} width {width}: sampled ids out of range: {ids.tolist()}"
-        logger.info(f"step {step} width={width}: sampled ids {ids.tolist()[: min(4, width)]} OK")
+        _check_sampling_replay(model, logits_of[width], width)
+    assert len(model.sampling._trace_states) == 4
 
     model.sampling.reset_trace()
     for tid in dtrace_of.values():
@@ -1264,7 +1269,7 @@ def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc)
 # repo-wide 300 s default therefore sat below the test's median and it flaked 60-70% of scheduled runs.
 @pytest.mark.timeout(1800)
 def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
-    """Four live decode and sampling traces fit in 1 GB and remain replay-safe."""
+    """Four decode traces and both sampling programs per width fit in 1 GiB and remain replay-safe."""
     from models.tt_transformers.tt.common import copy_host_to_device
 
     BMAX = 8
@@ -1276,6 +1281,8 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
     model.allocate_kv_caches(kv_shape, ttnn.bfloat16, batch_size=BMAX)
     page_table_full = torch.stack([torch.arange(u * BPU, (u + 1) * BPU, dtype=torch.int32) for u in range(BMAX)])
     on_dev = model.sampling is not None
+    if on_dev:
+        model.sampling.enable_full_vocab_sampling()
 
     # Allocate GDN state once (reset_state reallocates and would invalidate live traces).
     model.reset_tp()
@@ -1296,8 +1303,8 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
         )
         ttnn.synchronize_device(mesh_device)
         if on_dev:
-            model.sampling.set_trace_bucket(width)
-            model.sampling.sample(lg0, enable_trace=False)
+            for top_k in (10, 0):
+                _sample_bucket(model, lg0, width, top_k, enable_trace=False)
             ttnn.synchronize_device(mesh_device)
 
     tids, host_of, dev_of, logits_of = {}, {}, {}, {}
@@ -1314,10 +1321,10 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
         _acknowledge_trace_buffers_corruptible(lg)
         tids[width], host_of[width], dev_of[width], logits_of[width] = tid, host, dev, lg
         if on_dev:
-            model.sampling.set_trace_bucket(width)
             ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh_device)
-            model.sampling.sample(lg, enable_trace=True, skip_precompile=True)
+            for top_k in (10, 0):
+                _sample_bucket(model, lg, width, top_k, enable_trace=True)
             ttnn.synchronize_device(mesh_device)
         logger.info(f"bucket width={width}: decode{'+sampling' if on_dev else ''} trace captured and live")
 
@@ -1327,17 +1334,8 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
         copy_host_to_device(host_tensors=host_of[width], device_tensors=dev_of[width])
         ttnn.execute_trace(mesh_device, tids[width], cq_id=0, blocking=False)
         if on_dev:
-            model.sampling.set_trace_bucket(width)
-            tok = model.sampling.sample(logits_of[width], enable_trace=True)
-            ttnn.synchronize_device(mesh_device)
-            if isinstance(tok, tuple):
-                tok = tok[0]
-            ids = (
-                ttnn.to_torch(tok, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-                .reshape(-1)
-                .to(torch.int64)
-            )
-            assert torch.all((ids[:width] >= 0) & (ids[:width] < model.args.vocab_size))
+            assert len(model.sampling._trace_states) == 2 * len(widths)
+            _check_sampling_replay(model, logits_of[width], width)
         else:
             ttnn.synchronize_device(mesh_device)
             logits = logits_of[width][0] if isinstance(logits_of[width], tuple) else logits_of[width]
@@ -1349,6 +1347,7 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
         f"1 GB trace_region_size and replayed after all later allocations"
     )
     if on_dev:
+        assert len(model.sampling._trace_states) == 2 * len(widths)
         model.sampling.reset_trace()
     for tid in tids.values():
         ttnn.release_trace(mesh_device, tid)
@@ -1380,6 +1379,13 @@ def test_vllm_warmup_leaves_no_late_allocations(
         pytest.skip("on-device sampling unsupported on this mesh")
     Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
     gen = Qwen36ForCausalLM([model], [model.args], mesh_device)
+    if sampling:
+        from models.common.sampling import vocab_sampler
+
+        config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": "decode_only"}})
+        monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: config)
+        vocab_sampler.configure_vllm_sampling(gen, gen.model, bmax, decode_only=True)
+        assert model.sampling.tt_sampling.ttnn_sampler is not None
     gen._tt_allow_decode_trace_buffer_reuse = False  # let the tracker see the decode trace inputs too
     probe = PluginLayout.for_model(model, num_blocks=1)
     bpu = -(-CTX // probe.block_size)
@@ -1409,8 +1415,13 @@ def test_vllm_warmup_leaves_no_late_allocations(
     prompt = torch.randint(1, 1000, (1, T), dtype=torch.int64)
     long_prompt = torch.randint(1, 1000, (1, 4096), dtype=torch.int64)
     greedy = SamplingParams(temperature=[0.0] * bmax, top_k=[1] * bmax, top_p=[1.0] * bmax)
-    sampled = SamplingParams(temperature=[1.0] * bmax, top_k=[10] * bmax, top_p=[0.9] * bmax)
-    params = [greedy, sampled] if sampling else [None]
+    params = [None]
+    if sampling:
+        # A missing program must fail here, even if a late capture would fit in the trace region.
+        monkeypatch.setattr(model.sampling, "capture_trace", Mock(side_effect=AssertionError("late sampling trace")))
+        params = [greedy] + [
+            SamplingParams(temperature=[1.0] * bmax, top_k=[k] * bmax, top_p=[0.9] * bmax) for k in (10, 0, 65)
+        ]
 
     def decode(width, sampling_params, rows=None, starts=None, dests=None, **kwargs):
         start_pos = torch.full((bmax,), -1, dtype=torch.int32)
@@ -1436,6 +1447,11 @@ def test_vllm_warmup_leaves_no_late_allocations(
             ),
             **flags,
         )
+
+        if sampling:
+            full = model.sampling.tt_sampling.ttnn_sampler
+            assert full.k[:width] == sampling_params.top_k[:width]
+            assert full.state.short == (0 < sampling_params.top_k[0] <= 64)
 
     for _ in range(2):  # every trace replays after every other one
         gen.prefill_forward(
