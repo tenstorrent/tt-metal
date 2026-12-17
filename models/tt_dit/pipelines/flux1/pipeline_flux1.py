@@ -23,7 +23,7 @@ from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.flux1.text_encoder import TextEncoder
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, base_device_params, finish_device_params
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.tensor import from_torch_to_devices
 from models.tt_dit.utils.tracing import Tracer
@@ -116,8 +116,10 @@ class Flux1PipelineConfig:
 
 class Flux1Pipeline(PipelineAPIMixin):
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...] | None = None, **variant) -> dict:
-        return {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768, "trace_region_size": 50_000_000}
+    def get_device_params(cls, mesh_shape: tuple[int, ...] | None = None, **overrides) -> dict:
+        params = base_device_params()
+        params.update(fabric_config=ttnn.FabricConfig.FABRIC_1D, l1_small_size=32768, trace_region_size=50_000_000)
+        return finish_device_params(params, overrides)
 
     @classmethod
     def create_pipeline(

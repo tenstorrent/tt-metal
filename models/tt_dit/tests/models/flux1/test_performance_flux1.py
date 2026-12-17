@@ -39,7 +39,7 @@ PERF_TEST_MESH_PARAMS = [
     pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 2, id="bh_4x8sp0tp1"),
 ]
 
-PERF_TEST_DEVICE_PARAMS = [{**Flux1Pipeline.get_device_params(), **REQ_EXACT, "trace_region_size": 51000000}]
+PERF_TEST_DEVICE_PARAMS = [Flux1Pipeline.get_device_params(**REQ_EXACT)]
 
 PERF_TEST_MODEL_VARIANTS = [
     pytest.param("schnell", id="flux_schnell"),

@@ -185,8 +185,7 @@ def device_params(request, model_id):
     else:
         mesh_shape = request.node.callspec.params["mesh_device"]
         try:
-            # run_single_prompt below traces, so ask for the traced variant.
-            model_defaults = setup["pipeline"].get_device_params(mesh_shape, traced=True)
+            model_defaults = setup["pipeline"].get_device_params(mesh_shape)
         except ValueError:
             pytest.skip(f"{model_id} has no device params for mesh shape {mesh_shape}")
 

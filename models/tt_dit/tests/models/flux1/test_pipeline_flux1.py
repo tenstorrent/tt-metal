@@ -24,7 +24,7 @@ from ....utils.test import REQ_EXACT
 )
 @pytest.mark.parametrize(
     "device_params",
-    [{**Flux1Pipeline.get_device_params(), **REQ_EXACT}],
+    [Flux1Pipeline.get_device_params(**REQ_EXACT)],
     indirect=True,
 )
 @pytest.mark.parametrize(
