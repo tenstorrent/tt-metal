@@ -52,3 +52,23 @@ Next:
   `timeout 230 python3 -I -B tt-project/t2028/deliver2028.py`; post `ROWS mallow harry (2/n)`; `ttp obligation progress o1099`.
 - Hand-off if blx04 is still held: `waiting`, retry_when on `test -e /home/smarton/fasth3/data/t2028/chain.done`, then deliver and
   finish with finish2028.py (`--receipt o1099`, `--extra` with the real cell names).
+
+## State at 18:04 PST (run 8199, 8th compaction: hand-off `waiting`)
+- Lane job 358 (tag c21-rest-1, yyz2-c21u08, tree 4f60c90b109a, build 91b739f8f40b) rendered LightX2V 4, HyperFlow 8 and
+  Flash 6; the route from blx04 to the Beanfield hosts was down about 17:58-18:01 PST (loopback forward refused), then
+  back by itself; the sender `t2028-c21n` collected, installed the three clips into out/lx, out/hf, out/fl
+  (tree-<arm>.txt names 4f60c90b109a c21-rest-1 358), removed the lane copies (209G free) and ended rc 0 at 18:01:36 PST.
+- `t2028-after-lane` (after2028.sh) set arms.tsv rows d, e, h to yyz2-c21u08 / 4f60c90b109a (commit 9c3fba8f9060) and runs
+  deliver2028.py (log /home/smarton/fasth3/data/t2028/deliver-180156.log); it posts the `ROWS mallow harry (2/n)` note
+  and an o1099 progress line when the deliver ends.
+- Left: old 10Eros (q4) and full H3 50 (full50). Their weight caches are only at blx04; the chain `t2028-chain`
+  (pid 2142402, rc file state/runs/8199/t2028-chain.rc, end marker /home/smarton/fasth3/data/t2028/chain.done) still
+  waits on blx04's live realtime stream (held since 17:14 PST). Its J1 and J2 now render only q4 and full50 (the other
+  clips are there).
+- Next step once chain.done exists:
+  `bash tt-project/t2028/after2028.sh /home/smarton/fasth3/data/t2028/chain.done 3/n "c-old10eros-4 f-h3-full-50" 60`
+  (delivers, posts the 3/n rows note and an o1099 progress line), then read ROWS.txt and INDEX.txt in
+  /home/smarton/relayer-momo/mallow/harry/, check the rows (words 'not read' = yyz2-c31u02 was not reachable: run the
+  deliver again), write the chat message (result.json `message`) and `ttp obligation receipt o1099 "<evidence>"`.
+- Ledger entries left open: #11233 (blx04 data folder and delivery folder), #11236 (lane job folder), #11240 (reader
+  folder on yyz2-c31u02, expires in 2 d).
