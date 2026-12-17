@@ -245,8 +245,7 @@ void kernel_main() {
                 return;
             }
 
-            ccl_routing_utils::fabric_set_line_unicast_route(
-                pkt_hdr_for_route_helper(unicast_packet_header), route_info);
+            ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, route_info);
             unicast_packet_header->to_noc_unicast_atomic_inc(
                 tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_addr, 1, flush});
             auto& sender = fabric_connections.get(connection_slot).sender;
@@ -411,8 +410,7 @@ void kernel_main() {
                         meta[2] = (int32_t)group->k[i];
                         ccl_routing_utils::line_unicast_route_info_t pkt_route_info{};
                         pkt_route_info.distance_in_hops = static_cast<uint16_t>(dest_dist[i]);
-                        ccl_routing_utils::fabric_set_line_unicast_route(
-                            pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                        ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, pkt_route_info);
                         fabric_send_noc_unicast<fabric_max_packet_size>(
                             metadata_addr_gen,
                             metadata_sender,
@@ -438,9 +436,7 @@ void kernel_main() {
                     // EDM index, so recompute the direction and the (mesh, chip) header from the dest.
                     ccl_routing_utils::line_unicast_route_info_t pkt_route_info{};
                     uint32_t fabric_route;
-                    if constexpr (
-                        std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::HybridMeshPacketHeader> ||
-                        std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::UDMHybridMeshPacketHeader>) {
+                    if constexpr (std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::HybridMeshPacketHeader>) {
                         pkt_route_info.dst_chip_id = dest_chip_ids[dst_chip_index];
                         pkt_route_info.dst_mesh_id = dest_mesh_ids[dst_chip_index];
                         // TODO(#46174): drop the private tt_fabric_api.h dependency once
@@ -464,8 +460,7 @@ void kernel_main() {
 #endif
                     {
                         // Send payload
-                        ccl_routing_utils::fabric_set_line_unicast_route(
-                            pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                        ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, pkt_route_info);
                         fabric_send_noc_unicast<fabric_max_packet_size>(
                             output_addr_gen,
                             payload_sender,
@@ -476,8 +471,7 @@ void kernel_main() {
                             l1_alignment);
 
                         // Send metadata
-                        ccl_routing_utils::fabric_set_line_unicast_route(
-                            pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                        ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, pkt_route_info);
                         fabric_send_noc_unicast<fabric_max_packet_size>(
                             metadata_addr_gen,
                             payload_sender,

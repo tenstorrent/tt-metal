@@ -218,8 +218,7 @@ void kernel_main() {
                 return;
             }
 
-            ccl_routing_utils::fabric_set_line_unicast_route(
-                pkt_hdr_for_route_helper(unicast_packet_header), route_info);
+            ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, route_info);
             unicast_packet_header->to_noc_unicast_atomic_inc(
                 tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_addr, 1, flush});
             auto& sender = fabric_connections.get(connection_slot).sender;
@@ -301,9 +300,7 @@ void kernel_main() {
                 // from the destination since route_info[0] is 1D-style and doesn't match the 2D index.
                 ccl_routing_utils::line_unicast_route_info_t pkt_route_info{};
                 uint32_t fabric_route;
-                if constexpr (
-                    std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::HybridMeshPacketHeader> ||
-                    std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::UDMHybridMeshPacketHeader>) {
+                if constexpr (std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::HybridMeshPacketHeader>) {
                     const uint32_t dst_chip_device_id = route_info[3];
                     pkt_route_info.dst_chip_id = dest_chip_ids[dst_chip_device_id];
                     pkt_route_info.dst_mesh_id = dest_mesh_ids[dst_chip_device_id];
@@ -322,8 +319,7 @@ void kernel_main() {
 #else
                 auto& payload_sender = fabric_connections[fabric_route];
 #endif
-                ccl_routing_utils::fabric_set_line_unicast_route(
-                    pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                ccl_routing_utils::fabric_set_line_unicast_route(unicast_packet_header, pkt_route_info);
                 fabric_send_noc_unicast<fabric_max_packet_size>(
                     output_addr_gen,
                     payload_sender,
