@@ -175,7 +175,10 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
         fabric_mux_l1_base);
 }
 
-// Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux.
+// Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux early.
+//
+// This is a synchronization call for the termination master: on the termination master, this call waits until every
+// other client of the mux has ended.
 FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
     runtime_interface::fabric_mux_v1_binding::end_client(token);
 }

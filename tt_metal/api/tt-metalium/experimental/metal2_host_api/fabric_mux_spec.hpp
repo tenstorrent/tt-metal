@@ -74,8 +74,8 @@ namespace tt::tt_metal::experimental {
 //
 // PLACEMENT: The node of its kernel instance.
 //
-// LIFETIME: The same as its program by default. It can be ended early through an explicit call. A kernel
-//   instance must not interact with a mux client after its lifetime ends.
+// LIFETIME: Ends when its kernel instance returns, or earlier through an explicit call. A kernel instance must
+//   not interact with a mux client after its lifetime ends.
 //
 // KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings.
 //   More than one KernelSpec may bind the same FabricMuxSpec.
@@ -117,10 +117,13 @@ struct FabricMuxSpec {
 
     // Specifies a V1 fabric mux.
     //
-    // A mux client of a V1 fabric mux can be constructed using:
+    // A mux client of a V1 fabric mux can be constructed and connected using:
     //   constexpr auto& token = fabric_mux::v1::<accessor_name>;
     //   constexpr auto N = token.num_buffers_per_client();
     //   auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<N>(token);
+    //   tt::tt_fabric::fabric_client_connect(mux);
+    //   ... send through mux ...
+    //   tt::tt_fabric::fabric_client_disconnect(mux);
     //
     // A kernel instance can end the lifetime of its mux client using:
     //   tt::tt_fabric::fabric_endpoint_terminate(token);
