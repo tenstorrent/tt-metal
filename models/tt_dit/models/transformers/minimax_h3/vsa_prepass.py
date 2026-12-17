@@ -175,7 +175,7 @@ class VSAPrepass:
             head_dim=head_dim,
             rows=self.rows,
             k_max=self.k_max,
-            tile_tokens=config.tile_size,
+            vsa_tile_size=config.tile_size,
             max_regions=MAX_REGIONS if config.ref_keep_rate is not None else 1,
         )
 

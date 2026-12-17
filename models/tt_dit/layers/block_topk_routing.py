@@ -4,37 +4,40 @@
 
 """Block top-k routing for block-sparse ring attention, as one ``ttnn.generic_op`` program.
 
-Per device, from the local Q/K/V shards ``[1, H, rows, D]`` of an SP ring of ``S`` devices (``rows`` a multiple of 32,
-cut into tiles of ``tile_tokens`` = 64, 128 or 256 rows, the last one possibly shorter), produces the inputs of
-``ttnn.transformer.sparse_ring_sdpa`` and the coarse branch. The program's reader, compute and writer
-(``kernels/block_topk_routing/block_topk_route_*.cpp``) run two phases on every core but the senders:
+Per device, from the local Q/K/V shards ``[1, H, rows, D]`` of an SP ring of ``S`` devices (``rows`` a multiple of 32),
+produces the inputs of ``ttnn.transformer.sparse_ring_sdpa`` and the coarse branch. A VSA tile is ``vsa_tile_size`` =
+64, 128 or 256 consecutive rows, the last one of a shard possibly fewer, pooled to one mean row and kept or dropped as
+one mask entry (the geometry's and config's ``tile_size``, the sparse op's ``block_size``); a tile alone is the 32 x 32
+hardware tile. The program's reader, compute and writer (``kernels/block_topk_routing/block_topk_route_*.cpp``) run two
+phases on every core but the senders:
 
-* pool (``kernels/block_topk_routing/block_pool_*.cpp``): per-tile means of Q, K and V from per-tile valid counts,
-  into ``q_bar [1, H, nb_pad, D]`` and this device's shard slot of the gathered ``kv_g [1, 2H, S * nb_pad, D]`` (K
-  heads, then V heads), the CCL manager's ping-pong buffer. Each core starts on one unit and claims the rest from a
-  queue on the first sender core (``block_pool_queue.cpp``), K and V units first; sender cores (``block_pool_send.cpp``,
-  one per link and direction) push each K/V unit over the fabric to the same slot of every peer's ``kv_g`` as soon as
-  its writer flags it, while the Q units are still pooled, then bump this shard's arrival slot on the peer.
+* pool (``kernels/block_topk_routing/block_pool_*.cpp``): per-VSA-tile means of Q, K and V from per-VSA-tile valid
+  counts, into ``q_bar [1, H, nb_pad, D]`` and this device's shard slot of the gathered
+  ``kv_g [1, 2H, S * nb_pad, D]`` (K heads, then V heads), the CCL manager's ping-pong buffer. Each core starts on one
+  unit and claims the rest from a queue on the first sender core (``block_pool_queue.cpp``), K and V units first;
+  sender cores (``block_pool_send.cpp``, one per link and direction) push each K/V unit over the fabric to the same
+  slot of every peer's ``kv_g`` as soon as its writer flags it, while the Q units are still pooled, then bump this
+  shard's arrival slot on the peer.
 * route, once every pool writer has signalled a program-wide barrier: shards are scored as they arrive, this device's
-  first; per (head, 32 local Q tiles): fp32 scores against every global tile, a running top-k over the candidate
-  columns, the k-th value, the uint32 tile mask and, optionally, the coarse attention output
-  ``softmax(Q̄ K̄ᵀ / sqrt(D)) V̄`` per tile.
+  first; per (head, 32 local Q VSA tiles): fp32 scores against every global VSA tile, a running top-k over the
+  candidate columns, the k-th value, the uint32 VSA tile mask and, optionally, the coarse attention output
+  ``softmax(Q̄ K̄ᵀ / sqrt(D)) V̄`` per VSA tile.
 
-Global padded tile ``s * nb_pad + b`` is tile ``b`` of shard ``s``. A request holds one or more regions, each a set of
-candidate tiles with its own ``k``. A scored Q tile keeps, in every region, each candidate tile whose fp32 score
-reaches its k-th largest score in that region (ties at the k-th value are all kept), plus every exempt tile; an
-unscored Q tile keeps every tile (a dense row) when it holds a real token, and nothing when it is a pad tile. A call
-runs the program once with the pool phase and the first region, then a route-only program per further region on the
-same pooled tensors, and ORs the masks. A dense region, one that keeps all its candidates (``k`` equal to their
-count), is not sorted: its candidates are kept as exempt tiles.
+Global padded VSA tile ``s * nb_pad + b`` is VSA tile ``b`` of shard ``s``. A request holds one or more regions, each
+a set of candidate VSA tiles with its own ``k``. A scored Q VSA tile keeps, in every region, each candidate VSA tile
+whose fp32 score reaches its k-th largest score in that region (ties at the k-th value are all kept), plus every exempt
+VSA tile; an unscored Q VSA tile keeps every VSA tile (a dense row) when it holds a real token, and nothing when it is a
+pad VSA tile. A call runs the program once with the pool phase and the first region, then a route-only program per
+further region on the same pooled tensors, and ORs the masks. A dense region, one that keeps all its candidates (``k``
+equal to their count), is not sorted: its candidates are kept as exempt VSA tiles.
 
 ``update`` writes a request's geometry and each region's ``k`` into buffers whose shapes depend only on the constructor
 arguments, in place when traced, so one capture replays for every request with the same number of regions; the sort
 runs ``k_max`` wide (the constructor's, or the call's when given).
 The constructor's ``rows`` is a capacity: a call takes any multiple of 32 up to it, read by the kernels at run time,
 so one program serves every row count. A call's work follows its rows: it pools, scores and writes the mask rows of
-the first 32-tile groups of each shard that hold its tiles (``_live_tiles``); the mask columns of the other groups are
-written as zero and its mask rows are left unwritten.
+the first 32-wide groups of each shard that hold its VSA tiles (``_live_groups``); the mask columns of the other groups
+are written as zero and its mask rows are left unwritten.
 """
 
 from __future__ import annotations
@@ -54,8 +57,8 @@ from ..utils.tracing import StateTensor
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "block_topk_routing")
 TILE = 32
 BLOCK = 64
-# Tile sizes the kernels pool and route: 1, 2 or 4 blocks.
-TILE_TOKENS = (64, 128, 256)
+# VSA tile sizes the kernels pool and route: 1, 2 or 4 blocks.
+VSA_TILE_SIZES = (64, 128, 256)
 TILE_BYTES_BF16 = 2048
 TILE_BYTES_FP32 = 4096
 # Powers of two, so they are exact in bf16, tf32 and fp32 and swamp any score they are added to.
@@ -80,7 +83,7 @@ def _round_up(value: int, multiple: int) -> int:
 
 @dataclass(frozen=True)
 class RoutingRegion:
-    """One region's candidate tiles ``[S, nb_pad]`` and how many of them a scored Q tile keeps."""
+    """One region's candidate VSA tiles ``[S, nb_pad]`` and how many of them a scored Q VSA tile keeps."""
 
     candidate: torch.Tensor
     k: int
@@ -92,9 +95,9 @@ class RoutingRegion:
 
 @dataclass(frozen=True)
 class RoutingRequest:
-    """One request's routing geometry, per shard ``[S, nb_pad]`` in the padded tile numbering.
+    """One request's routing geometry, per shard ``[S, nb_pad]`` in the padded VSA tile numbering.
 
-    ``scored = False`` on a tile holding a real token is a dense query tile (every key tile kept).
+    ``scored = False`` on a VSA tile holding a real token is a dense query VSA tile (every key VSA tile kept).
     """
 
     counts: torch.Tensor
@@ -103,31 +106,31 @@ class RoutingRequest:
     regions: tuple[RoutingRegion, ...]
 
 
-def block_counts_of_tiles(counts: torch.Tensor, tile_tokens: int) -> torch.Tensor:
-    """Real tokens per 64-row block of each tile, ``[..., nb] -> [..., nb * tile_tokens / 64]``."""
-    split = BLOCK * torch.arange(tile_tokens // BLOCK)
+def block_counts_of_tiles(counts: torch.Tensor, vsa_tile_size: int) -> torch.Tensor:
+    """Real tokens per 64-row block of each VSA tile, ``[..., nb] -> [..., nb * vsa_tile_size / 64]``."""
+    split = BLOCK * torch.arange(vsa_tile_size // BLOCK)
     return (counts[..., None] - split).clamp(0, BLOCK).flatten(-2)
 
 
 def torch_reference(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest, tile_tokens: int = BLOCK
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest, vsa_tile_size: int = 64
 ) -> dict:
     """The math of the device op on shards ``[S, H, rows, D]``.
 
-    Returns ``q_bar``, ``k_bar``, ``v_bar`` ([S, H, nb_pad, D], bf16-rounded tile means), ``scores``
+    Returns ``q_bar``, ``k_bar``, ``v_bar`` ([S, H, nb_pad, D], bf16-rounded VSA tile means), ``scores``
     ([S, H, nb_pad, S * nb_pad] fp32, unscaled), ``block_mask`` (same shape, 0/1) and ``coarse``
-    ([S, H, nb_pad, D] fp32, per local tile).
+    ([S, H, nb_pad, D] fp32, per local VSA tile).
     """
     S, H, rows, D = q.shape
     nb_pad = request.counts.shape[1]
     counts = request.counts.long()
     row = torch.arange(rows)
-    tile = row // tile_tokens
+    tile = row // vsa_tile_size
     recip = torch.where(counts > 0, 1.0 / counts.clamp(min=1).double(), 0.0).float().bfloat16().float()
     valid = torch.zeros(S, rows, dtype=torch.bool)
     weight = torch.zeros(S, rows)
     for s in range(S):
-        valid[s] = row - tile * tile_tokens < counts[s, tile]
+        valid[s] = row - tile * vsa_tile_size < counts[s, tile]
         weight[s] = torch.where(valid[s], recip[s, tile], 0.0)
 
     def pool(x: torch.Tensor) -> torch.Tensor:
@@ -166,8 +169,8 @@ def torch_reference(
 
 
 class BlockTopKRouting:
-    """Block top-k routing for one shape (local heads, head dim, local rows capacity, SP factor, ``k_max``, tile size)
-    and up to ``max_regions`` regions a request."""
+    """Block top-k routing for one shape (local heads, head dim, local rows capacity, SP factor, ``k_max``, VSA tile
+    size) and up to ``max_regions`` regions a request."""
 
     def __init__(
         self,
@@ -179,12 +182,12 @@ class BlockTopKRouting:
         head_dim: int,
         rows: int,
         k_max: int,
-        tile_tokens: int = BLOCK,
+        vsa_tile_size: int = 64,
         max_regions: int = 1,
         math_fidelity=ttnn.MathFidelity.HiFi4,
     ) -> None:
         assert rows % TILE == 0 and head_dim % TILE == 0, (rows, head_dim)
-        assert tile_tokens in TILE_TOKENS, tile_tokens
+        assert vsa_tile_size in VSA_TILE_SIZES, vsa_tile_size
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.sp_axis = sp_axis
@@ -192,10 +195,10 @@ class BlockTopKRouting:
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.rows = rows
-        self.tile_tokens = tile_tokens
-        self.bpt = tile_tokens // BLOCK
+        self.vsa_tile_size = vsa_tile_size
+        self.bpt = vsa_tile_size // BLOCK
         self.max_regions = max_regions
-        self.nb_pad = _round_up(-(-rows // tile_tokens), TILE)
+        self.nb_pad = _round_up(-(-rows // vsa_tile_size), TILE)
         self.n_blocks_pad = self.sp_factor * self.nb_pad
         self.k_max = k_max
         self.kt = -(-k_max // TILE)
@@ -285,7 +288,7 @@ class BlockTopKRouting:
 
         rm = ttnn.ROW_MAJOR_LAYOUT
         upload(self.pool_counts, counts.reshape(S, 1, 1, nb_pad), mesh_axes=sharded, dtype=ttnn.uint32, layout=rm)
-        block_counts = block_counts_of_tiles(counts, self.tile_tokens)
+        block_counts = block_counts_of_tiles(counts, self.vsa_tile_size)
         upload(self.block_counts, block_counts.reshape(1, 1, 1, nbg * self.bpt), dtype=ttnn.uint32, layout=rm)
         upload(self.pad_row, pad_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
         upload(
@@ -306,11 +309,14 @@ class BlockTopKRouting:
 
     # ------------------------------------------------------------------ program helpers
 
-    def _live_tiles(self, rows: int) -> int:
-        """The 32-entry groups per shard a call of ``rows`` computes: those holding one of its tiles, rounded up so the
-        shards' column tiles fill the kernels' batches of 8, at most the capacity's."""
+    def _live_groups(self, rows: int) -> int:
+        """How many 32-wide column groups of each shard a call of ``rows`` rows scores. A group is one 32 x 32 tile of
+        the score matrix: 32 VSA tiles of one shard. The call needs enough groups to hold its
+        ``ceil(rows / vsa_tile_size)`` VSA tiles per shard, rounded up until the groups of all ``sp_factor`` shards
+        together are a multiple of 8 (the kernels score 8 groups per batch), never more than the capacity's
+        ``nb_pad / 32``."""
         nbpt = self.nb_pad // TILE
-        tiles = math.ceil(rows / self.tile_tokens)
+        tiles = math.ceil(rows / self.vsa_tile_size)
         n = math.ceil(tiles / TILE)
         while self.sp_factor * n % 8 and n < nbpt:
             n += 1
@@ -422,7 +428,7 @@ class BlockTopKRouting:
     # ------------------------------------------------------------------ program
 
     def pool(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Tile means and their gather into fresh tensors: ``q_bar [1, H, nb_pad, D]`` and
+        """VSA tile means and their gather into fresh tensors: ``q_bar [1, H, nb_pad, D]`` and
         ``kv_g [1, 2H, S * nb_pad, D]``. The route phase runs too, its mask dropped: its gate consumes the call's arrival
         counts, so the next call waits for its own shards."""
         H, D = self.num_heads, self.head_dim
@@ -471,8 +477,8 @@ class BlockTopKRouting:
         pool_units, kv_units = 3 * H * NBPT, 2 * H * NBPT
         scale = _f32_bits(1.0 / math.sqrt(D))
 
-        # The call's tile rows RT, its live tiles NL and, for the route, its sorted tiles KTC are the last common args of
-        # each kernel; the slots below hold RT's index.
+        # The call's tile rows RT, its live groups NL and, for the route, its sorted tiles KTC are the last common args
+        # of each kernel; the slots below hold RT's index.
         def pool_ct(rt_arg: int) -> list[int]:
             return [H, rt_arg, DT, NBPT, nx, ny, pool_units, ncores, NBGT, self.bpt]
 
@@ -701,7 +707,7 @@ class BlockTopKRouting:
         pool_addresses = [t.buffer_address() for t in pool_ins]
         kth_index = self.kth_index[region].value
         writer_args = [mask.buffer_address(), coarse_out.buffer_address(), kth_index.buffer_address()]
-        rt, nl = rows // TILE, self._live_tiles(rows)
+        rt, nl = rows // TILE, self._live_groups(rows)
         for (_, prog), (reader_tail, writer_tail, pool_tail, pool_reader_tail) in zip(mesh, tails):
             prog.kernels[0].common_runtime_args = [
                 *addresses,
@@ -732,11 +738,11 @@ class BlockTopKRouting:
         coarse: bool = True,
         k_max: int | None = None,
     ) -> dict:
-        """``block_mask`` uint32 [1, H, nb_pad, S * nb_pad] (tiles), ``block_counts`` uint32
-        [1, 1, 1, S * nb_pad * tile_tokens / 64] (64-row blocks) and ``coarse_out`` [1, 1, rows, H * D] at the call's
-        rows (each tile's coarse output on all its rows, heads concatenated; None without ``coarse``). The caller owns
-        and deallocates ``block_mask`` and ``coarse_out``. ``k_max`` bounds the top-k of this call (at least the ``k``
-        of every region that is not dense; default the constructor's).
+        """``block_mask`` uint32 [1, H, nb_pad, S * nb_pad] (VSA tiles), ``block_counts`` uint32
+        [1, 1, 1, S * nb_pad * vsa_tile_size / 64] (64-row blocks) and ``coarse_out`` [1, 1, rows, H * D] at the call's
+        rows (each VSA tile's coarse output on all its rows, heads concatenated; None without ``coarse``). The caller
+        owns and deallocates ``block_mask`` and ``coarse_out``. ``k_max`` bounds the top-k of this call (at least the
+        ``k`` of every region that is not dense; default the constructor's).
 
         The gathered ``kv_g`` is the CCL manager's ping-pong buffer, fetched once per call (the route-only passes of
         further regions reuse it): consecutive calls alternate between its two buffers, so a peer's push for the next
