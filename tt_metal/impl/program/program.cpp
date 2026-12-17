@@ -1114,8 +1114,8 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
                     dev_buf != nullptr,
                     "Expected local per-core device buffer at mesh coordinate {} to be non-null",
                     coord);
-                if (!footprint.allocated_size_per_bank.has_value() && !dev_buf->impl().per_core_addresses_.empty() &&
-                    dev_buf->impl().allocator_ != nullptr) {
+                if (!footprint.allocated_size_per_bank.has_value() && dev_buf->impl().owns_data_ &&
+                    !dev_buf->impl().per_core_addresses_.empty() && dev_buf->impl().allocator_ != nullptr) {
                     const auto& [first_core, first_addr] = *dev_buf->impl().per_core_addresses_.begin();
                     if (const auto* bank_ids = dev_buf->impl().allocator_->find_bank_ids(BufferType::L1, first_core);
                         bank_ids != nullptr && !bank_ids->empty()) {

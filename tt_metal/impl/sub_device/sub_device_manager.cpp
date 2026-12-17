@@ -119,6 +119,11 @@ std::unique_ptr<AllocatorImpl>& SubDeviceManager::sub_device_allocator(SubDevice
     return sub_device_allocators_[sub_device_index];
 }
 
+const std::unique_ptr<AllocatorImpl>& SubDeviceManager::sub_device_allocator(SubDeviceId sub_device_id) const {
+    auto sub_device_index = this->get_sub_device_index(sub_device_id);
+    return sub_device_allocators_[sub_device_index];
+}
+
 std::shared_ptr<MeshTraceBuffer>& SubDeviceManager::create_trace(const MeshTraceId& trace_id) {
     auto [trace, emplaced] =
         trace_buffer_pool_.emplace(trace_id, distributed::MeshTrace::create_empty_mesh_trace_buffer());

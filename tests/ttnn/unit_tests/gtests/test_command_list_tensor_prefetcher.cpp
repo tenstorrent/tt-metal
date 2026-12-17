@@ -470,5 +470,91 @@ TEST_F(CommandListTensorPrefetcherFixture, PatchedPipesCarryTheRecordedRequest) 
     metal_exp::StopTensorPrefetcher(*device_);
 }
 
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayTracksPatchedPrefetcherPipeLiveness) {
+    auto original = std::make_optional<PrefetchCase>(device_);
+    auto replacement = std::make_optional<PrefetchCase>(device_);
+    auto& cq = device_->mesh_command_queue();
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        CommandListBuilder builder(*device_);
+        metal_exp::AddTensorPrefetcherRequest(builder, original->pipe_refs(), std::nullopt, original->inputs());
+        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+            device_,
+            original->weight,
+            /*num_layers=*/1,
+            /*print_stride=*/0,
+            original->pipes,
+            original->bank_to_receivers);
+        const auto& program = validator.get_programs().begin()->second;
+        CmdListParameters parameters;
+        for (size_t i = 0; i < original->pipes.size(); ++i) {
+            parameters.advanced_options.prefetcher_pipe_parameters.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                std::vector<CmdListPrefetcherPipeArgInfo>{
+                    {.program = program, .param_name = metal_exp::PrefetcherPipeParamName{validator_pipe_name(i)}}});
+        }
+        builder.add(cq, validator, parameters);
+        auto command_list = builder.build(cq);
+
+        CmdListArgPatch patch;
+        for (size_t i = 0; i < replacement->pipes.size(); ++i) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                metal_exp::PrefetcherPipeArgument{*replacement->pipes[i]});
+        }
+        command_list.update_args(patch);
+
+        // Destroying the original (now unused) pipes must not fail checked replay.
+        original->pipes.clear();
+        EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+        // Destroying the active replacement pipes must fail checked replay.
+        replacement->pipes.clear();
+        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPatchedPipeWhileOriginalLives) {
+    PrefetchCase original(device_);
+    auto replacement = std::make_optional<PrefetchCase>(device_);
+    auto& cq = device_->mesh_command_queue();
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        CommandListBuilder builder(*device_);
+        metal_exp::AddTensorPrefetcherRequest(builder, original.pipe_refs(), std::nullopt, original.inputs());
+        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+            device_,
+            original.weight,
+            /*num_layers=*/1,
+            /*print_stride=*/0,
+            original.pipes,
+            original.bank_to_receivers);
+        const auto& program = validator.get_programs().begin()->second;
+        CmdListParameters parameters;
+        for (size_t i = 0; i < original.pipes.size(); ++i) {
+            parameters.advanced_options.prefetcher_pipe_parameters.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                std::vector<CmdListPrefetcherPipeArgInfo>{
+                    {.program = program, .param_name = metal_exp::PrefetcherPipeParamName{validator_pipe_name(i)}}});
+        }
+        builder.add(cq, validator, parameters);
+        auto command_list = builder.build(cq);
+
+        CmdListArgPatch patch;
+        for (size_t i = 0; i < replacement->pipes.size(); ++i) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                metal_exp::PrefetcherPipeArgument{*replacement->pipes[i]});
+        }
+        command_list.update_args(patch);
+
+        // Keep original pipes alive and destroy only the active replacement pipes -> checked replay must fail.
+        replacement->pipes.clear();
+        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
 }  // namespace
 }  // namespace ttnn::test::command_list_tensor_prefetcher

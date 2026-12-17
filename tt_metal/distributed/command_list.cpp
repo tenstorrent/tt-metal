@@ -151,6 +151,7 @@ struct PrefetcherPipeBindingSnapshot {
     const MeshDevice* device = nullptr;
     experimental::PrefetcherPipeIdentity identity{0};
     PrefetcherPipeBindingKey key;
+    std::optional<experimental::PrefetcherPipeLivenessRecord> liveness_record;
 };
 
 // One side of a pipe in a recorded program: a bound PrefetcherPipeParameter, command-list parameter or not.
@@ -241,14 +242,42 @@ struct CommandListParameterRegistry {
     EphemeralL1Footprints ephemeral_l1_footprints;
     // Recorded (device_range, logical_cores) for replay-time service-core checks.
     std::vector<RecordedCoreUsage> recorded_cores;
-    // Non-owning liveness records for every PrefetcherPipe whose state replay reads.
+    // Non-owning liveness records for every PrefetcherPipe whose state replay reads, rebuilt from
+    // fixed_prefetcher_pipe_records, prefetcher_pipe_bindings, and request_prefetcher_pipe_records.
     std::vector<experimental::PrefetcherPipeLivenessRecord> prefetcher_pipe_records;
+    // Liveness records for program-bound pipes not owned by a patchable command-list parameter.
+    std::vector<experimental::PrefetcherPipeLivenessRecord> fixed_prefetcher_pipe_records;
+    // Liveness records parallel to tensor_prefetcher_requests.groups (one entry per group pipe).
+    std::vector<std::vector<experimental::PrefetcherPipeLivenessRecord>> request_prefetcher_pipe_records;
     std::vector<PrefetcherPipeBindingSnapshot> prefetcher_pipe_bindings;
     // Indices into prefetcher_pipe_bindings that each command-list PrefetcherPipe parameter patches.
     std::unordered_map<CmdListPrefetcherPipeArgName, std::vector<size_t>> prefetcher_pipe_binding_slots;
     // Every bound PrefetcherPipeParameter of every recorded program.
     std::vector<PrefetcherPipeEnd> prefetcher_pipe_ends;
     std::vector<PrefetcherPipePatchTarget> prefetcher_pipe_targets;
+
+    void rebuild_prefetcher_pipe_records() {
+        prefetcher_pipe_records.clear();
+        std::unordered_set<uint64_t> seen;
+        auto add_record = [&](const experimental::PrefetcherPipeLivenessRecord& record) {
+            if (seen.insert(*record.identity).second) {
+                prefetcher_pipe_records.push_back(record);
+            }
+        };
+        for (const auto& record : fixed_prefetcher_pipe_records) {
+            add_record(record);
+        }
+        for (const auto& binding : prefetcher_pipe_bindings) {
+            if (binding.liveness_record.has_value()) {
+                add_record(*binding.liveness_record);
+            }
+        }
+        for (const auto& group_records : request_prefetcher_pipe_records) {
+            for (const auto& record : group_records) {
+                add_record(record);
+            }
+        }
+    }
 };
 
 struct CommandListAssembly {
@@ -640,8 +669,9 @@ private:
     std::vector<BoundTensorFootprint> auxiliary_buffer_regions;
     EphemeralL1Footprints ephemeral_l1_footprints;
     std::vector<RecordedCoreUsage> recorded_cores;
-    std::vector<experimental::PrefetcherPipeLivenessRecord> prefetcher_pipe_records;
-    std::unordered_set<uint64_t> seen_pipe_ids;
+    std::vector<experimental::PrefetcherPipeLivenessRecord> fixed_prefetcher_pipe_records;
+    std::unordered_set<uint64_t> seen_fixed_pipe_ids;
+    std::vector<std::vector<experimental::PrefetcherPipeLivenessRecord>> request_prefetcher_pipe_records;
     // Become CommandListParameterRegistry::prefetcher_pipe_bindings and prefetcher_pipe_binding_slots at build().
     std::vector<PrefetcherPipeBindingSnapshot> prefetcher_pipe_bindings;
     std::unordered_map<CmdListPrefetcherPipeArgName, std::vector<size_t>> prefetcher_pipe_binding_slots;
@@ -972,10 +1002,22 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
         }
     }
     std::optional<distributed::TensorPrefetcherManager::CapturedRequests> retargeted_requests;
+    std::optional<std::vector<std::vector<experimental::PrefetcherPipeLivenessRecord>>> staged_request_pipe_records;
     if (!replacements.empty() && !tensor_prefetcher_requests.requests.empty()) {
         retargeted_requests = mesh_device->impl()
                                   .tensor_prefetcher(mesh_device)
                                   .retarget_captured(tensor_prefetcher_requests, replacements);
+        staged_request_pipe_records = registry.request_prefetcher_pipe_records;
+        for (size_t g = 0; g < tensor_prefetcher_requests.groups.size(); ++g) {
+            const auto& old_pipes = tensor_prefetcher_requests.groups[g].pipes;
+            for (size_t p = 0; p < old_pipes.size(); ++p) {
+                if (const auto it = replacements.find(old_pipes[p]);
+                    it != replacements.end() && it->second != nullptr) {
+                    (*staged_request_pipe_records)[g][p] =
+                        experimental::make_prefetcher_pipe_liveness_record(it->second->impl());
+                }
+            }
+        }
     }
 
     std::vector<MeshBufferPatch> patches;
@@ -995,9 +1037,16 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
         auto& binding = registry.prefetcher_pipe_bindings[slot];
         binding.identity = pipe->identity();
         binding.key = ::tt::tt_metal::detail::ProgramImpl::prefetcher_pipe_binding_key(*pipe);
+        binding.liveness_record = experimental::make_prefetcher_pipe_liveness_record(*pipe);
     }
     if (retargeted_requests.has_value()) {
         tensor_prefetcher_requests = std::move(*retargeted_requests);
+    }
+    if (staged_request_pipe_records.has_value()) {
+        registry.request_prefetcher_pipe_records = std::move(*staged_request_pipe_records);
+    }
+    if (!staged_pipes.empty() || staged_request_pipe_records.has_value()) {
+        registry.rebuild_prefetcher_pipe_records();
     }
     if (blocking) {
         cq.finish();
@@ -1559,8 +1608,8 @@ void CommandListBuilderImpl::add(
     std::vector<BoundTensorFootprint> new_regions;
     std::vector<BoundTensorFootprint> new_auxiliary_regions;
     std::vector<RecordedCoreUsage> new_recorded_cores;
-    std::vector<experimental::PrefetcherPipeLivenessRecord> new_pipe_records;
-    std::unordered_set<uint64_t> new_pipe_ids;
+    std::vector<experimental::PrefetcherPipeLivenessRecord> new_fixed_pipe_records;
+    std::unordered_set<uint64_t> new_fixed_pipe_ids;
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
     for (auto& [device_range, program] : workload.get_programs()) {
         const auto& program_impl = program.impl();
@@ -1600,12 +1649,38 @@ void CommandListBuilderImpl::add(
                     .device_ranges = program_device_ranges});
             }
         }
+        std::map<std::pair<uint8_t, uint64_t>, std::vector<size_t>> listed_slot_bindings;
+        for (const auto& param_name : program_impl.get_registered_prefetcher_pipe_parameter_names()) {
+            const auto listed = listed_pipe_parameters.find({&program_impl, param_name});
+            if (listed == listed_pipe_parameters.end()) {
+                continue;
+            }
+            const auto* param = program_impl.get_prefetcher_pipe_parameter(param_name);
+            if (param == nullptr || !param->is_bound()) {
+                continue;
+            }
+            for (const auto& slot : param->slots) {
+                listed_slot_bindings[{slot.prefetcher_pipe_id, *param->bound_pipe_identity}].push_back(listed->second);
+            }
+        }
         for (const auto& [core, participants] : program_impl.get_per_core_prefetcher_pipes()) {
             (void)core;
             for (const auto& participant : participants) {
-                if (participant.liveness_record.has_value() && !seen_pipe_ids.contains(*participant.pipe_identity) &&
-                    new_pipe_ids.insert(*participant.pipe_identity).second) {
-                    new_pipe_records.push_back(*participant.liveness_record);
+                if (!participant.liveness_record.has_value()) {
+                    continue;
+                }
+                if (const auto it =
+                        listed_slot_bindings.find({participant.prefetcher_pipe_id, *participant.pipe_identity});
+                    it != listed_slot_bindings.end()) {
+                    for (const size_t local_idx : it->second) {
+                        if (!new_pipe_bindings[local_idx].liveness_record.has_value()) {
+                            new_pipe_bindings[local_idx].liveness_record = *participant.liveness_record;
+                        }
+                    }
+                } else if (
+                    !seen_fixed_pipe_ids.contains(*participant.pipe_identity) &&
+                    new_fixed_pipe_ids.insert(*participant.pipe_identity).second) {
+                    new_fixed_pipe_records.push_back(*participant.liveness_record);
                 }
             }
         }
@@ -1636,8 +1711,9 @@ void CommandListBuilderImpl::add(
     auxiliary_buffer_regions.insert(
         auxiliary_buffer_regions.end(), new_auxiliary_regions.begin(), new_auxiliary_regions.end());
     recorded_cores.insert(recorded_cores.end(), new_recorded_cores.begin(), new_recorded_cores.end());
-    prefetcher_pipe_records.insert(prefetcher_pipe_records.end(), new_pipe_records.begin(), new_pipe_records.end());
-    seen_pipe_ids.insert(new_pipe_ids.begin(), new_pipe_ids.end());
+    fixed_prefetcher_pipe_records.insert(
+        fixed_prefetcher_pipe_records.end(), new_fixed_pipe_records.begin(), new_fixed_pipe_records.end());
+    seen_fixed_pipe_ids.insert(new_fixed_pipe_ids.begin(), new_fixed_pipe_ids.end());
     for (auto& [name, slots] : new_region_slots) {
         auto& all_slots = tensor_region_slots[name];
         all_slots.insert(all_slots.end(), slots.begin(), slots.end());
@@ -1659,12 +1735,12 @@ void CommandListBuilderImpl::add_tensor_prefetcher_request(
     mesh_device.impl()
         .tensor_prefetcher(&mesh_device)
         .capture(tensor_prefetcher_requests, prefetcher_pipes, device_subset, input_tensors);
+    std::vector<experimental::PrefetcherPipeLivenessRecord> group_records;
+    group_records.reserve(prefetcher_pipes.size());
     for (const auto& pipe_ref : prefetcher_pipes) {
-        const auto& pipe_impl = pipe_ref.get().impl();
-        if (seen_pipe_ids.insert(*pipe_impl.identity()).second) {
-            prefetcher_pipe_records.push_back(experimental::make_prefetcher_pipe_liveness_record(pipe_impl));
-        }
+        group_records.push_back(experimental::make_prefetcher_pipe_liveness_record(pipe_ref.get().impl()));
     }
+    request_prefetcher_pipe_records.push_back(std::move(group_records));
     const std::optional<distributed::MeshCoordinateRangeSet> request_device_ranges =
         device_subset.has_value() ? std::optional<distributed::MeshCoordinateRangeSet>(*device_subset) : std::nullopt;
     for (const auto& input : input_tensors) {
@@ -1691,10 +1767,12 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
     assembly.registry.ephemeral_l1_footprints = ephemeral_l1_footprints;
     assembly.registry.ephemeral_l1_footprints.deduplicate();
     assembly.registry.recorded_cores = recorded_cores;
-    assembly.registry.prefetcher_pipe_records = prefetcher_pipe_records;
+    assembly.registry.fixed_prefetcher_pipe_records = fixed_prefetcher_pipe_records;
+    assembly.registry.request_prefetcher_pipe_records = request_prefetcher_pipe_records;
     assembly.registry.prefetcher_pipe_bindings = prefetcher_pipe_bindings;
     assembly.registry.prefetcher_pipe_binding_slots = prefetcher_pipe_binding_slots;
     assembly.registry.prefetcher_pipe_ends = prefetcher_pipe_ends;
+    assembly.registry.rebuild_prefetcher_pipe_records();
     auto command_buffer = allocate_and_commit(cq, assembly.descriptor, assembly.serialized_ranges);
     return CommandList(std::make_unique<CommandList::Impl>(
         mesh_device,
@@ -1718,8 +1796,9 @@ void CommandListBuilderImpl::clear() {
     auxiliary_buffer_regions.clear();
     ephemeral_l1_footprints.clear();
     recorded_cores.clear();
-    prefetcher_pipe_records.clear();
-    seen_pipe_ids.clear();
+    fixed_prefetcher_pipe_records.clear();
+    seen_fixed_pipe_ids.clear();
+    request_prefetcher_pipe_records.clear();
     prefetcher_pipe_bindings.clear();
     prefetcher_pipe_binding_slots.clear();
     prefetcher_pipe_ends.clear();

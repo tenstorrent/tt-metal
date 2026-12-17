@@ -284,9 +284,13 @@ void CrossNodeDFB::record_borrowed_data_metadata(const Buffer& data_buffer) {
     data_buffer_type_ = data_buffer.buffer_type();
     data_sub_device_id_ = data_buffer.impl().owner_sub_device_id();
     data_buffer_id_ = data_buffer.impl().owner_buffer_id();
-    const auto& target_allocator =
-        data_sub_device_id_.has_value() ? device_->allocator_impl(*data_sub_device_id_) : device_->allocator_impl();
-    data_allocated_size_per_bank_ = target_allocator->get_allocation_size(data_buffer_type_, data_address_);
+    if (data_buffer_id_.has_value()) {
+        const auto& target_allocator =
+            data_sub_device_id_.has_value() ? device_->allocator_impl(*data_sub_device_id_) : device_->allocator_impl();
+        data_allocated_size_per_bank_ = target_allocator->get_allocation_size(data_buffer_type_, data_address_);
+    } else {
+        data_allocated_size_per_bank_ = std::nullopt;
+    }
 }
 
 void CrossNodeDFB::setup_buffers_with_borrowed_data(Buffer& data_buffer) {

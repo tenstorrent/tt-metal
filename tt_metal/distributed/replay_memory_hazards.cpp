@@ -166,19 +166,17 @@ void append_metadata_regions(
     const EphemeralAllocationMetadata& metadata,
     SubDeviceId sub_device_id,
     const distributed::MeshCoordinateRange& device_range) {
-    for (const auto& lockstep_region : metadata.regions) {
-        for (const auto& [begin, end] : lockstep_region.l1_regions) {
-            if (end <= begin) {
-                continue;
-            }
-            dst.regions.push_back(
-                {.sub_device_id = sub_device_id,
-                 .device_range = device_range,
-                 .core_range = lockstep_region.core_range,
-                 .begin = begin,
-                 .end = end});
-            dst.max_end = std::max(dst.max_end, end);
+    for (const auto& allocated : metadata.allocated_regions) {
+        if (allocated.end <= allocated.begin) {
+            continue;
         }
+        dst.regions.push_back(
+            {.sub_device_id = sub_device_id,
+             .device_range = device_range,
+             .core_range = allocated.core_range,
+             .begin = allocated.begin,
+             .end = allocated.end});
+        dst.max_end = std::max(dst.max_end, allocated.end);
     }
 }
 
@@ -272,8 +270,8 @@ void verify_ephemeral_l1_footprints(
                 overlap->second);
         }
 
-        const auto& sub_dev_allocator = mesh_device.allocator_impl(region.sub_device_id);
-        if (sub_dev_allocator.get() != mesh_allocator.get()) {
+        const AllocatorImpl* sub_dev_allocator = mesh_device.impl().find_allocator_impl(region.sub_device_id);
+        if (sub_dev_allocator != nullptr && sub_dev_allocator != mesh_allocator.get()) {
             auto [it, inserted] = sub_device_l1_ranges.try_emplace(region.sub_device_id);
             if (inserted) {
                 it->second = sub_dev_allocator->get_allocated_ranges(BufferType::L1);

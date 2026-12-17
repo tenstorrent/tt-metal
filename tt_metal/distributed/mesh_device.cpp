@@ -2168,6 +2168,11 @@ const std::unique_ptr<AllocatorImpl>& MeshDeviceImpl::allocator_impl(SubDeviceId
     return sub_device_manager_tracker_->get_active_sub_device_manager()->allocator(sub_device_id);
 }
 
+const AllocatorImpl* MeshDeviceImpl::find_allocator_impl(SubDeviceId sub_device_id) const {
+    validate_sub_device_manager_tracker();
+    return sub_device_manager_tracker_->get_active_sub_device_manager()->sub_device_allocator(sub_device_id).get();
+}
+
 const std::unique_ptr<Allocator>& MeshDeviceImpl::allocator(SubDeviceId sub_device_id) const {
     return this->allocator_impl(sub_device_id)->view();
 }
