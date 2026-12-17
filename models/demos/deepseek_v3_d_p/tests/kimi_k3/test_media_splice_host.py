@@ -849,11 +849,12 @@ def test_single_chunk_media_failure_requires_and_reports_the_host_slot(monkeypat
     assert replay == [received, received]
 
 
-def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch):
+def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect_error):
     """A traced first rank at one chunk per forward receives its chunk record followed by the media refs: the copy
     into the persistent record takes the leading words through one slice, freed after, and a message already the
-    record's width is copied as it is. The warm message is as wide as the received one, so the slice compiles before
-    the capture."""
+    record's width is copied as it is. A message of any other width, or a wide one on a rank without media refs, is
+    refused before any device op. The warm message is as wide as the received one, so the slice compiles before the
+    capture."""
     from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
     from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as shared
 
@@ -870,11 +871,20 @@ def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch):
     runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 3))
     runtime._trace_metadata = SimpleNamespace(scalars=())
     wide = metadata_size_bytes(1, 4) // 4
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4)
     runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
     assert ops == [("slice", wide, 3), ("copy", 3), ("free", 3)]
     del ops[:]
     runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, 3)))
     assert ops == [("copy", 3)]
+    del ops[:]
+    with expect_error(ValueError, f"metadata message of {wide + 1} words: the traced record holds 3"):
+        runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide + 1)))
+    for first, refs in ((False, 4), (True, 0)):
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        with expect_error(ValueError, f"metadata message of {wide} words: the traced record holds 3"):
+            runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
+    assert ops == []
 
     made = []
     monkeypatch.setattr(shared.TtPrefillRuntime, "_meta_words_dev", lambda self, vals: made.append(vals) or vals)
@@ -1237,6 +1247,12 @@ def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, f
         "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": d2h}),
     }
     assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
+
+
+@pytest.mark.parametrize("media, dflash, passes", [(4, False, True), (0, True, True), (4, True, False)])
+def test_runner_refuses_media_with_the_dflash_drafter_at_import(media, dflash, passes):
+    env = {"MEDIA_MAX_REFS": media, "DFLASH_ENABLED": dflash}
+    assert bool(eval(_runner_gate("MEDIA_MAX_REFS and DFLASH_ENABLED"), env)) is passes
 
 
 def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):

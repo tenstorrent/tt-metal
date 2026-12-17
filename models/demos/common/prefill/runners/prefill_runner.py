@@ -362,6 +362,9 @@ assert not (
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
+assert not (
+    MEDIA_MAX_REFS and DFLASH_ENABLED
+), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (

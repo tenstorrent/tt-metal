@@ -1480,10 +1480,18 @@ class TtPrefillRuntime:
 
     def _leading_record(self, metadata_msg: ttnn.Tensor) -> ttnn.Tensor:
         """metadata_msg's leading words, as many as the persistent record holds: a first rank with media refs
-        receives its chunk record followed by the refs. metadata_msg itself when it is already that wide."""
+        receives its chunk record followed by the refs. metadata_msg itself when it is already that wide. Any other
+        width raises: only that first rank's message, of ``media_max_refs`` ref slots, is wider than the record."""
         width = self._trace_metadata_msg.shape[-1]
-        if metadata_msg.shape[-1] == width:
+        got = metadata_msg.shape[-1]
+        if got == width:
             return metadata_msg
+        cfg = self.config
+        want = metadata_size_bytes(1, cfg.media_max_refs) // 4 if cfg.is_first_rank and cfg.media_max_refs else width
+        if got != want:
+            raise ValueError(
+                f"metadata message of {got} words: the traced record holds {width}, this rank sends {want}"
+            )
         return ttnn.slice(metadata_msg, [0, 0, 0, 0], [1, 1, 1, width])
 
     def _metadata_from_msg(self, metadata_msg: ttnn.Tensor) -> None:
