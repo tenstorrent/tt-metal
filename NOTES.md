@@ -222,3 +222,13 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   no-voice twin if the limit allows); rows + word-window listening copies; milestone flash-8fwd-rows due 16:30 PST.
 - Left: (1) submit the 8-forward job; (2) ROWS-voice.md note + receipt voice-lost-rows; (3) 8-forward rows note + receipt;
   (4) rm /home/smarton/fasth3/data/t2073/stage-v1b; tp-commit --check; result.json (see the list in the 14:27 section).
+
+## 14:45 PST 12-17 (run 8461): voice-lost ROWS sent; job 465 (Flash 8 forwards) running
+- ROWS-voice.md sent 14:36 PST, receipt voice-lost-rows recorded.
+- Job 465 (phase f8, spec kit/job-f8-1.spec): arms f8 (s42), f8nv (no-voice twin, s42), f8b (s43), f8c (s44). Out:
+  /home/smarton/fasth3/data/t2073/out/f8/. f8-s42: noise equals job 432's (noise_matches_v6 true), call 21.885 s, forward 2.365 s.
+- Detached `read-f8` (after-465.sh -> read-f8.sh): waits for job 465, flac copies to yyz2-c31u02, reader rows to
+  $P/rows-words-f8.jsonl. Check: `ttp detach --check $TTP_RUN_DIR/read-f8.rc`.
+- Then: `fasth3-cpu python tt-project/t2073/f8rows.py frames $P/f8/rows-frames.json $P/frames-f8.png <first> <last> f6-s42=<voice1/both-s42.mp4> f8-s42=... `
+  ; `sig2073.py $P/f8 <label>=<wav>...`; `f8rows.py words $P/f8/rows-windows.json $P/listen $P/rows-words-f8.jsonl,$P/rows-words.jsonl f8-s42=<wav> ... job432-control=<control wav>`;
+  win2073.py pictures of the three words; look at them; ROWS-f8.md note; receipt flash-8fwd-rows; box hours for job 465.
