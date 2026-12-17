@@ -63,3 +63,21 @@ VBench rows are device-backend seed means unless marked CPU; bar = off's mean - 
 - fl15: its off-first on arm ran at host load 52-59 (NOTES.md 480); the saving still shows in both orders.
 - ef10 and es10: ef10 is named quality 'fast' (NOTES.md 33, 66, 132) and 'stream form' (NOTES.md 288; note-j6.txt). note-fw.txt line 7 gives 6.482 s as "job 067"; NOTES.md 288 and note-j6.txt give job 072; job 067's stream form es10 is 5.969 s (NOTES.md 147).
 - Time labels: the blocks of run 8173 ran 14-18 min ahead of the clock (the j17 sound note went out 16:31:46 PST, said 16:40); earlier blocks carry smaller corrections. Source: NOTES.md 313, 717, 1081-1085.
+
+## Settled against the sources (17:00 PST 12-16, run 8173)
+
+- fl6 seconds saved: 9.891 / 9.034 s off / on on seeds 42-44 in both notes (note-j4.txt line 3, note-fl6nine.txt
+  line 20); 0.857 and 0.856 are the same pair rounded before and after the subtraction. The final row says
+  0.86 s (seeds 42-44) and 0.81 s (seeds 45-50, 9.836 / 9.028 s). The 'VERDICT fl6: both orders, 0.86 s' line of
+  note-verdict.txt was withdrawn: the final row does not carry it.
+- fl5p4 background: one cell, three reads, no contradiction. Three seeds (note-j4.txt): 1.01 / 1.11 / 1.60, seed 44 over
+  1.25, told as a miss. Nine seeds (note-fl5p4nine.txt): median 1.037 against at most 1.25, the cell's line, passes;
+  by the letter seeds 44 (1.604) and 48 (1.252) are over the per-seed bar. The final row says: median 1.037, passes
+  by the cell's median line, seeds 44 and 48 over 1.25 by the letter, with the sheet paths.
+- tx10p4 first-read loudness: the per-seed values (+2.12 +0.06 -0.39 +0.83 +1.08 +0.19 +0.21 +0.21 -1.01 LU) have
+  three seeds past 1 LU (42, 46, 50). That read was the first pass's sound on the older tree; the re-read on
+  4f60c90b109a (j19) replaces it in the final row.
+- ef10: one form (3 + 1 Euler, a stream's form, start + last), 6.482 s, seconds only; Euler has no LCM step, so it is
+  no switch pair. The final row carries no job number (the notes name 067 and 072 for it; the reader does not need it).
+- Still open for the final table: tx10 on by default (ltx-rt c3aa12b56948) with its sound line missed on seed 44
+  (j21's six seeds say whether it is one take or a lean); the pending rows of j19 (st10p4, tx10p4), j20 and j21.
