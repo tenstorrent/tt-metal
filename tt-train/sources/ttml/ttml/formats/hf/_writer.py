@@ -301,8 +301,8 @@ def _validate_export(
     return _export_dtype(dtype, param_stored, buffer_stored=buffer_stored), has_buffers
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
+def _reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
+    raise ValueError(f"{filename} contains non-standard JSON constant {token!r}")
 
 
 def _prepare_config_json(
@@ -413,6 +413,107 @@ def _detach_views_if_needed(
                 casted_map[n] = casted_map[n].copy()
 
 
+def _staged_install(
+    out_path: Path,
+    resolved_out: Path,
+    stage_fn,
+    *,
+    prefix: str,
+    label: str = "export",
+    stale: Sequence[Path] = (),
+    warn_stacklevel: int = 3,
+) -> Path:
+    """Run *stage_fn(staging_path)* into a temporary directory on the same filesystem, then atomically replace files
+    in *resolved_out* with rollback on error and cleanup of any newly created parent directories."""
+    staging_parent = _choose_staging_parent(resolved_out)
+    created_parents: list[Path] = []
+    probe = staging_parent
+    while not probe.exists():
+        created_parents.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+
+    staging_path: Path | None = None
+    keep_staging = False
+    try:
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        staging_path = Path(tempfile.mkdtemp(dir=staging_parent, prefix=f"{prefix}{resolved_out.name}_"))
+        stage_fn(staging_path)
+
+        created_out = not resolved_out.exists()
+        resolved_out.mkdir(parents=True, exist_ok=True)
+        if created_out:
+            created_parents.insert(0, resolved_out)
+        staged_files = list(staging_path.iterdir())
+        new_names = {staged_file.name for staged_file in staged_files}
+        backup_path = staging_path / ".backup"
+        backup_path.mkdir()
+        backed_up: list[tuple[Path, Path]] = []
+        installed: list[Path] = []
+        try:
+            for staged_file in staged_files:
+                target = resolved_out / staged_file.name
+                if target.exists() or target.is_symlink():
+                    backup = backup_path / staged_file.name
+                    backed_up.append((backup, target))
+                    os.replace(target, backup)
+                else:
+                    installed.append(target)
+                os.replace(staged_file, target)
+            for path in stale:
+                if path.name not in new_names and (path.exists() or path.is_symlink()):
+                    backup = backup_path / path.name
+                    backed_up.append((backup, path))
+                    os.replace(path, backup)
+        except BaseException as install_err:
+            try:
+                for target in reversed(installed):
+                    target.unlink(missing_ok=True)
+                for backup, target in reversed(backed_up):
+                    if backup.exists() or backup.is_symlink():
+                        os.replace(backup, target)
+            except BaseException as restore_err:
+                keep_staging = True
+                msg = (
+                    f"{label} install failed ({install_err!r}) and rollback failed ({restore_err!r}); "
+                    f"prior files are preserved in {backup_path}"
+                )
+                if not isinstance(restore_err, Exception):
+                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel)
+                    raise
+                if not isinstance(install_err, Exception):
+                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel)
+                    raise install_err from restore_err
+                raise RuntimeError(msg) from restore_err
+            raise
+    except BaseException:
+        if staging_path is not None and not keep_staging:
+            path_to_clean, staging_path = staging_path, None
+            shutil.rmtree(path_to_clean, ignore_errors=True)
+        for parent in created_parents:
+            try:
+                parent.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break
+        raise
+    finally:
+        if staging_path is not None and not keep_staging:
+            try:
+                shutil.rmtree(staging_path)
+            except OSError as err:
+                # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
+                # files; the new export is already installed, so warn instead of failing the completed export.
+                warnings.warn(
+                    f"{label} succeeded, but could not remove staging directory {staging_path}: {err}",
+                    RuntimeWarning,
+                    stacklevel=warn_stacklevel,
+                )
+    return out_path if out_path.is_dir() else resolved_out
+
+
 def _write(
     parameters: Iterable[tuple[str, np.ndarray]],
     spec: HfSpec,
@@ -495,20 +596,7 @@ def _write(
             source_dir / "config.json", written, resolved_patch, warn_stacklevel=warn_stacklevel
         )
 
-    staging_parent = _choose_staging_parent(resolved_out)
-    created_parents: list[Path] = []
-    probe = staging_parent
-    while not probe.exists():
-        created_parents.append(probe)
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-
-    staging_path: Path | None = None
-    keep_staging = False
-    try:
-        staging_parent.mkdir(parents=True, exist_ok=True)
-        staging_path = Path(tempfile.mkdtemp(dir=staging_parent, prefix=f".hf_export_{resolved_out.name}_"))
+    def _stage_hf(staging_path: Path) -> None:
         remaining_shards = dict(split.filename_to_tensors)
         pending: dict[str, np.ndarray] = {}
         rule_buffers: dict[int, dict[str, np.ndarray]] = {}
@@ -572,77 +660,15 @@ def _write(
                 else:
                     shutil.copyfile(source_dir / file_name, staging_path / file_name)
 
-        created_out = not resolved_out.exists()
-        resolved_out.mkdir(parents=True, exist_ok=True)
-        if created_out:
-            created_parents.insert(0, resolved_out)
-        staged_files = list(staging_path.iterdir())
-        new_names = {staged_file.name for staged_file in staged_files}
-        backup_path = staging_path / ".backup"
-        backup_path.mkdir()
-        backed_up: list[tuple[Path, Path]] = []
-        installed: list[Path] = []
-        try:
-            for staged_file in staged_files:
-                target = resolved_out / staged_file.name
-                if target.exists() or target.is_symlink():
-                    backup = backup_path / staged_file.name
-                    backed_up.append((backup, target))
-                    os.replace(target, backup)
-                else:
-                    installed.append(target)
-                os.replace(staged_file, target)
-            for path in stale:
-                if path.name not in new_names and (path.exists() or path.is_symlink()):
-                    backup = backup_path / path.name
-                    backed_up.append((backup, path))
-                    os.replace(path, backup)
-        except BaseException as install_err:
-            try:
-                for target in reversed(installed):
-                    target.unlink(missing_ok=True)
-                for backup, target in reversed(backed_up):
-                    if backup.exists() or backup.is_symlink():
-                        os.replace(backup, target)
-            except BaseException as restore_err:
-                keep_staging = True
-                msg = (
-                    f"export install failed ({install_err!r}) and rollback failed ({restore_err!r}); "
-                    f"prior files are preserved in {backup_path}"
-                )
-                if not isinstance(restore_err, Exception):
-                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
-                    raise
-                if not isinstance(install_err, Exception):
-                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
-                    raise install_err from restore_err
-                raise RuntimeError(msg) from restore_err
-            raise
-    except BaseException:
-        if staging_path is not None and not keep_staging:
-            path_to_clean, staging_path = staging_path, None
-            shutil.rmtree(path_to_clean, ignore_errors=True)
-        for parent in created_parents:
-            try:
-                parent.rmdir()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                break
-        raise
-    finally:
-        if staging_path is not None and not keep_staging:
-            try:
-                shutil.rmtree(staging_path)
-            except OSError as err:
-                # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
-                # files; the new export is already installed, so warn instead of failing the completed export.
-                warnings.warn(
-                    f"export succeeded, but could not remove staging directory {staging_path}: {err}",
-                    RuntimeWarning,
-                    stacklevel=warn_stacklevel - 1,
-                )
-    return out_path if out_path.is_dir() else resolved_out
+    return _staged_install(
+        out_path,
+        resolved_out,
+        _stage_hf,
+        prefix=".hf_export_",
+        label="export",
+        stale=stale,
+        warn_stacklevel=warn_stacklevel,
+    )
 
 
 def write(

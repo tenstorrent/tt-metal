@@ -33,6 +33,7 @@ from llama_safetensors_helpers import (
     assert_same_tensors,
     coverage_config,
     e2e_config,
+    hf_llama,
     hf_tensors,
     read_safetensors_dir,
     save_checkpoint,
@@ -848,40 +849,6 @@ LLAMA3_ROPE = {
     "high_freq_factor": 4.0,
     "original_max_position_embeddings": 16,
 }
-
-
-def hf_llama(directory, tied: bool, rope: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Save a small random ``LlamaForCausalLM`` into *directory* in bf16, as real checkpoints ship.
-    Return a prompt and HF's float32 logits for it, computed from those same bf16 weights.
-    *rope* adds a RoPE scaling, e.g. ``LLAMA3_ROPE``."""
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    config = transformers.LlamaConfig(
-        hidden_size=MODEL_HIDDEN,
-        intermediate_size=INTERMEDIATE,
-        num_hidden_layers=N_LAYERS,
-        num_attention_heads=N_HEADS,
-        num_key_value_heads=N_KV_HEADS,
-        vocab_size=VOCAB,
-        max_position_embeddings=SEQ_LEN,
-        rope_parameters={"rope_type": "default", "rope_theta": 500000.0, **(rope or {})},
-        tie_word_embeddings=tied,
-    )
-    torch.manual_seed(0)
-    model = transformers.LlamaForCausalLM(config).eval()
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if name.endswith("norm.weight"):
-                param.copy_(torch.rand_like(param) + 0.5)  # distinct gains, so swapping two norms shows
-            else:
-                # HF's 0.02 init leaves attention near uniform, where skipping the RoPE unpermute passes.
-                param.copy_(torch.randn_like(param) * MODEL_HIDDEN**-0.5)
-    model.to(torch.bfloat16).save_pretrained(directory)
-    model.float()  # exact: every bf16 value is a float32
-
-    ids = np.random.default_rng(7).integers(0, VOCAB, (1, SEQ_LEN))
-    with torch.no_grad():
-        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
 
 
 def ttml_logits(model: Llama, ids: np.ndarray) -> np.ndarray:

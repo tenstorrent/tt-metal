@@ -47,8 +47,25 @@ class LoraBlocks:
     adapted: tuple[bool, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "rows", tuple(int(r) for r in self.rows))
-        object.__setattr__(self, "adapted", tuple(bool(a) for a in self.adapted))
+        if isinstance(self.rows, (str, bytes)):
+            raise TypeError(f"LoraBlocks rows must be a sequence of positive ints, got {type(self.rows).__name__}")
+        rows: list[int] = []
+        for r in self.rows:
+            if isinstance(r, (bool, np.bool_)) or not isinstance(r, (int, np.integer)):
+                raise TypeError(f"LoraBlocks rows must be positive ints, got {type(r).__name__}")
+            val = int(r)
+            if val <= 0:
+                raise ValueError(f"LoraBlocks rows must be positive ints, got {val}")
+            rows.append(val)
+        if isinstance(self.adapted, (str, bytes)):
+            raise TypeError(f"LoraBlocks adapted must be a sequence of bools, got {type(self.adapted).__name__}")
+        adapted: list[bool] = []
+        for a in self.adapted:
+            if not isinstance(a, (bool, np.bool_)):
+                raise TypeError(f"LoraBlocks adapted flags must be bools, got {type(a).__name__}")
+            adapted.append(bool(a))
+        object.__setattr__(self, "rows", tuple(rows))
+        object.__setattr__(self, "adapted", tuple(adapted))
         if len(self.rows) != len(self.adapted):
             raise ValueError(f"LoraBlocks: {len(self.rows)} blocks of rows, {len(self.adapted)} adapted flags")
         if not any(self.adapted):
@@ -117,21 +134,21 @@ def _create_lora_B(rank: int, out_features: int, mapper=None):
 
 
 def _constant(values: np.ndarray):
-    """A ``(1, 1, rows, cols)`` bf16 tensor that takes no gradient."""
-    tensor = ttml.autograd.Tensor.from_numpy(values[None, None], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
-    tensor.set_requires_grad(False)
-    return tensor
+    """A ``(1, 1, rows, cols)`` replicated bf16 TILE ``ttnn.Tensor`` constant."""
+    return ttml.autograd.Tensor.from_numpy(values[None, None], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16).get_value()
 
 
 def _create_block_constants(blocks: LoraBlocks, rank: int):
     """The constants that lay out a fused layer's ``lora_B`` block-diagonally (see ``LoraLinear``).
 
-    ``expand`` ``(n*r, r)`` is ``n`` stacked identities: ``linear(lora_B, expand)`` is ``n`` copies of ``lora_B``
-    side by side. ``mask`` ``(out, n*r)`` is 1 where the rows of the ``j``-th adapted block meet columns
-    ``j*r:(j+1)*r``, and 0 elsewhere.
+    ``expand`` ``(n*r, r)`` is ``n`` stacked identities (omitted when ``n == 1``): ``linear(lora_B, expand)`` is
+    ``n`` copies of ``lora_B`` side by side. ``mask`` ``(out, n*r)`` is 1 where the rows of the ``j``-th adapted
+    block meet columns ``j*r:(j+1)*r``, and 0 elsewhere. Returns ``None`` when there is a single all-adapted block.
     """
     slots = sum(blocks.adapted)
-    expand = np.tile(np.eye(rank, dtype=np.float32), (slots, 1))
+    if slots == 1 and all(blocks.adapted):
+        return None
+    expand = _constant(np.tile(np.eye(rank, dtype=np.float32), (slots, 1))) if slots > 1 else None
     mask = np.zeros((sum(blocks.rows), slots * rank), dtype=np.float32)
     start, slot = 0, 0
     for rows, adapted in zip(blocks.rows, blocks.adapted):
@@ -139,10 +156,10 @@ def _create_block_constants(blocks: LoraBlocks, rank: int):
             mask[start : start + rows, slot * rank : (slot + 1) * rank] = 1.0
             slot += 1
         start += rows
-    return _constant(expand), _constant(mask)
+    return expand, _constant(mask)
 
 
-def _block_constants(blocks: LoraBlocks, rank: int, shared: dict | None) -> tuple:
+def _block_constants(blocks: LoraBlocks, rank: int, shared: dict | None) -> tuple | None:
     """``_create_block_constants`` for *blocks*, made once per model: *shared* holds them by blocks and rank. A layer
     keeps them in a tuple, which is neither a parameter nor a buffer, so no checkpoint holds them: they never change,
     and on a column-parallel layer their shape depends on the TP size."""
@@ -153,11 +170,47 @@ def _block_constants(blocks: LoraBlocks, rank: int, shared: dict | None) -> tupl
     return constants[key]
 
 
-def _block_diagonal(lora_B, constants: tuple):
+def _apply_block_diagonal(val, expand, mask):
+    """Expand and mask a ``ttnn.Tensor`` ``lora_B`` without pinning the unmasked expansion."""
+    if expand is None:
+        return ttnn.multiply(val, mask)
+    expanded = ttnn.linear(val, expand, bias=None, transpose_a=False, transpose_b=True)
+    out = ttnn.multiply(expanded, mask)
+    expanded.deallocate(force=True)
+    return out
+
+
+class _BlockDiagonal(ttml.autograd.Function):
+    """Lay ``lora_B`` (``[out, r]``) out block-diagonally (``[out, n*r]``) without pinning the unmasked expansion."""
+
+    @staticmethod
+    def forward(ctx, lora_B, expand, mask):
+        ctx.expand = expand
+        ctx.mask = mask
+        return _apply_block_diagonal(lora_B.get_value(), expand, mask)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        masked = ttnn.multiply(grad_output, ctx.mask)
+        if ctx.expand is None:
+            return masked
+        grad_B = ttnn.matmul(masked, ctx.expand, transpose_a=False, transpose_b=False)
+        masked.deallocate(force=True)
+        return grad_B
+
+
+def _block_diagonal(lora_B, constants: tuple | None):
     """``lora_B`` (``[out, r]``) laid out block-diagonally (``[out, n*r]``): each row keeps only its block's ``r``
     columns, so it adds up only what its own ``A_i`` produced."""
+    if constants is None:
+        return lora_B
     expand, mask = constants
-    return ttml.ops.binary.mul(ttml.ops.linear.linear(lora_B, expand, None), mask)
+    grad_enabled = ttml.autograd.AutoContext.get_instance().get_gradient_mode() == ttml.autograd.GradMode.ENABLED
+    if not grad_enabled or not lora_B.get_requires_grad():
+        return ttml.autograd.create_tensor(_apply_block_diagonal(lora_B.get_value(), expand, mask), requires_grad=False)
+    return _BlockDiagonal.apply(lora_B, expand, mask)
 
 
 def lora_b_layout(base_weight: Parameter) -> dict:
@@ -199,6 +252,7 @@ class LoraLinear(AbstractModuleBase):
 
         self.in_features = base_layer.in_features
         self.out_features = base_layer.out_features
+        self.rank = config.rank
         self.blocks = blocks
 
         self.dropout_prob = config.lora_dropout
@@ -214,6 +268,8 @@ class LoraLinear(AbstractModuleBase):
 
         slots = 1
         if blocks is not None:
+            if not isinstance(blocks, LoraBlocks):
+                raise TypeError(f"blocks must be a LoraBlocks or None, got {type(blocks).__name__}")
             if sum(blocks.rows) != self.out_features:
                 raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {self.out_features}")
             slots = sum(blocks.adapted)
@@ -271,6 +327,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.replicate_input = base_layer.replicate_input
         self.axis_name = base_layer.axis_name
         self.cluster_axis = base_layer.cluster_axis
+        self.rank = config.rank
         self.blocks = blocks
 
         self.dropout_prob = config.lora_dropout
@@ -286,12 +343,14 @@ class LoraColumnParallelLinear(AbstractModuleBase):
 
         slots = 1
         if blocks is not None:
+            if not isinstance(blocks, LoraBlocks):
+                raise TypeError(f"blocks must be a LoraBlocks or None, got {type(blocks).__name__}")
             if sum(blocks.rows) != self.out_features:
                 raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {self.out_features}")
             tp = ttml.mesh().axis_size(self.axis_name)
             declared = (getattr(self.weight, "checkpoint_layout", None) or {}).get("fused")
             segments = tuple(int(s) for s in declared[1]) if declared is not None else None
-            if tp > 1 and segments != blocks.rows:
+            if (tp > 1 or segments is not None) and segments != blocks.rows:
                 raise ValueError(
                     f"LoraBlocks rows {blocks.rows} on a column-parallel layer split over {tp} devices need the layer "
                     f"to declare the same fused_segments (it declares {segments}): that is how its rows sit per device"
@@ -348,6 +407,7 @@ class LoraRowParallelLinear(AbstractModuleBase):
         self.sequence_parallel = base_layer.sequence_parallel
         self.axis_name = base_layer.axis_name
         self.cluster_axis = base_layer.cluster_axis
+        self.rank = config.rank
 
         self.dropout_prob = config.lora_dropout
         self.scaling = config.alpha / math.sqrt(config.rank) if config.use_rslora else config.alpha / config.rank
@@ -423,7 +483,11 @@ class LoraModel(AbstractModuleBase):
             tensor.set_requires_grad(False)
 
         patterns = [re.compile(p) for p in config.target_modules]
-        blocks = [(re.compile(p), layer_blocks) for p, layer_blocks in config.target_blocks.items()]
+        blocks = []
+        for p, layer_blocks in config.target_blocks.items():
+            if not isinstance(layer_blocks, LoraBlocks):
+                raise TypeError(f"target_blocks[{p!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}")
+            blocks.append((re.compile(p), layer_blocks))
         injected = self._inject(model, "", patterns, blocks, config, shared={})
         if verbose:
             print("[LoRA] Injecting LoRA")
@@ -472,7 +536,13 @@ class LoraModel(AbstractModuleBase):
                         f"'{type(child).__name__}' is not a supported layer type. "
                         f"Supported: {', '.join(cls.__name__ for cls in _LORA_MODULE_MAP)}"
                     )
-                layer_blocks = next((b for p, b in blocks if p.search(full_name)), None)
+                matched_blocks = [(p.pattern, b) for p, b in blocks if p.search(full_name)]
+                if len(matched_blocks) > 1:
+                    matched_patterns = [pat for pat, _ in matched_blocks]
+                    raise ValueError(
+                        f"[LoRA] layer '{full_name}' matches multiple target_blocks patterns: {matched_patterns}"
+                    )
+                layer_blocks = matched_blocks[0][1] if matched_blocks else None
                 if layer_blocks is None:
                     lora_layer = lora_cls(child, config)
                 elif type(child) in (LinearLayer, ColumnParallelLinear):
