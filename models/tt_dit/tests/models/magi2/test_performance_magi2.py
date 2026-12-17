@@ -582,7 +582,8 @@ def test_preview_step_layouts(mesh_device):
 
 @MESH_PRODUCTION
 @pytest.mark.timeout(5400)
-def test_ref_image_capacity(mesh_device, monkeypatch):
+@pytest.mark.parametrize("chunk_rows", [tm.MOE_CHUNK_ROWS, 8192, 0])
+def test_ref_image_capacity(mesh_device, monkeypatch, chunk_rows):
     """The most 896 x 896 "original" reference images (56 x 56 latent, 3,137 rows each) whose preview step fits at full
     size, lossless, with every model resident (the pipeline's load, refiner included), prompt rows 4,096, the
     pipeline's layout (equal layouts, row-split text): two CFG steps per count, from 4 up in steps of 2 until a step
@@ -593,6 +594,7 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
     count_stage_programs(pipe, mesh_device, dram=True)
     pipe.load(refine=True)
     model, cfg = pipe.transformer, pipe.config
+    model.block.moe_chunk_rows = chunk_rows  # the MoE layers' row chunk (0: all rows at once)
     (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
     gen = torch.Generator().manual_seed(SEED)
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
@@ -631,16 +633,16 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
                 del pair, rows, seqs
                 ttnn.synchronize_device(mesh_device)
         except Exception as e:  # out of memory or an op limit: the count before is the maximum
-            logger.info(f"REF CAPACITY {n} images: failed: {str(e).splitlines()[0][:300]}")
+            logger.info(f"REF CAPACITY chunk {chunk_rows} {n} images: failed: {str(e).splitlines()[0][:300]}")
             break
         finally:
             model.release_run_buffers()
             release_pool(pipe.layout.ccl_manager)
         fits = n
         log_dram(mesh_device, f"after {n} images")
-        logger.info(f"REF CAPACITY {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB "
+        logger.info(f"REF CAPACITY chunk {chunk_rows} {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB "
                     f"{json.dumps(probe.summary())}, after it {peak[0]:.2f} GiB used, largest free {peak[1]:.2f}")  # fmt: skip
-    logger.info(f"REF CAPACITY max {fits} images of {side} x {side}")
+    logger.info(f"REF CAPACITY chunk {chunk_rows} max {fits} images of {side} x {side}")
 
 
 # (cond prompt tokens, its reserved text rows (None: the text bucket), K chunk of the cond sequence's window attention
