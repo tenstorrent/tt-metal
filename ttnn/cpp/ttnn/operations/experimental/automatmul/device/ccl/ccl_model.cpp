@@ -570,7 +570,10 @@ double tt_rs_us(uint32_t S) {
 
 double split_us(double t_amm, uint32_t S) { return t_amm + tt_rs_us(S); }
 
-double dram_bw() { return 8 * 54.5 * 1e3; }  // 8 x _cost2d CH_PG_GBPS, bytes per us
+// GCL2 (FIT2, 2026-12-17): the 8 channels at the GDDR channel's rate for the collectives' 2 KiB pages (bf16 tiles:
+// the partials, the received blocks, the outputs), noc::CH_GBPS x req_eff(2048) = 63.3 x 0.99 = 62.7 GB/s each,
+// bytes per us; it replaces the fitted CH_PG_GBPS 54.5 (cost2d)
+double dram_bw() { return 8 * noc::CH_GBPS * req_eff(2048.0) * 1e3; }
 
 std::pair<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> rs_phase_rw(
     const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads) {

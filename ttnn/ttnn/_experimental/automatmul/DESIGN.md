@@ -9744,6 +9744,14 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   bytes per bank subtracted; the call key carries it), less the 2D writers' 128 B fence CB: plan_2d's budget, the RS
   stash checks (stash_fits, stash_bytes) take ccl_cb_budget() = min(1400 KB, room - 128 B). Offline (no device: the
   full budget) unchanged. Device recheck: below.
+- **ccl_model's DRAM rate derived (FIT2's request, 2026-12-17).** dram_bw() was 8 x 54.5 GB/s (cost2d's fitted
+  CH_PG_GBPS); now 8 x noc::CH_GBPS x req_eff(2048) = 8 x 63.3 x 0.99 = 501 GB/s (the collectives' DRAM traffic is
+  2 KiB pages: partials, received blocks, outputs). It enters the fused RS prices (dram_us: FusedRS1 phases, FusedRSD
+  stages). Offline, 45 calls (QB2 down / wo / the test's RS shape, Galaxy q_down / q_wo / l70_ff1 / rsd, two AG shapes;
+  S 128-4096; `scratchpad/gcl2/tools/krn/out/prb` vs `prg`): **0 path changes**; fused RS prices -1.0 to +3.2 %,
+  decoupled -0.2 to +4.3 % (q4 wo 4096: 669 -> 698 us): faster DRAM raises the program's priced activity, so the
+  TDP contour gives it a lower clock (X9: the call's clock at its matmul's activity), which outweighs the shorter DRAM
+  terms where the RISC loops bind; the AG prices do not read dram_bw (unchanged).
 - **Exabox Galaxy 289179** (bh-glx-110-a09u02, 75 W; the 8 x 4 mesh under FABRIC_1D_RING, every group at once; tree
   32a1696fff9): the drop-in bench, Qwen3.8-27B TP8 (axis 0, rings of 8) and Llama-70B FF1 / FF2 (axis 1, rings of 4),
   S 128-4096, rounds a / b each side: **65 points, geomean 0.800, 11 over tt-metal** (release blockers):
