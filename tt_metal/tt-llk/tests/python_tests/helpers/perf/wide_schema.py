@@ -183,6 +183,7 @@ DB_SCHEMA = [
     Column("reduce_pool", "string", True, "configuration"),
     Column("reduce_rows_per_dest", "int64", True, "configuration"),
     Column("reinit_mode", "int64", True, "configuration"),
+    Column("reinit_per_row", "bool", True, "configuration"),
     Column("reinit_per_tile", "bool", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
