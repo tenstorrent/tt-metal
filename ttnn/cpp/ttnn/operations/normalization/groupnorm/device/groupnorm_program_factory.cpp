@@ -4,12 +4,10 @@
 #include "groupnorm_program_factory.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cctype>
 #include <filesystem>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -57,75 +55,17 @@ std::string upper(std::string s) {
     return s;
 }
 
-// Kernel names. An interleaved cache hit names the compute kernels again (their per-node eps_bits), so these must match
-// what the miss created.
-std::string reader_name(uint32_t sw) { return sw != 0 ? "reader_swapped" : "reader"; }
-std::string writer_name(uint32_t role, uint32_t sw) {
-    return std::string(role == 0 ? "writer_root" : "writer_member") + (sw != 0 ? "_swapped" : "");
-}
-std::string compute_name(uint32_t role) { return role == 0 ? "compute_root" : "compute_member"; }
+// The program's kernels: one reader, writer and compute kernel on every used core. A cache hit names the compute
+// kernel again (its eps_bits).
+constexpr const char* kReader = "reader";
+constexpr const char* kWriter = "writer";
+constexpr const char* kCompute = "compute";
 
-// Every work unit is cpi cores with its root in slot 0, so member cores (and the compute_member kernel) exist exactly
-// when cpi > 1. The cache hit reads this off the memoized plan instead of rebuilding the work list.
-bool has_member_cores(const planner::Plan& plan) { return plan.cpi > 1; }
-
-// The NoC pairing of a core's reader / writer: interleaved members in odd columns swap NoCs.
+// The NoC pairing of a core's reader / writer: interleaved members in odd columns read on NOC1 and write on NOC0, so
+// both NoCs carry half of each phase's DRAM stream. Unit roots keep (NOC0, NOC1): the stats multicast's sender NoC is
+// the McastConfig NoC.
 uint32_t noc_swap(bool sharded, bool is_root, const CoreCoord& core) {
     return (!sharded && !is_root && core.x % 2 == 1) ? 1 : 0;
-}
-
-// An interleaved plan's cores and roles, as distribute_work lays them out (core c at (c % grid_x, c / grid_x), a root
-// every cpi cores while U < P, else every core a root), without the per-core work. The cache hit names each kernel's
-// cores with it; the miss checks it against the work list.
-struct NodeRole {
-    CoreCoord core;
-    bool is_root;
-};
-std::vector<NodeRole> interleaved_node_roles(const planner::Plan& plan) {
-    const uint32_t n = plan.U < plan.P ? plan.U * plan.cpi : plan.P;
-    std::vector<NodeRole> roles;
-    roles.reserve(n);
-    for (uint32_t c = 0; c < n; ++c) {
-        roles.push_back(NodeRole{
-            .core = CoreCoord(c % plan.grid_x, c / plan.grid_x), .is_root = plan.U >= plan.P || c % plan.cpi == 0});
-    }
-    return roles;
-}
-
-// An interleaved plan's cache-hit run args with every value 0: compute's per-node eps_bits. Memoized by core layout: a
-// hit copies it and writes the values in place, because building the entries by name costs tens of us per call on a
-// 96-core plan.
-ProgramRunArgs hit_run_args(const planner::Plan& plan) {
-    using Key = std::array<uint32_t, 4>;
-    static std::mutex mutex;
-    static std::map<Key, ProgramRunArgs> memo;
-    const Key key{plan.grid_x, plan.U, plan.P, plan.cpi};
-    const std::lock_guard lock(mutex);
-    if (auto it = memo.find(key); it != memo.end()) {
-        return it->second;
-    }
-    std::map<std::string, KernelRunArgs> runs;
-    auto run_of = [&runs](const std::string& name) -> KernelRunArgs& {
-        auto [it, inserted] = runs.try_emplace(name);
-        if (inserted) {
-            it->second.kernel = KernelSpecName(name);
-        }
-        return it->second;
-    };
-    for (const NodeRole& node : interleaved_node_roles(plan)) {
-        const uint32_t role = node.is_root ? 0 : 1;
-        AddRuntimeArgsForNode(run_of(compute_name(role)).runtime_arg_values, node.core, {{"eps_bits", 0u}});
-    }
-    ProgramRunArgs args;
-    args.kernel_run_args.reserve(runs.size());
-    for (auto& [name, run] : runs) {
-        args.kernel_run_args.push_back(std::move(run));
-    }
-    // Plans of one process repeat a handful of layouts; the bound only stops a shape sweep from growing it.
-    if (memo.size() >= 64) {
-        memo.clear();
-    }
-    return memo.emplace(key, std::move(args)).first->second;
 }
 
 // Every tensor of the call, by parameter name. An in-place call names the one tensor as both input and output.
@@ -401,48 +341,42 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
         {"out_page_bytes", out_page_bytes},
     };
-    auto compute_ct = [&](bool is_root) {
-        return KernelSpec::CompileTimeArgs{
-            {"w", W},
-            {"chunk_ht", h},
-            {"is_rm", is_rm ? 1u : 0u},
-            {"has_gamma", hg},
-            {"has_beta", hb},
-            {"r", R},
-            {"sharded", sharded ? 1u : 0u},
-            {"is_root", is_root ? 1u : 0u},
-            {"nu", NU},
-            {"map_period", map_period},
-            {"col_mask", plan.col_mask ? 1u : 0u},
-            {"has_stage", has_stage ? 1u : 0u},
-            {"ops_path", plan.ops_path ? 1u : 0u},
-            {"gx", plan.gx},
-            {"vc_last", vc_last},
-            {"gather_rows", plan.gather_rows},
-            {"exact_moments", plan.exact_moments ? 1u : 0u},
-            {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
-            {"gathered_rows", plan.gather_rows * plan.cpi},
-        };
+    const KernelSpec::CompileTimeArgs compute_ct = {
+        {"w", W},
+        {"chunk_ht", h},
+        {"is_rm", is_rm ? 1u : 0u},
+        {"has_gamma", hg},
+        {"has_beta", hb},
+        {"r", R},
+        {"sharded", sharded ? 1u : 0u},
+        {"nu", NU},
+        {"map_period", map_period},
+        {"col_mask", plan.col_mask ? 1u : 0u},
+        {"has_stage", has_stage ? 1u : 0u},
+        {"ops_path", plan.ops_path ? 1u : 0u},
+        {"gx", plan.gx},
+        {"vc_last", vc_last},
+        {"gather_rows", plan.gather_rows},
+        {"exact_moments", plan.exact_moments ? 1u : 0u},
+        {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
+        {"gathered_rows", plan.gather_rows * plan.cpi},
     };
-    auto writer_ct = [&](bool is_root) {
-        return KernelSpec::CompileTimeArgs{
-            {"w", W},
-            {"chunk_ht", h},
-            {"r", R},
-            {"wt_total", plan.Wt},
-            {"ht", plan.Ht},
-            {"gx", plan.gx},
-            {"out_page_bytes", out_page_bytes},
-            {"is_root", is_root ? 1u : 0u},
-            {"is_rm", is_rm ? 1u : 0u},
-            {"sharded", sharded ? 1u : 0u},
-            {"nu", NU},
-            {"has_stage", has_stage ? 1u : 0u},
-            {"ops_path", plan.ops_path ? 1u : 0u},
-            {"map_period", map_period},
-            {"vc_last", vc_last},
-            {"gather_rows_per_core", plan.gather_rows},
-        };
+    const KernelSpec::CompileTimeArgs writer_ct = {
+        {"w", W},
+        {"chunk_ht", h},
+        {"r", R},
+        {"wt_total", plan.Wt},
+        {"ht", plan.Ht},
+        {"gx", plan.gx},
+        {"out_page_bytes", out_page_bytes},
+        {"is_rm", is_rm ? 1u : 0u},
+        {"sharded", sharded ? 1u : 0u},
+        {"nu", NU},
+        {"has_stage", has_stage ? 1u : 0u},
+        {"ops_path", plan.ops_path ? 1u : 0u},
+        {"map_period", map_period},
+        {"vc_last", vc_last},
+        {"gather_rows_per_core", plan.gather_rows},
     };
 
     // Compute in double, round to fp32 where the value is packed.
@@ -453,46 +387,29 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     // The staged-row tails below take their length from the work list's entry type.
     static_assert(std::tuple_size_v<decltype(planner::CoreWork::staged)::value_type> == args::STAGED_ROW_WORDS);
 
-    // Kernel groups: readers by NoC pairing (sw), writers / compute by (role, sw) / role.
-    std::array<std::vector<const planner::CoreWork*>, 2> reader_work;
-    std::array<std::array<std::vector<const planner::CoreWork*>, 2>, 2> writer_work;  // [root ? 0 : 1][sw]
-    std::array<std::vector<const planner::CoreWork*>, 2> compute_work;                // [root ? 0 : 1]
-    for (const auto& wk : work) {
-        const uint32_t sw = noc_swap(sharded, wk.is_root, wk.core);
-        const uint32_t role = wk.is_root ? 0 : 1;
-        reader_work[sw].push_back(&wk);
-        writer_work[role][sw].push_back(&wk);
-        compute_work[role].push_back(&wk);
-    }
-    TT_FATAL(
-        compute_work[1].empty() != has_member_cores(plan),
-        "group_norm: member cores must exist exactly when cpi > 1 (cpi {})",
-        plan.cpi);
-    if (!sharded) {
-        const std::vector<NodeRole> roles = interleaved_node_roles(plan);
-        TT_FATAL(
-            std::equal(
-                roles.begin(),
-                roles.end(),
-                work.begin(),
-                work.end(),
-                [](const NodeRole& r, const planner::CoreWork& wk) {
-                    return r.core == wk.core && r.is_root == wk.is_root;
-                }),
-            "group_norm: the cache hit's core roles must match the work list");
-    }
-    // A runtime array holds as many words as the kernel's longest per-core list (at least one); shorter lists pad with
-    // 0.
-    auto longest = [](const std::vector<const planner::CoreWork*>& ws, auto&& words) {
+    // A runtime array holds as many words as the longest per-core list (at least one); shorter lists pad with 0.
+    auto longest = [&work](auto&& words) {
         size_t n = 1;
-        for (const auto* wk : ws) {
-            n = std::max<size_t>(n, words(*wk));
+        for (const auto& wk : work) {
+            n = std::max<size_t>(n, words(wk));
         }
         return static_cast<uint32_t>(n);
     };
     auto pilot_words = [](const planner::CoreWork& wk) { return args::PILOT_CORE_WORDS * wk.pilot_cores.size(); };
     auto staged_words = [](const planner::CoreWork& wk) { return args::STAGED_ROW_WORDS * wk.staged.size(); };
     auto ops_words = [](const planner::CoreWork& wk) { return wk.ops.size(); };
+    const uint32_t pilot_size = longest(pilot_words);
+    const uint32_t staged_size = longest(staged_words);
+    const uint32_t ops_size = longest(ops_words);
+    auto staged_row_words = [staged_size](const planner::CoreWork& wk) {
+        std::vector<uint32_t> staged(staged_size, 0u);
+        for (size_t i = 0; i < wk.staged.size(); ++i) {
+            for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
+                staged[args::STAGED_ROW_WORDS * i + j] = wk.staged[i][j];
+            }
+        }
+        return staged;
+    };
 
     // Binds a dataflow buffer to a kernel; the define names it to the kernel's header (args header: GN_DFB_*).
     auto bind = [](KernelSpec& kernel, const char* dfb, DFBEndpointType endpoint_type) {
@@ -511,407 +428,347 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             TensorBinding{.tensor_parameter_name = TensorParamName(parameter), .accessor_name = accessor});
     };
 
-    std::vector<KernelSpec> reader_kernels;
-    std::vector<KernelSpec> writer_kernels;
-    std::vector<KernelSpec> compute_kernels;
-    std::vector<KernelRunArgs> reader_run;
-    std::vector<KernelRunArgs> writer_run;
-    std::vector<KernelRunArgs> compute_run;
+    // Interleaved members in odd columns run the reader on NOC1 and the writer on NOC0 (noc_swap), picked by the
+    // runtime noc argument: dynamic NoC mode lets a kernel issue on the NoC it was not compiled for.
+    const NOC_MODE dm_noc_mode = sharded ? NOC_MODE::DM_DEDICATED_NOC : NOC_MODE::DM_DYNAMIC_NOC;
 
-    for (uint32_t sw = 0; sw < 2; ++sw) {
-        if (reader_work[sw].empty()) {
-            continue;
-        }
-        KernelSpec::CompilerOptions::Defines defines;
-        // Defines, not compile-time args (as GN_PAD_HR): plans without the alias keep their kernel binaries.
-        if (plan.map_aliased) {
-            defines["GN_MAP_ALIASED"] = "1";
-        }
-        const uint32_t pilot_size = longest(reader_work[sw], pilot_words);
-        const uint32_t staged_size = longest(reader_work[sw], staged_words);
-        KernelSpec k{
-            .unique_id = KernelSpecName(reader_name(sw)),
-            .source = factory_kernel_path("groupnorm_reader.cpp"),
-            .compiler_options = {.defines = std::move(defines)},
-            .compile_time_args = reader_ct,
-            .runtime_arg_schema =
-                {
-                    .runtime_arg_names =
-                        {"unit_start",
-                         "num_blocks",
-                         "row_start",
-                         "rows_core",
-                         "resident_chunks",
-                         "is_root",
-                         "xs",
-                         "vc",
-                         "l0",
-                         "off0",
-                         "g_unit",
-                         "rm_credit_pages",
-                         "n_cols",
-                         "n_staged"},
-                    .runtime_array_args =
-                        {{.name = "pilot_cores", .size = pilot_size}, {.name = "staged_rows", .size = staged_size}},
-                },
-            .hw_config =
-                DataMovementHardwareConfig{
-                    .config_1xx =
-                        DataMovementHardwareConfig::DataMovement1XXConfig{
-                            .processor = DataMovementProcessor::RISCV_1, .noc = sw != 0 ? NOC::NOC_1 : NOC::NOC_0}},
-        };
-        if (is_rm) {
-            bind(k, "input_rm", PRODUCER);
-        } else {
-            bind(k, "input_tiles", PRODUCER);
-            bind(k, "input_keep", PRODUCER);
-        }
-        bind(k, "group_map", PRODUCER);
-        if (hg != 0) {
-            bind(k, "gamma_rows", PRODUCER);
-        }
-        self_loop(k, "affine_staging");
-        bind(k, "pilot_rows", PRODUCER);
-        bind(k, "group_shift", PRODUCER);
-        if (has_stage) {
-            bind(k, "rm_stage_in", PRODUCER);
-        }
-        if (!sharded) {
-            bind(k, "output_b", CONSUMER);
-            bind(k, "out_seq_b", CONSUMER);
-        }
-        bind_tensor(k, "input", "in");
-        if (t.gamma.has_value()) {
-            bind_tensor(k, "gamma", "gamma");
-        }
-        if (t.beta.has_value()) {
-            bind_tensor(k, "beta", "beta");
-        }
-        bind_tensor(k, "output", "out");
-
-        KernelRunArgs run{.kernel = k.unique_id};
-        for (const auto* wk : reader_work[sw]) {
-            const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
-            AddRuntimeArgsForNode(
-                run.runtime_arg_values,
-                wk->core,
-                {
-                    {"unit_start", wk->unit_start},
-                    {"num_blocks", wk->num_blocks},
-                    {"row_start", wk->row_start},
-                    {"rows_core", wk->rows_core},
-                    {"resident_chunks", K_core},
-                    {"is_root", wk->is_root ? 1u : 0u},
-                    {"xs", wk->xs},
-                    {"vc", wk->vc},
-                    {"l0", wk->l0},
-                    {"off0", wk->off0},
-                    {"g_unit", wk->g_unit},
-                    {"rm_credit_pages", wk->rm_credit_pages},
-                    {"n_cols", static_cast<uint32_t>(wk->pilot_cores.size())},
-                    {"n_staged", static_cast<uint32_t>(wk->staged.size())},
-                });
-            // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs.
-            std::vector<uint32_t> pilot(pilot_size, 0u);
-            for (size_t i = 0; i < wk->pilot_cores.size(); ++i) {
-                const CoreCoord v = device->worker_core_from_logical_core(wk->pilot_cores[i]);
-                pilot[args::PILOT_CORE_WORDS * i] = static_cast<uint32_t>(v.x);
-                pilot[args::PILOT_CORE_WORDS * i + 1] = static_cast<uint32_t>(v.y);
-            }
-            std::vector<uint32_t> staged(staged_size, 0u);
-            for (size_t i = 0; i < wk->staged.size(); ++i) {
-                for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
-                    staged[args::STAGED_ROW_WORDS * i + j] = wk->staged[i][j];
-                }
-            }
-            run.runtime_array_arg_values["pilot_cores"][wk->core] = pilot;
-            run.runtime_array_arg_values["staged_rows"][wk->core] = staged;
-        }
-        reader_kernels.push_back(std::move(k));
-        reader_run.push_back(std::move(run));
+    // ---------------- Reader ----------------
+    KernelSpec::CompilerOptions::Defines reader_defines;
+    // Defines, not compile-time args (as GN_PAD_HR): plans without the alias keep their kernel binaries.
+    if (plan.map_aliased) {
+        reader_defines["GN_MAP_ALIASED"] = "1";
     }
-
-    for (uint32_t role = 0; role < 2; ++role) {
-        for (uint32_t sw = 0; sw < 2; ++sw) {
-            if (writer_work[role][sw].empty()) {
-                continue;
-            }
-            const uint32_t staged_size = longest(writer_work[role][sw], staged_words);
-            KernelSpec k{
-                .unique_id = KernelSpecName(writer_name(role, sw)),
-                .source = factory_kernel_path("groupnorm_writer.cpp"),
-                .compile_time_args = writer_ct(role == 0),
-                .runtime_arg_schema =
-                    {
-                        .runtime_arg_names =
-                            {"unit_start",
-                             "num_blocks",
-                             "row_start",
-                             "rows_core",
-                             "resident_chunks",
-                             "slot",
-                             "root_x",
-                             "root_y",
-                             "cpi",
-                             "n_img",
-                             "n_seg",
-                             "seg_img0",
-                             "rm_credit_pages",
-                             "n_staged"},
-                        .runtime_array_args = {{.name = "staged_rows", .size = staged_size}},
-                    },
-                .hw_config =
-                    DataMovementHardwareConfig{
-                        .config_1xx =
-                            DataMovementHardwareConfig::DataMovement1XXConfig{
-                                .processor = DataMovementProcessor::RISCV_0, .noc = sw != 0 ? NOC::NOC_0 : NOC::NOC_1}},
-            };
-            if (sharded && is_rm) {
-                bind(k, "output_rm", CONSUMER);
-            } else {
-                bind(k, "output_tiles", CONSUMER);
-            }
-            bind(k, "local_partials", CONSUMER);
-            bind(k, "gathered_partials", PRODUCER);
-            bind(k, "stats_out", CONSUMER);
-            bind(k, "group_stats", PRODUCER);
-            if (has_stage) {
-                bind(k, "rm_stage_out", CONSUMER);
-            }
-            if (!sharded) {
-                bind(k, "out_seq_a", CONSUMER);
-            }
-            bind_tensor(k, "output", "out");
-            k.semaphore_bindings.push_back(
-                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
-
-            KernelRunArgs run{.kernel = k.unique_id};
-            for (const auto* wk : writer_work[role][sw]) {
-                const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
-                const CoreCoord root_virt = device->worker_core_from_logical_core(wk->root);
-                AddRuntimeArgsForNode(
-                    run.runtime_arg_values,
-                    wk->core,
-                    {
-                        {"unit_start", wk->unit_start},
-                        {"num_blocks", wk->num_blocks},
-                        {"row_start", wk->row_start},
-                        {"rows_core", wk->rows_core},
-                        {"resident_chunks", K_core},
-                        {"slot", wk->slot},
-                        {"root_x", static_cast<uint32_t>(root_virt.x)},
-                        {"root_y", static_cast<uint32_t>(root_virt.y)},
-                        {"cpi", plan.cpi},
-                        {"n_img", wk->n_img},
-                        {"n_seg", wk->n_seg},
-                        {"seg_img0", wk->seg_img0},
-                        {"rm_credit_pages", wk->rm_credit_pages},
-                        {"n_staged", static_cast<uint32_t>(wk->staged.size())},
-                    });
-                std::vector<uint32_t> staged(staged_size, 0u);
-                for (size_t i = 0; i < wk->staged.size(); ++i) {
-                    for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
-                        staged[args::STAGED_ROW_WORDS * i + j] = wk->staged[i][j];
-                    }
-                }
-                run.runtime_array_arg_values["staged_rows"][wk->core] = staged;
-            }
-            writer_kernels.push_back(std::move(k));
-            writer_run.push_back(std::move(run));
-        }
-    }
-
-    // Compute in HiFi3, fp32 DEST, precise SFPU: the unpack modes below are per consumed buffer, Float32 ones stated.
-    ComputeHardwareConfig compute_hw{
-        .fpu_math_fidelity = MathFidelity::HiFi3,
-        .sfpu_precision_mode = Precision::Precise,
-        .enable_32_bit_dest = true,
-        .double_buffer_dest = true,
-        .config_1xx = ComputeHardwareConfig::Compute1XXConfig{},
+    KernelSpec reader{
+        .unique_id = KernelSpecName(kReader),
+        .source = factory_kernel_path("groupnorm_reader.cpp"),
+        .compiler_options = {.defines = std::move(reader_defines)},
+        .compile_time_args = reader_ct,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"unit_start",
+                     "num_blocks",
+                     "row_start",
+                     "rows_core",
+                     "resident_chunks",
+                     "is_root",
+                     "noc",
+                     "xs",
+                     "vc",
+                     "l0",
+                     "off0",
+                     "g_unit",
+                     "rm_credit_pages",
+                     "n_cols",
+                     "n_staged"},
+                .runtime_array_args =
+                    {{.name = "pilot_cores", .size = pilot_size}, {.name = "staged_rows", .size = staged_size}},
+            },
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = dm_noc_mode}},
     };
-    for (uint32_t role = 0; role < 2; ++role) {
-        if (compute_work[role].empty()) {
-            continue;
+    if (is_rm) {
+        bind(reader, "input_rm", PRODUCER);
+    } else {
+        bind(reader, "input_tiles", PRODUCER);
+        bind(reader, "input_keep", PRODUCER);
+    }
+    bind(reader, "group_map", PRODUCER);
+    if (hg != 0) {
+        bind(reader, "gamma_rows", PRODUCER);
+    }
+    self_loop(reader, "affine_staging");
+    bind(reader, "pilot_rows", PRODUCER);
+    bind(reader, "group_shift", PRODUCER);
+    if (has_stage) {
+        bind(reader, "rm_stage_in", PRODUCER);
+    }
+    if (!sharded) {
+        bind(reader, "output_b", CONSUMER);
+        bind(reader, "out_seq_b", CONSUMER);
+    }
+    bind_tensor(reader, "input", "in");
+    if (t.gamma.has_value()) {
+        bind_tensor(reader, "gamma", "gamma");
+    }
+    if (t.beta.has_value()) {
+        bind_tensor(reader, "beta", "beta");
+    }
+    bind_tensor(reader, "output", "out");
+
+    KernelRunArgs reader_run{.kernel = reader.unique_id};
+    for (const auto& wk : work) {
+        const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk.rows_core, h));
+        AddRuntimeArgsForNode(
+            reader_run.runtime_arg_values,
+            wk.core,
+            {
+                {"unit_start", wk.unit_start},
+                {"num_blocks", wk.num_blocks},
+                {"row_start", wk.row_start},
+                {"rows_core", wk.rows_core},
+                {"resident_chunks", K_core},
+                {"is_root", wk.is_root ? 1u : 0u},
+                {"noc", noc_swap(sharded, wk.is_root, wk.core) != 0 ? 1u : 0u},
+                {"xs", wk.xs},
+                {"vc", wk.vc},
+                {"l0", wk.l0},
+                {"off0", wk.off0},
+                {"g_unit", wk.g_unit},
+                {"rm_credit_pages", wk.rm_credit_pages},
+                {"n_cols", static_cast<uint32_t>(wk.pilot_cores.size())},
+                {"n_staged", static_cast<uint32_t>(wk.staged.size())},
+            });
+        // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs.
+        std::vector<uint32_t> pilot(pilot_size, 0u);
+        for (size_t i = 0; i < wk.pilot_cores.size(); ++i) {
+            const CoreCoord v = device->worker_core_from_logical_core(wk.pilot_cores[i]);
+            pilot[args::PILOT_CORE_WORDS * i] = static_cast<uint32_t>(v.x);
+            pilot[args::PILOT_CORE_WORDS * i + 1] = static_cast<uint32_t>(v.y);
         }
-        KernelSpec::CompilerOptions::Defines defines;
-        // A define, not a compile-time arg: tile-aligned shapes keep their compile args and defines, so their compute
-        // binaries are unchanged.
-        if (plan.pad_hr != 0) {
-            defines["GN_PAD_HR"] = std::to_string(plan.pad_hr);
-        }
-        if (plan.map_aliased) {
-            defines["GN_MAP_ALIASED"] = "1";
-        }
-        const uint32_t ops_size = longest(compute_work[role], ops_words);
-        KernelSpec k{
-            .unique_id = KernelSpecName(compute_name(role)),
-            .source = factory_kernel_path("groupnorm_compute.cpp"),
-            .compiler_options = {.defines = std::move(defines), .opt_level = KernelBuildOptLevel::O3},
-            .compile_time_args = compute_ct(role == 0),
-            .runtime_arg_schema =
-                {
-                    .runtime_arg_names =
-                        {"num_blocks",
-                         "rows_core",
-                         "resident_chunks",
-                         "inv_n_bits",
-                         "n_img",
-                         "seg_img0",
-                         "w_valid",
-                         "vc",
-                         "unit_start",
-                         "n_ops"},
-                    .runtime_array_args = {{.name = "ops", .size = ops_size}},
-                },
-            .hw_config = compute_hw,
-        };
+        reader_run.runtime_array_arg_values["pilot_cores"][wk.core] = pilot;
+        reader_run.runtime_array_arg_values["staged_rows"][wk.core] = staged_row_words(wk);
+    }
+
+    // ---------------- Writer ----------------
+    KernelSpec writer{
+        .unique_id = KernelSpecName(kWriter),
+        .source = factory_kernel_path("groupnorm_writer.cpp"),
+        .compile_time_args = writer_ct,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"unit_start",
+                     "num_blocks",
+                     "row_start",
+                     "rows_core",
+                     "resident_chunks",
+                     "is_root",
+                     "noc",
+                     "slot",
+                     "root_x",
+                     "root_y",
+                     "cpi",
+                     "n_img",
+                     "n_seg",
+                     "seg_img0",
+                     "rm_credit_pages",
+                     "n_staged"},
+                .runtime_array_args = {{.name = "staged_rows", .size = staged_size}},
+            },
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = dm_noc_mode}},
+    };
+    if (sharded && is_rm) {
+        bind(writer, "output_rm", CONSUMER);
+    } else {
+        bind(writer, "output_tiles", CONSUMER);
+    }
+    bind(writer, "local_partials", CONSUMER);
+    bind(writer, "gathered_partials", PRODUCER);
+    bind(writer, "stats_out", CONSUMER);
+    bind(writer, "group_stats", PRODUCER);
+    if (has_stage) {
+        bind(writer, "rm_stage_out", CONSUMER);
+    }
+    if (!sharded) {
+        bind(writer, "out_seq_a", CONSUMER);
+    }
+    bind_tensor(writer, "output", "out");
+    writer.semaphore_bindings.push_back(
+        SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
+
+    KernelRunArgs writer_run{.kernel = writer.unique_id};
+    for (const auto& wk : work) {
+        const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk.rows_core, h));
+        const CoreCoord root_virt = device->worker_core_from_logical_core(wk.root);
+        AddRuntimeArgsForNode(
+            writer_run.runtime_arg_values,
+            wk.core,
+            {
+                {"unit_start", wk.unit_start},
+                {"num_blocks", wk.num_blocks},
+                {"row_start", wk.row_start},
+                {"rows_core", wk.rows_core},
+                {"resident_chunks", K_core},
+                {"is_root", wk.is_root ? 1u : 0u},
+                {"noc", noc_swap(sharded, wk.is_root, wk.core) != 0 ? 0u : 1u},
+                {"slot", wk.slot},
+                {"root_x", static_cast<uint32_t>(root_virt.x)},
+                {"root_y", static_cast<uint32_t>(root_virt.y)},
+                {"cpi", plan.cpi},
+                {"n_img", wk.n_img},
+                {"n_seg", wk.n_seg},
+                {"seg_img0", wk.seg_img0},
+                {"rm_credit_pages", wk.rm_credit_pages},
+                {"n_staged", static_cast<uint32_t>(wk.staged.size())},
+            });
+        writer_run.runtime_array_arg_values["staged_rows"][wk.core] = staged_row_words(wk);
+    }
+
+    // ---------------- Compute ----------------
+    // Compute in HiFi3, fp32 DEST, precise SFPU: the unpack modes below are per consumed buffer, Float32 ones stated.
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    // A define, not a compile-time arg: tile-aligned shapes keep their compile args and defines, so their compute
+    // binaries are unchanged.
+    if (plan.pad_hr != 0) {
+        compute_defines["GN_PAD_HR"] = std::to_string(plan.pad_hr);
+    }
+    if (plan.map_aliased) {
+        compute_defines["GN_MAP_ALIASED"] = "1";
+    }
+    KernelSpec compute{
+        .unique_id = KernelSpecName(kCompute),
+        .source = factory_kernel_path("groupnorm_compute.cpp"),
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args = compute_ct,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"num_blocks",
+                     "rows_core",
+                     "resident_chunks",
+                     "inv_n_bits",
+                     "is_root",
+                     "n_img",
+                     "seg_img0",
+                     "w_valid",
+                     "vc",
+                     "unit_start",
+                     "n_ops"},
+                // eps is left out of the program key: a hit rewrites it.
+                .common_runtime_arg_names = {"eps_bits"},
+                .runtime_array_args = {{.name = "ops", .size = ops_size}},
+            },
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi3,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = true,
+                .double_buffer_dest = true,
+                .config_1xx = ComputeHardwareConfig::Compute1XXConfig{},
+            },
+    };
+    if (is_rm) {
+        bind(compute, "input_rm", CONSUMER);
+        // RM tilizes into the input ring itself.
+        self_loop(compute, "input_tiles");
+        self_loop(compute, "input_keep");
+    } else {
+        bind(compute, "input_tiles", CONSUMER);
+        bind(compute, "input_keep", CONSUMER);
+    }
+    if (plan.sfpu_shift) {
+        self_loop(compute, "input_f32");
+    }
+    if (sharded && is_rm) {
+        bind(compute, "output_rm", PRODUCER);
+    } else {
+        bind(compute, "output_tiles", PRODUCER);
+    }
+    self_loop(compute, "neg_one");
+    self_loop(compute, "sum_acc");
+    self_loop(compute, "sumsq_acc");
+    self_loop(compute, "chan_scale");
+    self_loop(compute, "chan_work");
+    bind(compute, "group_map", CONSUMER);
+    if (hg != 0) {
+        bind(compute, "gamma_rows", CONSUMER);
+    }
+    bind(compute, "local_partials", PRODUCER);
+    bind(compute, "gathered_partials", CONSUMER);
+    bind(compute, "stats_out", PRODUCER);
+    bind(compute, "group_stats", CONSUMER);
+    bind(compute, "pilot_rows", CONSUMER);
+    bind(compute, "group_shift", CONSUMER);
+    if (has_stage) {
+        bind(compute, "rm_stage_in", CONSUMER);
+        bind(compute, "rm_stage_out", PRODUCER);
+    }
+    if (!sharded) {
+        bind(compute, "output_b", PRODUCER);
+        bind(compute, "out_seq_a", PRODUCER);
+        bind(compute, "out_seq_b", PRODUCER);
+    }
+
+    auto& hw = std::get<ComputeHardwareConfig>(compute.hw_config);
+    // UnpackToDest: the statistic sums always; with the SFPU shift the Float32 input's DEST view, the pilot rows,
+    // the group shift and (RM) the tilize source, which goes through srcA as tf32 otherwise. Sharded staged rows
+    // tilize from rm_stage_in; its alias rm_stage_out is only packed to.
+    hw.unpack_modes[DFBSpecName("sum_acc")] = UnpackMode::UnpackToDest;
+    hw.unpack_modes[DFBSpecName("sumsq_acc")] = UnpackMode::UnpackToDest;
+    if (plan.sfpu_shift) {
+        hw.unpack_modes[DFBSpecName("input_f32")] = UnpackMode::UnpackToDest;
+        hw.unpack_modes[DFBSpecName("pilot_rows")] = UnpackMode::UnpackToDest;
+        hw.unpack_modes[DFBSpecName("group_shift")] = UnpackMode::UnpackToDest;
         if (is_rm) {
-            bind(k, "input_rm", CONSUMER);
-            // RM tilizes into the input ring itself.
-            self_loop(k, "input_tiles");
-            self_loop(k, "input_keep");
-        } else {
-            bind(k, "input_tiles", CONSUMER);
-            bind(k, "input_keep", CONSUMER);
-        }
-        if (plan.sfpu_shift) {
-            self_loop(k, "input_f32");
-        }
-        if (sharded && is_rm) {
-            bind(k, "output_rm", PRODUCER);
-        } else {
-            bind(k, "output_tiles", PRODUCER);
-        }
-        self_loop(k, "neg_one");
-        self_loop(k, "sum_acc");
-        self_loop(k, "sumsq_acc");
-        self_loop(k, "chan_scale");
-        self_loop(k, "chan_work");
-        bind(k, "group_map", CONSUMER);
-        if (hg != 0) {
-            bind(k, "gamma_rows", CONSUMER);
-        }
-        bind(k, "local_partials", PRODUCER);
-        bind(k, "gathered_partials", CONSUMER);
-        bind(k, "stats_out", PRODUCER);
-        bind(k, "group_stats", CONSUMER);
-        bind(k, "pilot_rows", CONSUMER);
-        bind(k, "group_shift", CONSUMER);
-        if (has_stage) {
-            bind(k, "rm_stage_in", CONSUMER);
-            bind(k, "rm_stage_out", PRODUCER);
-        }
-        if (!sharded) {
-            bind(k, "output_b", PRODUCER);
-            bind(k, "out_seq_a", PRODUCER);
-            bind(k, "out_seq_b", PRODUCER);
-        }
-
-        // eps is left out of the program key: a hit rewrites it. An interleaved plan passes it per node: a common
-        // runtime arg is written once per core rectangle of each kernel group, and an interleaved plan's swapped
-        // columns make tens of rectangles.
-        if (sharded) {
-            k.runtime_arg_schema.common_runtime_arg_names.push_back("eps_bits");
-        } else {
-            k.runtime_arg_schema.runtime_arg_names.push_back("eps_bits");
-        }
-
-        auto& hw = std::get<ComputeHardwareConfig>(k.hw_config);
-        // UnpackToDest: the statistic sums always; with the SFPU shift the Float32 input's DEST view, the pilot rows,
-        // the group shift and (RM) the tilize source, which goes through srcA as tf32 otherwise. Sharded staged rows
-        // tilize from rm_stage_in; its alias rm_stage_out is only packed to.
-        hw.unpack_modes[DFBSpecName("sum_acc")] = UnpackMode::UnpackToDest;
-        hw.unpack_modes[DFBSpecName("sumsq_acc")] = UnpackMode::UnpackToDest;
-        if (plan.sfpu_shift) {
-            hw.unpack_modes[DFBSpecName("input_f32")] = UnpackMode::UnpackToDest;
-            hw.unpack_modes[DFBSpecName("pilot_rows")] = UnpackMode::UnpackToDest;
-            hw.unpack_modes[DFBSpecName("group_shift")] = UnpackMode::UnpackToDest;
-            if (is_rm) {
-                hw.unpack_modes[DFBSpecName("input_rm")] = UnpackMode::UnpackToDest;
-                if (has_stage) {
-                    hw.unpack_modes[DFBSpecName("rm_stage_in")] = UnpackMode::UnpackToDest;
-                }
+            hw.unpack_modes[DFBSpecName("input_rm")] = UnpackMode::UnpackToDest;
+            if (has_stage) {
+                hw.unpack_modes[DFBSpecName("rm_stage_in")] = UnpackMode::UnpackToDest;
             }
         }
-        // Every other consumed Float32 buffer unpacks to srcA / srcB, which Metal 2.0 wants stated under fp32 DEST.
-        for (const auto& binding : k.dfb_bindings) {
-            if (binding.endpoint_type == CONSUMER &&
-                dfb_format.at(binding.dfb_spec_name.get()) == tt::DataFormat::Float32 &&
-                !hw.unpack_modes.contains(binding.dfb_spec_name)) {
-                hw.unpack_modes[binding.dfb_spec_name] = UnpackMode::UnpackToSrc;
-            }
+    }
+    // Every other consumed Float32 buffer unpacks to srcA / srcB, which Metal 2.0 wants stated under fp32 DEST.
+    for (const auto& binding : compute.dfb_bindings) {
+        if (binding.endpoint_type == CONSUMER &&
+            dfb_format.at(binding.dfb_spec_name.get()) == tt::DataFormat::Float32 &&
+            !hw.unpack_modes.contains(binding.dfb_spec_name)) {
+            hw.unpack_modes[binding.dfb_spec_name] = UnpackMode::UnpackToSrc;
         }
+    }
 
-        KernelRunArgs run{.kernel = k.unique_id};
-        if (sharded) {
-            run.common_runtime_arg_values["eps_bits"] = eps_bits;
-        }
-        for (const auto* wk : compute_work[role]) {
-            const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
-            AddRuntimeArgsForNode(
-                run.runtime_arg_values,
-                wk->core,
-                {
-                    {"num_blocks", wk->num_blocks},
-                    {"rows_core", wk->rows_core},
-                    {"resident_chunks", K_core},
-                    {"inv_n_bits", inv_n_bits},
-                    {"n_img", wk->n_img},
-                    {"seg_img0", wk->seg_img0},
-                    {"w_valid", wk->w_valid},
-                    {"vc", wk->vc},
-                    {"unit_start", wk->unit_start},
-                    {"n_ops", static_cast<uint32_t>(wk->ops.size())},
-                });
-            if (!sharded) {
-                AddRuntimeArgsForNode(run.runtime_arg_values, wk->core, {{"eps_bits", eps_bits}});
-            }
-            std::vector<uint32_t> ops(ops_size, 0u);
-            std::copy(wk->ops.begin(), wk->ops.end(), ops.begin());
-            run.runtime_array_arg_values["ops"][wk->core] = ops;
-        }
-        compute_kernels.push_back(std::move(k));
-        compute_run.push_back(std::move(run));
+    KernelRunArgs compute_run{.kernel = compute.unique_id};
+    compute_run.common_runtime_arg_values["eps_bits"] = eps_bits;
+    for (const auto& wk : work) {
+        const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk.rows_core, h));
+        AddRuntimeArgsForNode(
+            compute_run.runtime_arg_values,
+            wk.core,
+            {
+                {"num_blocks", wk.num_blocks},
+                {"rows_core", wk.rows_core},
+                {"resident_chunks", K_core},
+                {"inv_n_bits", inv_n_bits},
+                {"is_root", wk.is_root ? 1u : 0u},
+                {"n_img", wk.n_img},
+                {"seg_img0", wk.seg_img0},
+                {"w_valid", wk.w_valid},
+                {"vc", wk.vc},
+                {"unit_start", wk.unit_start},
+                {"n_ops", static_cast<uint32_t>(wk.ops.size())},
+            });
+        std::vector<uint32_t> ops(ops_size, 0u);
+        std::copy(wk.ops.begin(), wk.ops.end(), ops.begin());
+        compute_run.runtime_array_arg_values["ops"][wk.core] = ops;
     }
 
     // ---------------- Assemble ----------------
     // The gather semaphore: every writer signals its unit root's.
     spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName("gather"), .target_nodes = cores});
 
-    // One work unit per distinct kernel triple (reader, writer, compute).
-    std::map<std::pair<uint32_t, uint32_t>, std::vector<CoreCoord>> unit_cores;  // (role, sw) -> cores
+    std::vector<CoreCoord> work_cores;
+    work_cores.reserve(work.size());
     for (const auto& wk : work) {
-        const uint32_t sw = noc_swap(sharded, wk.is_root, wk.core);
-        unit_cores[{wk.is_root ? 0u : 1u, sw}].push_back(wk.core);
+        work_cores.push_back(wk.core);
     }
-    for (const auto& [key, unit] : unit_cores) {
-        const auto [role, sw] = key;
-        spec.work_units.push_back(WorkUnitSpec{
-            .name = compute_name(role) + (sw != 0 ? "_swapped" : ""),
-            .kernels =
-                {KernelSpecName(reader_name(sw)),
-                 KernelSpecName(writer_name(role, sw)),
-                 KernelSpecName(compute_name(role))},
-            .target_nodes = merged(unit),
-        });
-    }
-
-    std::vector<KernelSpecName> writer_names;
-    for (auto& k : reader_kernels) {
-        spec.kernels.push_back(std::move(k));
-    }
-    for (auto& k : writer_kernels) {
-        writer_names.push_back(k.unique_id);
-        spec.kernels.push_back(std::move(k));
-    }
-    for (auto& k : compute_kernels) {
-        spec.kernels.push_back(std::move(k));
-    }
-    for (auto* group : {&reader_run, &writer_run, &compute_run}) {
-        for (auto& run : *group) {
-            run_args.kernel_run_args.push_back(std::move(run));
-        }
-    }
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "group_norm",
+        .kernels = {reader.unique_id, writer.unique_id, compute.unique_id},
+        .target_nodes = merged(work_cores),
+    });
+    const std::vector<KernelSpecName> writer_names = {writer.unique_id};
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.kernels.push_back(std::move(compute));
+    run_args.kernel_run_args.push_back(std::move(reader_run));
+    run_args.kernel_run_args.push_back(std::move(writer_run));
+    run_args.kernel_run_args.push_back(std::move(compute_run));
 
     // Stats multicast: groups of cpi consecutive cores, sender = slot 0 (the unit root).
     const ttnn::kernel_lib::host::Mcast mcast(
@@ -932,33 +789,12 @@ ProgramRunArgs GroupNormProgramFactory::override_runtime_arguments(
     const GroupNormInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every argument but the tensors and compute's eps_bits (eps is left out of the key). The key solved
-    // this call's plan a moment ago, so this lookup hits the front of the plan memo. The work list, a per-core walk,
-    // is not rebuilt here.
+    // The key pins every argument but the tensors and compute's eps_bits (eps is left out of the key).
     ProgramRunArgs run_args;
-    const planner::Plan& plan = planner::solve_plan(plan_inputs(attrs, t));
-    const bool has_member = has_member_cores(plan);
-    const uint32_t eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps));
-    if (plan.sharded) {
-        add_tensor_args(run_args, t, output);
-        for (uint32_t role = 0; role < (has_member ? 2u : 1u); ++role) {
-            KernelRunArgs compute{.kernel = KernelSpecName(compute_name(role))};
-            compute.common_runtime_arg_values["eps_bits"] = eps_bits;
-            run_args.kernel_run_args.push_back(std::move(compute));
-        }
-        return run_args;
-    }
-
-    run_args = hit_run_args(plan);
     add_tensor_args(run_args, t, output);
-    for (auto& run : run_args.kernel_run_args) {
-        for (auto& [name, per_node] : run.runtime_arg_values) {
-            TT_FATAL(name == "eps_bits", "group_norm: no cache-hit value for runtime argument {}", name);
-            for (auto& [node, v] : per_node) {
-                v = eps_bits;
-            }
-        }
-    }
+    KernelRunArgs compute{.kernel = KernelSpecName(kCompute)};
+    compute.common_runtime_arg_values["eps_bits"] = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps));
+    run_args.kernel_run_args.push_back(std::move(compute));
     return run_args;
 }
 

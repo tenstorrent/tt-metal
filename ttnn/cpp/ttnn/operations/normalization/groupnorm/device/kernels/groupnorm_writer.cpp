@@ -66,7 +66,6 @@ void kernel_main() {
     constexpr uint32_t HT = get_arg(args::ht);
     constexpr uint32_t GX = get_arg(args::gx);
     constexpr uint32_t OUT_PAGE_BYTES = get_arg(args::out_page_bytes);
-    constexpr bool IS_ROOT = get_arg(args::is_root) != 0;  // one binary per role
     constexpr bool IS_RM = get_arg(args::is_rm) != 0;
     constexpr bool SHARDED = get_arg(args::sharded) != 0;
     constexpr uint32_t NU = get_arg(args::nu);  // images per statistic unit
@@ -99,6 +98,7 @@ void kernel_main() {
     const uint32_t root_x = get_arg(args::root_x);
     const uint32_t root_y = get_arg(args::root_y);
     const uint32_t cpi = get_arg(args::cpi);
+    const bool is_root = get_arg(args::is_root) != 0;  // the unit root: gathers, finalizes and multicasts
     // NU == 1 (every unit holds one image: all even shards, DRAM) folds the per-image loops to their constant trip.
     const uint32_t n_img_rt = get_arg(args::n_img);        // images of this core's unit (<= NU)
     const uint32_t n_seg_rt = get_arg(args::n_seg);        // this core's image segments
@@ -111,7 +111,7 @@ void kernel_main() {
     [[maybe_unused]] const auto staged_rows = get_arg(args::staged_rows);
 
     const auto out_acc = TensorAccessor(tensor::out);
-    Noc noc;
+    Noc noc = gn_args::runtime_noc(get_arg(args::noc));
 
     // CBs are allocated identically on every used core, so the local base is the root's base too.
     DataflowBuffer gathered_dfb(dfb::gathered_partials);
@@ -136,7 +136,7 @@ void kernel_main() {
         // compute unpacks the page once the root's stats multicast lands, which does not wait for these stores.
         (void)ckernel::load_blocking(e + F32_TILE_BYTES / 4 - 1);
     }
-    if constexpr (IS_ROOT) {
+    if (is_root) {
         const uint32_t first_unused = (GATHER_ROWS_PER_CORE * cpi) % 32;
         if (first_unused != 0) {
             // Zero rows first_unused..31 of both tiles of the last pair (the sender sum adds whole 4-row groups).
@@ -171,7 +171,7 @@ void kernel_main() {
 
         // ---------------- gather: local partial row(s) -> root ----------------
         DataflowBuffer local_partials_dfb(dfb::local_partials);
-        if constexpr (IS_ROOT) {
+        if (is_root) {
             gathered_dfb.reserve_back(2 * R * NU);
         }
         {
@@ -205,7 +205,7 @@ void kernel_main() {
         local_partials_dfb.pop_front(2 * n_seg);
 
         // ---------------- combine / broadcast ----------------
-        if constexpr (IS_ROOT) {
+        if (is_root) {
             DataflowBuffer stats_out_dfb(dfb::stats_out);
             {
                 // The slowest unit core's pass 1 + collapse + gather write.
@@ -227,7 +227,7 @@ void kernel_main() {
             group_stats_dfb.push_back(N_STATS);
             stats_out_dfb.pop_front(2 * n_img);
         } else {
-            // Member cores exist only when cpi > 1; their binary carries the receiver pipe only.
+            // Member cores exist only when cpi > 1.
             group_stats_dfb.reserve_back(N_STATS);
             if constexpr (McastT::receiver_available) {
                 // The combine round trip seen from a member: gather -> root finalize -> mcast.
