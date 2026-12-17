@@ -29,7 +29,6 @@ import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,21 +45,19 @@ from diag.aer import AerWindow, check_aer, read_aer  # noqa: E402
 from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power, sel_power_lines  # noqa: E402
 from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
-    EVENTS,
     PSU_AC_LOST,
     SEL_THERMAL,
-    Bmc as CaptureBmc,
-    add_args,
     capture_events,
     check_psu_ac,
     check_sel_thermal,
     hsc_record,
-    run_event,
     sel_lines,
+    stage_captures,
 )
-from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
+from diag.common import default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
+from diag.hooks import call_hook  # noqa: E402
 from diag.device_tests import DIDT_RUNNERS, run_tests  # noqa: E402
-from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
+from diag.end_open import END_FABRIC, end_delay, run_end_open  # noqa: E402
 from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
 from diag.firmware import firmware_check  # noqa: E402
@@ -69,7 +66,7 @@ from diag.hsc import judge_hsc, read_hsc_status  # noqa: E402
 from diag.links import PAIR_S, SWEEP_S, SweepSkipped, name_chips, run_links  # noqa: E402
 from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
-from diag import common, resets  # noqa: E402
+from diag import hooks, resets  # noqa: E402
 from diag.resets import (  # noqa: E402
     RESET_FLAGS,
     fold_post_reset_snapshots,
@@ -91,32 +88,9 @@ from diag.snapshot_checks import pcie_enum_check, validate_snapshot  # noqa: E40
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
-from tiers import (  # noqa: E402
-    DEPRECATED_TIER_ALIASES,
-    SMOKE_S,
-    TIERS,
-    busbar_plan,
-    select_stages,
-    smoke_cut,
-    stage_config,
-)
-
-
-def _with_trays(args) -> str:
-    """The stage config text with --trays added to the argv of each of the caller's "part" steps (a part program that
-    loads chosen trays takes --trays). It needs busbar_steps or busbar_extra with a part step; the in-tree loads use
-    every tray."""
-    cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
-    if args.trays is not None:
-        if not all(t in ("1", "2", "3", "4") for t in args.trays.split(",")):
-            raise ValueError(f"--trays: tray numbers 1-4, comma-separated (got {args.trays!r})")
-        steps = [*(cfg.get("busbar_steps") or ()), *(cfg.get("busbar_extra") or ())]
-        parts = [s for s in steps if isinstance(s, dict) and s.get("load") == "part"]
-        if not parts:
-            raise ValueError("--trays: need a stage config whose busbar_steps or busbar_extra has a part step")
-        for s in parts:
-            s["argv"] = [*(s.get("argv") or ()), "--trays", args.trays]
-    return json.dumps(cfg)
+from diag.busbar_plan import SMOKE_S, busbar_plan  # noqa: E402
+from diag.stage_config import stage_config, with_trays  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_stages, smoke_cut  # noqa: E402
 
 
 def _positive_int(value: str) -> int:
@@ -267,7 +241,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "--hook",
         metavar="SCRIPT",
         help="Called as SCRIPT <event> <step> <status> <outdir>, synchronously, at each event of "
-        "diag.common.HOOK_EVENTS: stage-start and stage-end around each stage, before, load and after for "
+        "diag.hooks.HOOK_EVENTS: stage-start and stage-end around each stage, before, load and after for "
         "the bus-bar steps (before rc 1 skips a step; no hook: a hook load, hook:<name>, is a "
         "SKIP), after at a reset that leaves chips missing.",
     )
@@ -386,49 +360,6 @@ def _print_eth_summary(report: dict, output: Path, logs_dir: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def end_delay(cfg: dict, dry_run: bool) -> None:
-    """The end stage's wait after its tt-smi -glx_reset (--stage-config end_delay_s), before the tray power read."""
-    if cfg.get("end_delay_s"):
-        log(f"end: waiting {cfg['end_delay_s']} s after the reset (end_delay_s)" + (" (dry)" if dry_run else ""))
-        time.sleep(0 if dry_run else cfg["end_delay_s"])
-
-
-def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[str, str, str], None]:
-    """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines. One
-    route (and one ``sudo -n -l`` answer) serves the run; the event 'run-start' writes the run-start record, with
-    CLEAR_FAULTS once per HSC when cfg ``start_clear_faults``. Every event is captured here, once per call_hook. Each
-    line also goes to <output_dir>/captures/findings.live as ``event<TAB>step<TAB>line``, when it is found."""
-    ap = argparse.ArgumentParser()
-    add_args(ap)
-    args = ap.parse_args(
-        [
-            *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
-            *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
-            *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
-            *(["--no-hang-guard"] if cfg.get("hang_guard") is False else []),
-            *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
-        ]
-    )
-    for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings
-        (output_dir / "captures" / stale).unlink(missing_ok=True)
-
-    bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
-
-    def capture(event: str, step: str, status: str) -> None:
-        if event in (*EVENTS, "load", "run-start"):
-            try:
-                new = run_event(event, step, status, output_dir, args, bmc)
-            except Exception as e:  # a capture never ends the run it watches
-                new = [f"capture {event} {step} failed: {e!r}"]
-            lines.extend(new)
-            live = output_dir / "captures" / "findings.live"  # written as found: a killed run keeps them
-            if new:
-                with suppress(OSError), live.open("a", encoding="utf-8") as f:
-                    f.writelines(f"{event}\t{step}\t{ln}\n" for ln in new)
-
-    return capture
-
-
 def _clears_capture(fn):
     """The run's captures end with it, even when it raises: a later run_diag in the process starts with none."""
 
@@ -437,7 +368,7 @@ def _clears_capture(fn):
         try:
             return fn(*a, **kw)
         finally:
-            common.CAPTURE = None
+            hooks.CAPTURE = None
 
     return run
 
@@ -519,7 +450,7 @@ def run_diag(
     # only (the run-start record clears the HSC fault bits once, and only with cfg start_clear_faults); their findings are
     # evidence in the captures phase.
     capture_lines: list[str] = []
-    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg, capture_lines)
+    hooks.CAPTURE = None if dry_run else stage_captures(output_dir, cfg, capture_lines)
 
     # The BMC reads before the first stage overlap the snapshot and each other where they can: the SEL (PSU AC loss
     # counts only records added after it) and the FRU read freely; the trays' power (before anything loads or resets
@@ -529,7 +460,7 @@ def run_diag(
     fru_phase = Phase(name="snapshot")
 
     def _locked_reads() -> dict:
-        common.capture("run-start", "-", "-")  # first: the power read below is the baseline after any clear
+        hooks.capture("run-start", "-", "-")  # first: the power read below is the baseline after any clear
         return read_power(bmc, bricks=False)
 
     pool = ThreadPoolExecutor(3)
@@ -888,7 +819,7 @@ def run_diag(
     def _power() -> None:
         power_causes.update(
             check_tray_power(
-                power_phase, bmc, power_read.result(), keep, hsc_record(output_dir) if common.CAPTURE else []
+                power_phase, bmc, power_read.result(), keep, hsc_record(output_dir) if hooks.CAPTURE else []
             )
         )
 
@@ -1098,7 +1029,11 @@ def main() -> int:
     args = ap.parse_args()
     chosen = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
     try:
-        cfg = stage_config(_with_trays(args)) if args.stage_config or args.trays is not None else None
+        cfg = (
+            stage_config(with_trays(args.stage_config, args.trays))
+            if args.stage_config or args.trays is not None
+            else None
+        )
     except (OSError, ValueError) as e:
         ap.error(str(e))
     if args.stage_order is not None:

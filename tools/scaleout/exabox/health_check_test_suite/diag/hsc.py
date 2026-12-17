@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from .common import raw_argv
+from .sudo import raw_argv
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 
 # Tray number -> I2C bus of its HSCs, and the two HSC addresses on each.

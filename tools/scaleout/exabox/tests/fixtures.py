@@ -12,19 +12,33 @@ need a writable tree per test rather than a shared one.
 
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 
 def fresh_sudo_cache(case: unittest.TestCase) -> None:
-    """Empty diag.common's per-process sudo listing caches for *case*, and again when it ends: a fake subprocess.run
+    """Empty diag.sudo's per-process sudo listing caches for *case*, and again when it ends: a fake subprocess.run
     that answers `sudo -n -l` must not leak its list into, or be skipped by, another test."""
-    from diag import common
+    from diag import sudo
 
-    for cached in (common.sudo_rules, common.raw_argv):
+    for cached in (sudo.sudo_rules, sudo.raw_argv):
         cached.cache_clear()
         case.addCleanup(cached.cache_clear)
+
+
+def run_weekly(snapshot_text=None, **kw):
+    """A dry-run weekly run_diag; the input snapshot is missing unless snapshot_text is given."""
+    from diag_runner import run_diag
+
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        d = Path(tmp)
+        if snapshot_text is not None:
+            (d / "snap.json").write_text(snapshot_text)
+        kw.setdefault("dry_run", True)
+        return run_diag("weekly", input_snapshot=d / "snap.json", output=d / "r.json", snapshot_out=d / "s.json", **kw)
 
 
 # Opaque caller-supplied path recorded as artifact_uri; never read from disk.

@@ -24,6 +24,7 @@ Where the steps a tier can name are defined:
     retest_reset              tt-smi flags: "-glx_reset"
     tests, retest             TESTS (gtest), BENCHES (mem_bench), PYTESTS (pytest) and DIDT_RUNNERS
                               (tests/didt/didt_runner.py) in diag/device_tests.py
+    load_mode                 BUSBAR_STEPS in diag/busbar_plan.py
     triage                    TRIAGE_TOOLS in diag/triage.py
 
 A name that isn't defined there fails at import, so a typo stops
@@ -38,14 +39,10 @@ TIERS.
 """
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from dataclasses import dataclass, replace
-from typing import NamedTuple
 
-from diag.busbar import GALAXY_DIR, LOADS, hook_load, part_ok
+from diag.busbar_plan import BUSBAR_STEPS
 from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
-from diag.links import CABLE_PORTS, FAMILY_PORTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -117,7 +114,8 @@ class Tier:
     # the last one; left out of the report when there is no window to judge (a dry run).
     aer_diff: bool = False
 
-    # The bus-bar stage (diag/busbar.py), BUSBAR_STEPS[load_mode], after the tests; "" runs none.
+    # The bus-bar stage (diag/busbar.py): the steps BUSBAR_STEPS[load_mode] (diag/busbar_plan.py), after the tests;
+    # "" runs none.
     load_mode: str = ""
 
     # The links stage (diag/links.py): the 2-chip all-gather of each linked pair, and the sweep after a link fault.
@@ -128,118 +126,6 @@ class Tier:
     # postcodes. Read-only, and last, so it records the state every earlier step
     # left, whether or not they passed.
     erisc_debug: bool = False
-
-
-class Step(NamedTuple):
-    """One bus-bar step: a clock-checked quiet, then one load for load_s."""
-
-    name: str
-    quiet_s: int
-    load: str  # a key of busbar.LOADS ("part": the argv program), or "hook:<name>" (run by --hook)
-    load_s: int  # 0: the load's own length (pcie_bw)
-    env: dict | None = None  # merged over the load's own env (e.g. a lower MAX_UTIL_FPU_UTILIZATION_PCT)
-    argv: tuple = ()  # load "part": a galaxy/ program and its args; {out} is the step's own output directory
-
-
-# The bus-bar load. Weekly and full run all of it: two DIDT bursts, max-util chunks of growing length (their output
-# hashes voted across chips), a DIDT step, the CCL mix, the PCIe bandwidth reads, then the galaxy/ programs (parts):
-# qb (two quiet-then-burst cycles), mix (chunks of CCL, matmul, SFPU, DRAM and PCIe load, a math check on every chip
-# in every chunk), step (a quiet then 8-step load bursts, a math check every 500 iterations) and heavy (DIDT ops,
-# then extra ops). Daily runs the parts alone, with mix's chunks at 1, 2 and 3 min: that set holds every step that
-# has caught a known fault (tests/test_diag_tiers.py's catch table). Each step starts from a quiet with every chip's
-# AICLK at or under 800 MHz, the HSCs are read every 2 s through the stage, and the chips are recounted after each
-# step. A caller's own loads come through its stage config: busbar_steps in place of these, busbar_extra after them.
-SMOKE_S = 2
-# A part runs through galaxy/part.py (its readbacks and FAIL lines), by its full path: a caller's galaxy_dir holds
-# only the caller's own part programs.
-PART_WRAPPER = (str(GALAXY_DIR / "part.py"), "--out", "{out}", "--")
-DIDT_OPS = "16k_hifi2,16k_bf8_lofi"
-DIDT_X_OPS = "16k_hifi4,16k_bfp4_lofi,16k_bf8_hifi2,16k_bfp4_hifi3,8k_fp32_hifi4,8k_int32_eltwise"
-_BURST = (
-    "--heavy",
-    "lofi_all",
-    "--burst-gap-ms",
-    "50",
-    "--burst-steps",
-    "8",
-    "--sfpu-par",
-    "1",
-    "--sfpu-act",
-    "gelu:1",
-)
-
-
-def _max_util_chunks(*mins: int) -> tuple[Step, ...]:
-    return tuple(Step(f"chunk{m}m", 10, "max_util", 60 * m) for m in mins)
-
-
-def _loads(mode: str) -> tuple[Step, ...]:
-    """The metal loads of *mode* (weekly, full or smoke): bursts, max-util chunks, the DIDT step, ccl and pcie_bw."""
-    bursts = (Step("burst1", 60, "didt", 30), Step("burst2", 60, "didt", 30))
-    tail = (Step("step", 10, "didt", 90), Step("ccl", 10, "allgather", 120), Step("pcie_bw", 10, "pcie_bw", 0))
-    if mode == "smoke":
-        return tuple(Step(s.name, 1, s.load, 5 if s.load_s else 0) for s in (*bursts, *_max_util_chunks(1), *tail))
-    if mode == "full":
-        long = (Step("chunk25m", 60, "max_util", 1500), Step("chunk1m_after", 60, "max_util", 60))
-        return (*bursts, *_max_util_chunks(1, 2, 3), *long, *tail)
-    return (*bursts, *_max_util_chunks(1, 2, 3, 4), *tail)
-
-
-def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
-    """The galaxy/ program steps of *mode*: qb, mix (its chunks *chunks_s* long), step and heavy. Smoke runs each
-    for SMOKE_S; full runs heavy and its extra ops 750 s each."""
-    s = (
-        lambda plain, full=None: min(SMOKE_S, plain) if mode == "smoke" else full if mode == "full" and full else plain
-    )  # noqa: E731
-    qq, qb, gap, sq, sb, hv = s(60), s(30), s(10), s(10), s(90), s(90, 750)
-    xs, q = min(s(10, 750), hv), 1 if mode == "smoke" else 10
-    chunks = tuple(s(c) for c in chunks_s)
-    rows = ("--gap-s", str(gap), "--rows", "{out}/rows.jsonl", "--beat", "{out}/beat")
-
-    def load(parts: str) -> tuple[str, ...]:
-        n = ("--heavy-n", "16", "--heavy-pcie-mb", "16", "--pcie-every", "1")
-        return ("--parts", parts, "--cqs", "2", *n, *_BURST, *(("--calib-reps", "1") if mode == "smoke" else ()))
-
-    def ub0(idle: int, burst: int, *extra: str) -> tuple[str, ...]:
-        quiet = ("--idle-s", str(idle), "--burst-s", str(burst))
-        return (
-            "ub0_repro.py",
-            *_BURST,
-            *extra,
-            *quiet,
-            "--result",
-            "{out}/result.json",
-            "--telem",
-            "{out}/telem.csv",
-        )
-
-    mins = ",".join(f"{c / 60:g}" for c in chunks)
-    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), "--heavy-check-each", "1")
-    mix += ("--heavy-cols-rotate", "512,511", *rows)
-    heavy = ("chunk_load.py", "--chunk-min", f"{hv / 60:g}", *load("heavy"), "--heavy", DIDT_OPS, "--sfpu-par", "0")
-    heavy += ("--heavy-check-each", "1", "--sfpu-vote", "1", "--heavy-x", DIDT_X_OPS, "--heavy-x-s", str(xs), *rows)
-    steps = (
-        Step("part_qb", q, "part", 2 * (qq + qb), argv=ub0(qq, qb, "--numeric-every", "-1", "--cycles", "2")),
-        Step("part_mix", q, "part", sum(chunks) + gap * len(chunks), argv=mix),
-        Step("part_step", q, "part", sq + sb, argv=ub0(sq, sb, "--numeric-every", "500")),
-        Step("part_heavy", q, "part", hv + xs + gap, argv=heavy),
-    )
-    return tuple(st._replace(argv=(*PART_WRAPPER, *st.argv)) for st in steps)
-
-
-BUSBAR_STEPS: dict[str, tuple[Step, ...]] = {
-    "smoke": (*_loads("smoke"), *_parts("smoke", (60,))),
-    "daily": _parts("daily", (60, 120, 180)),
-    "weekly": (*_loads("weekly"), *_parts("weekly", (60, 120, 180, 240))),
-    "full": (*_loads("full"), *_parts("full", (60, 120, 180, 1500))),
-}
-
-
-def busbar_plan(load_mode: str, cfg: dict, smoke: bool) -> tuple[Step, ...]:
-    """The bus-bar steps a run takes: the stage config's busbar_steps, else BUSBAR_STEPS of its load_mode, else of the
-    tier's (of "smoke" in a smoke run), then the stage config's busbar_extra."""
-    mode = "smoke" if smoke else cfg.get("load_mode", load_mode)
-    return (*(cfg.get("busbar_steps") or BUSBAR_STEPS[mode]), *cfg.get("busbar_extra", ()))
 
 
 _WEEKLY = Tier(
@@ -419,118 +305,6 @@ def smoke_cut(tier: Tier) -> Tier:
     tt-smi call, so the tier's three glx_resets and the retest reset repeat one code path), and no retest. The tests,
     the bus-bar stage, the links stage and the post-test reset stay."""
     return replace(tier, resets=tier.resets[:1], retest=())
-
-
-STAGE_CONFIG_KEYS = (
-    "busbar_steps",
-    "busbar_extra",
-    "load_mode",
-    "pair_s",
-    "sweep_s",
-    "cable_layouts",
-    "end_delay_s",
-    "end_dbi_wall_s",
-    "end_noc_wall_s",
-    "known_dropped_tray",
-    "i2c_lock",
-    "start_clear_faults",
-    "hang_guard",
-    "cpld_dump",
-    "ipmitool",
-    "galaxy_dir",
-    "smoke",
-)
-
-
-def _cable_layouts_ok(v) -> bool:
-    """cable_layouts: a list of {"name": str, "cables": {port: [[tray, tray], ...]}, optional "ring": [port, ...], optional
-    "confirmed": bool, optional "family": {port: [[tray, tray], ...]} of ports 1-6}."""
-    pair = lambda p: isinstance(p, list) and len(p) == 2 and all(t in (1, 2, 3, 4) for t in p)  # noqa: E731
-    cabled = lambda c, ports: isinstance(c, dict) and all(  # noqa: E731
-        isinstance(p, str) and p.isdigit() and int(p) in ports and isinstance(ps, list) and all(map(pair, ps))
-        for p, ps in c.items()
-    )
-    return isinstance(v, list) and all(
-        isinstance(x, dict)
-        and isinstance(x.get("name"), str)
-        and cabled(x.get("cables"), CABLE_PORTS)
-        and cabled(x.get("family", {}), FAMILY_PORTS)
-        and isinstance(x.get("ring", []), list)
-        and all(r in CABLE_PORTS for r in x.get("ring", []))
-        and isinstance(x.get("confirmed", True), bool)
-        for x in v
-    )
-
-
-def _busbar_steps(cfg: dict, key: str, gdir, num) -> list[str]:
-    """Stage config *key* (busbar_steps or busbar_extra) as Steps in place; what is wrong with them."""
-    if not cfg[key] or not isinstance(cfg[key], list):
-        raise ValueError(f"--stage-config {key}: not a non-empty list of steps")
-    try:
-        cfg[key] = tuple(Step(**{**d, "argv": tuple(d.get("argv", ()))}) for d in cfg[key])
-    except (TypeError, AttributeError) as e:
-        raise ValueError(f"--stage-config {key}: {e}") from None
-    bad = []
-    for st in cfg[key]:
-        if not (isinstance(st.name, str) and isinstance(st.load, str) and (st.load in LOADS or hook_load(st.load))):
-            bad.append(f"{key} name/load {st[:3]!r}")
-        if (st.load == "part") != bool(st.argv) or not part_ok(st.argv, gdir):
-            bad.append(f"{key} {st.name} argv (a galaxy_dir program and its args, for the part load only)")
-        if not (num(st.quiet_s) and num(st.load_s)):
-            bad.append(f"{key} {st.name} times (numbers >= 0)")
-        env = st.env or {}
-        if not (isinstance(env, dict) and all(isinstance(x, str) for kv in env.items() for x in kv)):
-            bad.append(f"{key} {st.name} env (str to str)")
-    return bad
-
-
-def stage_config(text: str) -> dict:
-    """--stage-config's JSON object: a caller's knobs as data, each key optional (HEALTH_CHECK.md, "Stage config").
-    busbar_steps (a list of Step fields) replaces the tier's bus-bar steps; a step of load "part" runs its argv, a
-    program in galaxy_dir and its args; galaxy_dir (a directory) holds the caller's part programs in place of galaxy/.
-    busbar_extra (the same fields) adds steps after the tier's own, or after busbar_steps.
-    load_mode (a key of BUSBAR_STEPS) runs the bus-bar steps of that length in place of the tier's own.
-    smoke (true or false) is the smoke knob: run_diag then takes the tier through
-    smoke_cut(), caps each bus-bar quiet at SMOKE_S, and runs the links stage's tests for their first round only.
-    A key or value it does not know is a ValueError, so a typo stops the run before any stage."""
-    cfg = json.loads(text)
-    if not isinstance(cfg, dict):
-        raise ValueError("--stage-config: not a JSON object")
-    bad = [k for k in cfg if k not in STAGE_CONFIG_KEYS]
-    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0  # noqa: E731
-    gdir = cfg.get("galaxy_dir")
-    if gdir is not None:
-        if isinstance(gdir, str) and Path(gdir).is_dir():  # absolute: the parts run from here
-            gdir = cfg["galaxy_dir"] = str(Path(gdir).resolve())
-        else:
-            bad.append("galaxy_dir (a directory of the part programs)")
-            gdir = None
-    lm = cfg.get("load_mode", "smoke")
-    bad += [] if isinstance(lm, str) and lm in BUSBAR_STEPS else [f"load_mode (one of {', '.join(BUSBAR_STEPS)})"]
-    for key in ("busbar_steps", "busbar_extra"):
-        if key in cfg:
-            bad += _busbar_steps(cfg, key, gdir, num)
-    for mode in BUSBAR_STEPS if not bad else ():  # full has names weekly lacks
-        names = [str(st.name) for st in busbar_plan(mode, cfg, mode == "smoke")]
-        if len(set(names)) < len(names):
-            bad.append(f"busbar_steps/busbar_extra names repeat in {mode}: {names}")
-            break
-    bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
-    for k in ("pair_s", "sweep_s"):
-        bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
-    bad += [] if _cable_layouts_ok(cfg.get("cable_layouts", [])) else ["cable_layouts (HEALTH_CHECK.md)"]
-    bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
-    for k in ("end_dbi_wall_s", "end_noc_wall_s"):
-        bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
-    bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
-    bad += [] if isinstance(cfg.get("start_clear_faults", False), bool) else ["start_clear_faults (true or false)"]
-    bad += [] if isinstance(cfg.get("hang_guard", True), bool) else ["hang_guard (true or false)"]
-    bad += [] if isinstance(cfg.get("cpld_dump", ""), str) else ["cpld_dump (a path)"]
-    bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]
-    bad += [] if isinstance(cfg.get("smoke", False), bool) else ["smoke (true or false)"]
-    if bad:
-        raise ValueError(f"--stage-config: {'; '.join(map(str, bad))}")
-    return cfg
 
 
 _validate()
