@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 #include <utility>
 #include <vector>
@@ -23,7 +24,97 @@ namespace tt::tt_metal {
 class DeviceCommandTest : public ::testing::Test {
 protected:
     MetalContext& ctx_ = MetalContext::instance();
+    static constexpr DeviceAddr high_address = 0x3'0000'0040;
 };
+
+TEST_F(DeviceCommandTest, CPU_CommandAddressLimits) {
+    EXPECT_EQ(encode_addr_16B(0), 0u);
+    EXPECT_EQ(encode_addr_16B(high_address), 0x3000'0004u);
+    EXPECT_EQ(encode_addr_16B(0xF'FFFF'FFE0), 0xFFFF'FFFEu);
+    EXPECT_EQ(decode_addr_16B(0xFFFF'FFFEu), 0xF'FFFF'FFE0);
+    EXPECT_THROW(encode_addr_16B(high_address | 8), std::runtime_error);
+    EXPECT_THROW(encode_addr_16B(0xF'FFFF'FFF0), std::runtime_error);
+}
+
+TEST_F(DeviceCommandTest, CPU_PrefetchAddressesAbove4GB) {
+    {
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_prefetch_relay_paged();
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        command.add_prefetch_relay_paged(true, 0, high_address, 64, 1, 0);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        EXPECT_EQ(decode_addr_16B(prefetch->relay_paged.base_addr_16B), high_address);
+    }
+    {
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_prefetch_relay_paged_packed(1);
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        std::vector<CQPrefetchRelayPagedPackedSubCmd> sub_commands(1);
+        sub_commands[0].base_addr_16B = encode_addr_16B(high_address);
+        command.add_prefetch_relay_paged_packed(0, sub_commands, 1);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        const CQPrefetchRelayPagedPackedSubCmd* packed =
+            reinterpret_cast<const CQPrefetchRelayPagedPackedSubCmd*>(prefetch + 1);
+        EXPECT_EQ(decode_addr_16B(packed->base_addr_16B), high_address);
+    }
+    {
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_prefetch_exec_buf();
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        command.add_prefetch_exec_buf(high_address, 6, 1);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        EXPECT_EQ(decode_addr_16B(prefetch->exec_buf.base_addr_16B), high_address);
+    }
+    {
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_prefetch_paged_to_ringbuffer();
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        CQPrefetchPagedToRingbufferCmd ringbuffer{};
+        ringbuffer.base_addr_16B = encode_addr_16B(high_address);
+        command.add_prefetch_paged_to_ringbuffer(ringbuffer);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        EXPECT_EQ(decode_addr_16B(prefetch->paged_to_ringbuffer.base_addr_16B), high_address);
+    }
+}
+
+TEST_F(DeviceCommandTest, CPU_PagedWriteAddressesAbove4GB) {
+    {
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_dispatch_write_paged<false>(64, 1);
+        calculator.add_alignment();
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        command.add_dispatch_write_paged<false>(false, 1, 0, high_address, 64, 1);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        const CQDispatchCmd* dispatch = reinterpret_cast<const CQDispatchCmd*>(prefetch + 1);
+        EXPECT_EQ(decode_addr_16B(dispatch->write_paged.base_addr_16B), high_address);
+    }
+    {
+        uint32_t data[4] = {};
+        DeviceCommandCalculator calculator(ctx_);
+        calculator.add_dispatch_write_paged_with_custom_inline_size(64, 1, sizeof(data));
+        HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+        command.add_dispatch_write_paged_with_custom_inline_size(true, 1, 0, high_address, 64, 1, sizeof(data), data);
+        const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+        const CQDispatchCmd* dispatch = reinterpret_cast<const CQDispatchCmd*>(prefetch + 1);
+        EXPECT_EQ(decode_addr_16B(dispatch->write_paged.base_addr_16B), high_address);
+    }
+}
+
+TEST_F(DeviceCommandTest, CPU_LargeUnicastAddressAndDiscard) {
+    DeviceCommandCalculator calculator(ctx_);
+    calculator.add_dispatch_write_packed_large_unicast(2);
+    HostMemDeviceCommand command(ctx_, calculator.write_offset_bytes());
+    std::vector<CQDispatchWritePackedLargeUnicastSubCmd> sub_commands(2);
+    sub_commands[0].addr_16B = encode_addr_16B(high_address);
+    sub_commands[1].addr_16B = CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD;
+    command.add_dispatch_write_packed_large_unicast(0, 16, 2, sub_commands);
+    const CQPrefetchCmd* prefetch = static_cast<const CQPrefetchCmd*>(command.data());
+    const CQDispatchCmd* dispatch = reinterpret_cast<const CQDispatchCmd*>(prefetch + 1);
+    const CQDispatchWritePackedLargeUnicastSubCmd* unicast =
+        reinterpret_cast<const CQDispatchWritePackedLargeUnicastSubCmd*>(dispatch + 1);
+    EXPECT_EQ(decode_addr_16B(unicast[0].addr_16B), high_address);
+    EXPECT_EQ(unicast[1].addr_16B, 0xFFFF'FFFFu);
+}
 
 TEST_F(DeviceCommandTest, CPU_AddDispatchWait) {
     DeviceCommandCalculator calculator(ctx_);

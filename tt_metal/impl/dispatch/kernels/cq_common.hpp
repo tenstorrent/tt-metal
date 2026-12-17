@@ -8,6 +8,7 @@
 #include "internal/risc_attribs.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "internal/dataflow/bank_address.h"
 #include "cq_commands.hpp"
 #include "cq_helpers.hpp"
 #include "telemetry.hpp"
@@ -15,6 +16,10 @@
 #include "internal/debug/sanitize.h"
 #include "api/debug/assert.h"
 #include <array>
+
+constexpr bank_address_t decode_addr_16B(uint32_t field) {
+    return static_cast<bank_address_t>(field) << CQ_ADDR_16B_SHIFT;
+}
 
 // The command queue read interface controls reads from the issue region, host owns the issue region write interface
 // Commands and data to send to device are pushed into the issue region
