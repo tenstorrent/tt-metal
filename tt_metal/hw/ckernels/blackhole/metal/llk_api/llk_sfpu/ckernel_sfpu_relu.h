@@ -290,10 +290,9 @@ inline void relu_clamp_uint(uint threshold) {
 // otherwise; max(0, min(x, t)) is 0 for x < 0 (min keeps x, the max against +0 drops it) and the
 // numeric clamp otherwise. INT_MIN (0x80000000, sign-magnitude -0) ranks below +0 too, which the
 // tt-llk relu_clamp_int edge sweep checks as input and as threshold. Rows are 5
-// (relu_min) / 6 (relu_max) instructions instead of 9 / 10: load, the compiler's copy of the
+// (relu_min) / 6 (relu_max) instructions: load, the compiler's copy of the
 // threshold (SFPSWAP writes both operands), one SFPSWAP per bound, store, TTINCRWC. The threshold
-// stays in a general LReg and the store keeps its ADDR_MOD_7 + TTINCRWC, the same load/store shape
-// as the predicated form.
+// stays in a general LReg and the store keeps its ADDR_MOD_7 + TTINCRWC.
 //
 // A negative relu_min threshold keeps the plain int32 compare: there the negative lanes must be
 // ordered numerically, which the sign-magnitude image does not do.
