@@ -113,6 +113,19 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
   this task ran. After it: `AFTER_PARTS=remote` (clip rows, sheet, flicker on yyz2-c31u02, scoring, judge, seconds)
   when the routes answer; else the clip rows and flicker one at a time through fasth3-cpu, never beside a timed job.
 
+- 03:52 PST (run 8375): j2 DONE: blx04 broker job 380, 03:42:48-03:48:51 PST, exit 0, AICLK 1350, no trace misses,
+  10 at once each on seeds 42-51 (driver queue, one worker, back to back; to ready video / 10; device end / 10):
+  fast 3 + 1 6.860 s (6.788), 4 + 1 7.475 s (7.411), 5 + 1 8.152 s (8.082); load1 43.4 / 36.9 / 33.2 (host not clean,
+  not from this task, but our local reads of j1 ran until 03:44:43 PST inside the fast31x10 block 03:43:49-03:45:34).
+  Timed clip walls in the batch: 6.567 / 7.202 / 7.866 s. Read: `python3 tt-project/t2021/read2021.py
+  /home/smarton/fasth3/data/t2062/out/j2`. j3 (job 381) submitted 03:48:57 PST.
+- 03:52 PST: both Beanfield routes still refuse, so the clip rows and flicker of j1 run on the project host: detach
+  `t2062-reads` of run 8375 (`bash tt-project/t2062/localreads2062.sh j1 e41 e51 e31cs fast31a`; one read at a time
+  through fasth3-cpu, waits while c3.state ends in a job line; log and rc tt-project/state/runs/8375/t2062-reads.{log,rc});
+  outputs read/<arm>/rows-<arm>.jsonl, table-<arm>.md, flk-<arm>.jsonl, judge-<arm>.txt. VBench (device backend on
+  yyz2-c21u08) and the words reader (faster-whisper on yyz2-c31u02) have no route: say so on the rows.
+- Box-hours: the chain books each job itself; job 376 is booked twice (once by the chain, once by hand in run 8367).
+
 ## Next step
 0. Reads on j1 now (the local parts): they run 4 threads at nice 19 on cores 16-23 through fasth3-cpu. First look at
    `tail -n 3 /home/smarton/fasth3/data/t2062/chain.log`: if a job of this task runs on the device, wait for its
