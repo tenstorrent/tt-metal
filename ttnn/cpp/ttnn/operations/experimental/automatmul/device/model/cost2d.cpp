@@ -5769,6 +5769,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 // SPM2: the weight's read-ahead slots: sparse_in1_slots' Q_RD depth, else as many as the CBs leave
                 // (at least the old three; checked per candidate below)
                 const int64_t s1_want = sparse_in1_slots(uint32_t(nb * q), uint32_t(ibw * pcn));
+                // SPM2: the activation multicast (mc): each group's first core reads, the s - 1 others receive along
+                // its row segment (groups of s cores on rows of gx: G <= (gx / s) gy)
+                const int mc_max = (s > 1 && s <= int64_t(grid.first) &&
+                                    G <= (int64_t(grid.first) / s) * int64_t(grid.second)) ? 1 : 0;
+                for (int mc = 0; mc <= mc_max; ++mc) {
                 for (int res = 0; res <= res_max; ++res) {
                 const int64_t s0 = res ? nb : (nb * q > 1 ? 3 : 1);  // (the in0 sender's slots)
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
@@ -5800,9 +5805,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // an L1 weight's request is an L1 page read (C_PG_L1, as plan_batched's NWT R3)
                     const double in1_iss_us = (C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE)) / fk;
                     const double in1_us = std::max(in1_iss_us * fk, nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
-                    const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
-                                                             double(Mt * ibw) * atb / C::LINK_B_CLK)
-                                                  : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
+                    const double in0_rd_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
+                                                                double(Mt * ibw) * atb / C::LINK_B_CLK)
+                                                     : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
+                    // SPM2: with the multicast the sender's block also costs its loop and the row multicast (data
+                    // reservation + flag, then per linked 16 KB packet: MC_COL_A / MC_COL_PKT, measured), overlapped
+                    // with the next block's read (three slots)
+                    const double mc_us = mc ? (C::C_LOOP0 + C::MC_COL_A +
+                                               C::MC_COL_PKT * std::ceil(double(Mt * ibw) * atb / 16384.0)) / fk
+                                            : 0.0;
+                    const double in0_us = std::max(in0_rd_us, mc_us);
                     const double cyc =
                         th == 32 ? internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb)  // CMO
                                  : hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fid_e, w_tb, uint32_t(ibw), false);
@@ -5840,7 +5852,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         // the activation rows read: every item's on each of the s column parts, or (resident) each
                         // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
                         const double in0_reads = res ? double(std::min<int64_t>(G, Av)) * double(rv) : double(Av);
-                        const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * s : 0.0) +
+                        const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * (mc ? 1 : s) : 0.0) +
                                               (io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0) +
                                               (kw.bias ? double(Av) * Nt * double(kw.bias_tb) : 0.0);
                         // the busiest bank's weight pages (see above), then the spread activation / output bytes
@@ -5885,6 +5897,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.bg = uint32_t(G);
                         ch.cfg.sp_res = res != 0;
                         ch.cfg.sp_s1 = uint32_t(s1);
+                        ch.cfg.sp_mc = mc != 0;
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
@@ -5892,6 +5905,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     }
                 }
                 }  // res
+                }  // mc
             }
         }
     }

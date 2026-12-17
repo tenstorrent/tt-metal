@@ -592,6 +592,8 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_in0_sender_amm(c);
         } else if (b == "amm_sp_in1rw.cpp") {
             k_sp_in1rw(c);
+        } else if (b == "amm_sp_in0r.cpp") {  // SPM2: the multicast activation's receivers: only the mask rows (ct 4)
+            sp_rows(c, acc_at(c.k, 4), "sparsity rows (amm_sparse.h read_page)");
         } else if (b == "tt_mm2d_in0_sender.cpp" || b == "in0s_tt_wr.cpp") {
             k_in0_sender_tt(c);
         } else if (b == "in0d_rd.cpp") {
