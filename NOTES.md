@@ -49,24 +49,31 @@
   Open causes: (1) learned upscaler's device output out of range at 26x46 -> 48x84; (2) a full-size rung table held by
   shape key overwritten between a dense clip and the arm's stage 2; (3) stage 1's own output bad at later frames.
 
-## Diagnostic job (stage "diag"): NOT SENT (coordinator update 22:13 PST: no more renders after a confirmed background miss)
-- Kit is committed on fasth3-opt as 7d5750655c55 (drive2049.py stage diag, arms S, D, S2, SB; CPU check passed).
-  It is a follow-up for the coordinator to decide: `chain2049.sh diag S:42 D:42 S2:42 SB:42 SB:44`.
+## Diagnostic job (stage "diag"): SENT 22:18 PST 12-16 (coordinator update 22:17 PST approves it; replaces the stop of 22:13)
+- Bounds of the 22:17 update: one FastH3 job at a time on blx04 behind task 2055 (rows due 00:45 PST), never 1200 s;
+  (a) cause named and the fix is a few lines in my own key's path -> fix + CPU test + ONE same-noise re-pair (same seeds,
+  same written lines, pass line unchanged; run arms as blocks); (b) 10-at-once only on a pass of every written line; a
+  background miss on any seed ends the task, nothing lands; (c) cause not named -> hand off with what it ruled out, no
+  further job; (d) at most 2 more device jobs before a 10-at-once job (the diag job is the 1st); no scoring of broken
+  clips. ROWS note after each job. Budget raised to $70.
+- Launched: `ttp detach t2049-diag --idle-ok ... -- env T2049_DUE=01:30 T2049_MAX_JOBS=1 tt-project/t2049/chain2049.sh diag
+  S:42 D:42 S2:42 SB:42 SB:44` (chain pid 880397; log and rc: tt-project/state/runs/8310/t2049-diag.{log,rc}; state
+  $Q/diag.state; steps $Q/chain-steps.log). Kit 7d5750655c55 + chain cap 78a20c47b0e5 on fasth3-opt. At 22:18 the submit
+  was refused (another owner's job waits on blx04); the chain retries every 30 s for up to 5 h.
+- Read it: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python $Q/tmp/read_diag.py`
+  (one block per clip: bad frames against dense s42, latent stats at decode, stage-1 / upscaled / hand-off stats).
+  After the job: `bin/fasth3-box-hours add blx04 2049 <seconds> "t2049 diag job <id>"` and a ROWS note.
 - Arms: S (first, no dense before it), D, S2 (same env as S: repeat after a dense clip), SB (MINIMAX_H3_LOWRES_UPSCALE
   =bicubic, no device upscaler). Seed 42. drive2049.py `_small()` gains per-latent-frame abs max / std of the stage-1
   rows and of the upscaled rows. Then tmp/corrupt_map.py against out-pair/D/s42.
 - Reading: S clean but S2 broken -> (2); SB clean, S broken -> (1); stage-1 stats bad at late frames -> (3);
   S and S2 frames_sha differ -> nondeterministic memory corruption.
 
-## State at 22:25 PST 12-16 and next step
-- 22:13 update: ltx-rt-mac read background ratio 2.150 / 1.603 / 1.312 / 2.589 (s52/42/43/44); mine 4.195 / 1.574 /
-  1.784 / 3.216: both a miss on every seed against 1.10. Stop: no renders, no scoring, no 10-at-once job. Acked.
-- ROWS note posted 22:10 PST. Left, in order:
-  1. Record edits in the root, tp-commit each: t2050/EXACT-CUTS.md (line 18 row "reference pins on the voice form
-     (row 5)", line 86 "pins-record"), t2046/FLASH-GAP.md (line 103 row 5, lines 115-121 gap line back to 7.0-7.25 s).
-     Facts: task 2052 job 305 on blx04, 21:41-21:48 PST 12-16, seeds 42/43/44/52, saves 0.48 s (15.99 to 15.51 s),
-     background ratio 1.027 / 1.073 / 1.123 / 0.990 against 1.10, miss on seed 44, nothing landed, lever closed;
-     rows /home/smarton/fasth3/private/flash-pins-voice/TABLE.md.
-  2. `ttp note --reply 780c68b11037966f` to ltx-rt-mac (once; check the note log first).
-  3. `tp-commit --check`; result.json in the run dir: done, no_push, outcome rejected, `message`, followups (the diag
-     job; cell flash6-voice-b10 not run); say the box-hours tally of 12-16 counts job 305 twice (392 s and 390 s).
+## State at 22:30 PST 12-16 and next step
+- Record edits of the 22:13 update are committed on fasth3-opt: t2050/EXACT-CUTS.md 7b761b79f976, t2046/FLASH-GAP.md
+  3aa10e652ea6 (pins measured and closed; gap line back to 7.0-7.25 s; small first forward "miss as built, diagnostic
+  approved"). At the final hand-off set their small-first-forward wording to the final verdict (tp-commit).
+- NOT yet sent: `ttp note --reply 780c68b11037966f` to ltx-rt-mac (one note, at the final verdict; under 4,000 chars).
+- Final hand-off also says: the box-hours tally of 12-16 counts job 305 twice (392 s and 390 s), not edited by me;
+  for order 7046 I changed only the due time (01:30 PST, behind task 2055).
+- Next: when the chain ends, read_diag.py, judge by the reading rules above, then (a) or (c) of the bounds.
