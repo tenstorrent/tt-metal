@@ -17,7 +17,10 @@ from ....pipelines.stable_diffusion_35_large.pipeline_stable_diffusion_35_large 
     StableDiffusion3Pipeline,
     StableDiffusion3PipelineConfig,
 )
-from ....utils.test import line_params_req_exact_devices
+from ....utils.test import REQ_EXACT
+
+SD35_2X4 = StableDiffusion3Pipeline.get_device_params((2, 4), **REQ_EXACT)
+SD35_4X8 = StableDiffusion3Pipeline.get_device_params((4, 8), **REQ_EXACT)
 
 
 def get_expected_metrics(mesh_device):
@@ -50,29 +53,24 @@ def get_expected_metrics(mesh_device):
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, cfg, sp, tp, topology, num_links",
+    "mesh_device, device_params, cfg, sp, tp, topology, num_links",
     [
         pytest.param(
             (2, 4),
+            SD35_2X4,
             (2, 1),
             (2, 0),
             (2, 1),
             ttnn.Topology.Linear,
             1,
         ),
-        [(4, 8), (2, 1), (4, 0), (4, 1), ttnn.Topology.Linear, 4],
+        [(4, 8), SD35_4X8, (2, 1), (4, 0), (4, 1), ttnn.Topology.Linear, 4],
     ],
     ids=[
         "2x4cfg1sp0tp1",
         "4x8cfg1sp0tp1",
     ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_sd35_new_pipeline_performance(
     *,
