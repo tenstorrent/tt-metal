@@ -710,10 +710,15 @@ class Magi2PreviewTransformer(Module):
                                text_rows=text_rows, ref_rows=ref_rows)  # fmt: skip
 
     def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts, ref_hw=(), text_rows=(None, None),
-                      ref_rows: int | None = None) -> list[PreviewSequence]:  # fmt: skip
+                      ref_rows: int | None = None, equal_layouts: bool = False) -> list[PreviewSequence]:  # fmt: skip
         """The CFG pair's sequences (one per text length, with its reserved text rows); both hold the reference images
-        (`use_ref_for_uncond`)."""
-        return [self.sequence(video_thw, n_audio, n, ref_hw, r, ref_rows) for n, r in zip(n_texts, text_rows)]
+        (`use_ref_for_uncond`). `equal_layouts`: both reserve the larger of their text rows (the shorter prompt's
+        extra rows are padding), so both have the same rows: one set of per-shape buffers (the ring attention's
+        gathered K / V) instead of two."""
+        rows = [r or text_slots(n) for n, r in zip(n_texts, text_rows)]
+        if equal_layouts:
+            rows = [max(rows)] * len(rows)
+        return [self.sequence(video_thw, n_audio, n, ref_hw, r, ref_rows) for n, r in zip(n_texts, rows)]
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:

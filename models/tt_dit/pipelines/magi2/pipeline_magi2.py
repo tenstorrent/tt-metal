@@ -402,7 +402,9 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             ref_hw, special = (refs.hw, refs.special) if refs else ((), None)
             ref_tokens = refs.tokens() if refs else ()
-            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw)
+            # one layout for both (the uncond reserves the cond's text rows): one set of the ring attention's buffers
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw,
+                                       equal_layouts=True)  # fmt: skip
             pair = PreviewSequencePair(*seqs, release_parts=True)
             text_rows = model.prepare_pair_text(pair, (text, null_text), special)
             self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
