@@ -112,3 +112,6 @@ jobs:
           # Signing needs id-token/attestations permissions on every workflow that
           # reaches this job (pr-gate, merge-gate, ...). Off until those are granted.
           attest-sbom: "false"
+          trivy-allowed-private-keys: |
+            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
+            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx

@@ -138,9 +138,8 @@ jobs:
           trivy-allowed-private-keys: |
             */lib/python3*/test/*
             */site-packages/*/tests/*
-            # CMake (apt and upstream) ships a sample Windows_TemporaryKey.pfx in its Templates dir
-            usr/share/cmake-*/Templates/*
-            usr/local/share/cmake-*/Templates/*
+            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
+            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
       - name: Summary
         run: |
           {
