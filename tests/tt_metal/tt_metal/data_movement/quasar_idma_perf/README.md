@@ -23,7 +23,7 @@ instructions in both modes, in its own 128 B-aligned function (see Caveats).
   counter (`noc_nonposted_writes_acked_cmdbuf_0()`). `MAX_BYTES_IN_PACKET` is 8 KB unless the
   test sets it, as for `noc_async_write`. The command buffer is set up with the overlay
   command-buffer API, not the `noc_async_write` path, which costs about 22 DM cycles per
-  write against 9 here.
+  write against about 7 here.
 - **Pipelined**: every tile is issued, then one wait for completion (throughput).
 - **Serialized**: every transaction is waited for before the next is issued, so one
   transaction is in flight and `cycles / tiles` is the latency of one transaction.
@@ -55,50 +55,52 @@ DM0 and DM1 run the runtime, so 6 DM cores is the most a user kernel gets. Each 
 sweeps). The `_LargeTiles` gtests (8 KB .. 64 KB) share a 1152 KB budget (576 KB for packet
 and serialized) across the threads, so a 64 KB point has between 3 and 18 tiles. With so few
 tiles, ramp-up and drain are a visible part of the time: the same 1-core 64 KB unsplit copy
-measures 90 B/cycle with 18 tiles (913) and 68 B/cycle with 9 tiles (915). The large tiles
+measures 90 B/cycle with 18 tiles (913) and 69 B/cycle with 9 tiles (915). The large tiles
 run as separate gtests so every emulator session stays under the 180 s wall-clock cap.
 
 ## Results (emu-quasar-1x3, aether `release_Quasar_A0_1.0.0_v2026.W42.0`, performant L1 hash)
 
-- **Issue cost.** One core issues an IDMA transaction every 7.5 DM cycles and a NOC write
-  every 9 cycles, with the same five-instruction loop. Six cores together issue IDMA every
-  2.2-2.4 cycles and NOC every 5.3, so about 3x and 1.7x one core, not 6x. For comparison,
-  `noc_async_write` costs about 22 cycles per write.
-- **Pipelined NOC loopback is the faster bulk path.** It reaches 155-166 B/cycle for 2-4 KB
-  tiles and 205-212 B/cycle from 8 KB with one core (six cores: 176 at 2 KB, 193-201 from
-  4 KB), well above the 128 B/cycle limit of the 8 IDMA engines.
-- **Pipelined IDMA reaches 105-114 B/cycle** (82-89 % of 8 engines x 16 B/cycle) for 2-16 KB
-  tiles from one core, 96 at 1 KB, and 107-108 from six cores for 2-8 KB.
-- **IDMA vs NOC.** The IDMA wins only for small tiles, where both are issue-bound and the IDMA
-  issues faster: 1.15-1.2x the NOC up to 512 B with one core, 2.2-2.4x up to 128 B and 1.5x at
-  256 B with six. From 1 KB (six cores: from 512 B) the NOC wins: one core 1.2x at 1 KB,
-  1.5-1.6x at 2-4 KB, about 1.9x for 8-16 KB, 2.3x against unsplit 64 KB tiles (1.8x against
-  the best split).
+- **Issue cost.** With one core, 100 small transactions take 670-690 DM cycles on the IDMA
+  and 700-715 on the NOC, about 7 cycles each with the drain: the same five-instruction loop
+  costs the same in both modes. Six cores together issue 600 IDMA transactions in about
+  760 cycles, 5.4x one core, but 600 NOC writes take about 2490 cycles, 1.7x one core. For
+  comparison, `noc_async_write` costs about 22 cycles per write.
+- **Pipelined NOC loopback is the faster bulk path.** It reaches 144 B/cycle at 1 KB,
+  183-196 for 2-4 KB and 216-221 from 8 KB with one core (six cores: 163 at 1 KB, 197-214
+  for 2-4 KB, 219-221 from 8 KB), well above the 128 B/cycle limit of the 8 IDMA engines.
+- **Pipelined IDMA reaches 108-114 B/cycle** (85-89 % of 8 engines x 16 B/cycle) for 2-16 KB
+  tiles from one core, 104 at 1 KB, and 112-114 from six cores for 512 B-8 KB.
+- **IDMA vs NOC.** With one core the two are within 5 % up to 512 B, where both are
+  issue-bound. With six cores the IDMA wins for small tiles because its issue scales across
+  cores: 3.3x the NOC up to 64 B, 2.9x at 128 B and 1.7x at 256 B. From 512 B with six cores
+  and from 1 KB with one, the NOC wins: one core 1.4x at 1 KB, 1.7-1.8x at 2-4 KB, 1.9x for
+  8-16 KB, 2.5x against unsplit 64 KB tiles (1.9x against the best split).
 - **Large IDMA tiles need packetizing.** An unsplit transaction goes to one engine, so with few
-  tiles in flight bandwidth drops for the largest tiles (1 core: 32 KB = 89-106,
-  64 KB = 68-90 B/cycle; 6 cores: from 16 KB). `MAX_BYTES_IN_PACKET` = 2 KB with the request
-  VC advancing per packet holds 112-115 B/cycle for 8-64 KB tiles (+9 % at 16 KB, +68 % at
-  64 KB). With 6 cores, the best packet size is 1-8 KB (+10 to +29 % at 8-64 KB).
+  tiles in flight bandwidth drops for the largest tiles (1 core: 32 KB = 90-107,
+  64 KB = 69-90 B/cycle; 6 cores: from 16 KB). `MAX_BYTES_IN_PACKET` = 2 KB with the request
+  VC advancing per packet holds 113-116 B/cycle for 8-64 KB tiles (+13 % at 16 KB, +67 % at
+  64 KB). With 6 cores, the best packet size is 1-8 KB (+8 to +32 % at 8-64 KB).
 - **One packet size for every tile (922).** With `MAX_BYTES_IN_PACKET` = 2 KB everywhere, IDMA
-  holds 103-116 B/cycle from 2 KB to 64 KB tiles from one core and 106-107 from six (64 KB:
-  116 vs 90 default, 106 vs 88). Below 2 KB nothing is split and the numbers match the
-  default within 10 %. 2 KB packets cost the NOC 6-13 % from 4 KB tiles up (1 core 187-191 vs
-  205-212 B/cycle): leave the NOC at its 8 KB default.
+  holds 107-116 B/cycle from 2 KB to 64 KB tiles from one core and 113-114 from six (64 KB:
+  113 vs 90 default, 113 vs 92). Below 2 KB nothing is split and the numbers match the
+  default within 2 %. 2 KB packets cost the NOC 6-11 % from 4 KB tiles up (one core: 183 vs
+  196 B/cycle at 4 KB, 195-197 vs 216-221 from 8 KB; six cores: 197-198 vs 214-221): leave
+  the NOC at its 8 KB default.
 - **Small IDMA tiles must not be split.** The packetizer costs about 5 DM cycles per packet per
   issuing core, so a packet of P bytes caps one core at about P/5 B/cycle. Splitting a
-  <= 4 KB tile gains at most 2 % over no split.
-- **One transaction in flight:** IDMA latency is 54 DM cycles for <= 64 B and NOC is 84-85.
-  Unsplit IDMA is faster up to 512 B (86 vs 91 cycles). From 1 KB the NOC is faster, even
-  against IDMA split into packets with the VC per packet: 4 KB = 35 vs 32, 16 KB = 95 vs 67,
-  64 KB = 156 vs 99 B/cycle. Unsplit IDMA is capped at one engine (16 B/cycle). Splitting
-  NOC writes changes little.
+  <= 4 KB tile gains at most 5 % over no split.
+- **One transaction in flight:** IDMA latency is 53-54 DM cycles for <= 64 B and NOC is 83.
+  Unsplit IDMA is faster up to 512 B (85 vs 89 cycles). From 1 KB the NOC is faster (119 vs
+  90 cycles), even against IDMA split into packets with the VC per packet: 4 KB = 37 vs 32,
+  16 KB = 97 vs 67, 64 KB = 168 vs 99 B/cycle. Unsplit IDMA is capped at one engine
+  (16 B/cycle). Splitting NOC writes changes little.
 
 Caveats:
 
 - These are emulator numbers.
 - The emulator runs every clock at the same frequency, so a DM cycle is also a NOC cycle.
   On silicon the NOC runs at 1.35 GHz and the DM cores at 2 GHz, so NOC bandwidth per DM
-  cycle there is up to 0.68x the numbers here (210 -> about 140 B/cycle). These tests do
+  cycle there is up to 0.68x the numbers here (220 -> about 150 B/cycle). These tests do
   not establish the IDMA's clock domain.
 - The runs use the performant L1 hash (`PERF_L1_HASH=1`, the tt-umd-simulators default).
   With the reset-default hash, NOC loopback plateaued at 56-60 B/cycle and the IDMA was
