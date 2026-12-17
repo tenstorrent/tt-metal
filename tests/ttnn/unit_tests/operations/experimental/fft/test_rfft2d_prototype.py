@@ -134,8 +134,8 @@ def scipy2d_to_torch_rfft2(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.
     # Y_rev[:, k1] = conj(Y[:, N1 - k1]), with Y_rev[:, 0] = conj(Y[:, 0]).
     Y_rev = torch.cat([Y[:, 0:1], Y[:, 1:].flip(-1)], dim=-1).conj()
 
-    X_0    = (Y + Y_rev) / 2.0
-    X_nyq  = -1j * (Y - Y_rev) / 2.0
+    X_0 = (Y + Y_rev) / 2.0
+    X_nyq = -1j * (Y - Y_rev) / 2.0
 
     full = torch.zeros(B, N1, half2 + 1, dtype=torch.complex64)
     full[:, :, 0]      = X_0
