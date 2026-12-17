@@ -7,6 +7,9 @@
 The in0 block holds row_tiles rows of tiles interleaved by K: tile (r, k) sits at index k * row_tiles + r, the layout
 the flat routed expert's down projection reads. One matmul_block_k per row r starts at in0_tile_index = r and walks K
 with in0_k_stride = row_tiles. The row MOP (Blackhole) and the default path must read the same in0 tiles.
+
+The plain call also runs ckernel:: qualified, and the block_keys ids run the same K steps as matmul_block calls that name
+their block keys (block_rt, block_ct, block_kt, the input formats), which the init and call templates key their forms by.
 """
 
 import pytest
@@ -88,12 +91,20 @@ void kernel_main() {
     constexpr uint32_t k_steps = get_compile_time_arg_val(2);
     constexpr uint32_t row_mop = get_compile_time_arg_val(3);
     constexpr uint32_t in0_k_stride = get_compile_time_arg_val(4);
-    constexpr uint32_t plain_call = get_compile_time_arg_val(5);  // matmul_block_k without template arguments
+    // matmul_block_k without template arguments (1), the same ckernel:: qualified (2), matmul_block with block keys (3)
+    constexpr uint32_t call = get_compile_time_arg_val(5);
     CircularBuffer in0(0);
     CircularBuffer in1(1);
     CircularBuffer out(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-    if constexpr (plain_call != 0) {
+#define BLOCK_KEYS                                                                                                 \
+    false /*row_mop*/, 0 /*unpack_auto_ttsync*/, k_steps /*kt_per_section*/, DataFormat::Float16_b /*out_format*/, \
+        0 /*in1_order*/, DataFormat::Float16_b /*in0_format*/, DataFormat::Float16_b /*in1_format*/,               \
+        MATMUL_REUSE_DIR_AUTO /*reuse_dir*/, false /*row_end_fold*/, 0 /*stream_z*/, 1 /*block_rt*/,               \
+        columns /*block_ct*/, k_steps /*block_kt*/
+    if constexpr (call == 3) {
+        matmul_block_init<BLOCK_KEYS>(0, 1, false, columns, 1, k_steps);
+    } else if constexpr (call != 0) {
         matmul_block_init(0, 1, false, columns, 1, k_steps);
     } else {
         matmul_block_init<row_mop != 0>(0, 1, false, columns, 1, k_steps);
@@ -103,8 +114,14 @@ void kernel_main() {
     out.reserve_back(row_tiles * columns);
     for (uint32_t r = 0; r < row_tiles; ++r) {
         tile_regs_acquire();
-        if constexpr (plain_call != 0) {
+        if constexpr (call == 1) {
             matmul_block_k(0, 1, r, 0, 0, false, columns, 1, k_steps, k_steps, columns, in0_k_stride);
+        } else if constexpr (call == 2) {
+            ckernel::matmul_block_k(0, 1, r, 0, 0, false, columns, 1, k_steps, k_steps, columns, in0_k_stride);
+        } else if constexpr (call == 3) {
+            for (uint32_t k = 0; k < k_steps; ++k) {
+                matmul_block<BLOCK_KEYS>(0, 1, r + k * in0_k_stride, k * columns, 0, false, columns, 1, k_steps);
+            }
         } else {
             matmul_block_k<row_mop != 0>(0, 1, r, 0, 0, false, columns, 1, k_steps, k_steps, columns, in0_k_stride);
         }
@@ -128,7 +145,7 @@ def _cb(cores, index, pages):
     )
 
 
-def _run(device, row_mop, plain_call, row_tiles, columns, k_steps, in0_k_stride):
+def _run(device, row_mop, call, row_tiles, columns, k_steps, in0_k_stride):
     core = ttnn.CoreCoord(0, 0)
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
     torch.manual_seed(0)
@@ -168,7 +185,7 @@ def _run(device, row_mop, plain_call, row_tiles, columns, k_steps, in0_k_stride)
                 kernel_source=COMPUTE,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
-                compile_time_args=[row_tiles, columns, k_steps, int(row_mop), in0_k_stride, int(plain_call)],
+                compile_time_args=[row_tiles, columns, k_steps, int(row_mop), in0_k_stride, call],
                 runtime_args=[],
                 config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False),
             ),
@@ -188,19 +205,19 @@ def _run(device, row_mop, plain_call, row_tiles, columns, k_steps, in0_k_stride)
 
 
 @pytest.mark.parametrize(
-    "row_mop,plain_call",
-    [(False, False), (True, False), (False, True)],
-    ids=["default", "row_mop", "plain_call"],
+    "row_mop,call",
+    [(False, 0), (True, 0), (False, 1), (False, 2), (False, 3)],
+    ids=["default", "row_mop", "plain_call", "qualified_call", "block_keys"],
 )
 @pytest.mark.parametrize(
     "row_tiles,columns,k_steps",
     [(1, 4, 4), (2, 4, 4), (3, 2, 4), (4, 3, 8)],
     ids=lambda v: str(v),
 )
-def test_matmul_block_k_in0_k_stride(device, row_mop, plain_call, row_tiles, columns, k_steps):
+def test_matmul_block_k_in0_k_stride(device, row_mop, call, row_tiles, columns, k_steps):
     if device.arch() != ttnn.device.Arch.BLACKHOLE:
         pytest.skip("Blackhole only")
     # in0_k_stride equals row_tiles: the interleaved layout; 1 row degenerates to the unit stride
-    expected, result = _run(device, row_mop, plain_call, row_tiles, columns, k_steps, in0_k_stride=row_tiles)
+    expected, result = _run(device, row_mop, call, row_tiles, columns, k_steps, in0_k_stride=row_tiles)
     ok, pcc = comp_pcc(expected, result, 0.999)
     assert ok, pcc
