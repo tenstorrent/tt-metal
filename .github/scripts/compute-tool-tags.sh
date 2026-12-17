@@ -51,8 +51,13 @@ OPENMPI_HASH=$(cat dockerfile/scripts/install-openmpi.sh .github/scripts/install
 # leaving the old image in place under the same one.
 # The stage runs from its FROM line to the next FROM or EOF; an empty match
 # (header renamed or reformatted) is an error, not a hash of the ARG alone.
+# Whole-line comments and blank lines are dropped (as strip_dockerfile_comments
+# in compute-platform-data.sh does for the image hashes), so a later stage's
+# banner or a reworded comment doesn't change the tag, and with it the pin
+# checked below, when the image itself is unchanged.
 DOCKERFILE_FRONTEND_STAGE=$(awk '
     /^FROM / { if (s) exit; if (/ AS dockerfile-frontend$/) s = 1 }
+    /^[[:space:]]*(#|$)/ { next }
     s
 ' dockerfile/Dockerfile.tools)
 if [ -z "$DOCKERFILE_FRONTEND_STAGE" ]; then

@@ -19,6 +19,10 @@ permissions:
   packages: write
 
 env:
+  # docker-bake-publish (bake.sh) treats a target whose output pushes as gated:
+  # it drops this set-line and builds to a local OCI layout instead, keeping
+  # the exporter options (zstd 22, force-compression, oci-mediatypes), and
+  # pushes only after the Trivy gate passes. push=true is what marks it gated.
   BAKE_OUTPUT: type=image,push=true,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
 
 on:

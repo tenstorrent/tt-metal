@@ -184,6 +184,12 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+          # release-models keeps a tt-metal checkout (with submodules) at
+          # /tt-metal, whose Dockerfiles the misconfig scanner would check as
+          # if they were this image's. The misconfig scanner stays on for both
+          # images; release-models gets path-scoped exceptions for that tree
+          # only (see the file), release gets none.
+          trivy-ignorefile: ${{ inputs.image == 'release-models' && '.github/trivy/release-models-source-tree.trivyignore.yaml' || '' }}
           harbor-prefix: ${{ inputs.harbor-prefix }}
       - name: Get image digest
         if: ${{ !inputs.dry-run }}
