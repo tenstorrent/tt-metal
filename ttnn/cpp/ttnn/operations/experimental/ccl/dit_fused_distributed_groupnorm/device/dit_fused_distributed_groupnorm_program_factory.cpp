@@ -87,7 +87,7 @@ void write_size_runtime_args(
     const uint32_t H = static_cast<uint32_t>(shape.volume() / W);
     const uint32_t Ht = H / TILE_HEIGHT;
     const uint32_t Wt = W / TILE_WIDTH;
-    const uint32_t num_virtual_rows = shared.num_virtual_rows;
+    const uint32_t num_virtual_rows = shared.grid.num_virtual_rows;
     TT_FATAL(
         num_virtual_rows <= Ht,
         "dit_fused_distributed_groupnorm: {} tile rows per device are fewer than the program's {} cores per group",
@@ -1174,11 +1174,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         .virtual_cores = virtual_core_coords,
         .sender_virtual_cores = sender_virtual_out,
         .receiver_virtual_cores = receiver_virtual_out,
-        .num_virtual_rows = num_virtual_rows,
         .per_core_Nt = per_core_Nt,
-        .num_virtual_cols = num_virtual_cols,
-        .num_actual_rows = num_actual_rows,
-        .col_replication = col_replication,
+        .grid = grid_choice,
     };
     write_size_runtime_args(program, shared, input_tensor, num_channels_per_group);
     return {std::move(program), std::move(shared)};
@@ -1226,18 +1223,17 @@ void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
         const auto& shared = cached_workload.shared_variables.at(range);
         TT_FATAL(
-            grid.num_virtual_cols == shared.num_virtual_cols && grid.num_virtual_rows == shared.num_virtual_rows &&
-                grid.num_actual_rows == shared.num_actual_rows && grid.col_replication == shared.col_replication,
+            grid == shared.grid,
             "internal: a program cache hit chose the grid {}x{} ({} actual rows, column replication {}), but the "
             "program was built on {}x{} ({}, {})",
             grid.num_virtual_cols,
             grid.num_virtual_rows,
             grid.num_actual_rows,
             grid.col_replication,
-            shared.num_virtual_cols,
-            shared.num_virtual_rows,
-            shared.num_actual_rows,
-            shared.col_replication);
+            shared.grid.num_virtual_cols,
+            shared.grid.num_virtual_rows,
+            shared.grid.num_actual_rows,
+            shared.grid.col_replication);
 
         // Master / sender reader: input, output, and (fabric) stats DRAM address.
         auto& sender_args_by_core = GetRuntimeArgs(program, shared.reader_kernel_ids[0]);
