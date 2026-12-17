@@ -556,6 +556,7 @@ void kernel_main() {
     constexpr bool dense_causal_skip = get_named_compile_time_arg_val("dense_causal_skip") == 1;
     constexpr bool ksplit_enabled = ksplit_count > 1;
     static_assert(!ksplit_enabled || !rotated_q_split_enabled);
+    constexpr bool q_rows_packed = ring_joint::ksplit_packs_q_rows(ksplit_count, sliding_window_size);
     [[maybe_unused]] const uint32_t ksplit_idx = ksplit_enabled ? get_arg_val<uint32_t>(rotated_args_base) : 0;
     constexpr uint32_t rotated_iter_stride = kRotatedReaderIterWords;
 
@@ -812,7 +813,9 @@ void kernel_main() {
     const uint32_t kv_batch_dim = indexed_kv_cache ? kv_cache_batch_idx + 1 : B;
     // The fused all-gather wrote the active slot to gathered slot 0, so address it as batch-1.
     const uint32_t gathered_kv_batch_dim = indexed_kv_cache ? 1 : B;
-    const auto input_q_tile_logical = TensorTileShape(B, NH, q_local_padded_Nt, DHt);
+    // Packed K split: all heads as one sequence.
+    const auto input_q_tile_logical = q_rows_packed ? TensorTileShape(B, 1, NH * q_local_padded_Nt, DHt)
+                                                    : TensorTileShape(B, NH, q_local_padded_Nt, DHt);
     // Packed KV: K/V rows can be wider than the head dims; V is the last vDHt columns of its row.
     constexpr uint32_t k_row_Wt = get_named_compile_time_arg_val("k_row_Wt");
     constexpr uint32_t v_row_Wt = get_named_compile_time_arg_val("v_row_Wt");
@@ -1114,6 +1117,11 @@ void kernel_main() {
             // Default to local Q tensor; override below for joint Q when applicable.
             Slice q_slice(nb, nq, q_row_start_tile, q_row_start_tile + Sq_chunk_t, 0, DHt);
             uint32_t q_end_seq_tile = q_local_padded_Nt;
+            if constexpr (q_rows_packed) {
+                const uint32_t q_row = flat_q_index * Sq_chunk_t;
+                q_slice = Slice(nb, 0, q_row, q_row + Sq_chunk_t, 0, DHt);
+                q_end_seq_tile = NH * q_local_padded_Nt;
+            }
             if constexpr (has_joint_q) {
                 if (is_joint_q) {
                     const uint32_t joint_q_row_start_tile = (q_chunk - num_local_q_chunks) * Sq_chunk_t;

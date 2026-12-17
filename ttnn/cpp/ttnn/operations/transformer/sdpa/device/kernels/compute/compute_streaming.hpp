@@ -823,6 +823,29 @@ inline bool sdpa_lightweight_mask_stamped(
     return kv_pad_rotation_enabled || causal_applies || apply_sliding_window || partial_tile_mask;
 }
 
+// KV-pad stamp would mask no tile of these rows.
+template <uint32_t num_cols, uint32_t chunk_size_t, uint32_t region_Nt, uint32_t kv_local_padded_Nt>
+inline bool kv_pad_chunk_fully_visible(
+    uint32_t first_q_tile, uint32_t sbh, uint32_t q_start_tile, const KVPadRotationContext& kv_pad_rotation) {
+    const uint32_t last_local_k_tile = kv_pad_rotation.k_local_start_tile + num_cols - 1;
+    if (last_local_k_tile >= kv_local_padded_Nt) {
+        return false;
+    }
+    // Local-to-global K map is increasing.
+    const uint32_t last_k_tile =
+        chunked_kv_global_tile_for_local<chunk_size_t, region_Nt>(kv_pad_rotation.ring_id, last_local_k_tile);
+    if (last_k_tile >= kv_pad_rotation.logical_tile_count) {
+        return false;
+    }
+    for (uint32_t row = 0; row < sbh; ++row) {
+        const uint32_t q_tile = q_global_tile_for_mask_row<true>(first_q_tile + row, q_start_tile, kv_pad_rotation);
+        if (q_tile == KV_PAD_ROTATION_INVALID_TILE || q_tile <= last_k_tile) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Can the reduce's first half (run()#1, cols [0, active_Sk/2)) overlap the second-half pack? Only if
 // no masked column lands there: either nothing is stamped (no_mask_this_iter), or — on the plain
 // contiguous causal path — this q_subblock's lowest diagonal column (first_q_tile = q_subblock *
@@ -845,7 +868,9 @@ inline bool sdpa_first_half_unmasked(
     uint32_t mask_q_start_tile,
     uint32_t mask_k_start_tile,
     uint32_t first_q_tile,
-    uint32_t active_Sk) {
+    uint32_t active_Sk,
+    uint32_t sbh,
+    const KVPadRotationContext& q_rows) {
     if (no_mask_this_iter) {
         return true;
     }
@@ -853,8 +878,13 @@ inline bool sdpa_first_half_unmasked(
     if constexpr (is_causal_sdpa && !kv_pad_rotation_enabled && !has_sliding_window && !use_provided_mask) {
         const bool plain_causal_stamp = apply_causal && !apply_sliding_window && mask_straddle_col == 0 &&
                                         active_Sk == Sk_chunk_t && !(apply_mask && lw_partial_tile_idx > 0);
+        // Packed rows from the wrap hold the lowest tiles.
+        const uint32_t lowest_q_tile = first_q_tile < q_rows.q_wrap_row && q_rows.q_wrap_row < first_q_tile + sbh
+                                           ? q_rows.q_wrap_row
+                                           : first_q_tile;
         const int32_t first_diag_col =
-            static_cast<int32_t>(mask_q_start_tile + first_q_tile) - static_cast<int32_t>(mask_k_start_tile);
+            static_cast<int32_t>(q_global_tile_for_mask_row<false>(lowest_q_tile, mask_q_start_tile, q_rows)) -
+            static_cast<int32_t>(mask_k_start_tile);
         return plain_causal_stamp && first_diag_col >= static_cast<int32_t>(active_Sk / 2);
     }
     return false;
@@ -1030,11 +1060,19 @@ static void sdpa_inner_loop_step(
         const bool packed_columns = packed_kv_enabled && packed_mask.packed();
         const bool packed_unmasked =
             packed_kv_enabled && packed_mask.mode == ring_joint::PackedKVMaskMode::PackedUnmasked;
-        const bool should_apply_lightweight_mask = !packed_unmasked && sdpa_lightweight_mask_stamped(
-                                                                           kv_pad_rotation_enabled,
-                                                                           is_causal_sdpa && apply_causal,
-                                                                           apply_sliding_window,
-                                                                           apply_mask && lw_partial_tile_idx > 0);
+        bool kv_pad_visible = false;
+        if constexpr (kv_pad_rotation_enabled && sliding_window_size == 0 && !circular_kv_cache) {
+            kv_pad_visible =
+                !packed_columns &&
+                kv_pad_chunk_fully_visible<KT_stride, kv_pad_chunk_size_t, kv_pad_region_Nt, kv_pad_kv_local_padded_Nt>(
+                    q_subblock * qkt_subblock_h, qkt_subblock_h, mask_q_start_tile, kv_pad_rotation);
+        }
+        const bool should_apply_lightweight_mask = !packed_unmasked && !kv_pad_visible &&
+                                                   sdpa_lightweight_mask_stamped(
+                                                       kv_pad_rotation_enabled,
+                                                       is_causal_sdpa && apply_causal,
+                                                       apply_sliding_window,
+                                                       apply_mask && lw_partial_tile_idx > 0);
         const bool no_mask_this_iter = !use_provided_mask && !(uses_lightweight_mask && should_apply_lightweight_mask);
 
         // run()#1 (the reduce's first half) may overlap the second-half pack only if no masked
@@ -1054,7 +1092,9 @@ static void sdpa_inner_loop_step(
                                                                          mask_q_start_tile,
                                                                          mask_k_start_tile,
                                                                          q_subblock * qkt_subblock_h,
-                                                                         active_Sk);
+                                                                         active_Sk,
+                                                                         qkt_subblock_h,
+                                                                         kv_pad_rotation);
         // Packed K columns are not one contiguous global range: prove the first half run by run.
         const bool overlap_first_half =
             packed_columns
@@ -1276,15 +1316,12 @@ static void sdpa_inner_loop_step(
         // q_subblock 0: drain last row's sub_exp in-place + first QKT@V matmul
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)@V");
-            const uint32_t matmul_inner = actual_sbw;
-
             // sub_exp_block_bcast_cols softmaxes the last Q row in place, one column-subblock at a
             // time. The PACK->UNPACK barrier after it makes those in-place pack writes visible to
             // the V-matmul unpack whenever its first row group overlaps the in-place writes.
 
             if constexpr (!kt_inplace_v) {
-                // Split-drain (common, materialized-V path): interleave each column-subblock's
-                // sub_exp with its partial V matmul; partial products accumulate across kt_sub via L1.
+                // One V matmul over the chunk, as other row groups.
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
                     sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                         cb_qkt_im,
@@ -1295,58 +1332,48 @@ static void sdpa_inner_loop_step(
                         kt_sub * actual_sbw,
                         qkt_subblock_h,
                         actual_sbw);
+                }
+                if constexpr (qktv_first_group_reads_inplace_row) {
+                    // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
+                    // UNPACK half waits just before the matmul instead of stalling the setup
+                    // below, none of which reads cb_qkt_im tile data.
+                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                }
+                CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+
+                {
+                    MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
+                    uint32_t v_index_offset = 0;
+                    sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
+                        out_cb, out_cb);
+                    // cb_qkt_im rows are laid out at KT_stride even when active_Sk is narrower. Keep
+                    // unpack init on the physical stride; inner_dim below still limits how many V rows
+                    // are multiplied.
+                    sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
+                    configure_row_pack_width(out_cb, qktv_subblock_w);
                     if constexpr (qktv_first_group_reads_inplace_row) {
-                        // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
-                        // UNPACK half waits just before the matmul instead of stalling the setup
-                        // below, none of which reads cb_qkt_im tile data.
-                        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                        // UNPACK half of the rendezvous posted above.
+                        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
                     }
-                    if (kt_sub == 0) {
-                        CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
-                        CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                    for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
+                        blocked_matmul_and_pack<false, vDHt, vDHt>(
+                            cb_qkt_im,
+                            cb_v_in,
+                            out_cb,
+                            qktv_in0_index_offset,
+                            v_index_offset,
+                            0,
+                            v_subblock * qktv_subblock_w,
+                            qktv_subblock_w,
+                            qktv_h,
+                            active_Sk,
+                            KT_stride,
+                            /*skip_pack_configure=*/true);
+                        v_index_offset += qktv_subblock_w;
                     }
-                    if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
-                    }
-
-                    {
-                        MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
-                        uint32_t v_index_offset = 0;
-                        sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
-                            out_cb, out_cb);
-                        // cb_qkt_im rows are laid out at KT_stride even when this kt_sub only consumes a
-                        // narrower logical width. Keep unpack init on the physical stride; inner_dim below
-                        // still limits how many V rows are multiplied.
-                        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
-                        configure_row_pack_width(out_cb, qktv_subblock_w);
-                        if constexpr (qktv_first_group_reads_inplace_row) {
-                            // UNPACK half of the rendezvous posted above.
-                            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-                        }
-                        for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
-                            const uint32_t qktv_in1_index = kt_sub * matmul_inner * vDHt + v_index_offset;
-                            blocked_matmul_and_pack<false, vDHt, vDHt>(
-                                cb_qkt_im,
-                                cb_v_in,
-                                out_cb,
-                                qktv_in0_index_offset + kt_sub * matmul_inner,
-                                qktv_in1_index,
-                                0,
-                                v_subblock * qktv_subblock_w,
-                                qktv_subblock_w,
-                                qktv_h,
-                                matmul_inner,
-                                KT_stride,
-                                /*skip_pack_configure=*/true);
-                            v_index_offset += qktv_subblock_w;
-                        }
-                        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
-                    }
-
-                    if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
-                    }
+                    sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                 }
             } else {
                 // In-place latent-V: software-pipelined split drain. The exp of column block kt+1
@@ -2078,6 +2105,8 @@ template <
     uint32_t kv_region_Nt = q_local_padded_Nt,
     // Split-KV: GROUPED_KV_SOURCE_COUNT > 1. Keeps the per-source path free of packed branches.
     bool packed_kv_enabled = false,
+    // Dense K split: Q rows of consecutive heads.
+    bool q_rows_packed = false,
     typename MaskCtx = LightweightMaskContext>
 void sdpa_ring_v2(
     const uint32_t global_q_start,
@@ -2109,8 +2138,7 @@ void sdpa_ring_v2(
     // Rotated Q split only: fixed base range plus this iteration's remainder unit.
     [[maybe_unused]] const RotatedQSlots& rotated_slots = {},
     // K split only: the local K chunks this core attends to (the reader skips the same).
-    const uint32_t k_split_begin = 0,
-    const uint32_t k_split_end = 0xFFFFFFFFu,
+    const ring_joint::KSplitRange k_split = ring_joint::kKSplitAll,
     // Sliding K split only: this core's band of the work plan (ring_joint_ksplit.hpp).
     const uint32_t sliding_split_idx = 0,
     const uint32_t sliding_split_count = 1,
@@ -2249,7 +2277,7 @@ void sdpa_ring_v2(
             }
             return false;
         }
-        if (k_chunk < k_split_begin || k_chunk >= k_split_end) {
+        if (!k_split.contains(k_chunk)) {
             return true;
         }
         if constexpr (chunked_enabled && !has_sliding_window && causal_k_skip) {
@@ -2304,6 +2332,15 @@ void sdpa_ring_v2(
             q_flat = rotated_slots.at(q);
         }
         uint32_t q_chunk = remap_q_index(q_flat, num_q_chunks, use_zigzag_balancing) % num_q_chunks;
+        // Head-local tile of the chunk's first row.
+        uint32_t q_row0_tile = q_chunk * Sq_chunk_t;
+        KVPadRotationContext q_kv_pad_rotation = chunked.kv_pad_rotation;
+        if constexpr (q_rows_packed) {
+            static_assert(chunked_enabled && !has_sliding_window && !is_causal_sdpa && q_local_padded_Nt > 0);
+            q_row0_tile = q_flat * Sq_chunk_t % q_local_padded_Nt;
+            q_kv_pad_rotation.q_wrap_row = q_local_padded_Nt - q_row0_tile;
+            q_kv_pad_rotation.q_head_tiles = q_local_padded_Nt;
+        }
 
         // Causal K-chunk limit and Q start tile for this Q chunk
         uint32_t causal_k_limit = num_kv_chunks;
@@ -2318,7 +2355,7 @@ void sdpa_ring_v2(
             }
         } else if constexpr (chunked_enabled) {
             // Absolute Q tile row. Diag stamp masks K past Q's range; logical_n skip handles K past the cache.
-            q_start_tile = chunked.q_start_idx_t + chunked.ring_index * q_local_padded_Nt + q_chunk * Sq_chunk_t;
+            q_start_tile = chunked.q_start_idx_t + chunked.ring_index * q_local_padded_Nt + q_row0_tile;
         }
 
         if (try_balanced_skip(q_chunk)) {
@@ -2405,11 +2442,10 @@ void sdpa_ring_v2(
         static_assert(ring_joint::kPackedKVInvalidRowTile == KV_PAD_ROTATION_INVALID_TILE);
         ring_joint::PackedKVRowBounds packed_row_bounds{};
         if (packed_sources) {
-            const uint32_t mask_q_start = kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t : q_start_tile;
+            const uint32_t mask_q_start = kv_pad_rotation_enabled ? q_row0_tile : q_start_tile;
             packed_row_bounds =
                 ring_joint::packed_kv_row_bounds(Sq_chunk_t, logical_nt, packed_head_global_end, [&](uint32_t row) {
-                    return q_global_tile_for_mask_row<kv_pad_rotation_enabled>(
-                        row, mask_q_start, chunked.kv_pad_rotation);
+                    return q_global_tile_for_mask_row<kv_pad_rotation_enabled>(row, mask_q_start, q_kv_pad_rotation);
                 });
         }
 
@@ -2636,7 +2672,7 @@ void sdpa_ring_v2(
                     }
                 }
             }
-            KVPadRotationContext step_kv_pad_rotation = chunked.kv_pad_rotation;
+            KVPadRotationContext step_kv_pad_rotation = q_kv_pad_rotation;
             step_kv_pad_rotation.k_local_start_tile = source_k_chunk * Sk_chunk_t;
             step_kv_pad_rotation.ring_id = source_ring_id;
             step_kv_pad_rotation.logical_tile_count = logical_nt;
@@ -2713,7 +2749,7 @@ void sdpa_ring_v2(
                 step_save_out_cb,
                 step_save_max_cb,
                 step_apply_causal,
-                kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t : q_start_tile,
+                kv_pad_rotation_enabled ? q_row0_tile : q_start_tile,
                 step_k_start_tile,
                 lw_mask.neginf_tile_idx,
                 has_sliding_window ? 1 : lw_mask.causal_diag_tile_idx,
