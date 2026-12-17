@@ -23,7 +23,7 @@ while [ "$(date +%s)" -lt 1797479100 ]; do
 done
 [ $w = 0 ] || say "waited $w min for task 2035's job"
 say "send $J-$N on tree $T12"
-BROKER_BOX_QUIET=1 tt-project/harness/templates/broker-box/send.sh run $B 2021 $J-$N 570 "ErosMax 10 s: host and device overlap unset, on, off from the same noise ($J)" -- bash $L/t2021/job/run2021-box.sh 570 $J-$N - $T12
+BROKER_BOX_QUIET=1 tt-project/harness/templates/broker-box/send.sh run $B 2021 $J-$N 570 "ErosMax 10 s: host and device overlap off and on from the same noise ($J)" -- bash $L/t2021/job/run2021-box.sh 570 $J-$N - $T12
 c=$?; r=$(sed -n '1s/^RC \([0-9]*\) .*/\1/p' $H/broker/$J-$N.rec 2> /dev/null); c=${r:-$c}
 mkdir -p $D/out/$J
 rsync -a --max-size=50m --exclude='check/' --exclude='clip-*' --exclude='ykeys-*' --exclude='audio-*' -e "$SSH" $B:$L/t2021/out/$J/ $D/out/$J/ || say "the copy back failed"

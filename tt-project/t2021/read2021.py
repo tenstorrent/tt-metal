@@ -17,6 +17,12 @@ for (cell, side), cs in by.items():
           "denoise", m([c["sections_s"]["denoising"] for c in cs]), "decode", m([c["sections_s"]["vae"] for c in cs]),
           "load1", m([c["load1"] for c in cs]), "misses", [c.get("misses") for c in cs], "stages", cs[0]["stage_steps"],
           "tags", [(p["tag"], len(p.get("steps", []))) for p in cs[0].get("parts", [])])
+for r in rows:
+    if r.get("row") == "batch":  # 10 requests at once (orders 6996 / 7001)
+        print("batch", r["cell"], r["side"], "requests", r["requests"], "to device end", r["dev_s"], "/n", r["dev_per_clip_s"],
+              "to ready video", r["ready_s"], "/n", r["ready_per_clip_s"], "sum of clip walls", r["wall_sum_s"], "load1", r.get("load1"))
+    elif r.get("row") in ("cut", "failed"):
+        print(r["row"], {k: str(v)[-300:] for k, v in r.items() if k in ("why", "left_s", "need_s", "before", "error")})
 for cell in sorted({c for c, _ in by}):
     sides = [s for c, s in by if c == cell]
     for seed in sorted({c["seed"] for s in sides for c in by[(cell, s)]}):
