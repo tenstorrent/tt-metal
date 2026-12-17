@@ -439,6 +439,37 @@ struct Sim {
         }
         return sh;
     }
+    // FIT2b (DESIGN.md 2.48): stacked 'split' groups whose routes cross (mc_resources' soft pairs), in place of
+    // MC_RR_SPLIT_K 1.17. Per-packet stamps of MEAS_dm s10.5's case (exabox 290775, dm_mclpk.cpp): the two senders
+    // settle in anti-phase, each one's first run overlapping the other's second; the crossing linked run holds its
+    // path, so the overlapped run issues two packets (the command buffer's depth: the second returns at +60) and then
+    // waits for the crossing run to finish; the crossing run is not slowed. Per chunk a group stalls for the crossing
+    // run's link time (npk packets of PKT / 64 flits + MC_LINK_FIX + MC_LINK_DEST D each, NOC-21) less its own two
+    // packets, spread over its soft runs' linked cost: kf = 1 + stall / sum cy. The case: 1140 - 570 = 570 over
+    // 2 x 1589 -> x 1.18 (measured 3477 / 2981 = 1.17, B east-first 1.20)
+    void soft_kf(const McRes& res) {
+        const int64_t nbytes = int64_t(std::min(Ga, NB)) * m_r * kb * act_tb;
+        const double npk = double(std::max<int64_t>(1, ceil_div(nbytes, C::PKT)));
+        auto cpk = [](double D) { return C::PKT / 64.0 + C::MC_LINK_FIX + C::MC_LINK_DEST * D; };
+        std::map<int, double> hold, own, cys;  // per group: its longest soft run's link time, its own packet, sum cy
+        for (const auto& [gi, ri] : res.soft) {
+            const auto& gs = groups[size_t(gi)];
+            const auto& rect = gs.g->rects[size_t(ri)];
+            const double D = double(rect.cores.size());
+            hold[gi] = std::max(hold[gi], npk * cpk(D));
+            own[gi] = std::max(own[gi], cpk(D));
+            cys[gi] += C::mc_linked_cyc(nbytes, gs.H.at(gs.g->senders[0])[size_t(ri)], D);
+        }
+        for (const auto& [gi, ri] : res.soft) {
+            double st = 0.0;
+            if (auto it = res.soft_x.find(gi); it != res.soft_x.end()) {
+                for (int gj : it->second) {
+                    st = std::max(st, hold[gj] - 2.0 * own[gi]);
+                }
+            }
+            mset.rk[{gi, ri}].second = 1.0 + st / cys[gi];
+        }
+    }
     double rd1_us(const Reader& r) const {
         const auto& ep = (pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1)[r.bank];
         const double b = double(r.blk);
@@ -662,7 +693,7 @@ struct Sim {
             auto rf = res_free.find(rk);
             const double t0_ = std::max(t, rf != res_free.end() ? rf->second : 0.0);
             // Linked multicast run (C::mc_linked_cyc: flits, one path reservation of H hops, per further packet, the
-            // valid word). Measured: NOC-19, NOC-21. kf: the conflict-set factor (mc_sets: MC_RR_SPLIT_K /
+            // valid word). Measured: NOC-19, NOC-21. kf: the conflict-set factor (soft crossings: soft_kf /
             // factor 1 for serial conflicts, FIT2b).
             double cy = C::mc_linked_cyc(nbytes, Hh, D);
             if (!riss.has_value()) {
@@ -2023,6 +2054,7 @@ std::tuple<double, double, Detail> Sim::run() {
     }
     const McRes& res = *pl.mc_res;
     mset = mc_sets(res);
+    soft_kf(res);
     for (const auto& k_ : res.xc) {  // MC_XCRED
         auto& s = xcg[k_.first];
         for (const auto& kk : res.xc) {

@@ -9723,7 +9723,7 @@ open (§4 NWT-3b).
 | XCH_FIX, XCH_PER_2K | 205, 33 | H | MEAS_dm s9C | |
 | XCH_SEM | 220 | A | estimated, not measured | replaced (FIT2b): the atomic's issue + one-way trip + target (D) |
 | XCH_WORST | 1.52-2.30 by payload | F | MEAS_dm s9C load factor | replaced (FIT2b): the exchange flow's link share under the readers' responses (D) |
-| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | MC_CONFLICT_K removed (FIT2b: serial, factor 1). MC_RR_SPLIT_K open (inert): needs the crossing runs' packet timeline |
+| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | MC_CONFLICT_K removed (FIT2b: serial, factor 1). MC_RR_SPLIT_K replaced (FIT2b): `soft_kf`, the stall behind the crossing linked run, from exabox 290775's per-packet stamps (D + K) |
 | MC_SAME_RECT_K | 1.0 | M (off) | | |
 | C_RES_PRE / POST, C_RING_POST, C_RING_TOP, C_RA_STEP, C_RING_PRE | 120 / 70, 143, 45, 70, 250 | K (stamped) | R1 / W10 zones | |
 | C_PG_ISSUE_DRAM / L1, C_ROW_ISSUE | 34.2, 32, 34 | K (stamped) | W10 s18.1 | |
@@ -9912,8 +9912,7 @@ cached per plan). Per row (class of the replacement in brackets):
   weight readers' response flows (each at its stream rate; >= one round-robin turn) [D]; only while a reader streams
   (XCH_LOAD_T), flows on the other NoC share nothing. Forced K-split -0.1 .. -0.5 % (l70_ff2 P1c1k2 19.82 -> 19.73).
 - MC_CONFLICT_K 1.04 -> 1 (s10.5: one stream holds its reservation for its whole stream, the other waits: serial; the
-  4 % residue has no mechanism). MC_RR_SPLIT_K 1.17 kept (F, inert): the crossing 'split' runs' overlap needs their
-  per-packet timeline (s10.5 has only the totals); open.
+  4 % residue has no mechanism). MC_RR_SPLIT_K 1.17 -> `soft_kf` from the per-packet stamps of exabox 290775 (below).
 - C_CRED_RET 266 (intercept) -> `cred_ret_cyc` [D]: the farthest member's credit atomic, C_ATOM_ISS + lat_oneway(hops
   on the activation NoC): 269-278 cycles on l70_ff2 / q27_down / l70_wo groups (h 26-27).
 - ROWS_DRAM_GBPS 365 -> min(8 channels at CH_GBPS x page / (page + REQ_A_RD x channel rate), 8 doors' ejection at 64 B
@@ -9924,20 +9923,23 @@ cached per plan). Per row (class of the replacement in brackets):
 Device: no BANDS / ROWS pick moves, so no ABBA cell; the moved P2 prices (q27_qkvg_p128, q27_inproj_p128,
 notra_m128_k4096, in place and prep, QB2 and Galaxy) are already in the accuracy records (13 samples above).
 
-**FIT2b, MC_RR_SPLIT_K's timeline (2026-12-17, not landed: the constant stays, F, inert).** MEAS_dm s10.5's case
-(`dm_lab.py suite_mcl`, "split stacked far 64K"): sender A at NoC0 (1, 2) multicasts each 64 KB chunk on NoC1 to (1-4,
-2-6) then (10-13, 2-6); sender B at (1, 7) to (1-4, 7-11) then (10-13, 7-11); 2929 cycles a chunk alone (one sender),
-3420 with both (x 1.17). Reconstructed with `reserved_links`: the four runs' routes leave their sender north along
-column 1 (A: 2 -> 6 wrapping through rows 1, 0, 11-7; B: 7 -> 11 through 6-0), so every run of A shares the column-1
-links 2->1, 1->0, 0->11 and 7->6 with every run of B (route-route: mc_resources' soft pairs); their trees share nothing.
-A per-packet timeline with round robin on those links (each run's 16 KB packets take 256 link cycles of its
-mc_linked_cyc 1589 per run: a 0.645 link duty; the two lockstep streams' runs overlap for the whole chunk) puts both
-streams' 4 x 2 x 256 = 4096 flit cycles a chunk on the shared links: x 1.40 (4096 / 2929), against x 1.17 measured;
-the same timeline with only the same-position runs overlapping gives x 1.20, but the routes say every pair overlaps.
-So the link-level timeline over-predicts by about 2.4 times the excess: the shared links do not carry both streams'
-packets back to back (candidates: the linked run's path reservation admitting the other stream's packets only between
-runs, the per-VC arbitration of the two static request VCs). Settling it needs the probe's own per-packet stamps (A and
-B, issue and the receivers' landings), a device job; MC_RR_SPLIT_K is inert on the release suite and the measured set.
+**FIT2b, MC_RR_SPLIT_K from its per-packet timeline (2026-12-17; exabox 290775, qb2-120-p03t06 d0, reset first,
+rc 0).** Probe `dm_mclpk.cpp` / `dm_lab_pk.py` (`scratchpad/fit2/b/probe`): s10.5's dm_mcl.cpp with every 16 KB packet's
+issue return, the valid word and every receiver's slice landing stamped (chunks 16-31, (chunk, packet) tags in the
+data); analysis `pk_an.py`. s10.5 reproduced: split alone 2981 / 2996 cycles a chunk, stacked 3481 (x 1.17), stacked
+with B east-first 3595 (x 1.20), bands stacked 3452 (serial, one stream starved: 91.5 k-cycle chunks).
+- The two split senders settle in anti-phase: A's first (west) run overlaps B's second (east) run and vice versa
+  (1063-1070 cycles of each 1165-cycle east run). The west run issues two packets (the second's call returns at +60:
+  the command buffer's depth) and then waits until the crossing east run's linked packets have gone (its next issue
+  ~250 cycles after the east run's third); the east run is not slowed (1161-1165, as alone). Only the overlapped run
+  stalls, by 288-408 cycles a chunk; the period grows by the stall.
+- (The model's route rule calls all four runs crossing, route-route on column 1; the stamps show the stall only where a
+  run overlaps the other sender's run, so the price takes the stall per chunk, not per run.)
+- Price (`Sim::soft_kf`, replaces MC_RR_SPLIT_K): a soft group stalls per chunk for the crossing group's longest soft
+  run's link time (npk packets x (PKT / 64 + MC_LINK_FIX + MC_LINK_DEST D), NOC-21) less two of its own packets,
+  spread over its soft runs' linked cost: kf = 1 + stall / sum cy [D; the two-packet depth K, stamped here]. The case:
+  4 x 285 - 2 x 285 = 570 over 2 x 1589 -> x 1.18 (measured 1.17; east-first 1.20).
+- Offline: inert (830: no price moves against FIT2b's previous head; 551 unchanged), as MC_RR_SPLIT_K was.
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 

@@ -10,7 +10,7 @@
 // - Geometry: each logical core's physical NoC position (the probed column map, DESIGN §2.26 HRV; else inferred from
 //   the east anchor) and the dimension-order routes on the 17 x 12 torus (DESIGN §1.3, §1.9).
 // - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
-// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K;
+// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, soft crossings priced by Sim::soft_kf;
 //   serial conflicts at factor 1, FIT2b; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
 // - channel_rates: per bank, the channel rate (CH_GBPS capped at 64 B x f) shared over the weight responses' routes by
 //   the measured merge rule R (noc::rule_r; DESIGN §2.33 IBW-1 round 10, §2.36 step 3, §2.39 b1), times the
@@ -590,6 +590,8 @@ McRes mc_resources(const Geometry& die, const Plan& pl, const std::vector<AGroup
                 if (keys[j].first != keys[i].first) {
                     out.soft.insert(keys[i]);
                     out.soft.insert(keys[j]);
+                    out.soft_x[keys[i].first].insert(keys[j].first);
+                    out.soft_x[keys[j].first].insert(keys[i].first);
                 }
                 continue;
             }
@@ -666,7 +668,7 @@ MSet mc_sets(const McRes& r) {
             // serial sum, no mechanism) removed
             out.rk[k] = {id, 1.0};
         } else {
-            out.rk[k] = {id, r.soft.contains(k) ? C::MC_RR_SPLIT_K : 1.0};
+            out.rk[k] = {id, 1.0};  // (soft crossings: the Sim's soft_kf, FIT2b)
         }
     }
     return out;
