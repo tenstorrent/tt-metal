@@ -72,7 +72,7 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < entries_per_neo; ++i) {
         dfb_intra.reserve_back(1);
-        // TEN-4746: issue a no-write PACR after reserve_back to order the later push_back.
+        // TEN-4746: dummy_pack orders the later push_back after reserve_back.
         // The PACK thread waits for it below before directly incrementing the reserved L1 entry.
         ckernel::dummy_pack(dfb_intra.get_id());
 #ifdef UCK_CHLKC_PACK

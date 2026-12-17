@@ -9,7 +9,8 @@
 // HW constraint: a tile-counter WAIT (TT_WAIT_TILES / TT_WAIT_FREE) must be followed by at least one
 // real TDMA (UNPACR / PACR) that touches the same dataflow buffer before the matching counter retire
 // (TT_POP_TILES / TT_PUSH_TILES). If a POP/PUSH follows a WAIT on the same dfb with no intervening
-// TDMA on that dfb, the WAIT can resolve before tiles/space are actually available.
+// TDMA on that dfb, the WAIT can resolve before tiles/space are actually available. On the pack side,
+// llk_pack_dummy disarms without a TDMA: it waits on the RISC until the WAIT_FREE has resolved.
 //
 // This guard tracks, per TRISC and per dfb id, whether a WAIT is still "armed" (issued with no TDMA
 // on that dfb since). Arm in the WAIT, disarm in the data-moving llk_unpack_*/llk_pack_* executes,
