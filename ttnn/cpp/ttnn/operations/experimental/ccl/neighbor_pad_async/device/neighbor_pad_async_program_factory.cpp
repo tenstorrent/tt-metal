@@ -680,6 +680,14 @@ ProgramDescriptor build_program_descriptor_at(
             // CB on all local-copy cores
             sender_cb.core_ranges = local_copy_cores;
             desc.cbs.push_back(sender_cb);
+            // One zeroed stick: the source of the zero sticks the local writer writes (T-front fill, masked rows).
+            constexpr uint32_t zero_cb_index = tt::CB::c_in2;
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = page_size,
+                .core_ranges = local_copy_cores,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = static_cast<uint8_t>(zero_cb_index), .data_format = df, .page_size = page_size}}},
+            });
 
             // Create consolidated local copy reader kernel (uniform compile args)
             std::vector<uint32_t> local_reader_compile_args = {sender_cb_index, page_size};
@@ -704,6 +712,7 @@ ProgramDescriptor build_program_descriptor_at(
             // Create consolidated local copy writer kernel (uniform compile args)
             std::vector<uint32_t> local_writer_compile_args = {sender_cb_index, page_size};
             TensorAccessorArgs(output_tensor).append_to(local_writer_compile_args);
+            local_writer_compile_args.push_back(zero_cb_index);
             KernelDescriptor local_writer_kernel;
             local_writer_kernel.kernel_source =
                 "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/local_copy_writer.cpp";
