@@ -15,6 +15,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[5]
 API = REPO / "tt_metal/hw/ckernels/blackhole/metal/llk_api"
+COMPUTE_API = REPO / "tt_metal/hw/inc/api/compute"
 UNARY = REPO / "ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp"
 HINT_OPS = ["IDENTITY", "BITCAST", "LGAMMA", "HARDSWISH", "LOGSIGMOID"]
 # Where a key reader may sit. A new file reading the key fails the reader test until it is listed here and checked.
@@ -110,6 +111,32 @@ def test_unary_factory_sets_it_for_the_copy_ops():
     assert body.count('defines["LLK_COPY_KERNEL_HINT"]') == 1
 
 
+def test_copy_tile_early_poll_is_a_template_argument_defaulting_to_the_kernel_choice():
+    text = (COMPUTE_API / "tile_move_copy.h").read_text()
+    assert re.search(
+        r"enum class CopyTileEarlyPoll\s*\{\s*KernelDefault,\s*Off,\s*On\s*\};", text
+    )
+    head = re.search(r"template\s*<([^>]*)>\s*ALWI void copy_tile\(", text)
+    assert head, "copy_tile template header"
+    assert re.search(
+        r"CopyTileEarlyPoll\s+early_poll_mode\s*=\s*CopyTileEarlyPoll::KernelDefault",
+        head.group(1),
+    )
+    body = text[text.index("ALWI void copy_tile(") :]
+    body = body[: body.index("MATH((llk_math_eltwise_unary_datacopy<")]
+    # the kernel-wide choice is still what the default argument selects, and On states the poll without it
+    for term in (
+        "early_poll_mode == CopyTileEarlyPoll::On",
+        "early_poll_mode == CopyTileEarlyPoll::KernelDefault",
+        "LLK_SIZE_MODE",
+        "llk_int_cbs(unpack_src_format)",
+        "LLK_COPY_KERNEL",
+        "is_used_d<7",
+        "is_used_d<8",
+    ):
+        assert term in body, term
+
+
 def test_the_comments_say_the_key_is_not_a_copy_claim():
     """The three math ops carry the key, so each place that explains it says what a reader may rely on."""
     flags = comments_text((API / "llk_kernel_flags.h").read_text())
@@ -174,4 +201,5 @@ if __name__ == "__main__":
     test_the_comments_say_the_key_is_not_a_copy_claim()
     test_every_reader_keeps_main_code_on_a_true_key()
     test_reader_check_rejects_a_copy_only_path()
+    test_copy_tile_early_poll_is_a_template_argument_defaulting_to_the_kernel_choice()
     print("ok")
