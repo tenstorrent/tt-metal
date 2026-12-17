@@ -50,10 +50,13 @@ STOP=0; trap 'STOP=1; touch $O/stop 2>/dev/null' TERM INT
 left=$((JDL - $(date +%s))); [ $left -ge 120 ] || { echo "T2049 $left s left, nothing started"; exit 7; }
 PYT="$PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t2049"
 echo "T2049 job $JOB stage $STAGE tree $T1808_SHA cells $CELLS: $left s, load $(cut -d' ' -f1 /proc/loadavg), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
+aiclk() { echo "T2049 aiclk $1 (MHz, lowest and highest chip): $(cat /sys/class/tenstorrent/*/tt_aiclk 2>/dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' '), load $(cut -d' ' -f1-3 /proc/loadavg)"; }
+aiclk before
 RUNLOG=$O/run-$STAGE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
 ( cd $Q/cwd && exec $KILL $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &
 PID=$!; wait $PID; r=$?
 [ $STOP = 1 ] && { wait $PID; r=$?; }
+aiclk after
 echo "T2049 pytest exit $r after $(( $(date +%s) - START )) s, log $RUNLOG"
 grep -n -m 3 -E "Error|FAILED|Traceback|refus" $RUNLOG | cut -c1-300
 grep -e "T2049 ROW" -e "T2049 stops" -e "T2049 arm" -e "T2049 loaded" $RUNLOG | cut -c1-500 | head -n 24
