@@ -331,14 +331,17 @@ void kernel_main() {
             // The pass's untilized rows (its heads past the token's H are padding compute dropped).
             const uint32_t h0 = pass * q_tiles * tt::constants::TILE_HEIGHT;
             const uint32_t pass_tiles = head_tiles - pass * q_tiles < q_tiles ? head_tiles - pass * q_tiles : q_tiles;
-            out_cb.wait_front(pass_tiles * vDHt);
-            for (uint32_t r = 0; r < pass_tiles * tt::constants::TILE_HEIGHT; ++r) {
-                // head-row h0 + r at CB read-ptr byte offset r*row_bytes; DRAM page = h*S + tok.
-                noc.async_write(
-                    out_cb, out, row_bytes, {.offset_bytes = r * row_bytes}, {.page_id = (h0 + r) * S + tok});
+            // One tile row (32 head-rows) at a time: compute pushes them so, and the CB holds one.
+            for (uint32_t t = 0; t < pass_tiles; ++t) {
+                out_cb.wait_front(vDHt);
+                for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+                    // head-row h0 + 32t + r at CB read-ptr byte offset r*row_bytes; DRAM page = h*S + tok.
+                    const uint32_t h = h0 + t * tt::constants::TILE_HEIGHT + r;
+                    noc.async_write(out_cb, out, row_bytes, {.offset_bytes = r * row_bytes}, {.page_id = h * S + tok});
+                }
+                noc.async_write_barrier();
+                out_cb.pop_front(vDHt);
             }
-            noc.async_write_barrier();
-            out_cb.pop_front(pass_tiles * vDHt);
         }
     }
 }

@@ -239,6 +239,68 @@ void kernel_main() {
         setup_gathers(nullptr);
     }
 
+    // Scaled KV: one group (gather_slabs 32-row compressed slabs) of the chunk at key `base` (`valid` real keys from
+    // it) into the K row ring, the group compute dequantizes at once (dq_slab_group), so one request, one drain and one
+    // handshake serve it. The ring holds whole groups (a group never wraps it); cb_k_rope_rm is a format-only BF16 view
+    // whose read pointer is derived by compute. `solo`: this reader gathers every row and the writer is not asked.
+    constexpr uint32_t group_rows = gather_slabs * tt::constants::TILE_HEIGHT;
+    static_assert(!scaled_kv || !q_via_k_rm, "a scaled K group never lands between Q rows");
+    const auto gather_group = [&](uint32_t base, uint32_t valid, uint32_t row_tile, bool solo, bool is_last) {
+        const uint32_t row_base = row_tile * tt::constants::TILE_HEIGHT;
+        const uint32_t rows = valid <= row_base ? 0u : (valid - row_base < group_rows ? valid - row_base : group_rows);
+        const uint32_t split = solo ? 0u : rows / 2;
+
+        k_cb.reserve_back(group_rows);
+        scale_bcast_cb.reserve_back(gather_slabs * scale_blocks);
+        const uint32_t k_write_ptr = k_cb.get_write_ptr();
+        const uint32_t scale_write_ptr = scale_bcast_cb.get_write_ptr();
+        const uint32_t slab_base = base + row_base;
+
+        if (!solo) {
+            kreq_cb.reserve_back(1);
+            {
+                volatile tt_l1_ptr uint32_t* request =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                request[sparse_sdpa::gather_request::BASE] = slab_base;
+                request[sparse_sdpa::gather_request::SPLIT] = split;
+                request[sparse_sdpa::gather_request::IS_LAST] = is_last;
+                request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
+                request[sparse_sdpa::gather_request::SCALE_DST_L1] = scale_write_ptr;
+                request[sparse_sdpa::gather_request::EMPTY] = 0;
+                request[sparse_sdpa::gather_request::IS_Q] = 0;
+            }
+            kreq_cb.push_back(1);
+        }
+
+        // This half's rows, their scales expanded into the scale broadcast tiles as they land (the two RISCs write
+        // disjoint rows); staged picks come from L1.
+        sparse_sdpa::gather_scaled_rows<
+            staging,
+            block_cyclic,
+            bc_chunk_local,
+            bc_sp,
+            bc_shard_stride_gap,
+            bc_slab_stride_gap,
+            fused_dequant,
+            packed_row_bytes,
+            latent_row_bytes>(
+            noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_batch_page_offset, scale_write_ptr);
+        if (!solo) {
+            kack_cb.wait_front(1);
+            kack_cb.pop_front(1);
+        }
+
+        if (rows < group_rows) {
+            noc.async_write_zeros(
+                k_cb, (group_rows - rows) * packed_row_bytes, {.offset_bytes = rows * packed_row_bytes});
+            noc.write_zeros_l1_barrier();
+        }
+        // Zero the scale rows for the padded suffix after both real-row halves have joined.
+        sparse_sdpa::clear_scale_rows<scale_blocks, fused_dequant>(scale_write_ptr, rows, group_rows);
+        k_cb.push_back(group_rows);
+        scale_bcast_cb.push_back(gather_slabs * scale_blocks);
+    };
+
     // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
     const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
@@ -335,11 +397,28 @@ void kernel_main() {
             continue;
         }
         for (uint32_t pass = 0; pass < passes; ++pass) {
+            // Scaled KV after the core's first pass: the writer is writing the previous pass's output, so the pass's
+            // first group is gathered here alone (with the Q rows, before compute takes them) instead of waiting for
+            // the writer's half. Never the pass's last group, which the writer must see.
+            constexpr uint32_t groups_per_chunk = k_chunk / group_rows;
+            uint32_t prefetched = 0;
+            const auto prefetch = [&]() {
+                if constexpr (scaled_kv && paged_pool == 0) {
+                    if (prefetched == 0 && (seg != 0 || pass != 0) && n_seg * groups_per_chunk > 1) {
+                        const uint32_t base = c_lo * k_chunk;
+                        gather_group(base, nv - base, 0, true, false);
+                        prefetched = 1;
+                    }
+                }
+            };
             // Q: the pass's head rows, q_stage tile rows (32 heads each) per push and read barrier (the first pass's
-            // first ones were read with the index row).
+            // first ones were read with the index row). The prefetch waits on compute's Q space no longer than Q does.
             for (uint32_t t0 = 0; t0 < q_tiles; t0 += q_stage) {
                 const uint32_t n = q_tiles - t0 < q_stage ? q_tiles - t0 : q_stage;
                 if (pass != 0 || t0 != 0) {
+                    if (!q_cb.pages_reservable_at_back(n * tt::constants::TILE_HEIGHT)) {
+                        prefetch();
+                    }
                     q_cb.reserve_back(n * tt::constants::TILE_HEIGHT);
                     read_q_rows(pass, t0, n);
                     noc.async_read_barrier();
@@ -347,6 +426,7 @@ void kernel_main() {
                 }
                 q_cb.push_back(n * tt::constants::TILE_HEIGHT);
             }
+            prefetch();
             for (uint32_t chunk = c_lo; chunk < seg_hi; chunk += stage_chunks) {
                 // This gather's chunks: one, or a step's (stage_chunks; a segment's last step may hold fewer).
                 const uint32_t span = (seg_hi - chunk < stage_chunks ? seg_hi - chunk : stage_chunks) * k_chunk;
@@ -384,76 +464,12 @@ void kernel_main() {
                     sparse_sdpa::paged_zero_rows<paged_pool, d_tiles, k_tiles, paged_blocks>(dst, idx_ptr, base, valid);
                     kt_cb.push_back(k_tiles * d_tiles);
                 } else if constexpr (scaled_kv) {
-                    // Stream gather_slabs 32-row compressed slabs per request: the group compute dequantizes at once
-                    // (dq_slab_group), so one request, one drain and one handshake serve it. cb_k_rm owns the packed
-                    // FIFO (a group never wraps it); cb_k_rope_rm is a format-only BF16 view whose read pointer is
-                    // derived by compute.
                     constexpr uint32_t row_tiles = k_chunk / tt::constants::TILE_HEIGHT;
                     static_assert(gather_slabs >= 1 && row_tiles % gather_slabs == 0, "gather groups split the chunk");
-                    constexpr uint32_t group_rows = gather_slabs * tt::constants::TILE_HEIGHT;
-                    for (uint32_t row_tile = 0; row_tile < row_tiles; row_tile += gather_slabs) {
-                        const uint32_t row_base = row_tile * tt::constants::TILE_HEIGHT;
-                        const uint32_t rows =
-                            valid <= row_base ? 0u : (valid - row_base < group_rows ? valid - row_base : group_rows);
-                        const uint32_t split = rows / 2;
-
-                        k_cb.reserve_back(group_rows);
-                        scale_bcast_cb.reserve_back(gather_slabs * scale_blocks);
-                        const uint32_t k_write_ptr = k_cb.get_write_ptr();
-                        const uint32_t scale_write_ptr = scale_bcast_cb.get_write_ptr();
-                        const uint32_t slab_base = base + row_base;
-                        const bool is_last_slab = last_of_pass && (row_tile + gather_slabs == row_tiles);
-
-                        kreq_cb.reserve_back(1);
-                        {
-                            volatile tt_l1_ptr uint32_t* request =
-                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
-                            request[sparse_sdpa::gather_request::BASE] = slab_base;
-                            request[sparse_sdpa::gather_request::SPLIT] = split;
-                            request[sparse_sdpa::gather_request::IS_LAST] = is_last_slab;
-                            request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
-                            request[sparse_sdpa::gather_request::SCALE_DST_L1] = scale_write_ptr;
-                            request[sparse_sdpa::gather_request::EMPTY] = 0;
-                            request[sparse_sdpa::gather_request::IS_Q] = 0;
-                        }
-                        kreq_cb.push_back(1);
-
-                        // This half's rows, their scales expanded into the scale broadcast tiles as they land (the
-                        // two RISCs write disjoint rows); staged picks come from L1.
-                        sparse_sdpa::gather_scaled_rows<
-                            staging,
-                            block_cyclic,
-                            bc_chunk_local,
-                            bc_sp,
-                            bc_shard_stride_gap,
-                            bc_slab_stride_gap,
-                            fused_dequant,
-                            packed_row_bytes,
-                            latent_row_bytes>(
-                            noc,
-                            kv,
-                            stage,
-                            k_write_ptr,
-                            idx_ptr,
-                            slab_base,
-                            split,
-                            rows,
-                            kv_batch_page_offset,
-                            scale_write_ptr);
-                        kack_cb.wait_front(1);
-                        kack_cb.pop_front(1);
-
-                        if (rows < group_rows) {
-                            noc.async_write_zeros(
-                                k_cb,
-                                (group_rows - rows) * packed_row_bytes,
-                                {.offset_bytes = rows * packed_row_bytes});
-                            noc.write_zeros_l1_barrier();
-                        }
-                        // Zero the scale rows for the padded suffix after both real-row halves have joined.
-                        sparse_sdpa::clear_scale_rows<scale_blocks, fused_dequant>(scale_write_ptr, rows, group_rows);
-                        k_cb.push_back(group_rows);
-                        scale_bcast_cb.push_back(gather_slabs * scale_blocks);
+                    for (uint32_t row_tile = chunk == c_lo ? prefetched * gather_slabs : 0; row_tile < row_tiles;
+                         row_tile += gather_slabs) {
+                        gather_group(
+                            base, valid, row_tile, false, last_of_pass && row_tile + gather_slabs == row_tiles);
                     }
                 } else {
                     // K rows of the gather's chunks -> cb_k_rm, `stage` rows per push (compute tilizes 32 at a time):
