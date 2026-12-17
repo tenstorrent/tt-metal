@@ -32,7 +32,6 @@ namespace detail {
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
-    bool is_fp32_dest_acc_en,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
@@ -44,13 +43,14 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_init: full_ct_dim must be a positive multiple of block_ct_dim.");
     static_assert(
-        llk_src_path_format<InFormat, is_fp32_dest_acc_en>(),
+        llk_src_path_format<InFormat, DST_ACCUM_MODE>(),
         "pack_untilize_src_to_dest: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the "
-        "19-bit SrcA; use copy_direct_to_dest_block under one tile_regs_borrow, then pack_untilize_dest_*.");
+        "19-bit SrcA; use copy_direct_to_dest_block under one experimental::tile_regs_borrow, then "
+        "pack_untilize_dest_*.");
     // UNPACK + MATH: configure the CB -> DEST datacopy (input format drives the SrcA/Dest register format).
     UNPACK((llk_unpack_A_init<
             LLKOperand<InFormat, InShape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE>(
@@ -58,7 +58,7 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<InFormat, InShape>::descriptor,
           DataCopyType::A2D,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           BroadcastType::NONE,
           false /*is_int_en*/,
           PackMode::Default>()));
@@ -66,17 +66,14 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
     // PACK: (re)configure the DEST remap (Blackhole), then the packer output formats, untilize MOP/strides and the
     // untilize dest-offset registers (all inside llk_pack_untilize_init).
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK((llk_pack_untilize_init<
-          LLKOperand<OutFormat, OutShape>::descriptor,
-          is_fp32_dest_acc_en,
-          block_ct_dim,
-          full_ct_dim>(out.l1_address)));
+    PACK(
+        (llk_pack_untilize_init<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
+            out.l1_address)));
 }
 
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
-    bool is_fp32_dest_acc_en,
     std::uint32_t block_rt_dim,
     DataFormat InFormat,
     TensorShape InShape,
@@ -89,6 +86,8 @@ ALWI void pack_untilize_block(
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_block: full_ct_dim must be a positive multiple of block_ct_dim.");
+    // TODO: block_rt_dim > 1 (legacy pack_untilize_block parity: a runtime row count with an in/out row stride) is
+    // not implemented yet.
     static_assert(
         block_rt_dim == 1,
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
@@ -98,24 +97,21 @@ ALWI void pack_untilize_block(
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {
             UNPACK((llk_unpack_A<
                     LLKOperand<InFormat, InShape>::descriptor,
-                    is_fp32_dest_acc_en,
+                    DST_ACCUM_MODE,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
                     EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, c), c)));
             MATH((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
+                  DST_ACCUM_MODE,
                   BroadcastType::NONE>(c)));
         }
-        tile_regs_commit<is_fp32_dest_acc_en>();
+        tile_regs_commit<DST_ACCUM_MODE>();
         tile_regs_wait();
-        PACK((llk_pack_untilize<
-              LLKOperand<OutFormat, OutShape>::descriptor,
-              is_fp32_dest_acc_en,
-              block_ct_dim,
-              full_ct_dim>(1 /*block_rt_dim*/, detail::tile_address(out, 0), block_c_index)));
-        tile_regs_release<is_fp32_dest_acc_en>();
+        PACK((llk_pack_untilize<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
+            1 /*block_rt_dim*/, detail::tile_address(out, 0), block_c_index)));
+        tile_regs_release<DST_ACCUM_MODE>();
     }
 }
 
@@ -127,14 +123,13 @@ ALWI void pack_untilize_block(
  * NTTPs) instead of CB ids. Initializes all three threads (UNPACK/MATH/PACK) to move tilized tiles from the input
  * into DEST and pack them out row-major; register formats are derived inside the LLK. DEST remap is (re)configured
  * here. Input register format: not 32-bit (compile-time checked). For a 32-bit one, call copy_direct_to_dest_block
- * under one tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return, then pack_untilize_dest_*.
+ * under one experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return, then pack_untilize_dest_*.
  * Blackhole only.
  * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
  *
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
  * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
  * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles   | uint32_t   |             | False    |
- * | Template   | is_fp32_dest_acc_en      | Whether DEST is in fp32 accumulation mode | bool       |             | False    |
  * | Function   | in                       | Input operand (tilized; format+geometry)  | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (row-major destination)    | LLKOperand |             | True     |
  */
@@ -142,13 +137,12 @@ ALWI void pack_untilize_block(
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(in, out);
+    detail::pack_untilize_init<block_ct_dim, full_ct_dim>(in, out);
 }
 
 // clang-format off
@@ -160,7 +154,6 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
  * | Param Type | Name                     | Description                                          | Type       | Valid Range | Required |
  * |------------|--------------------------|------------------------------------------------------|------------|-------------|----------|
  * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles              | uint32_t   |             | False    |
- * | Template   | is_fp32_dest_acc_en      | Whether DEST is in fp32 accumulation mode            | bool       |             | False    |
  * | Template   | block_rt_dim             | Height of the block in tiles (rows to pack)          | uint32_t   | 1           | False    |
  * | Function   | in                       | Input operand (tilized; unpack base)                 | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (first row-major tile address)        | LLKOperand |             | True     |
@@ -170,7 +163,6 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     std::uint32_t block_rt_dim = 1,
     DataFormat InFormat,
     TensorShape InShape,
@@ -178,7 +170,7 @@ template <
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_block(
     LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
-    detail::pack_untilize_block<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en, block_rt_dim>(in, out, block_c_index);
+    detail::pack_untilize_block<block_ct_dim, full_ct_dim, block_rt_dim>(in, out, block_c_index);
 }
 
 // clang-format off
@@ -199,7 +191,6 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
  * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
- * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode   | bool       |                           | False                 |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
  */
 // clang-format on
@@ -210,7 +201,6 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
@@ -222,7 +212,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
     PACK((llk_pack_untilize_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           block_ct_dim,
           full_ct_dim,
           narrow_row,
@@ -251,7 +241,6 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Template   | row_num_datums     | Number of datums per row                                        | uint32_t   | >= 1; <= 16 if narrow_row               | False                 |
  * | Template   | tile_dst_ct_offset | Compile-time offset of the tile index in DEST from which to pack | uint32_t | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Template   | dense              | Packs two 2-face tiles in a single 4-face region               | bool       | true/false                              | False (default false) |
- * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode                     | bool       |                                         | False                 |
  * | Function   | out                | Output operand (first row-major output tile address)          | LLKOperand |                                         | True                  |
  * | Template   | block_rt_dim       | Height of the block in tiles (rows to pack)                    | uint32_t   | >= 1                                    | False (default = 1)   |
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
@@ -267,7 +256,6 @@ template <
     std::uint32_t row_num_datums = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense = false,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_block(
@@ -280,7 +268,7 @@ ALWI void pack_untilize_dest_block(
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_dest_block: contiguous out only");
     PACK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           block_ct_dim,
           full_ct_dim,
           narrow_row,
@@ -295,12 +283,11 @@ ALWI void pack_untilize_dest_block(
  * and resets the packer to Default mode so a subsequent op can reprogram it. Blackhole only.
  * Quasar: nothing to undo (every Quasar init programs the state it uses).
  *
- * | Template | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode | bool | | False |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat OutFormat, TensorShape OutShape>
+template <DataFormat OutFormat, TensorShape OutShape>
 ALWI void pack_untilize_uninit(LLKOperand<OutFormat, OutShape> /*out*/) {
-    PACK((llk_pack_untilize_uninit<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK((llk_pack_untilize_uninit<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE>()));
 }
 
 }  // namespace experimental
