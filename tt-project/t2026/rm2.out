@@ -1,0 +1,32 @@
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1630-sc1 free_mib_before=211449 01:14:28 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1630-sc1 rc=0 free_mib_after=211710 freed_mib=261 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1630-sc1 free_mib_before=211710 01:14:33 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1630-sc1 rc=0 free_mib_after=211945 freed_mib=235 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-floor free_mib_before=211945 01:14:38 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-floor rc=0 free_mib_after=212169 freed_mib=224 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-pad free_mib_before=212169 01:14:43 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-pad rc=0 free_mib_after=212337 freed_mib=168 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-x10 free_mib_before=212337 01:14:48 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-x10 rc=0 free_mib_after=212474 freed_mib=137 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-x10 free_mib_before=212474 01:15:00 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-x10 rc=0 free_mib_after=212598 freed_mib=124 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t924l free_mib_before=212598 01:15:16 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t924l rc=0 free_mib_after=212738 freed_mib=140 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashld-f1d free_mib_before=212738 01:15:32 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashld-f1d rc=0 free_mib_after=212847 freed_mib=109 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-p10 free_mib_before=212847 01:15:48 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-p10 rc=0 free_mib_after=212915 freed_mib=68 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-p10 free_mib_before=212915 01:16:05 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-p10 rc=0 free_mib_after=212963 freed_mib=48 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-w10 free_mib_before=212963 01:16:22 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-w10 rc=0 free_mib_after=213025 freed_mib=62 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-w10 free_mib_before=213025 01:16:38 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-w10 rc=0 free_mib_after=213071 freed_mib=46 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-rung free_mib_before=213071 01:16:55 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-rung rc=0 free_mib_after=213120 freed_mib=49 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/pt1637 free_mib_before=213120 01:17:12 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/pt1637 rc=0 free_mib_after=213127 freed_mib=7 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/pe1637 free_mib_before=213127 01:17:29 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/pe1637 rc=0 free_mib_after=213121 freed_mib=-6 gone=yes
+RM_END free_mib=213121 01:17:29 UTC
+DFH /dev/nvme5n1    880G  672G  209G  77% /mnt/raid

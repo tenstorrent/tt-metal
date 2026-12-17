@@ -1,0 +1,30 @@
+RM GO /mnt/raid/smarton/fasth3-c21u08/t1823 free_mib_before=206233 01:13:04 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/t1823 rc=0 free_mib_after=207348 freed_mib=1115 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/t1693 free_mib_before=207348 01:13:13 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/t1693 rc=0 free_mib_after=208000 freed_mib=652 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-m2 free_mib_before=208000 01:13:21 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-m2 rc=0 free_mib_after=208354 freed_mib=354 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1742-h1 free_mib_before=208354 01:13:29 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1742-h1 rc=0 free_mib_after=208708 freed_mib=354 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-l4 free_mib_before=208708 01:13:36 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-l4 rc=0 free_mib_after=209047 freed_mib=339 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-padw free_mib_before=209047 01:13:44 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-padw rc=0 free_mib_after=209339 freed_mib=292 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/u1637 free_mib_before=209339 01:13:51 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/u1637 rc=0 free_mib_after=209611 freed_mib=272 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-606bbb2b9876 free_mib_before=209611 01:13:59 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-606bbb2b9876 rc=0 free_mib_after=209875 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-0d5718737a0f free_mib_before=209875 01:14:08 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-0d5718737a0f rc=0 free_mib_after=210139 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-6922546cce57 free_mib_before=210139 01:14:15 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-6922546cce57 rc=0 free_mib_after=210403 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-29a433ebbce3 free_mib_before=210403 01:14:16 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-29a433ebbce3 rc=0 free_mib_after=210667 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-4d95a9387816 free_mib_before=210667 01:14:16 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-4d95a9387816 rc=0 free_mib_after=210931 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/tree-e6b750851e27 free_mib_before=210931 01:14:17 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tree-e6b750851e27 rc=0 free_mib_after=211195 freed_mib=264 gone=yes
+RM GO /mnt/raid/smarton/fasth3-c21u08/out/t1713-rungb free_mib_before=211195 01:14:18 UTC
+RM DONE /mnt/raid/smarton/fasth3-c21u08/out/t1713-rungb rc=0 free_mib_after=211449 freed_mib=254 gone=yes
+RM_END free_mib=211449 01:14:18 UTC
+DFH /dev/nvme5n1    880G  673G  207G  77% /mnt/raid

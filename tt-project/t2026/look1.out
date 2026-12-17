@@ -1,0 +1,92 @@
+== top-level files
+DONE-check-a29b7b89691c 0 2026-12-09 08:42
+READY 6207 2026-12-09 09:06
+DONE-flash 0 2026-12-09 05:53
+DONE-small 0 2026-12-09 06:30
+DONE-adapters 0 2026-12-09 07:15
+DONE-venv 0 2026-12-09 05:50
+DONE-stage1637 419 2026-12-10 00:24
+DONE-transformer 0 2026-12-09 06:12
+DONE-base 0 2026-12-09 06:04
+DONE-stage1637.pre-stoppath 419 2026-12-09 11:43
+DONE-build-a29b7b89691c 151 2026-12-09 08:08
+job.lock 0 2026-12-15 19:12
+SHA256SUMS.bin 331 2026-12-09 09:06
+READY-erosmax 4455 2026-12-16 23:27
+DONE-check-91b739f8f40b 0 2026-12-16 20:57
+DONE-check 0 2026-12-09 06:02
+SHA256SUMS.small 1007 2026-12-09 06:29
+DONE-build 0 2026-12-09 06:02
+DONE-build-91b739f8f40b 244 2026-12-16 20:47
+DONE-stage1612 0 2026-12-09 08:30
+== kinds (MiB by extension) per candidate
+out/t1713-m2: log=0M/1 none=0M/1 jsonl=0M/3 npy=343M/26 json=0M/15 mp4=10M/2 
+out/t1713-l4: log=0M/1 none=0M/1 jsonl=0M/3 npy=338M/24 json=0M/13 
+out/t1713-padw: log=0M/1 none=0M/1 jsonl=0M/3 npy=267M/22 json=0M/14 mp4=23M/4 
+out/t1713-rungb: log=0M/1 none=0M/1 jsonl=0M/3 npy=239M/19 json=0M/12 mp4=14M/3 
+out/t1713-floor: log=0M/1 none=0M/1 jsonl=0M/3 npy=209M/17 json=0M/11 mp4=19M/4 
+out/t1713-pad: log=0M/1 none=0M/1 jsonl=0M/3 npy=171M/12 json=0M/6 
+out/t1713-rung: log=0M/1 jsonl=0M/3 npy=58M/5 json=0M/4 mp4=4M/1 
+out/t1742-h1: log=0M/1 none=0M/1 jsonl=0M/3 npy=343M/26 json=0M/15 mp4=9M/2 
+out/u1637: log=0M/1 none=0M/1 jsonl=0M/3 npy=229M/18 json=0M/11 mp4=42M/6 
+out/pe1637: log=0M/1 none=0M/1 jsonl=0M/2 npy=26M/2 json=0M/1 
+out/pt1637: log=0M/1 none=0M/1 jsonl=0M/2 npy=26M/2 json=1M/3 
+out/flashoff-t1630-sc1: log=0M/1 none=0M/1 jsonl=0M/3 npy=169M/13 json=0M/8 mp4=71M/4 
+out/flashon-t1630-sc1: log=0M/1 none=0M/1 jsonl=0M/3 npy=169M/13 json=0M/8 mp4=70M/4 
+out/flashon-t1603-x10: log=0M/1 none=0M/1 jsonl=0M/3 npy=113M/9 json=0M/6 mp4=29M/3 
+out/flashoff-t1603-x10: log=0M/1 none=0M/1 jsonl=0M/3 npy=113M/9 json=0M/6 mp4=29M/3 
+out/flashon-t1603-p10: log=0M/1 none=0M/1 jsonl=0M/3 npy=58M/5 json=0M/4 mp4=20M/2 
+out/flashon-t1603-w10: log=0M/1 none=0M/1 jsonl=0M/3 npy=58M/5 json=0M/4 mp4=18M/2 
+out/t924l: none=0M/1 jsonl=0M/3 npy=113M/9 json=0M/6 mp4=21M/3 
+out/flashld-f1d: log=0M/1 none=0M/1 jsonl=0M/3 npy=129M/9 json=0M/8 
+out/generated: yaml=13M/8 txt=4M/2 xml=0M/1 
+t1823/out: log=0M/1 none=0M/2 jsonl=0M/4 npy=89M/8 json=0M/6 yaml=11M/8 mp4=27M/4 yuv=717M/2 txt=3M/2 xml=0M/1 
+t1693/out: log=0M/4 none=0M/4 jsonl=0M/12 npy=330M/28 yaml=11M/8 json=0M/32 mp4=39M/4 sha256=0M/12 txt=3M/2 xml=0M/1 
+== lane kit files that name an old tree
+tasks/t1661-warm82.env
+tasks/t1617.env
+tasks/t1661-warm.env
+tasks/t1661-tab.env
+tasks/t1593-tip.env
+tasks/t1603-off.env
+tasks/t1592.env
+tasks/t1573-1d.env
+tasks/t1573-1a.env
+tasks/t1573-1c.env
+tasks/t1593-tip77.env
+tasks/t1603-on.env
+tasks/t1661-bal.env
+bin/job924.sh
+bin/job1637.sh
+READY
+READY-erosmax
+== device caches: dir mtime, newest file mtime and atime
+cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/ dir=12-09 06:20 newest_m=12-09 06:20 newest_a=12-09 06:20
+cache/dit/minimax-h3/audio_encoder_split-weight_wp3/ dir=12-16 10:23 newest_m=12-16 10:23 newest_a=12-16 10:23
+cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/ dir=12-16 23:14 newest_m=12-16 23:14 newest_a=12-16 23:14
+cache/dit/minimax-h3/text_encoder/ dir=12-09 06:18 newest_m=12-09 06:18 newest_a=12-09 06:18
+cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/ dir=12-09 06:15 newest_m=12-09 06:15 newest_a=12-09 06:15
+cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0/ dir=12-13 06:45 newest_m=12-13 06:45 newest_a=12-13 06:45
+cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/ dir=12-09 08:51 newest_m=12-09 08:51 newest_a=12-09 08:51
+cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/ dir=12-09 06:22 newest_m=12-09 06:22 newest_a=12-09 06:22
+cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/ dir=12-09 16:50 newest_m=12-09 16:50 newest_a=12-09 16:50
+cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/ dir=12-09 06:24 newest_m=12-09 06:24 newest_a=12-09 06:24
+cache/dit/minimax-h3/vision_tower/ dir=12-09 06:22 newest_m=12-09 06:22 newest_a=12-09 06:22
+cache/jit/tt-metal-cache/ dir=12-09 06:12 newest_m=12-17 00:58 newest_a=12-17 00:58
+cache/jit/tt-metal-cache13535927564808533182/ dir=12-09 06:12 newest_m=12-17 01:08 newest_a=12-17 01:08
+t1758/cache/jit dir=12-16 16:36 newest_m=12-17 01:05 newest_a=12-17 01:05
+models/erosmax-v1/ dir=12-16 20:58 newest_m=12-16 20:58 newest_a=12-16 20:58
+models/flash/ dir=12-09 05:50 newest_m=12-09 05:52 newest_a=12-09 05:50
+models/lightx2v-h3-turbo/ dir=12-15 23:17 newest_m=11-10 23:55 newest_a=12-09 06:32
+models/minimax-h3/ dir=12-15 22:27 newest_m=12-12 20:37 newest_a=12-12 20:37
+models/upscaler/ dir=12-13 04:36 newest_m=12-01 17:48 newest_a=12-13 04:34
+models/minimax-h3/audio_scheduler/ dir=12-09 05:53 newest_m=12-09 05:53 newest_a=12-09 05:53
+models/minimax-h3/audio_vae/ dir=12-09 05:53 newest_m=12-09 05:53 newest_a=12-09 05:53
+models/minimax-h3/processor/ dir=12-09 05:53 newest_m=12-09 05:53 newest_a=12-09 05:53
+models/minimax-h3/scheduler/ dir=12-09 05:53 newest_m=12-09 05:53 newest_a=12-09 05:53
+models/minimax-h3/text_encoder/ dir=12-09 05:55 newest_m=12-09 05:55 newest_a=12-09 05:55
+models/minimax-h3/tokenizer/ dir=12-09 05:55 newest_m=12-09 05:55 newest_a=12-09 05:55
+models/minimax-h3/transformer/ dir=12-09 06:07 newest_m=12-09 06:07 newest_a=12-09 06:07
+models/minimax-h3/vae/ dir=12-09 05:55 newest_m=12-09 05:55 newest_a=12-09 05:55
+== now 12-17 01:09 UTC; mount opts: rw,noatime
+206231

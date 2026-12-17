@@ -1,0 +1,6 @@
+01:18:02 UTC
+   900242 687167 213059  77%
+/dev/nvme5n1    880G  672G  209G  77% /mnt/raid
+out/flashoff-f1a out/flashoff-f1a-r2 out/flashon-f1c out/flashon-f1c-r2 out/t924v 
+DONE-adapters DONE-base DONE-build DONE-build-91b739f8f40b DONE-build-a29b7b89691c DONE-check DONE-check-91b739f8f40b DONE-check-a29b7b89691c DONE-flash DONE-small DONE-stage1612 DONE-stage1637 DONE-stage1637.pre-stoppath DONE-transformer DONE-venv READY READY-erosmax SHA256SUMS.bin SHA256SUMS.small bin build-91b739f8f40b build-a29b7b89691c cache hf-home home in job.lock jobs models out quiet t1661 t1707 t1758 t1847 t1857 t1895 t1971 t1998 t1999 t2003 t2010 t2019 tasks tmp tree-4f60c90b109a tree-77a54c85f2b5 tree-a29b7b89691c tree-acdc76cfa3ad tree-b3c81d4fdda5 tree-b8e76868a126 tree-ba296b215de6 tree-ba296b215de6h1 uv-cache venv 
+dec1592 fl1661w2 flashoff-f1a flashoff-f1a-r2 flashon-c21 flashon-c21b flashon-c21t flashon-c21x flashon-f1c flashon-f1c-r2 generated run924-l.log run924-v.log t1617fl t1617flb t1634-spike t924v 

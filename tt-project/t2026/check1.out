@@ -1,0 +1,65 @@
+DF avail_b=216203689984 epoch=1797469510
+DFH /dev/nvme5n1    880G  678G  202G  78% /mnt/raid
+CHK ok /mnt/raid/smarton/fasth3-c21u08/out mib=4039 free_mib=4039 files=780 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=5321 small=387 13848KiB
+  by: /mnt/raid/smarton/fasth3-c21u08/t1693/tmp/stage/job1693.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1693/job1693.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1895/calib1895c.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1895/final1895c.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1895/rows1895.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1895/r1895c.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t1971/job/run1971-box.sh
+  by: /mnt/raid/smarton/fasth3-c21u08/t2019/job/run2019-box.sh
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/dec1592 free_mib=0 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/fl1661w2 free_mib=0 age_min=10501
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashld-f1d free_mib=130 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-f1a free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-f1a-r2 free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-p10 free_mib=78 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-w10 free_mib=76 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1603-x10 free_mib=143 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashoff-t1630-sc1 free_mib=241 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-c21 free_mib=68 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-c21b free_mib=69 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-c21t free_mib=68 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-c21x free_mib=77 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-f1c free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-f1c-r2 free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-p10 free_mib=78 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-w10 free_mib=77 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1603-x10 free_mib=143 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/flashon-t1630-sc1 free_mib=240 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/generated free_mib=17 age_min=5321
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/pe1637 free_mib=26 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/pt1637 free_mib=29 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/run924-l.log free_mib=0 age_min=9477
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/run924-v.log free_mib=0 age_min=9475
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1617fl free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1617flb free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1634-spike free_mib=0 age_min=10892
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-floor free_mib=229 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-l4 free_mib=339 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-m2 free_mib=354 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-pad free_mib=171 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-padw free_mib=292 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-rung free_mib=63 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1713-rungb free_mib=254 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t1742-h1 free_mib=354 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t924l free_mib=135 age_min=5060
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/t924v free_mib=0 age_min=1600
+  kid: /mnt/raid/smarton/fasth3-c21u08/out/u1637 free_mib=272 age_min=5060
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1823 mib=1114 free_mib=1114 files=14958 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=4158 small=978 18523KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1693 mib=651 free_mib=651 files=15044 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=9459 small=1017 19402KiB
+CHK REFUSE /mnt/raid/smarton/fasth3-c21u08/t924-a missing
+CHK REFUSE /mnt/raid/smarton/fasth3-c21u08/t924-b missing
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1707 mib=0 free_mib=0 files=5 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=6024 small=2 2KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1857 mib=0 free_mib=0 files=6 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=3900 small=0 0KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1661 mib=0 free_mib=0 files=2 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=10500 small=0 0KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-0d5718737a0f mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=11211 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-6922546cce57 mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=11111 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-606bbb2b9876 mib=264 free_mib=264 files=14915 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=9485 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-29a433ebbce3 mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=10525 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-4d95a9387816 mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=11107 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-77a54c85f2b5 mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=11064 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-b3c81d4fdda5 mib=263 free_mib=263 files=14911 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=11096 small=963 14601KiB
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tree-e6b750851e27 mib=263 free_mib=263 files=14912 notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0 newest_min=10889 small=963 14601KiB
+CHK_DONE
