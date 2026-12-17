@@ -15,7 +15,7 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
-from models.common.checkpoints import resolve_checkpoint
+from models.demos.common.prefill.checkpoints import resolve_checkpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.engram import EngramLayout, NgramHashState
 from models.demos.deepseek_v3_d_p.tt.v4.engram import EngramInputs
 
