@@ -28,6 +28,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -320,21 +321,18 @@ Tensor io_impl(
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
     // pages at the buffer's aligned page size).
-    // NAT5 (DESIGN 2.50): fp32 tiny tiles. The route before NAT5 (ttnn::typecast to bf16, then the tiny-tile plan)
-    // returned wrong data: ttnn::typecast of fp32 16x32 / 8x32 tiles on Blackhole is wrong from the second tile row on
-    // (QB2 290011: PCC 0.50 at 2 tile rows, 0.03 at 16; exact at one). The tiny-tile plans reading the fp32 tiles
-    // natively passed the io cells but were wrong on some plans (2048 x 2048: M 48 / 256 16x32, M 32 8x32), so the
-    // native read is not served yet: 16x32 tiles are retiled to 32x32 through row-major (exact for 16x32, measured on
-    // bf16; the fp32 32x32 path is native), 8x32 tiles are refused (ttnn's untilize of 8x32 tiles is wrong, NAT-5).
-    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32) {
-        const uint32_t th_ = a.tensor_spec().tile().get_height();
-        if (th_ != 16) {
-            refuse("a float32 activation in " + std::to_string(th_) +
-                   "x32 tiles is not supported: neither ttnn's typecast nor its untilize of these tiles is correct on "
-                   "Blackhole; pass 16x32 / 32x32 tiles");
-        }
-        a = keep(ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE));
-        io.push_back("in0: float32 16x32 tiles -> 32x32 (to_layout x2; ttnn's typecast of fp32 tiny tiles is wrong on BH)");
+    // NAT5 (DESIGN 2.50): fp32 tiny tiles are refused until the native read is right. The route before NAT5
+    // (ttnn::typecast to bf16) is wrong on Blackhole: typecast of fp32 16x32 / 8x32 tiles corrupts every tile row but
+    // the first (8x32: all of them); ttnn's untilize of fp32 16x32 tiles too (no retile is correct); and the tiny-tile
+    // plans' native fp32 read was wrong on some plans (QB2 290011, 2048 x 2048: M 48 / 256 16x32, M 32 8x32).
+    // tt-metal's matmul reads them correctly (Galaxy 290751), so this is an open item, not a tt-metal limit. Debug
+    // hook FP32_TINY=native keeps the native read (diagnosis only).
+    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32 &&
+        prim::debug::get_or("FP32_TINY", "") != "native") {
+        refuse("a float32 activation in " + std::to_string(a.tensor_spec().tile().get_height()) +
+               "x32 tiles is not served yet (open, DESIGN 2.50: ttnn's typecast / untilize of these tiles is wrong on "
+               "Blackhole, and the native read is not validated); pass 32x32 tiles, or fallback=True (ttnn.matmul "
+               "reads them correctly)");
     }
     // NAT-4: transpose_a is read in place by the 1D / 2D programs (the tt in0 sender's swapped tile strides, the tiles
     // transposed in compute, as tt-metal's 1D / 2D) for an interleaved [K, M] input in 32x32 tiles, one batch, an

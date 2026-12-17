@@ -839,7 +839,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
     finally:
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
-            _note_raw(t_raw, w0)
+            _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
     if getattr(program_config, "untilize_out", False):  # tt-metal's 1D config with a row-major output

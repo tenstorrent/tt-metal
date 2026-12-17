@@ -185,30 +185,20 @@ def test_nat5_in0_column_offset_refused(device):
 
 # --------------------------------------------------------------------------------------------- fp32 tiny tiles
 @pytest.mark.parametrize("K", [1024, 2048])
-@pytest.mark.parametrize("M", [16, 32, 48, 64, 128, 256])
-@pytest.mark.parametrize("odt", ["bf16", "fp32"])
-def test_nat5_fp32_tiny_tiles(device, M, K, odt):
-    """float32 activations in 16x32 tiles, correct at every M (vs torch and ttnn.matmul). Regression (NAT5, QB2 290011):
-    the route before NAT5 typecast the input to bf16 first, and ttnn.typecast of fp32 tiny tiles is wrong from the
-    second tile row on (PCC 0.50 at M 32 .. 0.03 at M 256); no io test had fp32 in tiny tiles (the tile tests use bf16,
-    the dtype tests 32x32 tiles). Now retiled to 32x32 through row-major (one conversion, listed in io), then native."""
-    N = K
-    w_t, w = ttw(device, K, N)
-    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=(16, 32))
-    odtt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32}[odt]
-    y = amm.matmul(a, w, dtype=odtt, compute_kernel_config=ckc())
-    li = amm.last_info(w)
-    assert any("float32 16x32" in s for s in li["io"]), li["io"]
-    ref = a_q @ w_t
-    got = ttnn.to_torch(y).float().reshape(ref.shape)
-    assert pcc(got, ref) >= 0.998, pcc(got, ref)
-    yt = ttnn.matmul(a, w, dtype=odtt, compute_kernel_config=ckc())
-    assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= 0.998
-
-
-def test_nat5_fp32_8x32_refused(device):
-    """float32 activations in 8x32 tiles: refused (neither ttnn's typecast nor its untilize of them is correct on BH)"""
-    w_t, w = ttw(device, 1024, 1024)
-    a, _ = act(device, (1, 1, 32, 1024), dtype=ttnn.float32, tile=(8, 32))
-    with pytest.raises(ValueError, match="float32 activation in 8x32"):
-        amm.matmul(a, w)
+@pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 48), ((16, 32), 64), ((16, 32), 128),
+                                     ((16, 32), 256), ((8, 32), 8), ((8, 32), 32)])
+def test_nat5_fp32_tiny_tiles(device, tile, M, K):
+    """float32 activations in 16x32 / 8x32 tiles: refused (open, DESIGN 2.50), and fallback=True gives the right result
+    (ttnn.matmul reads them correctly). Regression (NAT5): the route before NAT5 typecast the input to bf16, and
+    ttnn.typecast of fp32 tiny tiles is wrong on BH from the second tile row on (8x32: every row); no io test had fp32 in
+    tiny tiles. A bf16 weight: tt-metal refuses a block-float weight with 8-row tiles on its multicast configs."""
+    torch.manual_seed(0)
+    w_t = torch.randn(K, K) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=tile)
+    with pytest.raises(ValueError, match="float32 activation in"):
+        amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+    y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc(), fallback=True)
+    assert amm.last_info(w)["mode"] == "ttnn.matmul"
+    ref = a_q @ ttnn.to_torch(w).float()
+    assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.998
