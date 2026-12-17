@@ -579,7 +579,7 @@ inline void topk_xl_perf_math_drain_copy(std::uint32_t elements, std::uint32_t d
             return;
         }
 
-        math_unpack_to_dest_math_ready();
+        math_unpack_to_dest_math_ready_risc_ack();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);

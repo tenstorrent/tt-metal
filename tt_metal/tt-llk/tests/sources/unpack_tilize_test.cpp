@@ -18,6 +18,11 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// UNPACK_TILIZE_MAIN (driver flag): the unpack is _llk_unpack_tilize_main_ and the math thread takes its MATH_DONE post back itself (Blackhole only)
+#ifndef UNPACK_TILIZE_MAIN
+#define UNPACK_TILIZE_MAIN 0
+#endif
+
 static_assert(PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE, "Math isolation not supported for unpack_tilize");
 
 #ifdef LLK_TRISC_UNPACK
@@ -50,7 +55,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
         {
             // Zero aliases bottom faces to top faces on Wormhole, so perf must use the functional block stride too.
-            const std::uint32_t block_ct_dim = _llk_unpack_tilize_block_ct_dim_wrapper_(BLOCK_CT_DIM);
+            [[maybe_unused]] const std::uint32_t block_ct_dim = _llk_unpack_tilize_block_ct_dim_wrapper_(BLOCK_CT_DIM);
 
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -58,6 +63,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; ++i)
                 {
                     const std::uint32_t tile_row_addr = L1_ADDRESS(buffer_A[read_offset]);
+#if UNPACK_TILIZE_MAIN && defined(ARCH_BLACKHOLE)
+                    for (std::uint32_t j = 0; j < BLOCK_CT_DIM; ++j)
+                    {
+                        _llk_unpack_tilize_main_(tile_row_addr, j, formats.unpack_A_src, formats.unpack_A_dst, FACE_R_DIM, num_faces, false /*narrow_tile*/);
+                    }
+                    read_offset += BLOCK_CT_DIM;
+                    continue;
+#endif
                     for (std::uint32_t j = 0; j < BLOCK_CT_DIM; ++j)
                     {
                         _llk_unpack_tilize_wrapper_(
@@ -80,6 +93,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_unpack_wrappers.h"
 
 using namespace ckernel;
+
+#ifdef ARCH_BLACKHOLE
+// The math thread's side of the unpack to dest handshake: the RISC-acknowledged one with the unpack's _llk_unpack_tilize_main_, else the
+// default post and take pair
+template <>
+struct u2d_math_risc_ack<is_fp32_dest_acc_en>
+{
+    static constexpr bool value = UNPACK_TILIZE_MAIN != 0;
+};
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {

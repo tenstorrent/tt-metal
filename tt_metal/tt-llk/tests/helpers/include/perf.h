@@ -593,7 +593,11 @@ inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
     for (std::uint32_t tile = 0; tile < tiles; ++tile)
     {
         (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+#if defined(ARCH_BLACKHOLE)
+        ckernel::unpacker::wait_for_dest_available_unpack_to_dest_max(); // main's wait, kept under this name by the block-unpack change
+#else
         ckernel::unpacker::wait_for_dest_available();
+#endif
         ckernel::t6_semaphore_post<ckernel::p_stall::UNPACK0>(ckernel::semaphore::UNPACK_TO_DEST);
     }
 }
