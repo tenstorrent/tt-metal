@@ -100,6 +100,14 @@
      "reason": "header comment of the copy: main's matmul unpack API at 12b92d233e, verbatim in its own namespace, over main's LLK copy"
     },
     {
+     "original_first_line": "#include \"llk_kernel_flags.h\"",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 0,
+     "sha256": "8f727bfe0477b954",
+     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
+    },
+    {
      "original_first_line": "",
      "copy_first_line": "#include \"llk_unpack_AB_matmul_main_lib.h\"",
      "original_lines": 0,
@@ -116,12 +124,12 @@
      "reason": "the copy opens namespace mm_main"
     },
     {
-     "original_first_line": "// Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is",
+     "original_first_line": "// matmul_kernel_ttsync of the kernel's JIT inputs",
      "copy_first_line": "// Unified cores of the CB-id API below. The LLKOperand API (experimental/2_0/) calls the global versions in",
-     "original_lines": 4,
+     "original_lines": 15,
      "copy_lines": 4,
-     "sha256": "1c5bf79b2a394134",
-     "reason": "comment on the unified cores: the copy's cores serve the CB-id API only, the LLKOperand API (experimental/2_0/) calls the global versions in llk_unpack_AB_matmul_api.h"
+     "sha256": "cc959bd0caa14488",
+     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
     },
     {
      "original_first_line": "}",

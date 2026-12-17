@@ -16,9 +16,9 @@
     {
      "original_first_line": "#include \"ckernel_include.h\"",
      "copy_first_line": "#include \"llk_math_matmul.h\"",
-     "original_lines": 12,
+     "original_lines": 13,
      "copy_lines": 1,
-     "sha256": "37f43e45ddcc58b5",
+     "sha256": "d0b5e6b440a64e99",
      "reason": "includes: the copy includes llk_math_matmul.h (which carries the original's includes) instead of repeating its own"
     },
     {
@@ -38,12 +38,20 @@
      "reason": "the original's using namespace ckernel and its hal_lib MVMUL helpers are not repeated (the copy uses the original's); the comment on the row MOP ct_dim / rt_dim counters adds that this namespace keeps its own counters, so the init and the calls of a row MOP kernel must all come from this copy"
     },
     {
-     "original_first_line": "namespace ckernel::math",
+     "original_first_line": "// Whether the default math path should run the row form (tile_mop false) for the keys a kernel fixes at compile time;",
+     "copy_first_line": "",
+     "original_lines": 9,
+     "copy_lines": 0,
+     "sha256": "eb57922146c29ff9",
+     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
+    },
+    {
+     "original_first_line": "",
      "copy_first_line": "",
      "original_lines": 7,
      "copy_lines": 0,
-     "sha256": "cd9a3ae118dc2cb0",
-     "reason": "matmul_mop_throttle_level (ckernel::math) stays in the original and is shared with the copy, as the header comment of the copy says"
+     "sha256": "e1973e576b05efd6",
+     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
     },
     {
      "original_first_line": " * @tparam tile_mop: Defaults to true, main's one MOP per output tile, as in the metal API (llk_math_matmul_api.h); not read by any kernel in this change.",
@@ -134,10 +142,10 @@
     {
      "original_first_line": "inline void llk_math_matmul_init_impl(",
      "copy_first_line": "",
-     "original_lines": 29,
+     "original_lines": 80,
      "copy_lines": 0,
-     "sha256": "16c4309b292f33ca",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "e49cea8e171fd208",
+     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
     },
     {
      "original_first_line": "    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop>(",
