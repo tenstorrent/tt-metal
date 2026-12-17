@@ -3593,8 +3593,9 @@ struct SubList {  // P7: at most eight subblocks (three + W32's taller ones), no
     const SubOpt* end() const { return v.data() + n; }
 };
 
-// AMM_2D_FORCE (CMO debug hook, C++ only, DESIGN.md 2.32): "pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
-// configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
+// AMM_2D_FORCE (CMO debug hook, C++ only, DESIGN.md 2.32): "pcm:pcn:ibw:sh:sw:gx:gy:in0:rem[:ra]" keeps only the 2D
+// configurations that match ("-" = any field; in0 amm | tt; W32: ra 0 | 1, the read-ahead in1 sender) - to time a given
+// 2D pick on hardware
 // (an environment variable read by force_filter(), not a _debug.py table entry; default unset: no filter)
 struct ForceFilter {
     bool on = false;
@@ -3605,7 +3606,8 @@ struct ForceFilter {
         }
         auto ok = [&](size_t i, uint32_t v) { return fs[i] == "-" || uint32_t(std::stoul(fs[i])) == v; };
         return ok(0, c.pcm) && ok(1, c.pcn) && ok(2, c.ibw) && ok(3, c.sh) && ok(4, c.sw) && ok(5, c.grid_x) &&
-               ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem);
+               ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem) &&
+               ok(9, c.read_ahead ? 1u : 0u);
     }
 };
 ForceFilter force_filter() {
@@ -3624,7 +3626,7 @@ ForceFilter force_filter() {
                 cur.push_back(*p);
             }
         }
-        ff.fs.resize(9, "-");
+        ff.fs.resize(10, "-");
     }
     return ff;
 }
