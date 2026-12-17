@@ -9950,6 +9950,19 @@ stamped clock per hook; `tools/clkan.py` / `tools/clkdbg.py`: solved vs stamped 
   - Mechanism confirmed. The 2D_NATW move passes on QB2.
   - The die runs the natural-order program at 1.22 GHz, against 1.344 for the scattered one (§2.49 C7: the idle
     write phase lowers its power).
+- **Device, Galaxy (exabox 289685, bh-glx-110-a08u20, the 0x3ffb chip, tree a4d1828ecbd = 0c6052e7798 + the 2D_RXLAW
+  hook (default off); reset first, end reset served, host reset on exit rc=0).** ws_p512 (a / b):
+  - In place: natw 50.069 / 50.232 us at 0.83 GHz; old 54.697 / 55.152 at 1.04-1.05 GHz; owl 54.704 / 55.059.
+  - Prepared: 49.98-50.08 in every arm. tt (ds r3 ci8 ibw4 acc1): 107.09 / 107.16.
+  - natw in place is 0.913 of old and 0.468 of tt, and equals the prepared weight. The 2D_NATW move passes on the Galaxy
+    too. Its cycle saving is partly paid back in clock under the 75 W cap: the scattered program idles in its write
+    phase and runs at 1.04 GHz.
+- **Default.** natw is picked only when the output's write links are priced (2D_OWL1). Turning 2D_OWL1 on brings back
+  its failing Galaxy move, bs_rm_m1024 in place tr 3/7/16 -> 4/6/8 (measured +14.3 %, R2D-1). That holds even when OWL1
+  is limited to calls where natw applies (in-place permuted weight + L1-sharded output): bs_rm_m1024 in place is such a
+  call, and under OWL1 its best plan, strips or natw, is the untransposed 4/6/8. 2D_NATW therefore stays a hook until
+  R2D-1 is priced. Then 2D_NATW and 2D_OWL1 land together. Their remaining moves are ws_p512 in place (natw: QB2 0.815,
+  Galaxy 0.913) and OWL1's QB2 moves (measured pass, §2.45).
 
 **2D_RESP / 2D_QPATH / 2D_OWL1 against 286143 (Galaxy) and 286144 / 286188 (QB2): held, and why.** Each arm was priced
 forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_286143.txt`, `arms_qb2.txt`):
@@ -9983,7 +9996,16 @@ forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_28614
      scatter. OWL1's write links put the untransposed bs_rm writes at 6864 / 8448 flits (natural / permuted) against
      16896 transposed, the opposite of the device's order. The candidates are on the read side: the in0 senders of a
      block-sharded input reading two senders per shard row (in0_shard_cap prices the shard core's port only, not the
-     routes), and the K-row bank pattern of pcm 4 / pcn 6. Not found here (§4 R2D-1).
+     routes), and the K-row bank pattern of pcm 4 / pcn 6 (§4 R2D-1).
+     - Galaxy zones (289685, bs_rm_m1024 prepared, forced). Untransposed 4/6/8 1x3 pad: kernel span 67.4k / 67.0k
+       cycles against a price of 60.5k. Transposed 3/7/16 1x4: 64.2k / 63.9k against 59.6k.
+     - Transposed, the steady block period is 10.9k (priced 11237) and the fill is as priced.
+     - Untransposed, the steady period is 6.6-6.9k (priced 6494, +3-6 %). On top of that come two in0-side losses:
+       - the fill: the slowest core's block-0 in0 lands at 10.1k (median core 0.7k; the priced fill is 4.4k);
+       - a persistent row skew: every block the slowest core's in0 lands 2.2-2.6k after the median core's.
+     - The untransposed tt in0 senders read the block-sharded activation from the shard cores. Shard (rb, cb) sits on
+       core (cb, rb), so two senders per shard row read a K block from one core, and in0_shard_cap prices that core's
+       port only. Not priced yet.
   2. **The 2D block-depth loss.** ibw 16 vs 8 measured +5.8 % (dt_dn tr), +1.9 % (bs_cm_m256 prep, Galaxy) and -3.2 %
      (bs_cm_m1024 prep, QB2). Both directions occur and the price has neither (as 1D's BLK-1, §2.46) (§4 R2D-2).
      - QB2 zones (289684, dt_dn_bf16_bf4_m1024 in place, tr 3/7 1x4 amm, forced; kernel span 100.6k / 101.5k cycles at
@@ -10034,7 +10056,15 @@ at S = 1 + 0.5 f of its data time, f the share of its time the other flow interl
       q27_down_p4k in place (a 0.004 % tie), tra_m128_k4096 in place and prep, ttt8_ff1_p512 in place and prep,
       w32_m1024 in place.
     - Per-die: QB2 d1-d3 bs_cm / bs_rm_m256 prep, q27_o_p512 in place, tra_m128_k4096 in place and prep.
-- Device: the ABBA old / new of these moves is in the R2D jobs (below). It lands if every move measures new <= old.
+- Device, Galaxy 289685 (amm old / new, each arm its own process; a / b means):
+  - q27_o_p512 in place: 53.19 / 53.19 us;
+  - tra_m128_k4096 prep: 25.62 / 25.63;
+  - w32_m1024 in place: 131.78 / 131.86 (+0.06 %).
+  The recorded plans of old and new are the same on this chip, so none of the three Galaxy moves happens on this die,
+  and they tie.
+- Device, QB2: exabox 290143 (pending). Its first attempt (289684) ran a tree without the hook.
+- Landing: 2D_RXLAW lands if every QB2 move measures new <= old (bs_cm / bs_rm_m256 prep, tra_m128_k4096 in place and
+  prep, w32_m1024 in place, ttt8_ff1_p512, q27_down_p4k). Each cell is already far below tt.
 
 ## 3. Rejected or removed: do not retry
 
