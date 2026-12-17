@@ -35,6 +35,8 @@ FP32_TILE_BYTES = 4096
 HALVES = 2  # one half per ring direction (R7 one-direction ring = 1, rejected)
 D_STREAM = 2  # streamed operand windows in flight
 D_FIN = 2  # cb_finished piece slots
+# Line plans take LINE_D_FIN cb_finished slots when that keeps the plan's K-block (see _tune_plan)
+LINE_D_FIN = 4
 D_STAGE = 8  # cb_port_stage packets
 # Port pipeline (Refinement 3). The port reader keeps up to PORT_READ_DEPTH packet pulls in flight across the cores it
 # serves (trid ring; 1 = the old read / barrier / push per packet). The port sender sends up to STAGE_BATCH packets,
@@ -147,7 +149,7 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows", "port_noc",
-# "line_order", "dest_sync", "line_rotate".
+# "line_order", "dest_sync", "line_rotate", "d_fin".
 _PLAN_OVERRIDES: dict = {}
 # perf work only: TT_MRS_OVERRIDES='{"C": 1}' pins knobs from the environment (merged in at import)
 _PLAN_OVERRIDES.update(json.loads(os.environ.get("TT_MRS_OVERRIDES") or "{}"))
@@ -313,6 +315,7 @@ class Plan:
     w_tile_bytes: int
     footprint: int = 0
     budget: int = 0
+    d_fin: int = D_FIN  # cb_finished piece slots
     full_sync: bool = False  # DEST full sync (DEST_SYNC / the caller's dst_full_sync_en); sets sb_limit
     extra: dict = field(default_factory=dict)
 
@@ -426,7 +429,7 @@ def _footprint(plan, schedule, fin=None):
     spill += plan.spill_pages * FP32_TILE_BYTES if (fin or _finish()) == "hold" else 0  # cb_hold
     fwd, bwd = _landing_pages_per_dir(plan.G, plan.C, schedule)
     land = (max(fwd, bwd) if schedule == RING else fwd + bwd) * P
-    return a + w + spill + (D_FIN * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
+    return a + w + spill + (plan.d_fin * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
 
 
 def _divisors_desc(n):
@@ -463,9 +466,36 @@ def _choose_residency(plan, schedule):
     return False
 
 
+def _tune_plan(plan, schedule):
+    """Two measured refinements on top of the largest K-block that fits (eval/ccl_perf, fastest chip, LoudBox 1x4,
+    2026-12-15/16; each change only where it keeps the plan inside the L1 budget):
+
+    Ring, one K-block (nkb = 1): run two K-blocks (kb = the largest divisor of Kt <= Kt / 2). Forced kb = Kt / 2:
+    mimo_v26_flash_o_proj -10.3%, kimi_k31_q_a_proj_rows -5.7%, deepseek_v3_q_a_proj -3.7%, glm53_q_a_proj_rows
+    -3.3%, kimi_k31_o_proj -3.3%, kimi_k27_dflash_fc +0.2%. The same cut on Line plans measures 0 to +0.5%.
+
+    Line: LINE_D_FIN cb_finished slots when the plan's K-block still fits (kimi_k3_o_proj -4.6%; kda_o_proj,
+    q_a_proj, dspark_fc, dense_ffn_down_packed4 within +-0.3%). Where the extra slots would cost K-block size it
+    keeps D_FIN: kimi_k3_dense_ffn_down with D_FIN = 4 drops kb 12 -> 8 and runs +13.8%.
+    """
+    if schedule == RING and plan.nkb == 1 and plan.Kt >= 2:
+        kb = plan.kb
+        half = max(d for d in range(1, plan.Kt // 2 + 1) if plan.Kt % d == 0)
+        if not _with_modes(plan, schedule, plan.a_mode, plan.w_mode, half):
+            _with_modes(plan, schedule, plan.a_mode, plan.w_mode, kb)
+    if schedule == LINE and plan.d_fin < LINE_D_FIN:
+        d_fin = plan.d_fin
+        plan.d_fin = LINE_D_FIN
+        if not _with_modes(plan, schedule, plan.a_mode, plan.w_mode, plan.kb):
+            plan.d_fin = d_fin
+            _with_modes(plan, schedule, plan.a_mode, plan.w_mode, plan.kb)
+
+
 def _apply_overrides(plan, schedule):
     ov = _PLAN_OVERRIDES
-    if "a_mode" in ov or "w_mode" in ov or "kb" in ov:
+    if "d_fin" in ov:
+        plan.d_fin = int(ov["d_fin"])
+    if "a_mode" in ov or "w_mode" in ov or "kb" in ov or "d_fin" in ov:
         _with_modes(plan, schedule, ov.get("a_mode", plan.a_mode), ov.get("w_mode", plan.w_mode), ov.get("kb", plan.kb))
 
 
@@ -602,6 +632,7 @@ def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_d
             f"matmul_reduce_scatter: no chunk count fits L1 for A{tuple(a_shape)} W{tuple(w_shape)} "
             f"(footprint {plan.footprint} > budget {plan.budget}; the short-side cut C_short is not built)"
         )
+    _tune_plan(plan, schedule)
     _apply_overrides(plan, schedule)
     return plan
 
@@ -936,7 +967,7 @@ def create_mesh_program_descriptor(
     max_served = rect_w * gy  # a port serves at most the whole rectangle (Line, L = 1)
     mbox_words = max_served * (MBOX_STRIDE // 4)
     mbox = _mailbox(mesh, plan, L, mbox_words)
-    fin_pages = D_FIN * P
+    fin_pages = plan.d_fin * P
     slots = _slots(mesh, plan, fin_pages + D_land_fwd * P + (0 if alias else D_land_bwd * P))
     slots_addr = int(slots.buffer_address())
     fin_bytes = fin_pages * BF16_TILE_BYTES
@@ -1061,11 +1092,11 @@ def create_mesh_program_descriptor(
         ]
         return reader_ct, compute_ct
 
-    writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, plan.sb_limit, *o_ct]
+    writer_ct = [C, NI, P, P, plan.d_fin, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, plan.sb_limit, *o_ct]
     port_reader_ct = [
         C,
         P,
-        D_FIN,
+        plan.d_fin,
         pkt_tiles,
         d_stage,
         plan.lines_m,

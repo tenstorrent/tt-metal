@@ -116,13 +116,14 @@ A port's sender runs on NoC0 and its reader on NoC1 when its link's Ethernet cor
 |---|---|---|
 | 0 `cb_act_window` / 1 `cb_weight_window` | A / W windows. The owner-invariant operand is resident when it fits (CALL, or STEP per ring step); otherwise it streams in `kb`-wide K-windows. | resident: exactly the slab set. Streamed: `D_STREAM = 2` windows. |
 | 2 `cb_partial_spill` | fp32 partial between K-blocks (`UnpackToDestFp32`) | one piece, only if `Kt/kb > 1` |
-| 3 `cb_finished` | bf16 finished pieces, backed by an L1 scratch tensor so ports can read them remotely | `D_FIN = 2` piece slots |
+| 3 `cb_finished` | bf16 finished pieces, backed by an L1 scratch tensor so ports can read them remotely | `D_FIN = 2` piece slots (`LINE_D_FIN = 4` on Line when the K-block still fits) |
 | 4 / 5 `cb_landing_fwd` / `_bwd` | arrivals written directly by the fabric, scratch-backed, same address on every chip | all arrivals per call where L1 allows, so upstream credits are not needed |
 | 7 `cb_hold` | fp32 matmul result on Line end chips (hold finish) | one piece |
 | 8 `cb_port_stage` | one fabric packet per page (`min(max payload / 2048, core tiles)`: 7 tiles at the production 14 KiB payload) | `D_STAGE = 8` |
 
 **Knobs at their current values.** `HALVES = 2`, `C` from the host rule, `kb` the largest fitting divisor of Kt
-(end chips on Line: `≤ Kt/4`, `END_POLICY = "first_send"`), `D_STREAM = 2`, `D_FIN = 2`, `D_STAGE = 8`,
+(Ring with one K-block: the largest divisor `≤ Kt/2`; end chips on Line: `≤ Kt/4`, `END_POLICY = "first_send"`),
+`D_STREAM = 2`, `D_FIN = 2` (Line: 4 when the K-block still fits), `D_STAGE = 8`,
 `PORT_READ_DEPTH = 4`, `STAGE_BATCH = 4`, `ARRIVAL_FLUSH_GROUP = 8`, `PORT_ROWS = "top"`, `PORT_NOC = "far"`,
 `LINE_ORDER = "arrival"`, `LINE_ROTATE = "piece"`, `SENDER_PLACEMENT = "Staggered"`, `ASYNC_MCAST = True`,
 `MCAST_ROUND_TILES = 0` (one multicast round per window), `DEST_SYNC = "caller"`.
