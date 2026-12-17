@@ -1123,8 +1123,10 @@
     export PREFILL_CHUNKED=1
     export PREFILL_CHUNK_SIZE=5120
     export PREFILL_TPS_ITERS=1
+    # One weight load, two goldens: the text one, then its first 4096 tokens with an image (pasta) in front of token 2048.
     mpirun --pernode --tag-output bash -lc '
-      python3 models/demos/minimax_m3/tests/galaxy_prefill_kv_pcc.py
+      printf "trace=longbook_56320\ntrace=longbook_pasta_4674\n" > /tmp/m3_kv_runs.txt
+      PREFILL_RUNS=/tmp/m3_kv_runs.txt python3 models/demos/minimax_m3/tests/galaxy_prefill_kv_pcc.py
     '
   test_type: minimax_prefill_kv_pcc
   test_tags: [minimax_m3, transformer, kv_cache]

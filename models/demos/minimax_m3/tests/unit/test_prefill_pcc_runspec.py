@@ -9,10 +9,15 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from models.common.utils import blockcyclic_positions
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tests import galaxy_prefill_kv_pcc as h
 from models.demos.minimax_m3.tt.runners.prefill_kv_validation import naturalize_kv_block
 
@@ -130,3 +135,32 @@ def test_bounded_slot_read_matches_full_read(sp, chunk, cap_chunks, n_tokens):
     got_bounded = naturalize_kv_block(bounded_block[0, 0], n_tokens, sp, chunk, seq_read)
     expect = natural[0, 0, :n_tokens]
     assert torch.equal(got_full, expect) and torch.equal(got_bounded, expect)
+
+
+@pytest.fixture
+def image_trace(tmp_path):
+    rows = torch.randn(4, 32).to(torch.bfloat16)
+    images = [{"start_pos": 6, "num_tokens": 4}]
+    (tmp_path / "metadata.json").write_text(json.dumps({"token_ids": list(range(16)), "images": images}))
+    save_file({"rows": rows}, str(tmp_path / "image_rows.safetensors"))
+    return str(tmp_path), rows
+
+
+def test_trace_image_rows_land_at_their_positions(image_trace):
+    trace, rows = image_trace
+    reader = h.TraceImageReader(trace, 32)
+    chunks = [PrefillChunk(0, 0, 8), PrefillChunk(0, 8, 16), PrefillChunk(0, 0, 0)]
+    refs = reader.refs(chunks)
+    assert [r.chunk_index for r in refs] == [0, 1]  # the image spans both real chunks
+    values = dict(zip([r.media_key for r in refs], reader.fetch_batch(refs)))
+    plan = plan_media_splice(refs, chunks, lambda r: media_format.embeddings(values[r.media_key], 32), 1, 8, True)
+    table = np.zeros((1 + int(plan.is_img.sum()), 32), np.uint16)
+    for run in plan.runs:
+        table[run.slot : run.slot + len(run.rows)] = run.rows
+    assert plan.is_img.nonzero().flatten().tolist() == [6, 7, 8, 9]
+    assert np.array_equal(table[plan.lookup[0, 6:10].numpy()], rows.view(torch.int16).numpy().view(np.uint16))
+
+
+def test_runspec_rejects_isl_on_image_trace(image_trace, expect_error):
+    with expect_error(ValueError, "has images"):
+        h.RunSpec.parse(f"trace={image_trace[0]} isl=8", None)
