@@ -1170,7 +1170,7 @@ def clock(device):
     return dict(_op().automatmul_clock(device))
 
 
-def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False):
+def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False, role=None):
     """CAL (DESIGN.md §2.57): measure this device's TDP contour (AICLK against activity, per precision) with
     automatmul's own L1-resident compute probe, telemetry-free, and write it to the mesh's cache record
     (~/.cache/automatmul/contour_<chip ids>.json, or AMM_CACHE_DIR), which later processes read for this mesh (checked
@@ -1178,11 +1178,15 @@ def calibrate(device, *, precisions=None, cores=None, write=True, install=True, 
     device's). Opt-in and never run on its own: run it with the device otherwise idle (~1 s per point on a QB2, ~4 s on
     a Galaxy chip; 12 precisions x up to 9 core counts by default). precisions: [(dtype, fidelity)], dtype "bf16" |
     "bf8" | "bf4", fidelity "LoFi" | "HiFi2" | "HiFi4" (+ "|d16" for the bf16-Dst probe); cores: a subset of
-    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. -> the record (dict)."""
+    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. role (CAL-1, DESIGN.md
+    §2.57 item 5): a role-pure probe on the same program factory instead of the contour probe, e.g. "dram_strip:16384",
+    "noc_far:8192", "duty:10340", "sfpu_all", "in0:fp32" (calibrate.hpp); its points are returned, nothing is written or
+    installed. -> the record (dict)."""
     import json
 
     rec = _op().automatmul_calibrate(device, KDIR, [tuple(p) for p in (precisions or [])], list(cores or []),
-                                     bool(write), True, bool(install), 2.0, bool(verbose))
+                                     bool(write), True, bool(install), 2.0 if not role else 0.0, bool(verbose),
+                                     str(role or ""))
     return json.loads(rec)
 
 

@@ -703,7 +703,7 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_calibrate",
         [](tt::tt_metal::distributed::MeshDevice* device, const std::string& kernel_dir,
            const std::vector<std::pair<std::string, std::string>>& precisions, const std::vector<int>& cores, bool write,
-           bool merge, bool install, double warm_s, bool verbose) {
+           bool merge, bool install, double warm_s, bool verbose, const std::string& role) {
             amm::CalibrateOptions o;
             o.precisions = precisions;
             o.cores = cores;
@@ -713,12 +713,15 @@ void bind_automatmul(nb::module_& mod) {
             o.warm_s = warm_s;
             o.verbose = verbose;
             o.kernel_dir = kernel_dir;
+            o.role = role;
             return amm::calibrate(device, o);
         },
         nb::arg("device"), nb::arg("kernel_dir"), nb::arg("precisions") = std::vector<std::pair<std::string, std::string>>{},
         nb::arg("cores") = std::vector<int>{}, nb::arg("write") = true, nb::arg("merge") = true, nb::arg("install") = true,
-        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::call_guard<nb::gil_scoped_release>(),
-        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text.)doc");
+        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::arg("role") = std::string(),
+        nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text. role (CAL-1): a role
+        probe instead (calibrate.hpp CalibrateOptions::role), nothing written or installed.)doc");
     mod.def(
         "automatmul_reload_contour",
         [](tt::tt_metal::distributed::MeshDevice* device) { amm::reload_contour(device); }, nb::arg("device"),
