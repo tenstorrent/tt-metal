@@ -1455,6 +1455,7 @@ def _fake_spec(md, U, n, force, cap, keff):
     class S:
         _accept_commit_draft = SD.SpecDecoder._accept_commit_draft
         _commit_draft = SD.SpecDecoder._commit_draft
+        _spec2_draft = SD.SpecDecoder._spec2_draft
 
         def commit(self, m):
             self.got["idx3"] = m

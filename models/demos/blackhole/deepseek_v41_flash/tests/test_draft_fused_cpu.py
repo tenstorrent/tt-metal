@@ -1106,6 +1106,7 @@ def test_accept_fuse_dispatch(monkeypatch, on):
     class S:
         _accept_commit_draft = SD.SpecDecoder._accept_commit_draft
         _commit_draft = SD.SpecDecoder._commit_draft
+        _spec2_draft = SD.SpecDecoder._spec2_draft
 
         def commit(self, m):
             got["commit"] = m
