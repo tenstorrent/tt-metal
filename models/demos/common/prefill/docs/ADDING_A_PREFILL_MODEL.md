@@ -316,7 +316,7 @@ rows; then set `supports_media = True`. The runner refuses `PREFILL_MEDIA_MAX_RE
 `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs an
 adapter that sets `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1` (Kimi-K3.1, packed or one chunk per forward).
 For traced single-chunk Kimi calls with refs, pass the host `slot_id`, `actual_start` and `actual_end` from the
-same record as `metadata_msg`: the bounds place the image rows, and a failed fetch is reported against that slot.
+same record as `metadata_msg`: the bounds place the media rows, and a failed fetch is reported against that slot.
 Text-only replays can read all three from device metadata. The model-independent parts are
 `media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
 `media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's

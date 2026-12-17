@@ -176,10 +176,10 @@ def _schedule1(mesh_device):
     return lengths, forwards
 
 
-def _schedule1_images(mesh_device):
-    """Images for `_schedule1`, as (user, start, tokens, seed): one crossing user 0's chunk boundary (forward 0 holds
-    its head, forward 2 resumes it mid-image) and one inside user 1's first chunk. Forward 3 is text-only after a
-    forward with an image."""
+def _schedule1_media(mesh_device):
+    """Media items for `_schedule1`, as (user, start, tokens, seed): one crossing user 0's chunk boundary (forward 0
+    holds its head, forward 2 resumes it partway) and one inside user 1's first chunk. Forward 3 is text-only after
+    a forward with media."""
     C = stage_layout(mesh_device).chunk
     return [(0, C - 96, 256, 0), (1, 64, 200, 1)]
 
@@ -678,9 +678,9 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     splits), and each eager forward's MoE calls must count exactly its real rows' picks (real rows x
     NUM_EXPERTS_PER_TOKEN): a routed pad or empty-position row, or a dropped real row, changes the total.
 
-    ``images`` (`_schedule4_images`, `_schedule1_images`): splice stub image rows on the first rank, traced (staged before each replay)
-    and eager alike (KimiMediaSplice), then also run the eager forwards text-only into slots 8..11: each user with
-    an image must hold KV that differs from its text-only run."""
+    ``images`` (`_schedule4_images`, `_schedule1_media`): splice stub image rows on the first rank, traced (staged
+    before each replay) and eager alike (KimiMediaSplice), then also run the eager forwards text-only into slots
+    8..11: each user with an image must hold KV that differs from its text-only run."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     media = images is not None
     lengths, forwards = schedule(mesh_device)
@@ -853,12 +853,12 @@ def test_k31_packed_traced_media_matches_eager(mesh_device, device_params):
     indirect=["mesh_device", "device_params"],
 )
 def test_k31_single_chunk_traced_media_matches_eager(mesh_device, device_params):
-    """test_k31_packed_traced_media_matches_eager at one chunk per forward (`_schedule1`, `_schedule1_images`): the
+    """test_k31_packed_traced_media_matches_eager at one chunk per forward (`_schedule1`, `_schedule1_media`): the
     single capture, through prefill_chunk with the received metadata's ref slots after the chunk record, must leave
     the KV, index cache and KDA carries eager media leaves, bit for bit, with no replay compiling a program; and
-    every user with an image must hold KV that differs from a text-only run of the same tokens."""
+    every user with media must hold KV that differs from a text-only run of the same tokens."""
     _traced_matches_eager(
-        mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, images=_schedule1_images(mesh_device)
+        mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, images=_schedule1_media(mesh_device)
     )
 
 

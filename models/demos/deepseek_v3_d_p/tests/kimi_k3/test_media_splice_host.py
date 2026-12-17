@@ -842,7 +842,7 @@ def test_single_chunk_media_failure_requires_and_reports_the_host_slot(monkeypat
     sink.chunk_failed.assert_not_called()
     assert not replay
 
-    # A missing image fails exactly the named request, including when slot zero is legitimate.
+    # A missing media item fails exactly the named request, including when slot zero is legitimate.
     for slot in (7, 0):
         runtime.prefill_chunk(object(), object(), slot, 32, 64, **media)
     assert sink.chunk_failed.call_args_list == [call(7, 32, 64), call(0, 32, 64)]

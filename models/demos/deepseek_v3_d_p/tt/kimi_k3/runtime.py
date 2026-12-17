@@ -422,7 +422,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """Validate the KDA bounds, then defer to the shared runtime.
 
         ``media_refs`` is popped before bind_partial: the shared signature does not name it, and the
-        runner passes it whenever the forward has images. Eager forwards take it from a one-shot
+        runner passes it whenever the forward has media. Eager forwards take it from a one-shot
         hook; traced forwards stage the rows before replay and use the host slot to report fetch failures.
         """
         media_refs = kwargs.pop("media_refs", ())
@@ -483,7 +483,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 self.model.media_refs_hook = None
 
     def _stage_traced_media(self, chunks, media_refs) -> None:
-        """Write one traced forward's image rows into the splice's persistent buffers before its replay. Every
+        """Write one traced forward's media rows into the splice's persistent buffers before its replay. Every
         forward, refs or not: a refless one clears what the previous forward staged. After the chunk and ref checks,
         so a refused forward leaves the buffers as the last replay read them."""
         traced_media = self.model.traced_media
