@@ -1287,3 +1287,37 @@ Owed, in order:
 3. j21 (tx10 sound 45-50): c21-j21.sound.txt against lines 1064-1077; 'VERDICT tx10 sound 45-50: ...'; touch c21-j21.read.
 4. MESSAGE-draft.md placeholders, TABLE-draft.md -> TABLE.md, result.json (the one of 17:29 PST is stale).
 Wait probe: bash tt-project/t1971/probe-8173b.sh (0 once j20 or j21 results are back).
+
+## State, run 8205, 17:52 PST 12-16 (after the 17:45 PST update, turn 8212.3)
+
+Update taken: st10p4 and tx10p4 are closed as 'stays off' (order o1103 closed). Left, in this order: j20 (seeds 45-50 of
+fl10p4 and st6, background ratio with the flicker and hair lines; a seed past 1.25 goes out as a ROWS line at once),
+j21 (tx10 loudness on seeds 45-50), then the final table and the hand-off.
+
+Done since the block above:
+- Follow-up note to ltx-rt-mac b96affcefa41abe1 (about 17:45 PST): the blind look at the st10p4 seed 47 pair is no
+  longer needed. If it sends a verdict anyway, report it as given.
+- st5p4 look and pairs: `/home/smarton/fasth3/private/lcm-device-step-picker/st5p4-pairs/` (five pairs, off left, on
+  right, and README.md); note 'ROWS look st5p4' posted about 17:46 PST. The cell stays off.
+- fl5p4's CPU rescore (detached job t1971-dd46) stopped by its pid; no scoring process had started. Its look and pairs
+  are dropped (the coordinator's decision).
+- Drafts committed (6961d7137f4a): MESSAGE-draft.md and TABLE-draft.md.
+- Helpers committed (8cee804395ff): `bgx1971.py <cell>...` prints a cell's background ratios a seed and the seeds past
+  1.25; `msg1971.py FILL.json` fills MESSAGE-draft.md's placeholders (TIME, HEADLINE, TX10_J21, TX10_V, ST6_J20,
+  FL10P4_J20, OPEN) and refuses a left or unused key. The interim fill: `/home/smarton/fasth3/data/t1971/msg/fill-interim.json`.
+
+Lane: j20-c2 ended 17:50 PST (rc 0, 187 s); j20 back 17:51 PST with 24 clips, 2 cells done. The chain (pgid 1543548)
+then runs after-j20.sh (pairs, picture rows on yyz2-c31u02, seeds1971.py) and after it j21.
+
+Exact next steps (a wake does these):
+1. `bash tt-project/t1971/probe-8173b.sh` exits 0: for each job with 'all cells done' in
+   `/home/smarton/fasth3/data/t1971/c21.state` and no `c21-<job>.read` file:
+   - j20: read `/home/smarton/fasth3/data/t1971/c21-j20.verdict.txt` against the lines written above (fl10p4 flicker
+     45-50, st6 hair 45-50); `python3 tt-project/t1971/bgx1971.py fl10p4x st6x`. A seed past 1.25: 'ROWS ...' note
+     first, with pairs from `/home/smarton/fasth3/private/lcm-device-step-cells/<cell>x/`. Then the notes
+     'VERDICT fl10p4 flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the per-seed table. A miss gets
+     playable pairs (off left, on right). No table entry on ltx-rt is changed here. `touch c21-j20.read`.
+   - j21: `c21-j21.sound.txt` against the tx10 sound line written above; `lcm_on_device` in
+     `out/c21-j21/clips.jsonl`; note 'VERDICT tx10 sound 45-50: pass|miss'. `touch c21-j21.read`.
+2. TABLE-draft.md: replace `{{BG_J20}}` and the `pending` marks (lines 13, 18, 20, 47), save as TABLE.md; fill
+   MESSAGE-draft.md with msg1971.py; tp-commit; `tp-commit --check`; write result.json (`no_push`, the `message`).
