@@ -16,9 +16,9 @@
     {
      "original_first_line": "#include \"ckernel.h\"",
      "copy_first_line": "#include \"llk_unpack_AB_matmul.h\"",
-     "original_lines": 17,
+     "original_lines": 18,
      "copy_lines": 1,
-     "sha256": "fb887daaa92447ce",
+     "sha256": "b787c56019a1fbb9",
      "reason": "includes: the copy includes llk_unpack_AB_matmul.h (which carries the original's includes and the hal_lib unpack helpers) instead of repeating its own includes"
     },
     {
@@ -32,10 +32,10 @@
     {
      "original_first_line": "",
      "copy_first_line": "",
-     "original_lines": 86,
+     "original_lines": 91,
      "copy_lines": 0,
-     "sha256": "86ae977b0a727cc4",
-     "reason": "the original's hal_lib unpack helpers and LLK_UNPACK_AUTO_TTSYNC_OFF are not repeated: the copy uses the original's"
+     "sha256": "34e9e62daa78bdb5",
+     "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original"
     },
     {
      "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",

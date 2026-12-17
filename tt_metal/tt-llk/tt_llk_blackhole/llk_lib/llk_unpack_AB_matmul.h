@@ -20,6 +20,7 @@
 #include "hal/tensix_counters.h"
 #include "hal/unpack.h"
 #include "llk_assert.h"
+#include "llk_matmul_forms.h"
 #include "llk_unpack_common.h"
 #include "tensor_shape.h"
 #include "tensor_shape_coverage_unpack.h"
@@ -114,6 +115,11 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
 
 // The auto_ttsync mode of the matmul unpack: a mode, not a flag. 0 is Auto TTSync off: the unpack polls for a free context.
 inline constexpr std::uint32_t LLK_UNPACK_AUTO_TTSYNC_OFF = 0;
+
+// llk_matmul_forms.h restates the tile and DEST geometry of ckernel_defs.h (it includes only llk_defs.h); this header sees both, so it checks them
+static_assert(
+    matmul_tile_dim == TILE_R_DIM && matmul_tile_dim == TILE_C_DIM && matmul_dest_tiles_fp16 == DEST_NUM_TILES_FP16,
+    "llk_matmul_forms.h restates TILE_R_DIM, TILE_C_DIM and DEST_NUM_TILES_FP16 of ckernel_defs.h: update both");
 
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
