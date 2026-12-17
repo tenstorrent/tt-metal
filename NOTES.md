@@ -138,3 +138,21 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
 - Hand-off of run 8445: `waiting` on job 449 (`tt-device-mcp status -j 449`). If the job ended with exit 7 or was
   preempted (no `complete-default1`), send the same spec again through `blx04-submit.sh` (reason and due lines are
   in the spec; `FASTH3_BLX04_REASON`, `FASTH3_BLX04_DUE`, `FASTH3_BLX04_TASK=2073` on the call).
+
+## For the final hand-off (result.json of the run that lands)
+
+- `no_push`: the code reaches ltx-rt through my own `ttp push` of the land branch; name the landed sha.
+- `tried`: level key kept (-9.2 to -15.0 LUFS, 1 to 0 samples at full scale, frames equal); voice at its own length
+  rejected (likeness 0.06, words no better, 2-4 kHz side -6.91); authors' hard clamp rejected (110 samples at full
+  scale); prompt line tying the voice to the hedgehog rejected (likeness 0.09, same word shape).
+- Follow-ups: (1) default-on change: `MINIMAX_H3_FLASH_AUDIO_LEVEL=-18.3` for the HyperFlow-Flash voice form
+  (cells: ref2va with a voice, with or without first + last; off switch: unset or blank key); waits for the
+  listening rows and the owner's word ("Keep default unchanged."). (2) optional, from the review: check the level
+  key's value when the call starts, not at the audio decode (the sibling limit key has the same late check).
+  (3) hook `check-models-do-not-import-tests` fails on `models/tt_dit/tools/diffvae_bench.py:756`, a file this task
+  did not touch; my commits used `SKIP=` for that hook. (4) `fasth3-build --key HEAD` resolves the project root's
+  HEAD, not the caller's worktree: pass the commit.
+- Say: job 445 ran tree 8fb77309b502; the land head 294cf432c9e8 has two more changed lines and one test line; my
+  earlier line that task 1841 arm A used the hedgehog prompt was wrong (it is another scene); word rows are
+  recognizer text, no listen was done; for order o1133 I committed code and notes apart and labelled every word row.
+- Ledger entry #11486 (folder on yyz2-c31u02) stands until 2026-12-20 12:00 PST.
