@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-import contextlib
 import math
 import re
 import struct
 import subprocess
+from fractions import Fraction
 from itertools import product
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from helpers.data_format_inference import (
     effective_dest_acc,
     unpacks_to_dest,
 )
+from helpers.device_runs import run_each
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     UnarySFPUGolden,
@@ -71,7 +72,7 @@ from helpers.stimuli_generator import (
     calculate_tile_and_face_counts,
     generate_stimuli,
 )
-from helpers.test_config import BuildMode, TestConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CLAMP_NEGATIVE,
@@ -331,27 +332,6 @@ def _skip_bh_unless_fp32(formats, dest_acc):
         pytest.skip(reason=reason)
 
 
-def _run_each(*runs):
-    """Call each device run in turn and return their results as a list.
-
-    Under --compile-producer a run builds its ELFs and then skips, which would leave
-    every later run unbuilt for the consumer session. There each later run is still
-    called, to build its ELFs, before the skip is raised.
-    """
-    results = []
-    for index, run in enumerate(runs):
-        try:
-            results.append(run())
-        except pytest.skip.Exception:
-            if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
-                raise
-            for later in runs[index + 1 :]:
-                with contextlib.suppress(pytest.skip.Exception):
-                    later()
-            raise
-    return results
-
-
 def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
     """BF16 Dest gets RNE; Float16 Dest keeps its full 10-bit mantissa."""
     if dest_format == DataFormat.Float16:
@@ -391,7 +371,7 @@ def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
         )
         return result_tensor(result, formats.output_format)
 
-    reference, result = _run_each(
+    reference, result = run_each(
         lambda: run(
             InputOutputFormat(dest_format, DataFormat.Float32),
             DestAccumulation.Yes,
@@ -474,6 +454,42 @@ def test_eltwise_unary_sfpu_add1_bf16_dest_rne():
     )
 
 
+def _fp32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _fp32_fma(a: float, b: float, c: float) -> float:
+    """``a * b + c`` rounded once to fp32, nearest-even: the fused multiply-add SFPMAD does."""
+    exact = Fraction(a) * Fraction(b) + Fraction(c)
+    near = struct.unpack("<f", struct.pack("<f", float(exact)))[0]
+    if Fraction(near) == exact:
+        return near
+    # Rounding through fp64 can land on the wrong one of the two fp32 values around exact.
+    other = torch.nextafter(
+        torch.tensor(near, dtype=torch.float32),
+        torch.tensor(math.inf if Fraction(near) < exact else -math.inf),
+    ).item()
+    near_error = abs(Fraction(near) - exact)
+    other_error = abs(Fraction(other) - exact)
+    if near_error != other_error:
+        return near if near_error < other_error else other
+    return near if _fp32_bits(near) % 2 == 0 else other
+
+
+def _assert_bf16_rounding_margin(wide: torch.Tensor, ulps: int) -> None:
+    """Fail when a lane is within *ulps* fp32 ULP of a BF16 rounding midpoint.
+
+    The host model then may round a lane differently from the kernel only if it is more than
+    *ulps* fp32 ULP off, so an exact BF16 compare does not hinge on the last fp32 bit.
+    """
+    distance = ((wide.view(torch.int32) & 0xFFFF) - 0x8000).abs()
+    closest = int(distance.argmin())
+    assert int(distance[closest]) > ulps, (
+        f"fp32 reference {wide[closest].item()!r} at [{closest}] is "
+        f"{int(distance[closest])} ULP from a BF16 rounding midpoint"
+    )
+
+
 @skip_for_quasar
 def test_eltwise_unary_sfpu_erf_bf16_whole_tile_dest_rounding():
     """Check the production ERF kernel against its own degree-7 fp32 polynomial."""
@@ -492,10 +508,18 @@ def test_eltwise_unary_sfpu_erf_bf16_whole_tile_dest_rounding():
     coefficients = [
         struct.unpack(">f", struct.pack(">I", bits))[0] for bits in coefficient_bits
     ]
-    magnitude = src_A.float().abs()
-    reference = torch.full_like(magnitude, coefficients[-1])
-    for coefficient in reversed(coefficients[:-1]):
-        reference = reference * magnitude + coefficient
+    # The kernel evaluates Horner with SFPMAD, so each step rounds once, as a fused multiply-add.
+    # A 32-bit Dest cannot give the reference: it runs the generic erf kernel instead.
+    horner = {}
+    for magnitude in src_A.float().abs().unique().tolist():
+        value = coefficients[-1]
+        for coefficient in reversed(coefficients[:-1]):
+            value = _fp32_fma(value, magnitude, coefficient)
+        horner[magnitude] = value
+    reference = torch.tensor(
+        [horner[magnitude] for magnitude in src_A.float().abs().tolist()],
+        dtype=torch.float32,
+    )
     reference = torch.copysign(reference.clamp(max=1.0), src_A.float())
 
     result = eltwise_unary_sfpu(
@@ -512,6 +536,8 @@ def test_eltwise_unary_sfpu_erf_bf16_whole_tile_dest_rounding():
     result = result_tensor(result, DataFormat.Float16_b)
     expected = reference.to(torch.bfloat16)
     assert_bf16_separates_rne(reference)
+    # Separate fp32 multiply and add stay within 16 ULP of the fused Horner on these inputs.
+    _assert_bf16_rounding_margin(reference, ulps=16)
     mismatch = torch.nonzero(result != expected).flatten()
     assert mismatch.numel() == 0, (
         f"Erf whole-tile BF16 Dest differs in {mismatch.numel()} lanes; first: "

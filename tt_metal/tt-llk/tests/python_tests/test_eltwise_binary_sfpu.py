@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
 import itertools
 import math
 import struct
@@ -16,6 +15,7 @@ from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.data_format_inference import effective_dest_acc, unpacks_to_dest
+from helpers.device_runs import run_each
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
@@ -1417,27 +1417,6 @@ def test_eltwise_binary_sfpu_xlogy_denormal(mathop, dest_acc):
     sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B)
 
 
-def _run_each(*runs):
-    """Call each device run in turn and return their results as a list.
-
-    Under --compile-producer a run builds its ELFs and then skips, which would leave
-    every later run unbuilt for the consumer session. There each later run is still
-    called, to build its ELFs, before the skip is raised.
-    """
-    results = []
-    for index, run in enumerate(runs):
-        try:
-            results.append(run())
-        except pytest.skip.Exception:
-            if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
-                raise
-            for later in runs[index + 1 :]:
-                with contextlib.suppress(pytest.skip.Exception):
-                    later()
-            raise
-    return results
-
-
 @skip_for_quasar
 def test_eltwise_binary_sfpu_logsigmoid_dest_rounding():
     """Compare the BF16 Dest result with the FP32 Dest run of the same kernel, rounded by RNE."""
@@ -1458,7 +1437,7 @@ def test_eltwise_binary_sfpu_logsigmoid_dest_rounding():
         )[0][:elements_per_tile]
 
     # The same inputs and instructions with a 32-bit Dest: only the final store's rounding differs.
-    reference, result = _run_each(
+    reference, result = run_each(
         lambda: run(
             InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
             DestAccumulation.Yes,

@@ -136,7 +136,7 @@ inline void calculate_erfc_bf16_scheduled() {
         TTI_SFPMOV(0, 9, 0, 0);
         TTI_SFPENCC(3, 0, 0, 0xa);
         // Round LReg0 to BF16, ties to even: add 0x7fff plus the BF16 LSB, then clear the low 16 bits.
-        // Raw instructions on LReg1-3, which are dead here; sfpi code would not know LReg7 holds the mask.
+        // LReg0 holds the value; LReg1/LReg2 are scratch (dead here); sfpi code would not know LReg7 holds the mask.
         TTI_SFPMOV(0, 0, 1, 0);               // LReg1 = bits
         TTI_SFPSHFT(15, 0, 1, 1);             // LReg1 <<= 15
         TTI_SFPLOADI(2, 2, 0x7fff);           // LReg2 = 0x7fff
