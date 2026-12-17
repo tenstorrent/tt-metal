@@ -91,7 +91,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | fused activation: relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid, hardsigmoid, hardtanh | fused (program_config.fused_activation, 2D / 1D / DS / BHS); `activation=` runs ttnn::unary_chain after, unless core_grid (MM:399-406) | **native** (fused in the pack) |
 | fused activation: selu, softplus | fused (program_config.fused_activation) [M round 3: accepted on BH] | **native** (round 3: tt-metal's forms in the pack; priced from measured cycles 1399 / 876 per tile, NAT-6) |
 | SwiGLU pair | not a matmul option | native (automatmul only) |
-| compute_kernel_config | honoured | fidelity and fp32_dest_acc_en honoured (False: a bf16 Dst, ISR-7); math_approx_mode, packer_l1_acc, dst_full_sync_en accepted and ignored |
+| compute_kernel_config | honoured | fidelity and fp32_dest_acc_en honoured (False: a bf16 Dst, ISR-7); math_approx_mode honoured (False: tt-metal's fp32-accurate activation code; True / no config: form H; CLK, DESIGN §2.47); packer_l1_acc, dst_full_sync_en accepted and ignored |
 | program_config | honoured | fused_activation / untilize_out taken, tuning fields ignored (planned); a compute_with_storage_grid_size smaller than the device's worker grid refused (USE) |
 | core_grid | honoured | refused (ValueError naming a rectangular sub_device_id or ttnn.matmul; USE) |
 | in0_column_offset (a wider interleaved in0) | read in place (2D reuse config only) | converted: one ttnn.slice of the K columns (USE) |
@@ -101,16 +101,11 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
-* **Not on record for the current tree (ed7043f203c, 2026-12-17).** No full suite has run on a tree with the hang fix
-  (KRN, DESIGN §2.41). The KRN full suite on 22c9168b6ff (every test_automatmul*.py file, one process each) is in
-  progress: the Galaxy run (exabox 287762) passed `test_automatmul_io.py -k batched` (13 passed, 1 skipped) and
-  test_automatmul_use (11 passed) and was then cancelled from outside; the QB2 run (287764) is pending. Targeted device
-  checks of the newer trees: KRN job A (QB2 285792 / 285844, Galaxy 285793: smoke suites, race tests (100 k producer
-  calls per path) and 600 s soaks, 0 mismatching words), job B (QB2 285961, Galaxy
-  285960: the release A / B), KRN7 races (288122, 288345, 288489: 0 mismatching words), NWT R2 (285806:
-  test_io_transpose_tile 7 / 7, raw 132, 1d 82, epi 118), NWT-3 round 3 (286156: `test_automatmul_io.py -k batched` 14
-  passed), BLK (QB2 286847 and Galaxy 288114: transpose_b / weight_tiles 11 / 11; 288114's race clean). The collectives after the hang fix
-  (QB2 286844, Galaxy 286845) have no result on record. The USE suite (below) predates all of these.
+* **Full suite on ed7043f203c (2026-12-17, KRN8)**, every test_automatmul*.py file in its own process, reset first:
+  QB2 exabox 288885 (qb2-120-p03t06) and Galaxy exabox 288884 (bh-glx-110-a09u02). Every group passed on both: io 610
+  passed / 2 skipped, test_automatmul 177 / 2, act_fast 242, act 127, raw 132 / 1, epi 118, 1d 82, l1s 81 / 2, mlp 17,
+  int_combos 18, io -k batched 13 / 1 (the skip: the refused batch-sharded L1 weight), use 11, l1room 11, guard 5;
+  ccl 49 on QB2, glxmesh 154 on Galaxy.
 * USE QB2 single-die suite, one pytest process per file, reset first; test_automatmul_ccl in one process on the 1 x 4
   mesh (exabox 285769, qb2-120-p03t06, tree bb9782cb450 = tcheda/automatmul 0a122751070 + USE): use 11 passed; io 594
   passed, 1 skipped; raw 130 passed, 1 skipped; act 127 passed; act_fast 242 passed; epi 118 passed; guard 5 passed;
@@ -299,7 +294,7 @@ the fallback).
 | SwiGLU on a paired weight | **native** | fused pair fold | any | - | native | 2 | `test_automatmul_epi.py` |
 | bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **native** (row bias) / converted (full bias, ROWS) | a row bias (any float dtype, 32x32 tiles, interleaved or sharded; any output placement) is added to the fp32 result in the kernels before the activation (BANDS / GATHER / 2D / 1D, NAT); a full [M, N] bias or a ROWS plan: ttnn.add after the matmul with the activation as its post-op | BANDS / GATHER / 2D / 1D fused; ROWS: + add | fused: no conversion (CMP vs tt-metal's fused bias, NAT section above: 0.74-0.83). The add after (ROWS, full bias; IO's traced numbers): QB2 M=32 2560x4096 +3.52, M=512 +21.8; GLX M=32 +3.57, M=512 +22.85 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias`, `::test_io_bias_fused_paths`, `::test_io_bias_inplace`, `::test_io_bias_kinds` |
 | bias with activation='swiglu' | **refused** | ValueError | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
-| compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32_dest_acc_en honoured (False: a bf16 Dst and bf16 partials, as tt-metal; a float32 output keeps the fp32 Dst; ISR-7); math_approx_mode, packer_l1_acc, dst_full_sync_en accepted and ignored (bf16 outputs use form-H activations whatever math_approx_mode says) | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
+| compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32_dest_acc_en honoured (False: a bf16 Dst and bf16 partials, as tt-metal; a float32 output keeps the fp32 Dst; ISR-7); math_approx_mode honoured for a fused activation on a bf16 / bf8 / bf4 output (False: tt-metal's fp32-accurate code, as ttnn.linear; True or no config: form H, at least as accurate; CLK, DESIGN §2.47); packer_l1_acc, dst_full_sync_en accepted and ignored | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config`, `test_automatmul_act_fast.py::test_math_approx_mode` |
 | program_config (1D / 2D / DRAMSharded / ...) on the whole grid | **native** | fused_activation and untilize_out taken; the tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) ignored silently: automatmul plans them | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
 | program_config with compute_with_storage_grid_size smaller than the device's worker grid (e.g. tt_transformers' 8 x 8 on BH 11 x 10) | **refused** | ValueError: automatmul plans over the whole device, so the cores the config leaves free would be used; not checked with a sub_device_id (USE, user decision 2026-12-16) | - | - | accepted, ignored | part of 84 | `test_automatmul_use.py::test_use_program_config_grid` |
 | core_grid | **refused** | ValueError: automatmul plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid (USE) | - | - | accepted, ignored | 6 | `test_automatmul_io.py::test_io_program_config`, `test_automatmul_use.py::test_use_fallback` |
@@ -531,8 +526,9 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    editing it; it is a bring-up aid, and it cannot route sparse_matmul. `in0_column_offset` and `prefetcher_pipes` are
    accepted (USE; item 4, and refused like global_cb when non-empty).
 6. **Results depend on the plan.** fp32_dest_acc_en=False is honoured (bf16 Dst and partials, ISR-7 / DESIGN §2.33
-   round 16); math_approx_mode / packer_l1_acc / dst_full_sync_en are accepted and ignored; bf16 outputs use form-H
-   activations (within 1 bf16 ulp of fp32-accurate). K is accumulated in automatmul's own K blocks, so results are not
+   round 16); math_approx_mode=False runs tt-metal's fp32-accurate activation code (CLK, DESIGN §2.47), otherwise bf16
+   outputs use form-H activations (within 1 bf16 ulp of fp32-accurate); packer_l1_acc / dst_full_sync_en are accepted
+   and ignored. K is accumulated in automatmul's own K blocks, so results are not
    bit-exact with ttnn but are as accurate or more against fp32. The same plan replays bit-identically, but the plan
    depends on the die, the contour (TDP) and the L1 state at first call, and a different plan (K split, K blocking
    under a bf16 Dst) rounds differently.

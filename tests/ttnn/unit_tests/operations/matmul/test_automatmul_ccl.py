@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Hardware tests of automatmul's collective calls on the (1, 4) ring mesh (QB2: 4 Blackhole dies, FABRIC_1D):
+"""Hardware tests of automatmul's collective calls on QB2's (1, 4) mesh (4 Blackhole dies, FABRIC_1D; the Galaxy
+groups of either axis, rings or lines, are test_automatmul_glxmesh.py's):
 prepare_ag_weight / all_gather_matmul and prepare_rs_weight / matmul_reduce_scatter, each path (fused, split, priced;
 RS also decoupled), forced through the debug hooks AG_PATH / RS_PATH,
 repeated calls (the persistent G / P / R buffers and the workers' counters are reused) and a traced replay.

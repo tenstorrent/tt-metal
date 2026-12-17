@@ -68,8 +68,9 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
 // the L1-sharded output's geometry (ISR-5))
+// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned)
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string, bool, bool>;  // (+ NAT-4: transpose_a; FAB: the fabric bit)
+                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool>;  // (FAB: the fabric bit; CLK: the pin)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -147,10 +148,12 @@ std::set<int> g_seen_devices;
 void fp_combine(uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }
 
 // USE2: what a plan depends on in a weight layout: its content hash (shape, dtype, strips, grid, NoC coordinates,
-// columns, ...; the program-cache key's) and the two members the hash leaves out but the planner reads
+// columns, ...; the program-cache key's) and the members the hash leaves out but the planner reads (CLK's act_exact:
+// the activation form its epilogue is priced with)
 uint64_t layout_fp(const prim::WeightLayout& w) {
     uint64_t h = w.content_hash();
     fp_combine(h, w.num_devices);
+    fp_combine(h, w.act_exact);
     for (auto b : w.l1_bank_core) {
         fp_combine(h, b);
     }
@@ -625,7 +628,7 @@ Tensor matmul(
         out_sig += std::to_string(int(output->dtype())) + "," + std::to_string(ot.get_height());
     }
     cost::CostEpi epi;
-    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     epi.odt = odt;
     epi.idt = idt;
     epi.bias = bias.has_value();
@@ -659,8 +662,11 @@ Tensor matmul(
     // no transposed 2D / swapped BANDS) and part of the plan key
     const bool fab = fabric_enabled(a.device());
     const prim::FabricScope fab_scope(fab);
+    // CLK (DESIGN §2.47): the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ): a new pin re-plans
+    const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab};
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
+                  pin ? pin->f : 0.0, pin ? pin->all : true};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
