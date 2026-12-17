@@ -264,6 +264,7 @@ def test_rfft2d_perf_cryoem(device, B, N1, N2):
 def test_rfft2d_perf_cryoem_batched(device, B, N1, N2):
     """Batched 2D rfft — the real MotionCor3 workload."""
     import os
+
     n_iter = max(5, 30 // B)  # fewer iters for larger B to keep wall time bounded
     torch.manual_seed(0)
     x = torch.randn(B, N1, N2, dtype=torch.float32)
