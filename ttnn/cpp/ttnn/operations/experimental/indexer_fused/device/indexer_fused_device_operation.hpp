@@ -55,7 +55,8 @@ planner::PlanInputs plan_inputs_of(
     const Tensor& wk,
     const Tensor& wq_b,
     const Tensor& weights_proj,
-    const Tensor& k_norm_weight);
+    const Tensor& k_norm_weight,
+    const Tensor& index_kv_cache);
 
 // The memoized plan of a launched call (attributes carry the solved blocking).
 std::shared_ptr<const planner::Plan> plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors);
