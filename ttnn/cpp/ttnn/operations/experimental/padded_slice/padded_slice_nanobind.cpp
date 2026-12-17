@@ -26,7 +26,8 @@ ttnn::Tensor padded_slice_wrapper(
     const std::optional<ttsl::SmallVector<int>>& step,
     const MemoryConfig& memory_config,
     const std::optional<ttnn::Tensor>& output_tensor,
-    const std::optional<float>& pad_value) {
+    const std::optional<float>& pad_value,
+    bool runtime_shape) {
     return ttnn::experimental::padded_slice(
         input_tensor,
         begins,
@@ -34,7 +35,8 @@ ttnn::Tensor padded_slice_wrapper(
         step.value_or(ttsl::SmallVector<int>(ends.size(), 1)),
         memory_config,
         output_tensor,
-        pad_value);
+        pad_value,
+        runtime_shape);
 }
 
 }  // namespace
@@ -50,6 +52,10 @@ void bind_padded_slice(nb::module_& mod) {
                 padded_slice_end: End indices of input tensor. Values along each dim must be < input_tensor_shape[i].
                 padded_slice_step: (Optional[List[int[tensor rank]]) Step size for each dim. Default is None, which works out be 1 for each dimension.
                 memory_config: Memory Config of the output tensor. This must be either height or block sharded.
+                runtime_shape: (bool) For a row-major interleaved input, use one program for
+                    every start and input size with the same slice extent, and read zeros
+                    where the H and W ends lie past the input. Costs host time per call.
+                    Default is False.
 
             Returns:
                 ttnn.Tensor: the output tensor.
@@ -77,6 +83,7 @@ void bind_padded_slice(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("memory_config"),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("pad_value") = nb::none());
+        nb::arg("pad_value") = nb::none(),
+        nb::arg("runtime_shape") = false);
 }
 }  // namespace ttnn::operations::experimental::padded_slice
