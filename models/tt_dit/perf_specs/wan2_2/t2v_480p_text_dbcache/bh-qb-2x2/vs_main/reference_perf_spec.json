@@ -1,0 +1,27 @@
+{
+  "note": "What DBCache costs in rendered text against main on the same prompts and seeds.",
+  "time.speedup": {
+    "gate": "report",
+    "baseline": 1.35623
+  },
+  "quality.lpips": {
+    "gate": "report",
+    "note": "LPIPS (AlexNet); 0 is identical",
+    "baseline": 0.064423
+  },
+  "quality.lpips_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.170059
+  },
+  "quality.text.score_delta": {
+    "note": "test - reference quality.text.score per clip, mean over 18 clips; negative is text lost. Pairs move with sd 5.2 at this config's drift (LPIPS 0.064) and the mean with about 1.2; 5 points is about 4x that. The reference side is decoded from the cached mp4, which alone moves a clip's score by sd 2.1.",
+    "baseline": -0.183696,
+    "low": -5.0
+  },
+  "quality.text.score_delta_worst": {
+    "gate": "report",
+    "note": "the clip that lost most; single clips move by up to 13 points at this drift, so report-only",
+    "baseline": -13.171211
+  }
+}

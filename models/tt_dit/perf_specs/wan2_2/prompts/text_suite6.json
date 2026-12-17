@@ -1,0 +1,32 @@
+[
+  {
+    "id": "bakery_sign",
+    "text": "A small corner bakery on a quiet street in the early morning. Above the door hangs a wooden sign painted with the cream-colored text 'Maple Street Bakery'. On the front window, white letters read 'Fresh Bread Daily'. A baker in an apron carries a tray of golden loaves past the window while soft sunlight falls on the pavement. The camera slowly pushes in toward the entrance.",
+    "text_targets": ["Maple Street Bakery", "Fresh Bread Daily"]
+  },
+  {
+    "id": "race_bib",
+    "text": "A runner jogs along a seaside promenade during a city race, seen from the front at chest height. Pinned to her blue running shirt is a white race bib with the black text 'Lena 214'. Behind her, a large banner stretched across the road reads 'Harbor Run 2025'. Spectators clap along the railing, and the morning light is bright and clear. The camera tracks backward, keeping her centered.",
+    "text_targets": ["Lena 214", "Harbor Run 2025"]
+  },
+  {
+    "id": "food_truck",
+    "text": "A bright orange food truck is parked at the edge of a busy park at lunchtime. Its side panel shows the large painted name 'Taco Comet'. A chalkboard menu propped beside the service window lists 'Al Pastor $4' in white chalk. A cook leans out of the window and hands a paper boat of tacos to a customer while people wait in a short line. The camera holds a steady medium shot.",
+    "text_targets": ["Taco Comet", "Al Pastor $4"]
+  },
+  {
+    "id": "chalkboard_lesson",
+    "text": "A teacher stands beside a green chalkboard in a sunlit classroom, pointing at the board with a piece of chalk. At the top of the board, the word 'Photosynthesis' is written in large neat letters. Below it, a line reads 'Light + Water = Sugar'. Students at wooden desks take notes in the foreground, slightly out of focus. The camera slowly pans from the students to the board.",
+    "text_targets": ["Photosynthesis", "Light + Water = Sugar"]
+  },
+  {
+    "id": "desk_mug",
+    "text": "A close-up of a tidy wooden desk next to a window on a rainy morning. A white ceramic mug with the black printed text 'Good Morning' sits beside an open notebook. The top of the notebook page is titled 'Monday Plan' in handwritten blue ink. A hand reaches in, lifts the steaming mug, and sets it back down. Raindrops run down the glass in the soft gray light.",
+    "text_targets": ["Good Morning", "Monday Plan"]
+  },
+  {
+    "id": "train_platform",
+    "text": "A modern train station platform at dusk. A large overhead sign reads 'Platform 3' in white letters on a dark blue background. Next to it, an amber digital display shows 'Riverside 08:45'. Commuters with backpacks wait near the yellow safety line as a train's headlights appear in the distance. The camera slowly tilts down from the signs to the waiting passengers.",
+    "text_targets": ["Platform 3", "Riverside 08:45"]
+  }
+]

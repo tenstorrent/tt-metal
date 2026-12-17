@@ -1,0 +1,17 @@
+# quality.text.* (perf/text_fidelity.py) — supplemental requirements.
+#
+# Install on top of the dev env, after ./create_venv.sh:
+#
+#     uv pip install --python python_env/bin/python \
+#         onnxruntime==1.22.1 pyclipper==1.4.0 shapely==2.2.0
+#     uv pip install --python python_env/bin/python --no-deps rapidocr_onnxruntime==1.4.4
+#
+# rapidocr_onnxruntime ships its PP-OCRv4 ONNX models in the wheel, so nothing is downloaded at run
+# time. --no-deps keeps the dev env's numpy 1.26 and opencv-python-headless: rapidocr's declared deps
+# would pull numpy 2 and a second, non-headless opencv. Its remaining deps (Pillow, PyYAML, six,
+# tqdm) are already in the dev env.
+
+onnxruntime==1.22.1
+pyclipper==1.4.0
+shapely==2.2.0
+rapidocr_onnxruntime==1.4.4

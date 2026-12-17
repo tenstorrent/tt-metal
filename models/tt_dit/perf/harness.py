@@ -232,7 +232,7 @@ def _run(
     artifacts = _save_artifacts(test_output, output_dir) if test.output_spec.get("save", True) else {}
     if artifacts:
         result.info["artifacts"] = artifacts
-    test_values = metrics.reference_free(test, test_output, timer)
+    test_values = metrics.reference_free(test, test_output, timer, info=result.info)
     perf_spec = test.perf_spec
     pending = None
     embedding_values: dict[str, float] = {}
@@ -402,6 +402,18 @@ def _spec_clips(test: ReferenceFreeModelPerfSpec, count: int) -> tuple[list[str 
     return [e["text"] for e in entries], [e.get("vbench") for e in entries]
 
 
+def _spec_text_targets(test: ReferenceFreeModelPerfSpec, count: int) -> list[list[str] | None]:
+    """Each clip's `text_targets` from the test config's prompts, in `_spec_clips` order."""
+    from .spec import resolve_json
+
+    inputs = test.input_spec
+    if "prompts" not in inputs:
+        return [None] * count
+    entries = resolve_json(inputs["prompts"])
+    per_prompt = max(1, count // len(entries))
+    return [e.get("text_targets") for e in entries for _ in range(per_prompt)][:count]
+
+
 def _clips_info(prompts: list[str | None] | None, vbench_info: list[dict | None] | None) -> list[dict[str, Any]]:
     """Per clip, what identifies it in per_clip_scores: its VBench prompt and dimensions, else its prompt."""
     out = []
@@ -462,7 +474,9 @@ def rescore(
             raise SpecError(f"{output_dir} saved no clips (output_spec.save was off), so it cannot be rescored")
         with timer("test_load"):
             clips = [cache.read_video(Path(path)) for path in paths]
-        test_output = Output(kind=test.output_spec.get("kind", "video"), clips=clips)
+        test_output = Output(
+            kind=test.output_spec.get("kind", "video"), clips=clips, text_targets=_spec_text_targets(test, len(clips))
+        )
         have = {(m.name, m.side) for m in result.metrics if m.value is not None}
 
         def new(name: str, side: str) -> bool:
@@ -471,7 +485,7 @@ def rescore(
         skip = set() if overwrite else {name for name, side in have if side == "test"}
         values = {
             k: v
-            for k, v in metrics.reference_free(test, test_output, timer, skip=skip).items()
+            for k, v in metrics.reference_free(test, test_output, timer, skip=skip, info=result.info).items()
             if _host_metric(k) and new(k, "test")
         }
         scored = [dim for dim in metrics.scored_dimensions(test) if new(metrics.scored_metric_name(dim), "test")]
