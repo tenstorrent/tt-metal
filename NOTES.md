@@ -267,3 +267,20 @@ Next steps, in order:
 3. After the landing: `ttp note "landed: <GitHub commit URL> ..."`, `ttp obligation receipt o1132 "<evidence>"`,
    result.json with `no_push` naming the landed commit, follow-up for the default-on decision (none of ours: the key
    stays off; the sound regression of the coarse passes is open in its own task).
+
+## 14:12 PST 12-17: batch job 457, control arm in; push kit ready
+
+- blx04 job 457 (chain2069b, tree f57b88dd8e49): control batch row is in
+  (`/home/smarton/fasth3/data/t2069/out/batch1/results.jsonl`, `"row": "batch"`, arm control):
+  10 requests at once, e2e / 10 = 17.567 s device, 17.661 s ready; call mean 17.358 s (17.179-17.594);
+  sections mean: encoder 0.566, vae_encode 0.862, denoising 14.415, audio 0.07, vae 1.423; 10 distinct clips.
+  Key-unset proof on the fixed tree: first request (seed 42) frames sha256 3531904d...03eed4 = the single clip's
+  (`first_request_same_frames_as_single_clip` true). The full arm ran when this was written.
+- Review lane: pass on land head c10a46571ead (ponytail.json of run 8451). A later run needs a pass for the same
+  head in its own run folder before the push.
+- Next, in order: (1) read the full arm's batch row; post the `batch:` rows (`ttp note` and the thread note,
+  `--reply d78e3f3d5f85a3c6`), saying the batch ran on f57b88dd8e49 and the single clips (17.231 / 12.996 s) on
+  237ff7bee8f8; (2) box hours for job 457; (3) `bash tt-project/t2069/push.sh <run dir with ponytail.json>`: it
+  checks the tree, the proof, the head, the ltx-rt tip and the review, then starts `ttp push --detach` in
+  `/home/smarton/fasth3/data/t2069/land`; (4) after the landing: `ttp note "landed: <commit URL> ..."`,
+  `ttp obligation receipt o1132 "<evidence>"`, final hand-off with `no_push` naming the landed commit.
