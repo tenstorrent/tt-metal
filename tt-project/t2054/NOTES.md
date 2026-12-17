@@ -154,4 +154,39 @@ Luma lines are read on raw clips; the serving host corrects them for users.
     judge-ov64: 64 has slightly lower detail than 32 at frames 0-24 (rows only, no verdict).
   - Housekeeping: staged folder on yyz2-c21u08 removed (23 M), ledger 11366 closed; box hours booked (408: 423 s,
     411: 194 s, 412: 121 s). Outputs stay in /home/smarton/fasth3/data/t2054/{out/j1,read,box}.
+- 23:50 PST 12-16 (run 8331), ADDED AFTER THE REVIEW LANE (the block above stays as written; where the two differ,
+  this one holds). Luma lines are read on raw clips; the serving host corrects them for users.
+  - gap: the web default is 13.500 s a clip here (13.45 s on record) against the target of 8.0 s: about 5.5 s left
+    (5.45 s on record). Open cuts from this task: none. Decode `attn` off: 0.09 s measured, closed by the leaves
+    flicker line. Overlap 32: 0.20 s measured, already in the 13.45 s base.
+  - reconcile, the per-step terms named: srv = text 0.353 + picture encode 0.292 + 8 small forwards x 0.669 s (5.355)
+    + 3 full forwards x 2.067 s with the upscale in them (6.200) + rest of the denoise section 0.013 + sound 0.064 +
+    decode 1.198 + residue 0.024 = 13.500 s. off: 0.415 + 0.041 + 5.360 + 6.208 + 0.013 + 0.065 + 1.107 + 0.028 =
+    13.236 s. ov64: 0.026 + 0.041 + 5.381 + 6.193 + 0.014 + 0.067 + 1.397 + 0.052 = 13.171 s. The residue (0.024 /
+    0.028 / 0.052 s) is host time between the timed sections. The export (0.22-0.26 s) is outside the clip time.
+  - secs.txt lines 9 and 11 (whole-clip savings, the label "UNDER the stop rule" on them) are biased by arm order and
+    are NOT to be used: `srv` opened every round and seed and paid the picture encode and the prompt encode that the
+    later arms reused. A reuse of this kit must call `_forget(pipeline)` before every clip, timed ones too.
+  - where `off` saves: not in the profile's `decode device` phase (0.528 -> 0.535 s) nor in the join (0.010 s) but
+    in the rest of the decode section (0.660 -> 0.562 s). It is the lever and not arm order: in group x `xsrv` ran
+    after `xoff` and still read 1.209-1.240 s against 1.110-1.111 s.
+  - the seam look, corrected: the 8x view of the seam crops saturates, so "no seam line at 8x" above does not stand.
+    What stands is the 2x view (no seam line in either arm's clip at the three widest places). Added check,
+    `seamdiff2054.py` (CPU, `fasth3-cpu`), on the time mean of srv - ov64 per seed: median edge step 0.093 / 0.094 /
+    0.087 grey levels; the column bands' means are 0.11-0.29 grey levels (1.3-3.4x that median); the widest steps
+    are on 1-3 of the 12 pieces of 64 rows, not a tile's height; the five widest edges move with the seed and two
+    lie outside the bands (709|710 on seed 42, 703|704 on seed 43). The difference picture
+    (read/seam/meandiff-s4{2,3,4}-x8.png, seeds 42 and 44 looked at) shows faint tile-shaped blocks beside the scene's
+    outlines: straight borders near rows 160 and 340 and near columns 180, 370 and 880 on seed 42, weaker on seed 44.
+    So 32 and 64 do blend the tiles differently, by up to about 2.3 grey levels on single patches with detail and
+    0.1-0.3 grey levels on average along a border. The difference cannot say which arm carries it. Reading: the seam
+    line as written first is MISSED on what is served (widest step over on seed 42, column bands over on 3 seeds),
+    the effect is small and not seen at 2x. By the pass line this lands and un-lands nothing: a finding on what is
+    served, sent to sulphur (note acbf9c818d5987aa, its "8x" clause corrected by a second note) and to the
+    coordinator (ROWS note).
+  - judge-ov64 in numbers (rows only): 64 against 32 at frame 0 detail -5.5 / -3.3 / -1.6 (bar 1.0), hair at frame 8
+    -0.070 (bar 0.009), up to 7.8x the bar at frames 0-24: 64 is the softer arm there, not "slightly".
+  - disclosed: read-all2054.sh ran the two VBench device scoring jobs 411 (194 s) and 412 (121 s, ov64 alone) through
+    the broker after text.txt already said MISS: 315 s of device time on yyz2-c21u08 that changed no verdict.
+  - Data folder on blx04 /home/smarton/fasth3/data/t2054: ledger 11387 (expires in 7 days).
 - DONE. Nothing left to run.
