@@ -33,6 +33,11 @@
 // Compile-time args: tt_mm2d_in0_receiver's 8, then the in1 accessor's, then in1 row stride (tiles), block height,
 // block width, next-block stride, num DRAM banks. Runtime args: sender NoC x, y; (AMM_OUT_R1: the writer's 9);
 // from AMM_IL_ARG: cross-door bank (>= 8: none), in1 address, first tile, active block width.
+// BLK (DESIGN.md 2.46) AMM_IL_TRB8 = q, AMM_IL_KT = Kt: an [N, K] weight read in K strips (mm2d_in1_sender_writer's
+// AMM_IN1_TRB8): per column w and r < 8, pages tile0 + w Kt + k0 + r + 8 j (j < q) are q consecutive pages of bank
+// (tile0 + w Kt + k0 + r) % nbanks; this RISC reads the strips of its cross bank into w ibw + r q. Compile-time args
+// then: row stride 1, block height ibw, block width, next block ibw, banks. Under AMM_RD1 (fabric) each read goes
+// through amm_dram_read (<= 1 KiB per command on NoC1, DESIGN 2.41 item 4); else one read of q tiles.
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
@@ -42,6 +47,12 @@
 #include "api/dataflow/noc_semaphore.h"
 #ifdef AMM_OUT_R1
 #include "amm_out_r1.h"
+#endif
+#ifdef AMM_RD1
+#include "amm_rd1.h"
+#define AMM_IL_RD(src, dst, n) amm_dram_read(src, dst, n)
+#else
+#define AMM_IL_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
 
 void kernel_main() {
@@ -81,15 +92,29 @@ void kernel_main() {
     uint32_t blk_tile0 = tile0;
     auto send_cross = [&]() {
         const uint32_t l1_base = *il_baddr;
+#ifdef AMM_IL_TRB8
+        static_assert(in1_block_h == 8 * AMM_IL_TRB8 && in1_aligned == in1_tile_bytes, "AMM_IL_TRB8: ibw = 8 q, packed");
+        static_assert(in1_stride_h == 1 && in1_block_w >= 1, "AMM_IL_TRB8: K rows are consecutive pages");
+        for (uint32_t w = 0; w < active_w; ++w) {
+            const uint32_t tid = blk_tile0 + w * AMM_IL_KT;
+            for (uint32_t r = 0; r < 8; ++r) {
+                if ((tid + r) % nbanks == xbank) {
+                    AMM_IL_RD(s1.get_noc_addr(tid + r), l1_base + (w * in1_block_h + r * AMM_IL_TRB8) * in1_aligned,
+                              AMM_IL_TRB8 * in1_tile_bytes);
+                }
+            }
+        }
+#else
         uint32_t row = blk_tile0;
         for (uint32_t h = 0; h < in1_block_h; ++h) {
             // the first column of this row whose tile sits in xbank, then every nbanks-th
             const uint32_t w0 = (xbank + nbanks - row % nbanks) % nbanks;
             for (uint32_t w = w0; w < active_w; w += nbanks) {
-                noc_async_read(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned, in1_tile_bytes);
+                AMM_IL_RD(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned, in1_tile_bytes);
             }
             row += in1_stride_h;
         }
+#endif
     };
     auto issue_cross = [&](uint32_t block) {
         // this block's cross-door tiles, once RISCV_0 has reserved the block and posted its address

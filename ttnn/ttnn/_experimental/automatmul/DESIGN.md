@@ -9065,6 +9065,236 @@ unchanged (median 5.7 ms, max 79 ms).
     AMM_IN1_EARLY), and QPATH's q1 0.875 adds to the same term. Next: zone the R_ISS / R_BAR of this config (the
     prvb2_zones.py patch applies unchanged) and price the overlapped issue; QPATH is retried on top of it.
 
+### 2.46 Job B's blockers: the [N, K] weight's K-strip read (TRB8), w32_m1024, l70_ff2_p4k (BLK, 2026-12-16)
+
+The cells job B (exabox 285961, QB2 p01t01 die 0; Galaxy 285960 a09u14) measured over tt-metal's best, all pre-existing
+(the cd20 tree is over too): natb trb_n2k_m32 in place 1.072, trb_m32 in place 1.050 (Galaxy 1.019), w32_m1024 in place
+1.009 / prep 1.006, inta l70_ff2_p4k 1.0002.
+
+**trb in place: a kernel gap, not a price miss.** trb_m32's pick (1D ibw 16, pcn 1, 48 cores, in0 tt) is priced 33.29 us
+and ran 33.29; trb_n2k_m32's 43.2 vs 45.2. BANDS cannot read [N, K] in place, the 1D / 2D tile-by-tile reads are the
+only in-place candidates and every one is priced above the pick, so no existing config beats tt (31.71 / 42.12: its
+DRAM-sharded program on its own re-laid [K, N] copy; our prepared strips run 26.65 / 34.53). The mechanism: the in-place
+[N, K] weight was read one tile (1088 B) per request (AMM_IN1_COLREAD), so the DRAM channels ran at the 1 KB request
+rate (in place ~350 GB/s against ~440 for strips).
+
+**The K-strip read (AMM_IN1_TRB8 = q).** In an interleaved buffer page p sits in bank p % 8 at (p / 8) x page size, so
+for a fixed column n the pages n Kt + k0 + r + 8 j (j < q) are q consecutive pages of bank (n Kt + k0 + r) % 8 when the
+page size is the tile size (a multiple of the DRAM alignment; any Kt). A column's K block of ibw = 8 q tiles is then 8
+reads of q tiles (`mm2d_in1_sender_writer.cpp`, COLREAD branch), landing column-major and K-permuted (K row k0 + r + 8 j
+of block column w at w ibw + r q + j); the compute (`mm2d_compute.cpp`, matmul_block path) takes in1 tile
+in1_off ibw + (k % 8) q + k / 8 for K step k, so in0 stays in natural order and each Dst accumulation sums the same
+products in the same K order as before. Conditions (`cost1d::trb8_weight` / `trb8_q`, used by the price and the program
+alike): an in-place DRAM [N, K] weight read through matmul_block's transpose (trb, tiles not stored transposed), batch 1,
+tile bytes % 64 == 0; ibw % 8 == 0, subblock width 1 (the column-major block), q tiles <= 16 KB (K17). 1D only (2D's
+in1 sender keeps the tile reads). Debug hook `1D_TRB8=0`: the earlier read and price.
+- Hang rules: the reads are RISCV_0's on NoC0 through the same TensorAccessor (MRISC doors), one command of q x tb <= 16
+  KB (> 1 KiB on NoC0 only, as before: the tile reads were 1088 B); no new writes (DRAM outputs stay on NoC1, AMM_OUT_R1).
+  krn's audit table (amm_dram_audit.hpp, k_in1_sender_writer, the accessor branch) gets the command size
+  def_u("AMM_IN1_TRB8") x the page when the define is present (routed through main).
+- Price: `in1_shape` (trb, trb8 = q): request size q x tb and 8 pcn requests per block per core, bank loads unchanged.
+  The channel's rate by request size is CH_MED, a FITTED curve (MEAS_dm s2's placement-blind readers, not measured on
+  this pattern): the device A/B below, not the fit, validates the new price.
+- Offline (prvb2 harness, 332 cases): 4 picks move, all trb in place: QB2 trb_m32 1D ibw 16 -> 32, 33.29 -> 29.92 us;
+  trb_n2k_m32 pcn 5 ibw 8 -> pcn 3 ibw 16, 43.19 -> 39.61; Galaxy trb_m32 33.91 -> 30.70, trb_n2k_m32 43.72 -> 40.30.
+  Every other case bit-identical; warm planning <= 47 ms. Accuracy set (547 configs; its records ran the tile reads, so
+  repriced under 1D_TRB8=0): identical, +0.002 / 0.057.
+
+**Device (exabox 286847, QB2 p01t01 d0; tree krn 9f049fb6525 + TRB8 + its audit entry, 19ae203771d; ABBA, every arm
+1.35 GHz unless noted; sustained us a / b).** test_io_transpose_b + test_io_weight_tiles (trb): 11 / 11 both arms. PCC
+TRB8 = tile read exactly (0.999969 in place; the accumulation order is unchanged, only the L1 placement moves).
+
+| cell, config | tile read (1D_TRB8=0) | TRB8 | tt (ds) | priced (TRB8) |
+|---|---|---|---|---|
+| trb_m32 pick 1D pcn 1 (ibw 16 tile / 32 TRB8) | 33.29 / 33.29 | 32.44 / 32.45 | 31.67 / 31.68 | 29.98 |
+| trb_m32 forced ibw 16 (q 2) | | 31.89 / 31.90 | | 30.42 |
+| trb_m32 forced ibw 32 amm in0 | | 32.38 / 32.37 | | 29.98 |
+| trb_n2k_m32 pick pcn 3 (ibw 8 tile / 16 TRB8) | 45.27 / 45.34 | 43.97 / 43.97 | 42.14 / 42.13 | 39.62 |
+| trb_n2k_m32 forced ibw 32 (q 4) | | 45.85 / 45.86 | | 39.79 |
+| trb_n2k_m32 forced pcn 5 ibw 16 | | 45.42 / 45.41 | | 40.60 |
+
+- TRB8 is faster (-2.5 % / -2.9 % at the picks, -4.2 % / -2.9 % at the best forced) but no trb cell gets under tt; the
+  priced gain (-10 %) did not happen: CH_MED's request-size curve is wrong for this pattern (the device, not the fit,
+  was to validate it: it refutes it). Not landable as priced.
+- The read-ahead hypothesis (one read latency per block boundary of the stock read-barrier-push loop) is refuted by
+  the same data: fewer, deeper blocks run slower (trb_m32 ibw 16 31.89 < ibw 32 32.44; trb_n2k_m32 ibw 16 43.96 < ibw
+  32 45.85). The miss grows with the block depth, as PRV2's block-boundary loss of the il read (§2.44: 440 / 685 / 1465
+  cycles at ibw 8 / 20 / 32), which ILLATE / ILDOOR now price in the il closed form, but trb and sub-device weights are
+  outside that closed form (fluid CH_MED path). Open (BLK-1): price trb / sub-device il reads with the depth mechanism
+  (the slowest reader's share-starved landing behind the busiest door's block, §2.44), then re-pick.
+- **sub84_m32 (the fence's cell, QB2):** pick 1D pcn 4 ibw 16 17.55 / 17.55; forced pcn 4 ibw 8 **17.21 / 17.21**
+  (0.972 of tt), pcn 2 ibw 8 18.07, pcn 2 ibw 16 18.58, pcn 4 ibw 16 amm in0 17.48; tt (1d_in0 g8x2 ibw8 pcn4) 17.71 /
+  17.71. A config under tt exists; the planner prices pcn 4 ibw 8 0.42 us above ibw 16 (fenced model 16.26 vs 15.84),
+  the device has it 0.34 us below: the same depth mechanism (BLK-1), not trb's request rate; the model is 10 % under
+  on all of them (sub-device: no closed-form il price).
+- **w32_m1024 (QB2, TDP-bound):** in place pick 2D 4/6/8 1x2 amm 89.19 / 89.26, prep 88.86 / 88.88; best forced 1x3
+  pad: in place 88.79 / 88.86, prep 88.34 / 88.45; ibw 4: 88.85 / 88.83, prep 88.64 / 88.65; in0 tt 89.30; ibw 16
+  98.5-99.1 (clock 1.26: a different power state); tt 88.34 / 88.41 (burst 86.4 / 85.8, ours 86.3-87.2). Best in place
+  1.005, prep 1.000: inside the 1 % band; tt's 2 x 2 matmul_block subblock is outside our candidate set (sh = 1 at
+  pcn > 1). Open (BLK-2).
+
+**l70_ff2_p4k: not a loss.** Both sides' sustained times sit at 4 x 83.4 us (ours 333.63, tt 333.56: the die's DVFS loop
+step, §0.1 item 6, locked), so burst decides: 292.6 vs 312.2 us (0.937), an automatmul win (both TDP-bound, 0.97 / 1.05
+GHz).
+
+**w32_m1024 (before the BLK job).** Both sides TDP-bound at 1.19-1.20 GHz on the same 11 x 8 2D grid (ours
+pcm 4 pcn 6 ibw 8 1 x 2 amm in0, 88.93 us; tt 11 x 10 / 11 x 8 ibw 8, its subblock 2 x 2 on matmul_block, 88.16-88.36).
+Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0.2 %.
+
+**BLK2 (2026-12-16, in progress): trb through the il closed form; ILNOC1 for trb.**
+- **Price (BLK-1, trb part).** An [N, K] weight read in place (trb) is priced by ILCF2 (`il_applies`), no longer at
+  CH_MED: `IlMap` carries the page map (page n Kt + k) and TRB8's q-tile reads (`il_col_reads`: per column and K block
+  one read of q tiles from each bank r, bank (n Kt + r) % 8), into il_load (door reads, response-link packets of q x tb
+  bytes), il_tail_frac and ILCF2's per-read terms (rd_b = q tb: door time, flits, measured door floor; the reader chain
+  counts 8 pcn reads per block). Only under the closed form (1D_ILCF=0: the fluid paths know the [K, N] map only, trb is
+  not offered there). A sub-device rectangle stays outside: ILCF2 prices sub84 12.2-14.3 us against 17.2-18.6 measured
+  (286847; every config ~23.5 k cycles whatever pcn / ibw, about 2 x one door's 512 x 23.2), a missing mechanism (zones
+  pending).
+- **The trb read's bound is the row-11 response link, not the door.** Without cross reads the busiest NoC0 link (east
+  of x 9, row 11) carries 1.19 x a door's work (trb_m32 ibw 16: 37.2 k vs 31.2 k cycles). Hence **ILNOC1 for trb**
+  (kernel, this branch): with TRB8 (q > 0) the program's xpair applies to trb as to the [K, N] il read. RISCV_0 skips
+  its cross bank's strips (`(tid + r) % 8 == xbank`) and posts il_go; in0r_il.cpp (`AMM_IL_TRB8` = q, `AMM_IL_KT` = Kt;
+  ct args row stride 1, next block ibw; runtime first tile pcn i Kt) reads the cross bank's K strips on NoC1, one read
+  of q tiles (2176 B at q 2) per column and block. Lock rule: on one die, or with fabric off, a > 1 KiB NoC1 DRAM read
+  is lock-safe (no acked DRAM writes of ours after the hang fix; coordinator 2026-12-16). Under the fabric bit (2.41
+  item 4) in0r_il.cpp's cross reads, il and trb alike, go through amm_dram_read when AMM_RD1 is set (<= 1 KiB per
+  command). The DRAM audit (k_in0r_il) counts q x the page per command (rd1 under AMM_RD1). NoC0 commands stay <= 16 KB.
+- Priced (QB2 / Galaxy, us): trb_m32 29.98 / 30.75 -> 26.20 / 26.25 (pcn 1 ibw 16, amm in0); trb_n2k_m32 39.62 /
+  40.40 -> 34.77 / 34.79 (pcn 3 ibw 8, q 1). tt 31.67 / 42.13 (QB2). 332 cases: only these 4 picks move; warm planning
+  <= 82 ms. Per-die sets (d1-d3): only the trb moves (trb_n2k 34.67). DRAM audit (krn_audit over the 830 runs, this
+  branch): 0 exposed, doors OK; trb_m32's cross reads appear as NoC1 2176 B reads of banks 0 / 4, every write posted.
+- **Device (exabox 288011, QB2 p01t01 d0, the 286847 die; tree w_31e739a3e6e, fresh clone, -Werror; reset first, end
+  reset rc 0; lock /data/tcheda/ibwx/blkz2_lock against the p11t03 copy).** io (test_io_transpose_b + weight_tiles): 11
+  passed. Race (krn p_race.py + trb / trbn cases, the picks): 100 k producer calls each, both consumer NoCs, comparator
+  check 1, 0 bad words. PCC 0.999969 on every arm. Sustained us (cmp4r, a / b, AICLK 1.350):
+
+  | cell | new pick (ILNOC1 + TRB8) | ILNOC1 off (the 286847 program) | tt (ds) | priced new |
+  |---|---|---|---|---|
+  | trb_m32 | 1D pcn 1 ibw 16 amm: 27.883 / 27.884 (0.880 of tt) | ibw 16: 31.895 / 31.899 | 31.673 / 31.663 | 26.20 |
+  | trb_n2k_m32 | 1D pcn 3 ibw 8 (q 1): 39.951 / 39.930 (0.948) | pick pcn 14 ibw 4 1x2: 51.44 / 51.39 | 42.138 / 42.152 | 34.77 |
+
+  The old picks (main, no TRB8) measured 33.29 / 45.27 (286847), so both moves are <= old and <= tt. Forced (blk_cap,
+  timed a / b / c): trb_m32 ibw 16 old 31.88, ibw 32 old 32.45, new 27.87; trb_n2k pcn 3 ibw 16 old 43.96, **new 37.26
+  (0.884 of tt, faster than the pick)**, pcn 14 ibw 4 1x2 (tile read, the ILNOC1-off price's pick) 50.70 (priced 41.25:
+  -19 %, not a candidate to land); sub84 pcn 4 ibw 8 17.21 with and without cross reads (equal), pcn 4 ibw 16 17.56,
+  pcn 2 ibw 8 18.08.
+- **Zones (blkz_zones.py, 288011; `blkz_an.py`).** trb_m32 new: every block lands at ~2.29 k cycles a block (the
+  priced door block D = 2.22 k, the door binds once the cross reads take the row-11 link off), the read ends at
+  35.1 k (max) against the priced ~31.7 k: +1.06 k from the steady rate (+3 %, the channel at ~0.96 of CH_GBPS for
+  2176 B reads) and ~1 k of fill (block 0 lands median 3.0 k, max 3.9 k against ISS + RT + D = 2.8 k). trb_n2k: the
+  depth mechanism is share starvation, not a per-boundary loss. Without cross reads (pcn 3 ibw 16, 4 blocks) the fast
+  rows land all 4 blocks by 15.5 k cycles while the slowest row (physical y 2-3) lands block 0 at 36.5 k: the door
+  serves the rows that re-issue first, the in0 window (2 slots) and the 2 in1 slots let the fast rows run up to 4
+  blocks ahead, and the slow rows then finish alone. With cross reads at ibw 8 the slow rows (y 2-4) lag 3-6.5 k a
+  block. DBK-1's tail (per boundary, fitted overlap) prices the opposite order (pcn 3 ibw 16 +4.8 k, ibw 8 small):
+  measured ibw 16 37.26 < ibw 8 40.19. Open (BLK-1b): price the starved rows' remaining read after the fast rows hit
+  their slot window (nslot0 + nslot1 blocks), replacing the tail on the trb path; then the pick becomes ibw 16. (Done:
+  BLK-1b below; with edge (a) the window is nslot0 + 1 blocks.)
+- **sub84 (zones):** each core's block is its own read chain: issue ~1.5 k cycles a block (32 reads at ~47 cycles,
+  IL_ISS 40.5) then its barrier (~0.6 k), period ~2.1 k a block; the doors and links are not busy and the cross reads
+  change nothing (17.206 both). ILCF2's reader chain (1.84 k a block) is the right term but short by ~14 % per block and
+  in the tail (writer ~3 k after the last landing); pcn 2 runs no faster (18.08) although its chain is half: open, the
+  sub-device stays on CH_MED.
+- **Galaxy landing check (exabox 288114, bh_110a_sc16 bh-glx-110-a09u08, die 10 = the 0x3ffb chip; tree
+  w_31e739a3e6e, the 288011 tree; template v2 blk_ibw15w.sbatch, reset first, end reset served, host reset on exit rc 0).**
+  io (test_io_transpose_b + weight_tiles): 11 passed. Race (p_race.py, the picks trb pcn 1 ibw 16 / trbn pcn 3 ibw 8):
+  100 k producer calls each, both consumer NoCs, comparator check 1, 0 bad words (noc0 and noc1, trb and trbn). PCC
+  0.999969 on every amm arm. Sustained us (cmp4r, ABBA a / b; AICLK as measured, the die's 75 W site TDP):
+
+  | cell | new pick (ILNOC1 + TRB8) | ILNOC1 off (1D_ILNOC1=0) | tt (ds, fix_glx_blk) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | 1D pcn 1 ibw 16 amm: 27.951 / 27.952 (1.33 GHz) | pcn 1 ibw 16 tt: 30.208 / 30.238 | r3 ci56 ibw16: 31.808 / 31.800 (1.34) | 0.879 | 26.25 |
+  | trb_n2k_m32 | 1D pcn 3 ibw 8 (q 1): 39.720 / 39.698 (1.34) | pcn 3 ibw 4: 55.12 / 55.15 | r3 ci64 ibw4: 44.114 / 44.131 (1.35) | 0.900 | 34.79 |
+
+  Both new picks are under tt and under the off arm (the new trb_m32 arm ran at a lower AICLK, 1.326 against tt's
+  1.345, and still wins). Pass: landable. The price is under the device by 6 % (trb_m32) and 12 % (trb_n2k, the
+  BLK-1b share-starvation miss, as on QB2). Offline DRAM audit of this tree (krn build.sh over the scorer_acc cases): 830
+  runs, 0 exposed, doors OK.
+
+**BLK-1b (BLK3, 2026-12-17): trb's read priced with share starvation (`il_starve`), DBK-1's tail off the trb path.**
+- **Mechanism (288011 zones, per reader and block, `scratchpad/blk3/tools/zl.py`).** pcn 3 ibw 8 (8 blocks, 75 readers,
+  rows y 2-8, every bank equally loaded: Kt 64, so column n's K rows sit in banks k % 8): the slow row y 2 lands blocks
+  0 / 1 / 2 at 15.6 / 17.8 / 19.7 k cycles while row y 8 lands them at 4.1 / 7.5 / 10.5 k; every fast row then issues
+  block 3 at 18.7 k, gated: in1 block k + 1 waits for in0 block k (edge (a)), and in0 block k for every core's compute
+  of block k - nslot0, i.e. for y 2's landing of block k - 2 (15.6 k + its compute, credits, multicast and flag = 3.1 k).
+  y 2 lands block 3 at 33.0 k, after the fast rows' blocks 3-5 (15.6 k of door work from 18.7 k); its blocks 4 / 5 come
+  alone (one reader chain, ~2 k each) or behind the fast rows' blocks 6-7 (45.6 k); its last block alone: 49.2 k. So
+  the farthest reader is not served a share of each block (DBK-1's per-boundary laggard share) but overtaken by the
+  near readers' newer blocks until the slot window closes, then reads alone. trb_m32 (pcn 1 ibw 16, amm in0) is the
+  opposite case: the in0 sender's chain (read, multicast, flag ~2.3 k a block) paces every block (edge (a)), each block
+  drains before the next arrives, row lags stay under 0.5 k.
+- **Price (`cost1d.cpp`: `il_starve`, `il_fifo_cap`; per block in max-plus, one pass, cycles).** At the busiest door:
+  - F = every reader but the slowest (DF = Rb / nb less one reader's share), queued first in first out with the in0
+    sender's block reads (D0w = act_b at CH_GBPS; on a tie the in0 pages first: F's block reaches the door over its
+    readers' issue, IL_ISS a request). F's block k arrives one issue after the later of its first reader's landing of
+    block k - 1 (its requests head the queue: one reader chain), in0 block k - 1 (edge (a)) and its compute of block
+    k - nslot1; F's last reader lands at the end of its block's service + IL_RT.
+  - S = the slowest reader. Its block k's last request (IL_ISS0 + IL_ISS x rq after its issue) reaches the door
+    column's first-in-first-out part only when the backlog ahead of it has fallen to that part's capacity: C = 4 doors
+    x DOOR_RD + IL_BUF x hops to the nearest merge (NTP's column queue, §2.30; il_fifo_cap: the busiest door, the
+    smallest C; 32 on every trb layout here), in door time C x door_cyc / 4. Until then the merges' round robin serves
+    the near inputs and newer F blocks overtake it. S lands at the end of the work queued before that moment + one
+    read + IL_RT, or alone after its own chain.
+  - The in0 sender: its read of block k after its multicast of block k - 1 and its own slot; the read lands after its
+    door queue and rd0, + L0; in0 block k is delivered at the later of that and every core's compute of block k -
+    nslot0 (S's and F's last reader's) + cred, + mc0 + fl0. Each core computes block k (t_blk) once its in1 and in0
+    block k are in and block k - 1 is done.
+  - read end = max(S's, F's last landing) (and ILCF2's bounds); C_last = the later compute end + reload. Every term is
+    an existing measured or counted one (IL_ISS0 / IL_ISS / IL_RT, CH_GBPS, DOOR_RD, IL_BUF, slots, the in0 chain's
+    cred / mc0 / fl0 / rd0 / L0); no constant fitted to these points. Only items arriving before S's queue entry can
+    delay S (the later ones wait for S's own landing), so one pass in block order suffices: O(nb) a candidate.
+  - Scope: trb with edge (a) (TRB8 strips with the cross reads on NoC1, in0r_il.cpp order 0 / 1: the default trb
+    program). The stock reader's trb (1D_ILNOC1=0, tile reads q 0) keeps DBK-1's tail: there the model over-starves
+    (TRB8 cross off: trb_m32 ibw 32 +19 %, ibw 16 +6 %; the 547 set's tile-read trb records +9..+17 %; the stock reader
+    re-issues on its own landing, and with one request per door per block the far reader is not overtaken as in
+    pcn 3), open. Lower bound (lb_at): the bounds alone (the regime test is not monotone in the clock). Debug hook
+    1D_ILSTV=0: DBK-1's tail on trb as before.
+- **Accuracy against the device (sustained us; QB2 288011, Galaxy 288114; new kernel, cross reads on):**
+
+  | cell / config | measured | DBK-1 (old) | il_starve (new) |
+  |---|---|---|---|
+  | QB2 trb_m32 pcn 1 ibw 16 amm | 27.88 | 26.20 (-6.0 %) | 26.69 (-4.3 %) |
+  | QB2 trb_n2k pcn 3 ibw 8 | 40.19 | 34.77 (-13.5 %) | 41.20 (+2.5 %) |
+  | QB2 trb_n2k pcn 3 ibw 16 | 37.26 | 38.53 (+3.4 %) | 38.57 (+3.5 %) |
+  | Galaxy trb_m32 pcn 1 ibw 16 amm | 27.95 | 26.25 (-6.1 %) | 26.78 (-4.2 %) |
+  | Galaxy trb_n2k pcn 3 ibw 8 | 39.71 | 34.79 (-12.4 %) | 41.22 (+3.8 %) |
+
+  The model's per-block timeline of pcn 3 ibw 8 follows the zones: y 2's landings 16.1 / 17.6 / 19.2 / 35.2 k (measured
+  15.6-16.0 / 17.8 / 19.7 / 33.0-33.3), the fast rows' gated issues of blocks 3 and 6 at 19.2 / 38.3 k (18.7 / 36.1),
+  the read end 50.8 k (49.2-49.4).
+- **Offline.** 332 cases: only the 4 trb cells change: trb_m32 keeps its pick (QB2 26.20 -> 26.69, Galaxy 26.25 ->
+  26.78); trb_n2k_m32 pcn 3 ibw 8 -> **pcn 3 ibw 16** (QB2 34.77 -> 38.57, Galaxy 34.79 -> 38.74; next pcn 3 ibw 32
+  38.91, unmeasured). Per-die sets (d1-d3): only the trb cells. Accuracy set (551 configs): identical (its trb records
+  are tile reads, outside the scope). Warm planning <= 81 ms. DRAM audit (830 runs): 0 exposed, doors OK; trb_n2k's
+  audited program is now pcn 3 ibw 16.
+- **Device (exabox 288182, QB2 p01t01 d0, the 288011 die; tree w3_f4367922492 = this branch's code, fresh clone,
+  -Werror; template v2, reset first, end reset served, host reset on exit rc 0).** io (test_io_transpose_b +
+  weight_tiles): 11 passed. Race (p_race.py on the new picks, trb pcn 1 ibw 16 / trbn pcn 3 ibw 16): 100 k producer
+  calls each, both consumer NoCs, comparator check 1, 0 bad words. PCC 0.999969 on every amm arm; AICLK 1.350 on every
+  arm. Sustained us (cmp4r, ABBA a / b):
+
+  | cell | new pick (il_starve) | old pick (1D_ILSTV=0) | tt (ds) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | pcn 1 ibw 16 amm: 27.877 / 27.874 | the same config: 27.877 / 27.882 | 31.676 / 31.681 | 0.880 | 26.69 (-4.3 %) |
+  | trb_n2k_m32 | **pcn 3 ibw 16: 37.212 / 37.219** | pcn 3 ibw 8: 39.919 / 39.899 | 42.135 / 42.139 | **0.883** | 38.57 (+3.6 %) |
+
+  trb_n2k's new pick is 6.8 % faster than the old pick (0.948 -> 0.883 of tt); trb_m32 unchanged.
+- **Galaxy device check (exabox 288196, bh_110a_sc16 bh-glx-110-a09u14, die 0 = a 0x3ffb chip; the same tree
+  w3_f4367922492; template v2 blk_ibw15w.sbatch, reset first, end reset served, host reset on exit rc 0).** io: 11
+  passed. Race (trbn = the new pick pcn 3 ibw 16): 100 k producer calls, both consumer NoCs, comparator check 1, 0 bad
+  words. PCC 0.999969 on every amm arm. Sustained us (cmp4r, ABBA a / b; AICLK 1.34-1.35, the 75 W site TDP):
+
+  | cell | new pick (il_starve) | old pick (1D_ILSTV=0) | tt (ds, fix_glx_blk) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | pcn 1 ibw 16 amm: 27.898 / 27.892 | the same config: 27.886 / 27.898 | 31.796 / 31.809 | 0.877 | 26.78 (-4.0 %) |
+  | trb_n2k_m32 | **pcn 3 ibw 16: 37.514 / 37.501** | pcn 3 ibw 8: 39.635 / 39.659 | 44.081 / 44.115 | **0.851** | 38.74 (+3.3 %) |
+
+  The new trb_n2k pick is under tt and 5.4 % under the old pick on Galaxy too (0.900 -> 0.851 of tt). Pass.
+- Still open: sub84 (the sub-device stays on CH_MED; its per-core chain, §2.46 zones) and the tile-read trb configs
+  (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
+  block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
+  Rb / nb on alternating door halves, a mechanism neither price has.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

@@ -18,6 +18,7 @@
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "../model/cost1d.hpp"
 
 namespace ttnn::experimental::prim::automatmul::mode1d {
 
@@ -365,8 +366,14 @@ Mode1DProgram build_1d_program(
         segs.push_back(std::move(seg));
     }
     hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    // BLK (DESIGN.md 2.46): the [N, K] weight's K strips, q = ibw / 8 tiles per read (the price's cost1d::trb8_q)
+    const uint32_t trb8 = cost1d::trb8_q(cost1d::trb8_weight(w), ibw, sw, w.tb);
     if (w.trb) {
         in1_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
+        if (trb8) {
+            TT_FATAL(il && sh == 1 && sw == 1, "automatmul 1D: the [N, K] K-strip read needs sw = 1");
+            in1_def.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
+        }
     }
     if (bias) {
         in1_def.emplace_back("FUSE_BIAS", "1");
@@ -416,7 +423,8 @@ Mode1DProgram build_1d_program(
     // the die's runtime DRAM view through tt-metal's bank -> worker anchors (WeightLayout::readers, j = 0: the anchor
     // row of each bank's NoC0 endpoint); none (no row shared): the hook changes nothing.
     std::optional<std::pair<uint32_t, uint32_t>> xpair;
-    if (il && !w.trb && w.batch == 1 && debug::get_or("1D_ILNOC1", "1") != "0") {
+    // BLK (DESIGN.md 2.46): an [N, K] weight with TRB8's K strips reads its cross bank's strips on NoC1 as well
+    if (il && (!w.trb || trb8) && w.batch == 1 && debug::get_or("1D_ILNOC1", "1") != "0") {
         std::map<uint32_t, uint32_t> row_of;
         for (const auto& r : w.readers) {
             if (r[3] == 0) {
@@ -515,7 +523,7 @@ Mode1DProgram build_1d_program(
             }
             auto& r = rt_r[c];
             il_arg_r = r.size();
-            r.insert(r.end(), {il_xbank(c), waddr, pcn * i, i == n - 1 ? last_bw : pcn});
+            r.insert(r.end(), {il_xbank(c), waddr, w.trb ? pcn * i * Kt : pcn * i, i == n - 1 ? last_bw : pcn});
             out.io_slots.push_back({2, c, il_arg_r + 1, 1, 0});
         }
     }
@@ -572,7 +580,13 @@ Mode1DProgram build_1d_program(
         k.named_compile_time_args = {{"cb_in0", 0}};
         if (xpair) {  // ILNOC1: the in1 accessor and block geometry; the semaphores and the runtime-arg base
             k.compile_time_args.insert(k.compile_time_args.end(), w_accessor_ct.begin(), w_accessor_ct.end());
-            k.compile_time_args.insert(k.compile_time_args.end(), {NF, ibw, pcn, ibw * NF, hw::NUM_BANKS});
+            if (w.trb) {  // BLK: [N, K] K strips (in0r_il.cpp AMM_IL_TRB8)
+                k.compile_time_args.insert(k.compile_time_args.end(), {1u, ibw, pcn, ibw, hw::NUM_BANKS});
+                k.defines.emplace_back("AMM_IL_TRB8", std::to_string(trb8));
+                k.defines.emplace_back("AMM_IL_KT", std::to_string(Kt));
+            } else {
+                k.compile_time_args.insert(k.compile_time_args.end(), {NF, ibw, pcn, ibw * NF, hw::NUM_BANKS});
+            }
             k.defines.emplace_back("AMM_IL_SEM", std::to_string(IL_SEM));
             k.defines.emplace_back("AMM_IL_ARG", std::to_string(il_arg_r));
             // DBK (DESIGN.md 2.33 round 17): round 12's block order (0, the default); A / B arms, each needing a second
@@ -616,6 +630,9 @@ Mode1DProgram build_1d_program(
         }
         if (w.tr_tiles()) {  // NWT R2: [N, K] or transposed-tile storage: matmul_block (no row loop)
             k.defines.emplace_back("AMM_IN1_TR", "1");
+            if (trb8) {  // BLK: the in1 block column-major and K-permuted (the reader's AMM_IN1_TRB8 placement)
+                k.defines.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
+            }
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }

@@ -834,7 +834,44 @@ void kernel_main() {
                         *amm_il_addr = static_cast<uint32_t>(in1_start_address);
                         *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
 #endif
-#ifdef AMM_IN1_COLREAD
+#if defined(AMM_IN1_TRB8) && defined(AMM_IN1_SPLIT)
+#error "AMM_IN1_TRB8 reads whole K strips on one RISC (no AMM_IN1_SPLIT)"
+#endif
+#if defined(AMM_IN1_COLREAD) && defined(AMM_IN1_TRB8)
+                        // BLK (DESIGN.md 2.46): an [N, K] weight's K strips. Pages n Kt + k0 + r + 8 j (j < q) are
+                        // consecutive pages of bank (n Kt + k0 + r) % 8 (interleaved pages of tile size), so each
+                        // column's block is 8 reads of q = ibw / 8 tiles (<= 16 KB, NoC0, the same MRISC doors as the
+                        // tile reads), landing column-major and K-permuted: K row k0 + r + 8 j of column w at
+                        // w ibw + r q + j (the compute indexes it so; sw = 1)
+                        static_assert(in1_block_h == 8 * AMM_IN1_TRB8, "AMM_IN1_TRB8: ibw = 8 q");
+                        static_assert(in1_aligned_tile_size_bytes == in1_single_tile_size_bytes, "AMM_IN1_TRB8: packed tiles");
+#ifdef AMM_IL_NOC1
+                        // BLK ILNOC1: the cross bank's strips are the NoC1 RISC's (in0r_il.cpp, AMM_IL_TRB8)
+                        if (amm_il_xbank < 8) {
+                            *amm_il_addr = static_cast<uint32_t>(in1_start_address);
+                            *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
+                        }
+#endif
+                        for (uint32_t w = 0; w < in1_block_w; ++w) {
+                            if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                const uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
+                                for (uint32_t r = 0; r < 8; ++r) {
+#ifdef AMM_IL_NOC1
+                                    if ((tid + r) % NUM_DRAM_BANKS == amm_il_xbank) {
+                                        continue;
+                                    }
+#endif
+                                    noc_async_read(
+                                        s1.get_noc_addr(tid + r),
+                                        static_cast<uint32_t>(in1_start_address) +
+                                            (w * in1_block_h + r * AMM_IN1_TRB8) * in1_aligned_tile_size_bytes,
+                                        AMM_IN1_TRB8 * in1_single_tile_size_bytes);
+                                }
+                            }
+                        }
+                        in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
+                        for (uint32_t h = 0; h < 0; ++h) {
+#elif defined(AMM_IN1_COLREAD)
                         // NAT (an [N, K] weight, Kt % 8 == 0): one K row's tiles of every column sit in one bank (page
                         // n Kt + k), so the row-major order sends every sender's requests to one bank at a time; walk
                         // the block column by column (consecutive K rows: consecutive banks), same CB placement

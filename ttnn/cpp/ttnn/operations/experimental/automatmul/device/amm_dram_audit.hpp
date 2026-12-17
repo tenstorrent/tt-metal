@@ -353,7 +353,10 @@ inline void k_in0r_il(const KCtx& c) {  // in0r_il.cpp
         }
     }
     if (banks && a1.dram) {
-        c.read(a1.page ? a1.page : tb1, banks, "in1 cross-door tiles (line 89)");
+        // BLK: AMM_IL_TRB8 reads q tiles per command (the cross bank's K strips); AMM_RD1 splits NoC1 reads to 1 KiB
+        const uint32_t pg = a1.page ? a1.page : tb1, rb = def_u(c.k, "AMM_IL_TRB8", 1) * pg;
+        c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, rb) : rb, banks,
+               has_def(c.k, "AMM_IL_TRB8") ? "in1 cross-door K strips (AMM_IL_TRB8)" : "in1 cross-door tiles (line 89)");
     }
     if (has_def(c.k, "AMM_OUT_R1")) {
         out_r1(c);

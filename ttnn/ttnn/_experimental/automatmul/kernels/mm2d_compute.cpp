@@ -55,6 +55,10 @@
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0
 #endif
+// BLK (DESIGN.md 2.46): AMM_IN1_TRB8 = q: the [N, K] weight's K-strip read (q = ibw / 8 tiles per bank and column)
+#if defined(AMM_IN1_TRB8) && (!AMM_IN1_TR || AMM_FAST_MM)
+#error "AMM_IN1_TRB8 needs the transposed matmul_block path"
+#endif
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
@@ -256,6 +260,17 @@ void kernel_main() {
                     }
                 } else {
                     DeviceZoneScopedN("C_MM");
+#ifdef AMM_IN1_TRB8
+                    // BLK (DESIGN.md 2.46): the in1 block is column-major and K-permuted (one subblock column per
+                    // column, sw = 1): K row k of column in1_off sits at in1_off ibw + (k % 8) q + k / 8
+                    uint32_t in0_index = in0_off;
+                    for (uint32_t k = 0; k < in0_block_w; ++k) {
+                        matmul_block(
+                            in0_cb, in1_cb, in0_index, in1_off * in0_block_w + (k & 7) * AMM_IN1_TRB8 + (k >> 3), 0,
+                            AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
+                        in0_index++;
+                    }
+#else
                     uint32_t in0_index = in0_off, in1_index = in1_off;
                     for (uint32_t k = 0; k < in0_block_w; ++k) {
                         matmul_block(
@@ -264,6 +279,7 @@ void kernel_main() {
                         in0_index++;
                         in1_index += in1_block_w;
                     }
+#endif
                 }
 #endif
                 tile_regs_commit();

@@ -100,6 +100,8 @@ struct Cfg {
     bool il = false, trb = false;
     bool mmb = false;  // NWT R2: transposed-tile storage (WeightLayout::ttr): matmul_block runs, priced as such
     uint32_t kt = 0;
+    // BLK (DESIGN.md 2.46): q of the [N, K] weight's K-strip read (AMM_IN1_TRB8; 0: tile by tile), trb8_q
+    uint32_t trb8 = 0;
     std::optional<Geo> geo;  // absent: tt_cfg (tt-metal's own program)
     std::optional<double> oscale;  // epilogue keys, present only when not the default
     std::optional<uint32_t> ocb;
@@ -135,6 +137,7 @@ struct CandKw {
     bool w_interleaved = false, pair = false;
     bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
     bool mmb = false;              // NWT R2: WeightLayout::ttr: matmul_block priced
+    bool trb8 = false;             // BLK: trb8_weight(w)
     double oscale = 1.0;
     uint32_t ocb = 2048;
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
@@ -204,6 +207,13 @@ struct In1Shape {
     int64_t link = 0, nreq_max = 0;
     double occ = 0, rsz = 0;
 };
+// BLK (DESIGN.md 2.46): the [N, K] weight's K-strip read (AMM_IN1_TRB8). An in-place DRAM-interleaved [N, K] weight
+// read through matmul_block's transpose (trb, tiles not stored transposed), unbatched, tiles a multiple of the DRAM
+// alignment (pages n Kt + k + 8 j then sit back to back in one bank): trb8_weight. Each column's K block of ibw = 8 q
+// tiles is then 8 reads of q tiles; q = trb8_q(..) when ibw % 8 == 0, the subblock is one column wide (the CB block
+// is column-major) and q tiles fit one 16 KB read (K17), else 0 (the tile-by-tile read). Debug hook 1D_TRB8=0: off
+bool trb8_weight(const WeightLayout& w);
+uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb);
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg = nullptr);
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
