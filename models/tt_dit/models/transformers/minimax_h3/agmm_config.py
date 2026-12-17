@@ -129,6 +129,13 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
                 subblock={"short": (3, 1), "long": (2, 2)},
             ),
             (7168, 1344): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
+            # VSA's to_gate_compress, not swept: the ladder's v3 rule config (utils/agmm_rules.py) across the long
+            # class, on one subblock. The short class's M block is 6, not the rule's 8: at 8 the 12 M workers hold a
+            # single M block up to 3072 rows, a separate program, so the shortest request (2368 rows) would not warm
+            # the class's longer requests.
+            (5376, 1792): AgmmLayerPin(
+                {"short": (6, 7, 7), "long": (10, 7, 7)}, transpose_core_grid=True, subblock=(2, 1)
+            ),
         },
     },
     WORMHOLE_COMPUTE_GRID: {
@@ -209,16 +216,20 @@ def agmm_pins(
     num_links: int,
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     mode: AgmmMode | str | None = None,
-) -> dict[str, AgmmPin]:
+    required: bool = True,
+) -> dict[str, AgmmPin] | None:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's pin for
     the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's Dst accumulation.
-    Classes with the same blocking share one pin."""
+    Classes with the same blocking share one pin. A layer the grid's table does not pin raises, or returns None
+    when not `required`."""
     device_grid = compute_grid_key(full_grid)
     if device_grid not in AGMM_PINS:
         raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
     pins_by_mode = AGMM_PINS[device_grid]
     layer = pins_by_mode.get(resolve_agmm_mode(mode), {}).get((k, n)) or pins_by_mode[AgmmMode.ACCURATE].get((k, n))
     if layer is None:
+        if not required:
+            return None
         raise ValueError(f"dynamic_length has no pinned AGMM blocking for (K, N)={(k, n)}; TP=4 layouts only")
     layer = _pin_override(k, n, layer)
     grid = agmm_worker_grid(full_grid, layer.transpose_core_grid, num_links)
