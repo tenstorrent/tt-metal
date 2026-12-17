@@ -268,3 +268,60 @@ def test_a_lofi_forwards_value_that_lists_no_forwards_raises_on_any_request(expe
 
     with expect_error(ValueError, flash.SDPA_LOFI_FORWARDS_FLAG):
         flash.lofi_steps(flag, rungs=(), rung=76800, pixels=None, steps=8, warming=False)
+
+
+def test_a_forward_can_run_the_ff_up_matmul_at_another_fidelity(monkeypatch):
+    """`set_ff_up_fidelity` gives the FF up a config and pins of their own per fidelity, the pins carrying that config;
+    None goes back to the very ones built, and a fidelity seen before reuses its own."""
+    for flag in (FF_UP_FLAG, QKV_FLAG):
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
+    block, _, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
+    built = (block.ff1_compute_kernel_config, block._ff1_pins)
+    assert built[0].math_fidelity == HIFI2
+    block.set_ff_up_fidelity(LOFI)
+    lofi = (block.ff1_compute_kernel_config, block._ff1_pins)
+    assert lofi[0].math_fidelity == LOFI and lofi[1] is not built[1]
+    assert {pin.compute_kernel_config.math_fidelity for pin in lofi[1].values()} == {LOFI}
+    assert {pin.compute_kernel_config.math_fidelity for pin in built[1].values()} == {HIFI2}
+    block.set_ff_up_fidelity(None)
+    assert (block.ff1_compute_kernel_config, block._ff1_pins) == built
+    block.set_ff_up_fidelity(LOFI)
+    assert (block.ff1_compute_kernel_config, block._ff1_pins) == lofi
+
+
+def test_the_transformer_hands_a_forwards_ff_up_fidelity_to_its_blocks_and_its_trace_key(monkeypatch):
+    blocks = [SimpleNamespace(set_ff_up_fidelity=lambda fidelity: seen.append(fidelity)) for _ in range(2)]
+    seen = []
+    model = SimpleNamespace(transformer_blocks=blocks, _ff_up_step_fidelity=None)
+    tm.MiniMaxH3Transformer3DModel.set_ff_up_matmul_fidelity(model, LOFI)
+    assert model._ff_up_step_fidelity == LOFI and seen == [LOFI, LOFI]
+
+
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        ({"flag": None}, set()),
+        ({"flag": "0"}, set()),
+        ({}, {2, 3, 4, 5, 6, 7}),  # forwards 3-8
+        ({"flag": "3,4,5,6,7"}, {2, 3, 4, 5, 6}),
+        ({"warming": True}, {0}),  # warmup's first forward stands in: both programs exist before a clip
+        ({"flag": None, "warming": True}, set()),
+        ({"hyperflow": False}, set()),  # LightX2V
+        ({"pixels": False}, set()),  # a low-res stage
+        ({"steps": 4}, set()),
+    ],
+)
+def test_hyperflow_runs_the_forwards_the_key_names_at_lofi(request_, expected):
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as turbo
+
+    cell = dict(flag="3,4,5,6,7,8", hyperflow=True, pixels=True, steps=8, warming=False)
+    assert turbo.mm_lofi_steps(**{**cell, **request_}) == expected
+
+
+@pytest.mark.parametrize("flag", ["last", "9", "6,", "-1", "5;6"])
+def test_a_mm_lofi_forwards_value_that_lists_no_forwards_raises(expect_error, flag):
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as turbo
+
+    with expect_error(ValueError, turbo.MM_LOFI_FORWARDS_FLAG):
+        turbo.mm_lofi_steps(flag, hyperflow=False, pixels=False, steps=4, warming=False)

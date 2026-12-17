@@ -216,6 +216,15 @@ class MiniMaxH3TransformerBlock(Module):
                 dynamic_length=dynamic_length,
                 balanced_rows=agmm_balanced_rows,
             )
+        # The built FF up config and pins, and those of each fidelity `set_ff_up_fidelity` is asked for.
+        self._ff1_pin_args = dict(
+            full_grid=grid,
+            num_links=ccl_manager.num_links,
+            mode=agmm_mode,
+            dynamic_length=dynamic_length,
+            balanced_rows=agmm_balanced_rows,
+        )
+        self._ff1_variants = {None: (self.ff1_compute_kernel_config, self._ff1_pins)}
         if dynamic_length and self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
             self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # The reference's SwiGLU is `up, gate = proj(x).chunk(2); up * silu(gate)`, which is the
@@ -587,6 +596,23 @@ class MiniMaxH3TransformerBlock(Module):
             **self._ff1_kwargs(normed),
         )
         return ttnn.addcmul(residual, ff_out, modulation(_GATE_MLP))
+
+    def set_ff_up_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Run the next forwards' FF up matmul at `fidelity`; None is the built value. The pins carry their compute
+        config, so each fidelity has its own pins. Only the fused all-gather matmul takes it."""
+        if fidelity not in self._ff1_variants:
+            if not self.use_fused_agmm:
+                raise ValueError("a per-forward FF up fidelity needs the fused all-gather matmul")
+            config = ttnn.init_device_compute_kernel_config(
+                self.mesh_device.arch(),
+                math_fidelity=fidelity,
+                math_approx_mode=True,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            pins = agmm_pins(*self._ff1_kn, compute_kernel_config=config, **self._ff1_pin_args)
+            self._ff1_variants[fidelity] = (config, pins)
+        self.ff1_compute_kernel_config, self._ff1_pins = self._ff1_variants[fidelity]
 
     def _ff1_kwargs(self, normed: ttnn.Tensor) -> dict:
         """ff1's blocking kwargs on the fused all-gather matmul (its pin, else the length-keyed swept table) with the

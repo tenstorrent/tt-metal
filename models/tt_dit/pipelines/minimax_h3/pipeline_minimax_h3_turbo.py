@@ -49,6 +49,32 @@ TURBO_NUM_FORWARDS = (4, 8)
 
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
+# 1-based forwards of a HyperFlow 8 request that run their SDPA and FF up matmuls at LoFi, comma-separated; unset or
+# "0" is none, and the others stay as built.
+MM_LOFI_FORWARDS_FLAG = "MINIMAX_H3_MM_LOFI_FORWARDS"
+HYPERFLOW_LOFI_FORWARDS = 8
+
+
+def mm_lofi_steps(flag: str | None, hyperflow: bool, pixels: bool, steps: int, warming: bool) -> frozenset[int]:
+    """The steps (0-based) of a request whose forwards run their ring joint SDPA and FF up matmuls at LoFi: the
+    forwards `MM_LOFI_FORWARDS_FLAG` (`flag`: its value) names, on a HyperFlow request with 8 forwards and no low-res
+    stage (`pixels`: the stage has a canvas). Warmup runs two forwards, whatever the served count: with a forward
+    named, its first stands in, so both programs are made there. A value that is not such a list raises on every
+    request."""
+    names = (flag or "0").split(",")
+    if not all(name.strip().isdecimal() and int(name) <= HYPERFLOW_LOFI_FORWARDS for name in names):
+        raise ValueError(
+            f"{MM_LOFI_FORWARDS_FLAG} lists forwards 1 to {HYPERFLOW_LOFI_FORWARDS}, comma-separated, or is 0, "
+            f"not {flag!r}"
+        )
+    forwards = {int(name) for name in names} - {0}
+    if not forwards or not hyperflow or not pixels:
+        return frozenset()
+    if warming:
+        return frozenset({0})
+    return frozenset(forward - 1 for forward in forwards) if steps == HYPERFLOW_LOFI_FORWARDS else frozenset()
+
+
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 
 #: The LightX2V 4-step adapters, by file stem: the `policy.SOL_PRESETS` entry of each.
@@ -130,6 +156,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift
         )
         super().__init__(**kwargs)
+
+    _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
 
     @classmethod
     def create_pipeline(
@@ -316,6 +344,19 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         audio_scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.audio_shift))
         return scheduler, audio_scheduler
 
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        super()._before_denoise(rung, canvas, steps)
+        self._lofi_steps = mm_lofi_steps(
+            os.environ.get(MM_LOFI_FORWARDS_FLAG), self.hyperflow is not None, canvas is not None, steps, self._warming
+        )
+
+    def _before_step(self, transformer, step: int) -> None:
+        super()._before_step(transformer, step)
+        # Every forward sets both, so a request after a LoFi forward is back at the built values.
+        lofi = ttnn.MathFidelity.LoFi if step in self._lofi_steps else None
+        transformer.set_sdpa_matmul_fidelity(lofi)
+        transformer.set_ff_up_matmul_fidelity(lofi)
+
     def _step_endpoints(
         self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -329,4 +370,4 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return preset if SOL_PRESET_TASK.get(preset, "t2va") == self.task else None
 
 
-__all__ = ["HYPERFLOW_HOST_PREFIXES", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]
+__all__ = ["HYPERFLOW_HOST_PREFIXES", "MM_LOFI_FORWARDS_FLAG", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]

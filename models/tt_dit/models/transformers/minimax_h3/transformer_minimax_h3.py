@@ -417,6 +417,7 @@ class MiniMaxH3Transformer3DModel(Module):
         floor = frozenset(agmm_table_floor_rows)
         self._floor_rows = {True: floor, False: floor & frozenset(agmm_balanced_rows)}
         self._sdpa_step_fidelity = None  # see `set_sdpa_matmul_fidelity`
+        self._ff_up_step_fidelity = None  # see `set_ff_up_matmul_fidelity`
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
             [
@@ -720,6 +721,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 self._sol_dense_step,
                 self._balanced_rows_pins,
                 self._sdpa_step_fidelity,
+                self._ff_up_step_fidelity,
             ),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
@@ -1006,6 +1008,13 @@ class MiniMaxH3Transformer3DModel(Module):
         self._sdpa_step_fidelity = fidelity
         for block in self.transformer_blocks:
             block.attn.set_sdpa_matmul_fidelity(fidelity)
+
+    def set_ff_up_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Run the next forwards' feed-forward up matmuls at `fidelity`; None is each block's built value. It is part
+        of `block_stack`'s trace key, as the SDPA fidelity is."""
+        self._ff_up_step_fidelity = fidelity
+        for block in self.transformer_blocks:
+            block.set_ff_up_fidelity(fidelity)
 
     def set_balanced_rows_pins(self, on: bool) -> None:
         """Run the next forwards with the pins of `agmm_balanced_rows` (True, as built) or, at those rows too, with the
