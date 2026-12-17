@@ -249,6 +249,42 @@ optimizer.step()
 Skip it and the copies of these parameters silently drift apart. The C++
 `ttml::core::distributed::synchronize_gradients` won't help: it only averages over the data-parallel axes.
 
+#### Sequence collectives inside the matmul (`sp_fused_linear`)
+
+With sequence parallelism every TP rank holds its stripe of the sequence. A column-parallel layer all-gathers the
+stripes before its matmul, a row-parallel layer reduce-scatters its output after it, and the backward does the mirror
+image. With `sp_fused_linear` these collectives run over fabric while the layer's matmul runs, so they are hidden
+behind compute instead of preceding or following it:
+
+```yaml
+device_config:
+  enable_tp: true
+  enable_sp: true
+  sp_fused_linear: true
+```
+
+or, in code, on the built model (after `ttml.fsdp.fully_shard`, if FSDP is used):
+
+```python
+fused = ttml.parallel.fuse_sequence_parallel(model)  # the names of the layers it marked
+```
+
+- `ColumnParallelLinear` calls `ttml.ops.linear.sharded_input_linear`. The forward gathers the input's rows inside the matmul (`all_gather_minimal_matmul_outer_dim_async`). The backward sums the input gradient over the axis and scatters it along the rows inside its matmul (`minimal_matmul_row_reduce_scatter_async`).
+- `RowParallelLinear` calls `ttml.ops.linear.sharded_output_linear`. The forward sums the partial products and scatters them along the rows inside the matmul. The backward gathers the output gradient inside the input gradient's matmul.
+
+A layer is marked when it is a `ColumnParallelLinear` or a `RowParallelLinear` itself (not a LoRA linear) with
+`sequence_parallel`, on a TP axis of more than one device. Two kinds of layers are left as they are:
+
+- a layer whose weight FSDP gathers inside the matmul (`fused_linear`, see
+  [FSDP](FSDP.md#gathering-linear-weights-inside-the-matmul-fused_linear)): one matmul gathers one operand;
+- a column-parallel layer whose caller gathers its input (`replicate_input=False`).
+
+A marked layer still runs the separate collectives where the fused ops cannot run: on a TP axis of more than 2 devices
+that is not a ring, or with rows or features that are not whole tiles per device.
+
+**Cost.** A fused column-parallel layer keeps the gathered input in a buffer until its backward has run, as the
+unfused layer keeps the gathered activation. The buffers come from a pool per TP axis.
+
 ---
 
 ### Context Parallelism (CP)
@@ -445,6 +481,7 @@ In the device config, you can specify which parallelism strategies to use:
 
 - **`enable_tp`**: Enable tensor parallelism (shard model parameters). With DP and without `enable_sp`, dropout on the residual stream, which is replicated across TP ranks and sharded across DP ranks, draws the same mask on every DP rank until dropout can seed per mesh axis (#55947).
 - **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
+- **`sp_fused_linear`**: With `enable_sp`, the sequence-parallel linear layers run their sequence all-gather / reduce-scatter inside their matmul (default off; see [Sequence collectives inside the matmul](#sequence-collectives-inside-the-matmul-sp_fused_linear))
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
 - **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
 - **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
