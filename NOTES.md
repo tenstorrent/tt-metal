@@ -67,3 +67,17 @@ Done since the last block:
 Next: FIRST note (due 14:00 PST) + `ttp obligation receipt o1133 ... --milestone flicker-first`; SHA256SUMS in the
 private folder; the blx04 broker job of step 2 (decode v6's saved latents as run and with variants; ref2va_bf16 with no
 reference); rows by 15:30 PST (`--milestone flicker-device-rows`).
+
+## State at 13:30 PST 12-17 (after compaction 5)
+
+- FIRST note sent (in the run's progress.md) and milestone flicker-first receipt filed at about 13:26 PST.
+- Authors' VAE on v6's latents runs on yyz2-d26u08 (pid 2384519, `/home/smarton/fasth3-t2075/`, 4 chunks = frames 0-67).
+  About 35 s a TILE, 28 tiles a chunk: 16+ min a chunk, more under the box's load. First chunk not done at 13:29 PST.
+  Probe: `timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d26u08 'test -e /home/smarton/fasth3-t2075/out/v6/DONE'`.
+  Then pull only `out/v6/regions.npz` and run `scratch/cmp2075.py regions.npz /home/smarton/fasth3/data/t2069/out/coarse1/frames/control-s42.yuv`
+  through fasth3-cpu (check the RGB scale of regions.npz first). Remove `in/` and `out/` there when finished.
+- Next: the device job with the decoder alone (kit in `tt-project/t2075/`, outputs in `/home/smarton/fasth3/data/t2075/`):
+  v6's latents decoded as job 432 ran (yuv420, overlap 64), overlap 32, raw clips kept before the blend so the joins are
+  redone on the host, and the same decoder on the authors' no-voice latents. Rows due in chat by 15:30 PST
+  (`ttp obligation receipt o1133 "<evidence>" --milestone flicker-device-rows`).
+- Then: a ref2va_bf16 render with no reference, latents kept (coordinator update 13:06 PST), if the decoder is cleared.
