@@ -28,10 +28,10 @@ TILES = 4
 
 @dataclass
 class CHAIN_MODE(TemplateParameter):
-    mode: int = 1
+    chain_mode: int = 1
 
     def convert_to_cpp(self) -> str:
-        return f"#define CHAIN_MODE {self.mode}"
+        return f"#define CHAIN_MODE {self.chain_mode}"
 
 
 def _stim(lo, hi, specials, seed):
