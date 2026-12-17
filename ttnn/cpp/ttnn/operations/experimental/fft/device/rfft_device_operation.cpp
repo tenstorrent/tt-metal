@@ -93,7 +93,7 @@ RfftDeviceOperation::tensor_return_value_t RfftDeviceOperation::create_output_te
     return {create_device_tensor(re_spec, device), create_device_tensor(im_spec, device)};
 }
 
-tt::stl::hash::hash_t RfftDeviceOperation::compute_program_hash(
+ttsl::hash::hash_t RfftDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     return tt::tt_metal::operation::hash_operation<RfftDeviceOperation>(
         attrs, args.input_real.dtype(), args.input_real.memory_config(), args.input_real.padded_shape());

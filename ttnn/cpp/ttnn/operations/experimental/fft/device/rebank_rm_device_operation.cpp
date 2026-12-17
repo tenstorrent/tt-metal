@@ -62,7 +62,7 @@ RebankRmDeviceOperation::tensor_return_value_t RebankRmDeviceOperation::create_o
     return create_device_tensor(compute_output_specs(attrs, args), args.input.device());
 }
 
-tt::stl::hash::hash_t RebankRmDeviceOperation::compute_program_hash(
+ttsl::hash::hash_t RebankRmDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     return tt::tt_metal::operation::hash_operation<RebankRmDeviceOperation>(
         attrs.chunk_size, args.input.dtype(), args.input.memory_config(), args.input.padded_shape());

@@ -53,7 +53,7 @@ ComplexMulDeviceOperation::tensor_return_value_t ComplexMulDeviceOperation::crea
     return {make_like(args.a_real), make_like(args.a_real)};
 }
 
-tt::stl::hash::hash_t ComplexMulDeviceOperation::compute_program_hash(
+ttsl::hash::hash_t ComplexMulDeviceOperation::compute_program_hash(
     const operation_attributes_t&, const tensor_args_t& args) {
     // Dtype and shape are required to match across the four inputs.
     // Memory config is not: a DRAM program reused for an L1 operand

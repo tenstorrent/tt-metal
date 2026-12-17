@@ -70,7 +70,7 @@ TransposeRmDeviceOperation::tensor_return_value_t TransposeRmDeviceOperation::cr
     return create_device_tensor(compute_output_specs(attrs, args), args.input.device());
 }
 
-tt::stl::hash::hash_t TransposeRmDeviceOperation::compute_program_hash(
+ttsl::hash::hash_t TransposeRmDeviceOperation::compute_program_hash(
     const operation_attributes_t&, const tensor_args_t& args) {
     return tt::tt_metal::operation::hash_operation<TransposeRmDeviceOperation>(
         args.input.dtype(), args.input.memory_config(), args.input.padded_shape());
