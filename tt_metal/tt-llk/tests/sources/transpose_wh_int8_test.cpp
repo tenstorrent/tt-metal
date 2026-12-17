@@ -64,8 +64,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const auto tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, params.num_faces);
 
-    // Leave is_int_fpu_en at its default: the LLK infers the integer FPU datapath
-    // (ELWADD move) needed to reconstruct the integer value in 32-bit DEST.
+    // Leave is_int_fpu_en at its default. Int8 math needs 32-bit DEST (the datacopy init asserts it,
+    // so the tests only run dest_acc=Yes), and there the LLK already picks the ELWADD move that
+    // reconstructs the integer value in DEST.
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(tensor_shape, formats.math);
 
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();

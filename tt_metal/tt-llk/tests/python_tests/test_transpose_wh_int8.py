@@ -35,7 +35,8 @@ def test_transpose_wh_int8(
 
     Int8 uses the non-unpack-to-dest path in transpose_init/transpose_tile:
     the unpacker performs transpose_of_faces + within_face_16x16_transpose (haloize), and
-    the math thread uses the inferred integer-FPU A2D datacopy path to reconstruct Int8 in DEST.
+    the math thread uses the A2D datacopy, which the LLK runs as ELWADD in 32-bit DEST to reconstruct Int8.
+    Int8 math requires 32-bit DEST on Wormhole/Blackhole (asserted in the datacopy init), so only dest_acc=Yes runs.
     No _llk_math_transpose_dest_ call is made — the unpacker already produced the transposed tile.
     """
     transpose_wh_int8(formats, dest_acc, math_transpose_faces, unpack_to_dest)

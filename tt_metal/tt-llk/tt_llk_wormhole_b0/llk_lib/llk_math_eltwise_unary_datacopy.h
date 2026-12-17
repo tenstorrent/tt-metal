@@ -395,10 +395,8 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 /**
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
- * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D), an integer-FPU
- * datapath is explicitly requested or inferred for an 8-bit integer no-broadcast copy in 32-bit DEST, or the datum is UInt8;
- * B2D uses MOVB2D
- * (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
+ * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
+ * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
  * acc_to_dest) with loop counts derived from the broadcast type.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
@@ -432,14 +430,9 @@ inline void eltwise_unary_configure_mop(
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = num_faces;
 
-        const bool is_8bit_int         = masked_data_format(dst_format) == to_underlying(DataFormat::Int8);
-        const bool inferred_int_fpu_en = is_fp32_dest_acc_en && bcast_type == BroadcastType::NONE && is_8bit_int;
-        const bool use_elwadd_for_fp32 = is_fp32_dest_acc_en && (!is_8bit_int || bcast_type != BroadcastType::NONE);
-        const bool use_elwadd          = use_elwadd_for_fp32 || is_int_fpu_en || inferred_int_fpu_en;
-
-        if ((use_elwadd && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
+        if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
-            // Use ELWADD for 32-bit DEST, integer-FPU copies, and UInt8 datums.
+            // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode OR to handle uint8 datums
             ckernel_template tmp(outerloop, innerloop, TT_OP_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0));
             tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
@@ -622,6 +615,9 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
 
     if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE)
     {
+        // Int8 math needs 32-bit DEST, where the FP32-dest clause of the MOP already selects the ELWADD
+        // reconstruct path, so callers never have to request is_int_fpu_en for an Int8 copy.
+        LLK_ASSERT(is_fp32_dest_acc_en || dst_format != to_underlying(DataFormat::Int8), "A2D datacopy of Int8 requires FP32 Dest mode");
         eltwise_unary_configure_mop<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en>(p_mova2d::MOV_8_ROWS, 16, tensor_shape, dst_format);
     }
     else if constexpr (type == DataCopyType::B2D)
