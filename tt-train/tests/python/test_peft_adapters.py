@@ -942,8 +942,6 @@ def test_lora_linear_blocks_backward_matches_reference(rows, adapted, rank):
     if (~mask.any(axis=1)).any():
         assert not dB[~mask.any(axis=1)].any(), "unadapted rows get no grad"
 
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-
 
 @pytest.mark.requires_device
 def test_lora_linear_frozen_lora_b_skips_weight_grad():
@@ -994,19 +992,36 @@ def test_lora_linear_frozen_lora_b_skips_weight_grad():
 
 @pytest.mark.requires_device
 def test_swiglu_lora_fallback_backward():
-    """Wrapped projections in ``Qwen3MLP``, non-TP ``DeepSeekMLP``, and ``Expert`` all run composite SwiGLU backward."""
+    """Wrapped projections in ``Qwen3MLP``, non-TP ``DeepSeekMLP`` (``forward`` and ``partial_forward``), and
+    ``Expert`` match a float32 NumPy SwiGLU+LoRA reference in both forward and backward."""
     from ttml.models.deepseek.moe import Expert
     from ttml.models.deepseek.transformer import DeepSeekMLP
     from ttml.models.qwen3.transformer import Qwen3MLP
 
     rng = np.random.default_rng(21)
-    dim = 64
-    for module, target in (
-        (Qwen3MLP(dim, dim), [r"gate_proj", r"up_proj", r"down_proj"]),
-        (DeepSeekMLP(dim, dim), [r"w1", r"w3", r"w2"]),
-        (Expert(dim, dim), [r"w1", r"w3", r"w2"]),
-    ):
-        lora = LoraModel(module, LoraConfig(rank=8, alpha=16.0, target_modules=target))
+    dim, inter_dim, rank = 64, 128, 8
+
+    def _ref_linear(u, w, a, b, s):
+        return u @ (w + s * b @ a).T
+
+    def _ref_linear_bwd(u, w, a, b, dY, s):
+        h = u @ a.T
+        dh = s * dY @ b
+        return dh.T @ u, s * dY.T @ h, dY @ w + dh @ a
+
+    cases = (
+        (
+            Qwen3MLP(dim, inter_dim),
+            [r"gate_proj", r"up_proj", r"down_proj"],
+            ("gate_proj", "up_proj", "down_proj"),
+            False,
+        ),
+        (DeepSeekMLP(dim, inter_dim), [r"w1", r"w3", r"w2"], ("w1", "w3", "w2"), False),
+        (DeepSeekMLP(dim, inter_dim), [r"w1", r"w3", r"w2"], ("w1", "w3", "w2"), True),
+        (Expert(dim, inter_dim), [r"w1", r"w3", r"w2"], ("w1", "w3", "w2"), False),
+    )
+    for module, target, (n1, n3, n2), use_partial in cases:
+        lora = LoraModel(module, LoraConfig(rank=rank, alpha=2.0 * rank, target_modules=target))
         for name, param in lora.parameters().items():
             if name.endswith("/lora_B"):
                 b_init = rng.uniform(-0.3, 0.3, tuple(param.shape())).astype(np.float32)
@@ -1016,16 +1031,84 @@ def test_swiglu_lora_fallback_backward():
         x = ttml.autograd.Tensor.from_numpy(
             rng.standard_normal((1, 1, SEQ, dim)).astype(np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
         )
+        x.set_requires_grad(True)
         g = ttml.autograd.Tensor.from_numpy(
             rng.standard_normal((1, 1, SEQ, dim)).astype(np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
         )
-        out = module.partial_forward(x) if isinstance(module, DeepSeekMLP) else lora(x)
+        out = module.partial_forward(x) if use_partial else lora(x)
         loss = ttml.ops.unary.mean(out * g)
         loss.backward(False)
-        for name, param in lora.parameters().items():
-            if name.endswith(("/lora_A", "/lora_B")):
-                grad = ttml.autograd.Tensor(param.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)
-                assert np.all(np.isfinite(grad)) and np.any(grad != 0.0), f"{name}: non-finite or zero gradient"
+
+        p1, p3, p2 = getattr(module, n1), getattr(module, n3), getattr(module, n2)
+        x_ref = x.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+        g_ref = g.to_numpy(ttnn.DataType.FLOAT32)[0, 0] / (SEQ * dim)
+        w1, a1, b1 = (
+            p1.weight.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p1.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p1.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+        )
+        w3, a3, b3 = (
+            p3.weight.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p3.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p3.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+        )
+        w2, a2, b2 = (
+            p2.weight.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p2.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+            p2.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+        )
+        s = p1.scaling
+        g1 = _ref_linear(x_ref, w1, a1, b1, s)
+        u3 = _ref_linear(x_ref, w3, a3, b3, s)
+        sig = 1.0 / (1.0 + np.exp(-g1))
+        silu_g1 = g1 * sig
+        mid = silu_g1 * u3
+        ref_out = _ref_linear(mid, w2, a2, b2, s)
+        ref_dA2, ref_dB2, dm = _ref_linear_bwd(mid, w2, a2, b2, g_ref, s)
+        dg1 = (dm * u3) * (sig * (1.0 + g1 * (1.0 - sig)))
+        du3 = dm * silu_g1
+        ref_dA1, ref_dB1, dx1 = _ref_linear_bwd(x_ref, w1, a1, b1, dg1, s)
+        ref_dA3, ref_dB3, dx3 = _ref_linear_bwd(x_ref, w3, a3, b3, du3, s)
+        ref_dx = dx1 + dx3
+
+        checks = (
+            (out.to_numpy(ttnn.DataType.FLOAT32)[0, 0], ref_out, "output"),
+            (
+                ttml.autograd.Tensor(p1.lora_A.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dA1,
+                f"{n1}.lora_A",
+            ),
+            (
+                ttml.autograd.Tensor(p1.lora_B.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dB1,
+                f"{n1}.lora_B",
+            ),
+            (
+                ttml.autograd.Tensor(p3.lora_A.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dA3,
+                f"{n3}.lora_A",
+            ),
+            (
+                ttml.autograd.Tensor(p3.lora_B.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dB3,
+                f"{n3}.lora_B",
+            ),
+            (
+                ttml.autograd.Tensor(p2.lora_A.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dA2,
+                f"{n2}.lora_A",
+            ),
+            (
+                ttml.autograd.Tensor(p2.lora_B.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0],
+                ref_dB2,
+                f"{n2}.lora_B",
+            ),
+            (ttml.autograd.Tensor(x.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0], ref_dx, "dx"),
+        )
+        for got, ref, what in checks:
+            assert np.all(np.isfinite(got)), f"{type(module).__name__} {what}: non-finite"
+            rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+            assert rel < 0.06, f"{type(module).__name__} {what}: relative L2 error {rel:.3f} exceeds 0.06"
         ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
@@ -1217,13 +1300,7 @@ def test_a_tp_model_writes_the_adapter_a_single_device_one_does(tmp_path):
         hf_targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
         offline = export_peft_from_checkpoint(ckpt, spec, tmp_path / f"{strategy.name}_offline", "base", hf_targets, 8)
         _assert_same_adapter(out, offline)
-    from safetensors.numpy import load_file
-
-    tp = load_file(str(adapters[TPStrategy.TENSOR] / ADAPTER_WEIGHTS_NAME))
-    single = load_file(str(adapters[TPStrategy.NONE] / ADAPTER_WEIGHTS_NAME))
-    assert sorted(tp) == sorted(single)
-    for key in single:
-        np.testing.assert_array_equal(tp[key], single[key], err_msg=key)
+    _assert_same_adapter(adapters[TPStrategy.NONE], adapters[TPStrategy.TENSOR])
 
 
 @pytest.mark.requires_device
