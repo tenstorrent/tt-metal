@@ -363,8 +363,8 @@ def _legacy_pad_transform(entry: Entry, info: TensorInfo) -> Pad | None:
     """Compatibility transform for checkpoints saved before a model declared ``logical_extent``:
     an ``Identity`` entry whose dim-*d* extent equals the tile-padded size ``round_up(logical, 32 * k)``
     of the destination's ``Pad`` transform (covering both parameters and their optimizer state), where ``k`` is
-    ``entry.tp_split[d]`` for a TP-sharded tensor or a divisor of ``prod(entry.label.dist_shape)`` for a
-    replicated tensor (such as DeepSeek's replicated ``tok_emb`` padded to ``32 * tp_size``)."""
+    ``entry.tp_split[d]`` for a TP-sharded tensor or a replicated axis size of ``entry.label`` for a replicated
+    tensor (such as DeepSeek's replicated ``tok_emb`` padded to ``32 * tp_size``)."""
     if not isinstance(entry.transform, Identity) or not isinstance(info.transform, Pad):
         return None
     dim = info.transform.dim
@@ -381,9 +381,25 @@ def _legacy_pad_transform(entry: Entry, info: TensorInfo) -> Pad | None:
         return None
     if tp_shards > 1:
         candidate_tp: tuple[int, ...] = (tp_shards,)
+    elif len(entry.label.dist_shape) == 1:
+        if entry.label.placements[0].kind == "replicate":
+            rep = entry.label.dist_shape[0]
+            candidate_tp = tuple(k for k in range(1, rep + 1) if rep % k == 0)
+        else:
+            candidate_tp = (1,)
     else:
-        mesh_devices = prod(entry.label.dist_shape)
-        candidate_tp = tuple(k for k in range(1, mesh_devices + 1) if mesh_devices % k == 0)
+        candidate_tp = tuple(
+            sorted(
+                {
+                    1,
+                    *(
+                        n
+                        for p, n in zip(entry.label.placements, entry.label.dist_shape)
+                        if p.kind == "replicate" and n > 0
+                    ),
+                }
+            )
+        )
     if not any(saved[dim] == ((info.transform.logical + 32 * k - 1) // (32 * k)) * (32 * k) for k in candidate_tp):
         return None
     return Pad(dim, info.transform.logical, saved[dim])

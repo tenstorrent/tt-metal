@@ -632,16 +632,19 @@ def test_hf_load_multirank_mapped_buffers_and_coverage_failure(tmp_path, monkeyp
     m_missing = [_FakeModel(), _FakeModel(has_buf=False)]
     _, err = _run(m_missing)
     assert set(err) == {0, 1} and all(isinstance(e, dcp.CheckpointError) for e in err.values()), err
+    assert "M/buf_alias" in str(err[1]), err[1]
     assert not m_missing[0].placed and not m_missing[1].placed
 
     # 3. Rank 1 having non-float (U32) mapped buffer fails both ranks before any write.
     m_u32 = [_FakeModel(), _FakeModel(buf_dtype="U32")]
     _, err = _run(m_u32)
     assert set(err) == {0, 1} and all(isinstance(e, dcp.CheckpointError) for e in err.values()), err
+    assert "U32" in str(err[1]), err[1]
     assert not m_u32[0].placed and not m_u32[1].placed
 
     # 4. Single-rank check_parameter_coverage failure inside prepare_load aborts both ranks cleanly.
     m_cov = [_FakeModel(extra_param=True), _FakeModel()]
     _, err = _run(m_cov)
     assert set(err) == {0, 1} and all(isinstance(e, dcp.CheckpointError) for e in err.values()), err
+    assert "M/extra" in str(err[0]), err[0]
     assert not m_cov[0].placed and not m_cov[1].placed
