@@ -738,7 +738,7 @@ CollectiveWeightPtr prepare_rs_weight(
 // ------------------------------------------------------------------------------------------------ prices
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
-    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.56): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
@@ -989,7 +989,7 @@ Tensor all_gather_matmul(
                                     std::to_string(w.Ktl * 32));
     }
     MeshDevice* mesh = live_mesh(w, x);
-    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.56): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
@@ -1009,18 +1009,19 @@ Tensor all_gather_matmul(
         }
         check_bias(*o.bias, L.N);
     }
-    // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
-    // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.52)
-    const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
+    // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
+    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather
+    // in 1-tile packets (fused or split, priced); only under the multicast debug hook (CCL_MC, 2-tile packets) does it
+    // keep GCL2's tt-metal all_gather
+    const bool x32 = ring.geo.L == 0 || (idt == prim::Dt::FP32 && ccl::mc_ok(ring.geo));
     if (x32 && !w.natural) {
         throw std::invalid_argument(std::string("automatmul: ") +
-                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x") +
+                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x under CCL_MC") +
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
     if (x32 && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: a float32 x or a 2D fabric config runs the split path only");
+        throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
     }
     const uint32_t gw = ring.n * w.Ktl * 32;  // the gathered width
     if (o.gather_buffer) {
@@ -1063,7 +1064,7 @@ Tensor all_gather_matmul(
             tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), place.mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1);
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
         } else {
             ent->program = x32 ? "tt_all_gather" : "AllGather";
         }
@@ -1195,7 +1196,7 @@ Tensor matmul_reduce_scatter(
     const Tensor& x = f.x;
     const uint32_t S = f.M;
     MeshDevice* mesh = live_mesh(w, x);
-    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.56): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
@@ -1375,7 +1376,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
 
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
-    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.56): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);

@@ -355,71 +355,6 @@ std::vector<double> rr_shares(int noc, const std::vector<XY>& srcs, XY door) {
     return share;
 }
 
-std::vector<double> door_share(double rate_bclk, const std::vector<DoorFlow>& flows, double acc) {
-    (void)acc;
-    if (flows.empty()) {
-        return {};
-    }
-    std::vector<double> svc;
-    for (const auto& f : flows) {
-        svc.push_back(REQ_A + f.nbytes / rate_bclk);
-    }
-    OMap<std::string, std::vector<int>> by;
-    for (size_t i = 0; i < flows.size(); ++i) {
-        by[flows[i].input].push_back(i);
-    }
-    auto take = [&](const std::vector<int>& g, double W) {
-        double s = 0;
-        for (int i : g) {
-            const auto& f = flows[i];
-            s += std::min(f.cap.value_or(INF), f.out * f.nbytes / std::max(1.0, W + f.hw + svc[i]));
-        }
-        return s;
-    };
-    double nb = 0, nt = 0;
-    for (size_t i = 0; i < flows.size(); ++i) {
-        nb += flows[i].out * flows[i].nbytes;
-    }
-    for (size_t i = 0; i < flows.size(); ++i) {
-        nt += flows[i].out * svc[i];
-    }
-    const double door = nt != 0 ? nb / nt : rate_bclk;
-    std::map<std::string, double> share;
-    for (const auto& [p, g] : by.items) {
-        share[p] = door / by.size();
-    }
-    if (by.size() == 2) {
-        const auto& p1 = by.items[0].first;
-        const auto& p2 = by.items[1].first;
-        const double m1 = take(by.items[0].second, 0.0), m2 = take(by.items[1].second, 0.0);
-        if (m1 < share[p1]) {
-            share = {{p1, m1}, {p2, door - m1}};
-        } else if (m2 < share[p2]) {
-            share = {{p1, door - m2}, {p2, m2}};
-        }
-    }
-    std::vector<double> out(flows.size(), 0.0);
-    for (const auto& [p, g] : by.items) {
-        double W = 0.0;
-        if (take(g, 0.0) > share[p]) {
-            double lo = 0.0, hi = 1e9;
-            for (int it = 0; it < 60; ++it) {
-                const double mid = 0.5 * (lo + hi);
-                if (take(g, mid) > share[p]) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            W = hi;
-        }
-        for (int i : g) {
-            const auto& f = flows[i];
-            out[i] = std::min(f.cap.value_or(INF), f.out * f.nbytes / std::max(1.0, W + f.hw + svc[i]));
-        }
-    }
-    return out;
-}
 
 std::string in_port(int noc, XY src, XY dst) {
     if (src == dst) {
@@ -847,17 +782,17 @@ XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
 
 // Each stream's cap is its RISC loop's rate in wire B/clk (pkt_bytes per loop_us, ETH_PKT_FLITS x FLIT on the wire);
 // max-min over the shared links; time per packet = wire bytes / rate, in us at f GHz. DESIGN §2.17.X3.
-std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes) {
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes, int pkt_flits) {
     Flows flows;
     for (const auto& s : streams) {
         const double cap =
-            s.loop_us != 0 ? pkt_bytes / (s.loop_us * 1e3 * f_ghz) * ETH_PKT_FLITS * FLIT / pkt_bytes : 1e9;
+            s.loop_us != 0 ? pkt_bytes / (s.loop_us * 1e3 * f_ghz) * pkt_flits * FLIT / pkt_bytes : 1e9;
         flows.push_back({route(s.noc, s.worker, eth_core(s.ch)), cap});
     }
     const auto rates = maxmin(flows);
     std::vector<double> out;
     for (size_t i = 0; i < streams.size(); ++i) {
-        out.push_back(ETH_PKT_FLITS * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
+        out.push_back(pkt_flits * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
     }
     return out;
 }

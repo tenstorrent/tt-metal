@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Port of _cost_bands.rows_estimate (the ROWS model) at the default switches: ROWS_NOC on (the page latencies from
-// noc::lat_read, DESIGN §2.18 N4), WDIST_RD on (wdist_cycles, QKV), ROWS_L1_AGG off (QKV); act_ra() = 1.
+// noc::lat_read, DESIGN §2.18 N4), WDIST_RD on (wdist_cycles, QKV; FIT2b: one form, receiver law), ROWS_L1_AGG off (QKV); act_ra() = 1.
 //
 // ROWS (DESIGN §2.6; §2.18 N4, L1, QKV): every core reads its own activation rows (astream_out, NoC0; the top n1_rows
 // NoC rows on NoC1) and computes rows x N against a resident weight that one wdist sender per grid rectangle reads and
 // multicasts once. Estimate at AICLK f, in us: a core's activation ends at the first-page latency + max(its page issue,
-// its busiest link's bytes at 64 B/clk, the all-core channel cap ROWS_DRAM_GBPS); the weight at max over rectangles of
+// its busiest link's bytes at 64 B/clk, the all-core channel cap: the channels' page rate or the doors' ejection, FIT2b); the weight at max over rectangles of
 // wdist's first response + its multicast (per block reads + multicast, wdist_cycles). A core computes after both (only
 // the last K block's compute is after the data: kb / Kt of it, an overlap assumption); a spill core (rows x N > 8
 // tiles) also waits for its first KCB window behind the start-up burst (processor sharing at the aggregate rate, DESIGN
@@ -34,16 +34,19 @@
 namespace ttnn::experimental::prim::automatmul::cost {
 
 // (QKV) ROWS weight distribution per grid rectangle, in cycles after the first strip row's response (_cost_bands.wdist_cycles)
-// L1 input: per block, ns x kb strip-row reads at C_WDIST_RD_L1 + the linked multicast (with MC_RECV_SLOW); DRAM input:
-// C_WDIST_RD per read (which already holds the multicast, QKV-3) + the block's flits + MC_FIX + MC_HOP H.
-double wdist_cycles(int64_t ns, int64_t kb, int64_t NB, double blk_b, int64_t D, double Hh, bool in_l1) {
+// Per block: ns x kb strip-row reads at C_WDIST_RD_L1 (wdist's own read loop, measured in situ: QKV 238958; N4 probe P9
+// alone 47 per request) + the block's linked multicast with its data phase stretched by the receiver law. FIT2b (DESIGN.md
+// 2.48): the receiver law of N6-N8 (probes P5f-P5i: a multicast whose receiver reads or serves a read-response flow on a
+// link shared with another flow lands at 1 + 0.5 f of its data time, f the share of the multicast's time during which
+// such a packet interleaves; 1.43-1.53 at full overlap, single uncontended flows 1.00) replaces MC_RECV_SLOW 1.2 (a
+// fitted ratio, MEAS_dm s4); f_rx is the caller's: the busiest receiver's activation landing rate over the port's
+// 64 B/clk (the share of time its response packets stream). DRAM input takes the same form in place of C_WDIST_RD 95 (an
+// in-situ composite that held the multicast too, QKV-3: the multicast is now priced once).
+double wdist_cycles(int64_t ns, int64_t kb, int64_t NB, double blk_b, int64_t D, double Hh, double f_rx) {
     const int64_t npk = std::max<int64_t>(1, (int64_t(blk_b) + C::PKT - 1) / C::PKT);
-    const double mc = C::MC_RECV_SLOW * blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
+    const double mc = (1.0 + 0.5 * std::clamp(f_rx, 0.0, 1.0)) * blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
                       double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * double(D)) + 1 + C::MC_LINK_FIX +
                       C::MC_LINK_DEST * double(D);
-    if (!in_l1) {  // DRAM input: the pre-QKV form, kept (QKV-3)
-        return double(NB) * (double(ns * kb) * C::C_WDIST_RD + blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh);
-    }
     return double(NB) * (double(ns * kb) * C::C_WDIST_RD_L1 + mc);
 }
 
@@ -203,8 +206,13 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         for (const auto& [l, v] : load) {
             link_us[l] = v / (C::EP_B_PER_CLK * fk);
         }
-        const double agg = std::min(C::ROWS_DRAM_GBPS, 8 * C::EP_B_PER_CLK * f) * 1e3;
-        // all-core channel bound: activation + twice the weight bytes at min(ROWS_DRAM_GBPS, 8 x 64 B x f). The factor
+        // FIT2b (DESIGN.md 2.48): the eight channels at their rate for one activation page (the bytes at CH_GBPS plus
+        // the channel's per-request occupancy REQ_A_RD, MEAS_dm s10.6), or the eight doors' ejection (64 B / clk each),
+        // the lower, in place of ROWS_DRAM_GBPS 365 (probe_row.py's aggregate, link sharing in it: each core's busiest
+        // link is t_link below)
+        const double pg_c = double(page) / (C::CH_GBPS / f);
+        const double agg = std::min(8 * C::CH_GBPS * pg_c / (pg_c + C::REQ_A_RD), 8 * C::EP_B_PER_CLK * f) * 1e3;
+        // all-core channel bound: activation + twice the weight bytes at agg. The factor
         // 2 on the weight: PROVENANCE UNKNOWN (CONSTANTS_REGISTER: unexplained, likely the two wdist senders each
         // reading the whole weight, DESIGN §2.6).
         const double t_ch = double(tot_act + wb * 2) / agg;
@@ -231,6 +239,18 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             act_vals.push_back(act_end[cc]);
         }
         double t_w = 0.0;
+        // FIT2b: the receiver law's f: a ROWS core's activation landing rate (its pages over its activation time) over
+        // its NIU port's EP_B_PER_CLK, the busiest receiver of the rectangle
+        auto f_rx = [&](const auto& r) {
+            double fm = 0.0;
+            for (const auto& cc : r.cores) {
+                auto it = act_end.find(cc);
+                if (it != act_end.end() && it->second > lat) {
+                    fm = std::max(fm, double(rows[cc] * Kt * page) / ((it->second - lat) * fk) / C::EP_B_PER_CLK);
+                }
+            }
+            return fm;
+        };
         for (const auto& r : rects) {
             const XY a = die.ph(r.cores.back()), b = die.ph(r.cores.front());
             const double span = std::abs((a.first - b.first) + (a.second - b.second));
@@ -242,7 +262,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                                         NB * (1 + C::MC_FIX + C::MC_HOP * span)));
             // WDIST_RD (QKV: wdist_cycles; L1 input: C_WDIST_RD_L1 reads + the linked multicast)
             t_w = std::max(t_w, wl + us(wdist_cycles(ns, kb, NB, double(wb) / double(NB),
-                                                     int64_t(r.cores.size()) - 1, span, in_l1) + w_x));
+                                                     int64_t(r.cores.size()) - 1, span, f_rx(r)) + w_x));
         }
         const double agg_b = agg;
         std::map<Core, int64_t> burst, tot_b;

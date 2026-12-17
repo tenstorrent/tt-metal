@@ -851,6 +851,30 @@ def test_io_sub_device(device, rect, M, w_kind):
         device.remove_sub_device_manager(mgr)
 
 
+@pytest.mark.parametrize("rect", [(0, 0, 7, 3), (2, 2, 9, 7)])
+@pytest.mark.parametrize("K, N", [(2048, 2048), (K0, N0)])
+@pytest.mark.parametrize("forced", [False, True])
+def test_io_sub_device_no_rows(device, monkeypatch, rect, K, N, forced):
+    """FIT2-5 (DESIGN.md 2.48 / 4): a sub-device call never plans the 1D rows placement (a forced rows plan on
+    [2,2]-[9,7] hung the device, exabox 290810). Forced: AMM_1D_PLACE=rows, the experiment switch that reached it, now
+    plans another mode or placement instead (the build_1d_program refusal is the second guard)."""
+    if forced:
+        monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, 32, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and li.get("place") == "rows"), li
+        cell = f"sub_device_no_rows:{rect}:{K}x{N}:forced{int(forced)}"
+        check(cell, w, y, a_q.reshape(32, K) @ w_t, shape=[1, 1, 32, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
 @pytest.mark.parametrize("B, M, K, N, trb", [(16, 32, 128, 512, False), (16, 32, 512, 128, False),
                                            (4, 32, 1024, 2048, False), (8, 128, 256, 384, False),
                                            (16, 32, 128, 512, True)])

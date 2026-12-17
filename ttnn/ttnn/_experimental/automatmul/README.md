@@ -76,7 +76,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 | call | error | instead |
 |---|---|---|
-| `ttnn.sparse_matmul` | not served: there is no `amm.sparse_matmul` (AttributeError), so the fallback cannot route it either | `ttnn.sparse_matmul`; a native one is designed, not built (DESIGN §2.43 R1) |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | `global_cb`; a non-empty `prefetcher_pipes` | ValueError: `automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; ...` / `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the prefetcher for this call |
@@ -194,6 +194,18 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   `sub_device_id`. A whole-grid config's blocking fields are ignored; its `fused_activation` and `untilize_out` are
   used.
 * **Numerics** differ in the accumulation order and the activation code ("Numerics").
+* **sparse_matmul (MoE experts).** `amm.sparse_matmul(a, experts, sparsity=..., program_config=..., nnz=...,
+  is_input_a_sparse=..., is_input_b_sparse=..., indices=..., ...)` takes `ttnn.sparse_matmul`'s arguments: b-sparse,
+  a-sparse, both, indexed; the expanded output (inactive slots zero, written by the same program: no separate fill
+  op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place (DRAM
+  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles); activations in any
+  th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or sharded. Unlike
+  ttnn.sparse_matmul, a wrong `nnz` cannot hang (the item count comes from the mask on device). The required
+  `program_config` is a tuning field here: its grid (models pass 3 x 4 .. 11 x 8) is overridden, planned on the whole
+  grid or on a `sub_device_id`'s rectangle, and logged once per grid. The indexed mode's per-group `bias` is fused.
+  Default fidelity as ttnn.sparse_matmul's (a
+  program config is always given): LoFi, HiFi4 for float32 a and b. Refused (fallback=True runs ttnn.sparse_matmul):
+  see "Refused". DESIGN §2.43 R1.
 * **Hang safety** ("Hang safety").
 * **L1.** A persistent argument-table store of 16-64 KB per core ("L1 used by the op outside its programs" above);
   `amm.reserve` / `amm.release` / `amm.stats(device)`.
@@ -237,7 +249,7 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   tables and nothing is tuned per shape (~6 ms median per signature offline). Every constant in the cost model
   carries its provenance in the code (DESIGN.md §2.42); those still tagged FITTED are open items, not the target.
 * **The clock contour.** The planner needs the AICLK the die sustains at each busy-core count and precision under its
-  TDP. Each MeshDevice has its own clock model, chosen at its first sight (DESIGN.md §2.54):
+  TDP. Each MeshDevice has its own clock model, chosen at its first sight (DESIGN.md §2.56):
   1. the file named by `AMM_DIE_CONTOUR`, if set;
   2. else the mesh's cache record `$AMM_CACHE_DIR/contour_<chip ids>.json` (default `~/.cache/automatmul`), written by
      `amm.calibrate(device)` and used only when its firmware version matches and its TDP is within 0.5 W of the
@@ -246,7 +258,7 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
      exist: the 75 W Galaxy chip (bh-glx-110-a08u02) and the 125 W QB2 die (qb2-120-p03t08, the default). A cap
      between them takes the 75 W record, a cap above 125 W (Galaxies at 130-190 W) the 125 W one: a record measured
      under a lower cap, so (on a like die) a lower clock than the die's own at every load (margin, not a model of the
-     cap: the power model does not carry a contour from one cap to another within a few %, §2.54).
+     cap: the power model does not carry a contour from one cap to another within a few %, §2.56).
 
   The cap is every die's hwmon `power1_max`, read once per device; the lowest over the mesh's dies is used (an SPMD
   program runs at its slowest die). Sustained times of TDP-limited calls also lock to the firmware's DVFS loop, which
@@ -466,9 +478,10 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   reduce-scatter; bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or DRAM width-sharded. No torch-side preparation. The
   torch-prepared weights (`prepare_ag_weight` / `prepare_rs_weight`) still work with `all_gather_matmul` /
   `matmul_reduce_scatter`.
-* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b (gathered as they
-  are: a bf8 x halves the gathered bytes) or fp32 (gathered by ttnn.all_gather); any placement (DRAM interleaved is
-  read in place, others are copied there first).
+* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b / fp32, gathered as
+  they are by automatmul's gather (bf16 2 tiles per fabric packet, bf8_b / bf4_b 4, fp32 1: a bf8 x halves the
+  gathered bytes and the packets; DESIGN 2.55); any placement (DRAM interleaved is read in place, others are copied
+  there first). Under a 2D fabric config x is gathered by ttnn.all_gather.
 * **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,
