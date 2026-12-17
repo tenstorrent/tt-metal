@@ -57,7 +57,7 @@ struct LtaPages {
     std::uint32_t base_offset_bytes;
 };
 
-// An operand on an L1 region of `size_bytes` bytes from its base, all of which hold data.
+// An operand on an L1 region of `size_bytes` bytes from its base: a tile passes the check when it is inside the region.
 struct RegionBytes {
     std::uint32_t size_bytes;
 };
@@ -104,18 +104,14 @@ struct LLKOperand {
     // In LLK debug mode: which of the operand's pages hold data, checked for each tile an op touches.
     detail::PageCheck page_check{};
 
-    // Construct an operand that starts `base_offset_bytes` bytes into the L1 region of a LocalTensorAccessor, whose
-    // pages of `page_size_bytes` bytes are laid out as `layout`.
-    LLKOperand(
-        std::uint32_t addr,
-        const tensor_accessor::LtaLayout& layout,
-        std::uint32_t page_size_bytes,
-        std::uint32_t base_offset_bytes) :
-        l1_address(addr), page_check(detail::LtaPages{layout, page_size_bytes, base_offset_bytes}) {}
+    // The check types, named through the operand type so that the operand's sources can build them.
+    using PageCheck = detail::PageCheck;
+    using UncheckedPages = detail::UncheckedPages;
+    using LtaPages = detail::LtaPages;
+    using RegionBytes = detail::RegionBytes;
 
-    // Construct an operand on an L1 region of `region_size_bytes` bytes, all of which hold data (e.g. a Scratchpad).
-    LLKOperand(std::uint32_t addr, std::uint32_t region_size_bytes) :
-        l1_address(addr), page_check(detail::RegionBytes{region_size_bytes}) {}
+    // Construct an operand that checks each tile an op touches with `check`.
+    LLKOperand(std::uint32_t addr, const PageCheck& check) : l1_address(addr), page_check(check) {}
 #endif
 
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).

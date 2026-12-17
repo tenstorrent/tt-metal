@@ -209,10 +209,12 @@ private:
         const uint32_t l1_address = ((base_address + offset_bytes) >> 4) - 1;
 #if defined(ENABLE_LLK_ASSERT)
         if (checks_pages_) {
-            return Operand{l1_address, page_layout_, aligned_page_size_, offset_bytes};
+            return Operand{l1_address, typename Operand::LtaPages{page_layout_, aligned_page_size_, offset_bytes}};
         }
-#endif
+        return Operand{l1_address, typename Operand::UncheckedPages{}};
+#else
         return Operand{l1_address};
+#endif
     }
 #endif
 

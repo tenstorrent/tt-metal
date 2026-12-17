@@ -156,7 +156,7 @@ private:
 #if defined(ENABLE_LLK_ASSERT)
         // An operand that starts past the end holds no bytes, so LLK ops fail the check on each of its tiles.
         const uint32_t remaining_bytes = offset_bytes <= size_in_bytes() ? size_in_bytes() - offset_bytes : 0;
-        return Operand{l1_address, remaining_bytes};
+        return Operand{l1_address, typename Operand::RegionBytes{remaining_bytes}};
 #else
         return Operand{l1_address};
 #endif
