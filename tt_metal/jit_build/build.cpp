@@ -605,6 +605,12 @@ void JitBuildEnv::init(
 JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal) :
     env_(env),
     is_fw_(build_config.is_fw),
+    is_xip_(
+        !build_config.is_fw && hal.get_jit_build_config(
+                                      hal.get_programmable_core_type_index(build_config.core_type),
+                                      enchantum::to_underlying(build_config.processor_class),
+                                      build_config.processor_id)
+                                       .memory_load == ll_api::memory::Loading::CONTIGUOUS_XIP),
     process_defines_at_compile_(true),
     out_path_(build_config.is_fw ? env_.out_firmware_root_ : env_.out_kernel_root_),
     cflags_(env.cflags_),
@@ -796,7 +802,8 @@ bool JitBuildState::warmed_elf_reusable(std::string_view kernel_name) const {
     // BUILD_STATE_HASH_FILE to out_dir, so keep the trailing separator.
     const std::string full_dephash = elf_path.string() + std::string(jit_build::FULL_DEPHASH_SUFFIX);
     const std::string out_dir = elf_path.parent_path().string() + "/";
-    return fs::exists(elf_path) && fs::exists(full_dephash) && build_state_matches(out_dir) &&
+    return fs::exists(elf_path) && (!is_xip_ || fs::exists(elf_path.string() + ".xip.elf")) &&
+           fs::exists(full_dephash) && build_state_matches(out_dir) &&
            jit_build::dependencies_up_to_date_file(full_dephash);
 }
 
@@ -1049,6 +1056,26 @@ void JitBuildState::weaken(const string& out_dir) const {
     elf.WriteImage(out_file.path());
 }
 
+void JitBuildState::write_xip_elf(const std::string& elf_path) {
+    TTZoneScopedD(JIT);
+
+    ll_api::ElfFile elf;
+    elf.ReadImage(elf_path);
+    elf.MakeExecuteInPlace();
+    const std::string xip_path = elf_path + ".xip.elf";
+    const std::string temp_path = jit_build::utils::FileRenamer::generate_temp_path(xip_path);
+    try {
+        elf.WriteImage(temp_path);
+        fs::rename(temp_path, xip_path);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(temp_path, ec);
+        throw;
+    }
+}
+
+void JitBuildState::xipify(const string& out_dir) const { write_xip_elf(out_dir + target_name_ + ".elf"); }
+
 void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const {
     TTZoneScopedD(JIT);
     static std::atomic<bool> new_log = true;
@@ -1157,6 +1184,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
                 [&] { target->link(target_out_dir, settings, link_objs); });
             if (target->is_fw_) {
                 target->weaken(target_out_dir);
+            } else if (target->is_xip_) {
+                target->xipify(target_out_dir);
             }
 
             // Inside the link branch so count is "binaries produced", not "times build() was called":
@@ -1175,6 +1204,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
             // Record the build state used for linking so that future runs can detect
             // when link-affecting flags (lflags, linker script, etc.) change.
             target->write_build_state_hash(target_out_dir);
+        } else if (target->is_xip_ && !fs::exists(target_out_dir + target->target_name_ + ".elf.xip.elf")) {
+            target->xipify(target_out_dir);
         }
     }
 
