@@ -26,6 +26,7 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import urllib.error
@@ -55,7 +56,7 @@ def slack(method: str, token: str, payload: dict | None = None, query: dict | No
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             body = json.load(response)
-    except (urllib.error.URLError, ValueError, TimeoutError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         warn(f"Slack {method} failed: {exc}")
         return None
     if not body.get("ok"):
@@ -117,6 +118,7 @@ def report(token: str, channel: str, report_text: str, thread_ts: str, pr_url: s
             return
     admins = [a.strip() for a in os.environ.get("CODEOWNERS_ADMIN_SLACK_IDS", "").split(",") if a.strip()]
     if admins:
+        invite(token, channel, admins)
         report_text = " ".join(f"<@{a}>" for a in admins) + "\n" + report_text
     if post(token, channel, report_text, thread_ts):
         print("Posted CODEOWNERS admin report in the ping thread")

@@ -1603,6 +1603,8 @@ jobs:
           # Deactivated accounts stay in users.list; drop them so a name that
           # matches both an old and a current account resolves to the live one.
           ALL_SLACK_USERS=$(jq -c '[.[] | select(.deleted != true)]' "${RUNNER_TEMP}/slack_users_direct.json")
+          # Kept so an exact match on a deactivated account is rejected rather than fuzzy-matched to a live one.
+          DEACTIVATED_SLACK_USERS=$(jq -c '[.[] | select(.deleted == true)]' "${RUNNER_TEMP}/slack_users_direct.json")
           USER_COUNT=$(echo "$ALL_SLACK_USERS" | jq '. | length')
           echo "Loaded $USER_COUNT live Slack users from cache"
           PINGED_SLACK_IDS=""
@@ -1752,6 +1754,17 @@ jobs:
 
             if [ -z "$USER_ID" ] || [ "$USER_ID" = "null" ]; then
               USER_ID=$(echo "$ALL_USERS" | jq -r --arg username "$github_username" '.[] | select(.name == $username or .profile.display_name == $username) | .id' | head -n1)
+            fi
+
+            # An exact match on a deactivated account names someone who has left: reject it instead of letting the
+            # word matcher below substitute a live colleague who shares part of the name.
+            if [ -z "$USER_ID" ] || [ "$USER_ID" = "null" ]; then
+              DEACTIVATED_ID=$(echo "${DEACTIVATED_SLACK_USERS:-[]}" | jq -r --arg name "$full_name" --arg username "$github_username" '.[] | select(.real_name == $name or .profile.real_name == $name or .profile.display_name == $name or .name == $username or .profile.display_name == $username) | .id' | head -n1)
+              if [ -n "$DEACTIVATED_ID" ] && [ "$DEACTIVATED_ID" != "null" ]; then
+                echo "⚠️  $full_name ($github_username) matches only a deactivated Slack account; not pinging" >&2
+                echo ""
+                return 0
+              fi
             fi
 
             # Smart word-by-word fuzzy matching if still not found
@@ -2627,8 +2640,9 @@ jobs:
             echo "🔍 Final JSON payload:"
             echo "$SLACK_PAYLOAD"
 
-            # A mention of someone outside the channel does not notify them.
-            python3 .github/scripts/codeowners_slack.py invite --channel "$SLACK_CHANNEL" --users "$PINGED_SLACK_IDS"
+            # A mention of someone outside the channel does not notify them. The author notes can mention more users.
+            NOTE_SLACK_IDS=$(python3 -c 'import re, sys; print(",".join(re.findall(r"<@([A-Z0-9]+)>", sys.stdin.read())))' <<< "$AUTHOR_NOTES")
+            python3 .github/scripts/codeowners_slack.py invite --channel "$SLACK_CHANNEL" --users "$PINGED_SLACK_IDS,$NOTE_SLACK_IDS"
 
             echo "Attempting to send message to Slack..."
             SLACK_RESPONSE=$(curl -s --max-time 30 -X POST \
