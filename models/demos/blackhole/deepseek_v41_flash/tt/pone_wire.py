@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import time
 
@@ -1971,30 +1972,122 @@ class PoneBackend:
             if h + s <= maxp and self._request_size(h, h + s) == self.sizes[0]
         ]
 
+    # ---- the main size's APC hits traced (DSV41_PFOPT_HIT_TRACES, default off) --------------------------------------------------------------
+    # (an APC hit at h on the 512 grid whose suffix is above the lane runs its chunk at h on the main size; its key is the start class
+    # (h mod chunk, h mod 192) with the resumed window pattern, and without a capture of that key the chunk runs eager. One h per class,
+    # the smallest on the grid: chunk / 512 x 3 classes off the grid (27 at 5120) + the aligned one. Suffix 2000: one partial zone chunk
+    # with the tip tap inside it, the served first-piece final (zone_p@q+out+pin, + its +fin))
+    MAIN_HIT_SUFFIX = (2000,)
+
+    def _main_hits(self):
+        """[(h, n)] of the main size's APC-hit junk requests: DSV41_PFOPT_HIT_TRACES=1 with trace B, start classes for the main size and a
+        resumable store (Phase B); [] otherwise. DSV41_PFOPT_HIT_SUFFIX (comma list) overrides MAIN_HIT_SUFFIX; DSV41_PFOPT_HIT_MAX caps the
+        number of classes (in the order below); DSV41_PFOPT_HIT_CLASSES ("q/r,..." with r -1 for the aligned class) picks and orders them. Each h is above twice the lane's maximum, so the hit's prefix runs on the main size too.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+        from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
+        resume_b = not self.decoder or (PT.resume_b_on() and bool(part_layers()["B"]))
+        c = int(self.csize)
+        if not (
+            hit_traces_on()
+            and os.environ.get("PONE_P_TRACE_B", "0") == "1"
+            and PTS.start_class_on(c)
+            and self.resume_ok()
+            and resume_b
+        ):
+            return []
+        sfx = [int(v) for v in os.environ.get("DSV41_PFOPT_HIT_SUFFIX", "").split(",") if v.strip()] or list(
+            self.MAIN_HIT_SUFFIX
+        )
+        cap = int(os.environ.get("DSV41_PFOPT_HIT_MAX", "0"))
+        maxp = int(self.p.runtime.config.max_seq_len)
+        period = c * PTS.RING // math.gcd(c, PTS.RING)
+        seen, groups = set(), []
+        lo_h = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
+        for h in range(lo_h, lo_h + period + 1, 512):
+            cls = (h % c, h % PTS.RING if h % c else -1)
+            if cls in seen:
+                continue
+            pairs = [(h, h + s) for s in sfx if h + s <= maxp and self._request_size(h, h + s) == c]
+            if pairs:
+                seen.add(cls)
+                groups.append((cls, pairs))
+        # (the aligned class first: one class, ~14 % of the eager first-piece finals at B=16 [M rel10 AgentX]; the off-grid classes are
+        # ~2-5 % each. A capture pass the trace region cuts short keeps the most frequent class)
+        groups.sort(key=lambda g: g[0][0] != 0)
+        want = [v.strip() for v in os.environ.get("DSV41_PFOPT_HIT_CLASSES", "").split(",") if v.strip()]
+        if want:  # ("q/r" in capture order, r -1 for the aligned class: only these classes)
+            rank = {tuple(int(x) for x in v.split("/")): k for k, v in enumerate(want)}
+            groups = sorted((g for g in groups if g[0] in rank), key=lambda g: rank[g[0]])
+        if cap:
+            groups = groups[:cap]
+        return [pr for _, pairs in groups for pr in pairs]
+
+    def _warm_main_hits(self, user, halos, free_min=None):
+        """the main size's APC-hit junk requests (_main_hits) through _warm_hit_list: every program in the boot warm, the resumed keys of each
+        start class (+ their +fin) in capture_traces. -> requests run"""
+        return self._warm_hit_list(
+            user,
+            halos,
+            self._main_hits(),
+            "main_hits",
+            "main-size APC-hit requests",
+            600,
+            "pone-wire-mhit",
+            free_min,
+            os.environ.get("DSV41_PFOPT_HIT_PREFIX_CAPTURE", "1") == "1",
+        )
+
     def _warm_lane_hits(self, user, halos):
         """each lane APC-hit junk request (_lane_hits): its prefix [0, h) cold (its pool pages stay; its final carries put rel7's rings at h),
         then a request begun AT h as an APC hit begins it (Phase B: the store bound at h, the views rebuilt from the pool, the lane's key cache by
         bind(size=)), the Engram history and parts A / B carried at h (seed_history, carry_restored from the rings: the APC's restore; the same
         host state as its halo rows), its lane chunk(s) [h, n) with the tap as tap_at; released. In the boot warm: every program; in
         capture_traces: the resumed lane keys (+ their +fin). -> requests run"""
+        return self._warm_hit_list(
+            user, halos, self._lane_hits(), "lane_hits", "lane APC-hit requests", 300, "pone-wire-hit"
+        )
+
+    def _warm_hit_list(self, user, halos, hits, stat, label, id0, rid, free_min=None, prefix_capture=True):
+        """the APC-hit junk requests ``hits`` [(h, n)] as _warm_lane_hits describes, for any size. ``free_min`` (MiB a bank): stop before a
+        request once the trace region has less free (the capture pass of a size whose keys may not all fit). ``prefix_capture`` False: the
+        prefix requests capture nothing. -> requests run"""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
 
-        hits = self._lane_hits()
         if not hits:
             return 0
         m = self.m
         built = [int(L) for L in self.p.runtime.layer_ids]
         part_b = [L for L in built if L in set(part_layers()["B"])] if self.decoder else []
         mib0 = self._trace_mib()
+        ran = 0
         for k, (h, n) in enumerate(hits):
-            ids = torch.full((n,), 300 + k, dtype=torch.long)
-            self.begin(user, f"pone-wire-hit-{k}-prefix", 0, h, True)
-            self._warm_pieces(user, ids, 0, h, False, halos)
-            self.first([user], False)  # (the prefix's pages stay: the hit's bind at h rebuilds the views from them)
-            got = self.begin(user, f"pone-wire-hit-{k}", h, n, True)
+            if free_min is not None and self._trace_free_mib() < free_min:
+                self.log(
+                    f"pone wire: {label}: trace region free {self._trace_free_mib():.1f} < {free_min} MiB/bank, "
+                    f"{len(hits) - k} of {len(hits)} requests not captured (their chunks stay eager)"
+                )
+                break
+            ids = torch.full((n,), id0 + k, dtype=torch.long)
+            rt = self.p.runtime
+            cap0 = getattr(rt, "ptrace_capture", False)
+            if cap0 and not prefix_capture:
+                rt.ptrace_capture = (
+                    False  # (the prefix's chunks replay or run eager; only the hit's keys take trace memory)
+                )
+            try:
+                self.begin(user, f"{rid}-{k}-prefix", 0, h, True)
+                self._warm_pieces(user, ids, 0, h, False, halos)
+                self.first([user], False)  # (the prefix's pages stay: the hit's bind at h rebuilds the views from them)
+            finally:
+                rt.ptrace_capture = cap0
+            got = self.begin(user, f"{rid}-{k}", h, n, True)
             if got != h:
                 raise RuntimeError(
-                    f"pone wire: lane hit junk request at {h} began at {got} (resume_ok {self.resume_ok()})"
+                    f"pone wire: {label}: junk request at {h} began at {got} (resume_ok {self.resume_ok()})"
                 )
             self.seed_history(user, ids, h)
             self.carry_restored(user, "A", h, self._part_a())
@@ -2004,12 +2097,19 @@ class PoneBackend:
             self.first([user], False)
             m.release_user(user)
             getattr(m, "tap_n", {}).pop(int(user), None)
+            ran += 1
         mib1 = self._trace_mib()
-        self.stats["lane_hits"] = dict(requests=len(hits), trace_mib_bank=(mib0, mib1))
-        self.log(
-            f"pone wire: lane APC-hit requests {len(hits)} (h x n {hits}); trace region {mib0:.1f} -> {mib1:.1f} MiB/bank"
-        )
-        return len(hits)
+        self.stats[stat] = dict(requests=ran, trace_mib_bank=(mib0, mib1))
+        self.log(f"pone wire: {label} {ran} (h x n {hits[:ran]}); trace region {mib0:.1f} -> {mib1:.1f} MiB/bank")
+        return ran
+
+    def _trace_free_mib(self):
+        """the trace region's free MiB a DRAM bank (inf where it cannot be read: no stop)"""
+        try:
+            tt = self.tt
+            return float(tt.get_memory_view(self.md, tt.BufferType.TRACE).total_bytes_free_per_bank) / 2**20
+        except Exception:  # noqa: BLE001
+            return float("inf")
 
     def _trace_mib(self):
         """the trace region's allocated MiB a DRAM bank (ttnn's TRACE memory view; nan where it cannot be read)"""
@@ -2096,6 +2196,19 @@ class PoneBackend:
                 try:
                     self._warm_lane_hits(user, os.environ.get("DSV41_PONE_APC", "0") == "1")
                     self._drop_halos(user)  # (the junk requests' halos: never loaded by a real request of this user)
+                finally:
+                    self.engram = eng
+            if (
+                self._main_hits()
+            ):  # (DSV41_PFOPT_HIT_TRACES: the main size's resumed keys per start class, while the region has room)
+                eng, self.engram = self.engram, False
+                try:
+                    self._warm_main_hits(
+                        user,
+                        os.environ.get("DSV41_PONE_APC", "0") == "1",
+                        free_min=float(os.environ.get("DSV41_PFOPT_HIT_FREE_MIN", "4")),
+                    )
+                    self._drop_halos(user)
                 finally:
                     self.engram = eng
         finally:
@@ -2285,6 +2398,9 @@ class PoneBackend:
                 self._warm_lane_hits(
                     user, halos
                 )  # (PONE_P_TRACE_LANE_RESUME: the lane APC-hit requests' programs, before rel7's captures)
+                self._warm_main_hits(
+                    user, halos
+                )  # (DSV41_PFOPT_HIT_TRACES: the main-size hits' programs, before rel7's captures)
             self.stats["snapshot_n_warm"] = self._warm_snapshot_n()
             self._drop_halos(
                 user
@@ -2293,6 +2409,13 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+def hit_traces_on(environ=None) -> bool:
+    """DSV41_PFOPT_HIT_TRACES=1 (default off): the boot warm and capture_traces run one main-size APC-hit junk request per start class
+    (PoneBackend._main_hits), so a served hit's chunk at h replays its resumed key instead of running eager"""
+    env = os.environ if environ is None else environ
+    return env.get("DSV41_PFOPT_HIT_TRACES", "0") == "1"
 
 
 def lane_resume_on(environ=None) -> bool:
