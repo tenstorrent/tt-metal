@@ -6,7 +6,7 @@
 //
 // Per block:
 //   gather   : rows 0 (hi) and 1 (lo) of the 2 local partial tiles (group lanes of S1 / S2), one 128 B write per
-//              face -> rows 2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32
+//              face -> rows 2*slot, 2*slot + 1 of the root's dfb::gathered_partials tile pair 2*slot/32
 //              (GATHER_ROWS_PER_CORE = 2; the root's sender sum adds every row in fp32, so hi + lo arrive whole:
 //              compute split_partial_vector, a Float32 input's exact plan. 1: row 0 -> row slot - a bf16 /
 //              bfloat8_b plan, or an exact plan the pair would push off L1), then a semaphore increment
@@ -14,15 +14,15 @@
 //              per image of the unit (R pairs each); a core sends each of its image segments' partials to that
 //              image's pairs and zero rows (from MEM_ZEROS) to the unit images it holds no rows of.
 //   root     : wait for cpi arrivals, publish the gathered tiles to compute; multicast [rstd, mean] per image from
-//              cb_stats_out into every unit core's cb_group_stats (McastArgs; cpi == 1 is a local copy).
-//   receiver : take the multicast into cb_group_stats.
+//              dfb::stats_out into every unit core's dfb::group_stats (McastArgs; cpi == 1 is a local copy).
+//   receiver : take the multicast into dfb::group_stats.
 //   output   : this RISC's share of the pass-2 chunks -> DRAM via TensorAccessor. Compute packs each chunk for
-//              whichever DM RISC has a free output slot (this one's cb_output_tiles preferred, else the reader's
-//              cb_output_b) and names its pass-2 index q (resident tail first, then the re-read head) on
-//              cb_out_seq_a here; END closes the block. The reader writes the other share on its NoC.
+//              whichever DM RISC has a free output slot (this one's dfb::output_tiles preferred, else the reader's
+//              dfb::output_b) and names its pass-2 index q (resident tail first, then the re-read head) on
+//              dfb::out_seq_a here; END closes the block. The reader writes the other share on its NoC.
 //              SHARDED: compute writes the output shard directly (zero-copy CB); the writer only drains the
 //              credits (RM: the head-skip credits compute pushes first, then every chunk), and (RM ragged) copies
-//              each staged tile row's valid sticks from cb_rm_stage_out back into the output shard.
+//              each staged tile row's valid sticks from dfb::rm_stage_out back into the output shard.
 //
 // Unused gather rows (rows >= GATHER_ROWS_PER_CORE * cpi in the last tile pair) are zeroed once with NoC zeros;
 // senders never touch them, so they stay zero across blocks.
@@ -42,14 +42,6 @@
 
 namespace {
 namespace gn_args = ::groupnorm_kernel_args;
-constexpr uint32_t cb_output_rm = gn_args::cb::OUTPUT_RM;
-constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
-constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
-constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
-constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
-constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
-constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;  // sharded RM: normalized staged tile rows (untilized)
-constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;        // DRAM interleaved: pass-2 index of each chunk
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
 constexpr uint32_t F32_TILE_BYTES = gn_args::F32_TILE_BYTES;
@@ -91,7 +83,7 @@ void kernel_main() {
 
     constexpr uint32_t T = CHUNK_HT * W;
     constexpr uint32_t PAIR_BYTES = 2 * F32_TILE_BYTES;
-    // cb_group_stats pages: [rstd, mean*rstd] per image, then e; only the image pairs are multicast.
+    // dfb::group_stats pages: [rstd, mean*rstd] per image, then e; only the image pairs are multicast.
     constexpr uint32_t N_STATS = 2 * NU + 1;
 
 #ifdef GN_ADDR_RTA
@@ -128,8 +120,10 @@ void kernel_main() {
     Noc noc;
 
     // CBs are allocated identically on every used core, so the local base is the root's base too.
-    const uint32_t gathered_base = get_write_ptr(cb_gathered_partials);
-    const uint32_t group_stats_base = get_write_ptr(cb_group_stats);
+    DataflowBuffer gathered_dfb(dfb::gathered_partials);
+    DataflowBuffer group_stats_dfb(dfb::group_stats);
+    const uint32_t gathered_base = gathered_dfb.get_write_ptr();
+    const uint32_t group_stats_base = group_stats_dfb.get_write_ptr();
     Semaphore<> gather_sem(sem::gather);
 
     // Destination of this core's partial rows inside the root's gathered tile pair (of unit image 0; image i is R
@@ -138,7 +132,7 @@ void kernel_main() {
     const uint32_t dst_row = gathered_base + (row_g / 32) * PAIR_BYTES + face_row_lo(row_g % 32);
 
     {
-        // e = 1.0 (page 2*NU of cb_group_stats; only column 0 counts, the rest must be finite). Written once: the CB
+        // e = 1.0 (page 2*NU of dfb::group_stats; only column 0 counts, the rest must be finite). Written once: the CB
         // moves N_STATS pages per block, so that page is always these bytes.
         volatile tt_l1_ptr uint32_t* e =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(group_stats_base + NU * PAIR_BYTES);
@@ -153,7 +147,6 @@ void kernel_main() {
         if (first_unused != 0) {
             // Zero rows first_unused..31 of both tiles of the last pair (the sender sum adds whole 4-row groups).
             // Per face: faces 0/1 hold rows 0..15, faces 2/3 rows 16..31; zero that face's rows >= first_unused.
-            DataflowBuffer gathered_dfb(cb_gathered_partials);
             for (uint32_t i = 0; i < n_img; ++i) {
                 const uint32_t last_pair = (i * R + R - 1) * PAIR_BYTES;
                 for (uint32_t face = 0; face < 8; ++face) {  // 2 tiles x 4 faces
@@ -183,20 +176,21 @@ void kernel_main() {
         const uint32_t w_blk = unit % GX == GX - 1 ? W_LAST : W;  // the slice's tiles in the output row
 
         // ---------------- gather: local partial row(s) -> root ----------------
+        DataflowBuffer local_partials_dfb(dfb::local_partials);
         if constexpr (IS_ROOT) {
-            cb_reserve_back(cb_gathered_partials, 2 * R * NU);
+            gathered_dfb.reserve_back(2 * R * NU);
         }
         {
             // Pass 1 + collapse on this core's compute (the writer idles until the local partials exist).
             MaybeDeviceZoneScope("w_wait_partials");
-            cb_wait_front(cb_local_partials, 2 * n_seg);
+            local_partials_dfb.wait_front(2 * n_seg);
         }
         {
             MaybeDeviceZoneScope("w_gather_send");
             // Rows 0 (hi) and 1 (lo) of each partial tile's faces 0 / 1 (lanes 0..15 / 16..31), contiguous ->
             // rows 2*slot, 2*slot + 1 of the image's pair (GATHER_ROWS_PER_CORE 1: row 0 -> row slot); zeros
             // (MEM_ZEROS) for the unit images this core holds no rows of.
-            const uint32_t src0 = get_read_ptr(cb_local_partials);
+            const uint32_t src0 = local_partials_dfb.get_read_ptr();
             for (uint32_t i = 0; i < n_img; ++i) {
                 const bool own = i >= seg_img0 && i < seg_img0 + n_seg;
                 const uint32_t src = own ? src0 + (i - seg_img0) * PAIR_BYTES : MEM_ZEROS_BASE;
@@ -212,46 +206,47 @@ void kernel_main() {
             noc_async_write_barrier();  // the rows must land before the root sees the increment
             gather_sem.up(noc, root_x, root_y, 1);
         }
-        cb_pop_front(cb_local_partials, 2 * n_seg);
+        local_partials_dfb.pop_front(2 * n_seg);
 
         // ---------------- combine / broadcast ----------------
         if constexpr (IS_ROOT) {
+            DataflowBuffer stats_out_dfb(dfb::stats_out);
             {
                 // The slowest unit core's pass 1 + collapse + gather write.
                 MaybeDeviceZoneScope("w_wait_gather");
                 gather_sem.wait_min(cpi);
             }
             gather_sem.set(0);
-            cb_push_back(cb_gathered_partials, 2 * R * NU);
+            gathered_dfb.push_back(2 * R * NU);
 
             {
                 MaybeDeviceZoneScope("w_wait_finalize");
-                cb_wait_front(cb_stats_out, 2 * n_img);
+                stats_out_dfb.wait_front(2 * n_img);
             }
-            cb_reserve_back(cb_group_stats, N_STATS);
+            group_stats_dfb.reserve_back(N_STATS);
             if constexpr (McastT::sender_available) {
                 MaybeDeviceZoneScope("w_mcast_send");
-                mc.sender(noc).send(get_read_ptr(cb_stats_out), group_stats_base, n_img * PAIR_BYTES);
+                mc.sender(noc).send(stats_out_dfb.get_read_ptr(), group_stats_base, n_img * PAIR_BYTES);
             }
-            cb_push_back(cb_group_stats, N_STATS);
-            cb_pop_front(cb_stats_out, 2 * n_img);
+            group_stats_dfb.push_back(N_STATS);
+            stats_out_dfb.pop_front(2 * n_img);
         } else {
             // Member cores exist only when cpi > 1; their binary carries the receiver pipe only.
-            cb_reserve_back(cb_group_stats, N_STATS);
+            group_stats_dfb.reserve_back(N_STATS);
             if constexpr (McastT::receiver_available) {
                 // The combine round trip seen from a member: gather -> root finalize -> mcast.
                 MaybeDeviceZoneScope("w_mcast_recv");
                 mc.receiver(noc).receive();
             }
-            cb_push_back(cb_group_stats, N_STATS);
+            group_stats_dfb.push_back(N_STATS);
         }
 
         // ---------------- output: pass-2 order (resident tail first, then the re-read head) ----------------
         MaybeDeviceZoneScope("w_output");
         if constexpr (SHARDED) {
-            constexpr uint32_t cb_out = IS_RM ? cb_output_rm : cb_output_tiles;
+            constexpr uint32_t cb_out = IS_RM ? uint32_t{dfb::output_rm} : uint32_t{dfb::output_tiles};
             if constexpr (HAS_STAGE) {
-                // Staged tile rows: compute untilizes each into cb_rm_stage_out (in op order, between the shard's
+                // Staged tile rows: compute untilizes each into dfb::rm_stage_out (in op order, between the shard's
                 // own tile rows); its valid sticks go back to the output shard by a local NoC copy.
                 // A sharded ROW_MAJOR page is one shard stick (P channels): bf16 2 P bytes, Float32 4 P.
                 constexpr uint32_t STICK = OUT_PAGE_BYTES;
@@ -259,37 +254,41 @@ void kernel_main() {
                 static_assert(
                     !HAS_STAGE || STICK == P * 2 || STICK == P * 4, "sharded RM: the output page is one shard stick");
                 for (uint32_t i = 0; i < n_staged; ++i) {
+                    DataflowBuffer rm_stage_out_dfb(dfb::rm_stage_out);
                     const uint32_t row = gn_args::STAGED_ROW_WORDS * i;
                     const uint32_t dst = staged_rows[row] * STICK;
                     const uint32_t pos = staged_rows[row + 1] * STICK;
                     const uint32_t len = staged_rows[row + 2] * STICK;
-                    cb_wait_front(cb_rm_stage_out, W);
-                    noc_async_write(get_read_ptr(cb_rm_stage_out) + pos, get_noc_addr(out_addr + dst), len);
+                    rm_stage_out_dfb.wait_front(W);
+                    noc_async_write(rm_stage_out_dfb.get_read_ptr() + pos, get_noc_addr(out_addr + dst), len);
                     noc_async_write_barrier();
-                    cb_pop_front(cb_rm_stage_out, W);
+                    rm_stage_out_dfb.pop_front(W);
                 }
             }
             // The shard's own pieces (compute packs them in place): drain the credits.
+            DataflowBuffer out_dfb(cb_out);
             if constexpr (IS_RM && !OPS) {
                 // Partial residency: the head-skip credits wrap the shard FIFO, so drain chunk by chunk.
                 for (uint32_t c = 0; c < first_resident + num_chunks; ++c) {
-                    cb_wait_front(cb_out, T);
-                    cb_pop_front(cb_out, T);
+                    out_dfb.wait_front(T);
+                    out_dfb.pop_front(T);
                 }
             } else {
                 const uint32_t pages = IS_RM ? rm_credit_pages : num_chunks * T;
                 if (pages > 0) {
-                    cb_wait_front(cb_out, pages);
-                    cb_pop_front(cb_out, pages);
+                    out_dfb.wait_front(pages);
+                    out_dfb.pop_front(pages);
                 }
             }
             continue;
         }
         for (;;) {
-            cb_wait_front(cb_out_seq_a, 1);
+            DataflowBuffer out_seq_a_dfb(dfb::out_seq_a);
+            DataflowBuffer output_tiles_dfb(dfb::output_tiles);
+            out_seq_a_dfb.wait_front(1);
             invalidate_l1_cache();
-            const uint32_t jj = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_out_seq_a));
-            cb_pop_front(cb_out_seq_a, 1);
+            const uint32_t jj = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_seq_a_dfb.get_read_ptr());
+            out_seq_a_dfb.pop_front(1);
             if (jj == OUT_SEQ_END) {
                 break;
             }
@@ -297,8 +296,8 @@ void kernel_main() {
             const uint32_t row0 = row_start + j * CHUNK_HT;
             const uint32_t rows_left = rows_core - j * CHUNK_HT;
             const uint32_t rows_valid = rows_left < CHUNK_HT ? rows_left : CHUNK_HT;
-            cb_wait_front(cb_output_tiles, T);
-            const uint32_t src0 = get_read_ptr(cb_output_tiles);
+            output_tiles_dfb.wait_front(T);
+            const uint32_t src0 = output_tiles_dfb.get_read_ptr();
             for (uint32_t r = 0; r < rows_valid; ++r) {
                 const uint32_t tile0 = (n * HT + row0 + r) * WT_TOTAL + wt0;
                 uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
@@ -308,7 +307,7 @@ void kernel_main() {
                 }
             }
             noc_async_writes_flushed();
-            cb_pop_front(cb_output_tiles, T);
+            output_tiles_dfb.pop_front(T);
         }
     }
     MaybeDeviceZoneScope("w_final_barrier");

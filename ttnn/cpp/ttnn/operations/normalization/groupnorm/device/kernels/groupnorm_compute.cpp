@@ -20,7 +20,7 @@
 //                         window (raw SFPU) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
 //                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
-//                         read from cb_group_stats = [rstd, mean*rstd | mean'*rstd, e] (e = 1.0, written once by the
+//                         read from dfb::group_stats = [rstd, mean*rstd | mean'*rstd, e] (e = 1.0, written once by the
 //                         writer): a = rstd x gmap, b' = mean*rstd*gamma - beta (rows 0..15) and b'' =
 //                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
 //   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
@@ -39,8 +39,8 @@
 // as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A pilot sample can sit tens of std
 // from its group mean on any input dtype (a conv output's image row 0 is the border), where a 2^-10 combine leaves
 // even a bf16 output's variance tens of percent off, or negative. The pilot (-k rows,
-// cb_pilot_rows) is held through pass 2 for the centred normalize.
-// Float32 input with SFPU_SHIFT: x never crosses srcA before the shift. It is copied to DEST as fp32 (cb_input_f32),
+// dfb::pilot_rows) is held through pass 2 for the centred normalize.
+// Float32 input with SFPU_SHIFT: x never crosses srcA before the shift. It is copied to DEST as fp32 (dfb::input_f32),
 // the SFPU forms x - k (pass 1: S, Q directly, no shift correction; pass 2: step A of the centred normalize, unless
 // centred_gate picks the folded form); the pilot rows and the group shift then carry k as Float32
 // (fp32_moments_group).
@@ -86,45 +86,19 @@ using namespace gn_kernel_lib;
 
 namespace {
 namespace gn_args = ::groupnorm_kernel_args;
-constexpr uint32_t cb_input_rm = gn_args::cb::INPUT_RM;
-constexpr uint32_t cb_output_rm = gn_args::cb::OUTPUT_RM;  // sharded RM: the output shard (untilized rows)
+// Dataflow buffers that need more than their name (all are dfb::<name>, groupnorm_args.hpp):
+// dfb::neg_one is a constant -1 (bf16, generated here once), the root finalize's in0 (-k, -S) on the FPU path.
 // The input ring: one allocation, two FIFO views pushed in lockstep (alias group A). Pass 1 consumes every
-// chunk through cb_input_tiles; cb_input_keep drops the streamed head chunks during pass 1 and holds the
+// chunk through dfb::input_tiles; dfb::input_keep drops the streamed head chunks during pass 1 and holds the
 // resident tail for pass 2, followed by the re-read head - exactly the pass-2 order.
-constexpr uint32_t cb_input_tiles = gn_args::cb::INPUT_TILES;
-constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;
 // Float32 input only: a third view of the same ring, configured UnpackToDestFp32, so copy_tile puts x in DEST as fp32
 // (srcA would hold it as tf32). It is never waited, pushed or popped: f32_view_at points it at the walked view.
-constexpr uint32_t cb_input_f32 = gn_args::cb::INPUT_F32;
-constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
-constexpr uint32_t cb_neg_one =
-    gn_args::cb::NEG_ONE;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S), FPU path
-constexpr uint32_t cb_sum_acc = gn_args::cb::SUM_ACC;
-constexpr uint32_t cb_sumsq_acc = gn_args::cb::SUMSQ_ACC;
-constexpr uint32_t cb_chan_scale = gn_args::cb::CHAN_SCALE;
-constexpr uint32_t cb_chan_work = gn_args::cb::CHAN_WORK;
-constexpr uint32_t cb_group_map = gn_args::cb::GROUP_MAP;
-constexpr uint32_t cb_gamma_rows =
-    gn_args::cb::GAMMA_ROWS;  // expand in1: gamma map (W tiles) + beta map (W, with beta)
-constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
-constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
-constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
-constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
-constexpr uint32_t cb_pilot_rows =
-    gn_args::cb::PILOT_ROWS;  // -k per channel (row 0), held through pass 2 (centred normalize)
-constexpr uint32_t cb_group_shift =
-    gn_args::cb::GROUP_SHIFT;  // root: k per group lane in row 0, rows 1..31 zero (finalize_raw)
 // Sharded RM (alias group F): partial / image-mixed tile rows staged k-filled by the reader (tilized
 // in pass 1), and their normalized rows (untilized in pass 2, copied back to the output shard by the writer).
-constexpr uint32_t cb_rm_stage_in = gn_args::cb::RM_STAGE_IN;
-constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;
 // DRAM interleaved output split across both DM RISCs: per pass-2 chunk the packer takes whichever output CB has a free
-// chunk slot - the writer's cb_output_tiles first, else the reader's cb_output_b - and names the chunk's pass-2 index
-// on that consumer's sequence CB (one 16 B uint32 page per chunk; OUT_SEQ_END closes the block). Each RISC writes its
-// share on its own NoC, so a core whose writer NoC is congested hands the excess to the reader's NoC.
-constexpr uint32_t cb_output_b = gn_args::cb::OUTPUT_B;
-constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;  // -> writer
-constexpr uint32_t cb_out_seq_b = gn_args::cb::OUT_SEQ_B;  // -> reader
+// chunk slot - the writer's dfb::output_tiles first, else the reader's dfb::output_b - and names the chunk's pass-2
+// index on that consumer's sequence CB (one 16 B uint32 page per chunk; OUT_SEQ_END closes the block). Each RISC writes
+// its share on its own NoC, so a core whose writer NoC is congested hands the excess to the reader's NoC.
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
 constexpr uint32_t W = get_arg(args::w);
@@ -133,14 +107,14 @@ constexpr bool IS_RM = get_arg(args::is_rm) != 0;
 constexpr bool HAS_GAMMA = get_arg(args::has_gamma) != 0;
 constexpr bool HAS_BETA = get_arg(args::has_beta) != 0;
 constexpr uint32_t R = get_arg(args::r);
-// The input / output are L1 shards backing their CBs (TILE: the input ring and cb_output_tiles; RM: cb_input_rm
-// and cb_output_rm). Sharded RM untilizes each normalized chunk into the output shard.
+// The input / output are L1 shards backing their CBs (TILE: the input ring and dfb::output_tiles; RM: dfb::input_rm
+// and dfb::output_rm). Sharded RM untilizes each normalized chunk into the output shard.
 constexpr bool SHARDED = get_arg(args::sharded) != 0;
 constexpr bool UNTILIZE_OUT = SHARDED && IS_RM;
 // One binary per role (the unit root combines and finalizes). Compile-time so the block loop is not unswitched on
 // it (two copies of the whole per-block body would not fit the kernel-config ring under the watcher build).
 constexpr bool IS_ROOT = get_arg(args::is_root) != 0;
-// Images per statistic unit (sharded: an image band of the grid; interleaved: 1). cb_group_stats holds
+// Images per statistic unit (sharded: an image band of the grid; interleaved: 1). dfb::group_stats holds
 // [rstd, mean*rstd] per image, then e.
 constexpr uint32_t NU = get_arg(args::nu);
 constexpr uint32_t P = get_arg(args::map_period);  // MAP_PERIOD: channels per slice period (sharded: shard width)
@@ -189,7 +163,7 @@ constexpr uint32_t OP_PAD_END = gn_args::OP_PAD_END;
 constexpr uint32_t PAD_HR = GN_PAD_HR;
 static_assert(PAD_HR < 32, "PAD_HR: valid rows of a partial tile row");
 static_assert(PAD_HR == 0 || (SHARDED && OPS && !IS_RM), "pad rows are excluded on the TILE sharded ops path only");
-// The group map shares cb_gamma_rows' first bytes (planner Plan::map_aliased): popped right after its only read, the
+// The group map shares dfb::gamma_rows' first bytes (planner Plan::map_aliased): popped right after its only read, the
 // collapse, so the reader can build the gamma / beta maps over it. A define, so other binaries are unchanged.
 #ifdef GN_MAP_ALIASED
 constexpr bool MAP_ALIASED = true;
@@ -204,15 +178,15 @@ constexpr uint32_t CHAIN_BLOCK = DEST_AUTO_LIMIT;
 // Float32 input: the slot after the tile being shifted holds its -k, so the centred window covers one tile less.
 constexpr uint32_t P2_BLOCK = SFPU_SHIFT ? CHAIN_BLOCK - 1 : CHAIN_BLOCK;
 
-// b' lives in cb_chan_work (the expand's second matmul writes it there).
-constexpr uint32_t cb_bprime = cb_chan_work;
+// b' lives in dfb::chan_work (the expand's second matmul writes it there).
+constexpr auto cb_bprime = dfb::chan_work;
 // Expand matmul in1: the gamma map (+ beta map) from the reader, laid out [group lane x channel] (no transpose),
 // else the plain group map, [channel x group lane] (unpacked transposed).
-constexpr uint32_t cb_amap = HAS_GAMMA ? cb_gamma_rows : cb_group_map;
+constexpr uint32_t cb_amap = HAS_GAMMA ? uint32_t{dfb::gamma_rows} : uint32_t{dfb::group_map};
 constexpr bool EXP_TRANSPOSE = !HAS_GAMMA;
 constexpr uint32_t K_B = HAS_BETA ? 2 : 1;  // b' matmul inner tiles: [mean*rstd] (+ [e] against the beta map)
 static_assert(
-    !HAS_BETA || HAS_GAMMA, "the beta map rides in cb_gamma_rows behind the gamma map (beta alone: a map of ones)");
+    !HAS_BETA || HAS_GAMMA, "the beta map rides in dfb::gamma_rows behind the gamma map (beta alone: a map of ones)");
 // Expand matmul subblocking: every subblock is EXP_SBW_E = min(W, 4) tiles wide (one short init per product, a full
 // fp32 half-sync DEST per subblock). W % 4 != 0: the last subblock is placed at column W - 4 (overlapping its
 // predecessor) and packs only its trailing EXP_LAST tiles. So W = 5 runs 2 subblocks, not W / EXP_SBW = 5.
@@ -228,49 +202,52 @@ constexpr uint32_t EXP_LAST = W - (EXP_NSB - 1) * EXP_SBW_E;  // tiles the last 
 // Push (and for a CB-backed producer, reserve) the nominal-T pad of a ragged chunk.
 ALWI void push_pad(uint32_t cb, uint32_t pad) {
     if (pad > 0) {
-        cb_reserve_back(cb, pad);
-        cb_push_back(cb, pad);
+        DataflowBuffer pad_dfb(cb);
+        pad_dfb.reserve_back(pad);
+        pad_dfb.push_back(pad);
     }
 }
 
-// RM: tilize one chunk (rows_valid tile-rows of W tiles) from cb_input_rm into the input ring, then consume
+// RM: tilize one chunk (rows_valid tile-rows of W tiles) from dfb::input_rm into the input ring, then consume
 // the rm pad pages and push the pad so every ring advances by the nominal T (both ring views in lockstep).
 NOINLINE_BLOCK_OP void tilize_chunk(uint32_t rows_valid) {
-    DataflowBuffer rm_dfb(cb_input_rm);
-    DataflowBuffer x_dfb(cb_input_tiles);
-    cb_reserve_back(cb_input_keep, T);
-    tilize<W, cb_input_rm, cb_input_tiles>(rm_dfb, x_dfb, rows_valid);
+    DataflowBuffer rm_dfb(dfb::input_rm);
+    DataflowBuffer x_dfb(dfb::input_tiles);
+    DataflowBuffer input_keep_dfb(dfb::input_keep);
+    input_keep_dfb.reserve_back(T);
+    tilize<W, dfb::input_rm, dfb::input_tiles>(rm_dfb, x_dfb, rows_valid);
     const uint32_t pad = T - rows_valid * W;
     if (pad > 0) {
-        cb_wait_front(cb_input_rm, pad);
-        cb_pop_front(cb_input_rm, pad);
-        push_pad(cb_input_tiles, pad);
+        rm_dfb.wait_front(pad);
+        rm_dfb.pop_front(pad);
+        push_pad(dfb::input_tiles, pad);
     }
-    cb_push_back(cb_input_keep, T);
+    input_keep_dfb.push_back(T);
 }
 
 // Sharded ops path: one piece (rows tile rows) -> the input ring, both views in lockstep; a staged piece (one tile
-// row) comes from cb_rm_stage_in, a full one from the shard (cb_input_rm).
+// row) comes from dfb::rm_stage_in, a full one from the shard (dfb::input_rm).
 NOINLINE_BLOCK_OP void tilize_piece(uint32_t rows, [[maybe_unused]] bool staged) {
-    DataflowBuffer x_dfb(cb_input_tiles);
-    cb_reserve_back(cb_input_keep, rows * W);
+    DataflowBuffer x_dfb(dfb::input_tiles);
+    DataflowBuffer input_keep_dfb(dfb::input_keep);
+    input_keep_dfb.reserve_back(rows * W);
     if constexpr (HAS_STAGE) {
         if (staged) {
-            DataflowBuffer st_dfb(cb_rm_stage_in);
-            tilize<W, cb_rm_stage_in, cb_input_tiles>(st_dfb, x_dfb, rows);
-            cb_push_back(cb_input_keep, rows * W);
+            DataflowBuffer st_dfb(dfb::rm_stage_in);
+            tilize<W, dfb::rm_stage_in, dfb::input_tiles>(st_dfb, x_dfb, rows);
+            input_keep_dfb.push_back(rows * W);
             return;
         }
     }
-    DataflowBuffer rm_dfb(cb_input_rm);
-    tilize<W, cb_input_rm, cb_input_tiles>(rm_dfb, x_dfb, rows);
-    cb_push_back(cb_input_keep, rows * W);
+    DataflowBuffer rm_dfb(dfb::input_rm);
+    tilize<W, dfb::input_rm, dfb::input_tiles>(rm_dfb, x_dfb, rows);
+    input_keep_dfb.push_back(rows * W);
 }
 
 // Advance one view of the input ring past a chunk it does not read.
-ALWI void skip_chunk(uint32_t cb) {
-    cb_wait_front(cb, T);
-    cb_pop_front(cb, T);
+ALWI void skip_chunk(DataflowBuffer& dfb_view) {
+    dfb_view.wait_front(T);
+    dfb_view.pop_front(T);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -361,6 +338,7 @@ inline void load_replay_buf(uint32_t start, uint32_t len, Callable&& callable) {
 constexpr uint32_t MOM_PHASES =
     ckernel::math::is_high_fidelity(MATH_FIDELITY) ? ckernel::to_underlying(MATH_FIDELITY) : 1;
 
+// Raw FPU program (RAW-LLK PATH above): no compute API accumulates both moments in DEST from one replayed walk.
 inline void moments_math_program() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(AM_MOM_NONE);
     addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(AM_MOM_A8);
@@ -431,6 +409,7 @@ constexpr uint32_t MOM_SRC_FMT_TF32 = (to_underlying(DataFormat::Tf32) << ALU_FO
                                       (1u << ALU_FORMAT_SPEC_REG_SrcB_override_SHAMT);
 #endif
 
+// Raw ALU format config: no compute API overrides the srcA / srcB format to Tf32 for an FPU-only walk.
 inline void moments_fmt_begin() {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
 #if defined(ARCH_WORMHOLE)
@@ -518,13 +497,13 @@ inline void moments_unpack_program() {
 
 // Unpacker + FPU state for the walk (once per DEST window): bf16 x on srcA, the pilot (bf16) on srcB.
 ALWI void moments_init(uint32_t x_cb) {
-    reconfig_data_format(x_cb, cb_pilot_rows);
+    reconfig_data_format(x_cb, dfb::pilot_rows);
     // Stock ELWADD-bcast init for its side state (CLR_DVALID enable, zero-flag default, RWC reset, ALU config); its
     // MOPs / x_end / addr mods are then superseded by the tile program.
-    state_configure(x_cb, cb_pilot_rows, __builtin_LINE());
+    state_configure(x_cb, dfb::pilot_rows, __builtin_LINE());
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW, MathFidelity::LoFi>(
-        x_cb, cb_pilot_rows, 1 /*acc_to_dest*/)));
-    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(x_cb, cb_pilot_rows)));
+        x_cb, dfb::pilot_rows, 1 /*acc_to_dest*/)));
+    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(x_cb, dfb::pilot_rows)));
     UNPACK((moments_unpack_program()));
     MATH((moments_math_program()));
     MATH((math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(S_DST)));
@@ -681,10 +660,10 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
 
 // ---------------------------------------------------------------------------------------------------------------
 // Float32 input (SFPU_SHIFT): the shift x - k on the SFPU, in fp32.
-// x is copied to DEST from cb_input_f32 (UnpackToDestFp32: all 23 mantissa bits) and -k from cb_pilot_rows (Float32,
-// UnpackToDestFp32; the reader writes -k into rows 0..3 of faces 0 / 1, so row-group 0 of each face / parity is the
-// -k vector of that face's 8 columns of one parity). k is the full Float32 pilot sample, so a constant group shifts
-// to exactly 0; the root unpacks k to DEST whole (mean, so b' of the folded normalize, carries it).
+// x is copied to DEST from dfb::input_f32 (UnpackToDestFp32: all 23 mantissa bits) and -k from dfb::pilot_rows
+// (Float32, UnpackToDestFp32; the reader writes -k into rows 0..3 of faces 0 / 1, so row-group 0 of each face / parity
+// is the -k vector of that face's 8 columns of one parity). k is the full Float32 pilot sample, so a constant group
+// shifts to exactly 0; the root unpacks k to DEST whole (mean, so b' of the folded normalize, carries it).
 // An SFPU vector at sfpi index 8 * face + 2 * row_group + parity holds 4 rows x 8 columns (one parity) of a face;
 // faces F and F + 2 share columns, so all 8 of their vectors of one parity pair with the same -k vector.
 
@@ -848,10 +827,10 @@ sfpi_inline void fp32_centre_sfpu() {
 #endif
 
 // The Float32 view of the input ring fronts what the walked view x_cb fronts. Only the unpacker reads a CB's read
-// pointer, so it alone is set.
+// pointer, so it alone is set; raw, as no DataflowBuffer call moves one view's read pointer to another's.
 ALWI void f32_view_at([[maybe_unused]] uint32_t x_cb) {
 #ifdef TRISC_UNPACK
-    get_local_cb_interface(get_operand_id(cb_input_f32)).fifo_rd_ptr =
+    get_local_cb_interface(get_operand_id(dfb::input_f32)).fifo_rd_ptr =
         get_local_cb_interface(get_operand_id(x_cb)).fifo_rd_ptr;
 #endif
 }
@@ -859,31 +838,31 @@ ALWI void f32_view_at([[maybe_unused]] uint32_t x_cb) {
 // Pilot + x copies into DEST, both Float32 UnpackToDestFp32 CBs (one config serves both), then the SFPU init.
 ALWI void fp32_shift_init(uint32_t x_cb) {
     f32_view_at(x_cb);
-    reconfig_data_format_srca(cb_pilot_rows);
-    copy_init(cb_pilot_rows);
+    reconfig_data_format_srca(dfb::pilot_rows);
+    copy_init(dfb::pilot_rows);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
 }
 
 // Pass 1 of one channel tile on Float32 input: rows tile rows from ring tile row row0, channel tile c.
 ALWI void fp32_moments_walk(uint32_t row0, uint32_t rows, uint32_t c) {
-    fp32_shift_init(cb_input_tiles);
-    copy_tile(cb_pilot_rows, c, K_DST);
+    fp32_shift_init(dfb::input_tiles);
+    copy_tile(dfb::pilot_rows, c, K_DST);
     for (uint32_t r = 0; r < rows; ++r) {
-        copy_tile(cb_input_f32, (row0 + r) * W + c, D_DST);
+        copy_tile(dfb::input_f32, (row0 + r) * W + c, D_DST);
         MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_sfpu, S_DST, ckernel::VectorMode::None)));
     }
 }
 
 // fp32_moments_walk of a window whose last tile row ends its image (OP_PAD_END): that row skips its pad vectors.
 ALWI void fp32_moments_walk_pad_end(uint32_t row0, uint32_t rows, uint32_t c) {
-    fp32_shift_init(cb_input_tiles);
-    copy_tile(cb_pilot_rows, c, K_DST);
+    fp32_shift_init(dfb::input_tiles);
+    copy_tile(dfb::pilot_rows, c, K_DST);
     const uint32_t last_row = row0 + rows - 1;
     for (uint32_t r = row0; r < last_row; ++r) {
-        copy_tile(cb_input_f32, r * W + c, D_DST);
+        copy_tile(dfb::input_f32, r * W + c, D_DST);
         MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_sfpu, S_DST, ckernel::VectorMode::None)));
     }
-    copy_tile(cb_input_f32, last_row * W + c, D_DST);
+    copy_tile(dfb::input_f32, last_row * W + c, D_DST);
     MATH((_llk_math_eltwise_unary_sfpu_params_(
         fp32_moments_sfpu_pad<static_cast<int>(PAD_HR)>, S_DST, ckernel::VectorMode::None)));
 }
@@ -892,14 +871,14 @@ ALWI void fp32_moments_walk_pad_end(uint32_t row0, uint32_t rows, uint32_t c) {
 // accumulators, so its pad positions of S / Q hold only the pad's terms when moments_zero_pad_rows clears them; the
 // other rows follow. The capture of -k does not depend on the row. The unpacker issues the same row order.
 ALWI void moments_walk_pad_end(uint32_t row0, uint32_t rows, uint32_t c, bool capture) {
-    constexpr uint32_t x_cb = cb_input_tiles;
+    constexpr uint32_t x_cb = dfb::input_tiles;
     moments_init(x_cb);
     const uint32_t last_row = row0 + rows - 1;
-    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, last_row * W + c, c)));
+    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, dfb::pilot_rows, last_row * W + c, c)));
     MATH((moments_math_tile(capture)));
     MATH((moments_zero_pad_rows()));
     for (uint32_t r = row0; r < last_row; ++r) {
-        UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, r * W + c, c)));
+        UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, dfb::pilot_rows, r * W + c, c)));
         MATH((moments_math_tile(false)));
     }
 }
@@ -922,29 +901,31 @@ using CollapsePostCompute = std::conditional_t<
     SplitPartialHiLo,
     std::conditional_t<EXACT_MOMENTS, FoldPartialLo, gn_kernel_lib::NoPostCompute>>;
 
-// rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
+// rows tile rows of W tiles from ring tile row row0 of dfb::input_tiles (row r, channel tile c at (row0 + r)*W + c).
 // Channel tiles c >= w_valid (a padded TILE slice) contribute nothing (their accumulators stay at DEST's zero).
 // PAD_HR: rows may carry OP_PAD_END (the last row ends its image); the window is then first and last (sharded ops).
 NOINLINE_BLOCK_OP void moments_rows(
     uint32_t row0, uint32_t rows, bool first, bool last, uint32_t w_valid, [[maybe_unused]] uint32_t vc) {
-    constexpr uint32_t x_cb = cb_input_tiles;
+    constexpr uint32_t x_cb = dfb::input_tiles;
     [[maybe_unused]] const bool pad_end = PAD_HR != 0 && (rows & OP_PAD_END) != 0;
     if constexpr (PAD_HR != 0) {
         rows &= OP_ROWS;
     }
-    pack_reconfig_data_format(cb_sum_acc);  // every target (7, 8, 9, 10) is Float32
+    pack_reconfig_data_format(dfb::sum_acc);  // every target (7, 8, 9, 10) is Float32
     for (uint32_t c = 0; c < W; ++c) {
         tile_regs_acquire();
         if (!first) {
-            cb_wait_front(cb_sum_acc, 1);
-            cb_wait_front(cb_sumsq_acc, 1);
-            reconfig_data_format_srca(cb_sum_acc);
-            copy_init(cb_sum_acc);
-            copy_tile(cb_sum_acc, 0, S_DST);
-            copy_init(cb_sumsq_acc);
-            copy_tile(cb_sumsq_acc, 0, Q_DST);
-            cb_pop_front(cb_sum_acc, 1);
-            cb_pop_front(cb_sumsq_acc, 1);
+            DataflowBuffer sum_acc_dfb(dfb::sum_acc);
+            DataflowBuffer sumsq_acc_dfb(dfb::sumsq_acc);
+            sum_acc_dfb.wait_front(1);
+            sumsq_acc_dfb.wait_front(1);
+            reconfig_data_format_srca(dfb::sum_acc);
+            copy_init(dfb::sum_acc);
+            copy_tile(dfb::sum_acc, 0, S_DST);
+            copy_init(dfb::sumsq_acc);
+            copy_tile(dfb::sumsq_acc, 0, Q_DST);
+            sum_acc_dfb.pop_front(1);
+            sumsq_acc_dfb.pop_front(1);
         } else if constexpr (SFPU_SHIFT) {
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_zero_sfpu, S_DST, ckernel::VectorMode::None)));
@@ -968,14 +949,14 @@ NOINLINE_BLOCK_OP void moments_rows(
             } else {
                 moments_init(x_cb);
                 for (uint32_t r = 0; r < rows_c; ++r) {
-                    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
+                    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, dfb::pilot_rows, (row0 + r) * W + c, c)));
                     MATH((moments_math_tile(last && r == 0)));
                 }
             }
         } else {
             moments_init(x_cb);
             for (uint32_t r = 0; r < rows_c; ++r) {
-                UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
+                UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, dfb::pilot_rows, (row0 + r) * W + c, c)));
                 MATH((moments_math_tile(last && r == 0)));
             }
         }
@@ -1001,16 +982,18 @@ NOINLINE_BLOCK_OP void moments_rows(
             }
         }
         tile_regs_commit();
-        const uint32_t s_cb = last ? cb_chan_scale : cb_sum_acc;
-        const uint32_t q_cb = last ? cb_chan_work : cb_sumsq_acc;
-        cb_reserve_back(s_cb, 1);
-        cb_reserve_back(q_cb, 1);
+        const uint32_t s_cb = last ? uint32_t{dfb::chan_scale} : uint32_t{dfb::sum_acc};
+        const uint32_t q_cb = last ? uint32_t{dfb::chan_work} : uint32_t{dfb::sumsq_acc};
+        DataflowBuffer s_dfb(s_cb);
+        DataflowBuffer q_dfb(q_cb);
+        s_dfb.reserve_back(1);
+        q_dfb.reserve_back(1);
         tile_regs_wait();
         pack_tile(S_DST, s_cb);
         pack_tile(Q_DST, q_cb);
         tile_regs_release();
-        cb_push_back(s_cb, 1);
-        cb_push_back(q_cb, 1);
+        s_dfb.push_back(1);
+        q_dfb.push_back(1);
     }
 }
 
@@ -1053,7 +1036,7 @@ static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(
 // 8 bits, so Z = 4 * ww only reaches b' tile 63: the context's base address is b' tile 64 * (ww / 64), and a window
 // whose tiles cross a 64-tile group opens a new context per group (W <= 64: always one context).
 // FACE0 = 0 seeds from b' (rows 0..15 of the tile: face 0 / 1 row 0); FACE0 = 2 from b'' (rows 16..31: face 2 / 3
-// row 0, the centred normalize's).
+// row 0, the centred normalize's). Raw unpacker config: no compute API sets a CB-relative base address per context.
 template <uint32_t FACE0 = 0>
 inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, uint32_t reset_to) {
     constexpr uint32_t Z_TILES = 64;  // tiles the 8-bit Z counter addresses at 4 faces per tile
@@ -1123,9 +1106,9 @@ inline void p2_seed_math_window(uint32_t cnt) {
 // drives the seed) and the AB ROW unpack init with B = one row per face (its x-end also serves the seed).
 ALWI void p2_init(uint32_t x_cb) {
     reconfig_data_format(x_cb, cb_bprime);
-    state_configure(x_cb, cb_chan_scale, __builtin_LINE());
+    state_configure(x_cb, dfb::chan_scale, __builtin_LINE());
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MATH_FIDELITY>(
-        x_cb, cb_chan_scale, 0)));
+        x_cb, dfb::chan_scale, 0)));
     UNPACK((_llk_unpack_AB_init_<BroadcastType::ROW>(
         ckernel::DEFAULT_TENSOR_SHAPE, P2_ROWB_SHAPE, ckernel::Transpose::None)));
 }
@@ -1136,13 +1119,13 @@ ALWI void p2_seed_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, uint32_t r
 }
 // DEST[dst] += x[xi] * a[w] (a as a row broadcast), HiFi3.
 ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
-    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_chan_scale, xi, w)));
+    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, dfb::chan_scale, xi, w)));
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::ROW,
           DST_ACCUM_MODE,
           MATH_FIDELITY,
-          EltwiseBinaryReuseDestType::NONE>(x_cb, cb_chan_scale, dst, true)));
+          EltwiseBinaryReuseDestType::NONE>(x_cb, dfb::chan_scale, dst, true)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1167,17 +1150,17 @@ NOINLINE_BLOCK_OP void centred_window(
     if constexpr (SFPU_SHIFT) {
         fp32_shift_init(x_cb);
     } else {
-        reconfig_data_format(x_cb, cb_pilot_rows);
-        add_bcast_rows_init(x_cb, cb_pilot_rows);
+        reconfig_data_format(x_cb, dfb::pilot_rows);
+        add_bcast_rows_init(x_cb, dfb::pilot_rows);
     }
     uint32_t xi = xi0, w = w0;
     for (uint32_t t = 0; t < cnt; ++t) {
         if constexpr (SFPU_SHIFT) {
-            copy_tile(cb_pilot_rows, w, t + 1);
-            copy_tile(cb_input_f32, xi, t);
+            copy_tile(dfb::pilot_rows, w, t + 1);
+            copy_tile(dfb::input_f32, xi, t);
             MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_centre_sfpu, t, ckernel::VectorMode::None)));
         } else {
-            add_tiles_bcast_rows(x_cb, cb_pilot_rows, xi, w, t);
+            add_tiles_bcast_rows(x_cb, dfb::pilot_rows, xi, w, t);
         }
         if (w + 1 == wrap_at) {
             w = reset_to;
@@ -1190,14 +1173,14 @@ NOINLINE_BLOCK_OP void centred_window(
     if constexpr (SFPU_SHIFT) {
         // Step B's MOVD2A reads the SFPU's results; srcA goes back to x_cb's tf32 so MOVD2A moves 19 bits.
         MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-        reconfig_data_format(x_cb, cb_chan_scale);
+        reconfig_data_format(x_cb, dfb::chan_scale);
     } else {
-        reconfig_data_format_srcb(cb_chan_scale);
+        reconfig_data_format_srcb(dfb::chan_scale);
     }
-    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_chan_scale);
+    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::chan_scale);
     w = w0;
     for (uint32_t t = 0; t < cnt; ++t) {
-        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_chan_scale, w, t);
+        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::chan_scale, w, t);
         w = w + 1 == wrap_at ? reset_to : w + 1;
     }
     p2_init(x_cb);
@@ -1223,7 +1206,7 @@ ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
     UNPACK({
         invalidate_l1_cache();
         volatile uint32_t* v =
-            reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_group_stats), page));
+            reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(dfb::group_stats), page));
         if constexpr (SFPU_SHIFT) {
             uint32_t mf = 0, mc = 0;  // max |mean| * rstd, max |mean'| * rstd (float bits)
             for (uint32_t j = 0; j < 16; ++j) {
@@ -1249,8 +1232,8 @@ ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
 }
 
 #ifdef TRISC_PACK
-// Raw CB state on the packer (no helper offers a producer-side "is there room"
-// probe or a consumer choice): free pages = capacity - (pushed - acked); the sequence word is stored straight into
+// Raw CB state on the packer (no DataflowBuffer call offers a producer-side "is there room" probe, which the
+// consumer choice needs): free pages = capacity - (pushed - acked); the sequence word is stored straight into
 // the reserved page (CB addresses are 16 B units on TRISC).
 inline uint32_t pack_free_pages(uint32_t cb) {
     volatile tt_reg_ptr uint32_t* acked_ptr = get_cb_tiles_acked_ptr(cb);
@@ -1259,32 +1242,33 @@ inline uint32_t pack_free_pages(uint32_t cb) {
     return (uint16_t)(get_local_cb_interface(cb).fifo_num_pages - (uint16_t)(received - acked));
 }
 inline void pack_seq_word(uint32_t cb, uint32_t w) {
-    cb_reserve_back(cb, 1);
-    volatile uint32_t* word = reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(cb).fifo_wr_ptr << 4);
+    DataflowBuffer seq_dfb(cb);
+    seq_dfb.reserve_back(1);
+    volatile uint32_t* word = reinterpret_cast<volatile uint32_t*>(seq_dfb.get_write_ptr() << 4);
     *word = w;
     // The push is a register write that does not wait for the L1 store; a blocking load of the same address does,
     // so the reader / writer never sees the page's previous word.
     (void)ckernel::load_blocking(word);
-    cb_push_back(cb, 1);
+    seq_dfb.push_back(1);
 }
 #endif
 
 // The output CB of pass-2 chunk q (DRAM interleaved: the first with a free chunk slot, writer's first, announced on
 // its sequence CB). Only the packer touches the output CBs, so only it chooses; SHARDED packs into the output shard.
 ALWI uint32_t output_cb_for([[maybe_unused]] uint32_t q) {
-    uint32_t out_cb = cb_output_tiles;
+    uint32_t out_cb = dfb::output_tiles;
 #ifdef TRISC_PACK
     if constexpr (!SHARDED) {
         for (;;) {
-            if (pack_free_pages(cb_output_tiles) >= T) {
+            if (pack_free_pages(dfb::output_tiles) >= T) {
                 break;
             }
-            if (pack_free_pages(cb_output_b) >= T) {
-                out_cb = cb_output_b;
+            if (pack_free_pages(dfb::output_b) >= T) {
+                out_cb = dfb::output_b;
                 break;
             }
         }
-        pack_seq_word(out_cb == cb_output_tiles ? cb_out_seq_a : cb_out_seq_b, q);
+        pack_seq_word(out_cb == dfb::output_tiles ? uint32_t{dfb::out_seq_a} : uint32_t{dfb::out_seq_b}, q);
     }
 #endif
     return out_cb;
@@ -1297,10 +1281,11 @@ ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_c
         p2_init(x_cb);
     }
     pack_reconfig_data_format(out_cb);
+    DataflowBuffer out_dfb(out_cb);
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i += P2_BLOCK) {
         const uint32_t cnt = n - i < P2_BLOCK ? n - i : P2_BLOCK;
-        cb_reserve_back(out_cb, cnt);
+        out_dfb.reserve_back(cnt);
         tile_regs_acquire();
         if (centred) {
             centred_window(x_cb, cnt, x0 + i, w, W, 0);
@@ -1320,24 +1305,27 @@ ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_c
             pack_tile(j, out_cb);
         }
         tile_regs_release();
-        cb_push_back(out_cb, cnt);
+        out_dfb.push_back(cnt);
     }
 }
 
 ALWI void normalize_chunk(uint32_t rows_valid, uint32_t q, bool centred) {
-    constexpr uint32_t x_cb = cb_input_keep;
+    constexpr uint32_t x_cb = dfb::input_keep;
     const uint32_t out_cb = output_cb_for(q);
-    cb_wait_front(x_cb, T);
-    cb_wait_front(cb_chan_scale, W);
-    cb_wait_front(cb_bprime, W);
+    DataflowBuffer input_keep_dfb(dfb::input_keep);
+    DataflowBuffer chan_scale_dfb(dfb::chan_scale);
+    DataflowBuffer bprime_dfb(cb_bprime);
+    input_keep_dfb.wait_front(T);
+    chan_scale_dfb.wait_front(W);
+    bprime_dfb.wait_front(W);
     const uint32_t n = rows_valid * W;
     normalize_tiles(x_cb, 0, n, out_cb, centred);
     push_pad(out_cb, T - n);
-    cb_pop_front(x_cb, T);
+    input_keep_dfb.pop_front(T);
 }
 
 // Sharded RM (UNTILIZE_OUT): the same normalize, packed straight to the row-major output shard with
-// pack_untilize_dest. Bypasses PackTile -> cb_output_tiles ->
+// pack_untilize_dest. Bypasses PackTile -> dfb::output_tiles ->
 // untilize<>() (unpack + datacopy + pack again per tile): the normalized DEST block is untilized by the packer.
 // DEST block = UB_RT tile rows x UB_CT tile columns (UB_CT | W, UB_CT * UB_RT <= P2_BLOCK, so the Float32 centred
 // window keeps its -k slot); the packer writes row r of the block at r * W pages and column block b at b * UB_CT tiles
@@ -1364,9 +1352,10 @@ ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows,
         p2_init(x_cb);
     }
     pack_untilize_dest_init<UB_CT, W>(out_cb);
+    DataflowBuffer out_dfb(out_cb);
     for (uint32_t r0 = 0; r0 < rows; r0 += UB_RT) {
         const uint32_t rt = rows - r0 < UB_RT ? rows - r0 : UB_RT;
-        cb_reserve_back(out_cb, rt * W);
+        out_dfb.reserve_back(rt * W);
         for (uint32_t b = 0; b < UB_NB; ++b) {
             const uint32_t c0 = b * UB_CT;
             tile_regs_acquire();
@@ -1385,19 +1374,22 @@ ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows,
             pack_untilize_dest<UB_CT, W>(out_cb, rt, b);
             tile_regs_release();
         }
-        cb_push_back(out_cb, rt * W);
+        out_dfb.push_back(rt * W);
     }
     pack_untilize_uninit(out_cb);
 }
 
 ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
-    constexpr uint32_t x_cb = cb_input_keep;
-    cb_wait_front(x_cb, T);
-    cb_wait_front(cb_chan_scale, W);
-    cb_wait_front(cb_bprime, W);
-    normalize_untilize_rows<cb_output_rm>(x_cb, 0, rows_valid, centred);
-    push_pad(cb_output_rm, T - rows_valid * W);  // a short core's last chunk: the writer drains whole chunks
-    cb_pop_front(x_cb, T);
+    constexpr uint32_t x_cb = dfb::input_keep;
+    DataflowBuffer input_keep_dfb(dfb::input_keep);
+    DataflowBuffer chan_scale_dfb(dfb::chan_scale);
+    DataflowBuffer bprime_dfb(cb_bprime);
+    input_keep_dfb.wait_front(T);
+    chan_scale_dfb.wait_front(W);
+    bprime_dfb.wait_front(W);
+    normalize_untilize_rows<dfb::output_rm>(x_cb, 0, rows_valid, centred);
+    push_pad(dfb::output_rm, T - rows_valid * W);  // a short core's last chunk: the writer drains whole chunks
+    input_keep_dfb.pop_front(T);
 }
 
 // Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident; popped only by MAP_ALIASED) -> one tile. The
@@ -1613,8 +1605,8 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
 // DEST window. Measured (root finalize zone): unet_rm_ip_1024x1280 whole op 27.1 -> 24.3 us with the publish hand-off;
 // mean*rstd is computed here too.
 
-constexpr uint32_t cb_fin_out = cb_stats_out;  // the root's writer multicasts it into cb_group_stats
-constexpr uint32_t N_STATS = 2 * NU + 1;       // cb_group_stats pages: [rstd, mean*rstd] per image, then e
+constexpr auto cb_fin_out = dfb::stats_out;    // the root's writer multicasts it into dfb::group_stats
+constexpr uint32_t N_STATS = 2 * NU + 1;       // dfb::group_stats pages: [rstd, mean*rstd] per image, then e
 constexpr uint32_t E_IDX = 2 * NU;             // e's page
 
 // RAW LLK (bypasses compute_kernel_lib::matmul_block + a finalize PostComputeFn): the helper acquires DEST
@@ -1625,18 +1617,21 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // rows] = -k on every row (exact for a bf16 k), then the sender sum, so -S1' / -Q2 / -k feed gn_finalize_sfpu with
 // -inv_n.
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
-// in cb_stats_out (2 pages per image, image order).
+// in dfb::stats_out (2 pages per image, image order).
 constexpr uint32_t SENDER_SUM_STAGE_DST = 3;  // R > 1: a gathered tile past the first pair (sfpi offset 96)
 constexpr bool SENDER_SUM_ONE_PAIR = R == 1;
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
-    cb_wait_front(cb_group_shift, 1);
+    DataflowBuffer group_shift_dfb(dfb::group_shift);  // root: k per group lane in row 0, rows 1..31 zero
+    DataflowBuffer gathered_dfb(dfb::gathered_partials);
+    DataflowBuffer fin_out_dfb(cb_fin_out);
+    group_shift_dfb.wait_front(1);
     if constexpr (EXACT_MOMENTS) {
-        // cb_group_shift and cb_gathered_partials are both Float32: one srcA format and one copy init serve every copy,
-        // and the SFPU constants of the sqrt survive the copies, so all three inits run once per call. A Float32 k
-        // (SFPU_SHIFT) is unpacked straight to DEST (UnpackToDestFp32), with its own format and copy init: srcA would
-        // truncate it to tf32, a 2^-11 * |k| error in mean that the folded normalize (centred_gate) passes on.
-        reconfig_data_format_srca(cb_gathered_partials);
-        copy_init(cb_gathered_partials);
+        // dfb::group_shift and dfb::gathered_partials are both Float32: one srcA format and one copy init serve every
+        // copy, and the SFPU constants of the sqrt survive the copies, so all three inits run once per call. A Float32
+        // k (SFPU_SHIFT) is unpacked straight to DEST (UnpackToDestFp32), with its own format and copy init: srcA
+        // would truncate it to tf32, a 2^-11 * |k| error in mean that the folded normalize (centred_gate) passes on.
+        reconfig_data_format_srca(dfb::gathered_partials);
+        copy_init(dfb::gathered_partials);
         rsqrt_tile_init();
         for (uint32_t i = 0; i < n_img; ++i) {
             tile_regs_acquire();
@@ -1644,77 +1639,77 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
                 // An UnpackToDestFp32 CB unpacks with output format Float32, a srcA one with Tf32, and the copy
                 // init / copy_tile LLK asserts check the field, so k gets its own srcA format around its copy. The
                 // copied bits do not depend on it: an unpack to DEST reads Tf32 as FP32.
-                reconfig_data_format_srca(cb_gathered_partials, cb_group_shift);
-                copy_init(cb_group_shift);
-                copy_tile(cb_group_shift, 0, 2);
-                reconfig_data_format_srca(cb_group_shift, cb_gathered_partials);
-                copy_init(cb_gathered_partials);
+                reconfig_data_format_srca(dfb::gathered_partials, dfb::group_shift);
+                copy_init(dfb::group_shift);
+                copy_tile(dfb::group_shift, 0, 2);
+                reconfig_data_format_srca(dfb::group_shift, dfb::gathered_partials);
+                copy_init(dfb::gathered_partials);
             } else {
-                copy_tile(cb_group_shift, 0, 2);
+                copy_tile(dfb::group_shift, 0, 2);
             }
             if (i == 0) {
                 MaybeDeviceZoneScope("c_wait_gather");
-                cb_wait_front(cb_gathered_partials, 2 * R * NU);
+                gathered_dfb.wait_front(2 * R * NU);
             }
             MaybeDeviceZoneScope("c_finalize");
             const uint32_t pair0 = 2 * R * i;
-            copy_tile(cb_gathered_partials, pair0, 0);
-            copy_tile(cb_gathered_partials, pair0 + 1, 1);
+            copy_tile(dfb::gathered_partials, pair0, 0);
+            copy_tile(dfb::gathered_partials, pair0 + 1, 1);
             if constexpr (R > 1) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_first_sfpu, 0, ckernel::VectorMode::None)));
                 for (uint32_t k = 1; k < R; ++k) {
                     // The SFPU done step does not hold the FPU, so each copy into the stage slot waits here until the
                     // previous pass has read it.
                     MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                    copy_tile(cb_gathered_partials, pair0 + 2 * k, SENDER_SUM_STAGE_DST);
+                    copy_tile(dfb::gathered_partials, pair0 + 2 * k, SENDER_SUM_STAGE_DST);
                     MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_add_sfpu<0>, 0, ckernel::VectorMode::None)));
                     MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                    copy_tile(cb_gathered_partials, pair0 + 2 * k + 1, SENDER_SUM_STAGE_DST);
+                    copy_tile(dfb::gathered_partials, pair0 + 2 * k + 1, SENDER_SUM_STAGE_DST);
                     MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_add_sfpu<32>, 0, ckernel::VectorMode::None)));
                 }
             }
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 sender_sum_finalize_sfpu<SENDER_SUM_ONE_PAIR>, 0, ckernel::VectorMode::None, inv_n_bits, eps_bits)));
             tile_regs_commit();
-            cb_reserve_back(cb_fin_out, 2);
+            fin_out_dfb.reserve_back(2);
             PACK((pack_reconfig_data_format(cb_fin_out)));
             tile_regs_wait();
             pack_tile(0, cb_fin_out);
             pack_tile(1, cb_fin_out);
             tile_regs_release();
-            cb_push_back(cb_fin_out, 2);
+            fin_out_dfb.push_back(2);
         }
     } else {
-        constexpr uint32_t in0 = cb_neg_one;
+        constexpr uint32_t in0 = dfb::neg_one;
         for (uint32_t i = 0; i < n_img; ++i) {
             tile_regs_acquire();
-            reconfig_data_format(cb_group_shift, in0);  // srcA = in1 (Float32), srcB = in0 (the -1 tile, bf16)
-            matmul_init(in0, cb_group_shift);
-            matmul_tiles(in0, cb_group_shift, 0, 0, 2);
+            reconfig_data_format(dfb::group_shift, in0);  // srcA = in1 (Float32), srcB = in0 (the -1 tile, bf16)
+            matmul_init(in0, dfb::group_shift);
+            matmul_tiles(in0, dfb::group_shift, 0, 0, 2);
             if (i == 0) {
                 MaybeDeviceZoneScope("c_wait_gather");
-                cb_wait_front(cb_gathered_partials, 2 * R * NU);
+                gathered_dfb.wait_front(2 * R * NU);
             }
             MaybeDeviceZoneScope("c_finalize");
             for (uint32_t k = 0; k < R; ++k) {
-                matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k), 0);
-                matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k) + 1, 1);
+                matmul_tiles(in0, dfb::gathered_partials, 0, 2 * (R * i + k), 0);
+                matmul_tiles(in0, dfb::gathered_partials, 0, 2 * (R * i + k) + 1, 1);
             }
             rsqrt_tile_init();
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 gn_finalize_sfpu, 0, ckernel::VectorMode::None, inv_n_bits ^ 0x80000000u, eps_bits)));
             tile_regs_commit();
-            cb_reserve_back(cb_fin_out, 2);
+            fin_out_dfb.reserve_back(2);
             PACK((pack_reconfig_data_format(cb_fin_out)));
             tile_regs_wait();
             pack_tile(0, cb_fin_out);
             pack_tile(1, cb_fin_out);
             tile_regs_release();
-            cb_push_back(cb_fin_out, 2);
+            fin_out_dfb.push_back(2);
         }
     }
-    cb_pop_front(cb_gathered_partials, 2 * R * NU);
-    cb_pop_front(cb_group_shift, 1);
+    gathered_dfb.pop_front(2 * R * NU);
+    group_shift_dfb.pop_front(1);
 }
 
 // RAW LLK (bypasses compute_kernel_lib::matmul_block for the two expand products only; measured, expand stage
@@ -1724,8 +1719,8 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
 // predecessor and packs only its new tiles (pack_block from a DEST offset), so every subblock is a full 4-tile
 // DEST half (W = 5: 2 subblocks instead of 5) with a single short init per product. (2) Under fp32_dest_acc_en
 // the helper re-issues pack_reconfig_data_format on every subblock; here once per product.
-// Both products read in0 from cb_group_stats ([rstd, mean*rstd] per image, then e; waited by the caller): inner tile 0
-// at in0_off, inner tile 1 (the beta map's) at E_IDX. They share one init (same CBs, formats, subblock; rt_dim = 1,
+// Both products read in0 from dfb::group_stats ([rstd, mean*rstd] per image, then e; waited by the caller): inner tile
+// 0 at in0_off, inner tile 1 (the beta map's) at E_IDX. They share one init (same CBs, formats, subblock; rt_dim = 1,
 // so kt_dim only has to match the init).
 template <uint32_t K, bool INIT>
 ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint32_t out_cb) {
@@ -1734,6 +1729,7 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
         PACK((pack_reconfig_data_format(out_cb)));
         ckernel::matmul_block_init(in0_cb, in1_cb, EXP_TRANSPOSE, EXP_SBW_E, 1, K_B);
     }
+    DataflowBuffer out_dfb(out_cb);
     for (uint32_t sb = 0; sb < EXP_NSB; ++sb) {
         const bool last = sb == EXP_NSB - 1;
         const uint32_t n0 = last ? W - EXP_SBW_E : sb * EXP_SBW_E;
@@ -1744,11 +1740,11 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
                 in0_cb, in1_cb, k == 0 ? in0_off : E_IDX, k * W + n0, 0, EXP_TRANSPOSE, EXP_SBW_E, 1, K_B);
         }
         tile_regs_commit();
-        cb_reserve_back(out_cb, n_out);
+        out_dfb.reserve_back(n_out);
         tile_regs_wait();
         pack_block(EXP_SBW_E - n_out, out_cb, n_out);
         tile_regs_release();
-        cb_push_back(out_cb, n_out);
+        out_dfb.push_back(n_out);
     }
 }
 
@@ -1772,19 +1768,19 @@ void kernel_main() {
     [[maybe_unused]] const auto ops = get_arg(args::ops);  // n_ops op words
     const uint32_t vc = SHARDED ? vc_arg : P;
 
-    CircularBuffer chan_scale_cb(cb_chan_scale);
-    CircularBuffer chan_work_cb(cb_chan_work);
-    CircularBuffer map_cb(cb_group_map);
-    CircularBuffer local_partials_cb(cb_local_partials);
+    CircularBuffer chan_scale_cb(dfb::chan_scale);
+    CircularBuffer chan_work_cb(dfb::chan_work);
+    CircularBuffer map_cb(dfb::group_map);
+    CircularBuffer local_partials_cb(dfb::local_partials);
 
-    compute_kernel_hw_startup<ckernel::SrcOrder::Reverse>(cb_chan_scale, cb_group_map, cb_local_partials);
+    compute_kernel_hw_startup<ckernel::SrcOrder::Reverse>(dfb::chan_scale, dfb::group_map, dfb::local_partials);
 
     // The constant -1 tile (bf16, in0 of the root finalize's -k and sender-sum matmuls), resident for the whole
     // kernel. Only the unit root reads it.
     if constexpr (IS_ROOT) {
-        DataflowBuffer neg_one_dfb(cb_neg_one);
+        DataflowBuffer neg_one_dfb(dfb::neg_one);
         eltwise_chain(
-            IterationShape::one_tile(), FillScalar<Dst::D0>{-1.0f}, PackTile<output(cb_neg_one)>{neg_one_dfb});
+            IterationShape::one_tile(), FillScalar<Dst::D0>{-1.0f}, PackTile<output(dfb::neg_one)>{neg_one_dfb});
     }
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
@@ -1800,16 +1796,22 @@ void kernel_main() {
         // Pieces in shard row order: each pushes its tile rows to the input ring (TILE: the shard itself, credited by
         // the reader); OP_SEG_END closes an image segment, which gets its own statistic set (partials, a / b').
         uint32_t ring_tiles = num_chunks * T;  // TILE: the reader's credits (the whole valid shard)
+        // -k per channel (row 0), held through pass 2 (centred normalize).
+        DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
+        DataflowBuffer group_stats_dfb(dfb::group_stats);
         {
             MaybeDeviceZoneScope("c_pass1");
+            DataflowBuffer x_dfb(dfb::input_tiles);
+            DataflowBuffer group_map_dfb(dfb::group_map);
             if constexpr (IS_RM) {
                 uint32_t ring_rows = 0;
                 for (uint32_t i = 0; i < n_ops; ++i) {
                     const uint32_t op = ops[i];
                     if (op & OP_SKIP) {
-                        // A staged position the shard FIFO steps over (its rows come from cb_rm_stage_in).
-                        cb_wait_front(cb_input_rm, W);
-                        cb_pop_front(cb_input_rm, W);
+                        // A staged position the shard FIFO steps over (its rows come from dfb::rm_stage_in).
+                        DataflowBuffer rm_dfb(dfb::input_rm);
+                        rm_dfb.wait_front(W);
+                        rm_dfb.pop_front(W);
                         continue;
                     }
                     tilize_piece(op & OP_ROWS, (op & OP_STAGED) != 0);
@@ -1819,9 +1821,9 @@ void kernel_main() {
             }
             {
                 MaybeDeviceZoneScope("c_wait_pilot");
-                cb_wait_front(cb_pilot_rows, W);
+                pilot_rows_dfb.wait_front(W);
             }
-            cb_wait_front(cb_input_tiles, ring_tiles);
+            x_dfb.wait_front(ring_tiles);
             bool map_ready = false;
             uint32_t row0 = 0, seg_rows = 0;
             for (uint32_t i = 0; i < n_ops; ++i) {
@@ -1840,7 +1842,7 @@ void kernel_main() {
                         // Resident for the whole kernel (matmul in1, NoWaitNoPop); the reader builds it in pass 1's
                         // shadow.
                         MaybeDeviceZoneScope("c_wait_map");
-                        cb_wait_front(cb_group_map, W);
+                        group_map_dfb.wait_front(W);
                         map_ready = true;
                     }
                     MaybeDeviceZoneScope("c_collapse");
@@ -1850,72 +1852,77 @@ void kernel_main() {
                     seg_rows = 0;
                 }
             }
-            cb_pop_front(cb_input_tiles, ring_tiles);
+            x_dfb.pop_front(ring_tiles);
             if constexpr (MAP_ALIASED) {
-                cb_pop_front(cb_group_map, W);  // every segment has collapsed: the reader may overwrite the map
+                group_map_dfb.pop_front(W);  // every segment has collapsed: the reader may overwrite the map
             }
-            // cb_pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the end).
+            // dfb::pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the end).
         }
         if constexpr (IS_ROOT) {
             finalize_raw(inv_n_bits, eps_bits, n_img);
         }
         {
             MaybeDeviceZoneScope("c_wait_stats");
-            cb_wait_front(cb_group_stats, N_STATS);
+            group_stats_dfb.wait_front(N_STATS);
         }
         if constexpr (HAS_GAMMA) {
             MaybeDeviceZoneScope("c_wait_affine");
-            cb_wait_front(cb_gamma_rows, K_B * W);
+            DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+            gamma_rows_dfb.wait_front(K_B * W);
         }
         // ---------------- pass 2: per segment, expand its image's a / b', normalize its pieces ----------------
         MaybeDeviceZoneScope("c_pass2");
-        constexpr uint32_t x_cb = cb_input_keep;
-        cb_wait_front(x_cb, ring_tiles);
+        constexpr uint32_t x_cb = dfb::input_keep;
+        DataflowBuffer input_keep_dfb(dfb::input_keep);
+        input_keep_dfb.wait_front(ring_tiles);
         uint32_t img = seg_img0, xrow = 0;
         bool expanded = false, centred = false;
         for (uint32_t i = 0; i < n_ops; ++i) {
+            DataflowBuffer chan_scale_dfb(dfb::chan_scale);
+            DataflowBuffer bprime_dfb(cb_bprime);
             const uint32_t op = ops[i];
             if (op & OP_SKIP) {
                 if constexpr (IS_RM) {
-                    push_pad(cb_output_rm, W);  // the output shard FIFO steps over the staged position
+                    push_pad(dfb::output_rm, W);  // the output shard FIFO steps over the staged position
                 }
                 continue;
             }
             if (!expanded) {
                 MaybeDeviceZoneScope("c_expand");
-                expand_matmul<1, true>(cb_group_stats, 2 * img, cb_amap, cb_chan_scale);
-                expand_matmul<K_B, false>(cb_group_stats, 2 * img + 1, cb_amap, cb_chan_work);
+                expand_matmul<1, true>(dfb::group_stats, 2 * img, cb_amap, dfb::chan_scale);
+                expand_matmul<K_B, false>(dfb::group_stats, 2 * img + 1, cb_amap, dfb::chan_work);
                 centred = centred_gate(2 * img + 1);
-                cb_wait_front(cb_chan_scale, W);
-                cb_wait_front(cb_bprime, W);
+                chan_scale_dfb.wait_front(W);
+                bprime_dfb.wait_front(W);
                 expanded = true;
             }
             const uint32_t rows = op & OP_ROWS;
             if constexpr (IS_RM) {
                 if (HAS_STAGE && (op & OP_STAGED)) {
-                    normalize_untilize_rows<cb_rm_stage_out>(x_cb, xrow, rows, centred);
+                    normalize_untilize_rows<dfb::rm_stage_out>(x_cb, xrow, rows, centred);
                 } else {
-                    normalize_untilize_rows<cb_output_rm>(x_cb, xrow, rows, centred);
+                    normalize_untilize_rows<dfb::output_rm>(x_cb, xrow, rows, centred);
                 }
             } else {
-                normalize_tiles(x_cb, xrow * W, rows * W, cb_output_tiles, centred);
+                normalize_tiles(x_cb, xrow * W, rows * W, dfb::output_tiles, centred);
             }
             xrow += rows;
             if (op & OP_SEG_END) {
-                cb_pop_front(cb_chan_scale, W);
-                cb_pop_front(cb_bprime, W);
+                chan_scale_dfb.pop_front(W);
+                bprime_dfb.pop_front(W);
                 ++img;
                 expanded = false;
             }
         }
         if constexpr (!IS_RM) {
-            push_pad(cb_output_tiles, ring_tiles - xrow * W);  // the writer drains the reader's credit count
+            push_pad(dfb::output_tiles, ring_tiles - xrow * W);  // the writer drains the reader's credit count
         }
-        cb_pop_front(x_cb, ring_tiles);
-        cb_pop_front(cb_pilot_rows, W);
-        cb_pop_front(cb_group_stats, N_STATS);
+        input_keep_dfb.pop_front(ring_tiles);
+        pilot_rows_dfb.pop_front(W);
+        group_stats_dfb.pop_front(N_STATS);
         if constexpr (HAS_GAMMA) {
-            cb_pop_front(cb_gamma_rows, K_B * W);
+            DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+            gamma_rows_dfb.pop_front(K_B * W);
         }
         return;
     }
@@ -1934,8 +1941,10 @@ void kernel_main() {
             // tilizes first, and the wait sits right before the first moments walk.
             auto wait_pilot = [] {
                 MaybeDeviceZoneScope("c_wait_pilot");
-                cb_wait_front(cb_pilot_rows, W);
+                DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
+                pilot_rows_dfb.wait_front(W);
             };
+            DataflowBuffer x_dfb(dfb::input_tiles);
             if (SHARDED && K == num_chunks) {
                 // The whole shard is (or becomes) resident: one window-major walk over all rows_core tile rows, so
                 // the accumulators never leave DEST (no spill / reload). RM: tilize every chunk first (the ring
@@ -1946,34 +1955,36 @@ void kernel_main() {
                     }
                 }
                 wait_pilot();
-                cb_wait_front(cb_input_tiles, num_chunks * T);
+                x_dfb.wait_front(num_chunks * T);
                 moments_rows(0, rows_core, true, true, W, vc);
-                cb_pop_front(cb_input_tiles, num_chunks * T);
+                x_dfb.pop_front(num_chunks * T);
             } else {
                 for (uint32_t j = 0; j < num_chunks; ++j) {
                     const uint32_t rows_valid = rows_valid_of(j);
                     if constexpr (IS_RM) {
                         tilize_chunk(rows_valid);
                     }
-                    cb_wait_front(cb_input_tiles, T);
+                    x_dfb.wait_front(T);
                     if (j == 0) {
                         wait_pilot();
                     }
                     moments_rows(0, rows_valid, j == 0, j + 1 == num_chunks, w_blk, vc_blk);
-                    cb_pop_front(cb_input_tiles, T);
+                    x_dfb.pop_front(T);
                     if (j < first_resident) {
-                        skip_chunk(cb_input_keep);  // streamed head chunk: not held for pass 2
+                        DataflowBuffer input_keep_dfb(dfb::input_keep);
+                        skip_chunk(input_keep_dfb);  // streamed head chunk: not held for pass 2
                     }
                 }
             }
-            // cb_pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the block's end; the reader
+            // dfb::pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the block's end; the reader
             // builds the next block's pilot only after this block's output share is done).
         }
+        DataflowBuffer group_map_dfb(dfb::group_map);
         if (blk == 0) {
             // The map is resident for the whole kernel (matmul in1, NoWaitNoPop). It is first read here, so the reader
             // builds it in pass 1's shadow.
             MaybeDeviceZoneScope("c_wait_map");
-            cb_wait_front(cb_group_map, W);
+            group_map_dfb.wait_front(W);
         }
         {
             MaybeDeviceZoneScope("c_collapse");
@@ -1985,7 +1996,7 @@ void kernel_main() {
         if constexpr (MAP_ALIASED) {
             // A sharded core runs one block, so this is the map's last read. Popped before the pre-tilize below,
             // which waits on the reader's pass-2 credits, and the reader issues those only after it has seen this pop.
-            cb_pop_front(cb_group_map, W);
+            group_map_dfb.pop_front(W);
         }
 
         // RM stall shadow: tilize the first pass-2 re-read chunk before blocking on the combine.
@@ -2004,30 +2015,33 @@ void kernel_main() {
 
         // ---------------- expand_stats_to_channels ----------------
         bool centred = false;
+        DataflowBuffer group_stats_dfb(dfb::group_stats);
         {
             // The combine round trip seen from this core: [rstd, mean] multicast back from the unit root.
             MaybeDeviceZoneScope("c_wait_stats");
-            cb_wait_front(cb_group_stats, N_STATS);
+            group_stats_dfb.wait_front(N_STATS);
         }
         if constexpr (HAS_GAMMA) {
             // The reader builds the gamma / beta maps in the combine's stall shadow.
             MaybeDeviceZoneScope("c_wait_affine");
-            cb_wait_front(cb_gamma_rows, K_B * W);
+            DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+            gamma_rows_dfb.wait_front(K_B * W);
         }
         {
             MaybeDeviceZoneScope("c_expand");
-            // a = rstd x amap; b' = [mr, e] x [amap; bmap] (in0 tiles 1..K_B of cb_group_stats).
-            expand_matmul<1, true>(cb_group_stats, 0, cb_amap, cb_chan_scale);
-            expand_matmul<K_B, false>(cb_group_stats, 1, cb_amap, cb_chan_work);
+            // a = rstd x amap; b' = [mr, e] x [amap; bmap] (in0 tiles 1..K_B of dfb::group_stats).
+            expand_matmul<1, true>(dfb::group_stats, 0, cb_amap, dfb::chan_scale);
+            expand_matmul<K_B, false>(dfb::group_stats, 1, cb_amap, dfb::chan_work);
             centred = centred_gate(1);
-            cb_pop_front(cb_group_stats, N_STATS);
+            group_stats_dfb.pop_front(N_STATS);
             if constexpr (HAS_GAMMA) {
-                cb_pop_front(cb_gamma_rows, K_B * W);
+                DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+                gamma_rows_dfb.pop_front(K_B * W);
             }
         }
 
         // ---------------- normalize_block (pass 2): resident chunks first, then re-reads ----------------
-        // cb_input_keep already fronts the resident tail; the re-read head lands behind it.
+        // dfb::input_keep already fronts the resident tail; the re-read head lands behind it.
         // In place (sharded, the output CBs are the input shard's bytes) needs no extra ordering: TILE packs tile i
         // over the tile i it just unpacked (unpack -> math -> pack per tile); RM untilizes a chunk over the rows it
         // was tilized from, which happened in pass 1 (resident) or in the tilize_chunk just above (re-read).
@@ -2035,7 +2049,7 @@ void kernel_main() {
         if constexpr (UNTILIZE_OUT) {
             // The output shard is a FIFO in row order: skip the head region (re-read last), write the resident
             // tail, then wrap to the head. The writer drains every credit.
-            push_pad(cb_output_rm, first_resident * T);
+            push_pad(dfb::output_rm, first_resident * T);
         }
         for (uint32_t jj = 0; jj < num_chunks; ++jj) {
             const bool reread = jj >= K;
@@ -2052,17 +2066,21 @@ void kernel_main() {
                 normalize_chunk(rows_valid, jj, centred);
             }
             if (reread) {
-                skip_chunk(cb_input_tiles);  // the pass-1 view also carried the re-read
+                DataflowBuffer x_dfb(dfb::input_tiles);
+                skip_chunk(x_dfb);  // the pass-1 view also carried the re-read
             }
         }
 #ifdef TRISC_PACK
         if constexpr (!SHARDED) {
-            pack_seq_word(cb_out_seq_a, OUT_SEQ_END);
-            pack_seq_word(cb_out_seq_b, OUT_SEQ_END);
+            pack_seq_word(dfb::out_seq_a, OUT_SEQ_END);
+            pack_seq_word(dfb::out_seq_b, OUT_SEQ_END);
         }
 #endif
-        cb_pop_front(cb_chan_scale, W);
-        cb_pop_front(cb_bprime, W);
-        cb_pop_front(cb_pilot_rows, W);
+        DataflowBuffer chan_scale_dfb(dfb::chan_scale);
+        DataflowBuffer bprime_dfb(cb_bprime);
+        DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
+        chan_scale_dfb.pop_front(W);
+        bprime_dfb.pop_front(W);
+        pilot_rows_dfb.pop_front(W);
     }
 }
