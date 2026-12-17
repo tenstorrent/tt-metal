@@ -577,21 +577,51 @@ def test_refiner_text_cost(mesh_device):
     logger.info(f"REFINER TEXT ALL {json.dumps(results)}")
 
 
+def _tensor_bytes(t) -> int:
+    """Bytes per device of a device tensor (its first device's padded shape)."""
+    dev = ttnn.get_device_tensors(t)[0]
+    size = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.int32: 4, ttnn.bfloat8_b: 1.0625}.get(t.dtype, 2)
+    return int(math.prod(dev.padded_shape) * size)
+
+
 def _live_device_tensors() -> dict[int, tuple]:
-    """id -> (shape, dtype, bytes per device) of the live ttnn tensors with device storage (Python-visible ones)."""
+    """id -> (shape, dtype, bytes per device) of the live ttnn tensors on device (Python-visible ones)."""
     import gc
 
-    out = {}
+    out, errors = {}, set()
     for o in gc.get_objects():
         if isinstance(o, ttnn.Tensor):
             try:
-                if o.storage_type() != ttnn.StorageType.DEVICE or not o.is_allocated():
+                if not o.is_allocated() or o.storage_type() != ttnn.StorageType.DEVICE:
                     continue
-                dev = ttnn.get_device_tensors(o)[0]
-                size = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.int32: 4, ttnn.bfloat8_b: 1.0625}.get(o.dtype, 2)
-                out[id(o)] = (tuple(o.shape), str(o.dtype), int(math.prod(dev.padded_shape) * size))
-            except Exception:  # noqa: BLE001  (a tensor without a buffer)
-                continue
+                out[id(o)] = (tuple(o.shape), str(o.dtype), _tensor_bytes(o))
+            except Exception as e:  # noqa: BLE001
+                errors.add(type(e).__name__ + ": " + str(e).splitlines()[0][:120])
+    if errors:
+        logger.info(f"REFINER MEMORY tensor scan errors: {sorted(errors)[:5]}")
+    return out
+
+
+def _ccl_caches(ccl) -> dict:
+    """GiB per device held by a CCLManager's persistent caches."""
+    out = {}
+    for name, value in vars(ccl).items():
+        tensors = []
+
+        def walk(v):
+            if isinstance(v, ttnn.Tensor):
+                tensors.append(v)
+            elif isinstance(v, dict):
+                for x in v.values():
+                    walk(x)
+            elif isinstance(v, (list, tuple)):
+                for x in v:
+                    walk(x)
+
+        walk(value)
+        live = [t for t in tensors if t.is_allocated()]
+        if live:
+            out[name] = round(sum(_tensor_bytes(t) for t in live) / 2**30, 3)
     return out
 
 
@@ -629,11 +659,18 @@ def test_refiner_memory_after_preview(mesh_device):
     logger.info(f"REFINER MEMORY live tensors made in sample: {len(new)}, {total / 2**30:.3f} GiB per device")
     for v in sorted(new.values(), key=lambda v: -v[2])[:20]:
         logger.info(f"REFINER MEMORY   {v}")
+    logger.info(f"REFINER MEMORY ccl caches (GiB per device): preview {_ccl_caches(pipe.layout.ccl_manager)}, "
+                f"vae {_ccl_caches(pipe.vae_ccl)}")  # fmt: skip
     long_prompt = prompt
     while len(pipe._tokenizer()([long_prompt])["input_ids"][0]) < 7000:
         long_prompt += " " + prompt
     (long_text,) = pipe.encode_prompts([long_prompt])  # truncated to 7,000 tokens
-    for name, txt in (("2525 tokens", text), (f"{long_text.shape[0]} tokens", long_text)):
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
+
+    for chunks, name, txt in ((2, "2525 tokens", text), (4, "2525 tokens", text),
+                              (4, f"{long_text.shape[0]} tokens", long_text)):  # fmt: skip
+        tr.ROW_CHUNKS = chunks
+        name = f"{name}, {chunks} row chunks"
         try:
             pipe.refine(latent, txt, null_text, seed=SEED)
             logger.info(f"REFINER MEMORY refine with {name}: ok, {pipe.run_info.get('refiner_rows')} rows")
