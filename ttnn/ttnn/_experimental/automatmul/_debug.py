@@ -73,6 +73,9 @@ ones this package applies (the ops' arguments):
                       2.46; A / B only)
   2D_I1CONC=0         C++: every 2D in1 strip reader's block read priced with all the row-0 readers reading at once, as
                       before W32B, instead of at its read duty's concurrency (DESIGN.md 2.46 W32B; A / B only)
+  2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
+                      it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
+                      it over-prices the read-ahead fill against the device)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -106,7 +109,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV",
-                   "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC"})
+                   "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0"})
 
 
 def _check(names, where):

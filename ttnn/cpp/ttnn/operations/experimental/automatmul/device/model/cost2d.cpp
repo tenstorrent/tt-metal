@@ -841,6 +841,18 @@ bool i1conc_enabled() {
     }
     return on;
 }
+// W32B (DESIGN §2.46): the read-ahead in1 sender's block 0 overtaken by the other readers' early block 1 (RA0). Debug
+// hook 2D_RA0=1 adds it to the read-ahead fill; default off: alone it moves the read-ahead prices away from the device
+// (the stock sender's slowest reader lags each block by the same merge mechanism, unpriced; §2.46 W32B).
+bool ra0_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_RA0", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 // W32 (DESIGN §2.46 BLK-2): debug hook 2D_SHN=1 adds subblocks taller than one row at pcn > 1 (grid_subs). Read once
 // per debug::set generation, per thread.
 bool shn_enabled() {
@@ -967,6 +979,7 @@ struct In1Pre {
     std::array<std::vector<double>, 8> req_fl;  // P7: door_read_cycles' flit floor of each request (f-independent)
     In1Paths paths{};  // PRV-2 / PRV-3: the response links and request paths (set with a die geometry)
     bool has_paths = false;
+    double ra0 = 0.0;  // W32B RA0: the read-ahead block 0's overtaken share, in blocks of its door column (see ra0_frac)
     // FAB (DESIGN.md 2.41 item 4): the transposed program under the fabric bit reads its weight on NoC1 in <= 1 KiB
     // commands (mm2d_in1_sender_writer.cpp AMM_RD1). Per reader (column-0 sender) its requests and the pieces beyond
     // one per request (each a plain command: RD1_WS_PLAIN cycles of issue and a header flit); each door request is its
@@ -1056,8 +1069,71 @@ struct In1Pre {
             if (px_) {  // PRV-2 / PRV-3 (DESIGN §2.45)
                 paths = in1_paths(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm, tr_, *px_);
                 has_paths = true;
+                if (!tr_) {
+                    ra0 = ra0_frac(*px_);
+                }
             }
         }
+    }
+    // W32B RA0 (DESIGN §2.46): the read-ahead sender issues block 1's strips right after block 0's (both slots free at
+    // the start), so every reader's block 1 is queued with the block 0s. The row-0 readers' NoC0 requests run +x along
+    // row 0 (physical y 2) to a door column (banks 0-3 at x 0, 4-7 at x 9: noc::EP_NOC0), then +y to the door. A door
+    // column holds its requests first in first out up to C = its 4 doors' accepted reads (4 DOOR_RD) + REQ_VC_BUF per
+    // hop from row 0 down to the door row (the smallest over its doors: BLK-1b's il_fifo_cap form, §2.46); further up,
+    // each row-0 router's round robin serves its own reader as much as all the readers before it (the merges), so a
+    // reader's block 0 is overtaken by the block 1 of the readers between it and the column (downstream), less what
+    // fits in C. Per reader S and column: (D - C x the downstream requests' mean bytes) / W, D = the downstream readers'
+    // block bytes to that column, W = every reader's block bytes to it; the largest (0 when no reader is overtaken).
+    // The column serves that extra at the rate it served the block 0s: rd1 x this fraction (blk_at).
+    double ra0_frac(const std::vector<int>& px) const {
+        if (int(px.size()) < nbx || nbx < 2) {
+            return 0.0;
+        }
+        const auto& segs = segments_2d(Nt_full, perm);
+        std::vector<std::array<double, 2>> wb(size_t(nbx), {0.0, 0.0}), wr(size_t(nbx), {0.0, 0.0});
+        std::array<double, 2> W{0.0, 0.0};
+        for (int64_t x = 0; x < nbx; ++x) {
+            const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+            for (const auto& [c0, w, bank] : segs) {
+                const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+                if (lo < hi) {
+                    const size_t col = size_t(bank / 4);
+                    wb[size_t(x)][col] += double((hi - lo) * w_tb * ibw);
+                    wr[size_t(x)][col] += double(ibw);
+                    W[col] += double((hi - lo) * w_tb * ibw);
+                }
+            }
+        }
+        double best = 0.0;
+        for (size_t col = 0; col < 2; ++col) {
+            if (W[col] <= 0.0) {
+                continue;
+            }
+            const int X = noc::EP_NOC0[4 * col].first;
+            int hmin = noc::GY;
+            for (size_t b = 4 * col; b < 4 * col + 4; ++b) {
+                hmin = std::min(hmin, ((noc::EP_NOC0[b].second - 2) % noc::GY + noc::GY) % noc::GY);
+            }
+            const double C = double(4 * noc::DOOR_RD + noc::REQ_VC_BUF * hmin);
+            for (int64_t s = 0; s < nbx; ++s) {
+                if (wb[size_t(s)][col] <= 0.0) {
+                    continue;
+                }
+                double D = 0.0, R = 0.0;
+                for (int k = (px[size_t(s)] + 1) % noc::GX; k != X; k = (k + 1) % noc::GX) {
+                    for (int64_t y = 0; y < nbx; ++y) {
+                        if (px[size_t(y)] == k) {
+                            D += wb[size_t(y)][col];
+                            R += wr[size_t(y)][col];
+                        }
+                    }
+                }
+                if (R > 0.0) {
+                    best = std::max(best, (D - C * D / R) / W[col]);
+                }
+            }
+        }
+        return best;
     }
     // resp: add the busiest response link (PRV-2; the estimate's blk_at; the grid bounds take the read without it, a
     // smaller value, so they stay bounds)
@@ -1456,6 +1532,7 @@ struct Blk {
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
     double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
+    double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1669,6 +1746,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     const In1Pre& q = *p.in1;
     b.r1 = R1Conc::of(q, f, req1, b.tr, true);  // W32B I1CONC (untransposed strips; full = In1Pre::eval)
     b.rd1 = b.r1.full;
+    b.ra0 = (b.nslot1 > 2 && !q.generic && !q.il && ra0_enabled()) ? q.ra0 * b.rd1 : 0.0;  // W32B RA0
     const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
@@ -3248,7 +3326,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
             const double s2 = std::max(s1 + b.rd1, t + b.L1 + b.rd1_own);
             t = std::max(t + b.iss1, s2 - b.q1 * b.rd1);
         }
-        t = std::max(t, s1);
+        t = std::max(t, s1 + b.ra0);  // (W32B RA0: the slowest reader's block 0, overtaken by early block 1s)
         double m = 0.0;
         if (b.resp1 && ra) {
             const double T_ = b.iss1 + b.mc1 + loop0;
@@ -3314,7 +3392,7 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double fk = b.fk;
     const double n = double(b.n0), c0 = b.din ? C::C_ISS0_BLK / fk : 0.0, ipg = b.iss0pg / fk;
     const double A0 = c0 + b.L0 + n * std::max(b.tpg_first, ipg) + b.mc0 + b.fl0;
-    const double B0 = b.L1 + b.rd1 + b.mc1 + b.fl1;
+    const double B0 = b.L1 + b.rd1 + b.ra0 + b.mc1 + b.fl1;  // (W32B RA0: as simple_span's B0)
     const double tb = b.t_blk, rl = b.reload, nbt = double(b.nbt);
     const double fill = std::max(A0, B0);
     double c_last = fill + nbt * tb + rl;
