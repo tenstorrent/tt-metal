@@ -189,18 +189,14 @@ def model_metadata(model_id):
 def device_params(request, model_id):
     """Return device_params based on model_id, with optional parametrization override."""
 
-    # If parametrized (indirect=True), use that value as base
-    params = getattr(request, "param", {}).copy()
-
-    # If no parametrization, use model-specific params
-    if not params:
-        params = targets_setup[model_id]["device_params"]
-    # If parametrized, merge with model-specific (parametrized takes precedence)
+    setup = targets_setup[model_id]
+    if "device_params" in setup:
+        model_defaults = setup["device_params"]
     else:
-        model_defaults = targets_setup[model_id]["device_params"]
-        params = {**model_defaults, **params}  # Parametrized overrides model defaults
+        model_defaults = setup["pipeline"].get_device_params(request.node.callspec.params["mesh_device"])
 
-    return params
+    # If parametrized (indirect=True), the parametrized values take precedence
+    return {**model_defaults, **getattr(request, "param", {})}
 
 
 @pytest.fixture

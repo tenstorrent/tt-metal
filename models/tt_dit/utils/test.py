@@ -37,6 +37,7 @@ line_params_8k_req_exact_devices = {**line_params_8k, "require_exact_physical_nu
 ring_params_req_exact_devices = {**ring_params, "require_exact_physical_num_devices": True}
 ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_num_devices": True}
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
+REQ_EXACT = {"require_exact_physical_num_devices": True}
 
 
 def is_global_rank_zero():

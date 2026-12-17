@@ -34,6 +34,11 @@ class _Pipeline(Protocol[_R_co]):
 
 
 class PipelineAPIMixin:
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **variant) -> dict:
+        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape."""
+        return {}
+
     @cached_property
     def residency(self) -> Residency:
         return Residency(self)
