@@ -10,50 +10,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
 from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
 
 from models.demos.common.prefill.checkpoints import resolve_checkpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.engram import EngramLayout, NgramHashState
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from models.demos.deepseek_v3_d_p.tests.v4.engram_fixtures import checkpoint  # noqa: F401 (pytest fixture)
 from models.demos.deepseek_v3_d_p.tt.v4.engram import EngramInputs
-
-
-@pytest.fixture
-def checkpoint(tmp_path):
-    Tokenizer(WordLevel({"a": 0, "B": 1, "pad": 2, "c": 3, " Á ": 4})).save(str(tmp_path / "tokenizer.json"))
-    config = dict(
-        engram_layer_ids=[1, 14],
-        engram_num_embeddings=[23, 49],
-        engram_max_ngram_size=4,
-        engram_vocab_size=5,
-        engram_n_heads=1,
-        engram_head_dim=64,
-        engram_pad_token_id=2,
-        engram_compressed_vocab_size=4,
-    )
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": config}))
-    index = {}
-    for layer, count in zip(config["engram_layer_ids"], config["engram_num_embeddings"]):
-        # Encode the row number as two exactly representable base-eight digits.
-        ids = torch.arange(count)
-        values = torch.stack([ids // 8 + 1, -(ids % 8 + 1)], 1).repeat_interleave(32, 1)
-        scales = torch.tensor([[0.5, 4.0]]).repeat(count, 1)
-        tensors = {
-            f"layers.{layer}.engram.embed.weight": values.float().to(torch.float8_e4m3fn),
-            f"layers.{layer}.engram.embed.scale": scales.to(torch.float8_e8m0fnu),
-        }
-        shard = f"{layer}.safetensors"
-        save_file(tensors, tmp_path / shard)
-        index.update(dict.fromkeys(tensors, shard))
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
-    return tmp_path
 
 
 def test_causal_rows(checkpoint):
     prepare = EngramInputs(checkpoint)
     rows, history = prepare(torch.tensor([1, 3, 4, 1]), valid=4)
-    assert history.tolist() == [3, 0, 1]
+    assert_equal(torch.tensor([3, 0, 1]), history, name="compressed history")
     # Fixed 2-, 3-, 4-gram addresses for compressed [1,3,0,1], left pad 2.
     expected = {
         1: [[1, 6, 14], [0, 5, 15], [0, 8, 18], [4, 7, 14]],
@@ -64,7 +33,7 @@ def test_causal_rows(checkpoint):
         ids = torch.tensor(addresses)
         values = torch.stack([(ids // 8 + 1) * 0.5, -(ids % 8 + 1) * 4], -1)
         want = values.flatten(1).repeat_interleave(32, 1).bfloat16()
-        torch.testing.assert_close(rows[layer], want, rtol=0, atol=0)
+        assert_equal(want, rows[layer], name=f"L{layer} causal rows")
 
 
 def test_interleaved_requests_and_partial_chunks(checkpoint):
@@ -77,12 +46,12 @@ def test_interleaved_requests_and_partial_chunks(checkpoint):
         chunk = torch.cat([tokens[start:stop].long(), torch.tensor([0xFFFFFFFF, 1])])
         rows, history = prepare(chunk.to(torch.uint32), valid=stop - start, history=history)
         for layer in whole:
-            assert torch.equal(rows[layer][:-2], whole[layer][start:stop])
-            assert not rows[layer][-2:].any()
+            assert_equal(whole[layer][start:stop], rows[layer][:-2], name=f"L{layer} rows [{start}, {stop})")
+            assert_equal(torch.zeros_like(rows[layer][-2:]), rows[layer][-2:], name=f"L{layer} padding")
         _, other = prepare(torch.tensor([3]), valid=1)
-        assert other.tolist() == [-1, -1, 3]
+        assert_equal(torch.tensor([-1, -1, 3]), other, name="other request history")
         start = stop
-    assert torch.equal(history, end)
+    assert_equal(end, history, name="chunked history")
 
 
 @pytest.mark.parametrize("valid", [-1, 2, 3])
@@ -118,8 +87,8 @@ def test_unknown_checkpoint_version(expect_error):
         resolve_checkpoint("deepseek-v4.1-flash", "latest")
 
 
-def test_checkpoint_rows():
-    """Compare text-only, request-local history with the upstream full-sequence cache."""
+@pytest.fixture(scope="module")
+def real_input():
     root = resolve_checkpoint("deepseek-v4.1-flash", "1017")
     config = json.loads((root / "config.json").read_text())["text_config"]
     tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
@@ -137,19 +106,48 @@ def test_checkpoint_rows():
     layout = EngramLayout.from_args(args)
     assert layout.layer_ids == (1, 14)
     reference = NgramHashState(args, layout, ReferenceTokenizer())
+    return root, tokens, reference
+
+
+def test_checkpoint_rows(real_input):
+    """Compare text-only, request-local history with the upstream full-sequence cache."""
+    root, tokens, reference = real_input
     hashes = reference(tokens[None], start_pos=0)[0]
     assert hashes.shape == (len(tokens), 2, 24)  # 2-, 3-, 4-grams with eight heads each
     prepare = EngramInputs(root)
-    assert torch.equal(prepare._token_map, reference.token_map)
+    assert_equal(reference.token_map, prepare._token_map, name="compressed token map")
     sequence = torch.cat((torch.full((3,), -1), reference.token_map[tokens]))
-    assert torch.equal(prepare._hashes(sequence), hashes)
+    assert_equal(hashes, prepare._hashes(sequence), name="N-gram hashes")
 
     whole, end = prepare(tokens, valid=len(tokens))
     split = 3
     first, history = prepare(tokens[:split], valid=split)
+    assert_equal(reference.token_map[tokens[:split]], history, name="prefix history")
     rest, resumed_end = prepare(tokens[split:], valid=len(tokens) - split, history=history)
-    assert torch.equal(resumed_end, end)
-    for i, layer in enumerate(layout.layer_ids):
+    expected_end = reference.token_map[tokens[-3:]]
+    assert_equal(expected_end, end, name="full history")
+    assert_equal(expected_end, resumed_end, name="resumed history")
+    for i, layer in enumerate(reference.layout.layer_ids):
         expected = _reference_rows(root, layer, hashes[:, i])
-        torch.testing.assert_close(whole[layer], expected, rtol=0, atol=0)
-        torch.testing.assert_close(torch.cat((first[layer], rest[layer])), expected, rtol=0, atol=0)
+        assert_equal(expected, whole[layer], name=f"L{layer} full rows")
+        assert_equal(expected, torch.cat((first[layer], rest[layer])), name=f"L{layer} resumed rows")
+
+
+def test_engram_inputs_is_deterministic(real_input):
+    root, tokens, reference = real_input
+    prepare = EngramInputs(root)
+    for start in (0, 3):
+        chunk = tokens[start:]
+        saved = reference.token_map[tokens[:start]] if start else None
+        for run in range(10):
+            history = saved.clone() if start else None
+            rows, end = prepare(chunk, valid=len(chunk), history=history)
+            if start:
+                assert_equal(saved, history, name="input history", bitwise=True)
+            if run == 0:
+                baseline = {layer: rows[layer].clone() for layer in reference.layout.layer_ids}
+                baseline_end = end.clone()
+                continue
+            for layer, expected in baseline.items():
+                assert_equal(expected, rows[layer], name=f"L{layer} rows start={start} run={run}", bitwise=True)
+            assert_equal(baseline_end, end, name=f"output history start={start} run={run}", bitwise=True)
