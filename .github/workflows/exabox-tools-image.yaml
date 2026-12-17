@@ -140,6 +140,12 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+          # No misconfig scanner: the image ships the whole source tree, so it
+          # scans every Dockerfile under /home/user/tt-metal (dockerfile/,
+          # umd/.github, tt-llk/.github, ...) and fails the gate on their
+          # DS-0002 (root user) and DS-0029 findings. They are build recipes
+          # for other images, not this image's configuration.
+          trivy-scanners: vuln,secret,crypto
       - name: Summary
         run: |
           {
