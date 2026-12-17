@@ -17,9 +17,11 @@ from helpers.llk_params import PackerReluType, StochasticRounding
 from ..l1_support import Geometry, L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
+    INT_FORMAT_RANGE,
     L1_BLOCK_MAGNITUDE_BITS,
     pack_early_round,
     round_to_block_lattice,
+    saturate_to_integer,
     to_dest_storage,
     truncate_mantissa,
     truncate_to_l1_lattice,
@@ -230,4 +232,8 @@ class Pack:
                 )
             else:
                 values = truncated
+        if l1_format in INT_FORMAT_RANGE:
+            # The packer saturates a narrowing integer, where the L1 codec's
+            # cast would wrap: an Int32 Dest of 1000 lands as 255 in UInt8.
+            values = saturate_to_integer(values, values.dtype, l1_format)
         return self.l1.write(values, l1_format, geometry)
