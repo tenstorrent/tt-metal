@@ -21,6 +21,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
 
 namespace {
 constexpr uint32_t CB_IN = get_compile_time_arg_val(0);
@@ -43,8 +44,7 @@ FORCE_INLINE void copy_c(uint32_t cb, uint32_t i, uint32_t d) {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_IN, CB_H);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
+    const uint32_t count = core_work().count;
     CircularBuffer cbin(CB_IN), cbc(CB_C), cbrs(CB_RS), cbh(CB_H), cbhp(CB_HP);
     cbc.wait_front(NC);
 #if COEF_SEL

@@ -4,7 +4,7 @@
 
 // layer_kernels.qkv_heads_norm_rope writer (writer_qk_norm_rope.cpp with per-segment outputs): unit u (u < UT q,
 // else k; ur = head * RT + r) -> q_s [1, H, R_s, 128] / k_s [1, Hk, R_s, 128] of segment s (rows [0, R0T) and [R0T, RT) in row tiles),
-// page (head * R_sT + r - r_s) * 4 + c.
+// page (head * R_sT + r - r_s) * 4 + c. RT: length word 1, R0T: word 2.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -18,20 +18,20 @@ void kernel_main() {
     const uint32_t q1_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t k1_addr = get_common_arg_val<uint32_t>(3);
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t UT = get_compile_time_arg_val(1);
-    constexpr uint32_t RTM = get_compile_time_arg_val(2);
-    constexpr uint32_t R0T = get_compile_time_arg_val(3);
-    constexpr auto q0_args = TensorAccessorArgs<4>();
+    constexpr uint32_t HH = get_compile_time_arg_val(1);  // q heads
+    const uint32_t RTM = row_tiles();
+    const uint32_t R0T = length_word(2);
+    const uint32_t UT = HH * RTM;
+    constexpr auto q0_args = TensorAccessorArgs<2>();
     constexpr auto k0_args = TensorAccessorArgs<q0_args.next_compile_time_args_offset()>();
     constexpr auto q1_args = TensorAccessorArgs<k0_args.next_compile_time_args_offset()>();
     constexpr auto k1_args = TensorAccessorArgs<q1_args.next_compile_time_args_offset()>();
     constexpr uint32_t DT = 4;
-    constexpr uint32_t HH = UT / RTM;
 #ifndef QK_HK
 #define QK_HK HH
 #endif
     constexpr uint32_t HK = QK_HK;  // k heads (GQA: fewer than the HH q heads)
-    constexpr uint32_t R1T = RTM - R0T;
+    const uint32_t R1T = RTM - R0T;
 
     const auto [start, count] = core_work();
 

@@ -6,6 +6,7 @@
 //     out[r] = [ a head 0 | ... | a head H-1 | b | c * mask_0 | ... | c * mask_{M-1} ]   (Ct = H*Dt + Cb + M*Cc tiles)
 // a [1, H, R, Dt*32] (the MoE heads as the reduce-scatter leaves them: page (h * Rt + r) * Dt + c), b [1, 1, R, Cb*32],
 // c [1, 1, R, Cc*32]; c's block k keeps the rows of modality k (fp32 0/1 masks, mask row-tile r % RTM), zeros elsewhere,
+// Rt (row tiles of a, b, c: length word 1) and RTM (the masks': word 2) are length words,
 // as reader_mask_kcat. Data movement only. Work unit: one row-tile (the Ct tiles of out's page r * Ct ... in one CB
 // push; writer_mhc_mix with n_out = Ct).
 //
@@ -42,9 +43,9 @@ void kernel_main() {
     constexpr uint32_t Dt = get_compile_time_arg_val(4);
     constexpr uint32_t Cb = get_compile_time_arg_val(5);
     constexpr uint32_t Cc = get_compile_time_arg_val(6);
-    constexpr uint32_t Rt = get_compile_time_arg_val(7);
-    constexpr uint32_t RTM = get_compile_time_arg_val(8);
-    constexpr auto a_args = TensorAccessorArgs<9>();
+    const uint32_t Rt = row_tiles();
+    const uint32_t RTM = length_word(2);
+    constexpr auto a_args = TensorAccessorArgs<7>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto c_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto m0_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();

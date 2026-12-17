@@ -24,7 +24,7 @@ import zlib
 
 import ttnn
 
-from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
+from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits, set_args, words_define
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 NA_X, NA_RB, NA_W, NA_RAW, NA_FLAG, NA_RS, NA_OUT = 0, 1, 2, 3, 4, 5, 16
@@ -53,11 +53,11 @@ def _rows(t: ttnn.Tensor) -> int:
     return rows
 
 
-def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None):
-    """Runs a cached program: the tensors' addresses as the reader's (and the writer's) common runtime args."""
-    kernels[0].common_runtime_args = [t.buffer_address() for t in reader_addrs]
-    if writer_addrs is not None:
-        kernels[1].common_runtime_args = [t.buffer_address() for t in writer_addrs]
+def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None, words=()):
+    """Runs a cached program: the tensors' addresses as the reader's (and the writer's) common runtime args, then the
+    length words (work_split.hpp) in every kernel's."""
+    addrs = [reader_addrs] + ([writer_addrs] if writer_addrs is not None else [])
+    set_args(kernels, addrs + [None] * (len(kernels) - len(addrs)), words)
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
@@ -96,10 +96,8 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     key = (
         "norm_apply",
         id(device),
-        rows // TILE,
         C // TILE,
         M,
-        rtm,
         has_masks,
         dtype == ttnn.bfloat16,
         xf32,
@@ -110,9 +108,8 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         ct = C // TILE
-        total = (rows // TILE) * ct
-        _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid)
         out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
         cbs = [
             _cb(cores, NA_X, 2, x.dtype, F32_TILE if xf32 else BF16_TILE),
@@ -123,7 +120,7 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
             _cb(cores, NA_OUT, 2, dtype, out_page),
             _cb(cores, NA_RS, 1, ttnn.float32, F32_TILE),
         ]
-        reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks)]
+        reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, int(has_masks)]
         for t in [x, rs, wb, *mlist]:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
@@ -138,18 +135,20 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=nd),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(),
+                                  defines=nd + [words_define(6)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
-                                  defines=nd),
+                                  defines=nd + [words_define(0)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686304 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [x, rs, wb, *mlist], [out])
+    return _launch(io, kernels, cbs, phash, [x, rs, wb, *mlist], [out], [rows // TILE * (C // TILE), rtm])
 
 
 RP_IN, RP_OUT = 0, 16
@@ -173,16 +172,15 @@ def rope_apply(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, half: int) ->
     device = x.device()
     out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, x.memory_config())
     io = [x, cos, sin, out]
-    key = ("rope", id(device), rows // TILE, D // TILE, rtm, half) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("rope", id(device), D // TILE, half) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         ct = D // TILE
-        total = (rows // TILE) * ct
-        _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid)
         cbs = [_cb(cores, RP_IN, 8, ttnn.float32, F32_TILE), _cb(cores, RP_OUT, 2, ttnn.bfloat16, BF16_TILE)]
-        reader_ct = [RP_IN, ct, rtm]
+        reader_ct = [RP_IN, ct]
         for t in (x, rot, cos, sin):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [RP_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
@@ -194,29 +192,30 @@ def rope_apply(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, half: int) ->
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rope.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=rd),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(),
+                                  defines=rd + [words_define(4)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_rope.cpp"), core_ranges=cores,
                                   compile_time_args=[RP_IN, RP_OUT], runtime_args=ttnn.RuntimeArgs(),
-                                  config=compute_cfg, defines=wd),
+                                  config=compute_cfg, defines=wd + [words_define(0)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686306 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [x, rot, cos, sin], [out])
+    return _launch(io, kernels, cbs, phash, [x, rot, cos, sin], [out], [rows // TILE * (D // TILE), rtm])
 
 
-def _remap(rows, rt_src: int) -> tuple[int, list[tuple[str, str]], tuple]:
+def _remap(rows, rt_src: int) -> tuple[int, list[tuple[str, str]], tuple, list[int]]:
     """rows = (n0, d0, d1, n_out) (row-tile ranges [d0, d0 + n0) and [d1, d1 + n_out - n0) of the source, as
-    patch_rows) or None -> (output row-tiles, kernel defines, key part)."""
+    patch_rows) or None -> (output row-tiles, kernel defines, key part, length words n0, d0, d1)."""
     if rows is None:
-        return rt_src, [], ()
+        return rt_src, [], (), [0, 0, 0]
     n0, d0, d1, n_out = (int(v) for v in rows)
     assert 0 < n0 <= n_out and d0 + n0 <= rt_src and (n0 == n_out or d1 + n_out - n0 <= rt_src), (rows, rt_src)
-    defs = [("ROW_REMAP", "1"), ("ROW_REMAP_N0", f"{n0}u"), ("ROW_REMAP_D0", f"{d0}u"), ("ROW_REMAP_D1", f"{d1}u")]
-    return n_out, defs, (("remap", n0, d0, d1, n_out),)
+    return n_out, [("ROW_REMAP", "1")], (("remap",),), [n0, d0, d1]
 
 
 def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
@@ -242,16 +241,16 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rt * TILE, ct * TILE]), ttnn.bfloat16,
                                          ttnn.TILE_LAYOUT, device, c.memory_config())  # fmt: skip
     io = [a, b, c, *masks, out]
-    key = ("moe_kcat", id(device), H, dt, cb, cc, rt, M, rtm) + tuple(
+    key = ("moe_kcat", id(device), H, dt, cb, cc, M) + tuple(
         t.memory_config().buffer_type for t in [a, b, c, masks[0], out]
     )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(rt, grid)  # one row-tile per work unit
-        wd = _work_defines(rt, grid)
+        _, cores = _plan(None, grid)  # one row-tile per work unit
+        wd = _work_defines(None, grid)
         cbs = [_cb(cores, KC_OUT, 2 * ct, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
-        reader_ct = [KC_OUT, KC_RAW, M, H, dt, cb, cc, rt, rtm]
+        reader_ct = [KC_OUT, KC_RAW, M, H, dt, cb, cc]
         for t in [a, b, c, *mlist]:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [KC_OUT, ct, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
@@ -259,15 +258,16 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_moe_kcat.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(),
-                                  defines=wd),
+                                  defines=wd + [words_define(6)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686307 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [a, b, c, *mlist], [out])
+    return _launch(io, kernels, cbs, phash, [a, b, c, *mlist], [out], [rt, rt, rtm])
 
 
 def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tensor:
@@ -289,13 +289,13 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tenso
     device = x.device()
     if remap is not None:
         assert list(x.padded_shape)[:2] == [1, 1], x.padded_shape
-    rt_out, rdefs, rkey = _remap(remap, rows // TILE)
+    rt_out, rdefs, rkey, rwords = _remap(remap, rows // TILE)
     shape = list(x.shape)[:-1] + [M * C] if remap is None else [1, 1, rt_out * TILE, M * C]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
     io = [x, *masks, out]
     key = (
-        ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm)
+        ("mask_kcat", id(device), C // TILE, M)
         + tuple(t.memory_config().buffer_type for t in [x, masks[0], out])
         + rkey
     )
@@ -303,27 +303,28 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tenso
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         ct = C // TILE
-        total = rt_out * ct
-        _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid)
         rd = wd + [("MIX_ROW_RUNS", "1")] + rdefs
         cbs = [_cb(cores, KC_OUT, 2 * M, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
-        reader_ct = [KC_OUT, KC_RAW, M, ct, rtm]
+        reader_ct = [KC_OUT, KC_RAW, M, ct]
         for t in [x, *mlist]:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [KC_OUT, M, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mask_kcat.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=rd),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(),
+                                  defines=rd + [words_define(4)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686305 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [x, *mlist], [out])
+    return _launch(io, kernels, cbs, phash, [x, *mlist], [out], [rt_out * (C // TILE), rtm, *rwords])
 
 
 def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) -> ttnn.Tensor:
@@ -350,28 +351,28 @@ def _patch(dst: ttnn.Tensor, src: ttnn.Tensor, ranges: tuple[int, int, int], def
     page = {ttnn.bfloat16: BF16_TILE, ttnn.float32: F32_TILE}[dst.dtype]
     device = dst.device()
     batch = 8
-    key = ("patch_rows", id(device), ct, rts, *ranges, str(dst.dtype), tuple(defines)) + tuple(
+    key = ("patch_rows", id(device), ct, str(dst.dtype), tuple(defines)) + tuple(
         t.memory_config().buffer_type for t in [src, dst]
     )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        total = rts * ct
-        _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid) + defines
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid) + defines
         cbs = [_cb(cores, KC_RAW, batch, dst.dtype, page)]
-        ct_args = [KC_RAW, ct, *ranges, batch]
+        ct_args = [KC_RAW, ct, batch]
         for t in (src, dst):
             ct_args += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "patch_rows.cpp"), core_ranges=cores,
                                   compile_time_args=ct_args, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + [words_define(2)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686346 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch([src, dst], kernels, cbs, phash, [src, dst])
+    return _launch([src, dst], kernels, cbs, phash, [src, dst], None, [rts * ct, rts, *ranges])
 
 
 SQ_X, SQ_OUT = 0, 16
@@ -395,12 +396,12 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
     io = [x, out]
-    key = ("sumsq", id(device), rt, wt, f32) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("sumsq", id(device), wt, f32) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(rt, grid)
-        wd = _work_defines(rt, grid)
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid)
         cbs = [_cb(cores, SQ_X, 2 * block, x.dtype, F32_TILE if f32 else BF16_TILE),
                _cb(cores, SQ_OUT, 2, ttnn.float32, F32_TILE)]  # fmt: skip
         reader_ct = [SQ_X, wt, block] + ttnn.TensorAccessorArgs(x).get_compile_time_args()
@@ -413,15 +414,17 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_sumsq.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_sumsq.cpp"), core_ranges=cores,
                                   compile_time_args=[SQ_X, SQ_OUT, wt, block], runtime_args=ttnn.RuntimeArgs(),
-                                  config=compute_cfg, defines=wd),
+                                  config=compute_cfg, defines=wd + [words_define(0)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686303 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [x], [out])
+    return _launch(io, kernels, cbs, phash, [x], [out], [rt, rt])

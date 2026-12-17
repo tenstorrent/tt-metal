@@ -30,7 +30,7 @@ constexpr uint32_t CB_PHI = get_compile_time_arg_val(1);
 constexpr uint32_t CB_OUT = get_compile_time_arg_val(2);
 constexpr uint32_t KC = get_compile_time_arg_val(3);
 constexpr uint32_t WT = get_compile_time_arg_val(4);
-constexpr uint32_t RT = get_compile_time_arg_val(5);
+// RT: the row tiles, length word 1 (compile-time arg 5 unused)
 constexpr uint32_t J = get_compile_time_arg_val(6);
 constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
@@ -38,6 +38,7 @@ constexpr uint32_t D_ACC = 0, D_X = 1;
 }  // namespace
 
 void kernel_main() {
+    const uint32_t RT = row_tiles();
     compute_kernel_hw_startup(CB_S, CB_S, CB_OUT);
     const uint32_t core_i = core_index();
     const uint32_t j = core_i - (core_i / J) * J;

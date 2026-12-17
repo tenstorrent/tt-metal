@@ -4,11 +4,11 @@
 
 // layer_kernels.qkv_heads_norm_rope: reader_qk_norm_rope.cpp reading q / k straight from the qkv matmul's output
 // [1, 1, R, (H + 2 Hk) * 128] (q heads, k heads, v heads; what nlp_create_qkv_heads splits; QK_HK = Hk k / v heads,
-// H by default) instead of the head split [1, H, R, 128] tensors. Unit u: u < UT q, else k; ur = head * RT + r
-// (RT = R / 32 = RTM): qkv page r * 4 (H + 2 Hk) + (is_k ? 4 H : 0) + 4 head + c. The same tiles in the same order to
+// H by default) instead of the head split [1, H, R, 128] tensors. Unit u: u < UT = H * RT q, else k; ur = head * RT + r
+// (RT = R / 32 = RTM, length word 1; R0T length word 2): qkv page r * 4 (H + 2 Hk) + (is_k ? 4 H : 0) + 4 head + c. The same tiles in the same order to
 // the compute kernel (bit-identical). v: this reader also copies the v head tiles (DRAM -> L1 -> DRAM, no compute)
 // into the per-segment v outputs [1, Hk, R_s, 128] (segment s = CFG sequence s: rows [0, R0T) and [R0T, RT) in row
-// tiles), its share of the Hk * RT v units dealt like the q / k units (V_TOTAL over the same MHC_NCORES cores),
+// tiles), its share of the Hk * RT v units dealt like the q / k units (over the same MHC_NCORES cores),
 // interleaved with them.
 
 #include "api/dataflow/dataflow_api.h"
@@ -31,12 +31,13 @@ void kernel_main() {
     constexpr uint32_t cb_nr = get_compile_time_arg_val(3);
     constexpr uint32_t cb_rot = get_compile_time_arg_val(4);
     constexpr uint32_t cb_z = get_compile_time_arg_val(5);
-    constexpr uint32_t UT = get_compile_time_arg_val(6);
-    constexpr uint32_t RTM = get_compile_time_arg_val(7);  // row tiles (RT)
-    constexpr uint32_t HALF_F = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_v = get_compile_time_arg_val(9);
-    constexpr uint32_t R0T = get_compile_time_arg_val(10);  // row tiles of segment 0 (RTM: one segment)
-    constexpr auto qkv_args = TensorAccessorArgs<11>();
+    constexpr uint32_t HH = get_compile_time_arg_val(6);  // local q heads
+    constexpr uint32_t HALF_F = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(8);
+    const uint32_t RTM = row_tiles();     // row tiles (RT)
+    const uint32_t R0T = length_word(2);  // row tiles of segment 0 (RTM: one segment)
+    const uint32_t UT = HH * RTM;
+    constexpr auto qkv_args = TensorAccessorArgs<9>();
     constexpr auto wq_args = TensorAccessorArgs<qkv_args.next_compile_time_args_offset()>();
     constexpr auto wk_args = TensorAccessorArgs<wq_args.next_compile_time_args_offset()>();
     constexpr auto cos_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
@@ -44,19 +45,17 @@ void kernel_main() {
     constexpr auto v0_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr auto v1_args = TensorAccessorArgs<v0_args.next_compile_time_args_offset()>();
     constexpr uint32_t DT = 4, FP = 4096, BP = 2048, FACE = 1024;
-    constexpr uint32_t HH = UT / RTM;  // local q heads
 #ifndef QK_HK
 #define QK_HK HH
 #endif
     constexpr uint32_t HK = QK_HK;                     // local k / v heads
     constexpr uint32_t ROW_PAGES = (HH + 2 * HK) * DT;  // qkv pages per row tile
-    constexpr uint32_t R1T = RTM - R0T;
+    const uint32_t R1T = RTM - R0T;
 
     const uint32_t core_i = core_index();
     const auto [start, count] = core_work();
-    constexpr uint32_t VBASE = V_TOTAL / MHC_NCORES, VREM = V_TOTAL % MHC_NCORES;
-    const uint32_t vcount = VBASE + (core_i < VREM ? 1 : 0);
-    const uint32_t vstart = core_i * VBASE + (core_i < VREM ? core_i : VREM);
+    const WorkRange vwork = core_work_of(HK * RTM, core_i);  // not a structured binding: copy_v captures it (C++17)
+    const uint32_t vstart = vwork.start, vcount = vwork.count;
 
     const auto s_qkv = TensorAccessor(qkv_args, qkv_addr);
     const auto s_wq = TensorAccessor(wq_args, wq_addr);

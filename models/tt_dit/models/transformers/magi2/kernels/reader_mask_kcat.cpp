@@ -25,14 +25,19 @@ FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
 constexpr uint32_t FP = 4096, BP = 2048;
 // scratch: masks (fp32) at 0 .. 2, then x (bf16) and a zero bf16 tile
 constexpr uint32_t OFF_X = 3 * FP, OFF_ZERO = 3 * FP + BP, RAW_TILES = 5;  // in fp32 pages (rounded up)
-// ROW_REMAP: output row-tile r comes from source row-tile D0 + r (r < N0) or D1 + r - N0 (x and masks), i.e.
-// the K-concat of two row-tile ranges of x without slicing them out first
-#ifdef ROW_REMAP
-FORCE_INLINE uint32_t src_row(uint32_t r) { return r < ROW_REMAP_N0 ? ROW_REMAP_D0 + r : ROW_REMAP_D1 + (r - ROW_REMAP_N0); }
-#else
-FORCE_INLINE uint32_t src_row(uint32_t r) { return r; }
-#endif
 }  // namespace
+
+// ROW_REMAP: output row-tile r comes from source row-tile D0 + r (r < N0) or D1 + r - N0 (x and masks), i.e.
+// the K-concat of two row-tile ranges of x without slicing them out first; N0, D0, D1: length words 2, 3, 4.
+// RTM (the masks' row tiles): length word 1.
+struct RowMap {
+    uint32_t n0, d0, d1;
+#ifdef ROW_REMAP
+    uint32_t operator()(uint32_t r) const { return r < n0 ? d0 + r : d1 + (r - n0); }
+#else
+    uint32_t operator()(uint32_t r) const { return r; }
+#endif
+};
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -45,8 +50,9 @@ void kernel_main() {
     constexpr uint32_t cb_raw = get_compile_time_arg_val(1);
     constexpr uint32_t M = get_compile_time_arg_val(2);
     constexpr uint32_t Ct = get_compile_time_arg_val(3);
-    constexpr uint32_t RTM = get_compile_time_arg_val(4);
-    constexpr auto x_args = TensorAccessorArgs<5>();
+    const uint32_t RTM = row_tiles();
+    const RowMap src_row{length_word(2), length_word(3), length_word(4)};
+    constexpr auto x_args = TensorAccessorArgs<4>();
     constexpr auto m0_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto m1_args = TensorAccessorArgs<m0_args.next_compile_time_args_offset()>();
     constexpr auto m2_args = TensorAccessorArgs<m1_args.next_compile_time_args_offset()>();

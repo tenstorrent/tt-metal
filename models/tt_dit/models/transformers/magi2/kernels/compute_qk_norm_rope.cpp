@@ -39,7 +39,7 @@ constexpr uint32_t CB_N = get_compile_time_arg_val(4);
 constexpr uint32_t CB_NR = get_compile_time_arg_val(5);
 constexpr uint32_t CB_ROT = get_compile_time_arg_val(6);
 constexpr uint32_t CB_OUT = get_compile_time_arg_val(7);
-constexpr uint32_t UT = get_compile_time_arg_val(8);
+constexpr uint32_t HQ = get_compile_time_arg_val(8);  // q heads per row tile of units
 constexpr uint32_t INV_BITS = get_compile_time_arg_val(9);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(10);
 constexpr uint32_t DT = 4;
@@ -63,11 +63,10 @@ void kernel_main() {
     for (uint32_t ui = start; ui < start + count; ++ui) {
         // unit index = r * (Hq + Hk) + (is_k * Hq + head) (reader_qk_norm_rope.cpp); only is_k matters here
 #ifndef QK_HK
-#define QK_HK (UT / QK_RTM)
+#define QK_HK HQ
 #endif
-        const uint32_t rem = ui % (UT / QK_RTM + QK_HK);  // GQA: QK_HK k heads
-        const uint32_t u = rem >= UT / QK_RTM ? UT : 0;
-        const uint32_t w_off = u >= UT ? DT : 0;
+        const uint32_t rem = ui % (HQ + QK_HK);  // GQA: QK_HK k heads
+        const uint32_t w_off = rem >= HQ ? DT : 0;
         // ---- row sum of squares (compute_sumsq.cpp, WT = 4, BLOCK = 4)
         cbx.wait_front(DT);
         tile_regs_acquire();

@@ -14,7 +14,9 @@ void kernel_main() {
     const uint32_t oq_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t ok_addr = get_common_arg_val<uint32_t>(1);
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t UT = get_compile_time_arg_val(1);
+    constexpr uint32_t HH = get_compile_time_arg_val(1);  // q heads
+    const uint32_t RTM = row_tiles();
+    const uint32_t UT = HH * RTM;
     constexpr auto oq_args = TensorAccessorArgs<2>();
     constexpr auto ok_args = TensorAccessorArgs<oq_args.next_compile_time_args_offset()>();
     constexpr uint32_t DT = 4;
@@ -28,13 +30,12 @@ void kernel_main() {
     CircularBuffer cbo(cb_out);
     for (uint32_t ui = start; ui < start + count; ++ui) {
         // unit index = r * (HH + QK_HK) + (is_k * HH + head), as reader_qk_norm_rope.cpp
-        constexpr uint32_t HH = UT / QK_RTM;
 #ifndef QK_HK
-#define QK_HK (UT / QK_RTM)
+#define QK_HK HH
 #endif
         constexpr uint32_t PER = HH + QK_HK;  // GQA: QK_HK k heads
         const uint32_t rr = ui / PER, rem = ui - rr * PER;
-        const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * QK_RTM + rr;
+        const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + rr;
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
         for (uint32_t c = 0; c < DT; ++c) {

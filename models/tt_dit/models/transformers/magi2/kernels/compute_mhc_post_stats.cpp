@@ -37,7 +37,7 @@ constexpr uint32_t CB_PART = get_compile_time_arg_val(6);
 constexpr uint32_t N = get_compile_time_arg_val(7);
 constexpr uint32_t CC = get_compile_time_arg_val(8);
 constexpr uint32_t WT = get_compile_time_arg_val(9);
-constexpr uint32_t RT = get_compile_time_arg_val(10);
+// RT: the row tiles, length word 1 (compile-time arg 10 unused)
 constexpr uint32_t J = get_compile_time_arg_val(11);
 constexpr uint32_t CB_BCAST = get_compile_time_arg_val(12);
 constexpr uint32_t N_COMB = N * N;
@@ -81,6 +81,7 @@ FORCE_INLINE void output_o(uint32_t o) {
 }  // namespace
 
 void kernel_main() {
+    const uint32_t RT = row_tiles();
     compute_kernel_hw_startup(CB_X, CB_COL, CB_OUT);
     const uint32_t core_i = core_index();
     const uint32_t j = core_i - (core_i / J) * J;

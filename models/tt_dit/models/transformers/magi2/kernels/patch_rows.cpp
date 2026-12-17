@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // eltwise_kernel.patch_rows: copies the tiles of src [.., Rs, C] (row-tiles 0 .. N0-1 to dst row-tiles D0 ..,
-// row-tiles N0 .. to D1 ..) into an existing dst [.., Rd, C] in place (same dtype, tiled, interleaved). Per position
+// row-tiles N0 .. to D1 ..; N0, D0, D1: length words 2, 3, 4) into an existing dst [.., Rd, C] in place (same dtype,
+// tiled, interleaved). Per position
 // p = rt * Ct + c of src (dealt over the cores as _plan). Data movement only, one RISC.
 // ROW_BLOCK_TILES (eltwise_kernel.patch_row_blocks): src row-tile rt to dst row-tile
 // ROW_BLOCK_STARTS[rt / ROW_BLOCK_TILES] + rt % ROW_BLOCK_TILES instead (N0, D0, D1 unused).
@@ -21,11 +22,11 @@ void kernel_main() {
 
     constexpr uint32_t cb = get_compile_time_arg_val(0);
     constexpr uint32_t Ct = get_compile_time_arg_val(1);
-    constexpr uint32_t N0 = get_compile_time_arg_val(2);
-    constexpr uint32_t D0 = get_compile_time_arg_val(3);
-    constexpr uint32_t D1 = get_compile_time_arg_val(4);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(5);
-    constexpr auto s_args = TensorAccessorArgs<6>();
+    const uint32_t N0 = length_word(2);
+    const uint32_t D0 = length_word(3);
+    const uint32_t D1 = length_word(4);
+    constexpr uint32_t BATCH = get_compile_time_arg_val(2);
+    constexpr auto s_args = TensorAccessorArgs<3>();
     constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     const auto s_src = TensorAccessor(s_args, src_addr);
     const auto s_dst = TensorAccessor(d_args, dst_addr);

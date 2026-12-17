@@ -32,33 +32,35 @@ CB_X, CB_Y, CB_RAW, CB_COL, CB_BCAST, CB_OUT = 0, 1, 2, 3, 4, 16
 _PLANS: dict[tuple, tuple] = {}
 
 
-def _plan(total: int, grid) -> tuple[list[tuple[ttnn.CoreCoord, int, int]], ttnn.CoreRangeSet]:
-    """(core, start, count) per core, column-major over the grid, the first total % ncores cores one more; and the
-    cores as at most two rectangles."""
-    key = (total, grid.x, grid.y)
+def _plan(total: int, grid) -> tuple[None, ttnn.CoreRangeSet]:
+    """(None, the cores of a deal): the whole grid, whatever the units (`total`, kept for the callers): the units reach
+    the kernels as a length word (work_split.hpp), so one program serves every length; a core past the units at a
+    short length gets none."""
+    key = (grid.x, grid.y)
     if key not in _PLANS:
-        ncores = min(total, grid.x * grid.y)
-        base, rem = divmod(total, ncores)
-        work, start = [], 0
-        for i in range(ncores):
-            count = base + (1 if i < rem else 0)
-            work.append((ttnn.CoreCoord(i // grid.y, i % grid.y), start, count))
-            start += count
-        full_cols, part = divmod(ncores, grid.y)
-        ranges = []
-        if full_cols:
-            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_cols - 1, grid.y - 1)))
-        if part:
-            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(full_cols, 0), ttnn.CoreCoord(full_cols, part - 1)))
-        _PLANS[key] = (work, ttnn.CoreRangeSet(ranges))
-    return _PLANS[key]
+        _PLANS[key] = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    return None, _PLANS[key]
 
 
 def _work_defines(total: int, grid) -> list[tuple[str, str]]:
-    """The kernels compute their own share of `_plan`'s deal from their logical core coordinates (no per-core runtime
-    args: on the 4x8 mesh a generic_op's host time grows with cores x kernels x devices of runtime args)."""
-    ncores = min(total, grid.x * grid.y)
-    return [("MHC_TOTAL", str(total)), ("MHC_NCORES", str(ncores)), ("MHC_GRID_Y", str(grid.y))]
+    """The kernels compute their own share of `_plan`'s deal from their logical core coordinates and the units (length
+    word 0; no per-core runtime args: on the 4x8 mesh a generic_op's host time grows with cores x kernels x devices of
+    runtime args). The deal is over the whole grid; for at least as many units as cores it is the deal over
+    min(units, cores) cores (a core past the units gets none)."""
+    return [("MHC_NCORES", str(grid.x * grid.y)), ("MHC_GRID_Y", str(grid.y))]
+
+
+def words_define(n_addr: int) -> tuple[str, str]:
+    """A kernel's MHC_WORDS define: its length words follow its `n_addr` buffer-address common args."""
+    return ("MHC_WORDS", str(n_addr))
+
+
+def set_args(kernels, addrs: list, words) -> None:
+    """Each kernel's common runtime args for one launch: its buffer addresses (`addrs[i]`: tensors, or None for a
+    kernel without addresses, e.g. compute) followed by the length words."""
+    words = [int(w) for w in words]
+    for k, a in zip(kernels, addrs):
+        k.common_runtime_args = [t.buffer_address() for t in (a or ())] + words
 
 
 def _check(name: str, t: ttnn.Tensor) -> None:
@@ -99,14 +101,13 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
     )
     io = [x, y_t, comb, post_t, out] if has_y else [x, comb, out]
     offs = (comb_off, post_off)
-    key = (id(device), T, C, n, n_out, has_y, mode) + tuple(t.memory_config().buffer_type for t in io)
+    key = (id(device), C, n, n_out, has_y, mode) + tuple(t.memory_config().buffer_type for t in io)
     if offs != (0, 0):
         key += offs
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs)
-    # per launch only the buffer addresses change (common runtime args); a cache hit rewrites them in place
-    kernels[0].common_runtime_args = [x.buffer_address(), y_t.buffer_address(), comb.buffer_address(),
-                                      post_t.buffer_address()]  # fmt: skip
-    kernels[1].common_runtime_args = [out.buffer_address()]
+    # per launch only the buffer addresses and the length words change (common runtime args); a cache hit rewrites
+    # them in place
+    set_args(kernels, [[x, y_t, comb, post_t], [out], None], [(T // TILE) * C // TILE, T // TILE])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
@@ -134,25 +135,22 @@ def _cores_range(off: int, count: int, grid) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet(ranges)
 
 
-def _split_defines(units: int, ncores: int, off: int, grid) -> tuple[ttnn.CoreRangeSet, list[tuple[str, str]]]:
-    """(cores, work defines) of a deal of `units` over at most `ncores` cores starting at core `off` (two programs'
-    kernels side by side in one op)."""
-    nc = min(units, ncores)
-    return _cores_range(off, nc, grid), [("MHC_TOTAL", str(units)), ("MHC_NCORES", str(nc)),
-                                          ("MHC_GRID_Y", str(grid.y)), ("MHC_CORE_OFF", str(off))]  # fmt: skip
+def _split_defines(ncores: int, off: int, grid) -> tuple[ttnn.CoreRangeSet, list[tuple[str, str]]]:
+    """(cores, work defines) of a deal over `ncores` cores starting at core `off` (two programs' kernels side by side
+    in one op); the units are a length word."""
+    return _cores_range(off, ncores, grid), [("MHC_NCORES", str(ncores)), ("MHC_GRID_Y", str(grid.y)),
+                                             ("MHC_CORE_OFF", str(off))]  # fmt: skip
 
 
 def _sk_build(device, T, io, iters, eps, split):
     """The Sinkhorn kernels of mhc_mix_sk on `split` = (ncores, first core), cached. Work units are half token-tiles
     (16 rows, SFPU ops on one face)."""
     m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
-    key = (
-        ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + tuple(split)
-    )
+    key = ("sinkhorn", id(device), iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + tuple(split)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        cores, wd = _split_defines(2 * (T // TILE), split[0], split[1], grid)
+        cores, wd = _split_defines(split[0], split[1], grid)
 
         def cb(index, tiles, dtype=ttnn.float32, page=F32_TILE_BYTES):
             return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores,
@@ -174,13 +172,15 @@ def _sk_build(device, T, io, iters, eps, split):
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_sinkhorn.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + [words_define(4)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_sinkhorn.cpp"),
                                   core_ranges=cores, compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [words_define(1)]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_sinkhorn.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
-                                  defines=wd),
+                                  defines=wd + [words_define(0)]),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686301 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
@@ -224,15 +224,13 @@ def mhc_mix_sk(
     sk_out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(h.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                             device, h.memory_config())  # fmt: skip
     mio = [x, comb, out]
-    mkey = (id(device), T, C, n, 1, False, 4) + tuple(t.memory_config().buffer_type for t in mio) + (("split", n_mix),)
+    mkey = (id(device), C, n, 1, False, 4) + tuple(t.memory_config().buffer_type for t in mio) + (("split", n_mix),)
     mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, 4, split=(n_mix, 0))
     sio = [h, mx, col_sum, row_sum, sk_out]
     sk, scbs, shash = _sk_build(device, T, sio, iters, eps, split=(sk_cores, n_mix))
-    mk[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(), comb.buffer_address()]
-    mk[1].common_runtime_args = [out.buffer_address()]
-    sk[0].common_runtime_args = [h.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address(),
-                                 mx.buffer_address()]  # fmt: skip
-    sk[1].common_runtime_args = [sk_out.buffer_address()]
+    rt = T // TILE
+    set_args(mk, [[x, x, comb, comb], [out], None], [rt * C // TILE, rt])
+    set_args(sk, [[h, col_sum, row_sum, mx], [sk_out], None], [2 * rt, rt])
     program = ttnn.ProgramDescriptor(kernels=list(mk) + list(sk), semaphores=[], cbs=list(mcbs) + list(scbs))
     program.custom_program_hash = (zlib.crc32(repr((mhash, shash)).encode()) | (0x6D686342 << 32)) & ((1 << 64) - 1)
     ttnn.generic_op([x, comb, h, mx, col_sum, row_sum, sk_out, out], program)
@@ -249,16 +247,15 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
     coefficient tile (the same per-element ops). split = (ncores, first core) (mhc_mix_sk): the deal over those cores.
     """
     device = x.device()
-    T, C = x.padded_shape[-2], x.padded_shape[-1] // n
+    C = x.padded_shape[-1] // n
     Ct = C // TILE
     n_coef = n_out * n + (n_out if has_y else 0)
     grid = device.compute_with_storage_grid_size()
-    units = (T // TILE) * Ct
     if split:
-        cores, wd = _split_defines(units, split[0], split[1], grid)
+        cores, wd = _split_defines(split[0], split[1], grid)
     else:
-        _, cores = _plan(units, grid)
-        wd = _work_defines(units, grid)
+        _, cores = _plan(None, grid)
+        wd = _work_defines(None, grid)
 
     def cb(index, tiles):
         return ttnn.CBDescriptor(
@@ -285,13 +282,13 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_mix.cpp"), core_ranges=cores,
                               compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
                               common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(),
-                              defines=reader_defines),
+                              defines=reader_defines + [words_define(4)]),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                               compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
-                              config=ttnn.WriterConfigDescriptor(), defines=wd),
+                              config=ttnn.WriterConfigDescriptor(), defines=wd + [words_define(1)]),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_mix.cpp"), core_ranges=cores,
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
-                              defines=[("MHC_MODE", str(mode))] + wd),
+                              defines=[("MHC_MODE", str(mode))] + wd + [words_define(0)]),
     ]  # fmt: skip
     # a fixed program hash per configuration (the generic op skips hashing the descriptor); the key's device id
     # and buffer types make it unique among these programs, the prefix among other generic ops

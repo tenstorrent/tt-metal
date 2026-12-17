@@ -12,6 +12,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 void kernel_main() {
     const uint32_t a0_addr = get_common_arg_val<uint32_t>(0);
@@ -22,17 +23,14 @@ void kernel_main() {
     constexpr uint32_t cb_g = get_compile_time_arg_val(2);
     constexpr uint32_t CT = get_compile_time_arg_val(3);
     constexpr uint32_t HT = get_compile_time_arg_val(4);
-    constexpr uint32_t RT = get_compile_time_arg_val(5);
-    constexpr uint32_t R0T = get_compile_time_arg_val(6);
-    constexpr auto a0_args = TensorAccessorArgs<7>();
+    const uint32_t RT = row_tiles();
+    const uint32_t R0T = length_word(2);  // row tiles of segment 0
+    constexpr auto a0_args = TensorAccessorArgs<5>();
     constexpr auto a1_args = TensorAccessorArgs<a0_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<a1_args.next_compile_time_args_offset()>();
-    constexpr uint32_t R1T = RT - R0T;
+    const uint32_t R1T = RT - R0T;
 
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     constexpr uint32_t BP = 2048, FP = 4096;
     const auto s_a0 = TensorAccessor(a0_args, a0_addr);

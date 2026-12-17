@@ -17,7 +17,7 @@ void kernel_main() {
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t P = get_compile_time_arg_val(1);
-    constexpr uint32_t RT = get_compile_time_arg_val(2);
+    const uint32_t RT = row_tiles();  // length word 1 (compile-time arg 2 unused)
     constexpr auto x_args = TensorAccessorArgs<3>();
 
     const uint32_t page = get_local_cb_interface(cb_x).fifo_page_size;

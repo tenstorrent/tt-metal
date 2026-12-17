@@ -22,7 +22,7 @@ void kernel_main() {
     constexpr uint32_t CC = get_compile_time_arg_val(4);
     constexpr uint32_t NQ = get_compile_time_arg_val(5);
     constexpr uint32_t WT = get_compile_time_arg_val(6);
-    constexpr uint32_t RT = get_compile_time_arg_val(7);
+    const uint32_t RT = row_tiles();  // length word 1 (compile-time arg 7 unused)
     constexpr uint32_t J = get_compile_time_arg_val(8);
     constexpr auto out_args = TensorAccessorArgs<9>();
     constexpr auto part_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();

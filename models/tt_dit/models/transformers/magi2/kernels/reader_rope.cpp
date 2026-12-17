@@ -15,21 +15,19 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     // common arg 1 / rot_args: the host passes x again in the rot slot (unused here)
     const uint32_t cos_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t sin_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     constexpr uint32_t cb_in = get_compile_time_arg_val(0);
     constexpr uint32_t Ct = get_compile_time_arg_val(1);
-    constexpr uint32_t RTM = get_compile_time_arg_val(2);
-    constexpr auto x_args = TensorAccessorArgs<3>();
+    const uint32_t RTM = row_tiles();  // the tables' row tiles
+    constexpr auto x_args = TensorAccessorArgs<2>();
     constexpr auto rot_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto cos_args = TensorAccessorArgs<rot_args.next_compile_time_args_offset()>();
     constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();

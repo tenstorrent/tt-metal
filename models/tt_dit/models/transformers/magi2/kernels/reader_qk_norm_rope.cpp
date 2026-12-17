@@ -28,10 +28,11 @@ void kernel_main() {
     constexpr uint32_t cb_nr = get_compile_time_arg_val(3);
     constexpr uint32_t cb_rot = get_compile_time_arg_val(4);
     constexpr uint32_t cb_z = get_compile_time_arg_val(5);
-    constexpr uint32_t UT = get_compile_time_arg_val(6);
-    constexpr uint32_t RTM = get_compile_time_arg_val(7);
-    constexpr uint32_t HALF_F = get_compile_time_arg_val(8);
-    constexpr auto q_args = TensorAccessorArgs<9>();
+    constexpr uint32_t HH = get_compile_time_arg_val(6);  // q heads
+    constexpr uint32_t HALF_F = get_compile_time_arg_val(7);
+    const uint32_t RTM = row_tiles();  // the tables' row tiles (length word 1)
+    const uint32_t UT = HH * RTM;
+    constexpr auto q_args = TensorAccessorArgs<8>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto wq_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto wk_args = TensorAccessorArgs<wq_args.next_compile_time_args_offset()>();
@@ -69,9 +70,8 @@ void kernel_main() {
     // the deal runs over idx = r * (HH + QK_HK) + (is_k * HH + head) (all q and k heads of a row tile next to each
     // other), so the row tile's cos / sin tiles are read from DRAM once and copied in L1 for its other units.
     // QK_HK: the number of k heads (fewer than the HH q heads with GQA).
-    constexpr uint32_t HH = UT / RTM;
 #ifndef QK_HK
-#define QK_HK (UT / RTM)
+#define QK_HK HH
 #endif
     constexpr uint32_t PER = HH + QK_HK;
     auto unit_of = [&](uint32_t idx) -> uint32_t {

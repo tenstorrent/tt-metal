@@ -16,7 +16,7 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t NQ = get_compile_time_arg_val(1);
     constexpr uint32_t WT = get_compile_time_arg_val(2);
-    constexpr uint32_t RT = get_compile_time_arg_val(3);
+    const uint32_t RT = row_tiles();  // length word 1 (compile-time arg 3 unused)
     constexpr uint32_t J = get_compile_time_arg_val(4);
     constexpr auto out_args = TensorAccessorArgs<5>();
     constexpr uint32_t U = 1 + WT;

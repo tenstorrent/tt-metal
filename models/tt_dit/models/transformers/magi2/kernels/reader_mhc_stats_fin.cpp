@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 mHC statistics, finish (mhc_stats.py): per row tile r of this core (the column-major deal of MHC_TOTAL row
+// MAGI-2 mHC statistics, finish (mhc_stats.py): per row tile r of this core (the column-major deal of length word 0 row
 // tiles), the NQ chunks' U = 1 + WT fp32 partial tiles, chunk by chunk (pages (r * NQ + q) * U + i).
 
 #include "api/dataflow/dataflow_api.h"

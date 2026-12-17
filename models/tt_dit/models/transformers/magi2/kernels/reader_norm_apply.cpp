@@ -8,7 +8,7 @@
 // broadcast over the 32 columns (fp32; the compute kernel makes the rsqrt), and CB_FLAG: 1 for a mixed row-tile.
 // The weight comes pre-broadcast ([32 * M, C] fp32, tile row k = modality k's weight in every row); a row-tile whose
 // rows all share one modality reads that tile directly, mixed row-tiles are built row by row. A row's modality is
-// the mask (fp32 [.., Rm, 1], row-tile r % RTM) that is nonzero there.
+// the mask (fp32 [.., Rm, 1], row-tile r % RTM, RTM = length word 1) that is nonzero there.
 //
 // fp32 tile layout (32x32, 4 faces of 16x16, row-major within a face): datum (t, c) sits at word
 // ((t / 16) * 2 + c / 16) * 256 + (t % 16) * 16 + c % 16.
@@ -46,9 +46,9 @@ void kernel_main() {
     constexpr uint32_t cb_raw = get_compile_time_arg_val(3);
     constexpr uint32_t M = get_compile_time_arg_val(4);  // modalities (1 without masks)
     constexpr uint32_t Ct = get_compile_time_arg_val(5);
-    constexpr uint32_t RTM = get_compile_time_arg_val(6);  // row-tiles of the masks
-    constexpr bool has_masks = get_compile_time_arg_val(7) != 0;
-    constexpr auto x_args = TensorAccessorArgs<8>();
+    const uint32_t RTM = row_tiles();  // row-tiles of the masks
+    constexpr bool has_masks = get_compile_time_arg_val(6) != 0;
+    constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto rs_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<rs_args.next_compile_time_args_offset()>();
     constexpr auto m0_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
