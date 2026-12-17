@@ -208,6 +208,12 @@ def _get_neighbor_pad_num_links(ccl_manager: CCLManager, input_tensor: ttnn.Tens
     return min(upper_dims, ccl_manager.num_links)
 
 
+# The rows per chip the VAE's local RMS norm takes with runtime_shape. Without a cluster axis the norm sizes
+# only its worker count by the capacity, and that is the whole grid at any capacity past it, so the capacity
+# is just a bound on the rows, far past any image.
+_RMS_NORM_ROW_CAPACITY = 1 << 24
+
+
 class VaeRmsNorm(Module):
     def __init__(self, num_channels: int, *, eps: float, ctx: VaeContext, activation_fn: str | None = None) -> None:
         super().__init__()
@@ -246,6 +252,9 @@ class VaeRmsNorm(Module):
         self._ccl_manager = ctx.ccl_manager
         self._device = ctx.device
         self._tp_axis_size = tp_axis_size
+        # The local norm keys its program by the row width only, so with runtime_shape one program serves
+        # every image size.
+        self._row_capacity = _RMS_NORM_ROW_CAPACITY if ctx.runtime_shape and tp_axis_size == 1 else None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "gamma" in state:
@@ -258,7 +267,11 @@ class VaeRmsNorm(Module):
         if not self._use_rms_workaround:
             # Both norms take the 4D tensor as is. Flattening it would be a costly tiled reshape
             # whenever w is not a multiple of the tile size.
-            return _apply_activation_fn(self.inner.forward(x), self.activation_fn)
+            if self._row_capacity is not None:
+                x = self.inner.forward(x, folded_row_capacity=self._row_capacity)
+            else:
+                x = self.inner.forward(x)
+            return _apply_activation_fn(x, self.activation_fn)
 
         norm = ttnn.mean(ttnn.pow(x, 2), dim=-1, keepdim=True)
 

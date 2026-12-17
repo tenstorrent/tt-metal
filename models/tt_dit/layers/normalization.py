@@ -56,14 +56,20 @@ class RMSNorm(Module):
         compute_kernel_config=None,
         program_config: ttnn.LayerNormDefaultProgramConfig | ttnn.LayerNormShardedMultiCoreProgramConfig | None = None,
         row_capacity: int | None = None,
+        folded_row_capacity: int | None = None,
     ) -> ttnn.Tensor:
         """`row_capacity` (largest row count of dim -2, a multiple of 32) selects a program that serves every
-        row count up to it; its result is close to, not bit-identical with, the default one."""
-        if row_capacity is not None:
+        row count up to it; its result is close to, not bit-identical with, the default one.
+        `folded_row_capacity` does the same for the rows of every dim but the last together, each dim -2
+        padded to whole tiles, so the program also serves every size of the dims above dim -2."""
+        if row_capacity is not None or folded_row_capacity is not None:
             if program_config is not None:
                 msg = "row_capacity takes no program_config"
                 raise ValueError(msg)
-            return self._forward_row_capacity(x, compute_kernel_config, row_capacity)
+            if row_capacity is not None and folded_row_capacity is not None:
+                msg = "pass row_capacity or folded_row_capacity, not both"
+                raise ValueError(msg)
+            return self._forward_row_capacity(x, compute_kernel_config, row_capacity, folded_row_capacity)
         return ttnn.experimental.dit_rms_norm_unary_fused(
             x,
             weight=self.weight.data if self.weight is not None else None,
@@ -74,7 +80,9 @@ class RMSNorm(Module):
             activation=self.fused_activation,
         )
 
-    def _forward_row_capacity(self, x: ttnn.Tensor, compute_kernel_config, row_capacity: int) -> ttnn.Tensor:
+    def _forward_row_capacity(
+        self, x: ttnn.Tensor, compute_kernel_config, row_capacity: int | None, folded_row_capacity: int | None
+    ) -> ttnn.Tensor:
         if self.bias is not None or self.fused_activation is not None:
             msg = "row_capacity supports neither a bias nor a fused activation"
             raise ValueError(msg)
@@ -90,7 +98,7 @@ class RMSNorm(Module):
             epsilon=self.norm_eps,
             weight=self.weight.data if self.weight is not None else None,
             compute_kernel_config=compute_kernel_config,
-            row_capacity=row_capacity * folded[1],
+            row_capacity=folded_row_capacity if row_capacity is None else row_capacity * folded[1],
         )
         return x if shape == folded else ttnn.reshape(x, shape)
 
