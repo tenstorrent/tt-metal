@@ -6,7 +6,7 @@ from itertools import product
 
 import pytest
 import torch
-from conftest import skip_for_blackhole
+from conftest import skip_for_blackhole, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
@@ -573,8 +573,9 @@ def _run_unpack_test(
     ), "Assert against golden failed"
 
 
-# Runs on both chips: test_unpack_comprehensive is skipped on Blackhole, so this is the Blackhole
-# coverage for transpose with acc_to_dest reading its operand through unpacker A.
+# Blackhole coverage for transpose with acc_to_dest reading its operand through unpacker A, since
+# test_unpack_comprehensive is skipped there. On Wormhole test_unpack_comprehensive already runs these cases.
+@skip_for_wormhole
 @pytest.mark.parametrize("output_format", supported_formats)
 @pytest.mark.parametrize("input_format", [DataFormat.Bfp8_b, DataFormat.Float16_b])
 @pytest.mark.parametrize("num_faces", [1, 4])
