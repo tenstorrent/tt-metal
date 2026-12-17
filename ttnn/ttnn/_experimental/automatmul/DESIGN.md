@@ -9610,6 +9610,57 @@ landed; sub84_m32 and l70_ff2_p4k re-measured.** Branch tcheda/automatmul-w32 (h
   (AMM_2D_FORCE's tenth field: 0 at pcm > 2, every record ran before W32; at pcm <= 2 the pre-W32 planner's choice):
   without the pin the reprice let the W32 planner swap in the read-ahead sender (w32 4/6/8 1x2 priced 82.27 against its
   stock 98.40), which hid the stock chain's +10 % (the W32 accuracy line above is unpinned).
+- **Galaxy zones (exabox 289027, bh-glx-110-a09u20 die 1, the same tree and arms with Galaxy's picks; short calls, so
+  AICLK 1.350 here too).** w32 stock (12 readers): concurrency 7.35, read 6.24 k, multicast 3.60 k, period 10.30 k
+  (QB2 10.46 k); the forced small grids alike (5.75 / 3.52 / 3.02 readers reading). l8_down: read-ahead block 0 up to
+  +9.3 k (prep, x 4) / +9.9 k (in place, x 10) later than the stock sender's.
+- **Merged with tcheda/automatmul 5b6359f783e (CLK's pinned clock) at 16972ff34fa.** Harness (AMM_FIXF pins the clock
+  through clk::set_pin, FIT's patch): 332 cases against 5b6359f783e the same moves as above; `AMM_DEBUG=2D_I1CONC=0,
+  2D_RAPCM=0` reproduces 5b6359f783e's 332 picks bit-identically; per-die sets (498) the same cells; accuracy set (551,
+  stamped column at each record's measured clock, the in1 sender pinned) mean |log error| 0.0424 -> **0.0410**, rms
+  0.0670 -> **0.0648** (the 15 configs it changes 0.094 -> 0.042); warm planning <= 76 ms (5b6359f783e: 75, 2
+  parallel); DRAM audit (FAB's krn_audit with the AMM_IN1_EARLY defines, 830 runs, fabric off and fabric=1): 0 exposed,
+  doors OK both. Fresh clone, -Werror, through the build gate: W32B_BUILD_OK (staged w32b_16972ff34fa).
+- **Device (exabox 289385, QB2 p03t06 d0; 289386, Galaxy bh-glx-110-a09u20 die 1 = the 0x3ffb chip, 75 W site TDP;
+  tree w32b_16972ff34fa; template v2, reset first, end reset served, host reset on exit rc 0 both).** io
+  (test_automatmul_io.py, the whole file): 610 passed, 2 skipped on both. Race (p_race.py case w32 = w32_m1024's pick
+  on that die, 2D pcm 4 pcn 6 ibw 4 with the read-ahead sender): 100 k producer calls, both consumer NoCs, comparator
+  check 1, 0 bad words, both platforms. Sustained us (cmp4r / cmp7r ABBA a / b; new = default, old = `AMM_DEBUG=
+  2D_I1CONC=0,2D_RAPCM=0`, tcheda/automatmul's pick; AICLK stamped):
+
+  | cell | new | old | tt | new / old | new / tt |
+  |---|---|---|---|---|---|
+  | QB2 w32_m1024 in place | 82.616 / 82.853 (1.08 GHz) | 89.424 / 89.513 (1.19) | 89.30 / 89.47 | 0.925 | **0.925** |
+  | QB2 w32_m1024 prep | 82.772 / 82.990 | 89.115 / 89.387 | | 0.929 | 0.928 |
+  | QB2 ws_p512 in place | 39.236 / 39.237 | 41.629 / 41.632 | 99.78 / 99.77 | **0.943** | 0.393 |
+  | QB2 ws_p512 prep | 33.775 / 33.830 | 33.944 / 33.976 | | 0.996 | 0.339 |
+  | QB2 l8_down_p1k in place (same pick) | 115.979 / 116.148 | 116.044 / 116.085 | 128.59 / 128.68 | 1.000 | 0.902 |
+  | QB2 l8_down_p1k prep (same pick) | 112.789 / 112.761 | 112.785 / 112.753 | | 1.000 | 0.877 |
+  | QB2 q27_o_p512 in place | 36.843 / 36.858 | 37.974 / 37.978 | 50.03 / 50.03 | **0.970** | 0.737 |
+  | QB2 q27_o_p512 prep | 36.841 / 36.801 | 37.223 / 37.213 | | 0.989 | 0.736 |
+  | QB2 q27_qkvg_p2k in place | 250.190 / 250.213 | 250.230 / 250.189 | 318.09 / 316.25 | 1.000 | 0.789 |
+  | QB2 ttt8_ff1_p512 (same pick, price only) | 100.073 / 100.088; prep 100.075 / 101.377 | 100.069 / 100.088; 100.086 / 100.073 | 111.25 / 111.23 | 1.000 / 1.006 | 0.900 |
+  | Galaxy w32_m1024 in place | 106.405 / 106.387 (0.80) | 121.119 / 121.262 | 129.22 / 129.33 | 0.878 | **0.823** |
+  | Galaxy w32_m1024 prep | 106.422 / 106.395 | 121.083 / 120.922 | | 0.879 | 0.823 |
+  | Galaxy ws_p512 in place | 51.627 / 51.939 | 52.601 / 52.357 | 106.06 / 105.95 | 0.985 | 0.489 |
+  | Galaxy ws_p512 prep | 50.711 / 50.036 | 50.776 / 50.818 | | 0.993 | 0.475 |
+  | Galaxy l8_down_p1k in place (same pick) | 133.469 / 133.444 | 133.439 / 133.448 | 182.41 / 182.36 | 1.000 | 0.732 |
+  | Galaxy l8_down_p1k prep (same pick) | 138.508 / 138.484 | 138.484 / 138.482 | | 1.000 | 0.759 |
+  | Galaxy q27_o_p512 in place | 52.356 / 52.218 | 53.512 / 53.508 | 61.00 / 61.07 | **0.977** | 0.857 |
+  | Galaxy q27_o_p512 prep | 52.337 / 52.372 (0.80) | **50.806 / 50.807 (0.96-0.97)** | | **1.030** | 0.858 |
+  | Galaxy ttt8_ff1_p512 in place | 124.144 / 124.169 | 125.413 / 125.425 | 147.37 / 147.37 | 0.990 | 0.842 |
+  | Galaxy ttt8_ff1_p512 prep | 126.128 / 126.170 | 126.259 / 126.245 | | 0.999 | 0.856 |
+
+  l8_down_p1k keeps the head's pick on both platforms and layouts (the W32 regressions are gone: Galaxy in place
+  133.45 against W32's read-ahead 136.27, prep 138.50 against 141.06; QB2 prep 112.78 against 114.32); w32_m1024 moves
+  to the read-ahead pick as in W32 (0.925 / 0.823 of tt). Every move is faster or equal except **Galaxy q27_o_p512
+  prep, +3.0 %**: the old pick is 10x8 2/16 ibw 12 read-ahead (80 cores), the new 12x8 2/14 ibw 16 stock (96 cores);
+  the old one runs at 0.96-0.97 GHz under the 75 W limit and is priced at 0.862, the new at the 0.80 floor, priced
+  0.80. Priced at the measured clocks the order is the device's (old 49.22 against 50.81 measured, new 54.31 against
+  52.35): the miss is the 75 W contour's clock for the smaller grid (CAL's domain), not the strips chain; I1CONC lowered
+  the new config's price (55.85 -> 54.31 at the solved clock) across the old one's (54.85). Open (W32B-2, coordinator's
+  call): hold this cell's move or land it. The one ttt8 prep arm at 101.38 is the same program as old (noise; its
+  other arm 100.08).
 
 ### 2.47 A pinned clock; math_approx_mode honoured (CLK / PIN, 2026-12-17)
 
