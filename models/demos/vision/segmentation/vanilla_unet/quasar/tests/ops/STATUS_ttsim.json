@@ -1,0 +1,172 @@
+{
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_concat.py::test_concat[model_27-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_concat.py::test_concat[model_27_2-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_concat.py::test_concat[model_27_3-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_concat.py::test_concat[model_27_4-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_10-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_11-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_12-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_13-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_14-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_15-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_16-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv2d.py::test_conv2d[builder_668_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv_transpose2d.py::test_conv_transpose2d[model_102-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv_transpose2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv_transpose2d.py::test_conv_transpose2d[model_102_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv_transpose2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv_transpose2d.py::test_conv_transpose2d[model_102_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv_transpose2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_conv_transpose2d.py::test_conv_transpose2d[model_102_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv_transpose2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_linear.py::test_linear[model_278-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[model_136-device_params0]": [
+"failed",
+"AssertionError: output 0: max diff 2.703, max host value 2.703",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[model_136_2-device_params0]": [
+"failed",
+"AssertionError: output 0: max diff 2.625, max host value 2.844",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[model_136_3-device_params0]": [
+"failed",
+"AssertionError: output 0: max diff 2.422, max host value 2.672",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[model_136_4-device_params0]": [
+"failed",
+"AssertionError: output 0: max diff 2.656, max host value 2.656",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_permute.py::test_permute[model_230-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[model_155-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[model_155_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[model_155_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[model_155_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+]
+}
