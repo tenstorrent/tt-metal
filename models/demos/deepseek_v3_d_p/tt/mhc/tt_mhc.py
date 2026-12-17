@@ -29,6 +29,7 @@ ttnn sublayer takes, so F needs no reshape to contract over the sequence.
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import gcd
 
 import torch
 
@@ -162,7 +163,10 @@ def _project(x, fn_T, norm_eps, ckc, tp_sum=None, tp_factor=1):
     """
     mixes_un = ttnn.matmul(x, fn_T, compute_kernel_config=ckc)
     ss = ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
-    width = x.shape[-1] * tp_factor
+    return _normalize_projection(mixes_un, ss, x.shape[-1] * tp_factor, norm_eps, tp_sum)
+
+
+def _normalize_projection(mixes_un, ss, width, norm_eps, tp_sum):
     if tp_sum is not None:
         mixes_un, ss = tp_sum(mixes_un), tp_sum(ss)
     ms = ttnn.multiply(ss, 1.0 / width)
@@ -258,9 +262,47 @@ class TtMHCWrap(LightweightModule):
         return _project(x, self.fn_T, self.norm_eps, self.ckc, tp_sum, self.tp_factor)
 
     def hc_mixes(self, x: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
-        """Project packed streams to pre, post and row-major comb with widths n, n and n*n."""
-        T = x.shape[-2]
-        mixes = self.project(x)
+        """V4.1 prefill projection and coefficients for packed, tile-aligned streams."""
+        tokens, width = x.shape[-2], x.shape[-1]
+        padded = x.padded_shape[-2]
+        rows, k_tiles = padded // W, width // W
+        # One column of output tiles. Multicast blocks of up to 16 tiles of weights down
+        # the active grid column, with one output tile per block even for long chunks.
+        height = x.device().compute_with_storage_grid_size().y
+        per_core = (rows + height - 1) // height
+        program = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(1, (rows + per_core - 1) // per_core),
+            in0_block_w=gcd(k_tiles, 16),
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=1,
+            per_core_M=per_core,
+            per_core_N=1,
+            transpose_mcast=False,
+            fused_activation=None,
+            fuse_batch=True,
+        )
+        raw = ttnn.matmul(x, self.fn_T, compute_kernel_config=self.ckc, program_config=program)
+
+        # Split each row of tiles into independent groups of at most 32 tiles so
+        # x^2 stays in L1. A group spans exactly one tile row, preserving tile order.
+        groups = k_tiles // gcd(k_tiles, 32)
+        shape = [rows, groups, W, width // groups]
+        full = ttnn.reshape(x, x.padded_shape, x.padded_shape)
+        grouped = ttnn.experimental.view(full, shape)
+        parts = ttnn.rms_norm_pre_all_gather(
+            grouped, compute_kernel_config=self.ckc, dtype=ttnn.float32, use_2d_core_grid=False
+        )
+        sums = ttnn.sum(parts, dim=1, keepdim=True, compute_kernel_config=self.ckc)
+        # Only column zero holds the sum of squares. Exclude padding before broadcasting.
+        ss = ttnn.reshape(sums, ttnn.Shape([1, 1, tokens, 1]), ttnn.Shape([1, 1, padded, W]))
+        tp_sum = self._tp_sum if self.tp_factor > 1 else None
+        mixes = _normalize_projection(raw, ss, width * self.tp_factor, self.norm_eps, tp_sum)
+        return self._split_sinkhorn(mixes)
+
+    def _split_sinkhorn(self, mixes):
+        T = mixes.shape[-2]
         pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
             mixes, self.consts, self.n, self.iters, self.eps
         )
@@ -274,7 +316,7 @@ class TtMHCWrap(LightweightModule):
         y = sum_i pre_i * x_i is the single stream handed to F. The reduction uses the raw
         stream values; only the projection input is normalised.
         """
-        pre, post, comb = self.hc_mixes(x)
+        pre, post, comb = self._split_sinkhorn(self.project(x))
         return _mix(_streams(x, self.n), _cols(pre, self.n)), post, comb
 
     def forward_with_pre(
