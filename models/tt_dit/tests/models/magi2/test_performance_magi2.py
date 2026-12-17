@@ -22,6 +22,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+from models.tt_dit.models.transformers.magi2.ops_magi2 import release_pool
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Config, Magi2Pipeline
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
@@ -236,11 +237,12 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 
 # The configurations of test_pipeline_full_size_config: mode (reference images: none, 1, 2, 4), ref_image_type,
 # precision, refiner or preview only.
-FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4}
+# refmax: the supported maximum, the last image bucket of 896 x 896 "original" images (the most tokens per image).
+FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": Magi2Config.ref_image_buckets[-1]}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
     for mode, n in FULL_MODES.items()
-    for kind in (("original", "square") if n else ("original",))
+    for kind in (("original",) if mode in ("t2v", "refmax") else ("original", "square"))
     for precision in ("lossless", "low_precision")
     for refine in (True, False)
 ]
@@ -257,7 +259,7 @@ FIRST_FRAME_PCC = 0.5
 
 
 def _config_id(mode, kind, precision, refine) -> str:
-    return "-".join([mode] + ([kind] if FULL_MODES[mode] else []) + [precision, "refine" if refine else "preview"])
+    return "-".join([mode] + ([kind] if mode != "t2v" else []) + [precision, "refine" if refine else "preview"])
 
 
 class DramPeak:
@@ -265,16 +267,19 @@ class DramPeak:
     the first denoising step of each call: allocator queries on the host, no device syncs."""
 
     def __init__(self, mesh_device, monkeypatch):
-        self.mesh_device, self.armed, self.active, self.peak = mesh_device, False, False, 0.0
+        self.mesh_device, self.armed, self.active, self.peak, self.new_programs = mesh_device, False, False, 0.0, 0
         for name in ("embed_rows", "ring_attention_with_sink"):
             monkeypatch.setattr(tm, name, self._probe(getattr(tm, name)))
         forward_cfg = tm.Magi2PreviewTransformer.forward_cfg
 
         def first_step(model, *args, **kwargs):
             self.active, self.armed = self.armed, False
+            before = mesh_device.num_program_cache_entries()
             try:
                 return forward_cfg(model, *args, **kwargs)
             finally:
+                if self.active:
+                    self.new_programs = mesh_device.num_program_cache_entries() - before
                 self.active = False
 
         monkeypatch.setattr(tm.Magi2PreviewTransformer, "forward_cfg", first_step)
@@ -301,7 +306,9 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     """One configuration of the pricing matrix at the production size (10 s clip): two clips in one process (the first
     loads the models; the second is the steady-state run). Per clip a result line "MAGI2 RESULT {json}" (config,
     every timing, call wall time and host other time, token counts, DRAM, CLIP, mp4), also appended to
-    $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs)."""
+    $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs). Clip 2 (other
+    prompt, other images) must load nothing and make no program: every prompt and image set within the config's
+    limits has the same shapes."""
     n_images = FULL_MODES[mode]
     low_precision = precision == "low_precision"
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(ref_image_type=ref_image_type),
@@ -315,19 +322,21 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     failures = []
     for clip in (1, 2):
         if n_images:
-            prompt, images = ref2vid_inputs(clip, n_images)
+            prompt, images = ref2vid_inputs(clip, n_images, square=mode == "refmax")
         else:
             prompt, images = (PROMPT if clip == 1 else PROMPT2), None
         pipe.timings = {}
         peak.start()
+        programs_before = mesh_device.num_program_cache_entries()
         result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        new_programs = mesh_device.num_program_cache_entries() - programs_before
         timings = dict(pipe.timings)
         view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
         frames = result["video"]
         out_dir = output_dir(tmp_path, f"full_{tag}_{clip}")
         write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         mean = check_frames(frames, out_dir, prompt)
-        f0 = first_frame_pcc(frames, images["<Figure 1>"], pipe) if n_images else None
+        f0 = first_frame_pcc(frames, images["<Figure 1>"], pipe) if n_images and mode != "refmax" else None
         stages = sum(timings.get(k, 0.0) for k in STAGE_KEYS) + sum(
             v for k, v in timings.items() if k.endswith("_load_s")
         )
@@ -339,7 +348,8 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             "dram_gib": {"preview_first_step_peak": round(peak.peak, 3),
                          "after_call": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
                          "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)},
-            "programs": dict(counts), "clip_score": round(mean, 2), "frames": list(frames.shape),
+            "programs": dict(counts), "new_programs": new_programs, "first_step_new_programs": peak.new_programs,
+            "clip_score": round(mean, 2), "frames": list(frames.shape),
             "first_frame_pcc": round(f0, 3) if f0 is not None else None,
             "latent_sha1": hashlib.sha1(result["video_latent"].numpy().tobytes()).hexdigest()[:16],
             "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4"),
@@ -356,6 +366,118 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             failures.append(f"clip {clip}: mean CLIP {mean:.2f} below floor {floor}")
         if f0 is not None and f0 < FIRST_FRAME_PCC:
             failures.append(f"clip {clip}: first frame vs <Figure 1> PCC {f0:.3f} below {FIRST_FRAME_PCC}")
+        if clip == 2 and new_programs:
+            failures.append(f"clip 2 made {new_programs} programs ({peak.new_programs} in the first preview step)")
     assert not failures, failures
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
+
+
+# (name, cond text tokens, cond text rows, reference images' latent (h, w), reference rows): the step cost by layout.
+STEP_LAYOUTS = [
+    ("t2v-768", 766, None, [], None),
+    ("t2v-2048", 2029, None, [], None),
+    ("i2v-original-2048", 2029, None, [(30, 56)], None),
+    ("i2v-square-2048", 2029, None, [(20, 20)], None),
+    ("t2v-4096", 2029, 4096, [], None),
+    ("i2v-original-fixed", 2029, 4096, [(30, 56)], 3137),
+    ("ref2vid-square-fixed", 2029, 4096, [(20, 20)] * 2, 802),
+]
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_preview_step_layouts(mesh_device):
+    """The steady preview CFG step (untraced, lossless, real weights) per sequence layout: where the reference images'
+    extra time goes (their tokens, the longer prompt, the reserved rows)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    gen = torch.Generator().manual_seed(SEED)
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    results = {}
+    for name, n_text, text_rows, ref_hw, ref_rows in STEP_LAYOUTS:
+        texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
+        refs = [torch.randn(a * b, cfg.z_dim, generator=gen) for a, b in ref_hw]
+        special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
+        with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, (n_text, 429), ref_hw, text_rows=(text_rows, None),
+                                       ref_rows=ref_rows)  # fmt: skip
+            pair = PreviewSequencePair(*seqs)
+            rows = model.pair_text_rows([model.prepare_text(s, x, special) for s, x in zip(seqs, texts)])
+            times = []
+            for _ in range(4):
+                t0 = time.time()
+                model.forward_cfg(pair, rows, tv, ta, 500.0, refs)
+                ttnn.synchronize_device(mesh_device)
+                times.append(time.time() - t0)
+            padded = [s.padded for s in seqs]
+            del pair, rows, seqs
+            ttnn.synchronize_device(mesh_device)
+        model.release_run_buffers()
+        release_pool(pipe.layout.ccl_manager)
+        results[name] = {"tokens": [n_text + sum(1 + a * b for a, b in ref_hw), 429 + sum(1 + a * b for a, b in ref_hw)],
+                         "padded": padded, "first_s": round(times[0], 2), "steady_s": round(min(times[1:]), 4)}  # fmt: skip
+        logger.info(f"STEP LAYOUT {name} {json.dumps(results[name])}")
+    logger.info(f"STEP LAYOUTS {json.dumps(results)}")
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(5400)
+def test_ref_image_capacity(mesh_device, monkeypatch):
+    """The most 896 x 896 "original" reference images (56 x 56 latent, 3,137 rows each) whose preview step fits at full
+    size, lossless, with every model resident (the pipeline's load, refiner included), prompt rows 4,096: one CFG step
+    per count, from 4 up until a step fails (out of memory or an op limit), DRAM per count."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    count_stage_programs(pipe, mesh_device, dram=True)
+    pipe.load(refine=True)
+    model, cfg = pipe.transformer, pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    gen = torch.Generator().manual_seed(SEED)
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (2525, 429)]
+    side = 56
+    gib = lambda v: v * 1.0 / 2**30  # noqa: E731
+    probe = DramPeak(mesh_device, monkeypatch)
+    fits = 0
+    for n in range(4, 17):
+        refs = [torch.randn(side * side, cfg.z_dim, generator=gen) for _ in range(n)]
+        special = torch.randn(n, 5120, generator=gen).bfloat16()
+        peak = [0.0, 1e9]
+        try:
+            with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+                seqs = model.cfg_sequences((t_len, h, w), n_audio, (2525, 429), [(side, side)] * n,
+                                           text_rows=(4096, None), ref_rows=n * (1 + side * side))  # fmt: skip
+                pair = PreviewSequencePair(*seqs)
+                rows = model.pair_text_rows([model.prepare_text(s, x, special) for s, x in zip(seqs, texts)])
+                times = []
+                probe.start()
+                for _ in range(2):
+                    t0 = time.time()
+                    model.forward_cfg(pair, rows, tv, ta, 500.0, refs)
+                    ttnn.synchronize_device(mesh_device)
+                    times.append(time.time() - t0)
+                    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+                    peak = [
+                        max(peak[0], gib(view.total_bytes_allocated_per_bank * view.num_banks)),
+                        min(peak[1], gib(view.largest_contiguous_bytes_free_per_bank * view.num_banks)),
+                    ]
+                padded = [s.padded for s in seqs]
+                del pair, rows, seqs
+                ttnn.synchronize_device(mesh_device)
+        except Exception as e:  # out of memory or an op limit: the count before is the maximum
+            logger.info(f"REF CAPACITY {n} images: failed: {str(e).splitlines()[0][:300]}")
+            break
+        finally:
+            model.release_run_buffers()
+            release_pool(pipe.layout.ccl_manager)
+        fits = n
+        log_dram(mesh_device, f"after {n} images")
+        logger.info(f"REF CAPACITY {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB, after "
+                    f"it {peak[0]:.2f} GiB used, largest free {peak[1]:.2f}")  # fmt: skip
+    logger.info(f"REF CAPACITY max {fits} images of {side} x {side}")

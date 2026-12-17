@@ -35,13 +35,15 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.magi2.layers_magi2 import MeshLayout
+from ...models.transformers.magi2.layers_magi2 import MeshLayout, text_slots
 from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from .conditioning_magi2 import (
+    SQUARE_SIZE,
+    VAE_SCALE_FACTOR,
     Wan22ImageEncoder,
     ensure_figure_tokens,
     figure_id,
@@ -111,6 +113,11 @@ class Magi2Config:
     text_skip_layer: int = 2
     text_max_length: int = 7000
     ref_image_type: str = "original"  # reference images: long edge = the clip's long side ("original") or 320 x 320
+    # With reference images every call has the same shapes (programs) within these: the prompt's text rows (prompts up
+    # to that many tokens, the hint included) and room for the largest image of ref_image_type (a square-aspect one)
+    # times the smallest bucket holding the call's image count (more images than the last bucket: an error).
+    ref_text_rows: int = 4096
+    ref_image_buckets: tuple[int, ...] = (1, 2, 4)
 
 
 @dataclass
@@ -361,6 +368,29 @@ class Magi2Pipeline:
         logger.info(f"reference images {keys}: latents {refs.hw}, {self.timings['image_encode_s']:.1f} s encode")
         return refs
 
+    def ref_image_rows(self) -> int:
+        """Rows of one reference image at the config's ref_image_type, its largest: the special token and a square
+        latent of the long side ("original": an image of square aspect)."""
+        c = self.config
+        side = (
+            SQUARE_SIZE
+            if c.ref_image_type == "square"
+            else max(c.height, c.width) // VAE_SCALE_FACTOR * VAE_SCALE_FACTOR
+        )
+        return 1 + (side // c.vae_stride[1]) ** 2
+
+    def ref_rows(self, n_images: int) -> int:
+        """The preview rows reserved for `n_images` reference images (ref_image_buckets)."""
+        bucket = next((b for b in self.config.ref_image_buckets if b >= n_images), None)
+        if bucket is None:
+            raise ValueError(f"{n_images} reference images: at most {self.config.ref_image_buckets[-1]} supported")
+        return bucket * self.ref_image_rows()
+
+    def text_rows(self, n_text: int, refs) -> int | None:
+        """The prompt's reserved text rows: with reference images at least ref_text_rows (one shape for every prompt
+        up to that length, in the preview and the refiner); without, the text bucket's (None)."""
+        return max(self.config.ref_text_rows, text_slots(n_text)) if refs is not None else None
+
     def sample(self, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
                refs: ReferenceImages | None = None) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """Preview denoising (`Magi2PreviewSampler.sample`) at the config's clip length and size: returns the video
@@ -376,7 +406,9 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             ref_hw, special = (refs.hw, refs.special) if refs else ((), None)
             ref_tokens = refs.tokens() if refs else ()
-            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw)
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw,
+                                       text_rows=(self.text_rows(text.shape[0], refs), None),
+                                       ref_rows=self.ref_rows(len(ref_hw)) if refs else None)  # fmt: skip
             pair = PreviewSequencePair(*seqs)
             text_rows = model.pair_text_rows(
                 [model.prepare_text(s, x, special) for s, x in zip(seqs, (text, null_text))]
@@ -438,11 +470,13 @@ class Magi2Pipeline:
         rc = self.refiner_config
         return 2 * preview_t - 1, rc.height // rc.vae_stride[1], rc.width // rc.vae_stride[2]
 
-    def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int) -> torch.Tensor:
+    def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
+               text_rows: int | None = None) -> torch.Tensor:  # fmt: skip
         """`Magi2InferenceEngine.evaluate_magi2_refiner_with_latent` with the shipped config: the preview latent
         (1, 48, T, h, w) upsampled trilinearly (align_corners) to (2T - 1, 68, 120), noised to the ZeroSNR level at
         index 220, then 5 UniPC steps (shift 5), each a conditional and an unconditional forward with CFG 2. Returns
-        the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host."""
+        the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host. `text_rows`: the prompt's reserved text rows
+        (`text_rows`)."""
         rc, model = self.refiner_config, self.refiner
         steps = rc.num_inference_steps
         thw = self.refiner_latent_shape(latent.shape[2])
@@ -452,8 +486,10 @@ class Magi2Pipeline:
         x = x * sigma + torch.randn(x.shape, generator=gen) * (1 - sigma**2) ** 0.5
         # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
         with self.layout.ccl_manager.transient_ping_pong_buffers():
-            seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
+            seqs = [model.sequence(thw, t.shape[0], r) for t, r in ((text, text_rows), (null_text, None))]
             text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
+            self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
+                                 refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip
             logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
             sched = flow_unipc_scheduler(rc.shift)
             set_flow_timesteps(sched, steps, rc.shift)
@@ -614,7 +650,10 @@ class Magi2Pipeline:
         latent, audio = self.sample(text, null_text, seed=seed, refs=refs)
         result = {"fps": self.config.fps, "audio_latent": audio}
         if refine:
-            result["preview_latent"], latent = latent, self.refine(latent, text, null_text, seed=seed)
+            text_rows = self.text_rows(text.shape[0], refs)
+            result["preview_latent"], latent = latent, self.refine(
+                latent, text, null_text, seed=seed, text_rows=text_rows
+            )
             result["fps"] = 2 * self.config.fps
         result["video"], result["video_latent"] = self.decode_video(latent), latent
         if decode_audio:

@@ -418,15 +418,18 @@ class RefinerSequence:
     a `RefinerWindowLayout`. Holds what only depends on the shape: the modality masks of the adapters' rows (split over
     both axes, `masks`) and of the layers' (a shard's rows on every TP device, `head_masks`), the RoPE tables (`rope`,
     the layers' rows), the attention's block mask, and the row ranges of the text blocks in a shard (`text_rows`, the
-    same on every device). The text blocks are those of `text_slots(n_text)` rows, so every prompt of a text bucket
+    same on every device). The text blocks are those of `text_rows` rows (default `text_slots(n_text)`), so every prompt
+    of a text bucket (or up to `text_rows` tokens) has the same shapes.
     has the same shapes."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_text: int,
-                 rope_bands: torch.Tensor | None = None):  # fmt: skip
+                 rope_bands: torch.Tensor | None = None, text_rows: int | None = None):  # fmt: skip
         self.layout, self.video_thw, self.n_text = layout, tuple(video_thw), n_text
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
-        self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_slots(n_text) // BLOCK))
+        text_rows = text_rows or text_slots(n_text)
+        assert n_text <= text_rows, (n_text, text_rows)
+        self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_rows // BLOCK))
         self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 up to 2,048 text tokens at full size
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
@@ -573,8 +576,8 @@ class Magi2RefinerTransformer(Module):
                 ttnn.deallocate(lin.weight.data)
         ttnn.synchronize_device(self.layout.mesh_device)
 
-    def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
-        return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
+    def sequence(self, video_thw: tuple[int, int, int], n_text: int, text_rows: int | None = None) -> RefinerSequence:
+        return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands, text_rows=text_rows)
 
     def _groups(self) -> list[tuple[str, Module]]:
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]

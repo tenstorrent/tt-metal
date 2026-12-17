@@ -526,19 +526,23 @@ def preview_layout(video_thw: tuple[int, int, int], n_audio: int, n_text: int, r
 class PreviewSequence:
     """Host-side geometry of one preview sequence, as the data proxy packs it (`preview_data_proxy.SingleData`):
     video tokens (T, H, W) in raster order, then audio, then text, then per reference image its special token (text)
-    and its (h, w) latent tokens (video), padded at the end for the sequence-parallel split. The rows reserve
-    `text_slots(n_text)` text rows, so every prompt of a text bucket with the same reference images has the same rows;
-    the token count reaches the attention as a device tensor (`logical_n`). Holds the device RoPE tables and modality
-    masks. `ref_hw`: the latent (h, w) of each reference image (none: text-to-video)."""
+    and its (h, w) latent tokens (video), all real tokens first, padded at the end (the attention's keys stop at the
+    token count, a device tensor: `logical_n`). The rows reserve `text_rows` text rows (default `text_slots(n_text)`:
+    every prompt of a text bucket gets the same rows) and `ref_rows` reference-image rows (default: the images'
+    tokens), so every prompt and image set within those has the same shapes and programs. Holds the device RoPE tables
+    and modality masks. `ref_hw`: the latent (h, w) of each reference image (none: text-to-video)."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int,
-                 rope_bands: torch.Tensor | None = None, ref_hw=()):  # fmt: skip
+                 rope_bands: torch.Tensor | None = None, ref_hw=(), text_rows: int | None = None,
+                 ref_rows: int | None = None):  # fmt: skip
         self.layout, self.video_thw, self.ref_hw = layout, video_thw, tuple(tuple(x) for x in ref_hw)
         self.n_video, self.n_audio, self.n_text = math.prod(video_thw), n_audio, n_text
         self.ref_lens = [1 + a * b for a, b in self.ref_hw]  # per image: its special token and its latent tokens
         self.n_ref = sum(self.ref_lens)
         self.n = self.n_video + n_audio + n_text + self.n_ref
-        self.padded = padded_len(self.n_video + n_audio + text_slots(n_text) + self.n_ref, layout.sp)
+        text_rows, ref_rows = text_rows or text_slots(n_text), self.n_ref if ref_rows is None else ref_rows
+        assert n_text <= text_rows and self.n_ref <= ref_rows, (n_text, text_rows, self.n_ref, ref_rows)
+        self.padded = padded_len(self.n_video + n_audio + text_rows + ref_rows, layout.sp)
         self.logical_n = replicated(torch.tensor([[[[self.n]]]], dtype=torch.int32), layout.mesh_device, ttnn.uint32,
                                     ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         coords, modality = preview_layout(video_thw, n_audio, n_text, self.ref_hw)
@@ -626,12 +630,16 @@ class Magi2PreviewTransformer(Module):
         self._tracer, self._tracer_sig = None, None
         self._extras: dict[str, torch.Tensor] = {}
 
-    def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=()) -> PreviewSequence:
-        return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands, ref_hw=ref_hw)
+    def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=(),
+                 text_rows: int | None = None, ref_rows: int | None = None) -> PreviewSequence:  # fmt: skip
+        return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands, ref_hw=ref_hw,
+                               text_rows=text_rows, ref_rows=ref_rows)  # fmt: skip
 
-    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts, ref_hw=()) -> list[PreviewSequence]:
-        """The CFG pair's sequences (one per text length); both hold the reference images (`use_ref_for_uncond`)."""
-        return [self.sequence(video_thw, n_audio, n, ref_hw) for n in n_texts]
+    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts, ref_hw=(), text_rows=(None, None),
+                      ref_rows: int | None = None) -> list[PreviewSequence]:  # fmt: skip
+        """The CFG pair's sequences (one per text length, with its reserved text rows); both hold the reference images
+        (`use_ref_for_uncond`)."""
+        return [self.sequence(video_thw, n_audio, n, ref_hw, r, ref_rows) for n, r in zip(n_texts, text_rows)]
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
