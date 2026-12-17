@@ -117,6 +117,10 @@ class FirmwareTest(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertIn("crc read", c.details)
 
+    def test_each_chip_imports_only_its_two_read_libraries(self):
+        with self.assertRaises(ValueError):
+            fw_reads.each_chip("/dev/null", "os", lambda *a: None)
+
 
 if __name__ == "__main__":
     unittest.main()

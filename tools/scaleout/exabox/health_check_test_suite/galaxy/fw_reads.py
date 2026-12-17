@@ -66,8 +66,13 @@ class Timeout(BaseException):  # SIGTERM, raised inside the read so it unwinds p
         raise Timeout()
 
 
+READ_LIBS = ("pyluwen", "tt_umd")  # the only libraries a step reads through
+
+
 def each_chip(path, mod, read):
     """read(lib, n, r, hold) fills r for one chip, its library objects in hold: one JSON line per chip."""
+    if mod not in READ_LIBS:
+        raise ValueError(f"{mod!r} is not one of {READ_LIBS}")
     try:
         lib = importlib.import_module(mod)
     except Exception as e:
