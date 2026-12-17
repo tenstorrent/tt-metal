@@ -5,22 +5,6 @@
     "chunk_time_ms": 0.1
   },
   "baselines": {
-    "kimi27": {
-      "sc4": {
-        "probe": "@250k",
-        "8kw": {
-          "throughput_tok_s": 6848,
-          "ttft_s": 23.0
-        }
-      },
-      "sc1": {
-        "probe": "@250k",
-        "14kw": {
-          "throughput_tok_s": 2421,
-          "ttft_s": 60.11
-        }
-      }
-    },
     "glm53": {
       "sc4": {
         "probe": "@1020k",

@@ -1,24 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 
-"""DeepSeek-V3 (DeepSeek-R1-0528) prefill adapter."""
+"""Reference-only inputs for dense MLA and MoE component tests. No serving entry point."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 
 
-class DeepSeekV3Adapter(MLAPrefillAdapter):
-    # --- identity & runner defaults ---
-    name = "deepseek_v3_d_p"
+class DenseReference:
+    """Fixture for legacy single-layer checks that consume a reference checkpoint."""
+
+    name = "dense_reference"
     model_config = DeepSeekV3Config
-    hf_model_default = "models/demos/deepseek_v3/reference"
-    ttnn_cache_default = "/mnt/models/DeepSeek-R1-0528-Cache/DeepSeek-R1-0528-Cache-prefill_secure"
-    default_gate_mode = "DEVICE_FP32"
-    prefill_trace_default = "/mnt/models/deepseek-prefill-cache/golden/longbook_qa_eng_prefill_56320_nopad"
+    config_builder = None
+    config_builder_overrides_checkpoint = False
+    pretrained_mla_layer = 0
+    supports_pretrained = True
+    reference_rotary_cls = None
+    test_prefill_trace_default = None
     mla_trace_defaults = (
         "/mnt/models/deepseek-prefill-cache/golden/mla_sdpa_traces/deepseek_math_56320_sdpa_mla",
         "/mnt/models/deepseek-prefill-cache/golden/mla_sdpa_traces/deepseek_metal_56320_sdpa_mla",

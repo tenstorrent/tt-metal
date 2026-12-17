@@ -18,8 +18,8 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe7168x2048
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -66,8 +66,8 @@ def shared_expert_sub_device(mesh_device):
         # way prefill builds them.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            KimiK27Config.EMB_SIZE,
-            KimiK27Config.MOE_INTERMEDIATE_SIZE,
+            Moe7168x2048.EMB_SIZE,
+            Moe7168x2048.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_SILU,
         ),
         # Kimi-K3: one shared-expert MLP at moe_intermediate_size * num_shared_experts = 3072 * 2.
@@ -93,15 +93,15 @@ def shared_expert_sub_device(mesh_device):
         # v4_pro variant, which leaves this the only cover for that branch.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_SILU,
         ),
         # ...and the same shape on the activation the V4 checkpoints actually use.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_CLAMPED_SILU_GLU,
         ),
     ],
@@ -194,7 +194,7 @@ def test_shared_expert_pcc(
     # Only read on the clamped path. The reference's default weight init leaves the projections
     # far short of the clamp, so the gate and up weights are scaled up to reach it.
     is_clamped = activation == ACTIVATION_CLAMPED_SILU_GLU
-    clamp_limit = DeepSeekV4ProConfig.SWIGLU_LIMIT
+    clamp_limit = ProShape.SWIGLU_LIMIT
     gate_up_scale = 4.5 if is_clamped else 1.0
 
     num_devices = mesh_device.get_num_devices()

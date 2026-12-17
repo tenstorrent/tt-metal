@@ -36,9 +36,8 @@ def dflash_table():
     return table
 
 
-@pytest.mark.parametrize("model_name", ["kimi_k3", "kimi_k3_1"])
 def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
-    dflash_table, monkeypatch, tmp_path, model_name
+    dflash_table, monkeypatch, tmp_path
 ):
     table = dflash_table
     generator = torch.Generator().manual_seed(17)
@@ -60,7 +59,7 @@ def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
         assert (slot, read_len, head_dim) == (1, 32, 128)
         return actual[config_id][layer - 2, :read_len]
 
-    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter(model_name))
+    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter("kimi_k3"))
     monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *args, **kwargs: {0: 0})
     monkeypatch.setattr(prefill_producer, "_resolve_unique_id", lambda *args: 0)
     monkeypatch.setattr(prefill_producer, "_read_kv_slice", read_slice)

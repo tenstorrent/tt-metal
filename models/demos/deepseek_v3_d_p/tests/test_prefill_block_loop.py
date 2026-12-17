@@ -28,7 +28,7 @@ from loguru import logger
 from transformers import DynamicCache
 
 import ttnn
-from models.demos.common.prefill.adapter import get_adapter
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 from models.demos.deepseek_v3.demo.demo import load_prompts_from_json
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import dequantize_state_dict
@@ -51,7 +51,6 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
 )
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
-DSV3 = get_adapter("deepseek_v3_d_p")
 
 PLOT_DIR = "models/demos/deepseek_v3_d_p/tests"
 
@@ -396,7 +395,7 @@ def test_prefill_block_loop(
         hf_model = None
     else:
         logger.info(f"Creating HF model with {num_layers_hf} layers (only layer {real_layer_idx} has real weights)...")
-        hf_model = create_hf_model_with_weights(DSV3, config, num_layers_hf, hf_sd)
+        hf_model = create_hf_model_with_weights(DenseReference(), config, num_layers_hf, hf_sd)
 
     # ------------------------------------------------------------------
     # 2. Tokenize & embed (shared initial input)
