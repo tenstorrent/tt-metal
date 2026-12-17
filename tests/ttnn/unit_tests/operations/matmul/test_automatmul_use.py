@@ -298,3 +298,60 @@ def test_use_hardware_guard(device):
     amm._N.automatmul_check_supported(device)
     g = device.compute_with_storage_grid_size()
     assert g.y == 10 and g.x in (11, 12)
+
+
+# ---------------------------------------------------------------------------------------------- pinned clock (CLK)
+def test_use_pinned_clock(device):
+    """CLK (DESIGN.md §2.47): amm.set_clock(device, mhz) prices the device's plans at a pinned AICLK. The same signatures
+    at 800 and 1350 MHz: every price rises at the lower clock by at most the clock ratio (cycle terms scale, the GDDR
+    channel's own time does not; 1 % slack), the pick moves (the 1D configuration at M 128 / 192 on every QB2 die harvest of the
+    release suite), the pin is in the plan-cache key (a switch back is a cache hit), None restores the contour's plan,
+    and an out-of-range clock is a ValueError. The device's clock itself is not touched."""
+    K = N = 5120
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+
+    def call(M):
+        a, a_q = act(device, M, K)
+        y = amm.matmul(a, w)
+        info = dict(w.last_info)
+        p = pcc(ttnn.to_torch(y).float().reshape(M, N), a_q.reshape(M, K) @ w_t)  # (bf8 weight against fp32)
+        ttnn.deallocate(y)
+        ttnn.deallocate(a)
+        assert p >= 0.99, (M, p, info)
+        return info
+
+    def cfg(info):
+        return {k: v for k, v in info.items() if k not in ("t_us", "io")}
+
+    for bad in (799, 1351, float("nan")):
+        with pytest.raises(ValueError, match="AICLK range"):
+            amm.set_clock(device, bad)
+    base = {M: call(M) for M in (128, 192)}
+    assert amm.clock(device)["source"] == "contour"
+    try:
+        got = {}
+        for f in (1350, 800):
+            amm.set_clock(device, f)
+            c = amm.clock(device)
+            assert c["pin_mhz"] == f and c["source"] == "amm.set_clock", c
+            got[f] = {M: call(M) for M in (128, 192)}
+        n0 = planned()
+        amm.set_clock(device, 1350)
+        again = {M: call(M) for M in (128, 192)}
+        assert planned() == n0, "a switch back to an earlier pin re-planned (the pin is in the plan-cache key)"
+        moved = 0
+        for M in (128, 192):
+            t8, t13 = got[800][M]["t_us"], got[1350][M]["t_us"]
+            print(f"PIN M={M}: 1350 MHz {t13:.3f} us {cfg(got[1350][M])} | 800 MHz {t8:.3f} us {cfg(got[800][M])} | "
+                  f"contour {base[M]['t_us']:.3f} us")
+            assert again[M] == got[1350][M]
+            assert 1.0 < t8 / t13 <= 1350 / 800 * 1.01, (M, t8, t13)  # (1 %: DESIGN.md §2.47, a 1D term off a + b / f)
+            moved += cfg(got[800][M]) != cfg(got[1350][M])
+        assert moved >= 1, "no pick moved between 800 and 1350 MHz"
+    finally:
+        amm.set_clock(device, None)
+    assert amm.clock(device)["source"] == "contour"
+    back = {M: call(M) for M in (128, 192)}
+    assert back == base, (back, base)

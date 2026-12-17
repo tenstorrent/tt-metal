@@ -157,7 +157,8 @@ struct Plan {
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)
 // E(n) + ncb CB(n) - REPLAY_US / 10, through the measured points DISP_N / DISP_E / DISP_CB (cost_bands_internal.hpp)
-double launch_floor(const Plan& pl, std::optional<uint32_t> ncb = std::nullopt);
+// PIN-1 (DESIGN.md 2.48): at the clock f (the dispatcher's RISC work, AICLK; measured at 1.35 GHz)
+double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb = std::nullopt);
 // per-call time outside the simulated timeline at AICLK f (us): the launch gap and the kernel's preamble (fixed_us)
 double fixed_us(double f, std::optional<double> pre = std::nullopt);
 // TRC: a BANDS launch's dispatch terms (every config destination is a kernel-group rectangle of the bbox); not in t_us

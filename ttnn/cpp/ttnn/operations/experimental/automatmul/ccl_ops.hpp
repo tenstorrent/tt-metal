@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul with the tensor-parallel collectives fused in, on a (1, 4) ring mesh (port of _ccl.py's public API, X8
-// state): all_gather_matmul (y_r = act(gather(x) @ W_r)) and matmul_reduce_scatter (out_r = columns r N/4.. of
-// sum_q x_q @ W_q). Each call shape is priced once (choose_ag / choose_rs: fused vs split, FusedRS1 vs FusedRSD), its
+// automatmul with the tensor-parallel collectives fused in, on every group of one axis of a 2D mesh (QB2's (1, 4);
+// a Galaxy 8 x 4 on axis 0 or 1, GCL), each group a ring where the fabric closes it, else a line (port of _ccl.py's
+// public API, X8 state): all_gather_matmul (y_r = act(gather(x) @ W_r)) and matmul_reduce_scatter (out_r = columns
+// r N/n.. of sum_q x_q @ W_q, n dies per group). Each call shape is priced once (choose_ag / choose_rs: fused vs split, FusedRS1 vs FusedRSD), its
 // per-die programs built (device/ccl), converted to per-die argument tables and launched as one SPMD program per
 // launch where the dies' descriptors agree after conversion (_dispatch.MeshLauncher), else per die.
 

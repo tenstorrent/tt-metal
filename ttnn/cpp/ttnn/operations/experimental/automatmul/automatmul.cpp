@@ -158,7 +158,7 @@ Tensor automatmul_bands(
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -194,7 +194,7 @@ Tensor automatmul_2d(
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
@@ -280,7 +280,7 @@ Tensor automatmul_1d(
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
@@ -322,7 +322,7 @@ Tensor automatmul_rows(
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -355,7 +355,7 @@ Tensor automatmul_gather(
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
