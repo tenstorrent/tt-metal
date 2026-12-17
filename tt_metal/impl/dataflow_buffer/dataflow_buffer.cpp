@@ -1085,6 +1085,12 @@ void BindDataflowBufferToProducerConsumerKernels(
             dfb_id,
             qc.num_threads_per_cluster,
             dfb->config.num_producers);
+        TT_FATAL(
+            !dfb->config.pack_on_trisc3 || qc.uses_sfpu_pipeline_dfbs,
+            "DFB {}: pack_on_trisc3 is set but the compute producer declares no SFPU-pipeline DFBs, so its "
+            "trisc3 image compiles no DFB ops and nothing would ever post this DFB's credit. On Metal 2.0, "
+            "list this DFB in the kernel's sfpu_pipeline_produced_dfbs",
+            dfb_id);
         dfb->config.producer_risc_mask =
             static_cast<uint16_t>(((1u << dfb->config.num_producers) - 1u) << ::dfb::TENSIX_RISC_OFFSET);
     } else if (
@@ -1129,6 +1135,12 @@ void BindDataflowBufferToProducerConsumerKernels(
             dfb_id,
             qc.num_threads_per_cluster,
             dfb->config.num_consumers);
+        TT_FATAL(
+            !dfb->config.unpack_on_trisc3 || qc.uses_sfpu_pipeline_dfbs,
+            "DFB {}: unpack_on_trisc3 is set but the compute consumer declares no SFPU-pipeline DFBs, so its "
+            "trisc3 image compiles no DFB ops and nothing would ever ack this DFB's credit. On Metal 2.0, "
+            "list this DFB in the kernel's sfpu_pipeline_consumed_dfbs",
+            dfb_id);
         dfb->config.consumer_risc_mask =
             static_cast<uint16_t>(((1u << dfb->config.num_consumers) - 1u) << ::dfb::TENSIX_RISC_OFFSET);
     } else if (
