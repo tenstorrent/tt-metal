@@ -1077,6 +1077,37 @@ def _thin_sweep(config, items):
         items[:] = kept
 
 
+def _yield_slices(config, items):
+    """A module's slice test yields to the study test it is part of: `LLK_SLICE_OF = {"test_x_slice": "test_x"}` drops the slice ids whose
+    parameters the study test also selected, so a run that selects both (LLK_SWEEP_ALL=1, LLK_SWEEP_STRIDE=n) times each configuration once
+    (a configuration timed twice in one perf report fails the duplicate key check at session end). Without a study id of the same parameters
+    the slice id stays: a directory run, which leaves the study out, runs the whole slice.
+    """
+    studied = {}
+    for item in items:
+        slices = getattr(item.module, "LLK_SLICE_OF", None)
+        if slices and item.originalname in slices.values() and "[" in item.nodeid:
+            studied.setdefault((item.path, item.originalname), set()).add(
+                item.nodeid.split("[", 1)[1]
+            )
+    if not studied:
+        return
+    kept, dropped = [], []
+    for item in items:
+        study = getattr(item.module, "LLK_SLICE_OF", {}).get(item.originalname)
+        if (
+            study is not None
+            and "[" in item.nodeid
+            and item.nodeid.split("[", 1)[1] in studied.get((item.path, study), ())
+        ):
+            dropped.append(item)
+        else:
+            kept.append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = kept
+
+
 def _split_by_cost(config, items):
     """Cut the tests, in collection order, into --perf-splits chunks of equal estimated time.
 
@@ -1239,6 +1270,7 @@ def pytest_collection_modifyitems(config, items):
     _select_tests_by_op(config, items)
     _select_node_list(config, items)
     _thin_sweep(config, items)
+    _yield_slices(config, items)
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
