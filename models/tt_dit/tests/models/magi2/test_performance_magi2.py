@@ -585,18 +585,30 @@ def _tensor_bytes(t) -> int:
 
 
 def _live_device_tensors() -> dict[int, tuple]:
-    """id -> (shape, dtype, bytes per device) of the live ttnn tensors on device (Python-visible ones)."""
+    """id -> (shape, dtype, bytes per device, holder) of the live device tensors held in Python containers (ttnn
+    tensors are not tracked by the garbage collector themselves: found through the dicts, lists and tuples)."""
     import gc
 
     out, errors = {}, set()
+
+    def add(t, holder):
+        if id(t) in out:
+            return
+        try:
+            if t.is_allocated() and t.storage_type() == ttnn.StorageType.DEVICE:
+                out[id(t)] = (tuple(t.shape), str(t.dtype), _tensor_bytes(t), holder)
+        except Exception as e:  # noqa: BLE001
+            errors.add(type(e).__name__ + ": " + str(e).splitlines()[0][:120])
+
     for o in gc.get_objects():
-        if isinstance(o, ttnn.Tensor):
-            try:
-                if not o.is_allocated() or o.storage_type() != ttnn.StorageType.DEVICE:
-                    continue
-                out[id(o)] = (tuple(o.shape), str(o.dtype), _tensor_bytes(o))
-            except Exception as e:  # noqa: BLE001
-                errors.add(type(e).__name__ + ": " + str(e).splitlines()[0][:120])
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if isinstance(v, ttnn.Tensor):
+                    add(v, f"dict[{str(k)[:40]}]")
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                if isinstance(v, ttnn.Tensor):
+                    add(v, type(o).__name__)
     if errors:
         logger.info(f"REFINER MEMORY tensor scan errors: {sorted(errors)[:5]}")
     return out
