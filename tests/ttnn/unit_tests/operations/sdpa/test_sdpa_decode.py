@@ -630,7 +630,7 @@ def test_sdpa_decode_stale_kv_past_cur_pos(device, kv_dtype, block_size, k_chunk
     """inf or NaN in the K and V rows past cur_pos (an uncleared or reused cache) must not change the output."""
     torch.manual_seed(0)
     b, nh, nkv, s, d = 4, 8, 1, 256, 64
-    cur_pos = [0, 40, 100, 159]  # first row, mid-tile, mid-tile in a later chunk, last row of a tile
+    cur_pos = [0, 40, 116, 159]  # first row, top-half cut, bottom-half cut in a later chunk, last row of a tile
     q = torch.randn(1, b, nh, d)
     k = torch.randn(b, nkv, s, d)
     v = k[..., :mla_head_dim_v] if mla_head_dim_v is not None else torch.randn(b, nkv, s, d)
