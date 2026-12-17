@@ -63,7 +63,9 @@ FORCE_INLINE uint64_t self_address(uint32_t local_address, uint8_t noc) {
     return NOC_ATT_LOCAL_WINDOW_BASE | local_address;
 }
 
-FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_address) {
+// Not inlined: each inlined copy keeps the resolved tile and the window checks in its caller's frame, and a
+// kernel that names many L1 banks pays that once per call site. See tenstorrent/tt-metal#69182.
+inline __attribute__((noinline, flatten)) uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_address) {
     // The packed word is a host coordinate ((y << NOC_ADDR_NODE_ID_BITS) | x, as
     // in the L1 bank table, go messages and CQ state). resolve_host_coordinate
     // adds the map's frame offset before looking it up in the endpoint tables.
