@@ -11,6 +11,9 @@
 #else
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #endif
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+#include "api/dataflow/dfb_binding_token.h"
+#endif
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
 #include "api/tensor/tensor_accessor.h"
 #endif
@@ -19,152 +22,100 @@
 // factory declares each by the lower_snake name used here; the kernels read them as args::<name>, dfb::<name> and
 // tensor::<name>.
 //
-// Every kernel names all of its dataflow buffer ids at namespace scope, including the ones its variant never touches
-// (a discarded if-constexpr branch still names them), but the host binds a buffer to a kernel only where it produces or
-// consumes it. The factory therefore defines GN_DFB_<NAME> on a kernel for each buffer it binds; an unbound id is a
-// placeholder that no executed code reads.
-//
 // Kernels in the program: the readers (NCRISC), the writers (BRISC) and the compute kernels, each group holding only
 // the kernels its variant creates:
 //   readers  [NoC pairing (read NOC0, write NOC1), swapped pairing (read NOC1)]
 //   writers  [root, root swapped, member, member swapped]
 //   compute  [root, member]
-namespace groupnorm_kernel_args {
-
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
-namespace cb {
-// Placeholders sit above every real id (at most 25 buffers, ids 0..24) and below the 32 CB slots of Wormhole. The
-// buffers paired in one tilize / untilize instantiation get distinct placeholders: the helpers static_assert that
+// Every kernel names all of the dataflow buffers as dfb::<name>, including the ones its variant never touches (a
+// discarded if-constexpr branch still names them), but the host binds a buffer to a kernel only where it produces or
+// consumes it and defines GN_DFB_<NAME> for it. An unbound name gets a placeholder token here that no executed code
+// reads. Placeholders sit above every real id (at most 25 buffers, ids 0..24) and below the 32 CB slots of Wormhole;
+// the buffers paired in one tilize / untilize instantiation get distinct ones, since the helpers static_assert that
 // input and output differ even in code a variant never runs.
-constexpr uint32_t UNBOUND = 26;
-#ifdef GN_DFB_INPUT_RM
-constexpr uint32_t INPUT_RM = dfb::input_rm;  // sharded RM: the input shard
-#else
-constexpr uint32_t INPUT_RM = UNBOUND + 1;  // sharded RM: the input shard
+namespace dfb {
+inline constexpr uint16_t GN_UNBOUND = 26;
+#ifndef GN_DFB_INPUT_RM
+constexpr DFBBindingToken<> input_rm{GN_UNBOUND + 1};  // sharded RM: the input shard
 #endif
-#ifdef GN_DFB_OUTPUT_RM
-constexpr uint32_t OUTPUT_RM = dfb::output_rm;  // sharded RM: the output shard
-#else
-constexpr uint32_t OUTPUT_RM = UNBOUND + 4;  // sharded RM: the output shard
+#ifndef GN_DFB_OUTPUT_RM
+constexpr DFBBindingToken<> output_rm{GN_UNBOUND + 4};  // sharded RM: the output shard
 #endif
-#ifdef GN_DFB_INPUT_TILES
-constexpr uint32_t INPUT_TILES = dfb::input_tiles;  // input ring, pass-1 view (alias group A)
-#else
-constexpr uint32_t INPUT_TILES = UNBOUND + 2;  // input ring, pass-1 view (alias group A)
+#ifndef GN_DFB_INPUT_TILES
+constexpr DFBBindingToken<> input_tiles{GN_UNBOUND + 2};  // input ring, pass-1 view (alias group A)
 #endif
-#ifdef GN_DFB_INPUT_KEEP
-constexpr uint32_t INPUT_KEEP = dfb::input_keep;  // input ring, pass-2 view (alias group A)
-#else
-constexpr uint32_t INPUT_KEEP = UNBOUND;  // input ring, pass-2 view (alias group A)
+#ifndef GN_DFB_INPUT_KEEP
+constexpr DFBBindingToken<> input_keep{GN_UNBOUND};  // input ring, pass-2 view (alias group A)
 #endif
-#ifdef GN_DFB_INPUT_F32
-constexpr uint32_t INPUT_F32 = dfb::input_f32;  // input ring, Float32 input's UnpackToDest view (alias group A)
-#else
-constexpr uint32_t INPUT_F32 = UNBOUND;  // input ring, Float32 input's UnpackToDest view (alias group A)
+#ifndef GN_DFB_INPUT_F32
+constexpr DFBBindingToken<> input_f32{GN_UNBOUND};  // input ring, Float32 input's UnpackToDest view (alias group A)
 #endif
-#ifdef GN_DFB_OUTPUT_TILES
-constexpr uint32_t OUTPUT_TILES =
-    dfb::output_tiles;  // interleaved: the writer's output share; sharded TILE: the output shard
-#else
-constexpr uint32_t OUTPUT_TILES = UNBOUND;  // interleaved: the writer's output share; sharded TILE: the output shard
+#ifndef GN_DFB_OUTPUT_TILES
+constexpr DFBBindingToken<> output_tiles{
+    GN_UNBOUND};  // interleaved: the writer's output share; sharded TILE: the output shard
 #endif
-#ifdef GN_DFB_NEG_ONE
-constexpr uint32_t NEG_ONE = dfb::neg_one;  // constant -1 (bf16)
-#else
-constexpr uint32_t NEG_ONE = UNBOUND;  // constant -1 (bf16)
+#ifndef GN_DFB_NEG_ONE
+constexpr DFBBindingToken<> neg_one{GN_UNBOUND};  // constant -1 (bf16)
 #endif
-#ifdef GN_DFB_SUM_ACC
-constexpr uint32_t SUM_ACC = dfb::sum_acc;  // alias group E
-#else
-constexpr uint32_t SUM_ACC = UNBOUND;  // alias group E
+#ifndef GN_DFB_SUM_ACC
+constexpr DFBBindingToken<> sum_acc{GN_UNBOUND};  // alias group E
 #endif
-#ifdef GN_DFB_SUMSQ_ACC
-constexpr uint32_t SUMSQ_ACC = dfb::sumsq_acc;  // alias group C
-#else
-constexpr uint32_t SUMSQ_ACC = UNBOUND;  // alias group C
+#ifndef GN_DFB_SUMSQ_ACC
+constexpr DFBBindingToken<> sumsq_acc{GN_UNBOUND};  // alias group C
 #endif
-#ifdef GN_DFB_CHAN_SCALE
-constexpr uint32_t CHAN_SCALE = dfb::chan_scale;  // alias group E
-#else
-constexpr uint32_t CHAN_SCALE = UNBOUND;  // alias group E
+#ifndef GN_DFB_CHAN_SCALE
+constexpr DFBBindingToken<> chan_scale{GN_UNBOUND};  // alias group E
 #endif
-#ifdef GN_DFB_CHAN_WORK
-constexpr uint32_t CHAN_WORK = dfb::chan_work;  // alias group C
-#else
-constexpr uint32_t CHAN_WORK = UNBOUND;  // alias group C
+#ifndef GN_DFB_CHAN_WORK
+constexpr DFBBindingToken<> chan_work{GN_UNBOUND};  // alias group C
 #endif
-#ifdef GN_DFB_GROUP_MAP
-constexpr uint32_t GROUP_MAP = dfb::group_map;
-#else
-constexpr uint32_t GROUP_MAP = UNBOUND;
+#ifndef GN_DFB_GROUP_MAP
+constexpr DFBBindingToken<> group_map{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_GAMMA_ROWS
-constexpr uint32_t GAMMA_ROWS = dfb::gamma_rows;  // gamma map (+ beta map)
-#else
-constexpr uint32_t GAMMA_ROWS = UNBOUND;  // gamma map (+ beta map)
+#ifndef GN_DFB_GAMMA_ROWS
+constexpr DFBBindingToken<> gamma_rows{GN_UNBOUND};  // gamma map (+ beta map)
 #endif
-#ifdef GN_DFB_LOCAL_PARTIALS
-constexpr uint32_t LOCAL_PARTIALS = dfb::local_partials;
-#else
-constexpr uint32_t LOCAL_PARTIALS = UNBOUND;
+#ifndef GN_DFB_LOCAL_PARTIALS
+constexpr DFBBindingToken<> local_partials{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_GATHERED_PARTIALS
-constexpr uint32_t GATHERED_PARTIALS = dfb::gathered_partials;
-#else
-constexpr uint32_t GATHERED_PARTIALS = UNBOUND;
+#ifndef GN_DFB_GATHERED_PARTIALS
+constexpr DFBBindingToken<> gathered_partials{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_STATS_OUT
-constexpr uint32_t STATS_OUT = dfb::stats_out;
-#else
-constexpr uint32_t STATS_OUT = UNBOUND;
+#ifndef GN_DFB_STATS_OUT
+constexpr DFBBindingToken<> stats_out{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_GROUP_STATS
-constexpr uint32_t GROUP_STATS = dfb::group_stats;
-#else
-constexpr uint32_t GROUP_STATS = UNBOUND;
+#ifndef GN_DFB_GROUP_STATS
+constexpr DFBBindingToken<> group_stats{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_AFFINE_STAGING
-constexpr uint32_t AFFINE_STAGING = dfb::affine_staging;
-#else
-constexpr uint32_t AFFINE_STAGING = UNBOUND;
+#ifndef GN_DFB_AFFINE_STAGING
+constexpr DFBBindingToken<> affine_staging{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_PILOT_ROWS
-constexpr uint32_t PILOT_ROWS = dfb::pilot_rows;
-#else
-constexpr uint32_t PILOT_ROWS = UNBOUND;
+#ifndef GN_DFB_PILOT_ROWS
+constexpr DFBBindingToken<> pilot_rows{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_GROUP_SHIFT
-constexpr uint32_t GROUP_SHIFT = dfb::group_shift;
-#else
-constexpr uint32_t GROUP_SHIFT = UNBOUND;
+#ifndef GN_DFB_GROUP_SHIFT
+constexpr DFBBindingToken<> group_shift{GN_UNBOUND};
 #endif
-#ifdef GN_DFB_RM_STAGE_IN
-constexpr uint32_t RM_STAGE_IN = dfb::rm_stage_in;  // alias group F
-#else
-constexpr uint32_t RM_STAGE_IN = UNBOUND + 3;  // alias group F
+#ifndef GN_DFB_RM_STAGE_IN
+constexpr DFBBindingToken<> rm_stage_in{GN_UNBOUND + 3};  // alias group F
 #endif
-#ifdef GN_DFB_RM_STAGE_OUT
-constexpr uint32_t RM_STAGE_OUT = dfb::rm_stage_out;  // alias group F
-#else
-constexpr uint32_t RM_STAGE_OUT = UNBOUND + 5;  // alias group F
+#ifndef GN_DFB_RM_STAGE_OUT
+constexpr DFBBindingToken<> rm_stage_out{GN_UNBOUND + 5};  // alias group F
 #endif
-#ifdef GN_DFB_OUTPUT_B
-constexpr uint32_t OUTPUT_B = dfb::output_b;  // interleaved: the reader's output share
-#else
-constexpr uint32_t OUTPUT_B = UNBOUND;  // interleaved: the reader's output share
+#ifndef GN_DFB_OUTPUT_B
+constexpr DFBBindingToken<> output_b{GN_UNBOUND};  // interleaved: the reader's output share
 #endif
-#ifdef GN_DFB_OUT_SEQ_A
-constexpr uint32_t OUT_SEQ_A = dfb::out_seq_a;  // -> writer
-#else
-constexpr uint32_t OUT_SEQ_A = UNBOUND;  // -> writer
+#ifndef GN_DFB_OUT_SEQ_A
+constexpr DFBBindingToken<> out_seq_a{GN_UNBOUND};  // -> writer
 #endif
-#ifdef GN_DFB_OUT_SEQ_B
-constexpr uint32_t OUT_SEQ_B = dfb::out_seq_b;  // -> reader
-#else
-constexpr uint32_t OUT_SEQ_B = UNBOUND;  // -> reader
+#ifndef GN_DFB_OUT_SEQ_B
+constexpr DFBBindingToken<> out_seq_b{GN_UNBOUND};  // -> reader
 #endif
-}  // namespace cb
+}  // namespace dfb
 #endif
+
+namespace groupnorm_kernel_args {
 
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
 // A tensor binding's accessor at the page size the kernel is given (the tensor's buffer page size, not the binding's

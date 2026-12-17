@@ -6,29 +6,29 @@
 //
 // Once per kernel, after block 0's last pass-1 push: group map and the affine map ring zeroed by NoC writes (one
 // tile from MEM_ZEROS, then whole-tile self-copies of it), then the map's one-hot halfword stores. On unit roots,
-// MEM_ZEROS writes over cb_group_shift at the first pilot step (only its row 0 is rewritten per block).
+// MEM_ZEROS writes over dfb::group_shift at the first pilot step (only its row 0 is rewritten per block).
 // GN_MAP_ALIASED (sharded): the group map is the start of the affine map ring, so the affine maps are built only after
 // compute pops the map (its one collapse) and the map's ones are zeroed again.
 // Per block (one unit = image n, channel slice s, rows [row_start, row_start + rows_core)):
-//   pilot : image row PILOT_ROW (interleaved; sharded: row 0) of the slice -> staging -> cb_pilot_rows (row 0:
+//   pilot : image row PILOT_ROW (interleaved; sharded: row 0) of the slice -> staging -> dfb::pilot_rows (row 0:
 //           -k, k the shift of each lane's group = the median of the group's first, middle and last channel in
 //           that row; pass 1 accumulates x + (-k)) and, on the unit root,
-//           cb_group_shift (lane g = +k of group g, row 0 only, pushed at once); read together with chunk 0, built
+//           dfb::group_shift (lane g = +k of group g, row 0 only, pushed at once); read together with chunk 0, built
 //           after a pass-1 credit push
-//   pass 1: chunks 0..B-1 -> the input ring (TILE: both views, lockstep) or cb_input_rm sticks (RM);
+//   pass 1: chunks 0..B-1 -> the input ring (TILE: both views, lockstep) or dfb::input_rm sticks (RM);
 //           compute keeps the last K chunks on the keep view
 //   affine: gamma / beta slices -> staging (read issued after the last pass-1 push, ahead of the map build) -> the
 //           expand matmul's gamma map (gamma[c] at row g(c), column c's lane) + beta map (row 0 = -beta[c]),
-//           cb_gamma_rows (stall shadow of the combine)
-//   pass 2: re-read chunks 0..B-K-1 -> the input ring (cb_input_rm for RM)
+//           dfb::gamma_rows (stall shadow of the combine)
+//   pass 2: re-read chunks 0..B-K-1 -> the input ring (dfb::input_rm for RM)
 //   output share (DRAM interleaved): compute packs each pass-2 chunk for whichever DM RISC has a free output slot
-//           (the writer's cb_output_tiles preferred, else this RISC's cb_output_b) and names the chunk's pass-2
-//           index q on that consumer's sequence CB (cb_out_seq_b here; END closes the block). This RISC writes its
-//           share to DRAM on its own NoC: it drains cb_output_b while a pass-2 re-read waits for ring room, then
+//           (the writer's dfb::output_tiles preferred, else this RISC's dfb::output_b) and names the chunk's pass-2
+//           index q on that consumer's sequence CB (dfb::out_seq_b here; END closes the block). This RISC writes its
+//           share to DRAM on its own NoC: it drains dfb::output_b while a pass-2 re-read waits for ring room, then
 //           to END after the block's last re-read. Both NoCs carry pass-2 writes, in proportion to how fast each
 //           drains (a pass-2 writer on NOC0 is ~6x slower per chunk than on NOC1 in DRAM-congested units).
 // Every chunk pushes the nominal T pages (ragged tail: only rows_valid tile-rows transferred).
-// SHARDED: the input CB (TILE: the ring, RM: cb_input_rm) is backed on this core's own shard, so a chunk is
+// SHARDED: the input CB (TILE: the ring, RM: dfb::input_rm) is backed on this core's own shard, so a chunk is
 // a credit push with no data movement; the pilot comes from the unit root's shard (row 0 of the image).
 //
 // A slice lane v (0 .. W*32) holds channel s*P + (v mod P), P = MAP_PERIOD: P = W*32 except a sharded RM
@@ -41,7 +41,7 @@
 // as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input with
 // compute's SFPU shift (SFPU_SHIFT): there it is the full Float32 sample, and the pilot rows are Float32 with -k on
 // rows 0..3. The group map and -1 tile stay bf16; the affine maps take gamma /
-// beta's format (cb_gamma_rows page = AMAP_TILE_BYTES).
+// beta's format (dfb::gamma_rows page = AMAP_TILE_BYTES).
 //
 // Raw stores: map / affine-map one-hot stores and pilot row-0 copies have no helper
 // (generate_index_tile writes a ramp, fill_tile_column writes all 32 rows); DRAM reads are TensorAccessor.
@@ -62,17 +62,6 @@
 
 namespace {
 namespace gn_args = ::groupnorm_kernel_args;
-constexpr uint32_t cb_input_rm = gn_args::cb::INPUT_RM;
-constexpr uint32_t cb_input_tiles = gn_args::cb::INPUT_TILES;  // input ring, pass-1 view (alias group A)
-constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;    // input ring, pass-2 view (pushed in lockstep)
-constexpr uint32_t cb_group_map = gn_args::cb::GROUP_MAP;
-constexpr uint32_t cb_gamma_rows = gn_args::cb::GAMMA_ROWS;  // the expand matmul's in1: gamma map (+ beta map)
-constexpr uint32_t cb_affine_staging = gn_args::cb::AFFINE_STAGING;
-constexpr uint32_t cb_pilot_rows = gn_args::cb::PILOT_ROWS;
-constexpr uint32_t cb_group_shift = gn_args::cb::GROUP_SHIFT;
-constexpr uint32_t cb_rm_stage_in = gn_args::cb::RM_STAGE_IN;  // sharded RM: staged partial / image-mixed rows
-constexpr uint32_t cb_output_b = gn_args::cb::OUTPUT_B;        // DRAM interleaved: this RISC's share of the output
-constexpr uint32_t cb_out_seq_b = gn_args::cb::OUT_SEQ_B;      // pass-2 index of each chunk packed into cb_output_b
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
 // The byte layout the planner sizes the CBs and the staging by (args header).
@@ -275,8 +264,8 @@ void kernel_main() {
         IN_BFP8 ? (IN_TILE_BYTES == BFP8_EXP_BYTES + 1024 && !IS_RM && !SHARDED) : (IN_ELEM == 2 || IN_ELEM == 4),
         "bf16 or Float32 input, or bfloat8_b TILE interleaved");
     static_assert(AFF_ELEM == 2 || AFF_ELEM == 4, "bf16 or Float32 affine maps");
-    // GN_MAP_ALIASED: the group map shares cb_gamma_rows' first W bf16 tiles (planner Plan::map_aliased). A define, so
-    // other binaries are unchanged.
+    // GN_MAP_ALIASED: the group map shares dfb::gamma_rows' first W bf16 tiles (planner Plan::map_aliased). A define,
+    // so other binaries are unchanged.
 #ifdef GN_MAP_ALIASED
     constexpr bool MAP_ALIASED = true;
 #else
@@ -353,7 +342,8 @@ void kernel_main() {
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
     const uint32_t K = resident_chunks < num_chunks ? resident_chunks : num_chunks;
     const uint32_t first_resident = num_chunks - K;
-    const uint32_t staging = get_write_ptr(cb_affine_staging);
+    DataflowBuffer affine_staging_dfb(dfb::affine_staging);
+    const uint32_t staging = affine_staging_dfb.get_write_ptr();
     volatile tt_l1_ptr uint16_t* sv = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging);
     // k per group lane (bf16 bits; SFPU shift: Float32 bits): pilot rows, group shift and (RM staged) the k stick are
     // built from it.
@@ -380,11 +370,12 @@ void kernel_main() {
         }
     };
 
-    // One output chunk at the front of cb_output_b -> DRAM: rows_valid tile rows from image tile row row0g
+    // One output chunk at the front of dfb::output_b -> DRAM: rows_valid tile rows from image tile row row0g
     // (n * HT + row0), the writer's page walk; the slice's w_blk valid tiles of each W-tile ring row.
     auto write_b_chunk = [&](uint32_t row0g, uint32_t rows_valid, uint32_t wt0, uint32_t w_blk) {
-        cb_wait_front(cb_output_b, T);
-        const uint32_t src0 = get_read_ptr(cb_output_b);
+        DataflowBuffer output_b_dfb(dfb::output_b);
+        output_b_dfb.wait_front(T);
+        const uint32_t src0 = output_b_dfb.get_read_ptr();
         for (uint32_t r = 0; r < rows_valid; ++r) {
             const uint32_t tile0 = (row0g + r) * WT_TOTAL + wt0;
             uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
@@ -394,7 +385,7 @@ void kernel_main() {
             }
         }
         noc_async_writes_flushed();
-        cb_pop_front(cb_output_b, T);
+        output_b_dfb.pop_front(T);
     };
 
     // Group map M (W tiles): element (slice lane r, group lane l) = 1.0 iff slice lane r holds a channel of group
@@ -403,12 +394,13 @@ void kernel_main() {
     // critical path, after the last pass-1 chunk push of block 0.
     auto build_map = [&](uint32_t l0, uint32_t off0, uint32_t vc) {
         MaybeDeviceZoneScope("r_map_setup");
-        cb_reserve_back(cb_group_map, W);
+        DataflowBuffer group_map_dfb(dfb::group_map);
+        group_map_dfb.reserve_back(W);
         // Zeros: one tile from MEM_ZEROS, then whole-tile self-copies of it into the map's other W - 1 tiles and
         // (gamma) the whole affine map ring, whose off-position elements then stay zero across blocks (the one-hot
         // positions are block-invariant and the ring returns to its base). NoC writes, one state per size (each
         // issue programs only the two addresses): the write barrier does not wait on the gamma / beta read.
-        const uint32_t map_base = get_write_ptr(cb_group_map);
+        const uint32_t map_base = group_map_dfb.get_write_ptr();
         noc_async_write_one_packet_set_state(get_noc_addr(map_base), MEM_ZEROS_SIZE);
         for (uint32_t off = 0; off < BF16_TILE_BYTES; off += MEM_ZEROS_SIZE) {
             noc_async_write_one_packet_with_state(MEM_ZEROS_BASE, map_base + off);
@@ -421,8 +413,9 @@ void kernel_main() {
         if constexpr (HAS_GAMMA) {
             // The affine maps in 2 KB steps of the zero tile (a Float32 map tile is two of them).
             constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
-            cb_reserve_back(cb_gamma_rows, AMAP_TILES);
-            const uint32_t am_base = get_write_ptr(cb_gamma_rows);
+            DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+            gamma_rows_dfb.reserve_back(AMAP_TILES);
+            const uint32_t am_base = gamma_rows_dfb.get_write_ptr();
             for (uint32_t off = 0; off < AMAP_TILES * AMAP_TILE_BYTES; off += BF16_TILE_BYTES) {
                 noc_async_write_one_packet_with_state(map_base, am_base + off);
             }
@@ -444,19 +437,22 @@ void kernel_main() {
         if (last != nullptr) {
             drain_store(last);
         }
-        cb_push_back(cb_group_map, W);
+        group_map_dfb.push_back(W);
     };
 
 #ifdef GN_MAP_ALIASED
     // Wait until compute pops the group map, then put its ones back to zero, so the gamma / beta maps built over the
-    // same bytes have zeros off their own positions. The map CB spans the whole cb_gamma_rows allocation, so waiting
+    // same bytes have zeros off their own positions. The map CB spans the whole dfb::gamma_rows allocation, so waiting
     // for W free pages would not wait at all: wait for every page.
     auto release_map = [&](uint32_t l0, uint32_t off0, uint32_t vc) {
         MaybeDeviceZoneScope("r_map_release");
         constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
         constexpr uint32_t MAP_CB_PAGES = AMAP_TILES * AMAP_TILE_BYTES / BF16_TILE_BYTES;
-        cb_reserve_back(cb_group_map, MAP_CB_PAGES);
-        volatile tt_l1_ptr uint16_t* map = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_gamma_rows));
+        DataflowBuffer group_map_dfb(dfb::group_map);
+        DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+        group_map_dfb.reserve_back(MAP_CB_PAGES);
+        volatile tt_l1_ptr uint16_t* map =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(gamma_rows_dfb.get_write_ptr());
         for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
             const uint32_t r = v & 31;
             volatile tt_l1_ptr uint16_t* p =
@@ -469,16 +465,17 @@ void kernel_main() {
 #endif
 
     // ---------------- Shift rows from kv: lane v -> k of its group lane ----------------
-    // cb_pilot_rows (bf16): -k (sign bit flipped: exact), the srcB operand of pass 1's x + (-k), a row broadcast:
+    // dfb::pilot_rows (bf16): -k (sign bit flipped: exact), the srcB operand of pass 1's x + (-k), a row broadcast:
     // the unpacker reads only row 0 (faces 0/1), so rows 1..31 are never zeroed (Float32 input: rows 0..3, read by
     // the SFPU; rows 4..31 are copied to DEST but never read). Padding lanes keep whatever they
-    // held (compute masks / skips them). cb_group_shift (root, Float32): +k per group lane in row 0, 0 past the
+    // held (compute masks / skips them). dfb::group_shift (root, Float32): +k per group lane in row 0, 0 past the
     // unit's lanes (rows 1..31 stay zero).
     auto build_shift_rows = [&](uint32_t l0, uint32_t off0, uint32_t vc, uint32_t lanes, uint32_t blk) {
         {
             MaybeDeviceZoneScope("r_shift_rows");
-            cb_reserve_back(cb_pilot_rows, W);
-            const uint32_t pbase = get_write_ptr(cb_pilot_rows);
+            DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
+            pilot_rows_dfb.reserve_back(W);
+            const uint32_t pbase = pilot_rows_dfb.get_write_ptr();
             volatile tt_l1_ptr uint32_t* last32 = nullptr;
             volatile tt_l1_ptr uint16_t* last16 = nullptr;
             for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
@@ -504,11 +501,12 @@ void kernel_main() {
             if (last16 != nullptr) {
                 drain_store(last16);
             }
-            cb_push_back(cb_pilot_rows, W);  // compute's pass-1 moments walk starts here
+            pilot_rows_dfb.push_back(W);  // compute's pass-1 moments walk starts here
         }
         if (is_root) {
-            cb_reserve_back(cb_group_shift, 1);
-            const uint32_t gs = get_write_ptr(cb_group_shift);
+            DataflowBuffer group_shift_dfb(dfb::group_shift);
+            group_shift_dfb.reserve_back(1);
+            const uint32_t gs = group_shift_dfb.get_write_ptr();
             if (blk == 0) {
                 // Without EXACT_MOMENTS, compute forms -k on every row as (-1 tile) x [k row; zeros]; with it, compute
                 // copies the tile to DEST as is. Rows 1..31 must be zero (once: only row 0 is rewritten per block)
@@ -525,7 +523,7 @@ void kernel_main() {
                 gv[row0_lane(g)] = g < lanes ? (F32_IN ? kv[g] : kv[g] << 16) : 0;
             }
             drain_store(gv + row0_lane(31));
-            cb_push_back(cb_group_shift, 1);
+            group_shift_dfb.push_back(1);
         }
     };
 
@@ -575,7 +573,7 @@ void kernel_main() {
     };
 
     // ---------------- Affine expand maps ----------------
-    // cb_gamma_rows holds the expand matmul's in1, [group lane x channel] per tile (not transposed): W "gamma map"
+    // dfb::gamma_rows holds the expand matmul's in1, [group lane x channel] per tile (not transposed): W "gamma map"
     // tiles, element (g(c), lane of c) = gamma[c], then (beta) W "beta map" tiles with row 0 = -beta[c]. compute:
     // a = rstd x gmap, b' = [mean*rstd, e] x [gmap; bmap] (e = 1), so b' = mean*rstd*gamma - beta. Adjacent channels
     // of one group are adjacent halfwords of one row, so both maps are word copies of the staged slice (even
@@ -584,7 +582,8 @@ void kernel_main() {
         if constexpr (HAS_GAMMA) {
             MaybeDeviceZoneScope("r_affine");
             constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
-            cb_reserve_back(cb_gamma_rows, AMAP_TILES);
+            DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
+            gamma_rows_dfb.reserve_back(AMAP_TILES);
             noc_async_read_barrier();
             if constexpr (AFF_BFP8) {
                 // bfloat8_b gamma / beta: each staged face's 16 row-0 mantissas -> 16 bf16 values over the same 64 B
@@ -608,7 +607,7 @@ void kernel_main() {
                     }
                 }
             }
-            const uint32_t am = get_write_ptr(cb_gamma_rows);
+            const uint32_t am = gamma_rows_dfb.get_write_ptr();
             volatile tt_l1_ptr uint32_t* last32 = nullptr;
             volatile tt_l1_ptr uint16_t* last16 = nullptr;
             if constexpr (AFF_ELEM == 4 || CG % 2 == 0) {
@@ -674,7 +673,7 @@ void kernel_main() {
             if (last16 != nullptr) {
                 drain_store(last16);
             }
-            cb_push_back(cb_gamma_rows, AMAP_TILES);
+            gamma_rows_dfb.push_back(AMAP_TILES);
         }
     };
 
@@ -738,7 +737,7 @@ void kernel_main() {
             }
         }
         // The middle and last channel of each lane's group (k = the median of the three samples): one 16 B slot each
-        // in cb_pilot_rows, which nothing reads before build_shift_rows overwrites it (one block per kernel).
+        // in dfb::pilot_rows, which nothing reads before build_shift_rows overwrites it (one block per kernel).
         // (col, byte offset in the source shard, scratch slot) of sample j (0: middle, 1: last) of lane l.
         [[maybe_unused]] auto extra_sample = [&](uint32_t l, uint32_t j, uint32_t& col) {
             const uint32_t c = l * CG + (j == 0 ? CG / 2 : CG - 1);
@@ -750,8 +749,9 @@ void kernel_main() {
         [[maybe_unused]] uint32_t kscratch = 0;
         if constexpr (CG > 1) {
             static_assert(2 * MAX_LANES * PILOT_SLOT_BYTES <= 2048, "extra pilot slots fit one bf16 pilot page");
-            cb_reserve_back(cb_pilot_rows, W);
-            kscratch = get_write_ptr(cb_pilot_rows);
+            DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
+            pilot_rows_dfb.reserve_back(W);
+            kscratch = pilot_rows_dfb.get_write_ptr();
             // Per sample j the source column only grows with l: one NoC state per column run (the unit root issues
             // 2 * g_unit reads ahead of the pass-1 walk).
             for (uint32_t j = 0; j < 2; ++j) {
@@ -776,14 +776,17 @@ void kernel_main() {
 
         // Pass-1 credits: the chunks are resident in this core's shard, so a credit push is all compute needs.
         if constexpr (!IS_RM) {
-            cb_reserve_back(cb_input_tiles, num_chunks * T);
-            cb_reserve_back(cb_input_keep, num_chunks * T);
-            cb_push_back(cb_input_tiles, num_chunks * T);
-            cb_push_back(cb_input_keep, num_chunks * T);
+            DataflowBuffer x_dfb(dfb::input_tiles);
+            DataflowBuffer input_keep_dfb(dfb::input_keep);
+            x_dfb.reserve_back(num_chunks * T);
+            input_keep_dfb.reserve_back(num_chunks * T);
+            x_dfb.push_back(num_chunks * T);
+            input_keep_dfb.push_back(num_chunks * T);
         } else {
             const uint32_t pages = OPS ? rm_credit_pages : num_chunks * T;
-            cb_reserve_back(cb_input_rm, pages);
-            cb_push_back(cb_input_rm, pages);
+            DataflowBuffer rm_dfb(dfb::input_rm);
+            rm_dfb.reserve_back(pages);
+            rm_dfb.push_back(pages);
         }
 
         noc_async_read_barrier();
@@ -846,8 +849,9 @@ void kernel_main() {
                     drain_store(sv + P - 1);
                 }
             }
-            cb_reserve_back(cb_rm_stage_in, n_staged * W);
-            const uint32_t stage_base = get_write_ptr(cb_rm_stage_in);
+            DataflowBuffer st_dfb(dfb::rm_stage_in);
+            st_dfb.reserve_back(n_staged * W);
+            const uint32_t stage_base = st_dfb.get_write_ptr();
             const uint32_t tmpl = stage_base + n_staged * TR_BYTES;
             noc_async_write(staging, get_noc_addr(tmpl), STICK);
             noc_async_write_barrier();
@@ -873,7 +877,7 @@ void kernel_main() {
             }
             noc_async_write_barrier();
             noc_async_read_barrier();
-            cb_push_back(cb_rm_stage_in, n_staged * W);
+            st_dfb.push_back(n_staged * W);
         }
 
         // After the pilot work (which frees the staging): the gamma / beta slices' DRAM reads land behind the map
@@ -888,9 +892,10 @@ void kernel_main() {
         if constexpr (IS_RM && !OPS) {
             // Pass-2 re-read credits (partial residency): the shard FIFO wraps to the non-resident head; each
             // reserve waits for compute to free the ring slot.
+            DataflowBuffer rm_dfb(dfb::input_rm);
             for (uint32_t j = 0; j < first_resident; ++j) {
-                cb_reserve_back(cb_input_rm, T);
-                cb_push_back(cb_input_rm, T);
+                rm_dfb.reserve_back(T);
+                rm_dfb.push_back(T);
             }
         }
         return;
@@ -1041,23 +1046,25 @@ void kernel_main() {
         const uint32_t g_blk = vc / CG;
         // Output share (DRAM interleaved).
         bool b_done = false;
-        // One cb_output_b chunk if its index and data are both there (block: wait for them); END ends the share.
+        // One dfb::output_b chunk if its index and data are both there (block: wait for them); END ends the share.
         auto try_b = [&](bool block) {
-            if (!block && !cb_pages_available_at_front(cb_out_seq_b, 1)) {
+            DataflowBuffer out_seq_b_dfb(dfb::out_seq_b);
+            DataflowBuffer output_b_dfb(dfb::output_b);
+            if (!block && !out_seq_b_dfb.pages_available_at_front(1)) {
                 return;
             }
-            cb_wait_front(cb_out_seq_b, 1);
+            out_seq_b_dfb.wait_front(1);
             invalidate_l1_cache();
-            const uint32_t q = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_out_seq_b));
+            const uint32_t q = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_seq_b_dfb.get_read_ptr());
             if (q == OUT_SEQ_END) {
-                cb_pop_front(cb_out_seq_b, 1);
+                out_seq_b_dfb.pop_front(1);
                 b_done = true;
                 return;
             }
-            if (!block && !cb_pages_available_at_front(cb_output_b, T)) {
+            if (!block && !output_b_dfb.pages_available_at_front(T)) {
                 return;
             }
-            cb_pop_front(cb_out_seq_b, 1);
+            out_seq_b_dfb.pop_front(1);
             const uint32_t j = q < K ? first_resident + q : q - K;  // pass-2 order: resident tail, then the head
             const uint32_t rows_left = rows_core - j * CHUNK_HT;
             write_b_chunk(n * HT + row_start + j * CHUNK_HT, rows_left < CHUNK_HT ? rows_left : CHUNK_HT, wt0, w_blk);
@@ -1100,13 +1107,13 @@ void kernel_main() {
 
             {
                 // Back-pressure: compute has not freed the ring slot yet.
-                // Pass-2 re-read: compute may be blocked on cb_output_b (this RISC's share), so write the share
+                // Pass-2 re-read: compute may be blocked on dfb::output_b (this RISC's share), so write the share
                 // out while the ring has no room for the next chunk.
                 if (step > num_chunks) {
                     for (;;) {
-                        const bool room = IS_RM ? cb_pages_reservable_at_back(cb_input_rm, T)
-                                                : cb_pages_reservable_at_back(cb_input_tiles, T) &&
-                                                      cb_pages_reservable_at_back(cb_input_keep, T);
+                        const bool room = IS_RM ? DataflowBuffer(dfb::input_rm).pages_reservable_at_back(T)
+                                                : DataflowBuffer(dfb::input_tiles).pages_reservable_at_back(T) &&
+                                                      DataflowBuffer(dfb::input_keep).pages_reservable_at_back(T);
                         if (room) {
                             break;
                         }
@@ -1116,14 +1123,18 @@ void kernel_main() {
                     }
                 }
                 if constexpr (IS_RM) {
-                    cb_reserve_back(cb_input_rm, T);
+                    DataflowBuffer rm_dfb(dfb::input_rm);
+                    rm_dfb.reserve_back(T);
                 } else {
                     // Both views must have room: the keep view still holds the resident tail until pass 2.
-                    cb_reserve_back(cb_input_tiles, T);
-                    cb_reserve_back(cb_input_keep, T);
+                    DataflowBuffer x_dfb(dfb::input_tiles);
+                    DataflowBuffer input_keep_dfb(dfb::input_keep);
+                    x_dfb.reserve_back(T);
+                    input_keep_dfb.reserve_back(T);
                 }
             }
-            const uint32_t chunk_base = IS_RM ? get_write_ptr(cb_input_rm) : get_write_ptr(cb_input_tiles);
+            const uint32_t chunk_base = IS_RM ? DataflowBuffer(dfb::input_rm).get_write_ptr()
+                                              : DataflowBuffer(dfb::input_tiles).get_write_ptr();
             if constexpr (IS_RM) {
                 uint32_t page = n * HW + row0 * 32;
                 uint32_t dst = chunk_base;
@@ -1159,10 +1170,13 @@ void kernel_main() {
             }
 
             if constexpr (IS_RM) {
-                cb_push_back(cb_input_rm, T);
+                DataflowBuffer rm_dfb(dfb::input_rm);
+                rm_dfb.push_back(T);
             } else {
-                cb_push_back(cb_input_tiles, T);
-                cb_push_back(cb_input_keep, T);
+                DataflowBuffer x_dfb(dfb::input_tiles);
+                DataflowBuffer input_keep_dfb(dfb::input_keep);
+                x_dfb.push_back(T);
+                input_keep_dfb.push_back(T);
             }
 
             if (step == 0) {
