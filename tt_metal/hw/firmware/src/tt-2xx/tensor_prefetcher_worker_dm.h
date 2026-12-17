@@ -31,10 +31,9 @@ namespace tpw = tt::tt_metal::tensor_prefetcher_worker;
 static_assert(TENSOR_PREFETCHER_WORKER_DM == tpw::kWorkerDm, "The host and the firmware must name the same DM");
 static_assert(tpw::kRegionBytes == MEM_TENSOR_PREFETCHER_WORKER_SIZE, "dev_mem_map.h sizes the region for this");
 
-// The DM's reads carry the top id of the user range [0, USER_TXN_ID_MAX], which no DFB uses (their pool starts at
-// DFB_TXN_ID_BASE). Not yet taken out of the user range: a user kernel that tags reads with it would share the
-// count of outstanding reads with this DM.
-inline constexpr uint32_t kReadTrid = USER_TXN_ID_MAX;
+// The DM's reads carry the id reserved for firmware, which neither user kernels nor DFBs take, so its barriers wait
+// only for its own reads.
+inline constexpr uint32_t kReadTrid = FIRMWARE_TXN_ID;
 
 inline volatile tt_l1_ptr uint32_t* region_word(uint32_t offset) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
