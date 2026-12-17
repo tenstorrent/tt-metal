@@ -19,9 +19,13 @@ for spec in a.arms:
     L = f.read_text().splitlines()
     ratio = {}
     for x in L:
-        m = re.match(r"\s+miss: (.*?): (s4.*)$", x)
+        m = re.match(r"\s+miss: (.*?): (.*)$", x)
         if m:
             ratio[m.group(1).strip()] = m.group(2)
+    _print = print
+
+    def print(*a):  # a name with bars in it would break the table
+        _print(*[x.replace("|luma - picture|", "luma distance to the start picture").replace("|luma - last pic| last", "luma distance to the last picture, last frame") for x in a])
     print("### %s: missed lines (from `%s`)\n" % (label, f.name))
     print("| line | 8 + 3, seeds 42 / 43 / 44 | %s | difference | bar | misses, times the bar |" % label)
     print("|---|---|---|---|---|---|")
@@ -34,9 +38,25 @@ for spec in a.arms:
         p = [q.strip() for q in x.split(" | ")]
         name = re.split(r"\s+srv[: ]", p[0])[0].strip() if "srv" in p[0] else p[0].split(":")[0].strip()
         name = re.sub(r"\s+", " ", name)
+        vb = re.match(r"VB (\S+)\s+srv mean (\S+) sd (\S+)$", p[0])
+        bg = re.match(r"background ratio \S+: (.*)$", p[0])
+        if bg:
+            name = "background ratio (arm's swim over 8 + 3's)"
+        if vb:
+            name = "VBench " + vb.group(1)
         if "MISS" not in p[-1]:
             if "row, not a line" not in p[-1]:
                 passed.append(name + (" (near its bar)" if "NEAR" in p[-1] else ""))
+            continue
+        if vb:
+            am = float(p[1].split("mean ")[1])
+            print("| %s, mean of the 3 seeds [%s] | %s (seed SD %s) | %s | %+.4f | arm mean not under %s | %s |" % (
+                name, p[-1].split("[")[-1].rstrip("]"), vb.group(2), vb.group(3), p[1].split("mean ")[1],
+                am - float(vb.group(2)), p[2][4:], ratio.get(name, "MISS").replace("its bar", "the seed SD")))
+            continue
+        if bg:
+            print("| %s | swim %s | ratio %s | | %s | %s |" % (name, re.match(r"srv swim (\S+ \S+ \S+)", p[1]).group(1).replace(" ", " / "),
+                                                         bg.group(1).replace(" ", " / "), p[2], ratio.get("background ratio", p[-1])))
             continue
         key = name[3:] if name.startswith("VB ") else name
         r = ratio.get(key) or ratio.get(name) or next((v for k, v in ratio.items() if k.startswith(key.split(" fast")[0])), p[-1])
@@ -46,6 +66,22 @@ for spec in a.arms:
                                                   p[2][5:].replace(" ", " / "), p[3][4:], r))
         else:
             print("| %s | %s | | | | %s |" % (name, "; ".join(p[:-1])[len(p[0].split(":")[0]) + 1 if ":" in p[0] and "srv" not in p[0].split(":")[0] else 0:].strip(), r))
+    # the sound floor line is not in the judge file: its numbers are the floor column of table-<arm>.md
+    fl = {"srv": [], arm: []}
+    for x in (d / ("table-%s.md" % arm)).read_text().splitlines():
+        c = [q.strip() for q in x.strip("|").split("|")]
+        if len(c) == 7 and c[0].startswith(arm + "-s") and c[1] in fl:
+            fl[c[1]].append(float(c[6]))
+    if len(fl["srv"]) == 3 and len(fl[arm]) == 3:
+        mean = sum(fl["srv"]) / 3; sd = (sum((v - mean) ** 2 for v in fl["srv"]) / 2) ** 0.5
+        df = [b - a for a, b in zip(fl["srv"], fl[arm])]
+        ms = ["s%d %.2fx its bar%s" % (42 + i, v / sd, " (3 dB or more)" if v >= 3 else "") for i, v in enumerate(df) if v > sd or v >= 3]
+        row = "| sound floor dBFS | %s | %s | %s | %.2f dB (8 + 3's seed SD), never 3 dB or more | %s |" % (
+            " / ".join("%.2f" % v for v in fl["srv"]), " / ".join("%.2f" % v for v in fl[arm]), " / ".join("%+.2f" % v for v in df), sd, ", ".join(ms))
+        if ms:
+            print(row)
+        else:
+            passed.append("sound floor (%s dB against the bar %.2f)" % (" / ".join("%+.2f" % v for v in df), sd))
     print("\nLines that pass: %s.\n" % ", ".join(passed))
     for n in notfinal:
         print("- %s" % n)
