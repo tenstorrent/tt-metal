@@ -14,10 +14,8 @@ Shapes are runtime args [L]: BLOCK sharding of (1, 1, 640, 256) on the 5x4 grid.
 height-sharded layout (1, 1, 10000, 256) / 512-row shards is covered as the model's main
 sharded tensor. Value-preserving: checked bit-exact against the (quantized) source.
 
-The ``*_2cores`` tests run the same conversions on a 2x1 core grid with the model's shard shapes,
-small enough for the Quasar emulator (2 compute cores). On a 2x1 grid a COL_MAJOR block shard
-splits only the height, which lays the tensor out exactly like a height shard, so the small
-block cases use ROW_MAJOR orientation to split the width over the two cores instead.
+The ``*-2cores`` / ``*-hs2-*`` cases run the same conversions on a 2x1 core grid with the model's
+shard shapes, small enough for the Quasar emulator (2 compute cores).
 """
 
 import pytest
@@ -27,22 +25,57 @@ from models.experimental.ops.quasar.tests.vad_variant_ops import op_utils as U
 
 Q, E = U.NUM_QUERY, U.EMBED
 
+# Cases pinned to the model's 5x4 grid; excluded from -m emulator.
+BH_SCALE = pytest.mark.blackhole_scale
+
 BLOCK_SHAPE = (1, 1, 640, E)
 BLOCK_SPEC = ("bs", (128, 64))  # 5 x 4 grid, COL_MAJOR: height over x (5), width over y (4)
+
+# 2-core versions: (128, 64) block shards (the model's BLOCK_SPEC shard) side by side, 128 x 128 over 2 cores.
+SMALL_BLOCK_SHAPE = (1, 1, 128, 128)
+SMALL_BLOCK_SPEC = ("bs2", (128, 64))
+SMALL_GRID_X, SMALL_GRID_Y = 2, 1
+_SMALL_LAYOUTS = {"hs2": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "bs2": ttnn.TensorMemoryLayout.BLOCK_SHARDED}
+
+
+def _memcfg(spec, mesh):
+    """``U.resolve_memcfg`` spec, or ``("hs2" | "bs2", shard)``: height / block sharding over the first 2x1 cores.
+
+    The 2-core specs use ROW_MAJOR orientation: on a 2x1 grid a COL_MAJOR block shard splits only the height,
+    which is the same layout as a height shard.
+    """
+    if isinstance(spec, tuple) and spec[0] in _SMALL_LAYOUTS:
+        kind, shard = spec
+        cores = U.model_grid(mesh, SMALL_GRID_X, SMALL_GRID_Y)
+        shard_spec = ttnn.ShardSpec(cores, list(shard), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(_SMALL_LAYOUTS[kind], ttnn.BufferType.L1, shard_spec)
+    return U.resolve_memcfg(spec, mesh)
+
 
 # fmt: off
 # (shape, dtype, interleaved_mem, sharded_spec)
 CASES = [
-    pytest.param(BLOCK_SHAPE, "bf16", "dram", BLOCK_SPEC, id="SH1-bf16-dram"),
-    pytest.param(BLOCK_SHAPE, "bf16", "l1", BLOCK_SPEC, id="SH2-bf16-l1"),
-    pytest.param(BLOCK_SHAPE, "bfp8", "l1", BLOCK_SPEC, id="SH3-bfp8-l1"),
-    pytest.param((1, 1, Q, E), "bf16", "dram", ("hs", (512, E)), id="SH-bev-hs20-dram"),
-    pytest.param((1, 1, Q, E), "bf16", "l1", ("hs", (512, E)), id="SH-bev-hs20-l1"),
+    pytest.param(BLOCK_SHAPE, "bf16", "dram", BLOCK_SPEC, id="SH1-bf16-dram", marks=BH_SCALE),
+    pytest.param(BLOCK_SHAPE, "bf16", "l1", BLOCK_SPEC, id="SH2-bf16-l1", marks=BH_SCALE),
+    pytest.param(BLOCK_SHAPE, "bfp8", "l1", BLOCK_SPEC, id="SH3-bfp8-l1", marks=BH_SCALE),
+    pytest.param((1, 1, Q, E), "bf16", "dram", ("hs", (512, E)), id="SH-bev-hs20-dram", marks=BH_SCALE),
+    pytest.param((1, 1, Q, E), "bf16", "l1", ("hs", (512, E)), id="SH-bev-hs20-l1", marks=BH_SCALE),
+    pytest.param(SMALL_BLOCK_SHAPE, "bf16", "dram", SMALL_BLOCK_SPEC, id="SH1-bf16-dram-2cores"),
+    pytest.param(SMALL_BLOCK_SHAPE, "bf16", "l1", SMALL_BLOCK_SPEC, id="SH2-bf16-l1-2cores"),
+    pytest.param(SMALL_BLOCK_SHAPE, "bfp8", "l1", SMALL_BLOCK_SPEC, id="SH3-bfp8-l1-2cores"),
+    pytest.param((1, 1, 1024, E), "bf16", "dram", ("hs2", (512, E)), id="SH-bev-hs2-dram"),
+    pytest.param((1, 1, 1024, E), "bf16", "l1", ("hs2", (512, E)), id="SH-bev-hs2-l1"),
+]
+
+# (shape, src sharded_spec, dst sharded_spec)
+RESHARD_CASES = [
+    pytest.param(BLOCK_SHAPE, BLOCK_SPEC, ("hs", (32, E)), id="SH7-bfp8-block-to-height", marks=BH_SCALE),
+    # Each height shard takes half of every row from each block shard, so data moves between the two cores.
+    pytest.param(SMALL_BLOCK_SHAPE, SMALL_BLOCK_SPEC, ("hs2", (64, 128)), id="SH7-bfp8-block-to-height-2cores"),
 ]
 # fmt: on
 
 
-@pytest.mark.blackhole_scale
 @U.with_default_mesh()
 @pytest.mark.parametrize("shape, dt, mem, shard_spec", CASES)
 def test_interleaved_sharded_roundtrip(ttnn_mesh_device, reset_seeds, shape, dt, mem, shard_spec):
@@ -52,72 +85,7 @@ def test_interleaved_sharded_roundtrip(ttnn_mesh_device, reset_seeds, shape, dt,
     x = U.to_tt_mem(x_torch, mesh, mem, dtype=U.bf8_dtype(dt))
     ref = U.seen(x, x_torch, mesh)
 
-    sharded = U.op("to_memory_config")(x, U.resolve_memcfg(shard_spec, mesh))  # interleaved_to_sharded
-    assert sharded.is_sharded()
-    U.assert_lossless(ref, sharded, mesh_device=mesh)
-
-    back = U.op("to_memory_config")(sharded, U.resolve_memcfg(mem, mesh))  # sharded_to_interleaved
-    assert not back.is_sharded()
-    U.assert_lossless(ref, back, mesh_device=mesh)
-
-
-@pytest.mark.blackhole_scale
-@U.with_default_mesh()
-@pytest.mark.parametrize("shape", [pytest.param(BLOCK_SHAPE, id="SH7-bfp8-block-to-height")])
-def test_reshard(ttnn_mesh_device, reset_seeds, shape):
-    mesh = ttnn_mesh_device
-    U.xfail_bf8_on_quasar("bfp8")
-    x_torch = U.torch_rand(shape)
-    x = U.to_tt_mem(x_torch, mesh, BLOCK_SPEC, dtype=U.bf8_dtype("bfp8"))
-    ref = U.seen(x, x_torch, mesh)
-    out = U.op("to_memory_config")(x, U.resolve_memcfg(("hs", (32, E)), mesh))
-    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-    U.assert_lossless(ref, out, mesh_device=mesh)
-
-
-# =============================================================================
-# 2-core versions (Quasar emulator sized)
-# =============================================================================
-
-SMALL_GRID_X, SMALL_GRID_Y = 2, 1
-
-
-def _small_memcfg(mesh, layout, shard_shape):
-    """``layout`` sharding over the first 2x1 cores, ROW_MAJOR orientation; skip when the device can't provide them."""
-    cores = U.model_grid(mesh, SMALL_GRID_X, SMALL_GRID_Y)
-    shard_spec = ttnn.ShardSpec(cores, list(shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
-    return ttnn.MemoryConfig(layout, ttnn.BufferType.L1, shard_spec)
-
-
-BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
-HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-
-# (128, 64) block shards (the model's BLOCK_SPEC shard) side by side: 128 x 128 over 2 cores.
-SMALL_BLOCK_SHAPE = (1, 1, 128, 128)
-SMALL_BLOCK = (BS, (128, 64))
-
-# fmt: off
-# (shape, dtype, interleaved_mem, (layout, shard_shape))
-SMALL_CASES = [
-    pytest.param(SMALL_BLOCK_SHAPE, "bf16", "dram", SMALL_BLOCK, id="SH1-bf16-dram-2cores"),
-    pytest.param(SMALL_BLOCK_SHAPE, "bf16", "l1", SMALL_BLOCK, id="SH2-bf16-l1-2cores"),
-    pytest.param(SMALL_BLOCK_SHAPE, "bfp8", "l1", SMALL_BLOCK, id="SH3-bfp8-l1-2cores"),
-    pytest.param((1, 1, 1024, E), "bf16", "dram", (HS, (512, E)), id="SH-bev-hs2-dram"),
-    pytest.param((1, 1, 1024, E), "bf16", "l1", (HS, (512, E)), id="SH-bev-hs2-l1"),
-]
-# fmt: on
-
-
-@U.with_default_mesh()
-@pytest.mark.parametrize("shape, dt, mem, shard", SMALL_CASES)
-def test_interleaved_sharded_roundtrip_2cores(ttnn_mesh_device, reset_seeds, shape, dt, mem, shard):
-    mesh = ttnn_mesh_device
-    U.xfail_bf8_on_quasar(dt)
-    x_torch = U.torch_rand(shape)
-    x = U.to_tt_mem(x_torch, mesh, mem, dtype=U.bf8_dtype(dt))
-    ref = U.seen(x, x_torch, mesh)
-
-    sharded = U.op("to_memory_config")(x, _small_memcfg(mesh, *shard))  # interleaved_to_sharded
+    sharded = U.op("to_memory_config")(x, _memcfg(shard_spec, mesh))  # interleaved_to_sharded
     assert sharded.is_sharded()
     U.assert_lossless(ref, sharded, mesh_device=mesh)
 
@@ -127,15 +95,15 @@ def test_interleaved_sharded_roundtrip_2cores(ttnn_mesh_device, reset_seeds, sha
 
 
 @U.with_default_mesh()
-@pytest.mark.parametrize("shape", [pytest.param(SMALL_BLOCK_SHAPE, id="SH7-bfp8-block-to-height-2cores")])
-def test_reshard_2cores(ttnn_mesh_device, reset_seeds, shape):
-    """Each height shard takes half of every row from each block shard, so data moves between the two cores."""
+@pytest.mark.parametrize("shape, src_spec, dst_spec", RESHARD_CASES)
+def test_reshard(ttnn_mesh_device, reset_seeds, shape, src_spec, dst_spec):
+    """bfp8 block shard -> height shard."""
     mesh = ttnn_mesh_device
     U.xfail_bf8_on_quasar("bfp8")
     x_torch = U.torch_rand(shape)
     x = U.to_tt_mem(x_torch, mesh, "dram", dtype=U.bf8_dtype("bfp8"))
-    x = U.op("to_memory_config")(x, _small_memcfg(mesh, *SMALL_BLOCK))
+    x = U.op("to_memory_config")(x, _memcfg(src_spec, mesh))
     ref = U.seen(x, x_torch, mesh)
-    out = U.op("to_memory_config")(x, _small_memcfg(mesh, HS, (shape[-2] // SMALL_GRID_X, shape[-1])))
+    out = U.op("to_memory_config")(x, _memcfg(dst_spec, mesh))
     assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
     U.assert_lossless(ref, out, mesh_device=mesh)
