@@ -69,6 +69,10 @@ jobs:
     # runner through the hostfile, like the SC4 fabric lane. Opt-in: the regular pools have no RDMA.
     if: ${{ inputs.run-mpi-roce-sc4 }}
     runs-on: exabox-multihost-roce-ci-sc4-8kw
+    # One RoCE quad per size: queue behind the SC4 lane's RoCE job (same group) instead of failing container init.
+    concurrency:
+      group: exabox-roce-sc4-8kw
+      cancel-in-progress: false
     timeout-minutes: 120
     env:
       PATH: "/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

@@ -88,22 +88,26 @@ BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
 # tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
 TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_if_exclude docker0,lo)
 
-# The hosts without an ACTIVE RDMA port (space-separated; empty when every host has one). Exits non-zero, naming it,
-# on a host the check cannot reach.
+# The hosts that cannot carry RoCE (space-separated; empty when every host can): no ACTIVE RDMA port, or a hard
+# locked-memory limit below 64 MiB, noted as host(memlock=<KiB>), as the ranks' account sees it (tt-run-rank reports the
+# same as E101 / E104 and the job would otherwise hang in UCX's first registration). Exits non-zero, naming it, on a host
+# the check cannot reach.
 hosts_without_rdma() {
   local opts=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
   # an ACTIVE port whose own verbs device is in /dev/infiniband (as tt-run's RoceTransport.detect_nic)
-  local check='for s in /sys/class/infiniband/*/ports/*/state; do [ "$(cat "${s%/state}/link_layer" 2>/dev/null)" = Ethernet ] && grep -qw ACTIVE "$s" 2>/dev/null || continue
+  local check='l=$(ulimit -Hl); { [ "$l" = unlimited ] || [ "$l" -ge 65536 ] 2>/dev/null; } || { echo "$l"; exit 4; }
+  for s in /sys/class/infiniband/*/ports/*/state; do [ "$(cat "${s%/state}/link_layer" 2>/dev/null)" = Ethernet ] && grep -qw ACTIVE "$s" 2>/dev/null || continue
     d=${s#/sys/class/infiniband/}; d=${d%%/*}
     for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && exit 0; done
   done; exit 3'
-  local h rc missing=""
+  local h rc out missing=""
   for h in ${HOST_LIST:-$(hostname)}; do
-    if [ "$NUM_HOSTS" -eq 0 ]; then bash -c "$check"
-    elif [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null
-    else ssh "${opts[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$h" "$check"; fi
+    if [ "$NUM_HOSTS" -eq 0 ]; then out=$(bash -c "$check")
+    elif [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then out=$(srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null)
+    else out=$(ssh "${opts[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$h" "$check"); fi
     rc=$?
-    case $rc in 0) ;; 3) missing="$missing $h" ;; *) echo "cannot reach $h to check for RDMA (exit $rc)"; return 1 ;; esac
+    case $rc in 0) ;; 3) missing="$missing $h" ;; 4) missing="$missing $h(memlock=${out}KiB)" ;;
+      *) echo "cannot reach $h to check for RDMA (exit $rc)"; return 1 ;; esac
   done
   echo "${missing# }"
 }
@@ -196,7 +200,7 @@ if [ "$DRY_RUN" -eq 0 ]; then
   # one host: this Open MPI is the ranks' too; across hosts the ranks load their own (on SC4 the launcher's differs)
   [ "$UCX_PML" -eq 1 ] || [ "$NUM_HOSTS" -gt 0 ] || WHY_NOT="$ROCE_MPIRUN has no UCX PML (TT_RUN_ROCE_HOME names one that has)"
   NO_RDMA=$(hosts_without_rdma) || { fail "roce: $NO_RDMA"; WHY_NOT=unreachable; }
-  [ -n "$WHY_NOT" ] || [ -z "$NO_RDMA" ] || WHY_NOT="no ACTIVE RDMA port with its verbs device on $NO_RDMA"
+  [ -n "$WHY_NOT" ] || [ -z "$NO_RDMA" ] || WHY_NOT="no ACTIVE RDMA port with its verbs device, or a locked-memory limit under 64 MiB, on $NO_RDMA"
 fi
 if [ "$WHY_NOT" = unreachable ]; then
   :

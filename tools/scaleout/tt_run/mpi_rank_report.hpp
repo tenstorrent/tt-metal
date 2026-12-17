@@ -19,6 +19,7 @@ enum class RankReportCode : int {
     ROCE_NO_RDMA_PORT = 101,
     ROCE_NO_UCX = 102,
     ROCE_NO_UCX_PML = 103,
+    ROCE_MEMLOCK = 104,
     PROGRAM_FAILED = 501,
     PROGRAM_SIGNALED = 502,
     JOB_STOP_REQUESTED = 503,

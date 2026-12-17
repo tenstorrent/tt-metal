@@ -123,6 +123,11 @@ jobs:
       matrix:
         test-group: ${{ fromJson(needs.load-test-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.test-group.runs_on }}
+    # The RoCE pool has one quad per size: a second RoCE job at the same time waits in Volcano and fails its container
+    # init, so RoCE jobs (this lane's and TM Fabric's) queue behind each other; other entries keep a group of their own.
+    concurrency:
+      group: ${{ inputs.sku == 'bh_sc4_roce' && 'exabox-roce-sc4-8kw' || format('fabric-{0}-{1}-{2}', github.run_id, inputs.sku || inputs.sp-config, strategy.job-index) }}
+      cancel-in-progress: false
     # SC4 container initialization provisions remote worker pods and counts against
     # the job timeout. Two days; other supercluster configs keep the six-hour default.
     timeout-minutes: ${{ inputs.sp-config == 'sc4' && 2880 || 360 }}

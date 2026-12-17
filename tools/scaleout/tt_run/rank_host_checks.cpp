@@ -25,12 +25,19 @@ namespace {
 
 constexpr double kCheckTimeoutS = 60.0;
 
+// The least hard RLIMIT_MEMLOCK a RoCE rank can work with: UCX registers its send and receive pools in locked memory
+// (6 MB a chunk), so a container's or shell's default of 8 MB fails the first registration and the job hangs.
+constexpr rlim_t kMinMemlockBytes = 64ull << 20;
+
 const char* report_label(RankReportCode code) {
     switch (code) {
         case RankReportCode::ROCE_NO_RDMA_PORT:
             return "ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband)";
         case RankReportCode::ROCE_NO_UCX: return "ROCE_NO_UCX: UCX (libucp.so.0) cannot be loaded";
         case RankReportCode::ROCE_NO_UCX_PML: return "ROCE_NO_UCX_PML: the Open MPI this rank loads has no UCX PML";
+        case RankReportCode::ROCE_MEMLOCK:
+            return "ROCE_MEMLOCK: the locked-memory limit (ulimit -l) is too small for RDMA buffers; it needs "
+                   "unlimited";
         case RankReportCode::PROGRAM_FAILED: return "PROGRAM_FAILED: the program failed";
         case RankReportCode::PROGRAM_SIGNALED: return "PROGRAM_SIGNALED: the program was killed by a signal";
         case RankReportCode::RANK_NEVER_CHECKED: return "RANK_NEVER_CHECKED: the rank never reported its host checks";
@@ -58,6 +65,21 @@ std::string first_line(const std::string& path) {
         std::fclose(f);
     }
     return line;
+}
+
+// The hard locked-memory limit (the soft one is raised to it before the program runs, raise_ucx_memlock_limit): below
+// kMinMemlockBytes the rank's RDMA registrations fail, so it is a host problem to report before any program starts.
+RankReport memlock_problem() {
+    struct rlimit lim{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &lim) != 0 || lim.rlim_max == RLIM_INFINITY || lim.rlim_max >= kMinMemlockBytes) {
+        return {};
+    }
+    return {
+        RankReportCode::ROCE_MEMLOCK,
+        "",
+        "hard limit " + std::to_string(lim.rlim_max / 1024) + " KiB, soft " +
+            (lim.rlim_cur == RLIM_INFINITY ? std::string("unlimited") : std::to_string(lim.rlim_cur / 1024) + " KiB") +
+            "; at least " + std::to_string(kMinMemlockBytes >> 20) + " MiB"};
 }
 
 // A RoCE rank: the UCX PML (the launch line's --mca pml, which mpirun hands every rank) with an RDMA transport in
@@ -128,7 +150,10 @@ RankReport roce_problem() {
         const char* why = ::dlerror();
         return {RankReportCode::ROCE_NO_UCX, "", why != nullptr ? why : "libucp.so.0"};
     }
-    return ucx_pml_problem();
+    if (RankReport r = ucx_pml_problem(); r.code != RankReportCode::NONE) {
+        return r;
+    }
+    return memlock_problem();
 }
 
 // The host checks every rank runs before its program starts; a new check is one row: when it applies, and what it
