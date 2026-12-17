@@ -19,11 +19,18 @@ import pytest
 
 import ttml
 import ttnn
-from ttml.modules import ColumnParallelLinear, LoraBlocks, LoraConfig, RowParallelLinear
+from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LoraBlocks, LoraConfig, LoraModel, RowParallelLinear
 from ttml.modules.lora import LoraColumnParallelLinear, LoraRowParallelLinear
 from tp_block import assert_identical_across_devices, device_slices, make_adamw, train_step
 
 pytestmark = pytest.mark.requires_device
+
+
+@pytest.fixture(autouse=True)
+def _reset_graph():
+    yield
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
 
 DIM = 64  # 32 rows / cols per device after the 2-way split
 SEQ = 32
@@ -155,30 +162,40 @@ SEGMENTS = (32, 16, 16)
 ADAPTED = (True, False, True)  # an adapter for q and one for v, as PEFT has them; none for k
 
 
-def _device_mask(tp: int) -> np.ndarray:
+def _device_mask(tp: int, adapted: tuple[bool, ...] = ADAPTED, rank: int = RANK) -> np.ndarray:
     """The block-diagonal mask of an adapter per projection, in device row order (each device's rows are its share
     of each segment), built here row by row rather than with the layer's code."""
-    slots = sum(ADAPTED)
+    slots = sum(adapted)
     rows = []
     for _ in range(tp):
         slot = 0
-        for size, adapted in zip(SEGMENTS, ADAPTED):
-            row = np.zeros(slots * RANK, np.float32)
-            if adapted:
-                row[slot * RANK : (slot + 1) * RANK] = 1.0
+        for size, is_adapted in zip(SEGMENTS, adapted):
+            row = np.zeros(slots * rank, np.float32)
+            if is_adapted:
+                row[slot * rank : (slot + 1) * rank] = 1.0
                 slot += 1
             rows.extend([row] * (size // tp))
     return np.stack(rows)
 
 
 @pytest.mark.parametrize("gather_output", [True, False], ids=["gathered", "sharded_output"])
-def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather_output):
+@pytest.mark.parametrize(
+    ("rank", "adapted"),
+    [
+        (RANK, ADAPTED),
+        (8, ADAPTED),
+        (8, (True, False, False)),
+    ],
+    ids=["r32_two_slots", "r8_two_slots", "r8_single_slot"],
+)
+def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather_output, rank, adapted):
     """``LoraBlocks`` on a fused column-parallel layer: every device lays its rows of ``lora_B`` out block-diagonally,
     so the grads equal those of ``x @ W^T + s * (x @ A^T) @ B_bd^T`` with ``A = [A_q; A_v]`` and ``B_bd`` keeping
-    each row's own adapter only, and the rows of k, which has no adapter, get no grad."""
+    each row's own adapter only, and unadapted rows get no grad."""
     base = ColumnParallelLinear(DIM, DIM, has_bias=False, gather_output=gather_output, fused_segments=SEGMENTS)
-    layer = LoraColumnParallelLinear(base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
-    _set_nonzero_lora_B(layer, shard_dim=2)
+    layer = LoraColumnParallelLinear(base, LoraConfig(rank=rank, alpha=2.0 * rank), LoraBlocks(SEGMENTS, adapted))
+    B_init = np.random.default_rng(0).uniform(-0.5, 0.5, (1, 1, DIM, rank)).astype(np.float32)
+    layer.lora_B.tensor.set_value(_tensor(B_init, shard_dim=2).get_value())
     x = _tensor(np.random.default_rng(1).standard_normal((1, 1, SEQ, DIM)).astype(np.float32))
     x.set_requires_grad(True)
 
@@ -187,29 +204,91 @@ def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather
     ttml.sync_gradients(layer.parameters())
 
     tp = tp_mesh.axis_size("tp")
-    slots = sum(ADAPTED)
-    mask = _device_mask(tp)
+    slots = sum(adapted)
+    mask = _device_mask(tp, adapted, rank)
     x_ref = _replicated(x.get_value(NATIVE), "input")
     W = _gathered(layer.weight.tensor.get_value(NATIVE), 2)
     A = _replicated(layer.lora_A.tensor.get_value(NATIVE), "lora_A")
     B = _gathered(layer.lora_B.tensor.get_value(NATIVE), 2)
-    assert A.shape == (slots * RANK, DIM), "premise: lora_A stacks one A per adapted projection"
+    assert A.shape == (slots * rank, DIM), "premise: lora_A stacks one A per adapted projection"
     B_bd = np.tile(B, (1, slots)) * mask
     out_per_mean = DIM if gather_output else DIM // tp
     ref_dA, ref_dB_bd, ref_dx = _reference_grads(x_ref, W, A, B_bd, G / (SEQ * out_per_mean), layer.scaling)
-    ref_dB = (ref_dB_bd * mask).reshape(DIM, slots, RANK).sum(axis=1)
+    ref_dB = (ref_dB_bd * mask).reshape(DIM, slots, rank).sum(axis=1)
 
     dB = _gathered(layer.lora_B.tensor.get_grad(), 2)
     _assert_close(_replicated(layer.lora_A.tensor.get_grad(), "lora_A grad"), ref_dA, "lora_A grad")
     _assert_close(dB, ref_dB, "lora_B grad")
     _assert_close(_replicated(x.get_grad(), "input grad"), ref_dx, "input grad")
-    assert not dB[~mask.any(axis=1)].any(), "the rows of k, which has no adapter, get no grad"
+    assert not dB[~mask.any(axis=1)].any(), "unadapted rows get no grad"
 
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 def test_column_parallel_adapters_per_projection_need_the_declared_segments(tp_mesh, expect_error):
-    """Without ``fused_segments`` the layer does not say how its rows sit per device, so it can't mask them."""
+    """Without matching ``fused_segments`` (or divisible blocks, or on a row-parallel layer) ``LoraBlocks`` refuses."""
     base = ColumnParallelLinear(DIM, DIM, has_bias=False)
     with expect_error(ValueError, "fused_segments"):
         LoraColumnParallelLinear(base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
+
+    # Mismatched explicit fused_segments at tp=2 and at tp=1 (axis_name="dp" has size 1 on the [1, 2] mesh).
+    wrong_order = ColumnParallelLinear(DIM, DIM, has_bias=False, fused_segments=(16, 32, 16))
+    with expect_error(ValueError, "fused_segments"):
+        LoraColumnParallelLinear(wrong_order, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
+    dp_base = ColumnParallelLinear(DIM, DIM, has_bias=False, axis_name="dp", fused_segments=(16, 32, 16))
+    with expect_error(ValueError, "fused_segments"):
+        LoraColumnParallelLinear(dp_base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
+
+    # Indivisible block rows at tp=2 and wrong total rows.
+    odd_segments = (33, 15, 16)
+    odd_base = ColumnParallelLinear(DIM, DIM, has_bias=False)
+    odd_base.weight.checkpoint_layout = {"fused": (2, odd_segments)}
+    with expect_error(ValueError, "split evenly"):
+        LoraColumnParallelLinear(odd_base, _lora_config(), LoraBlocks(odd_segments, ADAPTED))
+    with expect_error(ValueError, f"layer of {DIM}"):
+        LoraColumnParallelLinear(base, _lora_config(), LoraBlocks((32, 16), (True, False)))
+
+    # target_blocks is rejected on RowParallelLinear.
+    class _RowOnly(AbstractModuleBase):
+        def __init__(self):
+            super().__init__()
+            self.out_proj = RowParallelLinear(DIM, DIM, has_bias=False)
+
+    with expect_error(RuntimeError, "target_blocks applies to LinearLayer and ColumnParallelLinear"):
+        LoraModel(
+            _RowOnly(),
+            LoraConfig(
+                rank=8,
+                alpha=16.0,
+                target_modules=[r"out_proj"],
+                target_blocks={r"out_proj": LoraBlocks((32, 32), (True, False))},
+            ),
+        )
+
+
+def test_deepseek_mlp_tp_lora_forward_backward_and_partial_forward_guard(tp_mesh, expect_error):
+    """Under TP, wrapped ``DeepSeekMLP`` runs composite forward/backward with LoRA and refuses ``partial_forward``."""
+    from ttml.models.deepseek.transformer import DeepSeekMLP
+
+    mlp = DeepSeekMLP(DIM, DIM, tp_axis_name="tp")
+    lora = LoraModel(mlp, LoraConfig(rank=8, alpha=16.0, target_modules=[r"w1", r"w3", r"w2"]))
+    rng = np.random.default_rng(19)
+    for proj, shard_dim in ((mlp.w1, 2), (mlp.w3, 2), (mlp.w2, None)):
+        b_init = rng.uniform(-0.3, 0.3, (1, 1, DIM, 8)).astype(np.float32)
+        proj.lora_B.tensor.set_value(_tensor(b_init, shard_dim).get_value())
+
+    x = _tensor(rng.standard_normal((1, 1, SEQ, DIM)).astype(np.float32))
+    x.set_requires_grad(True)
+
+    with expect_error(NotImplementedError, "partial_forward"):
+        mlp.partial_forward(x)
+
+    loss, _ = _weighted_mean(lora(x), shard_dim=None)
+    loss.backward(False)
+    ttml.sync_gradients(lora.parameters())
+
+    for name, param in lora.parameters().items():
+        if name.endswith(("/lora_A", "/lora_B")):
+            slices = device_slices(param.get_grad())
+            assert all(np.all(np.isfinite(s)) for s in slices), f"{name}: non-finite grad"
+            assert any(np.any(s != 0.0) for s in slices), f"{name}: zero grad"
