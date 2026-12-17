@@ -77,7 +77,7 @@ SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChun
         // The row reduce goes one DST pass of rows at a time: at most 4 fp32 tiles.
         .sum_reduce = std::min(rows, 4U),
         .exact_scores = shape.high_precision ? rows * Sk : 0U,
-        .fp32_output = fp32_output(shape)};
+        .fp32_output = fp32_output(shape.high_precision, shape.has_gate)};
 }
 
 std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {

@@ -44,8 +44,8 @@ SDPAForwardShape shape_of(
 
 // High-precision mode writes the output in FP32 for the backward's u = rowsum(dO * O), except with a gate: the gated
 // backward reuses the output's buffer for grad_gate, so it stays in the query's dtype.
-inline bool fp32_output(const SDPAForwardShape& shape) {
-    return shape.high_precision && !shape.has_gate;
+inline bool fp32_output(bool high_precision, bool has_gate) {
+    return high_precision && !has_gate;
 }
 
 // Reader runtime args: the buffer addresses first, then the work list.

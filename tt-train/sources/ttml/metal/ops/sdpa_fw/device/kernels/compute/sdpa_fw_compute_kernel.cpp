@@ -96,6 +96,11 @@ constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
 constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_17;    // default-mode copy of the exp sums for their row reduce
 constexpr uint32_t cb_exact_scores = tt::CBIndex::c_18;  // SDPA_HIGH_PRECISION: FP32 copy of one step's scores
+#ifdef SDPA_HIGH_PRECISION
+constexpr bool high_precision = true;
+#else
+constexpr bool high_precision = false;
+#endif
 
 // Finalize a chunk from its running state: out = (O / sum) [* sigmoid(gate)], and lse for the backward
 // pass. Consumes (pops) the three state CBs and the gate.
@@ -291,8 +296,14 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             cb_wait_front(cb_attention_weights, score_tiles);
             cb_pop_front(cb_attention_weights, score_tiles);
             cb_reserve_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+            // The exact copy, which the exp step reads in place of the scores, gets the same stamps in the same pass.
+            cb_wait_front(cb_exact_scores, score_tiles);
+            cb_pop_front(cb_exact_scores, score_tiles);
+            cb_reserve_back(cb_exact_scores, score_tiles);
+#endif
             for (uint32_t h = 0; h < heads_per_item; ++h) {
-                ttml::sdpa_fw::apply_causal_mask_l1_acc<sm_block_size>(
+                ttml::sdpa_fw::apply_causal_mask_l1_acc<sm_block_size, /* StampCopy */ high_precision>(
                     cb_attn_mask,
                     /* neginf_idx */ 1U,
                     /* diag_idx */ 0U,
@@ -301,28 +312,12 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
                     /* k_start_tile */ k_step * Sk_chunk_t,
                     /* num_rows */ Sq_chunk_t,
                     /* num_cols */ Sk_chunk_t,
-                    /* row_base */ h * Sq_chunk_t);
+                    /* row_base */ h * Sq_chunk_t,
+                    /* copy_cb */ cb_exact_scores);
             }
             packer_cb = cb_attention_weights;  // the helper set the packer itself
             cb_push_back(cb_attention_weights, score_tiles);
 #ifdef SDPA_HIGH_PRECISION
-            // The same stamps onto the exact copy, which the exp step reads in place of the scores.
-            cb_wait_front(cb_exact_scores, score_tiles);
-            cb_pop_front(cb_exact_scores, score_tiles);
-            cb_reserve_back(cb_exact_scores, score_tiles);
-            for (uint32_t h = 0; h < heads_per_item; ++h) {
-                ttml::sdpa_fw::apply_causal_mask_l1_acc<sm_block_size>(
-                    cb_attn_mask,
-                    /* neginf_idx */ 1U,
-                    /* diag_idx */ 0U,
-                    cb_exact_scores,
-                    /* q_start_tile */ first_row_tile,
-                    /* k_start_tile */ k_step * Sk_chunk_t,
-                    /* num_rows */ Sq_chunk_t,
-                    /* num_cols */ Sk_chunk_t,
-                    /* row_base */ h * Sq_chunk_t);
-            }
-            packer_cb = cb_exact_scores;
             cb_push_back(cb_exact_scores, score_tiles);
 #endif
         }

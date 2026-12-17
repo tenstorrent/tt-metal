@@ -177,16 +177,21 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
     }
 }
 
+// The UNPACK and MATH MOP part of init_unary_bcast_col, for a caller that has already set SrcB to cb_col_vec's format.
+void init_unary_bcast_col_mops(uint32_t cb_col_vec) {
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
+        false, false, cb_col_vec)));
+    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
+        cb_col_vec)));
+}
+
 // Lightweight init for unary_bcast<COL> with B2D datacopy path.
 // Reads column 0 from a CB tile and replicates it to all 32 columns in a DST register.
 // Only reprograms UNPACK and MATH MOPs — safe inside a tile_regs_acquire block.
 // Uses reconfig_data_format_srcb so SrcA format register is preserved for the caller.
 void init_unary_bcast_col(uint32_t cb_col_vec) {
     reconfig_data_format_srcb(cb_col_vec);
-    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
-        false, false, cb_col_vec)));
-    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
-        cb_col_vec)));
+    init_unary_bcast_col_mops(cb_col_vec);
 }
 
 #ifdef SDPA_HIGH_PRECISION
@@ -206,16 +211,18 @@ void apply_exact_exp_inplace_and_find_exp_sum(
     constexpr uint32_t max_reg = per_pass;
 
     cb_wait_front(cb_exact_scores, rows * Sk_chunk_t);
+    // The passes unpack only the scores (SrcA, to DST) and the max (SrcB, column broadcast): both formats are set once
+    // here, and each pass only switches the unpack / datacopy MOPs between the two.
+    reconfig_data_format(cb_exact_scores, cb_cur_max);
     for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t c0 = 0; c0 < Sk_chunk_t; c0 += per_pass) {
             const uint32_t n = (Sk_chunk_t - c0 < per_pass) ? (Sk_chunk_t - c0) : per_pass;
             tile_regs_acquire();
-            reconfig_data_format(cb_exact_scores, cb_exact_scores);
             copy_init(cb_exact_scores);
             for (uint32_t i = 0; i < n; ++i) {
                 copy_tile(cb_exact_scores, /* tile_idx */ r * Sk_chunk_t + c0 + i, i);
             }
-            init_unary_bcast_col(cb_cur_max);
+            init_unary_bcast_col_mops(cb_cur_max);
             unary_bcast<BroadcastType::COL>(cb_cur_max, /* tile_idx */ r, max_reg);
             sub_binary_tile_init();
             for (uint32_t i = 0; i < n; ++i) {
