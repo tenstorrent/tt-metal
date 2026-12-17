@@ -248,7 +248,8 @@ _PRESETS: dict[tuple[int, ...], dict] = {
 def _preset(mesh_shape) -> dict:
     preset = _PRESETS.get(tuple(mesh_shape))
     if preset is None:
-        raise ValueError(f"no Ideogram4 parallelism preset for mesh shape {tuple(mesh_shape)}; known: {list(_PRESETS)}")
+        known = ", ".join(map(str, sorted(_PRESETS)))
+        raise ValueError(f"no Ideogram4 preset for mesh shape {tuple(mesh_shape)}; known: {known}")
     return preset
 
 
