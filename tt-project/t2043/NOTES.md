@@ -18,13 +18,17 @@ a live stream: the 306 s wait and the alert. Record: tt-project/state/runs/8242/
 - Step 4 (import pre-check in spill-pre): skipped; fasth3-checks-stage writes the stage record only after its own
   IMPORT_OK (torch, pytest, ttnn through the wrapper), and the fault was ttp's command, not the stage.
 
-## Next (in order)
-1. Ledger: `ttp machines change add yyz2-c31u02 "checks/named-tests.sh added to the stage ..." --undo "none: inside
-   the stage folder change #8347 removes"`.
-2. Proof: in the proof worktree `ttp checks --tests models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py::test_served_canvases_are_unique_and_ordered
-   --target origin/ltx-rt --host yyz2-c31u02`; read its log for the host and named-tests.sh; name the run.
-3. Fail marks: only `ttp checks --spill-back yyz2-c31u02` / what ttp provides; else leave checks-spill-fails.json.
-4. spill-pre: NO_STAGE = {"d26u08": ...} with an early exit 75 in main() after the withdrawn check (modes "" and
-   --box, when no stamp), message "none is made there"; one test in bin/tests/test_fasth3_checks_spill.py; commit.
-5. Remove the proof worktree; tp-commit --check; result.json with no_push; follow-ups (upstream: --tests default
-   marks the host; SDPAProgramConfig kwargs gap of the stage's ttnn in test_minimax_h3_mm_fidelity.py; d26u08 proposal).
+## Done after 19:56 PST
+- Ledger: change #11267 on yyz2-c31u02 (named-tests.sh in the stage; undo none, inside #8347's folder).
+- Proof: `ttp checks --tests models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py::test_served_canvases_are_unique_and_ordered
+  --target origin/ltx-rt --host yyz2-c31u02` on ltx-rt tip 0f426385c2fe: ran on yyz2-c31u02 through named-tests.sh,
+  1 passed in 2.37 s, whole run 36 s, 19:55 PST (tt-project/state/runs/8267/checks.log, checks-narrow.json).
+- Fail marks: `ttp checks --spill-back yyz2-c31u02`: "was not quarantined". No command removes rows of
+  checks-spill-fails.json; none is needed: a row counts only for its head and commands hash (the commands changed
+  with checks.tests_cmd), and an import failure keeps no host off. File left as it is.
+- harness commit 09702363: spill-pre NO_STAGE (d26u08 refused before any login, no pointer to fasth3-checks-stage)
+  with a test; harness commit 5106895a: test for named-tests.sh. 21 passed in bin/tests/test_fasth3_checks_spill.py.
+- Proof worktree removed.
+
+## Left
+Nothing: hand-off written in run 8267's result.json (no_push).
