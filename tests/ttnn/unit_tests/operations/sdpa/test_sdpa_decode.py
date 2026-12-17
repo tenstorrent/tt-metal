@@ -564,3 +564,91 @@ def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
         sharded_out=False,
         override_k_chunk_size=128,
     )
+
+
+def _decode_with_stale_rows(device, q, k, v, cur_pos, kv_dtype, block_size, k_chunk_size, mla_head_dim_v):
+    """Runs decode on (k, v) as given and returns the output as float."""
+    b, nkv, s, d = k.shape
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=32,
+        k_chunk_size=k_chunk_size,
+        max_cores_per_head_batch=4,
+    )
+    tt_q = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_pos = ttnn.from_torch(torch.tensor(cur_pos, dtype=torch.int32), device=device)
+    page_table = None
+    if block_size is not None:
+        # Paged cache: blocks of every user, shuffled, with the page table mapping them back.
+        blocks_per_user = s // block_size
+        perm = torch.randperm(b * blocks_per_user, generator=torch.Generator().manual_seed(1))
+
+        def to_paged(x):
+            blocks = x.reshape(b, nkv, blocks_per_user, block_size, x.shape[-1]).permute(0, 2, 1, 3, 4)
+            blocks = blocks.reshape(b * blocks_per_user, nkv, block_size, x.shape[-1])
+            return blocks[perm.argsort()]
+
+        k, v = to_paged(k), to_paged(v)
+        page_table = ttnn.from_torch(perm.reshape(b, blocks_per_user).to(torch.int32), device=device)
+    tt_k = ttnn.from_torch(k, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    if mla_head_dim_v is not None:
+        kwargs = dict(scale=d**-0.5, program_config=program_config)
+        if page_table is None:
+            out = ttnn.transformer.flash_multi_latent_attention_decode(
+                tt_q, tt_k, head_dim_v=mla_head_dim_v, cur_pos_tensor=tt_pos, **kwargs
+            )
+        else:
+            out = ttnn.transformer.paged_flash_multi_latent_attention_decode(
+                tt_q, tt_k, head_dim_v=mla_head_dim_v, page_table_tensor=page_table, cur_pos_tensor=tt_pos, **kwargs
+            )
+    else:
+        tt_v = ttnn.from_torch(v, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        kwargs = dict(cur_pos_tensor=tt_pos, scale=d**-0.5, program_config=program_config)
+        if page_table is None:
+            out = ttnn.transformer.scaled_dot_product_attention_decode(tt_q, tt_k, tt_v, **kwargs)
+        else:
+            out = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                tt_q, tt_k, tt_v, page_table_tensor=page_table, **kwargs
+            )
+    return ttnn.to_torch(out).float()
+
+
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bf16", "bfp8", "bfp4"])
+@pytest.mark.parametrize(
+    "block_size, k_chunk_size, mla_head_dim_v",
+    [
+        (None, 64, None),
+        (None, 256, None),
+        (32, 0, None),
+        (64, 64, None),
+        (None, 64, 32),
+        (64, 0, 32),
+    ],
+    ids=["contiguous_chunk64", "contiguous_chunk256", "paged32_dynamic_chunk", "paged64_chunk64", "mla", "mla_paged64"],
+)
+def test_sdpa_decode_stale_kv_past_cur_pos(device, kv_dtype, block_size, k_chunk_size, mla_head_dim_v):
+    """inf or NaN in the K and V rows past cur_pos (an uncleared or reused cache) must not change the output."""
+    torch.manual_seed(0)
+    b, nh, nkv, s, d = 4, 8, 1, 256, 64
+    cur_pos = [0, 40, 100, 159]  # first row, mid-tile, mid-tile in a later chunk, last row of a tile
+    q = torch.randn(1, b, nh, d)
+    k = torch.randn(b, nkv, s, d)
+    v = k[..., :mla_head_dim_v] if mla_head_dim_v is not None else torch.randn(b, nkv, s, d)
+    past = torch.arange(s).view(1, 1, s, 1) > torch.tensor(cur_pos).view(b, 1, 1, 1)
+
+    def run(stale):
+        ks = k.masked_fill(past, stale)
+        vs = ks[..., :mla_head_dim_v] if mla_head_dim_v is not None else v.masked_fill(past, stale)
+        return _decode_with_stale_rows(device, q, ks, vs, cur_pos, kv_dtype, block_size, k_chunk_size, mla_head_dim_v)
+
+    clean = run(0.0)
+    scores = (q[0] @ k[:, 0].transpose(1, 2)) * d**-0.5
+    att = torch.softmax(scores.masked_fill(past[:, :, :, 0], float("-inf")), -1)
+    assert_with_pcc(att @ v[:, 0], clean[0, :, :nh], 0.99 if kv_dtype == ttnn.bfloat16 else 0.95)
+    for stale in (float("inf"), float("nan")):
+        out = run(stale)
+        matches = torch.equal(out, clean)
+        diff = (out - clean).abs()
+        assert (
+            matches
+        ), f"rows past cur_pos = {stale}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"
