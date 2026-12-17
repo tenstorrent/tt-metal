@@ -1,0 +1,31 @@
+# No-MOP matmul with each RHS tile transposed on unpack
+# (transpose_within_face): the SDPA Q @ K^T step, where compute_streaming.hpp
+# blocked_matmul_and_pack<true, ...> reads K as stored and transposes it.
+
+supported_archs: ["wormhole", "blackhole"]
+
+operands:
+  - name: "Q"
+    dims: [32, 128]
+    format: "Float16_b"
+  - name: "K"
+    dims: [128, 128]
+    format: "Float16_b"
+  - name: "qkt"
+    dims: [32, 128]
+    format: "Float16_b"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_size: [32, 128]
+        in0: "Q"
+        in1: "K"
+        operation: "MatmulNoMop"
+        unpacker: "MatmulUnpacker"
+        transpose_within_face: true
+        math_fidelity: "HiFi2"
+    pack:
+      - output: "qkt"
+        block_size: [32, 128]
+        packer: "Packer"
