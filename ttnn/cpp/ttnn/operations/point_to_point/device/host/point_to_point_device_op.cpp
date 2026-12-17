@@ -19,6 +19,34 @@ namespace ttnn::operations::point_to_point {
 
 namespace detail {
 
+bool output_aliases_input(const Tensor& input_tensor, const std::optional<ttnn::Tensor>& optional_output_tensor) {
+    return optional_output_tensor.has_value() && input_tensor.storage_type() == StorageType::DEVICE &&
+           optional_output_tensor->storage_type() == StorageType::DEVICE &&
+           optional_output_tensor->buffer() == input_tensor.buffer();
+}
+
+void validate_intermediate_no_aliasing(
+    const Tensor& input_tensor,
+    const std::optional<ttnn::Tensor>& optional_output_tensor,
+    const std::optional<ttnn::Tensor>& optional_intermediate_tensor) {
+    if (!optional_intermediate_tensor.has_value()) {
+        return;
+    }
+    const auto& intermediate_tensor = optional_intermediate_tensor.value();
+    if (intermediate_tensor.storage_type() == StorageType::DEVICE &&
+        input_tensor.storage_type() == StorageType::DEVICE) {
+        TT_FATAL(
+            intermediate_tensor.buffer() != input_tensor.buffer(),
+            "Intermediate tensor must not alias input tensor buffer");
+    }
+    if (optional_output_tensor.has_value() && intermediate_tensor.storage_type() == StorageType::DEVICE &&
+        optional_output_tensor->storage_type() == StorageType::DEVICE) {
+        TT_FATAL(
+            intermediate_tensor.buffer() != optional_output_tensor->buffer(),
+            "Intermediate tensor must not alias output tensor buffer");
+    }
+}
+
 AlignedPacketDims compute_aligned_packet_dims(
     const DataType& dtype, const uint32_t page_size_bytes, const uint32_t num_pages, const uint32_t alignment) {
     // Cap at the payload size; the header is sent separately.
@@ -167,6 +195,8 @@ void PointToPointOp::validate(const operation_attributes_t& operation_attributes
             optional_intermediate_tensor->tensor_spec(),
             intermediate_spec);
     }
+
+    detail::validate_intermediate_no_aliasing(input_tensor, optional_output_tensor, optional_intermediate_tensor);
 
     const uint32_t l1_alignment =
         tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
@@ -317,8 +347,12 @@ ttnn::operations::point_to_point::PointToPointOp::tensor_return_value_t point_to
     const std::optional<ttnn::Tensor>& optional_output_tensor,
     const std::optional<ttnn::Tensor>& optional_intermediate_tensor) {
     using OperationType = ttnn::operations::point_to_point::PointToPointOp;
+    namespace detail = ttnn::operations::point_to_point::detail;
+    detail::validate_intermediate_no_aliasing(input_tensor, optional_output_tensor, optional_intermediate_tensor);
+    const bool is_in_place = detail::output_aliases_input(input_tensor, optional_output_tensor);
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{receiver_coord, sender_coord, topology, input_tensor.tensor_spec()},
+        OperationType::operation_attributes_t{
+            receiver_coord, sender_coord, topology, input_tensor.tensor_spec(), is_in_place},
         OperationType::tensor_args_t{input_tensor, optional_output_tensor, optional_intermediate_tensor});
 }
 }  // namespace ttnn::prim

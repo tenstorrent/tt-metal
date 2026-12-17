@@ -435,3 +435,112 @@ def test_point_to_point_small_row_major_rows(mesh_device, dtype, row_bytes, rows
     # Row sizes below and around the 64 B DRAM alignment.
     width = row_bytes // torch.tensor([], dtype=dtype).element_size()
     test_point_to_point(mesh_device, ((1, 1, rows, width), ((0, 0), (0, 1)), ttnn.ROW_MAJOR_LAYOUT), dtype)
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+def test_point_to_point_out_of_place_after_in_place_cache(mesh_device):
+    # Regression test for issue #63643: in-place (output_tensor == input_tensor) and out-of-place
+    # cross-device point_to_point calls with identical specs must occupy distinct program-cache
+    # entries so neither reuses the other's receiver writer slot binding.
+    shape, coords = ((1, 1, 32, 64), ((0, 0), (0, 1)))
+    coord0, coord1 = (ttnn.MeshCoordinate(c) for c in coords)
+
+    devices = prod(list(mesh_device.shape))
+    multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
+    lcoord0, lcoord1 = (_linear_coord(c, list(mesh_device.shape)) for c in coords)
+    idx_start0, idx_end0 = lcoord0 * shape[0], (lcoord0 + 1) * shape[0]
+    idx_start1, idx_end1 = lcoord1 * shape[0], (lcoord1 + 1) * shape[0]
+
+    def _to_device(torch_tensor):
+        return ttnn.from_torch(
+            torch_tensor,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+        )
+
+    torch.manual_seed(0)
+    x_torch = torch.randn(multi_device_shape, dtype=torch.bfloat16)
+    x = _to_device(x_torch)
+    ttnn.point_to_point(x, coord0, coord1, topology=ttnn.Topology.Linear, output_tensor=x)
+    x_after = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert_equal(x_torch[idx_start0:idx_end0, :, :, :], x_after[idx_start1:idx_end1, :, :, :])
+    entries_after_in_place = mesh_device.num_program_cache_entries()
+
+    y_torch = torch.randn(multi_device_shape, dtype=torch.bfloat16)
+    z_torch = torch.zeros(multi_device_shape, dtype=torch.bfloat16)
+    y = _to_device(y_torch)
+    z = _to_device(z_torch)
+    ttnn.point_to_point(y, coord0, coord1, topology=ttnn.Topology.Linear, output_tensor=z)
+    entries_after_out_of_place = mesh_device.num_program_cache_entries()
+    assert entries_after_out_of_place > entries_after_in_place
+
+    y_after = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    z_after = ttnn.to_torch(z, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert_equal(y_torch, y_after)
+    assert_equal(y_torch[idx_start0:idx_end0, :, :, :], z_after[idx_start1:idx_end1, :, :, :])
+
+    # Run a second in-place call while the out-of-place entry is cached to verify the in-place
+    # cache entry is hit and does not bind into the out-of-place slot.
+    w_torch = torch.randn(multi_device_shape, dtype=torch.bfloat16)
+    w = _to_device(w_torch)
+    ttnn.point_to_point(w, coord0, coord1, topology=ttnn.Topology.Linear, output_tensor=w)
+    assert mesh_device.num_program_cache_entries() == entries_after_out_of_place
+    w_after = ttnn.to_torch(w, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert_equal(w_torch[idx_start0:idx_end0, :, :, :], w_after[idx_start1:idx_end1, :, :, :])
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+def test_point_to_point_rejects_aliased_intermediate(mesh_device, expect_error):
+    # Verify intermediate_tensor buffer aliasing with input_tensor or output_tensor is rejected
+    # consistently on both cold (cache-miss) and warm (cache-hit) calls.
+    shape, coords = ((1, 1, 32, 96), ((0, 0), (0, 1)))
+    coord0, coord1 = (ttnn.MeshCoordinate(c) for c in coords)
+    devices = prod(list(mesh_device.shape))
+    multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
+
+    def _to_device(torch_tensor):
+        return ttnn.from_torch(
+            torch_tensor,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+        )
+
+    tt_in = _to_device(torch.zeros(multi_device_shape, dtype=torch.bfloat16))
+    tt_out = _to_device(torch.zeros(multi_device_shape, dtype=torch.bfloat16))
+    spec = ttnn._ttnn.operations.point_to_point.p2p_compute_intermediate_tensor_spec(
+        tt_in, coord0, coord1, ttnn.Topology.Linear
+    )
+    tt_mid = ttnn.from_torch(torch.zeros(tuple(spec.shape), dtype=torch.uint8), spec=spec, device=mesh_device)
+
+    def _p2p(mid):
+        return ttnn.point_to_point(
+            tt_in,
+            coord0,
+            coord1,
+            topology=ttnn.Topology.Linear,
+            output_tensor=tt_out,
+            intermediate_tensor=mid,
+        )
+
+    entries_before = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, "Intermediate tensor must not alias input tensor buffer"):
+        _p2p(tt_in)
+    with expect_error(RuntimeError, "Intermediate tensor must not alias output tensor buffer"):
+        _p2p(tt_out)
+    assert mesh_device.num_program_cache_entries() == entries_before
+
+    # Prime the program cache with a valid non-aliased call, then verify both checks still fail on
+    # the warm (cache-hit) path.
+    _p2p(tt_mid)
+    assert mesh_device.num_program_cache_entries() > entries_before
+
+    with expect_error(RuntimeError, "Intermediate tensor must not alias input tensor buffer"):
+        _p2p(tt_in)
+    with expect_error(RuntimeError, "Intermediate tensor must not alias output tensor buffer"):
+        _p2p(tt_out)
