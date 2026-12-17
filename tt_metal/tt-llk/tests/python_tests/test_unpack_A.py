@@ -8,7 +8,7 @@ import pytest
 import torch
 from conftest import skip_for_blackhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.format_config import DataFormat, FormatConfig
+from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
     TILE_DIMENSIONS,
@@ -280,30 +280,6 @@ def filter_params_with_constraints(all_params):
         ):
             continue
 
-        full_tiles = (input_dimensions[0] * input_dimensions[1]) >= ELEMENTS_PER_TILE
-
-        # Block Bfp8_b transpose with acc_to_dest + DEST_TO_SRCA (hardware mismatch) (see #1348 issue in tt-llk).
-        if (
-            formats.input_format == DataFormat.Bfp8_b
-            and acc_to_dest
-            and reuse_dest == EltwiseBinaryReuseDestType.DEST_TO_SRCA
-            and transpose_of_faces == Transpose.Yes
-            and within_face_16x16_transpose == Transpose.Yes
-            and full_tiles
-        ):
-            continue
-
-        # Block Bfp8_b transpose with acc_to_dest + reuse NONE (hardware mismatch) (see #1348 issue in tt-llk).
-        if (
-            formats.input_format == DataFormat.Bfp8_b
-            and acc_to_dest
-            and reuse_dest == EltwiseBinaryReuseDestType.NONE
-            and transpose_of_faces == Transpose.Yes
-            and within_face_16x16_transpose == Transpose.Yes
-            and full_tiles
-        ):
-            continue
-
         # All constraints passed, add to valid params
         valid_params.append(params)
 
@@ -383,7 +359,36 @@ def test_unpack_comprehensive(
     face_r_dim,
     input_dimensions,
 ):
+    _run_unpack_test(
+        testname,
+        formats,
+        broadcast_type,
+        disable_src_zero,
+        acc_to_dest,
+        stochastic_rnd,
+        reuse_dest,
+        transpose_of_faces,
+        within_face_16x16_transpose,
+        num_faces,
+        face_r_dim,
+        input_dimensions,
+    )
 
+
+def _run_unpack_test(
+    testname,
+    formats,
+    broadcast_type,
+    disable_src_zero,
+    acc_to_dest,
+    stochastic_rnd,
+    reuse_dest,
+    transpose_of_faces,
+    within_face_16x16_transpose,
+    num_faces,
+    face_r_dim,
+    input_dimensions,
+):
     # torch.manual_seed(0.0)
     partial_face = face_r_dim < 16
     num_faces_r_dim, num_faces_c_dim = legacy_num_faces_to_grid(num_faces)
@@ -577,6 +582,34 @@ def test_unpack_comprehensive(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+@pytest.mark.parametrize("output_format", supported_formats)
+@pytest.mark.parametrize("num_faces", [1, 4])
+@pytest.mark.parametrize(
+    "reuse_dest",
+    [
+        EltwiseBinaryReuseDestType.NONE,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+)
+def test_unpack_A_bfp8_b_transpose_acc_to_dest(reuse_dest, num_faces, output_format):
+    formats = InputOutputFormat(DataFormat.Bfp8_b, output_format)
+    _run_unpack_test(
+        "sources/unpack_A_test.cpp",
+        formats,
+        BroadcastType.None_,
+        False,
+        True,
+        StochasticRounding.No,
+        reuse_dest,
+        Transpose.Yes,
+        Transpose.Yes,
+        num_faces,
+        16,
+        [256, 256],
+    )
 
 
 targeted_tensor_shape_cases = [

@@ -22,6 +22,9 @@ using namespace ckernel::unpacker;
 
 namespace llk_unpack_a_detail
 {
+// Set by init so execute selects the same unpacker as the transpose MOP.
+inline bool transpose_of_faces = false;
+
 template <EltwiseBinaryReuseDestType binary_reuse_dest>
 constexpr std::uint32_t dest_reuse_dummy_unpack()
 {
@@ -38,18 +41,21 @@ constexpr std::uint32_t dest_reuse_dummy_unpack()
  * Otherwise the address goes to unpacker B (SEC1): a broadcast or acc_to_dest operand's address goes
  * to unpacker B unless DEST is reused as SrcB or the operand is unpacked to DEST. For example,
  * acc_to_dest with DEST_TO_SRCA unpacks the operand to SrcB and moves DEST to SrcA.
+ * A non-broadcast transpose instead always reads through unpacker A, regardless of the dest-reuse mode.
  * This only selects the address register; the MOP decides which sources are actually unpacked.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
  * @tparam binary_reuse_dest: Reuse dest as a source operand, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam unpack_to_dest: Unpack directly into the dest register (32-bit datums).
+ * @param transpose_of_faces: Whether the configured MOP transposes faces through unpacker A.
  * @return true if the operand's L1 base address goes to unpacker A (SEC0), false if it goes to unpacker B (SEC1).
  */
 template <BroadcastType BType, bool acc_to_dest, EltwiseBinaryReuseDestType binary_reuse_dest, bool unpack_to_dest>
-constexpr bool _llk_unpack_A_address_on_unpacker_A_()
+constexpr bool _llk_unpack_A_address_on_unpacker_A_(const bool transpose_of_faces = false)
 {
-    return ((BType == BroadcastType::NONE) && (!acc_to_dest)) || binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB || unpack_to_dest;
+    return ((BType == BroadcastType::NONE) && (!acc_to_dest || transpose_of_faces)) || binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ||
+           unpack_to_dest;
 }
 
 /**
@@ -349,6 +355,8 @@ inline void _llk_unpack_A_init_(
           is_tensor_shape_2x1_face_grid(tensor_shape)),
         "Row broadcast with unpack to dest does not support 32x16 tiles");
 
+    llk_unpack_a_detail::transpose_of_faces = transpose_of_faces > 0;
+
     // Set transpose register to prevent state pollution
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(within_face_16x16_transpose);
 
@@ -376,10 +384,18 @@ inline void _llk_unpack_A_init_(
         //   acc_to_dest DEST_TO_SRCA   -> SrcB only      (SrcA comes from DEST, e.g. hardswish x*hardsigmoid(x))
         //   acc_to_dest DEST_TO_SRCB   -> SrcA only      (SrcB comes from DEST)
         //   broadcast                  -> SrcB
-        constexpr bool reads_srca       = (BType == BroadcastType::NONE) && !(acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA);
-        constexpr bool reads_srcb       = (BType != BroadcastType::NONE) || (acc_to_dest && binary_reuse_dest != EltwiseBinaryReuseDestType::DEST_TO_SRCB);
-        constexpr std::uint32_t UNP_SEL = (reads_srca && reads_srcb) ? p_setadc::UNP_AB : (reads_srca ? p_setadc::UNP_A : p_setadc::UNP_B);
-        config_unpacker_x_end<UNP_SEL>(face_r_dim);
+        if (BType == BroadcastType::NONE && transpose_of_faces)
+        {
+            // The transpose MOP reads only SrcA, even when acc_to_dest would normally use SrcB.
+            config_unpacker_x_end<p_setadc::UNP_A>(face_r_dim);
+        }
+        else
+        {
+            constexpr bool reads_srca       = (BType == BroadcastType::NONE) && !(acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA);
+            constexpr bool reads_srcb       = (BType != BroadcastType::NONE) || (acc_to_dest && binary_reuse_dest != EltwiseBinaryReuseDestType::DEST_TO_SRCB);
+            constexpr std::uint32_t UNP_SEL = (reads_srca && reads_srcb) ? p_setadc::UNP_AB : (reads_srca ? p_setadc::UNP_A : p_setadc::UNP_B);
+            config_unpacker_x_end<UNP_SEL>(face_r_dim);
+        }
     }
 
     _llk_unpack_A_mop_config_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
@@ -441,7 +457,7 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     wait_for_next_context(2);
 
     // Set upk0/1 L1 read addr
-    if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
+    if (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(llk_unpack_a_detail::transpose_of_faces))
     {
         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
         cfg[upk0_reg]                = address;
