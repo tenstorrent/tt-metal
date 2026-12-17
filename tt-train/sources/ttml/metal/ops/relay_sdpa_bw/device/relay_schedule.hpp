@@ -50,40 +50,58 @@ constexpr uint32_t kHeadSeeded = 1U;
 constexpr uint32_t kHeadCarryIn = 2U;
 constexpr uint32_t kHeadCarryOut = 4U;
 
+enum class RelayScheduleMode : uint32_t {
+    Causal = 0U,
+    Full = 1U,
+};
+
 struct BlockPair {
     uint32_t i;
     uint32_t j;
 };
 
-// The schedule of the two-endpoint causal row-packet relay over row and column blocks 1..T (T = 2C, cores 1..C on the
-// parity snake, timesteps 0..T). Shared by the host and the kernels, so it is integer-only and allocation free.
+// The schedule of the two-endpoint row-packet relay over row and column blocks 1..T. Causal: T = 2C, cores 1..C on the
+// parity snake, timesteps 0..T. Full: T = C, cores 1..C on a ring, timesteps 0..C - 1. Shared by the host and the
+// kernels, so it is integer-only and allocation free.
 class RelaySchedule {
 public:
-    explicit constexpr RelaySchedule(uint32_t cores) : C_(cores) {
+    explicit constexpr RelaySchedule(uint32_t cores, RelayScheduleMode mode = RelayScheduleMode::Causal) :
+        C_(cores), full_(mode == RelayScheduleMode::Full) {
     }
 
     constexpr uint32_t C() const {
         return C_;
     }
+    constexpr bool full() const {
+        return full_;
+    }
     constexpr uint32_t T() const {
-        return 2U * C_;
+        return full_ ? C_ : 2U * C_;
     }
     constexpr uint32_t M() const {
         return 2U * C_ + 1U;
     }
     constexpr uint32_t last_step() const {
-        return T();
+        return full_ ? C_ - 1U : T();
     }
 
     constexpr uint32_t owner(uint32_t j) const {
+        if (full_) {
+            return j;
+        }
         return j < M() - j ? j : M() - j;
     }
 
     constexpr bool is_masked_diagonal(BlockPair p) const {
-        return p.i == p.j;
+        return !full_ && p.i == p.j;
     }
 
+    // Full: core c holds column c; every row enters from DRAM at t = 0 and laps the ring once, row i on core
+    // (t + i - 1) mod C + 1.
     constexpr BlockPair pair(uint32_t c, uint32_t t) const {
+        if (full_) {
+            return {(c - 1U + C_ - t % C_) % C_ + 1U, c};
+        }
         const uint32_t m = (t + (C_ + 1U) * c) % M();
         if (m >= c) {
             return {m, c};
@@ -93,6 +111,9 @@ public:
 
     // j(i, t) = 2 (i - t) mod M when that residue is a causal column of row i.
     constexpr uint32_t column_at(uint32_t i, uint32_t t) const {
+        if (full_) {
+            return t < C_ ? (t + i - 1U) % C_ + 1U : kNoColumn;
+        }
         const uint32_t j = (2U * ((i + M() - t) % M())) % M();
         return j >= 1U && j <= i ? j : kNoColumn;
     }
@@ -172,30 +193,44 @@ public:
         return false;
     }
 
-    // Parity snake: 2, 4, ..., 2 floor(C / 2), then 2 ceil(C / 2) - 1, ..., 3, 1.
+    // Parity snake: 2, 4, ..., 2 floor(C / 2), then 2 ceil(C / 2) - 1, ..., 3, 1. Full: the ring folded onto the path,
+    // 1, C, 2, C - 1, ..., so every ring hop spans at most two path positions.
     constexpr uint32_t snake_core_at(uint32_t k) const {
+        if (full_) {
+            return k % 2U == 0U ? k / 2U + 1U : C_ - k / 2U;
+        }
         const uint32_t evens = C_ / 2U;
         return k < evens ? 2U * (k + 1U) : 2U * (C_ - evens) - 1U - 2U * (k - evens);
     }
 
     constexpr uint32_t snake_index_of(uint32_t c) const {
+        if (full_) {
+            return 2U * c <= C_ + 1U ? 2U * (c - 1U) : 2U * (C_ - c) + 1U;
+        }
         const uint32_t evens = C_ / 2U;
         return c % 2U == 0U ? c / 2U - 1U : evens + (2U * (C_ - evens) - 1U - c) / 2U;
     }
 
     // The cores this core's packets come from and go to, or kNoCore at a snake end.
     constexpr uint32_t prev_neighbor(uint32_t c) const {
+        if (full_) {
+            return c == 1U ? C_ : c - 1U;
+        }
         const uint32_t k = snake_index_of(c);
         return k > 0U ? snake_core_at(k - 1U) : kNoCore;
     }
 
     constexpr uint32_t next_neighbor(uint32_t c) const {
+        if (full_) {
+            return c == C_ ? 1U : c + 1U;
+        }
         const uint32_t k = snake_index_of(c);
         return k + 1U < C_ ? snake_core_at(k + 1U) : kNoCore;
     }
 
 private:
     uint32_t C_;
+    bool full_;
 };
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw

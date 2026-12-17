@@ -18,6 +18,7 @@ using ttml::metal::ops::relay_sdpa_bw::kHeadCarryOut;
 using ttml::metal::ops::relay_sdpa_bw::kHeadSeeded;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
+using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
 constexpr uint32_t kCores = get_compile_time_arg_val(0);
 constexpr uint32_t Wt = get_compile_time_arg_val(1);
@@ -26,13 +27,14 @@ constexpr uint32_t kReadySem[2] = {get_compile_time_arg_val(3), get_compile_time
 constexpr uint32_t kEndpointSem[2] = {get_compile_time_arg_val(5), get_compile_time_arg_val(6)};
 constexpr uint32_t kSpillDoneSem = get_compile_time_arg_val(7);
 constexpr uint32_t kPublishSrcSem = get_compile_time_arg_val(8);
-constexpr auto kKeyArgs = TensorAccessorArgs<9>();
+constexpr auto kMode = static_cast<RelayScheduleMode>(get_compile_time_arg_val(9));
+constexpr auto kKeyArgs = TensorAccessorArgs<10>();
 constexpr auto kValueArgs = TensorAccessorArgs<kKeyArgs.next_compile_time_args_offset()>();
 constexpr auto kGradKeyArgs = TensorAccessorArgs<kValueArgs.next_compile_time_args_offset()>();
 constexpr auto kGradValueArgs = TensorAccessorArgs<kGradKeyArgs.next_compile_time_args_offset()>();
 
 constexpr uint32_t kRowTiles = Bt * Wt;
-constexpr RelaySchedule kSched(kCores);
+constexpr RelaySchedule kSched(kCores, kMode);
 constexpr uint32_t kSeqTiles = kSched.T() * Bt;
 
 constexpr uint32_t cb_key = cb::kKey;

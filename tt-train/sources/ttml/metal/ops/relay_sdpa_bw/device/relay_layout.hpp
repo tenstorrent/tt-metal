@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "hostdevcommon/kernel_structs.h"
+#include "metal/common/const_utils.hpp"
 #include "metal/ttnn_all_includes.hpp"
 #include "relay_schedule.hpp"
 
@@ -24,6 +25,14 @@ constexpr uint32_t kWriterArgsPerHead = 3U;
 constexpr uint32_t kMaxHeadsPerGroup =
     (tt::tt_metal::max_runtime_args - kWriterFixedRuntimeArgs) / kWriterArgsPerHead;
 constexpr uint32_t kNoAlias = NUM_CIRCULAR_BUFFERS;
+
+constexpr RelayScheduleMode relay_schedule_mode(AttentionMaskType mask_type) {
+    return mask_type == AttentionMaskType::None ? RelayScheduleMode::Full : RelayScheduleMode::Causal;
+}
+
+constexpr bool is_supported_relay_mask_type(AttentionMaskType mask_type) {
+    return mask_type == AttentionMaskType::Causal || mask_type == AttentionMaskType::None;
+}
 
 struct RelayCbSpec {
     uint32_t index, alias_index;
@@ -69,8 +78,8 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
 
 uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt);
 
-// One (batch, head) runs on a w x h rectangle of C cores laid along a 1-hop serpentine path.
-// Groups tile the grid side by side, row-major.
+// One (batch, head) runs on a w x h rectangle of C cores laid along a serpentine path (1-hop causal snake, <=2-hop
+// folded full ring). Groups tile the grid side by side, row-major.
 struct RelayPlan {
     uint32_t block_tiles{};     // Bt
     uint32_t cores{};           // C
@@ -79,17 +88,26 @@ struct RelayPlan {
     uint32_t group_height{};
     uint32_t groups_across{};
     uint32_t capacity{};  // groups that fit the grid in one launch
+    AttentionMaskType mask_type{AttentionMaskType::Causal};
+
+    [[nodiscard]] constexpr bool is_full() const {
+        return mask_type == AttentionMaskType::None;
+    }
 };
 
 // Largest block_tiles in {4, 2, 1} whose core layout fits L1 and the device grid; nullopt when none fits.
 std::optional<RelayPlan> find_relay_plan(
-    const ttnn::distributed::MeshDevice& device, uint32_t sequence_length, uint32_t head_dim);
+    const ttnn::distributed::MeshDevice& device,
+    uint32_t sequence_length,
+    uint32_t head_dim,
+    AttentionMaskType mask_type = AttentionMaskType::Causal);
 
 RelayPlan plan_relay_layout(
     const ttnn::distributed::MeshDevice& device,
     uint32_t sequence_length,
     uint32_t head_dim,
-    std::optional<uint32_t> block_tiles);
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type = AttentionMaskType::Causal);
 
 tt::tt_metal::CoreRange relay_group_range(const RelayPlan& plan, uint32_t g);
 tt::tt_metal::CoreCoord relay_core_of(const RelayPlan& plan, uint32_t g, uint32_t c);

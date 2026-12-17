@@ -46,6 +46,7 @@ using ttml::metal::ops::relay_sdpa_bw::kHeadCarryOut;
 using ttml::metal::ops::relay_sdpa_bw::kHeadSeeded;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
+using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
 constexpr uint32_t kCores = get_compile_time_arg_val(0);
 constexpr uint32_t Wt = get_compile_time_arg_val(1);
@@ -53,6 +54,7 @@ constexpr uint32_t Bt = get_compile_time_arg_val(2);
 constexpr uint32_t block_size = get_compile_time_arg_val(3);
 constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);
 constexpr uint32_t inv_scaler_bits = get_compile_time_arg_val(5);
+constexpr auto kMode = static_cast<RelayScheduleMode>(get_compile_time_arg_val(6));
 
 static_assert(Bt == 1U || Bt == 2U || Bt == 4U, "Bt must be 1, 2 or 4");
 
@@ -488,7 +490,7 @@ void release_packet() {
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     const uint32_t heads = get_arg_val<uint32_t>(1);
-    constexpr RelaySchedule sched(kCores);
+    constexpr RelaySchedule sched(kCores, kMode);
 
     compute_kernel_hw_startup(cb_key, cb_key_t);
     PACK((pack_sfpu::init_exp()));

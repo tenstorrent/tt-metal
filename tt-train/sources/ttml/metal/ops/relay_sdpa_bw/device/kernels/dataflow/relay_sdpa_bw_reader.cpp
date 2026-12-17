@@ -14,6 +14,7 @@ namespace {
 namespace cb = ttml::metal::ops::relay_sdpa_bw::cb;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
+using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
 constexpr uint32_t kCores = get_compile_time_arg_val(0);
 constexpr uint32_t kWt = get_compile_time_arg_val(1);
@@ -25,7 +26,8 @@ constexpr uint32_t kCreditFromNextSem = get_compile_time_arg_val(6);
 constexpr uint32_t kEndpoint1Sem = get_compile_time_arg_val(7);
 constexpr uint32_t kEndpoint2Sem = get_compile_time_arg_val(8);
 constexpr uint32_t kSpillDoneSem = get_compile_time_arg_val(9);
-constexpr auto kQueryArgs = TensorAccessorArgs<10>();
+constexpr auto kMode = static_cast<RelayScheduleMode>(get_compile_time_arg_val(10));
+constexpr auto kQueryArgs = TensorAccessorArgs<11>();
 constexpr auto kGradOutputArgs = TensorAccessorArgs<kQueryArgs.next_compile_time_args_offset()>();
 constexpr auto kLseArgs = TensorAccessorArgs<kGradOutputArgs.next_compile_time_args_offset()>();
 constexpr auto kRowSumArgs = TensorAccessorArgs<kLseArgs.next_compile_time_args_offset()>();
@@ -43,7 +45,7 @@ constexpr uint32_t cb_stats_ready = cb::kStatsReady;
 constexpr uint32_t kRowTiles = kBt * kWt;
 constexpr uint32_t kStatBlockBytes = relay_dataflow::kStatBlockBytes;
 
-constexpr RelaySchedule kSchedule(kCores);
+constexpr RelaySchedule kSchedule(kCores, kMode);
 constexpr uint32_t kT = kSchedule.T();
 constexpr uint32_t kLastStep = kSchedule.last_step();
 constexpr uint32_t kHeadsArg = 5U;

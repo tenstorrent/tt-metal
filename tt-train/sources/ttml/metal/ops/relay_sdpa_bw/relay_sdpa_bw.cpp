@@ -21,10 +21,11 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
     const ttnn::Tensor& key,
     const ttnn::Tensor& value,
     const ttnn::Tensor& intermediates,
-    std::optional<uint32_t> block_tiles) {
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type) {
     namespace device = ops::relay_sdpa_bw::device;
     constexpr std::string_view kOp = "RelaySDPABackward";
-    device::validate_relay_plan_inputs(query, key, block_tiles);
+    device::validate_relay_plan_inputs(query, key, block_tiles, mask_type);
 
     const auto& shape = query.logical_shape();
     const auto check_operand = [&](const ttnn::Tensor& tensor, std::string_view name, const ttnn::Shape& expected,
@@ -47,12 +48,16 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
     const auto head_dim = static_cast<float>(d);
     const auto score_seed = ttnn::multiply(ttnn::add(intermediates, 0.5F * std::log(head_dim)), -std::sqrt(head_dim));
 
-    return ttnn::prim::ttml_relay_sdpa_bw(query, key, value, grad_output, score_seed, row_scalar, block_tiles);
+    return ttnn::prim::ttml_relay_sdpa_bw(
+        query, key, value, grad_output, score_seed, row_scalar, block_tiles, mask_type);
 }
 
 std::optional<std::string> relay_sdpa_bw_unsupported_reason(
-    const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value) {
+    const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value, AttentionMaskType mask_type) {
     namespace device = ops::relay_sdpa_bw::device;
+    if (!device::is_supported_relay_mask_type(mask_type)) {
+        return "it does not support an arbitrary attention mask";
+    }
     if (query.storage_type() != ttnn::StorageType::DEVICE || !query.is_allocated()) {
         return "it needs device-allocated tensors";
     }
@@ -87,7 +92,7 @@ std::optional<std::string> relay_sdpa_bw_unsupported_reason(
             return "it needs query, key and value with tile-only padding";
         }
     }
-    const auto plan = device::find_relay_plan(*query.device(), S, d);
+    const auto plan = device::find_relay_plan(*query.device(), S, d, mask_type);
     if (!plan) {
         return fmt::format("S = {}, d = {} fits no relay core layout", S, d);
     }

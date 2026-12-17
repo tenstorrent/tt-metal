@@ -86,7 +86,8 @@ std::vector<uint32_t> reader_compile_args(const RelayPlan& plan, const tensor_ar
         kCreditFromNextSemId,
         kEndpoint1SemId,
         kEndpoint2SemId,
-        kSpillDoneSemId};
+        kSpillDoneSemId,
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
     for (const auto* tensor : {&t.query, &t.grad_output, &t.score_seed, &t.row_scalar, &dq}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -104,7 +105,8 @@ std::vector<uint32_t> writer_compile_args(
         kEndpoint1SemId,
         kEndpoint2SemId,
         kSpillDoneSemId,
-        kPublishSrcSemId};
+        kPublishSrcSemId,
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
     for (const auto* tensor : {&t.key, &t.value, &dk, &dv}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -120,7 +122,8 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         plan.block_tiles,
         get_block_size(plan.head_dim_tiles, kFp32DstHalfSyncTiles),
         std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim)),
-        std::bit_cast<uint32_t>(std::sqrt(head_dim))};
+        std::bit_cast<uint32_t>(std::sqrt(head_dim)),
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
     // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
@@ -183,7 +186,7 @@ void add_group_runtime_args(
     const RelayPlan& plan,
     uint32_t g,
     const std::vector<RelayHeadSlot>& slots) {
-    const RelaySchedule sched(plan.cores);
+    const RelaySchedule sched(plan.cores, relay_schedule_mode(plan.mask_type));
     const auto noc_of = [&](uint32_t c) { return device.worker_core_from_logical_core(relay_core_of(plan, g, c)); };
     const auto range = relay_group_range(plan, g);
     const auto mcast_start = device.worker_core_from_logical_core(range.start_coord);
@@ -230,7 +233,7 @@ tt::tt_metal::ProgramDescriptor RelaySDPABackwardProgramFactory::create_descript
     const auto& device = *query.device();
     const auto [B, H, S, d] = query.logical_shape().to_array_4D();
     const uint32_t Hk = tensor_args.key.logical_shape()[1];
-    const RelayPlan plan = plan_relay_layout(device, S, d, args.block_tiles);
+    const RelayPlan plan = plan_relay_layout(device, S, d, args.block_tiles, args.mask_type);
     const auto group_slots = relay_assign_heads(plan.capacity, B, H, Hk);
     const auto groups = static_cast<uint32_t>(group_slots.size());
     const auto region = relay_plan_region(plan, groups);
