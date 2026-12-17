@@ -9988,9 +9988,26 @@ bs_cm, notra, dt_up, sub84), against 0.963-0.994 without it. The PRVB / PRVB2 70
 response links plus 1-2 % that remain. One arm stays over-priced: dt_dn ibw 8, 1.050, which is item 2. Nothing further
 is priced here. The candidate that was left (K_RESP with 120-flit packets) was refuted by PRVB2's psim.
 
-**MC_RX_S / MC_COL_RX (now R2D's).** Both are F (in-situ ratios). The mechanism is the receiver NIU port that the in0
-row multicast and the in1 column multicast share. FIT2 derives it for MC_2S / MC_RECV_SLOW, and the 2D terms take the
-same form when it is forwarded. Not changed here.
+**MC_RX_S / MC_COL_RX (R2D's): FIT2's receiver-port law, behind `2D_RXLAW` (held).** FIT2's law (§2.48 FIT2 piece 2,
+class H from the isolated probes N6-N8 P5h / P5i): a multicast whose receivers also take another flow's packets lands
+at S = 1 + 0.5 f of its data time, f the share of its time the other flow interleaves at the receiver NIU.
+- The 2D form, with no fitted constant:
+  - The row multicast keeps its overlap fraction min(1, the other window / the period), and its coefficient becomes
+    rx_s = 0.5 x (B / 64) / mc, so the extra is 0.5 x f x the data time. This replaces MC_RX_S 0.13.
+  - The column multicast (MC_COL_X) gets 0.5 x (B1 / 64) x min(1, mc0 / tb) (the row multicast's duty over the block),
+    and transposed 0.5 x (B0 / 64) x min(1, mc1 / tb). This replaces MC_COL_RX 18 per 16 KB.
+- N8's caveat (door-paced bursts over-priced in BANDS) does not apply. Both 2D flows here are multicasts out of L1,
+  which are continuous link-rate streams once issued, as in the probes.
+- Offline (`cost2d.cpp` rxlaw_enabled; scratch prototype `scratchpad/r2d/dbg4`, identical results):
+  - Default off: the 830 runs and the 551 statistics are bit-identical.
+  - With the hook, the 551 set: 2D stamped mean / rms +0.000 / 0.063 -> +0.003 / 0.062, solved +0.016 / 0.048 ->
+    +0.018 / 0.049; all +0.006 / 0.057 -> +0.007 / 0.057 solved. Neutral, and two F constants are gone.
+  - With the hook, the 830 runs: 26 picks move (11 release, 15 per-die), and 316 prices move by -0.06..+2.5 %.
+    - Release: Galaxy q27_o_p512 in place, tra_m128_k4096 prep, w32_m1024 in place; QB2 bs_cm_m256 / bs_rm_m256 prep,
+      q27_down_p4k in place (a 0.004 % tie), tra_m128_k4096 in place and prep, ttt8_ff1_p512 in place and prep,
+      w32_m1024 in place.
+    - Per-die: QB2 d1-d3 bs_cm / bs_rm_m256 prep, q27_o_p512 in place, tra_m128_k4096 in place and prep.
+- Device: the ABBA old / new of these moves is in the R2D jobs (below). It lands if every move measures new <= old.
 
 ## 3. Rejected or removed: do not retry
 
