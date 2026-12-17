@@ -121,8 +121,8 @@ def radix4_dit(x_bitrev: np.ndarray) -> np.ndarray:
 
     # ── Radix-4 stages ────────────────────────────────────────────────
     for q in range(num_r4):
-        S = 1 << (2 * q)           # 4^q — stride of the 1st fused substage
-        group = 4 * S              # one r4 butterfly's footprint
+        S = 1 << (2 * q)  # 4^q — stride of the 1st fused substage
+        group = 4 * S  # one r4 butterfly's footprint
         num_groups = N // group
 
         for g in range(num_groups):
