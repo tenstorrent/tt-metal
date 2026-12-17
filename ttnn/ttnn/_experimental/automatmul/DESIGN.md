@@ -8074,17 +8074,30 @@ changed, warm planning max 90 ms; the sweep cells plan in 0.1-20 ms).**
   (100k producer calls each, consumer on NoC0 and NoC1, planted check 1): P V out L1 / out DRAM / P in DRAM / 32 heads /
   Q K^T interleaved / Q K^T K^T-sharded N 1024 / V BLOCK_SHARDED column: 0 mismatches. GDN B4 5.036 vs tt 6.385; B384
   28.433 vs 40.68; B384 in DRAM 95.671 (unchanged). V BLOCK_SHARDED column 2.920 vs tt 3.979.
-- Round 3 (final tree): ROUND3
+- Round 3 (289292, p01t01 die 0, tree a47e723960d: the L1_SAT scan, reverted after it): io 616 passed / 1 skipped;
+  races as round 2, 0 mismatches; P V 2.840 vs 2.921; GDN B4 5.036 vs 6.386, B384 27.656 vs 40.695 (4:96:1 SPLIT N0;
+  SPLIT 28.44), in DRAM 95.667; P V 32 heads V interleaved d 128 at pcn 2 on 64 cores: S 1024 11.668 vs 14.742, S 4096
+  38.574 vs 49.326. d 64 probes (pcn 1 / 2, G 16 / 32, ibw 1-4, TT2 / SPLIT, both NoCs): best S 1024 8.542 vs tt 8.598,
+  S 4096 26.526 vs 26.300.
+- Round 4 (289369, final tree a76449f20ae, QB2): `test_automatmul_io.py` 616 passed, 1 skipped; races 7 cases x 100k,
+  0 mismatches on both consumer NoCs, planted check 1 each; P V 2.841 vs 2.922 (0.972, both ends of the job); GDN B4
+  5.031 vs 6.385, B384 27.644 vs 40.67, in DRAM 95.734; V BLOCK_SHARDED column 2.920 vs 3.974; PCC >= 0.999987 on every
+  default. The sweep, amm default / tt-metal's best reuse (us):
+  - P V, V batch-sharded: 8 heads 0.885-0.981, 32 heads 0.706-0.995 (S 4096 d 128 18.49 / 18.59).
+  - P V, V interleaved: 8 heads 0.689-0.921; 32 heads S <= 256 0.797-0.975; **32 heads S >= 1024 over tt: S 1024 d 64
+    9.15 / 8.58 (1.066), d 128 15.63 / 14.72 (1.062); S 4096 d 64 30.08 / 26.28 (1.144), d 128 53.24 / 49.61 (1.073)**
+    (PV-1, §4).
+  - Q K^T, K^T batch-sharded: 0.591-0.978; 8 heads S 4096 d 128 and 32 heads S 4096 d 128: tt-metal rejects every config
+    (L1), automatmul runs (45.2 / 91.4 us).
+  - Q K^T, K interleaved (transpose_b): 0.266-0.951 (32 heads S 4096: tt rejects).
 
 **The attention sweep** (QB2; M 32; S 128 / 256 / 1024 / 4096; heads 8 / 32; d 64 / 128; Q K^T and P V; the second
 operand L1 interleaved, or batch-sharded one head per core as tt-metal's reuse config takes it: V [S, d] shards, K^T
 [d, S] shards; tt-metal's every per_core_N / in0_block_w its layout admits, its best per cell):
-- Batch-sharded (32 cells): every default below tt (0.59-0.997 in round 2). The sharded K with transpose_b
-  (shard [S, d]) is refused by tt-metal too (qktT probe: every config rejected); it stays refused.
-- Interleaved: mostly 0.27-0.97 (Q K^T at large S 0.27-0.64). P V with V interleaved at 32 heads and S >= 1024 was
-  1.05-1.12 in round 2; the L1_SAT scan and the tie rule move d 128 to pcn 2 on 64 cores (measured 11.67 / 38.57 vs tt
-  14.74 / 49.33). For d 64 (N 2 tiles: at most 64 cores), no measured configuration is clearly below tt: S 1024 best
-  8.54 vs 8.60, S 4096 best 26.53 vs 26.30 (round 2's forced grid; round 3's probes below).
+- Batch-sharded (32 cells): every default below tt (0.59-0.995, round 4). The sharded K with transpose_b (shard
+  [S, d]) is refused by tt-metal too (qktT probe: every config rejected); it stays refused.
+- Interleaved: 28 of 32 cells below tt (Q K^T 0.27-0.95); P V with V interleaved at 32 heads and S >= 1024 is 1.06-1.14
+  (PV-1, §4).
 
 #### K % 32 != 0 (coordinator's item 4)
 
@@ -11413,6 +11426,14 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   still measured, not derived. Also open: a block twice as large is 1.3-2.6x slower on the 32-head V-interleaved streams
   (289046), which the link bound does not price. A derived congestion model (wormhole holds, credit stalls: noc.hpp
   NOC_LOW) would replace both.
+- **PV-1 (2026-12-17, §2.43 PV): P V with V L1 interleaved at 32 heads and S >= 1024 is 1.06-1.14x tt-metal's reuse
+  program** (QB2 289369; the class was native before PV and was not measured; Galaxy S 1024 d 128 1.13, 289049). The
+  stream is 8-32 MB of V from every L1 bank to 32-64 cores; the price binds at L1_SAT, so the variants tie and the pick
+  rests on the tie rule. d 128 has measured configurations below tt (pcn 2 on 64 cores, SPLIT with the in0 RISC on
+  NoC0: S 1024 11.67 vs 14.72, S 4096 38.57 vs 49.33) that the single-point L1_SAT does not separate from the picked
+  pcn 4 on 32 cores; d 64 has none clearly below (S 1024 8.54 vs 8.60, S 4096 26.53 vs 26.30, 289046 / 289292 grids).
+  Needs NWT-3a's derived saturation (core count, bytes in flight per core). Until then these calls run slower than
+  tt-metal: the decision to refuse them, route them to ttnn.matmul, or accept the margin is the coordinator's.
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
