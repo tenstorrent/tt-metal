@@ -88,6 +88,10 @@ ttnn:
     sim_wh_n150: 755
     sim_bh_p150: 740
     sim_quasar: 75
+  # tests/pipeline_reorg/sim_quasar_ttnn_tests.yaml (sim_quasar_ttnn_tests workflow): Sanity's
+  # tests/ttnn/unit_tests/operations/ groups on the Quasar simulator.
+  sim_quasar:
+    sim_quasar: 675
   unit:
     wh_llmbox: 50
     wh_galaxy: 125

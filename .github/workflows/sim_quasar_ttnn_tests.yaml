@@ -1,0 +1,121 @@
+name: "sim_quasar TTNN tests"
+
+# The TTNN unit tests that Sanity runs (its tests/ttnn/unit_tests/operations/ groups), on the Quasar
+# simulator only: the sim_quasar SKU, ttsim libttsim_qsr.so, on GitHub-hosted runners.
+# The test list is tests/pipeline_reorg/sim_quasar_ttnn_tests.yaml, which mirrors the groups of
+# ttnn_sanity_tests.yaml. Sanity itself is unchanged: its Quasar model-op suites keep running there.
+# Runs through the same impl as the Sanity ttnn leg, so the sim leg behaves identically
+# (ttsim setup, tests/pipeline_reorg/ttsim-skip-list.yaml deselects, xdist, timeouts).
+
+on:
+  workflow_call:
+    inputs:
+      build-type:
+        required: false
+        type: string
+        default: Release
+        description: "Build type configuration (Release, Debug, RelWithDebInfo)"
+      enable-watcher:
+        required: false
+        type: boolean
+        default: false
+      enable-lightweight-kernel-asserts:
+        required: false
+        type: boolean
+        default: false
+      enable-llk-asserts:
+        required: false
+        type: boolean
+        default: false
+      ref:
+        required: false
+        type: string
+        default: ""
+        description: "Commit SHA to test (default: HEAD)"
+  workflow_dispatch:
+    inputs:
+      build-type:
+        description: "Build type"
+        required: false
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+          - RelWithDebInfo
+      enable-watcher:
+        description: "Enable watcher"
+        required: false
+        type: boolean
+        default: false
+      enable-lightweight-kernel-asserts:
+        description: "Enable lightweight kernel asserts"
+        required: false
+        type: boolean
+        default: false
+      enable-llk-asserts:
+        description: "Enable LLK asserts in the JIT-built kernels"
+        required: false
+        type: boolean
+        default: false
+      ref:
+        description: "Commit SHA to test (default: HEAD)"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # Nightly at 4AM UTC.
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+  packages: write  # build-artifact.yaml pushes missing image tags
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+run-name: >-
+  sim_quasar TTNN tests${{ github.event_name == 'schedule' && ' (scheduled)' || '' }}
+
+jobs:
+  check-harbor:
+    uses: ./.github/workflows/check-harbor.yaml
+
+  build-artifact:
+    needs: check-harbor
+    # An empty harbor-prefix just means "pull directly from GHCR", so a failed check-harbor
+    # must not skip the build.
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build-artifact.yaml
+    permissions:
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      build-type: ${{ inputs.build-type || 'Release' }}
+      build-inplace-wheel: true
+      platform: "Ubuntu 22.04"
+      # CI-internal only: the test image already stages SFPI.
+      use-system-sfpi: true
+      ref: ${{ inputs.ref }}
+
+  ttnn-tests:
+    name: "sim_quasar ttnn tests"
+    needs: build-artifact
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' }}
+    uses: ./.github/workflows/ttnn-sanity-tests-impl.yaml
+    secrets: inherit
+    with:
+      tests-yaml: ./tests/pipeline_reorg/sim_quasar_ttnn_tests.yaml
+      enabled-skus: sim_quasar
+      # sim_quasar runs on GitHub-hosted runners (no Harbor access), so use the canonical
+      # GHCR image from build-artifact, not a Harbor-prefixed ref.
+      docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      enable-watcher: ${{ inputs.enable-watcher || false }}
+      timeout-minutes-override: ${{ inputs.enable-watcher && 240 || 0 }}
+      enable-lightweight-kernel-asserts: ${{ inputs.enable-lightweight-kernel-asserts || false }}
+      enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
+      ref: ${{ inputs.ref }}

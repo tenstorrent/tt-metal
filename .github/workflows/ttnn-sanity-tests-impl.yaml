@@ -75,6 +75,11 @@ on:
         type: string
         default: ""
         description: "Discriminator for the AI summaries when the calling workflow is invoked more than once per run"
+      tests-yaml:
+        required: false
+        type: string
+        default: "./tests/pipeline_reorg/ttnn_sanity_tests.yaml"
+        description: "Tests yaml (relative to the repo root) the matrix is built from, e.g. ./tests/pipeline_reorg/sim_quasar_ttnn_tests.yaml"
       enable-kernel-clang-tidy:
         required: false
         type: boolean
@@ -106,7 +111,7 @@ jobs:
       skip-args-blackhole: ${{ steps.skip-list.outputs.skip-args-blackhole }}
       skip-args-quasar: ${{ steps.skip-list.outputs.skip-args-quasar }}
     env:
-      TESTS_YAML_PATH: ./tests/pipeline_reorg/ttnn_sanity_tests.yaml
+      TESTS_YAML_PATH: ${{ inputs.tests-yaml }}
       TTSIM_SKIP_LIST_YAML: ./tests/pipeline_reorg/ttsim-skip-list.yaml
     steps:
       - name: Checkout the repository

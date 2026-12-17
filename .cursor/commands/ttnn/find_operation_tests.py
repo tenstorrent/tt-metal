@@ -52,6 +52,7 @@ TEST_ROOTS = (
 TEST_MATRICES = {
     "ttnn_sanity_tests.yaml": ("ttnn-sanity-tests-impl.yaml", "sanity-tests.yaml"),
     "ttnn_merge_gate_tests.yaml": ("ttnn-smoke-tests-impl.yaml", "merge-gate.yaml"),
+    "sim_quasar_ttnn_tests.yaml": ("ttnn-sanity-tests-impl.yaml", "sim_quasar_ttnn_tests.yaml"),
     "ops_unit_tests.yaml": ("ops-unit-tests-impl.yaml", "tt-metal-l2-nightly.yaml"),
     "blackhole_multi_card_sanity_tests.yaml": ("blackhole-multi-card-sanity-tests-impl.yaml", "sanity-tests.yaml"),
 }
