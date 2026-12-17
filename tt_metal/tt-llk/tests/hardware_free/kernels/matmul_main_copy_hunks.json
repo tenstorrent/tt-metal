@@ -38,12 +38,12 @@
      "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original; the original also keeps the reuse direction its init programmed (unpack_matmul_init_reuse_a), which only its asserts read"
     },
     {
-     "original_first_line": " * @brief Program the matmul's unpack MOP: template 0, one instruction per mask bit (no A1-A3, B or SkipB).",
+     "original_first_line": " * Whether a source data format is one the 8-bit stream body serves: the block float formats of 8 bits per datum or less that the tests run",
      "copy_first_line": "",
-     "original_lines": 11,
+     "original_lines": 169,
      "copy_lines": 0,
-     "sha256": "d17cb9a8258612ef",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "aaf0c45a280b628f",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
     },
     {
      "original_first_line": " * @tparam stream_z: Faces of an in1 tile for a dense in1 whose tiles the unpack Z counter steps (INCADCZW) instead of a base",
@@ -78,12 +78,20 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
-     "original_first_line": " * @tparam auto_ttsync, stream_narrow: Reserved, not read by any kernel in this change.",
+     "original_first_line": " * face-by-face for partial faces), stashes kt_dim into a GPR for tile-size scaling, and programs the matmul MOP",
+     "copy_first_line": " * face-by-face for partial faces), stashes kt_dim into a GPR for tile-size scaling, and programs",
+     "original_lines": 2,
+     "copy_lines": 2,
+     "sha256": "98fa524c9cedcb5f",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
+    },
+    {
+     "original_first_line": " * @tparam auto_ttsync: Reserved: only checked by the static asserts; the metal init passes 0. Pass the same value to the execute.",
      "copy_first_line": "",
-     "original_lines": 4,
+     "original_lines": 6,
      "copy_lines": 0,
-     "sha256": "595658a9a824c916",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "82d8b8255f4ded34",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
     },
     {
      "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
@@ -120,10 +128,10 @@
     {
      "original_first_line": "    static_assert(",
      "copy_first_line": "    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);",
-     "original_lines": 6,
+     "original_lines": 13,
      "copy_lines": 1,
-     "sha256": "83f969483acfc9f7",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "65ff5330714b55c3",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
     },
     {
      "original_first_line": " * @brief The hoist_rows argument of @ref _llk_unpack_AB_matmul_ for the keys a kernel fixes at compile time.",
@@ -324,12 +332,12 @@
      "reason": "the init and execute overloads kept for the experimental/2_0 callers are not copied: the LLKOperand API calls the global versions, not these"
     },
     {
-     "original_first_line": "template <std::uint32_t auto_ttsync = false, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>",
+     "original_first_line": "// False when no unpack format of the kernel has 8 bits per datum or less: the 8-bit stream then folds away even in a",
      "copy_first_line": "",
-     "original_lines": 1,
+     "original_lines": 12,
      "copy_lines": 0,
-     "sha256": "279b50e44b12ac38",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "014fbb71bf8c1bad",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: the init takes the narrow stream when the kernel has an 8-bit format (llk_unpack_AB_matmul_kernel_has_narrow_format), DEST holds more than 8 tiles and the predicate holds, outside size mode (LLK_SIZE_MODE). A forced reuse direction keeps the default body."
     },
     {
      "original_first_line": "    const std::uint32_t kt_dim = 1,",
@@ -340,20 +348,20 @@
      "reason": "the original's init takes the held operand of a reuse_dir 3 block as held_a (matmul_held_a_arg<reuse_dir>, required for reuse_dir 3); the copy has no reuse_dir"
     },
     {
-     "original_first_line": "    llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(",
-     "copy_first_line": "    llk_unpack_AB_matmul_init_impl(",
-     "original_lines": 1,
-     "copy_lines": 1,
-     "sha256": "3c2dc4bb3e0fadc7",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "original_first_line": "    constexpr std::uint32_t dest_max_tiles =",
+     "copy_first_line": "",
+     "original_lines": 3,
+     "copy_lines": 0,
+     "sha256": "f096b830b0031927",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: the init takes the narrow stream when the kernel has an 8-bit format (llk_unpack_AB_matmul_kernel_has_narrow_format), DEST holds more than 8 tiles and the predicate holds, outside size mode (LLK_SIZE_MODE). A forced reuse direction keeps the default body."
     },
     {
-     "original_first_line": "        get_operand_tensor_shape(operandA_id),   // in1 -> SrcA",
-     "copy_first_line": "        get_operand_tensor_shape(operandA_id));  // in1 -> SrcA",
-     "original_lines": 2,
-     "copy_lines": 1,
-     "sha256": "d59f3e6a1d91e57d",
-     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "original_first_line": "    // a forced reuse direction streams on the default body; reuse_dir 3 streams narrow when the init is given the operand ct_dim >= rt_dim holds",
+     "copy_first_line": "    llk_unpack_AB_matmul_init_impl(",
+     "original_lines": 30,
+     "copy_lines": 7,
+     "sha256": "885a2a7dc37980c3",
+     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: the init takes the narrow stream when the kernel has an 8-bit format (llk_unpack_AB_matmul_kernel_has_narrow_format), DEST holds more than 8 tiles and the predicate holds, outside size mode (LLK_SIZE_MODE). A forced reuse direction keeps the default body.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "template <",

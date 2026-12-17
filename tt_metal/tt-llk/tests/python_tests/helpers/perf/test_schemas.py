@@ -1447,7 +1447,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_matmul": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -1475,6 +1475,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces_A",
             "num_faces_B",
             "num_tiles_in_block",
+            "one_stall_end",
             "output_num_blocks",
             "output_num_tiles_in_block",
             "partial_a",
@@ -1499,6 +1500,7 @@ PERF_TEST_SCHEMAS = {
             "in1_r_dim": 32,
             "input_num_blocks": 1,
             "num_blocks": 1,
+            "one_stall_end": False,
             "output_num_blocks": 1,
             "partial_a": False,
             "partial_b": False,

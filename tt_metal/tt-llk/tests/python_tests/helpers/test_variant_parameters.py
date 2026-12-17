@@ -238,8 +238,10 @@ class MATMUL_DYN_SECTIONS(TemplateParameter):
 class MATMUL_ONE_STALL_END(TemplateParameter):
     """Blackhole matmul_test: the half sync section end is the single stall form (main_section_end false of _llk_math_dest_section_done_), the end matmul_block kernels take."""
 
+    one_stall_end: bool = True
+
     def convert_to_cpp(self) -> str:
-        return "#define MATMUL_ONE_STALL_END"
+        return "#define MATMUL_ONE_STALL_END" if self.one_stall_end else ""
 
 
 @dataclass
@@ -345,6 +347,49 @@ class MATMUL_ROW_MOP(TemplateParameter):
                 math_fidelity, rt_dim, ct_dim, kt_dim, fp32_dest, out_format, out_format
             )
             else []
+        )
+
+
+# Operand formats the 8-bit stream serves (_llk_unpack_AB_matmul_narrow_format_).
+MATMUL_NARROW_STREAM_FORMATS = (
+    DataFormat.Bfp8_b,
+    DataFormat.Bfp4_b,
+)
+
+
+@dataclass
+class MATMUL_STREAM_NARROW(TemplateParameter):
+    """Blackhole matmul unpack that streams an operand of a narrow block float format (Bfp8_b, Bfp4_b) into a 16-bit DEST."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_STREAM_NARROW"
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        dest_sync,
+        ct_dim: int,
+        rt_dim: int,
+        in0_r_dim: int = 32,
+        math_fidelity=None,
+    ) -> list:
+        """[MATMUL_STREAM_NARROW()] where _llk_unpack_AB_matmul_stream_narrow_ is true (full sync, 16-bit DEST, not an 8-row in0 tile, nor a 4-row or shorter one with ct_dim below 8, nor a 1x1 block at HiFi4, nor a column of tiles at LoFi), else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if dest_sync != DestSync.Full:
+            return []
+        if dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats):
+            return []
+        if in0_r_dim == 8 or (in0_r_dim <= 4 and ct_dim < 8):
+            return []
+        if math_fidelity == MathFidelity.HiFi4 and ct_dim == 1 and rt_dim == 1:
+            return []
+        if math_fidelity == MathFidelity.LoFi and ct_dim == 1 and rt_dim > 1:
+            return []
+        streamed = formats.input_format_B if ct_dim >= rt_dim else formats.input_format
+        return (
+            [MATMUL_STREAM_NARROW()] if streamed in MATMUL_NARROW_STREAM_FORMATS else []
         )
 
 

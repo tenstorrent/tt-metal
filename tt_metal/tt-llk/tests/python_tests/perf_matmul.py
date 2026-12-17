@@ -295,7 +295,7 @@ def _perf_matmul(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
-            *([MATMUL_ONE_STALL_END()] if one_stall_end else []),
+            MATMUL_ONE_STALL_END(one_stall_end),
             MATMUL_ROW_MOP(),
             LOOP_FACTOR(64),
             UNPACK_TRANS_FACES(Transpose.No),
@@ -637,6 +637,7 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
+            MATMUL_ONE_STALL_END(False),
             *MATMUL_IN1_ALT.for_tiles(
                 formats,
                 matmul_config.dest_acc,

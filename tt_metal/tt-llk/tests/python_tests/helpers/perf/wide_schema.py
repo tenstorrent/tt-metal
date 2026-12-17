@@ -207,6 +207,7 @@ DB_SCHEMA = [
     Column("respect_trigger", "bool", True, "configuration"),
     Column("reuse_dest_type", "string", True, "configuration"),
     Column("row_mop", "bool", True, "configuration"),
+    Column("one_stall_end", "bool", True, "configuration"),
     Column("row_elements", "int64", True, "configuration"),
     Column("sampling_op", "string", True, "configuration"),
     Column("scale_bf16", "int64", True, "configuration"),
