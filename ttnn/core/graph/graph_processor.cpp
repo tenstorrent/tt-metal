@@ -197,6 +197,17 @@ std::vector<tt::tt_metal::distributed::MeshDevice*> raw_pointers(
     return pointers;
 }
 
+// Whether the capture can read this device's allocator. A closed device has none (Device::close resets it), and a mesh
+// with no chips on this host reports itself initialized but throws when its allocator is read. This needs the device
+// object itself to still exist.
+bool has_readable_allocator(const tt::tt_metal::IDevice& device) {
+    if (!device.is_initialized()) {
+        return false;
+    }
+    const auto* mesh_device = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(&device);
+    return mesh_device == nullptr || !mesh_device->is_remote_only();
+}
+
 }  // namespace
 
 namespace ttnn::graph {
@@ -225,24 +236,18 @@ void GraphProcessor::set_pending_program_factory(std::string type, std::size_t i
 GraphProcessor::GraphProcessor(RunMode mode) : run_mode(mode) { GraphProcessor::begin_capture(mode); }
 
 void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
-    // A closed device has no allocator to read: Device::close resets it. Its programs can still be freed during the
-    // capture, after the device closed (by Python's garbage collector, say), and their circular-buffer deallocation
-    // reaches here with it. This relies on the Device object itself still existing. When closing a MeshDevice also
-    // destroys its MetalContext, the per-chip Device objects are deleted with it, and a program freed after that holds
-    // dangling pointers; ProgramImpl::deallocate_circular_buffers dereferences them itself, so no check here helps.
-    if (device == nullptr || !device->is_initialized()) {
-        return;
-    }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-    auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
-        dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
-    // A mesh with no chips on this host reports itself initialized, but reading its allocator throws.
-    if (mesh_device != nullptr && mesh_device->is_remote_only()) {
+    if (device == nullptr) {
         return;
     }
     auto device_id = device->id();
     if (captured_device_info.contains(device_id)) {
         return;  // Already captured
+    }
+    // A program can be freed during the capture after its device closed (by Python's garbage collector, say), and its
+    // circular-buffer deallocation reaches here with that device. Such a device isn't recorded, so nodes can name a
+    // device_id with no entry in the report's devices. A device whose object was already destroyed can't be detected.
+    if (!has_readable_allocator(*device)) {
+        return;
     }
 
     // Capture device info now - the device may not be available when report is generated
@@ -284,7 +289,11 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
 
     captured_device_info[device_id] = std::move(info);
 
-    // Store device pointer for buffer page capture (MeshDevice extends IDevice)
+    // Keep a weak handle to a mesh device for reading buffer pages: it can be closed and destroyed before the capture
+    // ends.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
+        dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
     if (mesh_device != nullptr) {
         captured_mesh_devices.push_back(mesh_device->weak_from_this());
     }
@@ -292,13 +301,13 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
 
 std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> GraphProcessor::readable_captured_mesh_devices()
     const {
-    // A device closed before the capture ends (as when the report fixture's capture wraps a test that opens and closes
-    // its own device) or one with no chips on this host has no allocator to read; reading it throws, in the middle of
-    // a deallocation if that is what is being tracked.
+    // A device can be closed or destroyed before the capture ends, as when the report fixture's capture wraps a test
+    // that opens and closes its own device. Reading it then throws, in the middle of a deallocation if that is what is
+    // being tracked.
     std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> devices;
     for (const auto& weak_device : captured_mesh_devices) {
         auto device = weak_device.lock();
-        if (device != nullptr && device->is_initialized() && !device->is_remote_only()) {
+        if (device != nullptr && has_readable_allocator(*device)) {
             devices.push_back(std::move(device));
         }
     }
