@@ -1312,7 +1312,7 @@ ResolvedNamedArgs resolve_named_args(const Program& program, const ProgramRunArg
         "programs use distributed::SetRuntimeArgsPerDevice");
     TT_FATAL(
         args.tensor_args.empty() && args.dfb_run_overrides.empty() && args.advanced_options.sram_arena_args.empty() &&
-            args.advanced_options.prefetcher_pipe_args.empty(),
+            args.advanced_options.prefetcher_pipe_args.empty() && args.advanced_options.mesh_socket_args.empty(),
         "Per-device run args hold named kernel run args only (no tensor args, DFB overrides or advanced program "
         "args)");
     ResolvedNamedArgs out;

@@ -644,9 +644,7 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
         this->available_buffer_memory_regions);
 
     this->channel_allocator = static_allocator;
-    // The channel buffers are the last allocated item placed below max_l1_loading_size.
-    // NOTE: If another item is placed after the channel buffers, this will need to reflect that change.
-    this->allocated_l1_end_address = static_allocator->get_channel_buffers_end_address();
+    this->channel_buffers_end_address = static_allocator->get_channel_buffers_end_address();
 
     // set default noc and cmd bufs (current setup in TG 4U)
     for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
@@ -897,18 +895,16 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     const auto& receiver_counts =
         actual_receiver_channels_per_vc.value_or(this->config.num_used_receiver_channels_per_vc);
 
-    bool is_mux_mode =
-        has_tensix_extension && (fabric_context.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::MUX);
-
     size_t num_riscv_cores = this->config.risc_configs.size();
     for (size_t risc_id = 0; risc_id < num_riscv_cores; ++risc_id) {
         this->is_sender_channel_serviced_[risc_id].fill(false);
         this->is_receiver_channel_serviced_[risc_id].fill(false);
 
-        if (is_mux_mode) {
-            // MUX mode: Only worker channel serviced for senders
-            uint32_t worker_channel = get_worker_connected_sender_channel();
-            this->is_sender_channel_serviced_[risc_id][worker_channel] = true;
+        if (this->is_mux_mode()) {
+            // MUX mode: the router services only the sender channels the mux doesn't carry (the worker channel)
+            for (size_t channel = 0; channel < builder_config::num_max_sender_channels; ++channel) {
+                this->is_sender_channel_serviced_[risc_id][channel] = !this->is_sender_channel_carried_by_mux(channel);
+            }
 
             // All receiver channels serviced in MUX mode
             size_t receiver_offset = 0;
@@ -997,7 +993,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         graph_inputs != nullptr
             ? std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(*fabric_allocator, graph_inputs->layout)
             : std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(*fabric_allocator, sender_counts);
-    this->config.allocated_l1_end_address = router_allocator->get_channel_buffers_end_address();
+    this->config.channel_buffers_end_address = router_allocator->get_channel_buffers_end_address();
     this->config.channel_allocator = router_allocator;
     auto* static_allocator = router_allocator.get();
     this->receiver_channel_to_downstream_adapter =
@@ -1474,6 +1470,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
     named_args["ETH_TXQ_SEQ_UPDATE_TIMEOUT"] = this->eth_txq_seq_update_timeout;
+    named_args["ETH_FEC_DECODER_BYPASS"] = this->eth_fec_decoder_bypass ? 1 : 0;
+    named_args["ETH_TXQ_RESEND_TIMEOUT"] = this->eth_txq_resend_timeout;
     named_args["FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR"] = this->fuse_receiver_flush_and_completion_ptr;
     named_args["ENABLE_DEADLOCK_AVOIDANCE"] = final_enable_deadlock_avoidance ? 1 : 0;
     if (final_enable_deadlock_avoidance) {
@@ -1948,6 +1946,15 @@ FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_me
     return map;
 }
 
+MemoryRegion FabricEriscDatamoverConfig::get_unallocated_l1_region() const {
+    TT_FATAL(
+        channel_buffers_end_address <= max_l1_loading_size,
+        "Channel buffers end at {:#x}, past max_l1_loading_size at {:#x}.",
+        channel_buffers_end_address,
+        max_l1_loading_size);
+    return MemoryRegion(channel_buffers_end_address, max_l1_loading_size - channel_buffers_end_address);
+}
+
 size_t FabricEriscDatamoverBuilder::get_actual_sender_channel_count(uint32_t vc) const {
     return actual_sender_channels_per_vc_.has_value() ? actual_sender_channels_per_vc_.value()[vc]
                                                       : config.num_used_sender_channels_per_vc[vc];
@@ -2230,6 +2237,14 @@ void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
         my_eth_channel);
     // marks the target channel as having a static producer (it waits for this router to connect)
     const auto spec = target.build_connection_to_fabric_channel(0, absolute_channel_id, vc_relative_channel_id);
+    // a relayed packet goes whole, at this domain's size: only a router's own link splits for a peer with smaller ones
+    TT_FATAL(
+        spec.buffer_size_bytes == config.channel_buffer_size_bytes,
+        "inter-domain router {} chan {} relays {} B packets into {} B slots",
+        local_fabric_node_id,
+        my_eth_channel,
+        config.channel_buffer_size_bytes,
+        spec.buffer_size_bytes);
     inter_domain_relay_ = InterDomainRelay{
         .noc_x = static_cast<uint32_t>(target.get_noc_x()),
         .noc_y = static_cast<uint32_t>(target.get_noc_y()),
@@ -2376,8 +2391,22 @@ void FabricEriscDatamoverBuilder::set_firmware_context_switch_type(FabricEriscDa
     this->firmware_context_switch_type = type;
 }
 
+void FabricEriscDatamoverBuilder::set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles) {
+    this->eth_fec_decoder_bypass = bypass;
+    this->eth_txq_resend_timeout = txq_resend_timeout_cycles;
+}
+
 void FabricEriscDatamoverBuilder::set_eth_txq_seq_update_timeout(uint32_t cycles) {
     this->eth_txq_seq_update_timeout = cycles;
+}
+
+bool FabricEriscDatamoverBuilder::is_mux_mode() const {
+    return this->has_tensix_extension &&
+           this->fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::MUX;
+}
+
+bool FabricEriscDatamoverBuilder::is_sender_channel_carried_by_mux(size_t channel) const {
+    return this->is_mux_mode() && channel != get_worker_connected_sender_channel();
 }
 
 void FabricEriscDatamoverBuilder::apply_channel_trimming_overrides(const ChannelTrimmingOverrides& overrides) {
