@@ -1504,7 +1504,7 @@ def _run_sfpu_binary_word_pairs(
             # The shared math driver reads this for every op. These ops do not use it.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
-            VECTOR_MODE(vector_mode),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -3178,6 +3178,7 @@ def _run_sfpu_binary_bcast(
             # Unread by this kernel. Present so the report columns match sfpu_binary.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A + tile_cnt_B),
