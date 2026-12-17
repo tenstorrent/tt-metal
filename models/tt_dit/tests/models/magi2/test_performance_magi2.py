@@ -716,3 +716,25 @@ def test_refiner_memory_after_preview(mesh_device):
     mesh_device.disable_and_clear_program_cache()
     mesh_device.enable_program_cache()
     log_dram(mesh_device, "after clearing the program cache")
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_steady_program_miss(mesh_device):
+    """Which op builds a program in a repeated call (same prompt) after a refined one: two preview steps and one
+    refiner step, the second call with program cache misses forbidden (the miss raises with the op's name)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    pipe.config.num_inference_steps = 2
+    pipe.refiner_config.num_inference_steps = 1
+    pipe(PROMPT, seed=SEED, decode_audio=False)
+    before = mesh_device.num_program_cache_entries()
+    mesh_device.set_program_cache_misses_allowed(False)
+    try:
+        pipe(PROMPT, seed=SEED, decode_audio=False)
+        logger.info(f"PROGRAM MISS none ({before} programs)")
+    except Exception as e:  # noqa: BLE001
+        logger.info(f"PROGRAM MISS {str(e).splitlines()[0][:600]}")
+    finally:
+        mesh_device.set_program_cache_misses_allowed(True)
