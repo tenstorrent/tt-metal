@@ -26,7 +26,8 @@ def rows(phase):
 
 def line(arm, rs):
     s = lambda k: "/".join(f"{r[k]:.2f}" for r in rs)
-    sec = {k: sum(r["sections"][k] for r in rs) / len(rs) for k in rs[0]["sections"]}
+    val = lambda v: sum(v) if isinstance(v, list) else v
+    sec = {k: sum(val(r["sections"][k]) for r in rs) / len(rs) for k in rs[0]["sections"]}
     h = rs[0]["host"]
     return (
         f"{arm}: clip {s('call_s')} s (seeds {','.join(str(r['seed']) for r in rs)}), forward "

@@ -20,3 +20,26 @@ Next
   /home/smarton/fasth3/private/t2065/pairs/ (adapt 2058's pair2058.py), ROWS note.
 - Ponytail review (opus) of 11f4a10239ba, base proof `ttp checks --tests ...::test_the_sinks_key_overrides_the_presets_value --base origin/ltx-rt`,
   `ttp checks --target origin/ltx-rt`, land branch from origin/ltx-rt + cherry-pick, `ttp push --detach`, landed note, result.json.
+
+State at 06:30 PST 12-17 (run 8397)
+- Review: ponytail pass on 11f4a10239ba ($TTP_RUN_DIR/ponytail.json). Note only: a bad H3_SOL_SINKS value on a request
+  that runs dense is ignored (checked after the Sol-off return), same as H3_SOL_DENSE_BLOCKS; comment says "refused".
+- Base proof: test_the_sinks_key_overrides_the_presets_value fails on origin/ltx-rt, passes on the head (proof2065.log).
+- Chain chain2065 launched 06:17 PST. st = job 416 (06:20-06:25 PST, exit 0, complete-st "try 1 job 416").
+  se.1 waits: blx04 held by a live stream (users first), chainlib retries every 30 s.
+- st rows (load1 66-72, not a clean host; AICLK 1350 on timed clips; the job start line reads 800 = idle clock):
+  nosink 13.12 / 13.13 / 13.13 s, forward 1.400, denoise 11.41; sink 13.34 / 13.30 / 13.26 s, forward 1.419, denoise 11.56;
+  default s42 20.03 s, forward 2.25. Key costs +0.16 s a clip. s42 of each arm has timed=false (first clip after the
+  arm's untimed warm-up; warm-ups: nosink 40.06 s, sink 13.27 s, default 19.91 s; model load 70.9 s).
+  nosink frames == 2058's ohc (47870f148587, 3b6dd4aa5649, 73417f1b6a58); default s42 == 2058's ohd 385e8e9c6c2c.
+  sink frames: 2a2072c4c2b8, f4adc97a5249, a6d25d32cdab.
+- FIRST note sent by hand at 06:27 PST (rows2065.py had a bug on list-valued sections, fixed; marker sent-first set).
+- Host-side: tt-project/t2065/post2065.sh <st|se> = measure2065.py (rows out/measures-<phase>.jsonl), bgstab
+  (out/bg-<phase>.jsonl), pair2065.py per seed (pairs in /home/smarton/fasth3/private/t2065/pairs/<token>/).
+  Started for st: ttp detach post-st (log $TTP_RUN_DIR/post-st.log, marker out/post-st.done).
+
+Next
+- When complete-se exists: `ttp detach post-se --step none -- bash tt-project/t2065/post2065.sh se`; rows2065.py se.
+- When bt / be complete: batch rows from out/<phase>-<try>/batch.jsonl (adapt 2058's b10rows2058.py), ROWS note.
+- Then: ttp checks --target origin/ltx-rt; land branch from origin/ltx-rt + cherry-pick 11f4a10239ba; ttp push --detach;
+  landed note; tp-commit --check; result.json (message = the chat answer).
