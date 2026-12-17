@@ -26,22 +26,22 @@ namespace hs = hal::sync;
 extern "C" __attribute__((noinline, used)) void tensix_all_banks_compile_time()
 {
     // Bank 0 (0..7)
-    (hs::semaphore<0> | hs::semaphore<3>).init(1u /*initial*/, 2u /*maximum*/);
+    (hs::semaphore<0> | hs::semaphore<3>).init<1, 2>();
     (hs::semaphore<0> | hs::semaphore<7>).post();
     hs::semaphore<1>.get();
 
     // Bank 1 (8..15)
-    (hs::semaphore<8> | hs::semaphore<15>).init(0u /*initial*/, 15u /*maximum*/);
+    (hs::semaphore<8> | hs::semaphore<15>).init<0, 15>();
     (hs::semaphore<9> | hs::semaphore<10>).post();
     hs::semaphore<14>.get();
 
     // Bank 2 (16..23)
-    (hs::semaphore<16> | hs::semaphore<20>).init(2u /*initial*/, 4u /*maximum*/);
+    (hs::semaphore<16> | hs::semaphore<20>).init<2, 4>();
     hs::semaphore<17>.post();
     (hs::semaphore<22> | hs::semaphore<23>).get();
 
     // Bank 3 (24..31)
-    (hs::semaphore<24> | hs::semaphore<31>).init(3u /*initial*/, 7u /*maximum*/);
+    (hs::semaphore<24> | hs::semaphore<31>).init<3, 7>();
     (hs::semaphore<25> | hs::semaphore<28>).post();
     hs::semaphore<31>.get();
 }
@@ -93,9 +93,9 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_read_mmio_sem
 
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
-    TTI_INSN(((hs::semaphore<9> | hs::semaphore<12>).operation().init(2u /*initial*/, 4u /*maximum*/)));
-    TTI_INSN(((hs::semaphore<18> | hs::semaphore<19>).operation().post()));
-    TTI_INSN(hs::semaphore<30>.operation().get());
+    hal::run((hs::semaphore<9> | hs::semaphore<12>).operation().init<2, 4>());
+    hal::run((hs::semaphore<18> | hs::semaphore<19>).operation().post());
+    hal::run(hs::semaphore<30>.operation().get());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operations()
@@ -105,49 +105,12 @@ extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operatio
     TTI_SEMGET(3u /*bank*/, 0x40u);
 }
 
-// Runtime initial/maximum values encode through the instruction buffer. The reference
-// adds the maximum value (bits 23:20) separately to avoid an incidental GCC reassociation
-// difference from the HAL body.
-extern "C" __attribute__((noinline, used)) void runtime_init_values(const std::uint32_t initial, const std::uint32_t maximum)
-{
-    (hs::semaphore<9> | hs::semaphore<12>).init(initial, maximum);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_runtime_init_values(const std::uint32_t initial, const std::uint32_t maximum)
-{
-    TT_INSN(TT_OP_SEMINIT(0u, initial, 1u /*bank*/, 0x02u | 0x10u) + (maximum << 20u));
-}
-
 //--- asserts.cpp
 #include "common.h"
 
-extern "C" void reject_init_above_max(const std::uint32_t initial)
-{
-    hs::semaphore<4>.init(initial, 4u /*maximum*/);
-}
-
-// ASSERT-LABEL: <reject_init_above_max>:
-// ASSERT: ebreak
-
-extern "C" void reject_max_overflow(const std::uint32_t maximum)
-{
-    hs::semaphore<4>.init(0u /*initial*/, maximum);
-}
-
-// ASSERT-LABEL: <reject_max_overflow>:
-// ASSERT: ebreak
-
-extern "C" void reject_init_overflow(const std::uint32_t initial, const std::uint32_t maximum)
-{
-    hs::semaphore<4>.init(initial, maximum);
-}
-
-// ASSERT-LABEL: <reject_init_overflow>:
-// ASSERT: ebreak
-
 extern "C" void accept_valid_init()
 {
-    hs::semaphore<31>.init(3u /*initial*/, 15u /*maximum*/);
+    hs::semaphore<31>.init<3, 15>();
 }
 
 // ASSERT-LABEL: <accept_valid_init>:
