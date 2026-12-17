@@ -473,6 +473,76 @@ class MATMUL_STREAM_NARROW(TemplateParameter):
         )
 
 
+def _matmul_unfused_post_cell(
+    formats,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    ct_dim: int,
+    rt_dim: int,
+    kt_dim: int,
+    in0_r_dim: int = 32,
+    cov_only: bool = False,
+) -> bool:
+    """Half sync cells where the fused post and DEST flip of the harness reads slower than main's separate stalls (ABBA with pure-shift arms, 0.1 to 0.25 cycles); every cell is ct x rt:
+    Bfp8_b to Float16_b at HiFi2 on a row of 3x1 or 6x1 tiles, Float32 to Float32 at HiFi2 with a 16-bit DEST on 2x4 (and with a 32-bit one on 4x1 of an 8 row in0 tile),
+    and at LoFi with a 32-bit DEST on 4x1 over four k steps."""
+    if dest_sync != DestSync.Half:
+        return False
+    in_f, out_f = formats.input_format, formats.output_format
+    if math_fidelity == MathFidelity.HiFi2 and kt_dim == 1:
+        if (
+            in_f == out_f == DataFormat.Float32
+            and dest_acc == DestAccumulation.Yes
+            and (ct_dim, rt_dim) == (4, 1)
+            and in0_r_dim == 8
+        ):
+            return True
+        if cov_only:
+            return False
+        if (
+            in_f == DataFormat.Bfp8_b
+            and out_f == DataFormat.Float16_b
+            and dest_acc == DestAccumulation.No
+            and rt_dim == 1
+            and ct_dim in (3, 6)
+        ):
+            return True
+        if (
+            in_f == out_f == DataFormat.Float32
+            and dest_acc == DestAccumulation.No
+            and (ct_dim, rt_dim) == (2, 4)
+        ):
+            return True
+    return (
+        not cov_only
+        and math_fidelity == MathFidelity.LoFi
+        and kt_dim == 4
+        and in_f == out_f == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and (ct_dim, rt_dim) == (4, 1)
+    )
+
+
+def _matmul_throttled_h2_cell(
+    formats,
+    math_fidelity,
+    dest_sync,
+    ct_dim: int,
+    rt_dim: int,
+    kt_dim: int,
+    throttle: int,
+) -> bool:
+    """One Float16_b tile row of four k steps at HiFi2, full sync and a static throttle of 5: the k loop and the keyed forms read a cycle slower than main's, so it keeps main's."""
+    return (
+        throttle >= 5
+        and math_fidelity == MathFidelity.HiFi2
+        and dest_sync == DestSync.Full
+        and formats.input_format == formats.output_format == DataFormat.Float16_b
+        and (ct_dim, rt_dim, kt_dim) == (1, 1, 4)
+    )
+
+
 @dataclass
 class MATMUL_ROW_END_FOLD(TemplateParameter):
     """Blackhole math: the default row form of a block that walks down the held operand (rt_dim > ct_dim) ends each row on a MVMUL that frees both sources and clears the counters, no SETRWC per row."""
@@ -499,7 +569,7 @@ class MATMUL_END_FOLD(TemplateParameter):
 @dataclass
 class MATMUL_TINY_ROWS(TemplateParameter):
     """Blackhole math: the default row form of the init and call (one MOP per reuse row; matmul_configure_mop_rows_tiny for a tiny in0), whatever the forms table says
-    (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_rows_form), with the row end fold when rt_dim > ct_dim.
+    (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_tile_mop), with the row end fold when rt_dim > ct_dim.
     """
 
     # tiny_ prefix: parameter field names must be globally unique (CT_DIM has ct_dim)
@@ -544,6 +614,343 @@ class MATMUL_IN1_ALT(TemplateParameter):
         if math_fidelity == MathFidelity.LoFi and fp32_dest and not force:
             return []
         return [MATMUL_IN1_ALT()]
+
+
+@dataclass(init=False, repr=False, eq=False)
+class MATMUL_FORM_KEYS(TemplateParameter):
+    """Blackhole matmul: the k steps per DEST section and output format matmul_default_form picks the forms by.
+
+    The report already carries both (k_dimm, formats.output), so they are kept out of the dataclass fields; the repr
+    still holds them, as the variant hash reads it."""
+
+    def __init__(
+        self,
+        kt_per_section: int,
+        output_format: DataFormat,
+        row_le_8: bool = False,
+        unfused_post: bool = False,
+        force_form: str = "",
+    ):
+        self.kt_per_section = kt_per_section
+        self.output_format = output_format
+        self.row_le_8 = row_le_8
+        self.unfused_post = unfused_post
+        self.force_form = force_form
+        self.keep_flip = False
+        self.in0 = None
+        self.in1 = None
+        self.pack_src_from_output = True
+        self.block = None
+
+    def with_block(
+        self,
+        ct: int,
+        rt: int,
+        kt: int,
+        dest_acc,
+        throttle: int = 0,
+        l1_acc: bool = False,
+        nb: int = 1,
+        r0: int = 32,
+        c1: int = 32,
+    ):
+        """The block the cell runs (tiles, k steps, accumulate, throttle, packer L1 accumulate), for the cells llk_matmul_forms.h keeps on main's form."""
+        self.block = (
+            ct,
+            rt,
+            kt,
+            dest_acc == DestAccumulation.Yes,
+            throttle,
+            bool(l1_acc),
+            nb,
+            r0,
+            c1,
+        )
+        return self
+
+    def __repr__(self) -> str:
+        return f"MATMUL_FORM_KEYS({self.kt_per_section}, {self.output_format.name}, {self.row_le_8}{', unfused_post' if self.unfused_post else ''}{', keep_flip' if self.keep_flip else ''}{', in ' + self.in0.name + ' ' + self.in1.name if self.in0 is not None else ''}{', force ' + self.force_form if self.force_form else ''}{', block ' + str(self.block) if self.block else ''})"
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define MATMUL_FORM_KEYS\n"
+            f"constexpr std::uint32_t MATMUL_KT_PER_SECTION = {self.kt_per_section};\n"
+            f"constexpr DataFormat MATMUL_OUT_FORMAT = DataFormat::{self.output_format.name};"
+            + ("\n#define MATMUL_ROW_LE_8" if self.row_le_8 else "")
+            + ("\n#define MATMUL_UNFUSED_POST" if self.unfused_post else "")
+            + ("\n#define MATMUL_KEEP_FLIP_WRITE" if self.keep_flip else "")
+            + (
+                f"\n#define MATMUL_KEY_IN0 DataFormat::{self.in0.name}\n#define MATMUL_KEY_IN1 DataFormat::{self.in1.name}"
+                if self.in0 is not None
+                else ""
+            )
+            + (
+                f"\n#define MATMUL_FORCE_FORM_CHAR '{self.force_form}'"
+                if self.force_form
+                else ""
+            )
+            + (
+                "\n#define MATMUL_BLOCK\nconstexpr std::uint32_t MATMUL_BLOCK_CT = %d, MATMUL_BLOCK_RT = %d, MATMUL_BLOCK_KT = %d, MATMUL_BLOCK_THROTTLE = %d;"
+                "\nconstexpr bool MATMUL_BLOCK_ACC = %s, MATMUL_BLOCK_L1_ACC = %s;\nconstexpr std::uint32_t MATMUL_BLOCK_NB = %d, MATMUL_BLOCK_R0 = %d, MATMUL_BLOCK_C1 = %d;"
+                % (
+                    *self.block[:3],
+                    self.block[4],
+                    str(self.block[3]).lower(),
+                    str(self.block[5]).lower(),
+                    *self.block[6:9],
+                )
+                if self.block
+                else ""
+            )
+        )
+
+    @staticmethod
+    def for_block(
+        formats,
+        kt_dim: int,
+        ct_dim: int = 0,
+        rt_dim: int = 0,
+        math_fidelity=None,
+        dest_sync=None,
+        dest_acc=None,
+        unfuse_one_tile: bool = False,
+        throttle: int = 0,
+        sections: int = 1,
+        in0_r_dim: int = 32,
+        unfuse_cells: bool = False,
+        several_blocks: bool = False,
+        two_row_off=True,
+    ) -> list:
+        keys = MATMUL_FORM_KEYS._for_block(
+            formats,
+            kt_dim,
+            ct_dim,
+            rt_dim,
+            math_fidelity,
+            dest_sync,
+            dest_acc,
+            unfuse_one_tile,
+            throttle,
+            sections,
+            in0_r_dim,
+            unfuse_cells,
+            several_blocks,
+            two_row_off,
+        )
+        # a Bfp8_b pack below HiFi3 (the unfused post cells) reads slower without the half-sync flip's base write (the bound phase moves): the kernels keep it
+        from helpers.matmul_prod_keys import keep_flip_write
+
+        keep = keep_flip_write(
+            math_fidelity,
+            dest_sync == DestSync.Half,
+            dest_acc == DestAccumulation.Yes,
+            formats.input_format,
+            formats.input_format_B,
+            formats.output_format,
+            rt_dim,
+            ct_dim,
+            kt_dim,
+            throttle,
+        )
+        for k in keys:
+            k.keep_flip = keep
+            k.in0, k.in1 = formats.input_format_B, formats.input_format
+        return keys
+
+    @staticmethod
+    def _for_block(
+        formats,
+        kt_dim: int,
+        ct_dim: int = 0,
+        rt_dim: int = 0,
+        math_fidelity=None,
+        dest_sync=None,
+        dest_acc=None,
+        unfuse_one_tile: bool = False,
+        throttle: int = 0,
+        sections: int = 1,
+        in0_r_dim: int = 32,
+        unfuse_cells: bool = False,
+        several_blocks: bool = False,
+        two_row_off=True,
+    ) -> list:
+        """[MATMUL_FORM_KEYS(...)] on Blackhole, else []; row_le_8 when the block's row (the larger of ct_dim and rt_dim) has 8 tiles or fewer."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        unfused = (
+            # Bfp8_b input to a Float32 output at half sync reads slower with the fused post and DEST flip than main's separate stalls:
+            # at HiFi2 on one k step blocks with a 16-bit DEST (and the one tile block with a 32-bit one), at HiFi3 on the
+            # one k step blocks of up to five tiles that are not four rows tall
+            unfuse_one_tile
+            and dest_sync == DestSync.Half
+            and formats.input_format == DataFormat.Bfp8_b
+            and formats.output_format == DataFormat.Float32
+            and kt_dim == 1
+            and (
+                (
+                    math_fidelity == MathFidelity.HiFi2
+                    and (dest_acc == DestAccumulation.No or (ct_dim, rt_dim) == (1, 1))
+                )
+                or (
+                    math_fidelity == MathFidelity.HiFi3
+                    and dest_acc == DestAccumulation.No
+                    and (ct_dim * rt_dim <= 5 or (ct_dim, rt_dim) == (3, 2))
+                    and rt_dim < 4
+                )
+                or (
+                    math_fidelity == MathFidelity.HiFi4
+                    and dest_acc == DestAccumulation.No
+                    and (ct_dim, rt_dim) == (1, 4)
+                )
+            )
+            or (unfuse_one_tile or unfuse_cells)
+            and _matmul_unfused_post_cell(
+                formats,
+                math_fidelity,
+                dest_sync,
+                dest_acc,
+                ct_dim,
+                rt_dim,
+                kt_dim,
+                in0_r_dim,
+                not unfuse_one_tile,
+            )
+        )
+        # a single Float32 tile at HiFi3 and half sync with a 32-bit DEST reads slower with the row MOP: the unknown-k key, which is the tile form
+        if (
+            (kt_dim, ct_dim, rt_dim) == (1, 1, 1)
+            and math_fidelity == MathFidelity.HiFi3
+            and dest_sync == DestSync.Half
+            and dest_acc == DestAccumulation.Yes
+            and formats.output_format == DataFormat.Float32
+        ):
+            return [MATMUL_FORM_KEYS(0, formats.output_format, True)]
+        if _matmul_throttled_h2_cell(
+            formats, math_fidelity, dest_sync, ct_dim, rt_dim, kt_dim, throttle
+        ):
+            return [MATMUL_FORM_KEYS(0, formats.output_format, True)]
+        # a block that changes the reuse direction runs main's tile form and per-row unpack: the unknown-k key
+        if matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, two_row_off, throttle
+        ):
+            return [MATMUL_FORM_KEYS(0, formats.output_format, True)]
+        # 32-bit input at LoFi and full sync with four k steps: the 1x2 block with a 32-bit DEST and 16-bit or bfp8 output, and the 2x1 block
+        # with a Float16_b output and a 16-bit DEST, read slower with the row forms: the unknown-k key, which is the tile form
+        if (
+            kt_dim == 4
+            and math_fidelity == MathFidelity.LoFi
+            and dest_sync == DestSync.Full
+            and formats.input_format == DataFormat.Float32
+            and (
+                (
+                    (ct_dim, rt_dim) == (1, 2)
+                    and dest_acc == DestAccumulation.Yes
+                    and formats.output_format
+                    in (DataFormat.Float16_b, DataFormat.Bfp8_b)
+                )
+                or (
+                    (ct_dim, rt_dim) == (2, 1)
+                    and dest_acc == DestAccumulation.No
+                    and formats.output_format == DataFormat.Float16_b
+                )
+            )
+        ):
+            return [MATMUL_FORM_KEYS(0, formats.output_format, True)]
+        # LoFi, full sync, four k steps, a 3 tile row, 16-bit DEST and Float16_b output: the hoisted unpack of the Float16_b column reads 0.4 cycles
+        # slower than main and main's own form does not recover it; the per-row unpack with the row MOP (the Float32 column) does
+        if (
+            (kt_dim, ct_dim, rt_dim) == (4, 3, 1)
+            and math_fidelity == MathFidelity.LoFi
+            and dest_sync == DestSync.Full
+            and dest_acc == DestAccumulation.No
+            and formats.output_format == DataFormat.Float16_b
+            and DataFormat.Float32 not in (formats.input_format, formats.input_format_B)
+        ):
+            return [MATMUL_FORM_KEYS(2, DataFormat.Float32, True)]
+        # cells where the keyed forms read slower than main's keep main's form (the unknown key), as the ttnn kernels do
+        if (
+            math_fidelity is not None
+            and dest_sync in (DestSync.Half, DestSync.Full)
+            and dest_acc is not None
+        ):
+            from helpers.matmul_prod_keys import (
+                forced_form,
+                main_form_cell,
+                mixed_main_form,
+            )
+
+            fp32_dest = dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats)
+            # a LoFi cell that keeps main's form does not take a forced one
+            forced = (
+                ""
+                if math_fidelity == MathFidelity.LoFi
+                and mixed_main_form(
+                    math_fidelity,
+                    kt_dim,
+                    fp32_dest,
+                    formats.input_format,
+                    formats.input_format_B,
+                    formats.output_format,
+                    dest_sync == DestSync.Full,
+                    ct_dim,
+                    rt_dim,
+                )
+                else (
+                    forced_form(
+                        math_fidelity,
+                        kt_dim,
+                        fp32_dest,
+                        formats.input_format,
+                        formats.output_format,
+                        formats.output_format,
+                        dest_sync == DestSync.Full,
+                        rt_dim,
+                        ct_dim,
+                        several_blocks,
+                        sections,
+                        in_format_b=formats.input_format_B,
+                    )
+                )
+            )
+            if forced:
+                return [
+                    MATMUL_FORM_KEYS(
+                        1 if kt_dim == 1 else 2,
+                        formats.output_format,
+                        0 < max(ct_dim, rt_dim) <= 8,
+                        False,
+                        forced,
+                    )
+                ]
+            if main_form_cell(
+                math_fidelity,
+                kt_dim,
+                fp32_dest,
+                formats.input_format,
+                formats.output_format,
+                formats.output_format,
+                several_blocks,
+                max(ct_dim, rt_dim),
+                dest_sync == DestSync.Full,
+                min(ct_dim, rt_dim),
+                in_format_b=formats.input_format_B,
+                ct=ct_dim,
+                rt=rt_dim,
+            ):
+                return [
+                    MATMUL_FORM_KEYS(
+                        0, formats.output_format, 0 < max(ct_dim, rt_dim) <= 8, unfused
+                    )
+                ]
+        # the forms depend on k only as 1, 2 to 4 or 5 and more; one representative keeps the variant count down
+        return [
+            MATMUL_FORM_KEYS(
+                1 if kt_dim == 1 else (2 if kt_dim <= 4 else 5),
+                formats.output_format,
+                0 < max(ct_dim, rt_dim) <= 8,
+                unfused,
+            )
+        ]
 
 
 class MATMUL_PHASE_ELIDE(TemplateParameter):

@@ -569,6 +569,38 @@ def end_fold_off_cell(
     return key is not None and key in _END_FOLD_OFF
 
 
+# Half sync cells whose DEST flip drops the base write that the keep rule keeps for Bfp8_b outputs at LoFi and HiFi2. A table of this module only at this head:
+# llk_matmul_forms.h has no counterpart, and the production kernels do not read it; it selects the harness variants of a sweep.
+_KEEP_FLIP_OFF_ROWS = (("LoFi", True, False, "F16b", "B4", "B8", 2, 4, 8, 2, False, 1),)
+_KEEP_FLIP_OFF = frozenset(_KEEP_FLIP_OFF_ROWS)
+
+
+def keep_flip_write(
+    fidelity,
+    half_sync,
+    fp32_acc,
+    in1,
+    in0,
+    out,
+    rt,
+    ct,
+    kb,
+    throttle=0,
+    l1_acc=False,
+    nb=1,
+) -> bool:
+    """matmul_keep_flip_write of llk_matmul_forms.h: whether the half sync DEST flip keeps its base write."""
+    if out != DataFormat.Bfp8_b or fidelity not in (
+        MathFidelity.LoFi,
+        MathFidelity.HiFi2,
+    ):
+        return False
+    key = _grid_key(
+        fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kb, throttle, l1_acc, nb
+    )
+    return key is None or key not in _KEEP_FLIP_OFF
+
+
 # Tiny tile cells (in0 height or in1 width under 32) where the keyed forms and the tiny module's extra keys read slower than main's: they keep main's unpack and math;
 # the matmul_tiny_main_cells of llk_matmul_forms.h, parsed from it
 # (fidelity, half sync, accumulate, in1, in0, output, in0 tile height, in1 tile width, rt, ct, k steps)
