@@ -5,6 +5,7 @@
 # Arms: hvs = the proxy with server change 5712's six switches, ovc = ours with his Sol settings, ovd = ours as served.
 # Phases: vr = picture references (Ref2VA), vv = first + last with a voice (ours only; the proxy's tree has no anchored
 # reference picture), vt = the text twin, vb = the text twin and the first + last twin.
+# 10 at once (update of 06:20 PST): T2064_STEPS="bf:br bf:bw", both arms (as served, his Sol settings) in each job.
 # Launch: ttp detach chain2064 --idle-ok "waits on the blx04 broker" -- bash <this file>
 set -o pipefail
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
@@ -18,7 +19,7 @@ CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2064; CHAIN_LOG=$Q/chain2064.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="the proxy's tree, both builds and both stacks' weights and caches are on blx04 only (no weight or cache copy goes from the project host to a lane), and all arms of the A/B must run on one box"
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2064 FASTH3_BLX04_REASON="$REASON"
-KIT="blx04-submit.sh job2058.sh env2058-his.yaml env2058-ours.yaml drive2058.py fasth3_ab.py cases1762t.json cases2064.json pair2058.py rows2064.py"
+KIT="blx04-submit.sh job2058.sh env2058-his.yaml env2058-ours.yaml drive2058.py fasth3_ab.py cases1762t.json cases2064.json pair2058.py rows2064.py b10rows2058.py"
 for f in $KIT; do [ -e $S/$f ] || { echo "chain2064: missing $S/$f, nothing submitted"; exit 3; }; done
 for f in $Q/tree-a1a797985f28/pytest.ini $Q/tree-0f426385c2fe/pytest.ini $Q/dit_his/minimax-h3 $Q/dit_ours/minimax-h3; do
   [ -e $f ] || { echo "chain2064: missing $f, nothing submitted"; exit 3; }
@@ -36,6 +37,11 @@ CHAIN_STATE=$Q/chain2064.state
 after_job() {   # host CPUs only, in the background: the seconds rows of the arm and the pair folders of a complete phase
   local ARM=$1 PHASE=$2 line tok n kinds k arms
   [ -e $Q/out/$ARM/complete-$PHASE ] || return 0
+  case $PHASE in br|bw)   # 10 at once: one line per arm of the job, beside the single-clip row
+    line=$($PY $D/b10rows2058.py $ARM $PHASE 2>/dev/null | tr '\n' '|' | sed 's/|$//; s/|/ || /g')
+    [ -n "$line" ] && $TTP note "ROWS t2064 10 at once ($ARM $PHASE, blx04, voice scene, ours only; the proxy at 10 at once: not measured) $line" >/dev/null 2>&1
+    return 0;;
+  esac
   line=$($PY $D/rows2064.py --arm $ARM 2>/dev/null | tr '\n' '|' | sed 's/|$//; s/|/ || /g')
   [ -n "$line" ] && [ "$line" != "$(cat $Q/sent2064-$ARM-$PHASE 2>/dev/null)" ] \
     && $TTP note "ROWS t2064 ($ARM $PHASE, blx04, 10 s 1344x768 Flash 6 fwd, voice scene; proxy rows: Console deployed identity unverified) $line" >/dev/null 2>&1 \

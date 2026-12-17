@@ -642,7 +642,10 @@ def _run_batch(mesh_device, cases, pictures):
     if cost(n) > _left() - 15.0:
         raise OutOfTime(f"{_left():.0f} s left, {tag} needs {cost(n):.0f} s at 5 requests an arm")
     prompt = cases[case_id]["video_prompt"]
-    pics = {} if kind == "t" else {"image": pictures["image"]}
+    if kind in "rv":  # task 2064: the reference modes, as _clip builds them
+        pics = {"references": _refs(kind, pictures)}
+    else:
+        pics = {} if kind == "t" else {"image": pictures["image"]}
     if kind == "e":
         pics["last_image"] = pictures["last_image"]
     keys = ("call_s", "forward_s", "step_gaps", "step_end_rel", "sections", "steps_seen", "noise", "host", "forgot")

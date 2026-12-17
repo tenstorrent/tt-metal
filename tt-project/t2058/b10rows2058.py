@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Task 2058: the 10 at once rows. One line per arm of a batch job: (first submit to last end) / N beside the single-clip
-row of the same arm, the gap named by stage.   b10rows2058.py <bh|bf> <bt|be> [--json]"""
+row of the same arm, the gap named by stage.   b10rows2058.py <bh|bf> <bt|be|br|bw> [--json]
+Task 2064: br / bw = the voice scene's picture references / first + last with a voice (arm bf; single clips: ovd, ovc)."""
 import json
 import statistics
 import sys
@@ -22,7 +23,9 @@ def split(rows):
 
 def main():
     arm, phase = sys.argv[1], sys.argv[2]
-    kind = {"bt": "t", "be": "e"}[phase]
+    kind = {"bt": "t", "be": "e", "br": "r", "bw": "v"}[phase]
+    if kind in "rv":
+        SINGLE.update({("bf", "served"): "ovd", ("bf", "hissol"): "ovc"})
     rows = [json.loads(l) for l in (Q / arm / "batch.jsonl").read_text().splitlines()]
     batches = [r for r in rows if r["row"] == "batch" and r["tag"].endswith(f"-{kind}")]
     if not batches:

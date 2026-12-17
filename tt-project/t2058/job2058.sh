@@ -42,6 +42,7 @@ esac
 case $ARM:$PHASE in ?v?:v?) ;; ?v?:*|*:v?) echo "job2058: arm $ARM and phase $PHASE do not go together"; exit 2;; esac
 [ $ARM:$PHASE = hvs:vv ] && { echo "job2058: unsupported: the proxy's tree has no anchored reference picture and refuses keyframes with references"; exit 2; }
 case $ARM:$PHASE in b?:b?) ;; b*|*:b?) echo "job2058: arm $ARM and phase $PHASE do not go together"; exit 2;; esac
+case $ARM:$PHASE in bh:br|bh:bw) echo "job2058: the reference batches br and bw are Flash only (arm bf)"; exit 2;; esac
 case $PHASE in
   # p4 = ltx-rt-mac's contract of 02:22 PST: (a) hedgehog ex4 start picture seed 44, then (b) cafe, library, doorstep text seed 42
   p4) PLAN="ex4-n107-i-s41,ex4-n107-i-s44,st1-n107-t-s41,st1-n107-t-s42,st2-n107-t-s42,st3-n107-t-s42";;
@@ -56,13 +57,17 @@ case $PHASE in
   be) PLAN="ex4-n243-e-s42"; BATCH=10; [ $MODEL = hf ] && EST=23.3,14.6 || EST=15.2,11.2;;
   # task 2064, 10 s on the voice scene, seed 41 untimed: vr = picture references (ref2va weights), vv = first + last
   # with a voice (ref2va weights, ours only), vt = the text twin, vb = the text twin and the first + last twin
+  # task 2064, 10 requests at once on the voice scene (arm bf, ref2va weights; estimates = the single-clip rows of
+  # jobs 413 / 410 and 415 / 414): br = picture references, bw = first + last with a voice
+  br) PLAN="vo-n243-r-s42"; BATCH=10; TASK=ref2va; EST=17.3,13.5;;
+  bw) PLAN="vo-n243-v-s42"; BATCH=10; TASK=ref2va; VOICE=$VO/voice.wav; EST=17.2,13.0;;
   vr) PLAN="vo-n243-r-s41,vo-n243-r-s42,vo-n243-r-s43,vo-n243-r-s44"; TASK=ref2va;;
   vv) PLAN="vo-n243-v-s41,vo-n243-v-s42,vo-n243-v-s43,vo-n243-v-s44"; TASK=ref2va; VOICE=$VO/voice.wav;;
   vt) PLAN="vo-n243-t-s41,vo-n243-t-s42,vo-n243-t-s43,vo-n243-t-s44";;
   vb) PLAN="vo-n243-t-s41,vo-n243-t-s42,vo-n243-t-s43,vo-n243-t-s44,vo-n243-e-s41,vo-n243-e-s42,vo-n243-e-s43,vo-n243-e-s44";;
   *) echo "job2058: unknown phase $PHASE"; exit 2;;
 esac
-case $PHASE in v?) CASES=$D/cases2064.json; FRAME=$VO/first.png; END=$VO/last.png;; esac
+case $PHASE in v?|br|bw) CASES=$D/cases2064.json; FRAME=$VO/first.png; END=$VO/last.png;; esac
 MAXT=4; MAXTO=3; [ $ARM = hvs ] && { MAXT=10; MAXTO=10; }   # hvs: a cold ref2va build over several jobs of 570 s (5712: 2812 s cold boot)
 if [ $STACK = his ]; then
   W=$Q/tree-a1a797985f28; B=/home/smarton/fasth3/data/builds/1494da6f215e; CACHE=$Q/dit_his; SHA=a1a797985f28
