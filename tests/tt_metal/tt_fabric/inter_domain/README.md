@@ -118,7 +118,7 @@ domain (default 2).
 | --- | --- |
 | `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
 | `WorkerKeepsItsConnection` | A worker held open across a link reset sends again after reconnect. |
-| `RequestsStopAtTheGate` | Stopping requests lets the accepted request finish and rejects the next request. Allowing them again restores delivery. |
+| `RequestsStopAtTheGate` | Stopping an exit lets the accepted request finish and rejects the next request. Reopening restores delivery. |
 | `CallsInDrainChangeNothing` | Cleanup and disconnect leave idle ports unchanged. |
 | `CleanupIdle` | Idle cleanup preserves drop counts. A timed-out connect restores the previous peer and allows a retry. |
 | `CleanupUnknownPeer` | Cleanup of an unknown or unconnected peer leaves the ports unchanged. |
