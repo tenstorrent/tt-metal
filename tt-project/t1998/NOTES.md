@@ -245,3 +245,19 @@ This task gives rows and pairs only: no verdict here lands anything.
   `tp-commit "tt-project: t1998 ROWS with the CPU rescore" tt-project/t1998/ROWS-beyond-list.md`, one `ttp note` with the
   CPU lines, `tp-commit --check`.
 - Order 6938 (17:37 PST, for task 1971): nothing changed here; this task already judged by the background ratio, limit 1.25.
+
+### Run 8207, 17:55 PST 12-16: handed off waiting on the CPU rescore
+
+- At 17:50 PST the CPU rescore (detached job t1998-cpu2 of run 8207, on yyz2-c31u02, 15 clips, 30 parts) still ran with
+  0 of 15 rows. No polling: run 8207 handed off `waiting`, light wake, `retry_when`
+  `tt-project/harness/bin/ttp detach --check tt-project/state/runs/8207/t1998-cpu2.rc`.
+- Next step of the wake, one command: `tt-project/t1998/finish1998.sh $TTP_RUN_DIR/result.json`. It reruns the two
+  writers with the CPU lines, copies ROWS to the pair folder and the task folder, commits the task folder's ROWS file
+  with tp-commit and writes the hand-off (done when 15 CPU rows are in). Then one `ttp note` with the lines of
+  `/home/smarton/fasth3/data/t1998/read/cpu-lines.txt` and `tt-project/harness/bin/tp-commit --check`.
+- If the rescore ended short of 15 rows, handoff1998.py writes a waiting hand-off that asks for a standard run at
+  once: read the log's tail, rerun the missing rows with `fasth3-score --list /home/smarton/fasth3/data/t1998/score/list-cpu.txt`
+  (detached), then the step above.
+- A waiting hand-off's `message` does not reach the chat (replymsg.py: only a done hand-off's does), so the done
+  hand-off carries the full answer; handoff1998.py has no short second form.
+- The CPU rows cannot change a verdict: each arm misses other lines on every seed or swims. They are reported as rows.

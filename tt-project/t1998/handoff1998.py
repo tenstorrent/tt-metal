@@ -115,6 +115,7 @@ LINES, tail = rest.split("\n\nOrder 6938", 1)
 LINES = "verdict:" + LINES
 msg = (head + "\n\nGap: on the lane the clip takes 13.46 s against the target of 8.0 s. No arm here is a candidate, so the "
        "about 2.1 s that the listed cuts of %s leave open (blx04 figures) stays open." % task(1997) + "\n\nOrder 6938" + tail)
+ENDED = Path(RC).exists()   # ttp detach writes the .rc file when the job has ended
 cpu_sum = ("CPU rescore (yyz2-c31u02) of the two VBench lines near their bars: " + "; ".join(
     "%s motion %.4f against %.4f %s, background %.4f against %.4f %s" % ((arm,) + cv(arm)["motion_smoothness"] + cv(arm)["background_consistency"])
     for arm in CPU) + ".") if ALL else "The CPU rescore of the two VBench lines near their bars is still running (%d of 15 rows)." % HAVE
@@ -180,11 +181,17 @@ if not ALL:
     res.update({
         "waiting_for": "the CPU rescore of the two VBench lines near their bars (detached job t1998-cpu2 of run 8207, on yyz2-c31u02)",
         "retry_when": ROOT + "/tt-project/harness/bin/ttp detach --check " + RC,
-        "retry_after_s": 900, "wake_tier": "light",
+        "retry_after_s": 0 if ENDED else 900, "wake_tier": "standard" if ENDED else "light",
         "next_step": "cd " + ROOT + " && tt-project/t1998/finish1998.sh $TTP_RUN_DIR/result.json (reruns the writers with the "
-                     "CPU lines and writes the hand-off; status done when 15 CPU rows are in), then tt-project/harness/bin/tp-commit "
-                     "\"tt-project: t1998 ROWS with the CPU rescore\" tt-project/t1998/ROWS-beyond-list.md, one ttp note with the "
-                     "CPU lines of /home/smarton/fasth3/data/t1998/read/cpu-lines.txt, and tp-commit --check",
+                     "CPU lines, commits the task folder's ROWS file with tp-commit and writes the hand-off; status done when "
+                     "15 CPU rows are in), then one ttp note with the CPU lines of "
+                     "/home/smarton/fasth3/data/t1998/read/cpu-lines.txt, and tp-commit --check",
     })
+    if ENDED:   # the rescore ended short of its rows: a standard run reads its log and reruns the missing rows
+        res["waiting_for"] = ("the CPU rescore ended with %d of 15 rows (detached job t1998-cpu2 of run 8207): its missing rows "
+                              "are to be rerun" % HAVE)
+        res["next_step"] = ("read the last 20 lines and the first error line of " + RC[:-3] + ".log, rerun the missing rows "
+                            "with tt-project/harness/bin/fasth3-score --list " + str(D) + "/score/list-cpu.txt (detached; "
+                            "rows already scored are skipped), then " + res["next_step"])
 Path(a.out).write_text(json.dumps(res, indent=1))
 print("wrote %s: status %s, message %d chars, CPU rows %d of 15" % (a.out, res["status"], len(msg), HAVE))
