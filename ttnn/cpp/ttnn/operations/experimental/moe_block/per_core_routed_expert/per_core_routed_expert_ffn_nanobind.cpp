@@ -262,10 +262,6 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             ring_size, experts_per_device: as moe_routing_index.
             row_capacity (int): the most token rows a call takes (0: the call's). With it one program serves every
                 row count up to it (the rows are runtime words, out of the program hash).
-            entries_capacity (int): x_row_index entries at most (a multiple of 16; 0: every route's): the expert
-                output is sized by it and the rows past it are not written. counts / offsets then have 16 more
-                entries, counts[num_experts] the entries the call needed (more than entries_capacity: the call
-                dropped rows, run it again without the capacity).
 
         Returns:
             Tuple: moe_routing_index's four tensors, then the gathered x.
@@ -287,8 +283,7 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
-        nb::arg("row_capacity") = 0,
-        nb::arg("entries_capacity") = 0);
+        nb::arg("row_capacity") = 0);
 
     ttnn::bind_function<"moe_routed_combine", "ttnn.experimental.moe_block.">(
         mod,

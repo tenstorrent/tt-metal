@@ -106,16 +106,11 @@ struct MoeRoutingIndexDeviceOperation {
         // so one program serves every row count up to it (moe_routing_index_all_gather leaves the rows out of its
         // hash). 0: sized for the call's rows.
         uint32_t row_capacity = 0;
-        // > 0: x_row_index (and so the expert output) holds at most this many entries (a multiple of 16) instead of
-        // every route's; the rows past it are not written (the expert op and the combine skip them). counts and
-        // offsets then have 16 more entries: counts[num_experts] = the entries the call needed (> entries_capacity:
-        // an overflow, the caller runs the call again without the capacity).
-        uint32_t entries_capacity = 0;
 
-        static constexpr auto attribute_names = std::forward_as_tuple(
-            "num_experts", "ring_size", "experts_per_device", "row_capacity", "entries_capacity");
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("num_experts", "ring_size", "experts_per_device", "row_capacity");
         auto attribute_values() const {
-            return std::forward_as_tuple(num_experts, ring_size, experts_per_device, row_capacity, entries_capacity);
+            return std::forward_as_tuple(num_experts, ring_size, experts_per_device, row_capacity);
         }
     };
     struct tensor_args_t {
@@ -136,11 +131,7 @@ struct MoeRoutingIndexDeviceOperation {
 // The routing index's row words (common runtime args at routing_index_rows_arg(grid_size) of both kernels): token
 // rows, rows per chunk, chunks, rows of a head in indices, x_row_index entries.
 std::array<uint32_t, 5> routing_index_row_words(
-    const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
-    const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
-    CoreCoord grid_size);
-// The counts / offsets width: num_experts, plus 16 with entries_capacity (counts[num_experts]: the entries needed).
-uint32_t routing_index_counts_width(const MoeRoutingIndexDeviceOperation::operation_attributes_t& op);
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t, CoreCoord grid_size);
 uint32_t routing_index_rows_arg(CoreCoord grid_size);
 
 // The routing index's program on the cores [0, grid_size.x) x [0, grid_size.y) (the rest stay free, e.g. for a CCL).

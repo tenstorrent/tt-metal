@@ -117,8 +117,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
-    uint32_t row_capacity = 0,
-    uint32_t entries_capacity = 0);
+    uint32_t row_capacity = 0);
 
 // Combine (Blackhole): out[r] = sum_j weights[r, j] * expert_output[combine_row_index[r, j]] over the pairs whose row
 // index is inside expert_output (rows past it are not read). expert_output: bf16 ROW_MAJOR [rows, d];

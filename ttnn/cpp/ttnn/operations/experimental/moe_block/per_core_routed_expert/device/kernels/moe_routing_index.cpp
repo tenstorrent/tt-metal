@@ -67,8 +67,6 @@ constexpr uint32_t O_EXPERTS = get_named_compile_time_arg_val("o_experts");  // 
 constexpr uint32_t SEM_ARRIVE = get_named_compile_time_arg_val("sem_arrive");
 constexpr uint32_t SEM_GO = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t COUNTS_STRIDE = get_named_compile_time_arg_val("counts_stride");
-// counts / offsets width: G, or G + 16 with an entries capacity (counts[G]: the entries this call needed)
-constexpr uint32_t CW = get_named_compile_time_arg_val("counts_width");
 constexpr uint32_t IDS_PAGE = get_named_compile_time_arg_val("ids_page_bytes");
 // The row words (common args rows_arg ..: routing_index_row_words), so one program serves every row count: token rows
 // N, rows per chunk C, chunks P, rows of a head in indices IDS_T, x_row_index entries; set first in kernel_main.
@@ -106,8 +104,8 @@ void kernel_main() {
     constexpr auto cri_args = TensorAccessorArgs<xri_args.next_compile_time_args_offset()>();
     const auto ids_acc = TensorAccessor(ids_args, get_common_arg_val<uint32_t>(0), IDS_PAGE);
     const auto table_acc = TensorAccessor(table_args, get_common_arg_val<uint32_t>(1), L * 4);
-    const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(2), CW * 4);
-    const auto offsets_acc = TensorAccessor(offsets_args, get_common_arg_val<uint32_t>(3), CW * 4);
+    const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(2), G * 4);
+    const auto offsets_acc = TensorAccessor(offsets_args, get_common_arg_val<uint32_t>(3), G * 4);
     const auto xri_acc = TensorAccessor(xri_args, get_common_arg_val<uint32_t>(4), XRI_ENTRIES * 4);
     const auto cri_acc = TensorAccessor(cri_args, get_common_arg_val<uint32_t>(5), CRI_PAGE);
     constexpr uint32_t CORE_ARGS = 6;  // then each core's NoC x | y << 16
@@ -316,21 +314,17 @@ void kernel_main() {
             }
         }
     }
-    uint32_t needed = 0;  // x_row_index entries of all regions
-    for (uint32_t s = 0; s < L; ++s) {
-        offset[s] = needed;
-        needed += round16(here[s]);
+    for (uint32_t s = 0, p = 0; s < L; ++s) {
+        offset[s] = p;
+        p += round16(here[s]);
     }
 
     if (me == 0) {
         uint32_t* expert_counts = reinterpret_cast<uint32_t*>(base + O_EXPERTS);
         uint32_t* expert_offsets = reinterpret_cast<uint32_t*>(base + O_EXPERTS + COUNTS_STRIDE);
-        for (uint32_t g = 0; g < CW; ++g) {
+        for (uint32_t g = 0; g < G; ++g) {
             expert_counts[g] = 0;
             expert_offsets[g] = 0;
-        }
-        if constexpr (CW > G) {
-            expert_counts[G] = needed;
         }
         for (uint32_t s = 0; s < L; ++s) {
             if (table[s] < G) {
@@ -339,15 +333,14 @@ void kernel_main() {
             }
         }
         asm volatile("fence" ::: "memory");
-        noc.async_write(CoreLocalMem<uint32_t>(base + O_EXPERTS), counts_acc, CW * 4, {}, {.page_id = 0});
+        noc.async_write(CoreLocalMem<uint32_t>(base + O_EXPERTS), counts_acc, G * 4, {}, {.page_id = 0});
         noc.async_write(
-            CoreLocalMem<uint32_t>(base + O_EXPERTS + COUNTS_STRIDE), offsets_acc, CW * 4, {}, {.page_id = 0});
+            CoreLocalMem<uint32_t>(base + O_EXPERTS + COUNTS_STRIDE), offsets_acc, G * 4, {}, {.page_id = 0});
     }
 
     // ---- x_row_index: slot s's rows, chunk by chunk
-    // (with an entries capacity XRI_ENTRIES < needed, the entries past it are not written)
     for (uint32_t s = me; s < L; s += NV) {
-        if (here[s] == 0 || offset[s] >= XRI_ENTRIES) {
+        if (here[s] == 0) {
             continue;
         }
         // per chunk: the 16 bytes holding its count of slot s, and the 16 holding the slot's first list entry
@@ -363,13 +356,12 @@ void kernel_main() {
         uint32_t written = 0, buffered = 0;
         const auto flush = [&](uint32_t entries) {
             asm volatile("fence" ::: "memory");
-            const uint32_t at = offset[s] + written;  // both multiples of 16, as XRI_ENTRIES
-            const uint32_t room = at < XRI_ENTRIES ? XRI_ENTRIES - at : 0;
-            const uint32_t fit = entries < room ? entries : room;
-            if (fit > 0) {
-                noc.async_write(
-                    CoreLocalMem<uint32_t>(base + O_GATHER_OUT), xri_acc, fit * 4, {}, {.page_id = 0, .offset_bytes = at * 4});
-            }
+            noc.async_write(
+                CoreLocalMem<uint32_t>(base + O_GATHER_OUT),
+                xri_acc,
+                entries * 4,
+                {},
+                {.page_id = 0, .offset_bytes = (offset[s] + written) * 4});
             noc.async_write_barrier();
             written += entries;
             buffered = 0;

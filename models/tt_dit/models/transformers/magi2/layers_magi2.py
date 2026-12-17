@@ -212,18 +212,29 @@ def all_gather(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int, use_hyperparams
     return ccl.all_gather(x, dim=dim, mesh_axis=mesh_axis, use_hyperparams=use_hyperparams)
 
 
-def row_chunks(rows: int, c: int) -> list[tuple[int, int]]:
-    """(first row, rows) of consecutive chunks of at most c rows over `rows` rows: whole chunks of c, the last the
-    remainder (no padding, no overlap); one chunk of all rows when they are c or fewer."""
-    return [(a, min(c, rows - a)) for a in range(0, rows, c)]
+def row_chunk_starts(rows: int, c: int) -> tuple[int, list[int]]:
+    """(chunk rows, first rows) of fixed chunks of c rows over `rows` rows: the last one ends at `rows` (it overlaps the
+    one before); one chunk of all rows when they are c or fewer."""
+    if rows <= c:
+        return rows, [0]
+    return c, list(range(0, rows - c, c)) + [rows - c]
 
 
-def concat_chunks(outs: list[ttnn.Tensor]) -> ttnn.Tensor:
-    """Per-chunk outputs [1, 1, rows_i, C] of consecutive row chunks as one [1, 1, rows, C]; frees the parts."""
-    if len(outs) == 1:
-        return outs[0]
-    out = ttnn.concat(outs, dim=2)
-    for t in outs:
+def concat_chunks(outs: list[ttnn.Tensor], starts: list[int], c: int) -> ttnn.Tensor:
+    """The rows of per-chunk outputs [1, 1, c, C] (chunks at `starts`, the last overlapping) as one [1, 1, rows, C];
+    frees the parts."""
+    parts, done = [], 0
+    for start, y in zip(starts, outs):
+        if start < done:
+            tail = ttnn.slice(y, [0, 0, done - start, 0], [1, 1, c, y.shape[-1]])
+            ttnn.deallocate(y)
+            y = tail
+        parts.append(y)
+        done = start + c
+    if len(parts) == 1:
+        return parts[0]
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
         ttnn.deallocate(t)
     return out
 
@@ -316,16 +327,16 @@ class MeshLayout:
             ttnn.deallocate(gl)
         xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
         rows = xc.padded_shape[-2]
-        chunks = row_chunks(rows, self.ag_chunk_rows or rows)
-        if len(chunks) == 1:
+        c, starts = row_chunk_starts(rows, self.ag_chunk_rows or rows)
+        if len(starts) == 1:
             y = self.ag_matmul(xc, w, lin.compute)
-        else:  # row chunks: the gathered K buffers sized by the chunk; the whole input's blocking
+        else:  # fixed row chunks: the gathered K buffers sized by the chunk; the whole input's blocking
             ys = []
-            for a, n in chunks:
-                part = ttnn.slice(xc, [0, 0, a, 0], [1, 1, a + n, xc.shape[-1]])
+            for a in starts:
+                part = ttnn.slice(xc, [0, 0, a, 0], [1, 1, a + c, xc.shape[-1]])
                 ys.append(self.ag_matmul(part, w, lin.compute, cfg_rows=rows))
                 ttnn.deallocate(part)
-            y = concat_chunks(ys)
+            y = concat_chunks(ys, starts, c)
         lin._gathered = (xc, y)
         for s, o in zip(small, outs):
             s._gathered = (xc, o)
