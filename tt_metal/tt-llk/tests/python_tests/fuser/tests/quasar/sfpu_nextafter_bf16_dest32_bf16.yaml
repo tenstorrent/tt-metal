@@ -3,7 +3,6 @@
 # is bit-exact and atol/rtol 0 catch a missing or doubled step. The points include 0 (step to a
 # denormal, which the SFPU flushes to zero) and values both operands share, where nextafter returns b.
 #
-# Generated for the Quasar port of the Blackhole SFPI kernels, using only existing fuser features:
 # dest_acc is fixed per file (hence the _dest16 / _dest32 pairs), and stimuli are finite intervals
 # and points (no inf, NaN, -0 or INT_MIN).
 

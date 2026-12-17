@@ -3,9 +3,8 @@
 #
 # atol / rtol: ln(y) is the log op's body (32-bit Dest polynomial), about 1 fp32 ulp, and the product
 # adds its own rounding: measured worst case 1.5e-7 relative, also where x * ln(y) is near 0. rtol 3e-7
-# is twice that (2.5 ulps); atol is only a 1e-6 floor. The earlier ln cubic (4.4e-4 absolute) fails.
+# is twice that (2.5 ulps); atol is only a 1e-6 floor.
 #
-# Generated for the Quasar port of the Blackhole SFPI kernels, using only existing fuser features:
 # dest_acc is fixed per file (hence the _dest16 / _dest32 pairs), and stimuli are finite intervals
 # and points (no inf, NaN, -0 or INT_MIN).
 

@@ -4,7 +4,6 @@
 # atol / rtol: as sfpu_xlogy_dest32 (measured worst case 1.5e-7 relative, the log op's body plus the
 # product's rounding).
 #
-# Generated for the Quasar port of the Blackhole SFPI kernels, using only existing fuser features.
 # Float32 inputs are unpacked straight to Dest: the FPU datacopy path would cut them to tf32 (10
 # mantissa bits), an error the golden does not model. Bfloat16 inputs (which the unpacker cannot
 # widen into a 32-bit Dest) are in sfpu_xlogy_dest32. Stimuli are finite intervals and points (no

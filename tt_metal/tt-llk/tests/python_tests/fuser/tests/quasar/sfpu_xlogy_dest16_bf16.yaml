@@ -6,7 +6,6 @@
 # (the log op's body, ~1 fp32 ulp) adds nothing measurable, also where x * ln(y) is near 0, so atol
 # is only a 1e-6 floor.
 #
-# Generated for the Quasar port of the Blackhole SFPI kernels, using only existing fuser features:
 # dest_acc is fixed per file (hence the _dest16 / _dest32 pairs), and stimuli are finite intervals
 # and points (no inf, NaN, -0 or INT_MIN).
 

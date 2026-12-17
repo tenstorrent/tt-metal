@@ -179,8 +179,7 @@ inline void calculate_sfpu_binary(
             // ln(in1) on the register rather than through Dest, with the log op's body. Its 32-bit Dest
             // polynomial in both Dest modes: sfpu_binary_init does not know the Dest mode, and log_init
             // programs that polynomial's constants. Zero and denormal in1 give -inf. The log stays fp32
-            // into the product on a 16-bit Dest too: Blackhole narrows it to bf16 only to match its old
-            // log-through-Dest path, which this log does not share, so only the store truncates here.
+            // into the product on a 16-bit Dest too, so only the store truncates here.
             sfpi::vFloat log_in1 =
                 calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, true /*is_fp32_dest_acc_en*/>(
                     in1, 0 /*log_base_scale_factor*/);
