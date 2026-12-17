@@ -138,7 +138,7 @@ TEST_F(SdpaRelayAutogradTest, GroupedQueryRelayGradsAreTheOpsGrads) {
 }
 
 TEST_F(SdpaRelayAutogradTest, FullAttentionUsesThreeCoreRing) {
-    // S = 96 fits the minimum full ring but no causal layout, so a causal eligibility check would fall back.
+    // S = 96 exercises the minimum 3-core full attention ring through autograd.
     expect_relay_grads_are_the_ops_grads(make_inputs(4U, 2U, 96U, 64U), /*is_causal=*/false);
 }
 
@@ -173,11 +173,30 @@ TEST_F(SdpaRelayAutogradTest, RejectsExplicitMaskAndDropout) {
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("does not support dropout")));
 }
 
+// Head dim exceeds relay's L1 budget at block_tiles = 1, so relay has no valid core layout and falls back.
 TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultWhenNoCoreLayoutFits) {
-    const Inputs in = make_inputs(1U, 1U, 96U, 64U);
+    const Inputs in = make_inputs(1U, 1U, 32U, 1280U);
     EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(in.q, in.k, in.v).has_value());
     expect_bitwise_fallback(in);
-    expect_bitwise_fallback(make_inputs(1U, 1U, 64U, 64U), std::nullopt, /*is_causal=*/false);
+    EXPECT_TRUE(
+        ttml::metal::relay_sdpa_bw_unsupported_reason(in.q, in.k, in.v, ttml::metal::AttentionMaskType::None)
+            .has_value());
+    expect_bitwise_fallback(in, std::nullopt, /*is_causal=*/false);
+}
+
+TEST_F(SdpaRelayAutogradTest, MultiPassRelayGradsAreTheOpsGrads) {
+    const Inputs in = make_inputs(8U, 2U, 6144U, 128U);
+    const auto plan = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+        ttml::autograd::ctx().get_device(),
+        6144U,
+        128U,
+        std::nullopt,
+        8U,
+        ttml::metal::AttentionMaskType::Causal,
+        std::nullopt,
+        2U);
+    ASSERT_TRUE(plan.multi_pass());
+    expect_relay_grads_are_the_ops_grads(in, /*is_causal=*/true);
 }
 
 TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultOnUnsupportedInputs) {

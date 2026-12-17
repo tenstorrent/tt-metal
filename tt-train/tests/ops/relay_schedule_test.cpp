@@ -23,6 +23,11 @@ namespace {
 
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::kNoTimestep;
+using ttml::metal::ops::relay_sdpa_bw::LinearPipelineSchedule;
+using ttml::metal::ops::relay_sdpa_bw::relay_causal_diag_row_tiles;
+using ttml::metal::ops::relay_sdpa_bw::relay_dram_bytes;
+using ttml::metal::ops::relay_sdpa_bw::RelayHeadPlan;
+using ttml::metal::ops::relay_sdpa_bw::RelayPassKind;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
 using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
@@ -74,8 +79,7 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
                     ASSERT_TRUE(s.spill_endpoint(i, t) == 1U || s.spill_endpoint(i, t) == 2U);
                 }
                 if (const uint32_t next = s.next_consumer(i, t); next != kNoCore && next != c) {
-                    ASSERT_EQ(
-                        std::abs(static_cast<int>(s.snake_index_of(next)) - static_cast<int>(s.snake_index_of(c))), 1);
+                    ASSERT_EQ(std::abs(static_cast<int>(s.snake_index_of(next)) - static_cast<int>(s.snake_index_of(c))), 1);
                     ASSERT_TRUE(next == s.prev_neighbor(c) || next == s.next_neighbor(c));
                 } else if (next == kNoCore && s.has_later_active(i, t)) {
                     ASSERT_LE(c, 2U);
@@ -135,29 +139,31 @@ TEST(RelayScheduleTest, FullVisitsEveryPairOnceOnFoldedRing) {
 
 TEST(RelayScheduleTest, SerpentineLayoutAndPartialRowRegionAreExact) {
     namespace device = ttml::metal::ops::relay_sdpa_bw::device;
-    // Exercise 1D, rectangular, odd-width, and multi-row serpentine plans across Blackhole-like grids.
+    // Exercise single-row, row-wrapping, and multi-row serpentine plans across Blackhole-like grids.
     const std::vector<device::RelayPlan> plans = {
-        {.block_tiles = 1U, .cores = 3U, .head_dim_tiles = 2U, .group_width = 3U, .group_height = 1U, .groups_across = 4U, .capacity = 40U},
-        {.block_tiles = 1U, .cores = 6U, .head_dim_tiles = 2U, .group_width = 3U, .group_height = 2U, .groups_across = 4U, .capacity = 20U},
-        {.block_tiles = 4U, .cores = 8U, .head_dim_tiles = 4U, .group_width = 4U, .group_height = 2U, .groups_across = 3U, .capacity = 15U},
-        {.block_tiles = 4U, .cores = 16U, .head_dim_tiles = 4U, .group_width = 4U, .group_height = 4U, .groups_across = 3U, .capacity = 6U},
+        {.block_tiles = 1U, .cores = 3U, .head_dim_tiles = 2U, .seq_blocks = 6U, .grid_width = 12U, .capacity = 40U},
+        {.block_tiles = 1U, .cores = 6U, .head_dim_tiles = 2U, .seq_blocks = 12U, .grid_width = 12U, .capacity = 20U},
+        {.block_tiles = 4U, .cores = 8U, .head_dim_tiles = 4U, .seq_blocks = 16U, .grid_width = 12U, .capacity = 15U},
+        {.block_tiles = 4U, .cores = 16U, .head_dim_tiles = 4U, .seq_blocks = 32U, .grid_width = 12U, .capacity = 7U},
     };
     for (const auto& plan : plans) {
         const RelaySchedule sched(plan.cores);
-        // Check a partial-row group count (groups_across + 1) when it fits so the region is L-shaped (non-rectangular).
-        const uint32_t active_groups = std::min(plan.capacity, plan.groups_across + 1U);
+        // Pick an active group count that lands mid-row past the first row so the region is non-rectangular.
+        const uint32_t active_groups = std::min(plan.capacity, plan.grid_width / plan.cores + 1U);
         const auto region = device::relay_plan_region(plan, active_groups);
         EXPECT_EQ(region.num_cores(), static_cast<size_t>(active_groups) * plan.cores);
 
         std::set<std::pair<size_t, size_t>> seen_all;
         for (uint32_t g = 0U; g < active_groups; ++g) {
-            const auto range = device::relay_group_range(plan, g);
-            ASSERT_EQ(range.size(), static_cast<size_t>(plan.cores));
+            const auto ranges = device::relay_group_ranges(plan, g);
+            ASSERT_LE(ranges.size(), ttml::metal::ops::relay_sdpa_bw::kGroupRects);
+            const tt::tt_metal::CoreRangeSet group_set(ranges);
+            ASSERT_EQ(group_set.num_cores(), static_cast<size_t>(plan.cores));
             std::set<std::pair<size_t, size_t>> seen_in_group;
             for (uint32_t k = 0U; k < plan.cores; ++k) {
                 const uint32_t c = sched.snake_core_at(k);
                 const auto coord = device::relay_core_of(plan, g, c);
-                ASSERT_TRUE(range.contains(coord));
+                ASSERT_TRUE(group_set.contains(coord));
                 ASSERT_TRUE(region.contains(coord));
                 ASSERT_TRUE(seen_in_group.insert({coord.x, coord.y}).second);
                 ASSERT_TRUE(seen_all.insert({coord.x, coord.y}).second);
@@ -170,10 +176,9 @@ TEST(RelayScheduleTest, SerpentineLayoutAndPartialRowRegionAreExact) {
             }
             ASSERT_EQ(seen_in_group.size(), static_cast<size_t>(plan.cores));
         }
-        // On a partial second row, the skipped group slot next to it must not be in the region.
-        if (active_groups < plan.capacity && active_groups % plan.groups_across != 0U) {
-            const auto gap_origin = device::relay_group_range(plan, active_groups).start_coord;
-            EXPECT_FALSE(region.contains(gap_origin));
+        // The first cell of the next (unscheduled) group must not be in the region.
+        if (active_groups < plan.capacity) {
+            EXPECT_FALSE(region.contains(device::relay_path_cell(plan, active_groups, 0U)));
         }
     }
 }
@@ -188,19 +193,20 @@ TEST(RelayScheduleTest, FullRingFollowsFoldedSerpentinePath) {
             .block_tiles = 4U,
             .cores = C,
             .head_dim_tiles = 4U,
-            .group_width = w,
-            .group_height = h,
-            .groups_across = 2U,
+            .seq_blocks = C,
+            .grid_origin = {0U, 0U},
+            .grid_width = w,
             .capacity = 2U,
             .mask_type = ttml::metal::AttentionMaskType::None};
         const RelaySchedule sched(C, RelayScheduleMode::Full);
         for (uint32_t g = 0U; g < plan.capacity; ++g) {
-            const auto origin = device::relay_group_range(plan, g).start_coord;
             for (uint32_t k = 0U; k < C; ++k) {
                 const auto coord = device::relay_core_of(plan, g, sched.snake_core_at(k));
-                const uint32_t row = k / w;
-                EXPECT_EQ(coord.x, origin.x + (row % 2U == 0U ? k % w : w - 1U - k % w));
-                EXPECT_EQ(coord.y, origin.y + row);
+                const uint32_t cell = g * C + k;
+                const uint32_t row = cell / w;
+                const uint32_t along = cell % w;
+                EXPECT_EQ(coord.x, plan.grid_origin.x + (row % 2U == 0U ? along : w - 1U - along));
+                EXPECT_EQ(coord.y, plan.grid_origin.y + row);
             }
         }
     }
@@ -251,6 +257,112 @@ TEST(RelayScheduleTest, SplitStatisticCoversSpecialsBorrowsAndPrecision) {
             }
         }
     }
+}
+
+TEST(RelayScheduleTest, MultiPassHeadPlanVisitsEveryValidPairOnce) {
+    for (const auto mode : {RelayScheduleMode::Causal, RelayScheduleMode::Full}) {
+        const bool full = mode == RelayScheduleMode::Full;
+        for (const uint32_t C : {2U, 3U, 4U, 6U, 8U}) {
+            for (uint32_t N = 2U; N <= 3U * C + 3U; ++N) {
+                if (full && N <= C && C < 3U) {
+                    continue;
+                }
+                const RelayHeadPlan plan(C, N, mode);
+                if (!plan.multi_pass()) {
+                    continue;
+                }
+                std::vector<uint32_t> visits(N * N, 0U);
+                for (uint32_t pi = 0U; pi < plan.num_passes(); ++pi) {
+                    const auto pass = plan.pass(pi);
+                    if (pass.kind == RelayPassKind::LinearFull) {
+                        for (uint32_t sub = 0U; sub < pass.num_sub_strips; ++sub) {
+                            const uint32_t rows = RelayHeadPlan::sub_strip_rows(pass, sub);
+                            const uint32_t row_base = RelayHeadPlan::sub_strip_row_base(pass, sub);
+                            const LinearPipelineSchedule ls(pass.sub_cores, rows);
+                            for (uint32_t t = 0U; t <= ls.last_step(); ++t) {
+                                for (uint32_t p = 1U; p <= pass.sub_cores; ++p) {
+                                    const uint32_t gi = row_base + ls.row_at(p, t) - 1U;
+                                    const uint32_t gj = plan.linear_column(pass, sub * pass.sub_cores + (p - 1U)) - 1U;
+                                    if (gi < N && gj < N) {
+                                        ASSERT_TRUE(full || gj <= gi);
+                                        ++visits[gi * N + gj];
+                                    }
+                                }
+                            }
+                        }
+                    } else if (pass.kind == RelayPassKind::SingleBlockDiag) {
+                        ASSERT_LT(pass.row_base, N);
+                        ASSERT_LT(pass.col_base, N);
+                        ++visits[pass.row_base * N + pass.col_base];
+                    } else {
+                        const RelaySchedule ds(pass.active_cores, RelayScheduleMode::Causal);
+                        for (uint32_t t = 0U; t <= ds.last_step(); ++t) {
+                            for (uint32_t c = 1U; c <= pass.active_cores; ++c) {
+                                const auto [i, j] = ds.pair(c, t);
+                                const uint32_t gi = pass.row_base + i - 1U;
+                                const uint32_t gj = pass.col_base + j - 1U;
+                                if (gi < N && gj < N && gj <= gi) {
+                                    ++visits[gi * N + gj];
+                                }
+                            }
+                        }
+                    }
+                }
+                for (uint32_t gi = 0U; gi < N; ++gi) {
+                    for (uint32_t gj = 0U; gj < N; ++gj) {
+                        const uint32_t expected = (full || gj <= gi) ? 1U : 0U;
+                        ASSERT_EQ(visits[gi * N + gj], expected)
+                            << "full=" << full << " C=" << C << " N=" << N << " gi=" << gi << " gj=" << gj;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(RelayScheduleTest, DramBytesExactAndRooflineSensitive) {
+    // Verify O(C) causal diagonal row-tile accounting matches full RelaySchedule simulation for C = 2..16.
+    for (uint32_t C = 2U; C <= 16U; ++C) {
+        const RelaySchedule sched(C, RelayScheduleMode::Causal);
+        uint64_t bf_loads = 0U;
+        uint64_t bf_dq_reads = 0U;
+        for (uint32_t i = 1U; i <= 2U * C; ++i) {
+            uint32_t streaks = 0U;
+            bool prev = false;
+            for (uint32_t t = 0U; t <= sched.last_step(); ++t) {
+                const bool act = sched.is_active(i, t);
+                if (act && !prev) {
+                    ++streaks;
+                }
+                prev = act;
+            }
+            bf_loads += streaks;
+            bf_dq_reads += streaks - 1U;
+        }
+        const auto fast = relay_causal_diag_row_tiles(C, 0U, 2U * C, /*row_seeded=*/false, 1U, 2U * C);
+        EXPECT_EQ(fast.loads, bf_loads) << "C = " << C;
+        EXPECT_EQ(fast.dq_reads, bf_dq_reads) << "C = " << C;
+        EXPECT_EQ(fast.dq_writes, bf_loads) << "C = " << C;
+    }
+
+    // Single-pass full (B=2, H=8, Hk=2, S=1024, d=128, copies=2 -> 8 KV units): exact row + KV bytes.
+    // Row: 16 * 32 * (24576 + 16384) = 20,971,520 B; KV: 8 * 32 * (16384 + 32768) = 12,582,912 B.
+    const uint64_t full_sp = relay_dram_bytes(
+        /*cores=*/8U,
+        /*seq_tiles=*/32U,
+        /*head_dim_tiles=*/4U,
+        /*block_tiles=*/4U,
+        /*query_heads=*/16U,
+        /*kv_units=*/8U,
+        RelayScheduleMode::Full);
+    EXPECT_EQ(full_sp, 20971520ULL + 12582912ULL);
+
+    // Narrow multi-pass causal (4k, C=3) moves far more DRAM bytes than single-pass (C=13).
+    const uint64_t mp_narrow =
+        relay_dram_bytes(3U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+    const uint64_t sp_wide =
+        relay_dram_bytes(13U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+    EXPECT_GT(mp_narrow, 2U * sp_wide);
 }
 
 }  // namespace
