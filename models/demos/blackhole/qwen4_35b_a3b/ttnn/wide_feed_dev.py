@@ -133,3 +133,25 @@ class PleRowsPacked:
         return ttnn.matmul(
             self.sel[c], self.packed, compute_kernel_config=self.ckc, memory_config=DRAM, dtype=ttnn.bfloat16
         )
+
+
+class PleRowsPackedTiles(PleRowsPacked):
+    """K-V (D-796): the compact PLE rows over ``tiles`` 32-row tiles: ``packed[t]`` = [1, 1, 32, 2048] (rows 32 t ..); one upload per tile.  The batched pass only (no per-call selections)."""
+
+    def __init__(self, mesh, B: int, W: int, hidden: int, tiles: int):
+        self.mesh, self.B, self.W, self.hidden, self.tiles = mesh, B, W, hidden, tiles
+        self.packed = [_dev(mesh, torch.zeros(1, 1, ROWS, hidden)) for _ in range(tiles)]
+        self.sel = []
+        self.stage = torch.zeros(ROWS * tiles, hidden, dtype=torch.int16)
+
+    def upload(self, rows: np.ndarray) -> None:
+        """``rows`` int16 [B, w, C] -> the per-tile compact tensors."""
+        WF.pack_rows(self.stage, rows)
+        full = self.stage.view(torch.bfloat16)
+        for t, buf in enumerate(self.packed):
+            ttnn.copy_host_to_device_tensor(
+                _to_host(full[ROWS * t : ROWS * (t + 1)].reshape(1, 1, ROWS, self.hidden)), buf
+            )
+
+    def rows(self, c: int):
+        raise NotImplementedError("PleRowsPackedTiles: the batched PLE pass reads the compact tiles whole")

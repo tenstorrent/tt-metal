@@ -595,6 +595,9 @@ class GdnShard:
         self.snaps = None
         self.committer = None  # ... and the committer itself (``clear_lane``: the prefill hand-off zeroes the admitted lane's replay count)
         self.table = None  # the commit table of ``GdnCommitWide`` (the real round's replay counts): ``MtpWideModel`` sets it right after it builds the committer
+        self.half = getattr(
+            vk, "half", None
+        )  # K-V (D-796, QWEN4_GDN_TILE_LANES): the shared half-tile layout (``mtp_wide.HalfTile``: P, P^T, the 64-row out) of a multi-tile round, else None
 
     def mixer_chunk(self, block, w):
         """``w`` rows per user in ONE launch: in-projection -> the chunked ``gdn_step`` (``gs.chunk_round(w)``) -> out-projection.  ``gs.KERNEL_REAL`` (G-A1): the REAL round, the trunk's carrier rows ``j B + u`` are the
@@ -627,6 +630,44 @@ class GdnShard:
                 gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
         ttnn.deallocate(proj)
         return self.out_project()
+
+    def mixer_chunk_tiles(self, blocks, w):
+        """K-V (D-796, B = 8 W = 8: 64 rows = 2 carrier tiles): the chunked round on the HALF-TILE layout of ``chunk_plan.half_perm_matrix`` (``QWEN4_GDN_TILE_LANES`` = TL lanes per tile, row ``j TL + u % TL`` of tile ``u // TL``).
+        ``blocks`` = the carrier tiles ``[1, 1, 32, 2048]`` (compact rows ``32 t ..``) -> per tile: in-projection (M = 32, the stock ``Lin``) -> concat to the 64-row carrier projection -> ``P @`` (0/1, exact) -> ONE launch ->
+        ``P^T @`` back to carrier order -> split -> out-projection per tile.  -> the carrier-tile PARTIALS.  The kernel, the state, the stacked ring, the records and the commit table are the 32-row round's (lane layouts unchanged).
+        """
+        h = self.half
+        if h is None:
+            raise RuntimeError(
+                "mixer_chunk_tiles: the layer was built without the half-tile layout (QWEN4_GDN_TILE_LANES)"
+            )
+        if not gs.KERNEL_REAL or self.table is None:
+            raise RuntimeError(
+                "the half-tile round is the REAL chunked round (QWEN4_GDN_CHUNK_REAL=1, the commit table of GdnCommitWide: QWEN4_GDN_COMMIT_WIDE=1)"
+            )
+        projs = [self.project(b) for b in blocks]
+        cat = ttnn.concat(projs, dim=2, memory_config=L1)
+        for p_ in projs:
+            ttnn.deallocate(p_)
+        perm = ttnn.matmul(h.P, cat, memory_config=L1, dtype=ttnn.bfloat16, compute_kernel_config=h.ckc)
+        ttnn.deallocate(cat)
+        kw = dict(rec=self.rec)
+        if self.packed_taps is not None:
+            kw["packed_taps"] = self.packed_taps
+        with gs.chunk_round(w, tile_lanes_=h.tl):
+            gs.run(
+                perm, None, None, self.taps, self.constants, self.norm, self.state, h.out,
+                ring_stack=self.ring_stack, table=self.table, **kw,
+            )  # fmt: skip
+        ttnn.deallocate(perm)
+        back = ttnn.matmul(h.PT, h.out, memory_config=L1, dtype=ttnn.bfloat16, compute_kernel_config=h.ckc)
+        outs = []
+        for t in range(len(blocks)):
+            g = ttnn.slice(back, (0, 0, ROWS * t, 0), (1, 1, ROWS * (t + 1), int(back.shape[-1])))
+            outs.append(self.out_project(g))
+            ttnn.deallocate(g)
+        ttnn.deallocate(back)
+        return outs
 
     def commit(self):
         """Per lane: advanced 1 (mask ``m_adv2`` = 0): roles (t-3, t-2, t-1) <- (B, C, W1), state S1; advanced 2: (C, W1, W2), state S2 (stays)."""
@@ -832,6 +873,10 @@ class MoeShard:
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
         return self.blk.block(x, keep_routing=keep_routing)
 
+    def partial_tiles(self, xs):
+        """K-V (D-796): the HC-mlp read outputs of the 32-row tiles of a 64 / 128-row round -> the per-tile PARTIALS (``MoeBlock.block_tiles``: one front + one K-M row-group call per tile on ONE weight copy)."""
+        return self.blk.block_tiles(xs)
+
 
 # ------------------------------------------------------------------------------------------------ QSA mixer (one TP4 shard)
 def canonical_row_perm(row0: int, lanes: int) -> torch.Tensor:
@@ -943,8 +988,8 @@ class QsaShard:
         lanes = self.lanes = users * rows_per_user  # chain lanes (tile rows of this pair's chain)
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, self.block * (chip // 2)
         if (
-            rows_per_user > 2 and self.row0 + lanes > ROWS
-        ):  # D-69 (QWEN4_QSA_ROWS34): the pair's lanes must fit the 32-row tile (users x rpu <= 16 per pair)
+            rows_per_user > 2 and not (QSA_CANONICAL_ROWS and lanes <= ROWS) and self.row0 + lanes > ROWS
+        ):  # D-69 (QWEN4_QSA_ROWS34): the pair's lanes must fit the 32-row tile (users x rpu <= 16 per pair); K-V (D-796): the 1x4 mesh's canonical chain runs row0 = 0, so a pair owning a whole 32-lane tile (B = 8 K = 7: 4 users x 8) is fine
             raise ValueError(
                 f"pair {self.pair}: lanes {self.row0}..{self.row0 + lanes - 1} outside the {ROWS}-row tile"
             )
@@ -1055,6 +1100,34 @@ class QsaShard:
         """``p_in`` / ``p_out`` = 0/1 [32, 32] tiles (``mtp_v2.V2Ctx.lane_perms``): ``p_in @ x`` puts the compact rows (x row u, d row B + u) on this pair's lanes
         (tile row ``16 p + 2 u' + r``), ``p_out`` is the transpose (every other row of the result is exactly 0)."""
         self.lane_perm = (p_in, p_out, ckc)
+
+    def enable_lanes_tiles(self, p_in_tiles, p_out_tiles, ckc):
+        """K-V (D-796): the lane permutations of a multi-tile round as 32 x 32 blocks: ``p_in_tiles[t]`` = columns of compact tile t of the [32, rows] composite (compact -> this pair's 32 canonical lanes), ``p_out_tiles[t]`` = rows of compact
+        tile t of its transpose."""
+        self.lane_perm_tiles = (p_in_tiles, p_out_tiles, ckc)
+
+    def mixer_lanes_tiles(self, blocks):
+        """``mixer_lanes`` over the compact tiles ``blocks``: lanes = sum_t p_in_t @ block_t (one 1.0 product per element: exact), the chain on its 32 lanes, the partial of compact tile t = p_out_t @ out."""
+        p_in, p_out, ckc = self.lane_perm_tiles
+        mc = blocks[0].memory_config()
+        lanes = None
+        for pi, blk in zip(p_in, blocks):
+            part = ttnn.matmul(pi, blk, memory_config=mc, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+            if lanes is None:
+                lanes = part
+            else:
+                nxt = ttnn.add(lanes, part, memory_config=mc)
+                ttnn.deallocate(lanes)
+                ttnn.deallocate(part)
+                lanes = nxt
+        out = self.mixer(lanes, permute=self.perm_in is None)
+        ttnn.deallocate(lanes)
+        res = [
+            ttnn.matmul(po, out, memory_config=out.memory_config(), dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+            for po in p_out
+        ]
+        ttnn.deallocate(out)
+        return res
 
     def mixer_lanes(self, block):
         """Canonical rows (1x4 mesh, WP4): ``p_in`` / ``p_out`` are the per-device COMPOSITES compact <-> canonical lane rows (``mtp_v2.lane_perm_matrix(canonical=True)``), so the chain

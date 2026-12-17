@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan as CP
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS
@@ -100,6 +101,50 @@ class RowShiftW(RowShiftK):
         )  # fmt: skip
 
 
+class HalfTile:
+    """K-V (D-796, ``QWEN4_GDN_TILE_LANES`` = TL): the half-tile layout of the chunked GDN kernel at 64 rows, shared by every GDN layer: ``P`` [64, 64] (``chunk_plan.half_perm_matrix``: carrier row -> half-tile row), ``PT`` its transpose, and the
+    kernel's 64-row output ``out`` (written and consumed inside one layer's mixer).  Every permutation is a 0/1 matmul (HiFi4, fp32 accumulate: exact).
+    """
+
+    def __init__(self, mesh, cfg: I.Cfg, tl: int):
+        from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+
+        P = torch.from_numpy(CP.half_perm_matrix(cfg.B, cfg.W, tl))
+        n = P.shape[0]
+        self.tl, self.rows = tl, n
+        self.P = _dev(mesh, P.reshape(1, 1, *P.shape))
+        self.PT = _dev(mesh, P.t().contiguous().reshape(1, 1, P.shape[1], P.shape[0]))
+        self.out = fp.allocate((1, 1, n, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG)
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False,
+        )  # fmt: skip
+
+
+class HcChainTiles:
+    """K-V (D-796): ``HcChain`` over the 32-row tiles of a multi-tile round (lists of tiles in, lists out).  One ``layer.hc_read`` / ``hc_write`` per tile on that tile's residual (the same weights / layout / program per tile: ``fused/tile_loop``'s
+    contract), the K-G taps get ``tile=t``.  No absorb (``QWEN4_WIDE_ABSORB`` is refused at build for tiles > 1)."""
+
+    def __init__(self, tiles: int):
+        self.tiles = tiles
+        self.taps = hc_taps.active()
+
+    def read(self, layer, which, Rs):
+        blocks, coefs = [], []
+        for t, R in enumerate(Rs):
+            block, coef = layer.hc_read(which, R)
+            if self.taps is not None:
+                self.taps.record(layer, which, block, R, tile=t)
+            blocks.append(block)
+            coefs.append(coef)
+        return blocks, coefs, Rs
+
+    def write(self, layer, which, reduced, Rs, coefs):
+        return [layer.hc_write(which, r, R, c) for r, R, c in zip(reduced, Rs, coefs)]
+
+    def flush(self, Rs):
+        return Rs
+
+
 class WideCtx(VkCtx):
     """Resources shared by every layer of the W-row model (``VkCtx`` generalised; its ``set_adv`` / ``derive_masks`` are reused).  ``select(w)`` makes width ``w`` current (the dead-row fill / fold of B w rows):
     call it before an eager or captured stage of that width.  ``live_rows`` = B W (the HC gate rows, ``LayerBuild.enable_vk``); ``lane_perms`` = the QSA compact <-> lane rows of the COMPILE width (the 1x4 mesh's
@@ -114,13 +159,19 @@ class WideCtx(VkCtx):
         self.cfgs = {w: WP.cfg_of(cfg.B, w) for w in self.widths}
         self.dead_rows = dead_rows if any(c.pad_rows for c in self.cfgs.values()) else "off"
         self.pairs = None if pairs is None else [int(p) for p in pairs]
+        self.tiles = cfg.tiles  # K-V (D-796): 32-row carrier tiles (1 in every frozen geometry)
+        self.half = None
+        if self.tiles > 1 and CP.active():
+            self.half = HalfTile(mesh, cfg, CP.tile_lanes())
         self.pd = None
         if self.pairs is not None:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.mesh_slices import PerDevice
 
             self.pd = PerDevice(mesh)
         self.mutate_ring = False
-        self.rs = RowShiftW(mesh, cfg)
+        self.rs = (
+            RowShiftW(mesh, cfg) if self.tiles == 1 else None
+        )  # a multi-tile round has no serial GDN / per-call PLE: nothing reads the shift matrices
         self.p_fills = {}
         if self.dead_rows != "off":
             self.p_fills = {
@@ -164,6 +215,22 @@ class WideCtx(VkCtx):
             else:
                 P = torch.from_numpy(WP.lane_perm(self.cfg, pair)).reshape(1, 1, ROWS, ROWS)
                 self._perms[key] = (_dev(self.mesh, P), _dev(self.mesh, P.transpose(-1, -2)), self.ckc)
+        return self._perms[key]
+
+    def lane_perm_tiles(self, pair: int):
+        """K-V: the canonical lane composite [32, rows] of ``pair`` as ([p_in_t], [p_out_t]) 32 x 32 blocks per compact tile, per-device (``lane_perms(canonical=True)`` split by tile)."""
+        key = ("tiles", "canonical")
+        if key not in self._perms:
+            if self.pd is None:
+                raise ValueError("canonical lane permutations need the per-device pairs (WideCtx(pairs=...))")
+            Ps = [torch.from_numpy(WP.lane_perm(self.cfg, p, True)) for p in self.pairs]  # each [32, rows]
+            up = lambda ts: self.pd.upload(  # noqa: E731
+                [t.reshape(1, 1, *t.shape).bfloat16().contiguous() for t in ts], ttnn.bfloat16, ttnn.TILE_LAYOUT, DRAM
+            )
+            T = ROWS
+            ins = [up([P[:, T * t : T * (t + 1)] for P in Ps]) for t in range(self.tiles)]
+            outs = [up([P.t()[T * t : T * (t + 1), :] for P in Ps]) for t in range(self.tiles)]
+            self._perms[key] = (ins, outs, self.ckc)
         return self._perms[key]
 
     # ---- width / dead rows ---------------------------------------------------------------------------------------------------------------------------------
@@ -266,6 +333,38 @@ class WideMixers:
             CP.check_flags(env, kernel_real=gdn_step.KERNEL_REAL)
 
     @classmethod
+    def check_tiles(cls, cfg: I.Cfg, env=None):
+        """K-V (D-796): what a multi-tile (B W > 32) round REQUIRES, refused before the multi-minute build (a silent fallback would hide a missing piece in a timing window): the chunked GDN with the half-tile layout and its commit table, the K-M row-group
+        MoE per tile, the batched PLE pass with the compact-xn commit (``QWEN4_WIDE_FEED`` is irrelevant there: the commit batch replaces the feed-mode masks), no absorb.
+        """
+        env = os.environ if env is None else env
+        bad = []
+        if not CP.active(env):
+            bad.append(f"{CP.ENV_GDN}=chunk (the serial GDN has no multi-tile layout)")
+        if not CP.tile_lanes(env):
+            bad.append(f"{CP.ENV_TILE_LANES}=4 (the half-tile layout of the chunked kernel; B = 8 W = 8)")
+        if env.get("QWEN4_GDN_COMMIT_WIDE", "0") != "1":
+            bad.append("QWEN4_GDN_COMMIT_WIDE=1 (the real chunked round replays by the committer's table)")
+        if not moe_front_flag.stream_enabled():
+            bad.append(f"{moe_front_flag.ENV_STREAM}=1")
+        if not moe_front_flag.moe32_enabled():
+            bad.append(f"{moe_front_flag.ENV_MOE32}=1 (the per-tile call is the K-M row-group kernel)")
+        if env.get(ENV_ABSORB, "0") == "1":
+            bad.append(f"{ENV_ABSORB} unset / 0 (no absorbed HC read over tiles)")
+        if not WF.ple_batch(env):
+            bad.append(f"{WF.ENV_PLE_BATCH} unset / 1 (the per-call PLE path is one-tile)")
+        if not WF.commit_batch(env):
+            bad.append(f"{WF.ENV_COMMIT_BATCH} unset / 1 (the where-chain commit reads one-tile stash buffers)")
+        if bad:
+            raise NotImplementedError(
+                f"B = {cfg.B} K = {cfg.K} ({cfg.rows} rows, {cfg.tiles} tiles) needs: " + "; ".join(bad)
+            )
+
+    @classmethod
+    def gdn_tiles(cls, layer, blocks, lc, k):
+        return layer.mixer_chunk_tiles(blocks, lc, k)
+
+    @classmethod
     def gdn(cls, layer, block, lc, k):
         if CP.active():
             return layer.mixer_chunk(block, lc, k)
@@ -333,7 +432,9 @@ class MtpWideModel(MtpVkModel):
                 raise ValueError(
                     f"MtpWideModel: opts.mtp_k = {o0.mtp_k} but the width flag asks W = {w} (mtp_k = {w - 1})"
                 )
-            WP.check_served(o0.live, w)
+            c0 = WP.check_served(o0.live, w)
+            if c0.tiles > 1:  # K-V (D-796): the multi-tile requirements, refused before the build
+                WideMixers.check_tiles(c0)
         WP.check_k2(w)  # K-D audit F1: no wide round without the K2 index program
         WideMixers.check()
         self._ablate = ablations()
@@ -350,6 +451,20 @@ class MtpWideModel(MtpVkModel):
             raise ValueError(f"MtpWideModel: opts.mtp_k = {o.mtp_k} but the width flag asks W = {w}")
         B = o.live
         self.wcfg = WP.check_served(B, w)
+        self.tiles = (
+            self.wcfg.tiles
+        )  # K-V (D-796): 32-row carrier tiles; 1 = the frozen one-tile round, every branch below is then the code that was
+        if self.tiles > 1:
+            if WP.widths_from_env(w) != (w,):
+                raise NotImplementedError(
+                    f"a multi-tile round compiles the ONE width W = {w} (a narrower round changes the tile count)"
+                )
+            ex = self.parts.alloc_tiles(self.tiles - 1)  # tile 0 = the model's own buffers
+            self.ids4_t, self.R_buf_t, self.token_row_t = (
+                [self.ids4] + ex[0],
+                [self.R_buf] + ex[1],
+                [self.token_row] + ex[2],
+            )
         self.W, self.K, self.B, self.h = w, w - 1, B, pair_users(B, o.mtp_pair_users)
         if self.h != self.wcfg.h:
             raise ValueError(
@@ -410,7 +525,7 @@ class MtpWideModel(MtpVkModel):
             self._wire_paged()
         self.vk.fold_dead(self.layers)
         self.taps = hc_taps.install_from_env(
-            self.mesh
+            self.mesh, self.wcfg.padded_rows
         )  # K-G: the five tap slots, allocated BEFORE any capture (D-177 / D-315); None unless QWEN4_DFL_TAPS=1
         self.expert_log = None
         self.ple_rows2 = self.ple_lane = self.ple_batch = self.commit_batch = None
@@ -424,38 +539,57 @@ class MtpWideModel(MtpVkModel):
             )  # the batched pass reads the ONE compact tensor: no per-call buffers (L1)
             self.ple_lane = PleLaneRingW(self.mesh, B, w)
             if (
-                self.feed_mode != "off" or batch
-            ):  # D-724: the fewer-writes feed (lazy: wide_feed_dev imports this module)
+                self.tiles > 1
+            ):  # K-V (D-796): the compact PLE rows / xn per 32-row tile; the one-tile feed modes were refused in ``check_tiles``
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed_dev as FD
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatchTiles, PleBatchTiles
 
-                if self.feed_mode != "off":
-                    self.ple_lane = (FD.PleLaneRingD if self.feed_mode == "dev" else FD.PleLaneRingH)(self.mesh, B, w)
-                if self.feed_mode == "dev" or batch:
-                    self.ple_pack = FD.PleRowsPacked(self.mesh, B, w, WF.HIDDEN, select=not batch)
-            self.parts.ple.lane_hook = self.ple_lane
-            if batch:
-                from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import PleBatch
-
-                cbatch = (
-                    WF.commit_batch()
-                )  # D-734: the commit's ring write as one gather matmul + one where (default on since D-737)
-                if cbatch:
-                    from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatch
-
-                    self.commit_batch = CommitBatch(self.mesh, self.ple_lane, B, w)
-                self.ple_batch = PleBatch(
-                    self.mesh,
-                    self.ple_lane,
-                    B,
-                    w,
-                    lambda: self.vk.w,
-                    xn_keep=None if self.commit_batch is None else self.commit_batch.xn,
+                self.ple_pack = FD.PleRowsPackedTiles(self.mesh, B, w, WF.HIDDEN, self.tiles)
+                self.commit_batch = CommitBatchTiles(self.mesh, self.ple_lane, B, w)
+                self.ple_batch = PleBatchTiles(
+                    self.mesh, self.ple_lane, B, w, lambda: self.vk.w, xn_keep=self.commit_batch.xn
                 )
-                self.parts.ple.lane_hook = self.ple_batch  # the commit keeps the ring object (write masks, where chain)
-            elif WF.commit_batch_explicit():  # unset (the default) with the PLE batch off = no commit batch, no error
-                raise ValueError(
-                    f"{WF.ENV_COMMIT_BATCH}=1 needs {WF.ENV_PLE_BATCH}=1 (the commit gathers from the compact xn of the batched PLE pass)"
-                )
+                self.parts.ple.lane_hook = self.ple_batch
+            else:
+                if (
+                    self.feed_mode != "off" or batch
+                ):  # D-724: the fewer-writes feed (lazy: wide_feed_dev imports this module)
+                    from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed_dev as FD
+
+                    if self.feed_mode != "off":
+                        self.ple_lane = (FD.PleLaneRingD if self.feed_mode == "dev" else FD.PleLaneRingH)(
+                            self.mesh, B, w
+                        )
+                    if self.feed_mode == "dev" or batch:
+                        self.ple_pack = FD.PleRowsPacked(self.mesh, B, w, WF.HIDDEN, select=not batch)
+                self.parts.ple.lane_hook = self.ple_lane
+                if batch:
+                    from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import PleBatch
+
+                    cbatch = (
+                        WF.commit_batch()
+                    )  # D-734: the commit's ring write as one gather matmul + one where (default on since D-737)
+                    if cbatch:
+                        from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatch
+
+                        self.commit_batch = CommitBatch(self.mesh, self.ple_lane, B, w)
+                    self.ple_batch = PleBatch(
+                        self.mesh,
+                        self.ple_lane,
+                        B,
+                        w,
+                        lambda: self.vk.w,
+                        xn_keep=None if self.commit_batch is None else self.commit_batch.xn,
+                    )
+                    self.parts.ple.lane_hook = (
+                        self.ple_batch
+                    )  # the commit keeps the ring object (write masks, where chain)
+                elif (
+                    WF.commit_batch_explicit()
+                ):  # unset (the default) with the PLE batch off = no commit batch, no error
+                    raise ValueError(
+                        f"{WF.ENV_COMMIT_BATCH}=1 needs {WF.ENV_PLE_BATCH}=1 (the commit gathers from the compact xn of the batched PLE pass)"
+                    )
         self._absorb = bool(
             os.environ.get(ENV_ABSORB, "0") == "1"
             and o.hc_absorb
@@ -496,6 +630,9 @@ class MtpWideModel(MtpVkModel):
     def wide_widths(self) -> tuple:
         return self.widths
 
+    tiles = (
+        1  # K-V (D-796): the carrier tiles; a class default for the host tests that build the model with ``__new__``
+    )
     feed_mode = "off"  # class default: the host tests build the model with ``__new__``
     commit_batch = None  # D-734: ``wide_ple_batch.CommitBatch`` under QWEN4_WIDE_COMMIT_BATCH=1
     ple_batch = None  # D-732: the batched PLE pass (``wide_ple_batch.PleBatch``) unless QWEN4_WIDE_PLE_BATCH=0 (None here: the class default of the host tests that build the model with ``__new__``)
@@ -528,8 +665,61 @@ class MtpWideModel(MtpVkModel):
             self._rot_derived = True
         return ple_batched(self.parts.ple, self.ple_batch, self.ple_pack.packed, R, self.vk.w)
 
+    def _ple_tiles(self, Rs):
+        """K-V (D-796): the batched PLE pass per 32-row tile (``wide_ple_batch.ple_batched_tiles``): the compact residual tiles -> the new residual tiles."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import ple_batched_tiles
+
+        return ple_batched_tiles(self.parts.ple, self.ple_batch, self.ple_pack.packed, Rs, self.vk.w)
+
     # ---- the round body ----------------------------------------------------------------------------------------------------------------------------------
+    def _stage_body_tiles(self, st, ctx):
+        """K-V (D-796): ``_stage_body`` over the LIST of 32-row carrier tiles (B = 8 K = 7: compact rows 0..31 / 32..63).  Row-wise ops (HC read / write, MoE front, head, argmax) run once per tile on that tile's tensors; the mixers take the whole
+        list (GDN: the half-tile permutation + ONE launch, QSA: the lane tile of the pair), the MoE its K-M row-group calls on one weight copy.  Every all-reduce is one seam per tile (the [32, 2048] message of the 32-row round).
+        """
+        p, vk, T = self.parts, self.vk, self.tiles
+        k = vk.w - 1
+        Rs = [p.residual(i4) for i4 in self.ids4_t] if st.embed else list(self.R_buf_t)
+        if st.name == "P":
+            Rs = self._ple_tiles(Rs)
+        chain = HcChainTiles(T)
+        for i in st.layers:
+            if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
+                Rs = self._ple_tiles(chain.flush(Rs))
+            layer = self.layers[self.layer_ids.index(i)]
+            lc = StepCtx(0, 0, 0, i)
+            blocks, coefs, Rs = chain.read(layer, "attn", Rs)
+            partials = (
+                WideMixers.gdn_tiles(layer, blocks, lc, k) if layer.kind == "gdn" else layer.mixer_vk_tiles(blocks, lc)
+            )
+            reduced = []
+            for part in partials:
+                reduced.append((yield Seam("allreduce", i, "attn", part)))
+            Rs = chain.write(layer, "attn", reduced, Rs, coefs)
+            blocks, coefs, Rs = chain.read(layer, "mlp", Rs)
+            partials = layer.moe_tiles(blocks, lc)
+            reduced = []
+            for part in partials:
+                reduced.append((yield Seam("allreduce", i, "mlp", part)))
+            Rs = chain.write(layer, "mlp", reduced, Rs, coefs)
+        Rs = chain.flush(Rs)
+        if st.head:
+            self.R_head = Rs
+            self._cand_t = []
+            for t, R in enumerate(Rs):
+                cand = p.tail(p.head_logits(R))
+                gathered = yield Seam("candidate_gather", -1, "", cand)
+                if not p.can_resolve(gathered):
+                    raise RuntimeError("the wide round needs the resolved token row")
+                p.resolve(gathered, into=self.token_row_t[t])
+                self._cand_t.append(gathered)
+            self._cand = self._cand_t[0]
+            return
+        for R, buf in zip(Rs, self.R_buf_t):
+            p.copy_into(R, buf)
+
     def _stage_body(self, st, ctx):
+        if self.tiles > 1:
+            return (yield from self._stage_body_tiles(st, ctx))
         self._rot_derived = False
         p, vk = self.parts, self.vk
         k = 0 if "gdn" in self._ablate else vk.w - 1
@@ -674,7 +864,11 @@ class MtpWideModel(MtpVkModel):
         ids = torch.from_numpy(
             I.pack_ids(WP.cfg_of(B, w), x.numpy(), d.numpy()).astype(np.int64)
         )  # compact rows, padded rows = row 0's token
-        self.parts.upload_ids(ids, self.ids4)
+        if self.tiles > 1:  # K-V: tile t = compact rows 32 t .. 32 t + 31
+            for t, buf in enumerate(self.ids4_t):
+                self.parts.upload_ids(ids[I.TILE_ROWS * t : I.TILE_ROWS * (t + 1)], buf)
+        else:
+            self.parts.upload_ids(ids, self.ids4)
         tp = self._ph("ids", t0)
         self._feed_positions(pos)
         tp = self._ph("lane_pos", tp)
@@ -694,13 +888,13 @@ class MtpWideModel(MtpVkModel):
         dev0 = self.check_chips and not self._full_check_round()  # QWEN4_V2_READ0: one reader instead of one per device
         if dev0:
             try:
-                pending = self.parts.read_dev0_async((self.token_row,))
+                pending = self.parts.read_dev0_async(self._token_rows())
             except Exception as e:  # noqa: BLE001 - an API problem must not cost the round: full reads for good
                 self.read0, dev0 = 0, False
                 logger.warning("QWEN4_V2_READ0: device-0 read unavailable (%s: %s): full reads", type(e).__name__, e)
         if self.check_chips and self.async_read and not dev0:  # the D2H queues behind the stage launches: one wake-up
             try:
-                pending = self.parts.read_all_async((self.token_row,))
+                pending = self.parts.read_all_async(self._token_rows())
             except Exception as e:  # noqa: BLE001 - an API problem must not cost the round: blocking reads for good
                 self.async_read = False
                 logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
@@ -717,12 +911,21 @@ class MtpWideModel(MtpVkModel):
         self._ph("read_wait", tp)
         return WideOut(y=y, width=h.w, ctx_after=h.ctx_after, taps=self.taps, drafts_by_adv=None, device_adv=None)
 
+    def _token_rows(self) -> tuple:
+        """The resolved token rows to read: ``(token_row,)``, or one per 32-row tile of a multi-tile round (K-V, D-796)."""
+        return tuple(self.token_row_t) if self.tiles > 1 else (self.token_row,)
+
     def _read_verdict(self, h: WideLaunch) -> np.ndarray:
         B, w = self.B, h.w
         if h.dev0:
-            row = self.parts.read_dev0_finish(h.pending)[0]
+            fin = self.parts.read_dev0_finish(h.pending)
+            row = torch.cat(fin) if self.tiles > 1 else fin[0]
         elif self.check_chips:
             row = self._checked_row(h.pending, w)
+        elif self.tiles > 1:
+            raise NotImplementedError(
+                "a multi-tile round reads the resolved token rows of the 1 x 4 mesh (check_chips)"
+            )
         else:
             row = self.parts.read_tokens(self.token_row, self._cand, self.chip)
         return np.stack([row[j * B : (j + 1) * B].numpy() for j in range(w)], axis=1)
@@ -730,11 +933,11 @@ class MtpWideModel(MtpVkModel):
     def _checked_row(self, pending, w) -> torch.Tensor:
         """The verdict row of every device (``pending`` = ``read_all_async``, else a blocking read), identical on all of them (``ChipMismatch``); device 0's row."""
         B = self.B
-        a = (
-            self.parts.read_all_finish(pending)[0]
-            if pending is not None
-            else self.parts.read_tokens_all(self.token_row)
-        )
+        if pending is not None:
+            fin = self.parts.read_all_finish(pending)
+        else:
+            fin = [self.parts.read_tokens_all(r) for r in self._token_rows()]
+        a = torch.cat(fin, dim=1) if self.tiles > 1 else fin[0]  # [devices, 32 tiles]
         bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
         if bad:
             raise ChipMismatch(

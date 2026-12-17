@@ -65,6 +65,10 @@ def stream_rows(opts) -> int:
     else is a ValueError at build (B = 4 at k = 2 is 12 rows).  Rows 16 / 32 are accepted but run the STOCK block (D-253: the stream path loses at 16 rows), which the ``moe_stream_effective`` print states.
     """
     rows = (opts.mtp_k + 1) * opts.live if opts.mtp_lanes else opts.live
+    if (
+        rows > 32 and moe_front_flag.tiles_for(rows) > 1
+    ):  # K-V (D-796): 64 / 128 rows = that many 32-row row-group calls (tiles_for refuses without the flags)
+        return rows
     if rows not in STREAM_ROWS_OK:
         raise ValueError(
             f"QWEN4_MOE_STREAM supports {STREAM_ROWS_OK} live rows, this build has {rows} (B = {opts.live}, k = {opts.mtp_k}, lanes = {opts.mtp_lanes})"
@@ -265,6 +269,14 @@ class FileParts:
             torch.zeros(1, self.cfg.residual_branches, self.users, self.cfg.hidden_size),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=DRAM,
         )  # fmt: skip
+
+    def alloc_tiles(self, n: int):
+        """K-V (D-796): ``n`` ids buffers / residual buffers / token rows (one per 32-row tile of the compact carrier)."""
+        return (
+            [self.alloc_ids() for _ in range(n)],
+            [self.alloc_residual() for _ in range(n)],
+            [self.alloc_token_row() for _ in range(n)],
+        )
 
     def alloc_token_row(self):
         return ttnn.from_torch(
@@ -470,10 +482,13 @@ class ConverterLayer:
                         kk + 1
                     )  # K-D audit F1: W >= 3 rows per user without the K2 index program corrupts the index ring, the build refuses
                 pair_h = pair_users(b.opts.live, pu)  # the one pair-split rule (bconfig.pair_users)
+                pair_lanes = (
+                    32 if b.opts.live * (kk + 1) > 32 else 16
+                )  # K-V (D-796): a multi-tile round gives every pair a whole 32-lane tile (B = 8 K = 7: 4 users x 8); every frozen geometry keeps 16
                 lanes = (
                     dict(users=b.opts.users // 4, rows_per_user=2, live_users=pair_h)
                     if kk == 1
-                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pair_h)
+                    else dict(users=pair_lanes // (kk + 1), rows_per_user=kk + 1, live_users=pair_h)
                 )  # WP6: k + 1 rows per user (qsa_stock supports rows_per_user 1 | 2 only: the QSA layers of k >= 2 wait for b2-qsa)
             elif L.QSA_CANONICAL_ROWS:
                 # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes
@@ -512,7 +527,9 @@ class ConverterLayer:
         """The live rows (a prefix of the tile) of the HC reads' gate: ``QWEN4_HC_GATE_ROWS=1`` only (``gr_read(gate_rows=n)``; the dead rows then hold finite junk)."""
         if gate_rows_on():
             for h in self.hc.values():
-                h.gate_rows = n
+                h.gate_rows = (
+                    n if n <= 32 else None
+                )  # K-V (D-796): a multi-tile round runs the gate on whole 32-row tiles (``tile_loop.tile_gate_rows``)
 
     # ---- WP2 (MTP k=1): two rows per user ------------------------------------------------------------------------------------------------
     def enable_rows2(self, shift, shared):
@@ -564,6 +581,10 @@ class ConverterLayer:
             self.set_hc_live_rows(vk.live_rows)
         if self.kind == "gdn":
             self.mix.enable_chunk(vk) if chunk else self.mix.enable_vk(vk)  # K-A (D-722): QWEN4_WIDE_GDN=chunk
+        elif getattr(vk, "tiles", 1) > 1:  # K-V (D-796): the 32 x 32 blocks of the [32, rows] canonical composite
+            if self.mix.perm_in is None:
+                raise NotImplementedError("a multi-tile QSA round needs the canonical-rows (1x4 mesh) chain")
+            self.mix.enable_lanes_tiles(*vk.lane_perm_tiles(self.mix.pair))
         elif hasattr(
             vk, "lane_perms"
         ):  # K-H (``mtp_wide.WideCtx``): the QSA lanes chain at rows_per_user = W (K-D: K2 index program, ``qsa_wide``)
@@ -577,6 +598,19 @@ class ConverterLayer:
         if self.kind != "gdn":
             return self.mix.mixer_lanes(block)
         return self.mix.mixer_vk(block) if k is None else self.mix.mixer_vk(block, k=k)
+
+    def mixer_vk_tiles(self, blocks, ctx):
+        """K-V (D-796): the attention mixer over the compact tiles ``blocks`` (QSA: the lane tile of this device's pair); the GDN mixer of a multi-tile round is ``mixer_chunk_tiles`` (the chunked kernel only)."""
+        if self.kind != "qsa":
+            raise NotImplementedError("a multi-tile GDN round is the chunked kernel only (QWEN4_WIDE_GDN=chunk)")
+        return self.mix.mixer_lanes_tiles(blocks)
+
+    def mixer_chunk_tiles(self, blocks, ctx, k):
+        return self.mix.mixer_chunk_tiles(blocks, k + 1)
+
+    def moe_tiles(self, blocks, ctx):
+        """K-V (D-796): the block partials of the 32-row tiles of a 64 / 128-row round (``MoeShard.partial_tiles``)."""
+        return self.moe_shard.partial_tiles(blocks)
 
     def mixer_chunk(self, block, ctx, k):
         """K-A (D-722, ``QWEN4_WIDE_GDN=chunk``): the GDN mixer of a round of ``k + 1`` rows per user in ONE launch (``GdnShard.mixer_chunk``)."""

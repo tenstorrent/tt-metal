@@ -407,10 +407,10 @@ def ple_write_slots(W: int, pos, adv) -> list[np.ndarray]:
     return [np.where(adv >= c + 1, (pos + c) % PLE_SLOTS, -1) for c in range(check_w(W))]
 
 
-def ple_onehot(slots) -> np.ndarray:
+def ple_onehot(slots, rows: int = TILE_ROWS) -> np.ndarray:
     """[9, 1, 32, 1] float32 one-hot of ``slots[lane]`` (negative / None = no slot)."""
     s = np.array([-1 if x is None else int(x) for x in slots], dtype=np.int64)
-    m = np.zeros((PLE_SLOTS, 1, TILE_ROWS, 1), dtype=np.float32)
+    m = np.zeros((PLE_SLOTS, 1, rows, 1), dtype=np.float32)
     lanes = np.flatnonzero(s >= 0)
     m[s[lanes] % PLE_SLOTS, 0, lanes, 0] = 1
     return m
@@ -427,9 +427,9 @@ FC_IN = NUM_TAPS * HIDDEN
 TAPS_DTYPE = "bfloat16"
 
 
-def taps_shape() -> tuple[int, int, int]:
+def taps_shape(rows: int = TILE_ROWS) -> tuple[int, int, int]:
     """The persistent TAPS buffer: replicated on the 4 chips, DRAM, stable address allocated before any trace capture; row r = verify row r (compact layout), padded rows hold garbage."""
-    return (NUM_TAPS, TILE_ROWS, HIDDEN)
+    return (NUM_TAPS, rows, HIDDEN)
 
 
 def taps_bytes() -> int:

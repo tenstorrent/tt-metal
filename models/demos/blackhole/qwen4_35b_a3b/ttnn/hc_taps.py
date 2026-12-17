@@ -49,14 +49,33 @@ def tap_slot(layer_index: int, which: str, source: str = "A") -> int | None:
 class Taps:
     """The persistent TAPS buffer: ``slots[i]`` = tap i ``[1, 1, 32, 2048]`` bf16 TILE DRAM, replicated, allocated here (before any trace capture) and written by ``ttnn.copy`` in place (stable address)."""
 
-    def __init__(self, mesh, source: str = "A"):
+    def __init__(self, mesh, source: str = "A", rows: int = ROWS):
         if source not in ("A", "B"):
             raise ValueError(f"{SOURCE_ENV} must be A or B, got {source!r}")
-        self.mesh, self.source = mesh, source
+        if rows % ROWS:
+            raise ValueError(f"taps rows {rows}: whole {ROWS}-row tiles")
+        self.mesh, self.source, self.rows, self.tiles = mesh, source, rows, rows // ROWS
         rep = ttnn.ReplicateTensorToMesh(mesh)
+        # K-V (D-796): a multi-tile round keeps ``slots[i]`` = [1, 1, rows, 2048] (what the drafter reads) and, per tap, the earlier tiles' blocks in ``stage`` until the last tile's block completes the slot
+        self.stage = None
+        if self.tiles > 1:
+            self.stage = [
+                [
+                    ttnn.from_torch(
+                        torch.zeros(1, 1, ROWS, HIDDEN),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=mesh,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=rep,
+                    )  # fmt: skip
+                    for _ in range(self.tiles - 1)
+                ]
+                for _ in range(iface.NUM_TAPS)
+            ]
         self.slots = [
             ttnn.from_torch(
-                torch.zeros(1, 1, ROWS, HIDDEN),
+                torch.zeros(1, 1, rows, HIDDEN),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
@@ -67,8 +86,8 @@ class Taps:
         ]
         self.written = 0  # programs this object enqueued (eager + capture), for the tests
 
-    def record(self, layer, which: str, block, R) -> None:
-        """Called by ``HcChain.read`` after the read: ``block`` = the read's block, ``R`` = the residual the read returned."""
+    def record(self, layer, which: str, block, R, tile: int = 0) -> None:
+        """Called by ``HcChain.read`` after the read: ``block`` = the read's block, ``R`` = the residual the read returned.  ``tile`` (K-V, multi-tile round): the 32-row tile the block is, in order 0 .. tiles - 1."""
         i = tap_slot(getattr(layer, "index", -1), which, self.source)
         if i is None:
             return
@@ -77,7 +96,14 @@ class Taps:
             self.source == "B"
         ):  # ponytail: 2 programs per tap (stream mean + copy), unmeasured on chip; A is the default
             src = ttnn.mean(R, dim=1, keepdim=True)
-        ttnn.copy(src, self.slots[i])
+        if self.tiles == 1:
+            ttnn.copy(src, self.slots[i])
+        elif tile < self.tiles - 1:
+            ttnn.copy(src, self.stage[i][tile])
+        else:  # the last tile completes the slot: [stage tiles | this tile] -> the persistent [1, 1, rows, 2048] slot (in place)
+            full = ttnn.concat([*self.stage[i], src], dim=2)
+            ttnn.copy(full, self.slots[i])
+            ttnn.deallocate(full)
         self.written += 1
         if src is not block:
             ttnn.deallocate(src)
@@ -85,22 +111,22 @@ class Taps:
     def read_host(self, device: int = 0) -> torch.Tensor:
         """``[5, 32, 2048]`` bf16 of one chip's copy (replicated: every chip holds the same rows)."""
         return torch.stack(
-            [ttnn.to_torch(ttnn.get_device_tensors(s)[device]).reshape(ROWS, HIDDEN) for s in self.slots]
+            [ttnn.to_torch(ttnn.get_device_tensors(s)[device]).reshape(self.rows, HIDDEN) for s in self.slots]
         )
 
     stacked_host = read_host
 
 
-def install(mesh, source: str | None = None) -> Taps:
+def install(mesh, source: str | None = None, rows: int = ROWS) -> Taps:
     """Allocate the buffer and arm ``HcChain``.  Call BEFORE the first trace capture of the verify round (the chain reads ``active()`` when the stage body runs)."""
     global _ACTIVE
-    _ACTIVE = Taps(mesh, source or os.environ.get(SOURCE_ENV, "A"))
+    _ACTIVE = Taps(mesh, source or os.environ.get(SOURCE_ENV, "A"), rows)
     return _ACTIVE
 
 
-def install_from_env(mesh) -> Taps | None:
-    """``QWEN4_DFL_TAPS=1`` -> ``install``; unset -> None (the default: no buffer, no program, byte-identical)."""
-    return install(mesh) if os.environ.get(ENV) == "1" else None
+def install_from_env(mesh, rows: int = ROWS) -> Taps | None:
+    """``QWEN4_DFL_TAPS=1`` -> ``install``; unset -> None (the default: no buffer, no program, byte-identical).  ``rows`` = the compact rows of the round (K-V: 64)."""
+    return install(mesh, None, rows) if os.environ.get(ENV) == "1" else None
 
 
 def active() -> Taps | None:

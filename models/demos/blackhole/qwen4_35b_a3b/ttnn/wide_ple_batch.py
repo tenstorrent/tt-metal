@@ -168,3 +168,154 @@ class CommitBatch:
         ttnn.deallocate(g)
         ttnn.where(self.anyc, u, self.ring.ring, output_tensor=self.ring.ring)
         ttnn.deallocate(u)
+
+
+# ---- K-V (D-796): the multi-tile round (B = 8 K = 7: 64 compact rows = 2 tiles of 32) ----------------------------------------------------------------------------------------
+# A row-wise op of ``PleDevice.step`` runs once per 32-row tile on that tile's residual / PLE-row tensors.  The row-MIXING parts (the ring repeat ``Bc``, the same-round shift ``S``, the commit gather ``BcT``) are the
+# 32 x 32 blocks of the 64-row matrices (``WF.tile_blocks``): ``B | 32`` makes ``Bc`` / ``BcT`` the SAME block on every tile, only ``S`` has a block per (tile, earlier tile).  Needs the compact-xn commit
+# (``CommitBatchTiles``, the default): the per-call stash buffers of the one-tile path are not written.
+class PleBatchTiles(PleBatch):
+    """``PleBatch`` over ``tiles`` 32-row tiles.  ``ple_batched_tiles`` calls ``begin_tile(t)`` before tile t's ``PleDevice.step``; ``xn_keep`` = the per-tile compact xn tensors of ``CommitBatchTiles``."""
+
+    def __init__(self, mesh, ring, B: int, W: int, get_w, xn_keep):
+        rows = B * W
+        self.tiles = -(-rows // ROWS)
+        if xn_keep is None or len(xn_keep) != self.tiles:
+            raise ValueError("the multi-tile PLE pass needs CommitBatchTiles (QWEN4_WIDE_COMMIT_BATCH, default on)")
+        if rows % ROWS or ROWS % B:
+            raise ValueError(f"{B} x {W} rows: whole 32-row tiles of whole round groups needed (B | 32)")
+        self.mesh, self.ring, self.B, self.W, self.get_w, self.xn_keep = mesh, ring, B, W, get_w, xn_keep
+        self.rows = rows
+        self.slot9c = [_dev(mesh, torch.full((SLOTS, 1, ROWS, 1), -1.0)) for _ in range(self.tiles)]
+        sl = lambda m, t: m[..., ROWS * t : ROWS * (t + 1), :]  # noqa: E731
+        self.consts = [[_dev(mesh, sl(WF.tap_const(i, B, rows), t)) for i in range(3)] for t in range(self.tiles)]
+        rep = lambda m, *lead: _dev(mesh, m.float().reshape(1, 1, ROWS, ROWS).expand(*lead, ROWS, ROWS))  # noqa: E731
+        self.bc = rep(
+            WF.bcast_matrix(B, ROWS), SLOTS, STREAMS
+        )  # [9, 4, 32, 32]: B | 32, the repeat block is the same on every tile
+        self.shift = {  # same-round tap i: {(t, t'): [1, 4, 32, 32]} the non-zero blocks of S_i (t' <= t)
+            i: {
+                k: rep(b, 1, STREAMS)
+                for k, b in WF.tile_blocks(WF.shift_back_matrix(SLOTS - WF.DIL * i, B, rows)).items()
+            }
+            for i in WF.same_round_taps(W)
+        }
+        self.live = {}  # no dead compact row at the compiled width (W B = 64); a narrower width is refused by the model
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False,
+        )  # fmt: skip
+        self.xn, self._rep, self._masks, self._tmp, self.t = None, None, None, [], 0
+
+    def set_slots(self, pos, w):
+        full = WF.slot9_carrier_host(pos, w, self.ring.slot_offset, rows=self.rows)
+        for t, buf in enumerate(self.slot9c):
+            _upload(full[:, :, ROWS * t : ROWS * (t + 1)].contiguous(), buf)
+
+    def begin_tile(self, t: int):
+        self.t = t
+
+    def _begin(self):
+        if self.t == 0:  # the ring repeat does not depend on the tile: once per round
+            self._rep = self._mm(self.bc, self.ring.ring)
+        self._masks = [ttnn.eq(self.slot9c[self.t], k, memory_config=DRAM) for k in self.consts[self.t]]
+
+    def tap(self, j: int):
+        if j == 0:
+            self._begin()
+        prod = ttnn.multiply(self._rep, self._masks[j], memory_config=self.ring.tap_mem)
+        g = ttnn.sum(prod, dim=0, keepdim=True, memory_config=DRAM)
+        ttnn.deallocate(prod)
+        if j in WF.same_round_taps(self.get_w()):
+            sh = None
+            for (t, tp), blk in self.shift[j].items():
+                if t != self.t:
+                    continue
+                src = self.xn if tp == t else self.xn_keep[tp]  # an earlier tile's xn was kept at its stash
+                part = self._mm(blk, src)
+                if sh is None:
+                    sh = part
+                else:
+                    s2 = ttnn.add(sh, part, memory_config=DRAM)
+                    ttnn.deallocate(sh)
+                    ttnn.deallocate(part)
+                    sh = s2
+            if sh is not None:
+                g2 = ttnn.add(g, sh, memory_config=DRAM)
+                ttnn.deallocate(g)
+                ttnn.deallocate(sh)
+                g = g2
+        self._tmp.append(g)
+        return g
+
+    def stash(self, xn):
+        ttnn.copy(xn, self.xn_keep[self.t])
+        for t in self._tmp:
+            ttnn.deallocate(t)
+        self._tmp.clear()
+        for m in self._masks:
+            ttnn.deallocate(m)
+        self._masks = None
+        if self.t == self.tiles - 1:
+            ttnn.deallocate(self._rep)
+            self._rep = None
+        self.xn = None
+
+    def finish(self, h_new, w: int):
+        if w != self.W:
+            raise ValueError(f"multi-tile PLE pass: width {w} != the compiled {self.W}")
+        return h_new
+
+
+def ple_batched_tiles(ple, hook: PleBatchTiles, packed, hs, w: int):
+    """The PLE injection of all w rows per user, one ``PleDevice.step`` per 32-row tile: ``packed`` = the per-tile compact PLE row tensors, ``hs`` = the per-tile compact residuals; -> the new residual tiles."""
+    out = []
+    for t, (p, h) in enumerate(zip(packed, hs)):
+        hook.begin_tile(t)
+        h_new, delta = ple.step(p, h)
+        ttnn.deallocate(delta)
+        out.append(hook.finish(h_new, w))
+    return out
+
+
+class CommitBatchTiles(CommitBatch):
+    """``CommitBatch`` over 32-row tiles: ``U = sum_t (BcT_t * wrow_t) @ xn_t`` (BcT is the same [32, 32] block on every tile since B | 32)."""
+
+    def __init__(self, mesh, ring, B: int, W: int):
+        rows = B * W
+        if rows % ROWS or ROWS % B:
+            raise ValueError(f"{B} x {W} rows: whole 32-row tiles of whole round groups needed (B | 32)")
+        self.mesh, self.ring, self.B, self.W, self.rows = mesh, ring, B, W, rows
+        self.tiles = rows // ROWS
+        self.xn = [_dev(mesh, torch.zeros(1, STREAMS, ROWS, WF.HIDDEN)) for _ in range(self.tiles)]
+        self.wrow = [_dev(mesh, torch.zeros(SLOTS, 1, 1, ROWS)) for _ in range(self.tiles)]
+        self.anyc = _dev(mesh, torch.zeros(SLOTS, 1, ROWS, 1))
+        self.bct = _dev(
+            mesh, WF.bcast_t_matrix(B, ROWS).float().reshape(1, 1, ROWS, ROWS).expand(SLOTS, STREAMS, ROWS, ROWS)
+        )
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False,
+        )  # fmt: skip
+
+    def set_masks(self, pos, adv, w: int):
+        wrow, anyc = WF.commit_masks_host(pos, adv, w, rows=self.rows)
+        for t, buf in enumerate(self.wrow):
+            _upload(wrow[..., ROWS * t : ROWS * (t + 1)].contiguous(), buf)
+        _upload(anyc, self.anyc)
+
+    def commit(self, w=None):
+        u = None
+        for wrow, xn in zip(self.wrow, self.xn):
+            g = ttnn.multiply(self.bct, wrow, memory_config=DRAM)
+            part = ttnn.matmul(
+                g, xn, compute_kernel_config=self.ckc, memory_config=self.ring.tap_mem, dtype=ttnn.bfloat16
+            )
+            ttnn.deallocate(g)
+            if u is None:
+                u = part
+            else:
+                u2 = ttnn.add(u, part, memory_config=self.ring.tap_mem)
+                ttnn.deallocate(u)
+                ttnn.deallocate(part)
+                u = u2
+        ttnn.where(self.anyc, u, self.ring.ring, output_tensor=self.ring.ring)
+        ttnn.deallocate(u)

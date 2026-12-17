@@ -156,7 +156,13 @@ def test_wide_plan_check_served_shift_and_fill_at_64_rows(rows64, monkeypatch):
     assert WP.width_from_env() == 8
     cfg = WP.check_served(8, 8)
     ups, downs, keep = WP.shift_matrices(cfg)
-    assert len(ups) == 7 and ups[0].shape == (64, 64) and keep.shape == (64, 1) and int(keep.sum()) == 8
+    assert (
+        len(ups) == 7
+        and ups[0].shape == (32, 64)
+        and downs[0].shape == (64, 32)
+        and keep.shape == (32, 1)
+        and int(keep.sum()) == 8
+    )
     x = torch.arange(64.0)[:, None]
     for j in range(1, 8):  # up_j moves the rows j B .. j B + B - 1 of user u to row u
         assert torch.equal((ups[j - 1] @ x)[:8], x[j * 8 : j * 8 + 8])
@@ -164,7 +170,7 @@ def test_wide_plan_check_served_shift_and_fill_at_64_rows(rows64, monkeypatch):
     assert fill.shape == (64, 64) and torch.equal(fill, torch.eye(64))  # no padded row at 64
     pc = WP.lane_perm_canonical(cfg, 1)
     assert (
-        pc.shape == (64, 64)
+        pc.shape == (32, 64)
         and pc.sum() == 4 * 8
         and pc[0, I.compact_row(cfg, 4, 0)] == 1
         and pc[31, I.compact_row(cfg, 7, 7)] == 1

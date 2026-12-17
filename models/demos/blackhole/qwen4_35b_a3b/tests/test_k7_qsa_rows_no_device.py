@@ -88,6 +88,5 @@ def test_spec_build_check_config_names_the_drafter_not_the_geometry(monkeypatch,
     with expect_error(ValueError, "not a compiled verify geometry"):
         sb.check_config(8, 7)
     monkeypatch.setenv(I.ENV_K7_ROWS, "1")
-    with expect_error(ValueError, "drafter builds"):
-        sb.check_config(8, 7)  # the verify geometry is open; the one-tile drafter (K-E) still refuses K > lane_rows - 1
+    sb.check_config(8, 7)  # the verify geometry is open and the 64-row drafter (K-E, D-796) lifts the lane_rows guard
     sb.check_config(4, 7)  # frozen geometries unchanged

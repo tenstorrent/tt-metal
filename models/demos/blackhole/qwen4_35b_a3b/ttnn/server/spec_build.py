@@ -56,42 +56,48 @@ def check_config(B: int, K: int) -> None:
 
 
 def kernel_blockers(B: int, K: int) -> list[str]:
-    """D-796: what the multi-tile geometry (B x (K + 1) > 32 rows) still lacks in the device kernels, read from the live constants of each kernel's own guard (empty = nothing known blocks; a boot cell is the proof).
-    The flag-off geometries return [].  Informational: ``check_config`` does not call it (the host plumbing is accepted, the first kernel guard that trips is the loud failure).
+    """D-796: what a multi-tile geometry (B x (K + 1) > 32 rows) still lacks, read from the LIVE guards (environment + constants) of the wired build: empty = nothing known blocks (a boot cell is the proof).  The flag-off geometries return [].
+    Informational: ``check_config`` does not call it.  With the flags set it returns [] at (8, 7): QWEN4_WIDE_ROWS64=1 QWEN4_GDN_TILE_LANES=4 QWEN4_WIDE_GDN=chunk QWEN4_GDN_COMMIT_WIDE=1 QWEN4_MOE_STREAM=1 QWEN4_MOE32=1 (+ QWEN4_K7_ROWS).
     """
     B, K = int(B), int(K)
     if B * (K + 1) <= 32:
         return []
     out = []
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan, iface
 
+    try:
+        cfg = iface.Cfg(B, K)
+    except ValueError as e:
+        return [f"verify geometry: {e}"]
     try:
         chunk_plan.check_shape(B, K + 1)
     except ValueError as e:
-        out.append(f"GDN chunk kernel (K-A wt/qwen4_k7_gdn): {e}")
+        out.append(f"GDN chunk kernel: {e}")
     try:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import draft_walk
 
         if (
             B * K > 2 * draft_walk.OUT_WORDS
         ):  # the op's 64-word output row (D-796 K-E: B 8 K 7 = 56 fits; B 16 K 7 does not)
-            out.append(
-                f"drafter walk op (K-E): B*K = {B * K} > {2 * draft_walk.OUT_WORDS} words (one core, one output page)"
-            )
+            out.append(f"drafter walk op: B*K = {B * K} > {2 * draft_walk.OUT_WORDS} words (one core, one output page)")
     except ImportError:
         out.append("drafter walk op: not importable here, check fused/draft_walk.OUT_WORDS by hand")
-    out.append(
-        "row ops that take one 32-row tile (K-H wt/qwen4_k7_rows): gr_read / gr_write / hc_program, moe_front, greedy_tail, verdict_advance, wide_ple_batch ROWS, QSA lane tiles"
-    )
     if B * (K + 1) > 64:
         out.append(
-            "drafter device ops at n = B*R > 64 rows (K-E): draft_ring / head_shuffle / dyn_conv are two-tile ops (D-796); 128 rows needs 4"
+            "drafter device ops at n = B*R > 64 rows: draft_ring / head_shuffle / dyn_conv are two-tile ops (D-796); 128 rows needs 4"
         )
-    else:
+    try:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_wide, qsa_wide
+
+        mtp_wide.WideMixers.check_tiles(cfg)
+        if qsa_wide.lanes_cap() < cfg.lanes_per_pair:
+            out.append(f"QSA lanes per pair {cfg.lanes_per_pair} > lanes_cap {qsa_wide.lanes_cap()}")
+    except NotImplementedError as e:
+        out.append(str(e))
+    if cfg.tiles > 2:
         out.append(
-            "drafter at 64 rows (K-E, done in ttsim, chip cell pending): the words consumers (verify-side words_dev / verdict_advance read [1,1,1,32]; K-H), explicit matmul / norm program configs are 32-row only (stock path at 64: slower, D <= 7.5 ms unproven)"
+            f"{cfg.tiles} tiles: the wired round is the 2-tile (B = 8) layout; the half-tile GDN kernel is B 8 (TL 4) only and the 2-item B = 16 layout is not built"
         )
-    out.append("MoE at 64 rows (K-M): RG-32 per tile or weight-reuse path")
     return out
 
 

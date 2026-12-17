@@ -14,6 +14,11 @@ v2 = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(v2)
 
 FLAG = {8: "QWEN4_WIDE_ROWS64", 16: "QWEN4_WIDE_ROWS128"}
+# k7-int (D-796): what the wired B = 8 K = 7 build REQUIRES besides the row flag (``mtp_wide.WideMixers.check_tiles`` refuses the build without them): the half-tile chunked GDN (4 lanes per 32-row tile), the K-M row-group MoE per tile
+TILE_ENV = {"QWEN4_K7_ROWS": "1", "QWEN4_GDN_TILE_LANES": "4", "QWEN4_MOE_STREAM": "1", "QWEN4_MOE32": "1"}
+MOE32_COPY_BYTES = (
+    64 * 40 * 1_769_472
+)  # KC_MOE_FLOOR s3: the stream-layout expert copy, 4.22 GiB / chip, not resident at B = 8 (STREAM_ONLY is impossible: prefill reads the stock copy); charged to ``other`` (pages shrink)
 v2.KS[8] = (3, 7)
 v2.KS[16] = (1, 7)
 
@@ -21,7 +26,10 @@ v2.KS[16] = (1, 7)
 def build(T, B, k, **kw):
     flag = FLAG.get(B) if B * (k + 1) > 32 else None
     if flag:
-        v2.SPEC_ENV.update({flag: "1", "QWEN4_QSA_SCORE_ROWS": "1"})
+        v2.SPEC_ENV.update({flag: "1", "QWEN4_QSA_SCORE_ROWS": "1", **(TILE_ENV if B == 8 else {})})
+        if B == 8:
+            other = v2._other_bytes
+            v2._other_bytes = lambda T_: other(T_) + MOE32_COPY_BYTES
     spec, gen = v2.build(T, B, k, **kw)
     if flag:
         sys.path.insert(0, os.path.realpath(T))
@@ -31,6 +39,7 @@ def build(T, B, k, **kw):
         os.environ[flag] = "1"
         gen.update(
             rows_flag=flag,
+            moe32_copy_bytes=MOE32_COPY_BYTES if B == 8 else 0,
             gdn_round_bytes=dram.gdn_round_bytes(B, k + 1),
             gdn_dense_slab_bytes=dram.gdn_round_bytes(B, k + 1, "dense"),
             kernel_blockers=sb.kernel_blockers(B, k),
