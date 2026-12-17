@@ -243,7 +243,7 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 # precision, refiner or preview only.
 # refmax: the supported maximum of 896 x 896 "original" images (the most tokens per image): 4 fit the preview at full
 # size with every model resident, 5 do not (test_ref_image_capacity, job 288199); Magi2Config.ref_max_tokens.
-REFMAX_IMAGES = 4
+REFMAX_IMAGES = 3  # 4 ran out of DRAM in the whole pipeline (job 289076; the preview alone fit them, 288199)
 FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
