@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.minimax_m3_config import MiniMaxM3Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     torus_x_device_params,
@@ -304,14 +305,24 @@ def _m4_reference(x, sd):
     return acc + glu(shared, x) @ shared["down_proj"].float().T
 
 
+ML4_GATE_SCALE = 3.0  # (the random router's logits: std 3 - softmax weights from one-hot-like to spread)
+
+
+def _bfp4_round_trip(w: torch.Tensor) -> torch.Tensor:
+    """``w`` [out, in] with the values the block stores: its [in, out] transpose as bfloat4_b tiles (the block's
+    ``_host_sources`` and the weight cache), read back as bf16 (exact: bfp4 values are bf16 values)."""
+    t = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_torch(t).T.to(torch.bfloat16)
+
+
 def _ml4_weights(chips):
     """Random bf16 weights; the routed experts one chip's worth repeated on every chip (128 distinct experts of
-    3 x 6144 x 6144 would take the host ~29 GB), the router bias zero (Mistral Large 4 has none)."""
+    3 x 6144 x 6144 would take the host ~29 GB), the router bias omitted (Mistral Large 4 has none)."""
     K = MistralLarge4BlockConfig
     g = torch.Generator().manual_seed(4)
     E, epc = K.NUM_ROUTED_EXPERTS, K.NUM_ROUTED_EXPERTS // chips
     gate = _bf16_gate(E, K.EMB_SIZE, g)
-    gate["e_score_correction_bias"] = torch.zeros(E, dtype=torch.float32)
+    del gate["e_score_correction_bias"]
     pool = _bf16_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
     shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
     return {
@@ -321,26 +332,52 @@ def _ml4_weights(chips):
     }
 
 
+def _ml4_stage_weights(chips):
+    """Random bf16 weights; the routed experts one chip's worth repeated on every chip, as K3's (128 distinct experts of
+    3 x 6144 x 6144 would take the host ~29 GB), already in the format the block stores them (bfloat4_b, round-tripped:
+    the block stores the same bits), so the reference measures the device and not the model's chosen format (the
+    exact-weight MoE differs from the stored-format one by NRMSE 0.115); the router has no bias, its
+    rows scaled so the tokens' softmax weights range from nearly one-hot to spread over the picks."""
+    K = MistralLarge4Config
+    g = torch.Generator().manual_seed(17)
+    E, H = K.NUM_ROUTED_EXPERTS, K.EMB_SIZE
+    epc = E // chips
+    gate = {"weight": (torch.randn(E, H, generator=g) * (ML4_GATE_SCALE * H**-0.5)).to(torch.bfloat16)}
+    pool = [
+        {k: _bfp4_round_trip(v) for k, v in expert.items()}
+        for expert in _bf16_experts(epc, H, K.MOE_INTERMEDIATE_SIZE, g)
+    ]
+    shared = _bf16_experts(1, H, K.MOE_INTERMEDIATE_SIZE * K.NUM_SHARED_EXPERTS, g)[0]
+    return {
+        "gate_weights": gate,
+        "routed_expert_weights": [pool[e % epc] for e in range(E)],
+        "shared_expert_weights": shared,
+    }
+
+
 def _ml4_reference(x, sd):
-    """Mistral Large 4's MoE in fp32 (reference/mistral_large_4/hf_oracle.py MistralLarge4TextTopkRouter, one group):
-    softmax over every expert's logit, top-4, renormalized x ROUTE_SCALE; experts down(silu(gate) * up); plus the
-    shared expert the same."""
-    K = MistralLarge4BlockConfig
+    """Mistral Large 4's MoE in fp32, written from HF's modeling_mistral_large4.py (not from the block): the router -
+    scores = softmax(logits) over all experts (n_group 1: the group mask keeps every expert), top-4 of the scores,
+    weights = the picks' scores / (their sum + 1e-20) x routed_scaling_factor; the experts - down(silu(gate(x)) * up(x))
+    weighted and summed per token; plus the shared expert (the same MLP) on every token."""
+    K = MistralLarge4Config
     gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
     x = x.float()
-    scores = (x @ gate["weight"].float().T).softmax(-1)
-    w, ids = scores.topk(K.NUM_EXPERTS_PER_TOKEN, dim=-1)
-    w = w / w.sum(-1, keepdim=True) * K.ROUTE_SCALE
+    scores = torch.nn.functional.linear(x, gate["weight"].float()).softmax(-1)
+    ids = torch.topk(scores, k=K.NUM_EXPERTS_PER_TOKEN, dim=-1, sorted=False)[1]
+    w = scores.gather(1, ids)
+    w = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * K.ROUTE_SCALE
 
-    def glu(p, v):
-        return torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)
+    def mlp(p, v):
+        return (torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)) @ p[
+            "down_proj"
+        ].float().T
 
     acc = torch.zeros_like(x)
     for e in torch.unique(ids).tolist():
         tok, kk = (ids == e).nonzero(as_tuple=True)
-        r = routed[e]
-        acc.index_add_(0, tok, (glu(r, x[tok]) @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
-    return acc + glu(shared, x) @ shared["down_proj"].float().T
+        acc.index_add_(0, tok, mlp(routed[e], x[tok]) * w[tok, kk, None])
+    return acc + mlp(shared, x)
 
 
 # The last seeded state dict built, by (model, chips): GLM-5.3's 256 distinct experts take ~65 s of host randn, so the
@@ -359,6 +396,8 @@ class BlockModel:
     weights: Callable[[int], dict]  # chips -> the state dict (seeded)
     reference: Callable[[torch.Tensor, dict], torch.Tensor]  # x [S, H], state dict -> y [S, H] fp32
     pcc: float  # the accuracy floor on random weights
+    # (random weights: measure_accuracy's NRMSE bar of the output against the reference; None: reported only)
+    nrmse: float | None = None
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
@@ -401,7 +440,21 @@ MODELS = {
         pcc=0.98,
         layer=3,
     ),
+    # The whole-row, 8x4 block benchmark and the 4x4 prefill stage have different fabric payloads and seeded weights.
     "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),
+    # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): bit-identical on repeat and on both 4x4
+    # tray halves, so each bar is the worst clean row's error (1 - PCC, NRMSE) rounded up to two significant digits: PCC
+    # 0.999818, NRMSE 0.01905. The PCC floor fails the picks' softmax scores left
+    # un-renormalized (0.9875); the block's output scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 /
+    # 0.036).
+    "mistral_large_4_stage": BlockModel(
+        "mistral_large_4_stage",
+        MistralLarge4Config,
+        _ml4_stage_weights,
+        _ml4_reference,
+        pcc=0.99981,
+        nrmse=0.02,
+    ),
     "minimax_m4": BlockModel("minimax_m4", MiniMaxM4BlockConfig, _m4_weights, _m4_reference, pcc=0.98),
 }
 
