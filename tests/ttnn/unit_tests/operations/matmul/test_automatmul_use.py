@@ -331,11 +331,15 @@ def test_use_pinned_clock(device):
     base = {M: call(M) for M in (128, 192)}
     assert amm.clock(device)["source"] == "contour"
     try:
-        got = {}
+        got, all_pinned = {}, True
         for f in (1350, 800):
             amm.set_clock(device, f)
             c = amm.clock(device)
             assert c["pin_mhz"] == f and c["source"] == "amm.set_clock", c
+            # (a device whose process model also saw unpinned dies, e.g. one die of a Galaxy, which opens all 32: the
+            # pin only caps the contour, so on a 75 W Galaxy, whose contour sits at the 800 MHz floor, neither pin
+            # changes the price; NAT5, Galaxy 290751)
+            all_pinned = all_pinned and bool(c.get("model_all_pinned", True))
             got[f] = {M: call(M) for M in (128, 192)}
         n0 = planned()
         amm.set_clock(device, 1350)
@@ -347,9 +351,12 @@ def test_use_pinned_clock(device):
             print(f"PIN M={M}: 1350 MHz {t13:.3f} us {cfg(got[1350][M])} | 800 MHz {t8:.3f} us {cfg(got[800][M])} | "
                   f"contour {base[M]['t_us']:.3f} us")
             assert again[M] == got[1350][M]
-            assert 1.0 < t8 / t13 <= 1350 / 800 * 1.01, (M, t8, t13)  # (1 %: DESIGN.md §2.47, a 1D term off a + b / f)
+            if all_pinned:
+                assert 1.0 < t8 / t13 <= 1350 / 800 * 1.01, (M, t8, t13)  # (1 %: DESIGN.md §2.47, a 1D term off a + b / f)
+            else:  # the pins cap the contour: 800 can only slow it, by at most the clock ratio
+                assert 1.0 <= t8 / t13 <= 1350 / 800 * 1.01, (M, t8, t13)
             moved += cfg(got[800][M]) != cfg(got[1350][M])
-        assert moved >= 1, "no pick moved between 800 and 1350 MHz"
+        assert moved >= 1 or not all_pinned, "no pick moved between 800 and 1350 MHz"
     finally:
         amm.set_clock(device, None)
     assert amm.clock(device)["source"] == "contour"
