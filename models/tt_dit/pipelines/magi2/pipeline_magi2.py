@@ -498,10 +498,9 @@ class Magi2Pipeline:
         return 2 * preview_t - 1, rc.height // rc.vae_stride[1], rc.width // rc.vae_stride[2]
 
     def warm_refiner(self) -> None:
-        """One refiner step per text layout a prompt can take against the negative prompt: every refiner program a
-        request can need, built at load (`refiner_warmup_s`). The refiner reserves one text capacity per shard size
-        (transformer_magi2_refiner.text_capacity: at full size 16 blocks up to 2,048 tokens, else the longest
-        prompt's), so the shortest and the longest prompt cover them."""
+        """One refiner step per text capacity a prompt can take (transformer_magi2_refiner.text_capacities: every 4
+        text blocks, at full size 4, 8, .. 52 and 55) against the negative prompt: every refiner program a request
+        can need, built at load (`refiner_warmup_s`)."""
         c = self.config
         timings, run_info = dict(self.timings), dict(self.run_info)
         t0 = time.time()
@@ -509,7 +508,12 @@ class Magi2Pipeline:
             (self.null_text,) = self.encode_prompts([NEGATIVE_PROMPT])
         (t_len, h, w), _ = self.latent_shape(c.seconds, c.width, c.height)
         latent = torch.zeros(1, c.z_dim, t_len, h, w)
-        lengths = (1, c.text_max_length)
+        from ...models.transformers.magi2.reference_magi2 import RefinerWindowGeometry
+        from ...models.transformers.magi2.transformer_magi2_refiner import BLOCK_SIZES, RADIUS, text_capacities
+
+        thw = self.refiner_latent_shape(t_len)
+        n_windows = RefinerWindowGeometry(thw, BLOCK_SIZES, RADIUS, 1).n_windows
+        lengths = [min(rows, c.text_max_length) for rows in text_capacities(n_windows, self.layout.sp)]
         for n in lengths:
             self.refine(latent, torch.zeros(n, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
                         seed=0, steps=1)  # fmt: skip

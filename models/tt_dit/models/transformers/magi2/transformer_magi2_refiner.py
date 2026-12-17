@@ -415,19 +415,33 @@ class RefinerLayer(Module):
 MAX_TEXT_ROWS = 7040  # the longest prompt's text rows (Magi2Config.text_max_length 7,000, in whole blocks)
 
 
-def text_capacity(n_windows: int, n_text: int, sp: int, max_text_rows: int = MAX_TEXT_ROWS) -> int:
-    """The text rows a refiner sequence reserves for an n_text-token prompt: one capacity per shard size, so every
-    prompt has the shapes (and programs) of one of at most two layouts. The text blocks that fit beside the windows
-    at the smallest shard size (full size: 16, 2,048 tokens); past those, max_text_rows. Empty text blocks cost one
-    key block each in the attention (RefinerWindowLayout)."""
+TEXT_CAPACITY_STEP = 4  # text blocks between two reserved capacities (an empty block costs ~0.013 s per CFG step)
+
+
+def text_capacities(n_windows: int, sp: int, max_text_rows: int = MAX_TEXT_ROWS,
+                    step: int = TEXT_CAPACITY_STEP) -> list[int]:  # fmt: skip
+    """The text rows a refiner sequence can reserve, ascending: every `step` text blocks up to those that fit beside
+    the windows at the smallest shard size (full size: 16 blocks, 2,048 tokens), then every `step` blocks up to
+    max_text_rows (and that). Each is one set of shapes and programs (built at load, Magi2Pipeline.warm_refiner); a
+    prompt takes the smallest that holds it, so at most step - 1 blocks are empty."""
     def bps(k: int) -> int:
         return 8 * math.ceil(math.ceil((n_windows + k) / sp) / 8)
 
     top = max_text_rows // BLOCK
     small = min(top, bps(1) * sp - n_windows)
-    blocks = small if -(-n_text // BLOCK) <= small else top
-    assert n_text <= blocks * BLOCK, (n_text, blocks, max_text_rows)
-    return blocks * BLOCK
+    blocks = sorted({min(b, small) for b in range(step, small + step, step)}
+                    | {min(b, top) for b in range(small + step, top + step, step)})  # fmt: skip
+    return [b * BLOCK for b in blocks]
+
+
+def text_capacity(n_windows: int, n_text: int, sp: int, max_text_rows: int = MAX_TEXT_ROWS,
+                  step: int = TEXT_CAPACITY_STEP) -> int:  # fmt: skip
+    """The text rows a refiner sequence reserves for an n_text-token prompt: the smallest of text_capacities that
+    holds it. Empty text blocks cost one key block each in the attention (RefinerWindowLayout)."""
+    caps = text_capacities(n_windows, sp, max_text_rows, step)
+    rows = next((c for c in caps if c >= n_text), None)
+    assert rows is not None, (n_text, caps)
+    return rows
 
 
 class RefinerSequence:
