@@ -212,7 +212,7 @@ DATACOPY_INT_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
 )
 
 # One-face Nx16 tiles take one 8-row Dest slot each; several tiles per run catch a wrong
-# per-tile Dest stride from the second tile on (#66594).
+# per-tile Dest stride from the second tile on.
 DATACOPY_NX16_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     input_output_formats([DataFormat.Float16_b]),
     tile_sizes=TINY_NX16_TILE_SIZES,
@@ -413,7 +413,7 @@ def test_eltwise_unary_datacopy_nx16_quasar(
     dest_index,
     tile_dimensions,
 ):
-    """Functional-only regression for the Nx16 Dest tile stride (#66594)."""
+    """Functional-only regression for the Nx16 Dest tile stride."""
     test_eltwise_unary_datacopy_quasar(
         formats,
         dest_acc,

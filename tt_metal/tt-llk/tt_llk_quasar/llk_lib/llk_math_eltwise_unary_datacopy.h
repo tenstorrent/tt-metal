@@ -105,6 +105,8 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
  * @tparam IS_32b_DEST_EN: Set if math destination register is set to Float32/Int32 mode
  * @param tensor_shape: Tile shape. The unpacker delivers the whole tile with one dvalid; the FPU copies
  * padded_tile_rows(tensor_shape) rows per tile, and that is also the per-tile Dest stride pack reads back.
+ * @param num_tiles: Number of tiles one @ref _llk_math_eltwise_unary_datacopy_ call copies; each tile advances
+ * Dest by padded_tile_rows(tensor_shape) rows. Default 1.
  * @note On the unpack thread, pair with @ref _llk_unpack_unary_operand_init_ (T0; or @ref _llk_unpack_tilize_init_ for the tilize datacopy variant); on the
  * pack thread, pair with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_unary_datacopy_ runs the configured op with matching template args.

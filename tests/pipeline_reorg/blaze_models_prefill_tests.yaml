@@ -184,6 +184,8 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
           models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_kimi_k31_index_and_kda_share_one_table \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
@@ -1859,6 +1861,58 @@
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
+# Mistral Large 4 on one Galaxy, 35 + 37 layers. Each job can start with a cold 593 GB
+# weight cache on Weka. Only the 1M job uses the 14 kW performance baselines.
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] perf 1M@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4_perf
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
   budget_type: demo
   sp_config: sc1
 

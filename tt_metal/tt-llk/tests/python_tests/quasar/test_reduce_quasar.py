@@ -588,7 +588,7 @@ def test_reduce_mxfp4_2x_gapool_quasar(
     pool_type=POOL_TYPES,
 )
 def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
-    """Functional-only regression for the Nx16 Dest tile stride (#66594): a 2x2 grid of
+    """Functional-only regression for the Nx16 Dest tile stride: a 2x2 grid of
     one-face tiles, so tiles after the first land in later 8-row Dest slots."""
     test_reduce_quasar(
         formats,

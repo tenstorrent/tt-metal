@@ -338,7 +338,7 @@ def test_eltwise_binary_broadcast_quasar(
 def test_eltwise_binary_broadcast_nx16_quasar(
     formats, mathop, broadcast_type, dest_sync, tile_dimensions, input_dimensions
 ):
-    """Functional-only regression for the Nx16 Dest tile stride (#66594)."""
+    """Functional-only regression for the Nx16 Dest tile stride."""
     test_eltwise_binary_broadcast_quasar(
         formats,
         DestAccumulation.No,

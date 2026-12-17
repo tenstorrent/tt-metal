@@ -134,6 +134,18 @@ Set only what is specific to the deployment:
   adapter defaults. For an MTP variant, also `TT_GLM53_MTP_TTNN_CACHE`; the
   manifest pins the MTP cache to the weka path.
 
+### GLM-5.3 indexer key format
+
+For BFP4 keys, set `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"` in the rank
+binding's `global_env` and configure the same indexer key format on decode.
+The default is `bfloat8_b`. This setting is independent of the main KV cache.
+
+Both live publication (`PREFILL_ENABLE_MIGRATION=1`) and file export
+(`PREFILL_MIGRATION_EXPORT_TO_FILE=1`, takes precedence) describe the native
+key bytes in table config 1. Each 32-token chunk of 128-wide keys occupies
+2,304 bytes for BFP4 or 4,352 bytes for BFP8. Migration copies those bytes
+without conversion. Regenerate the table when changing formats.
+
 ### Missing weight-cache pieces
 
 The runner checks the TTNN cache at start-up, per rank and per weight category of that rank's layers, and converts
