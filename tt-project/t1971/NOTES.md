@@ -1060,3 +1060,18 @@ noise, both arms in one job on one box (yyz2-c21u08, tree-4f60c90b109a). Same fo
   `c21-j20.verdict.txt` (rerun `bash tt-project/t1971/after-j20.sh` if a cell has no rows), post 'VERDICT fl10p4
   flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the per-seed tables (a miss: the pairs under
   `/home/smarton/fasth3/private/lcm-device-step-cells/<cell>/`), `touch c21-j20.read`. No table entry is changed here.
+
+## tx10 sound on seeds 45-50: the pass/miss line (written 16:47 PST 12-16, before the job exists; never rewritten, message id 1701)
+
+The sound re-read on 4f60c90b109a (lane job j17, note 'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08)' of 16:40
+PST): st10, st5, tx5 pass; tx10 misses on seed 44 (on - off -1.90 LU, 1.9 times the 1 LU bar; seeds 42, 43: +0.75,
++0.04; the first read had -1.88 on the same seed). The arms are different takes of the sound (pair cosine 0.14-0.50),
+so one seed cannot say whether that is one take or a lean. Lane job **j21** = cell `tx10x` (ErosMax 8 + 3 LCM, text,
+10 s, `H3_SOL_DENSE_JOB=1` as serving sends it), seeds 45-50, switch unset (the tree's table) against =0, same noise,
+one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 2017, 2019 (the owner's agent: 'A
+4-minute job that makes a result mean something never needs a word from me: run it and tell me after.').
+
+- tx10 sound 45-50 (gated loudness on minus off a seed, bar 1 LU): "over the six seeds 45-50: the mean of on minus off
+  within +-1 LU, at most 1 of the 6 seeds past 1 LU either way (with seed 44 that is the group's 2 of 9), no seed at
+  1.5 LU or more either way, and no clipping in the on arm that the off arm does not have." All hold: the line passes.
+  Any one fails: the line misses; I post the per-seed table with the track pairs and change no table entry.

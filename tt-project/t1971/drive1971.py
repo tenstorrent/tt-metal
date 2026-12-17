@@ -261,9 +261,12 @@ JOBS = {
         _cell("fl10p4x", 10, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
         _cell("st6x", 6, "l83", "st", "0", seeds=(45, 46, 47, 48, 49, 50)),
     ],
+    # 16:40 PST: tx10's loudness line missed on seed 44 in the sound re-read (-1.90 LU, 1.9 times the bar): six more
+    # seeds of that cell for its sound, the switch unset against 0 as in j20.
+    "j21": [_cell("tx10x", 10, "l83", "tx", "1", extra=DENSE, seeds=(45, 46, 47, 48, 49, 50))],
 }
-OFF_ZERO = JOB in ("j17", "j18", "j19", "j20")  # the off arm sets the switch to 0, the off switch of the default-on table
-ON_UNSET = JOB == "j20"  # the on arm is the tree's default: the switch stays unset
+OFF_ZERO = JOB in ("j17", "j18", "j19", "j20", "j21")  # the off arm sets the switch to 0, the off switch of the default-on table
+ON_UNSET = JOB in ("j20", "j21")  # the on arm is the tree's default: the switch stays unset
 
 
 def request_env(cell):

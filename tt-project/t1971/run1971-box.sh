@@ -15,7 +15,7 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}
 J=${L%-*}
-case "$J" in j17 | j19 | j20) ;; *) echo "T1971: label $L is not <j17|j19|j20>-<try>"; exit 2 ;; esac
+case "$J" in j17 | j19 | j20 | j21) ;; *) echo "T1971: label $L is not <j17|j19|j20|j21>-<try>"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "T1971: budget $BUDGET not in 150..570"; exit 2; }
 T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1971; K=91b739f8f40b; B=$T/build-$K; W=$T/tree-4f60c90b109a
 V=$T/models/erosmax-v1; IN=$Q/in; DRV=$Q/job/drive1971.py; O=$Q/out/$J

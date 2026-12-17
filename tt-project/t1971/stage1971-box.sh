@@ -58,13 +58,13 @@ tree)
 job)
   for f in $T/run1971-box.sh $T/drive1971.py $D/job/fasth3_ab.py /home/smarton/fasth3/data/t1912/in/home.png \
       /home/smarton/fasth3/data/t1912/in/prompt.txt; do [ -s $f ] || { echo "missing $f"; exit 3; }; done
-  $SSH -n $B "set -e; mkdir -p $Q/job $Q/in $Q/out/j17 $Q/out/j19 $Q/out/j20 $Q/cwd $Q/rc
+  $SSH -n $B "set -e; mkdir -p $Q/job $Q/in $Q/out/j17 $Q/out/j19 $Q/out/j20 $Q/out/j21 $Q/cwd $Q/rc
     cd $Q/out/j17 && touch done-st6s done-fl15s done-fl10s done-fl6s
     echo TT_METAL_HOME=$L/build-91b739f8f40b > $Q/job.env.new && mv $Q/job.env.new $Q/job.env" || exit 3
   R="rsync -a -e"
   $R "$SSH" $T/run1971-box.sh $T/drive1971.py $D/job/fasth3_ab.py $B:$Q/job/ || exit 3
   $R "$SSH" /home/smarton/fasth3/data/t1912/in/home.png /home/smarton/fasth3/data/t1912/in/prompt.txt $B:$Q/in/ || exit 3
-  $SSH -n $B "cd $Q && sha256sum job/* in/* job.env | cut -c1-12,65-; ls out/j17 out/j19 out/j20 | tr '\n' ' '; echo; df -BM --output=avail /mnt/raid | tail -n 1"
+  $SSH -n $B "cd $Q && sha256sum job/* in/* job.env | cut -c1-12,65-; ls out/j17 out/j19 out/j20 out/j21 | tr '\n' ' '; echo; df -BM --output=avail /mnt/raid | tail -n 1"
   (cd $T && sha256sum run1971-box.sh drive1971.py | cut -c1-12,65-; cd $D/job && sha256sum fasth3_ab.py | cut -c1-12,65-)
   ;;
 *) echo "usage: stage1971-box.sh tree | job"; exit 2 ;;

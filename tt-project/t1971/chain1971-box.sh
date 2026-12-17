@@ -86,7 +86,7 @@ mkdir -p $D/out || exit 2
 [ $# -ge 1 ] || { echo "usage: chain1971-box.sh <job>:<tries> ..."; exit 2; }
 for spec in "$@"; do
   J=${spec%%:*}; MAX=${spec##*:}; O=$D/out/c21-$J
-  case "$J" in j17 | j19) WHAT="LCM device step sound cells $J" ;; j20) WHAT="LCM device step seeds 45-50 fl10p4 st6" ;; *) echo "job $J is not j17, j19 or j20"; exit 2 ;; esac
+  case "$J" in j17 | j19) WHAT="LCM device step sound cells $J" ;; j20) WHAT="LCM device step seeds 45-50 fl10p4 st6" ;; j21) WHAT="LCM device step seeds 45-50 tx10 sound" ;; *) echo "job $J is not j17, j19, j20 or j21"; exit 2 ;; esac
   mkdir -p $O || exit 2
   if [ -e $O/done ]; then say "$J: done already"; continue; fi
   try=1
