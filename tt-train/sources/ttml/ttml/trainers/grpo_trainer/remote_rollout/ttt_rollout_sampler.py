@@ -400,17 +400,25 @@ class TTTRolloutSampler(RolloutSampler):
 
         # On-device sampling -> prefill returns (tokens, log_probs); tokens is [slots_per_call, 1].
         _t_prefill = time.perf_counter()
+        # An append call prefills only the rows with new tokens.
+        rows = [u for u in range(batch_size) if start_pos is None or (u < active_batch_size and not finished[u])]
+        prefill_params = sampling_params
+        if sampling_params.seed is not None:
+            prefill_params = dataclasses.replace(sampling_params, seed=[sampling_params.seed[u] for u in rows])
         prefill_out = self.generator.prefill_forward_text(
-            input_tokens_prefill_pt,
-            page_table=self.page_table,
+            input_tokens_prefill_pt[rows],
+            page_table=self.page_table[rows],
             kv_cache=self.tt_kv_cache,
-            prompt_lens=prompt_lens,
-            start_pos=start_pos,
-            sampling_params=sampling_params,
+            prompt_lens=[prompt_lens[u] for u in rows],
+            start_pos=None if start_pos is None else [start_pos[u] for u in rows],
+            empty_slots=rows,
+            sampling_params=prefill_params,
             warmup_prefill=True,
             enable_trace=enable_trace,
         )
-        prefilled_token = (prefill_out[0] if isinstance(prefill_out, tuple) else prefill_out).reshape(-1)
+        row_tokens = (prefill_out[0] if isinstance(prefill_out, tuple) else prefill_out).reshape(-1)
+        prefilled_token = torch.full((batch_size,), pad_id, dtype=row_tokens.dtype)
+        prefilled_token[rows] = row_tokens
         prefill_logprobs: Optional[List[float]] = None
         if collect_logprobs:
             if not isinstance(prefill_out, tuple) or len(prefill_out) < 2 or prefill_out[1] is None:
@@ -425,12 +433,14 @@ class TTTRolloutSampler(RolloutSampler):
                     f"(got {type(lp_prefill).__name__}); the top-k LogProbsResult path is not supported here. "
                     "Scalar per-token log-probs need num_logprobs=0 in the sampling params."
                 )
-            prefill_logprobs = [float(x) for x in lp_prefill.reshape(-1).tolist()]
+            prefill_logprobs = [0.0] * batch_size
+            for u, x in zip(rows, lp_prefill.reshape(-1).tolist()):
+                prefill_logprobs[u] = float(x)
         _prefill_s = time.perf_counter() - _t_prefill
         prefill_real_tokens = sum(prompt_lens[:active_batch_size])
         print(
             f"[TTTRolloutSampler] generate(): prefill done in {_prefill_s:.2f}s "
-            f"({batch_size} users, {prefill_real_tokens} real prompt tokens)",
+            f"({len(rows)} users, {prefill_real_tokens} real prompt tokens)",
         )
 
         completions: List[List[int]] = [[] for _ in range(batch_size)]

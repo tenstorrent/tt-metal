@@ -328,12 +328,15 @@ def _tool_tokens(tokenizer, turn):
     return tokenizer.encode(parser.tool_response_text(results), add_special_tokens=False)
 
 
-def _record_start_pos(monkeypatch, sampler):
+def _record_prefill(monkeypatch, sampler):
+    """(start_pos, empty_slots, seeds) of each prefill."""
     calls = []
     prefill = sampler.generator.prefill_forward_text
 
     def spy(*args, **kwargs):
-        calls.append(kwargs.get("start_pos"))
+        calls.append(
+            (kwargs.get("start_pos"), kwargs.get("empty_slots"), getattr(kwargs.get("sampling_params"), "seed", None))
+        )
         return prefill(*args, **kwargs)
 
     monkeypatch.setattr(sampler.generator, "prefill_forward_text", spy)
@@ -354,10 +357,10 @@ def test_append_to_previous_prefills_only_new_tokens(sampler, monkeypatch):
     assert min(start_pos) >= 128
     limits = [W - len(c) - len(a) for c, a in zip(first, appended)]
 
-    calls = _record_start_pos(monkeypatch, sampler)
+    calls = _record_prefill(monkeypatch, sampler)
     second, second_lp = sampler.generate_and_get_log_probs(appended, limits, append_to_previous=True)
     monkeypatch.undo()
-    assert calls == [start_pos]
+    assert [(s, slots) for s, slots, _ in calls] == [(start_pos, [0, 1])]
     assert [len(lp) for lp in second_lp] == [len(t) for t in second]
 
     # Greedy tokens can differ from a full prefill at near-ties (cached K/V come from decode, not from prefill),
@@ -374,7 +377,7 @@ def test_append_to_previous_prefills_only_new_tokens(sampler, monkeypatch):
 
 
 @pytest.mark.timeout(0)
-def test_append_to_previous_rules(sampler, expect_error):
+def test_append_to_previous_rules(sampler, expect_error, monkeypatch):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
     sampler.generate_and_get_log_probs(prompts, [16, 16])
@@ -386,10 +389,21 @@ def test_append_to_previous_rules(sampler, expect_error):
         sampler.generate_and_get_log_probs([[], []], [0, 0], append_to_previous=True)
     with expect_error(ValueError, r"max_new_tokens >= 1"):
         sampler.generate_and_get_log_probs([[1], []], [0, 0], append_to_previous=True)
-    sampler.generate_and_get_log_probs(
-        [tok.encode("\nok", add_special_tokens=False), []], [4, 0], append_to_previous=True
+    calls = _record_prefill(monkeypatch, sampler)
+    decode_seeds = []
+    decode = sampler.generator.decode_forward
+    monkeypatch.setattr(
+        sampler.generator,
+        "decode_forward",
+        lambda *a, **k: decode_seeds.append(k["sampling_params"].seed) or decode(*a, **k),
     )
-    with expect_error(ValueError, "row 1 is idle"):
+    out, _ = sampler.generate_and_get_log_probs(
+        [[], tok.encode("\nok", add_special_tokens=False)], [0, 4], append_to_previous=True
+    )
+    monkeypatch.undo()
+    assert [len(c) for c in out] == [0, 4]
+    assert [(slots, seeds) for _, slots, seeds in calls] == [([1], [decode_seeds[0][1]])]
+    with expect_error(ValueError, "row 0 is idle"):
         sampler.generate_and_get_log_probs([[1], [1]], [4, 4], append_to_previous=True)
 
 
@@ -408,7 +422,7 @@ def test_max_new_tokens_per_row(sampler):
 def test_calculator_tool_calls_match_gold_answer(sampler, monkeypatch):
     tok = sampler.tokenizer
     gold = _gold(NUMBERS)
-    calls = _record_start_pos(monkeypatch, sampler)
+    calls = _record_prefill(monkeypatch, sampler)
     batch = sampler.generate([_task_ids(tok, NUMBERS)])
     monkeypatch.undo()
 
@@ -420,7 +434,7 @@ def test_calculator_tool_calls_match_gold_answer(sampler, monkeypatch):
     )
     assert results == gold
     assert _answer(tok, completion) == gold
-    assert any(c is not None and c[0] > 0 for c in calls), "the tool-response turn must be infilled"
+    assert any(s is not None and s[0] > 0 for s, _, _ in calls), "the tool-response turn must be infilled"
     tool_ids = tok.encode(Qwen3ToolCallParser(tok).tool_response_text([str(g) for g in gold]), add_special_tokens=False)
     start = next(i for i in range(len(completion)) if completion[i : i + len(tool_ids)] == tool_ids)
     assert batch.logprobs[0, start : start + len(tool_ids)].tolist() == [0.0] * len(tool_ids)
