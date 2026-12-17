@@ -229,3 +229,19 @@ This task gives rows and pairs only: no verdict here lands anything.
 - Next: when t1998-cpu2.rc exists: `python tt-project/t1998/index1998.py && python tt-project/t1998/rows1998.py`,
   copy ROWS-beyond-list.md to the pair folder (ROWS.txt) and to tt-project/t1998/, read the `CPU ...` lines per arm,
   one `ttp note` with them, tp-commit, result.json with `message`. Nothing lands (no_push).
+
+### Run 8207, 17:50 PST 12-16: the hand-off is a script; only the CPU rescore is open
+
+- `finish1998.sh [RESULT_JSON]` reruns `index1998.py` and `rows1998.py` (they add the CPU lines once the 15 logs of
+  `/home/smarton/fasth3/data/t1998/score/cpu-<side>-s<seed>.log` have their `VB {` line), copies ROWS to the pair
+  folder (`ROWS.txt`) and to `tt-project/t1998/ROWS-beyond-list.md`, writes `data/t1998/read/cpu-lines.txt` and, with
+  a path, the hand-off through `handoff1998.py` (status done with 15 CPU rows, else waiting on the detached job
+  `t1998-cpu2` of run 8207: `ttp detach --check tt-project/state/runs/8207/t1998-cpu2.rc`).
+- `handoff1998.py --out FILE` holds the chat answer (one line per arm, what bf8 and small03 need, the pair folder) and,
+  in the summary, the lines verdict / background / reconcile / gap / ab-check / model card.
+- My own look at crops (sol3 s43, sol3qkv s43 background f24, qkv s44 subject f8, small05 s43 subject f24): the three
+  attention arms look like the clip as served in stills; small05 has a visibly softer knit texture.
+- Next step when the rescore has ended: `tt-project/t1998/finish1998.sh $TTP_RUN_DIR/result.json`, then
+  `tp-commit "tt-project: t1998 ROWS with the CPU rescore" tt-project/t1998/ROWS-beyond-list.md`, one `ttp note` with the
+  CPU lines, `tp-commit --check`.
+- Order 6938 (17:37 PST, for task 1971): nothing changed here; this task already judged by the background ratio, limit 1.25.
