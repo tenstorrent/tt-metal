@@ -24,6 +24,7 @@ from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_LOWRES_JOB_ENV,
     FLASH_SIGMA_GRIDS,
     FLASH_STEPS_JOB_ENV,
     FLOOR_EVERY_CANVAS_FLAG,
@@ -36,6 +37,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     pad_time_embed_dim,
     resolve_flash_dir,
 )
+from .test_lowres_steps_minimax_h3 import CHANNELS, _frame_request, _refine_pipeline, _run_lowres
 from .test_trace_release_minimax_h3 import _denoise_until_metadata, _fake_pipeline
 
 FIRST_LAST = ("first", "last")
@@ -589,12 +591,15 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
     # Without the keys, and under the 0 a server sends to turn the stage off, no job has one.
     monkeypatch.delenv(pm.LOWRES_STEPS_ENV, raising=False)
     monkeypatch.delenv(policy.LOWRES_SCALE_ENV, raising=False)
+    monkeypatch.delenv(FLASH_LOWRES_JOB_ENV, raising=False)
     assert pipeline("a prompt", **pictures) is None
     monkeypatch.setenv(pm.LOWRES_STEPS_ENV, "0")
     assert pipeline("a prompt", **pictures) is None
     # The keys reach a job through the environment, whether its request or its worker set them.
     monkeypatch.setenv(pm.LOWRES_STEPS_ENV, "1")
     monkeypatch.setenv(policy.LOWRES_SCALE_ENV, "2/3")
+    assert pipeline("a prompt", **pictures) == stage
+    monkeypatch.setenv(FLASH_LOWRES_JOB_ENV, "1")  # the key of a job of 6 forwards with pictures: none of these
     assert pipeline("a prompt", **pictures) == stage
 
 
@@ -920,7 +925,7 @@ def test_a_reference_job_reads_the_floor_at_its_10_s_rung_on_the_measured_canvas
 _START_AND_LAST = [pm.MiniMaxH3Reference(image=_PICTURE, anchor=anchor) for anchor in FIRST_LAST]
 _SHEET_JOB = [pm.MiniMaxH3Reference(image=_PICTURE)] + _START_AND_LAST
 _VOICE_JOB = _START_AND_LAST + [pm.MiniMaxH3Reference(audio=torch.zeros(1, 16000))]
-_VIDEO_JOB = _START_AND_LAST + [pm.MiniMaxH3Reference(video=torch.zeros(9, 64, 64, 3, dtype=torch.uint8))]
+_VIDEO_JOB = _START_AND_LAST + [pm.MiniMaxH3Reference(video=torch.zeros(9, 3, 64, 64, dtype=torch.uint8))]
 
 
 @pytest.mark.parametrize(
@@ -946,6 +951,84 @@ def test_a_sheet_job_of_4_forwards_keeps_its_rung_and_reads_the_table_without_th
 
     monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", at_its_rung)
     assert pipeline("a prompt", num_inference_steps=forwards + 1, references=references) == (79872, floor)
+
+
+# What a job sends beside FLASH_LOWRES_JOB_ENV for its first forward at 736x416 px, a 26x46 latent.
+_SMALL_FIRST_FORWARD = {pm.LOWRES_STEPS_ENV: "1", pm.LOWRES_SIZE_ENV: "736x416", pm.LOWRES_UPSCALE_ENV: "learned"}
+
+
+@pytest.mark.parametrize(
+    "forwards, job, stage",
+    [
+        (6, {"image": _PICTURE, "last_image": _PICTURE}, (1, 26, 46)),  # start + last pictures
+        (6, {"references": _VOICE_JOB}, (1, 26, 46)),  # a voice and anchored pictures
+        (6, {}, None),  # a text job
+        (8, {"references": _VOICE_JOB}, None),
+    ],
+)
+def test_a_job_of_6_forwards_with_pictures_takes_the_small_first_forward_only_when_it_sends_the_key(
+    monkeypatch, forwards, job, stage
+):
+    pipeline = _flash_reference_pipeline(monkeypatch)
+    pipeline.transformer_config, pipeline.mesh_device = FL2VA_CONFIG, SimpleNamespace(shape=(4, 8))
+    monkeypatch.delenv(FLASH_STEPS_JOB_ENV, raising=False)
+    for name, value in _SMALL_FIRST_FORWARD.items():
+        monkeypatch.setenv(name, value)
+
+    def first_stage(self, prompt, *, num_inference_steps, **kwargs):
+        """The base call, cut down to the low-res first stage it asks for a 10 s 1344x768 job."""
+        return self._lowres_stage(num_inference_steps - 1, 61, 96, 168)
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", first_stage)
+    monkeypatch.delenv(FLASH_LOWRES_JOB_ENV, raising=False)
+    assert pipeline("a prompt", num_inference_steps=forwards + 1, **job) is None
+    monkeypatch.setenv(FLASH_LOWRES_JOB_ENV, "1")
+    assert pipeline("a prompt", num_inference_steps=forwards + 1, **job) == stage
+
+
+def test_the_small_first_forward_lands_on_clean_and_hands_off_at_the_6_forward_grids_second_sigma(monkeypatch):
+    monkeypatch.setenv(FLASH_LOWRES_JOB_ENV, "1")
+    monkeypatch.setenv(pm.LOWRES_STEPS_ENV, "1")
+    calls = []
+    flash = _refine_pipeline(calls, cls=MiniMaxH3FlashPipeline)
+    flash._warming, flash.flash_layout = False, SimpleNamespace(gate=0.25)
+    flash._all_dense = flash._text_job = False  # as `__call__` sets them for a job of 6 forwards with pictures
+    scheduler, audio_scheduler = flash._build_schedulers(7)  # the 6-forward grid, under shifts 12 and 3
+    _layout, noise, _audio, (video, _sound, rest, _rest, _said) = _run_lowres(flash, scheduler, audio_scheduler)
+
+    assert len(calls) == 1 and rest.num_inference_steps == 5  # one forward at the low size, five at full size
+    assert calls[0][3].step_coefficient(0) == float(scheduler.sigmas[0])  # it lands on its clean estimate
+    # The upscale is re-noised to the grid's second sigma, 0.825217: sigma 0.982656 under the video shift 12.
+    sigma = float(scheduler.sigmas[1])
+    assert FLASH_SIGMA_GRIDS[6][1] == 0.825217 and sigma == pytest.approx(0.982656, abs=1e-6)
+    assert torch.allclose(video, (1.0 - sigma) * 2.0 + sigma * noise)
+    # The model is asked for the small forward's own interval of the shifted grids, though its step lands on clean.
+    to_video, to_audio = flash._step_endpoints(calls[0][3], calls[0][4])
+    assert to_video.tolist() == pytest.approx([1.0 - sigma])
+    assert float(to_audio[0]) == pytest.approx(1.0 - 0.934055, abs=1e-6)  # the sound's second sigma under shift 3
+
+
+@pytest.mark.parametrize("references", [_SHEET_JOB, _VIDEO_JOB], ids=["sheet", "video"])
+def test_a_free_picture_or_a_video_reference_runs_one_pass_and_says_so_when_the_job_sends_the_key(
+    monkeypatch, references
+):
+    lines = []
+
+    def moments(pixels):  # a reference video's 9 frames are cut to 5, which the VAE makes 2 latent frames of
+        mean = torch.zeros(1, CHANNELS, 2, pixels.shape[3] // 16, pixels.shape[4] // 16)
+        return torch.cat([mean, torch.full_like(mean, -30.0)], 1)
+
+    def as_flash(pipeline):
+        pipeline.__class__, pipeline.flash_layout = MiniMaxH3FlashPipeline, SimpleNamespace(gate=0.25)
+        pipeline._vae.encode = moments
+        job = dict(width=1344, height=768, num_frames=policy.get_num_frames(10), seed=5)
+        pipeline("a prompt", references=references, **job)
+
+    keys = _SMALL_FIRST_FORWARD | {FLASH_LOWRES_JOB_ENV: "1", FLASH_STEPS_JOB_ENV: "6"}
+    _encoded, stages, _draws = _frame_request(monkeypatch, keys, references=references, log=lines, request=as_flash)
+    ((_layout, _video, kwargs),) = stages  # one denoise: the job's 6 forwards at full size
+    assert kwargs["forwards"] == 6 and "first_stage" not in kwargs and not kwargs["after_lowres"]
+    assert sum("its reference rows have no low-res form; one pass at full size" in line for line in lines) == 1
 
 
 @pytest.mark.parametrize(
