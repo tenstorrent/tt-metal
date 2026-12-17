@@ -1,0 +1,14 @@
+{
+ "base": {
+  "on_own_mask": 0.19155772030353546,
+  "on_base_mask": 0.19155772030353546,
+  "frames": 107,
+  "own_mask_pixels": 25805
+ },
+ "arm": {
+  "on_own_mask": 0.29462316632270813,
+  "on_base_mask": 0.9564339518547058,
+  "frames": 107,
+  "own_mask_pixels": 25805
+ }
+}

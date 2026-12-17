@@ -1,0 +1,114 @@
+{
+ "label": "t2051 text s42 4 s, lossless, 4 forwards against the 6-forward clip",
+ "decoder": "ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB",
+ "block": 16,
+ "share": 0.2,
+ "frames": [
+  24,
+  106
+ ],
+ "blocks": 754,
+ "reference": "authors-fp32-6",
+ "clips": {
+  "authors-fp32-6": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/fp32six-lossless.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.4134746491909027,
+    "motion": 0.7199015617370605,
+    "ratio": 1.0
+   },
+   "all": {
+    "grey": 0.5427224636077881,
+    "motion": 1.0161948204040527,
+    "ratio": 1.0
+   },
+   "own": {
+    "grey": 0.4134746491909027,
+    "motion": 0.7199015617370605,
+    "ratio": 1.0
+   }
+  },
+  "authors-fp32-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/fp32-lossless.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 1.1354503631591797,
+    "motion": 6.620604991912842,
+    "ratio": 2.7461184509886074
+   },
+   "all": {
+    "grey": 0.6114788055419922,
+    "motion": 1.1747517585754395,
+    "ratio": 1.1266878497660502
+   },
+   "own": {
+    "grey": 0.5335453748703003,
+    "motion": 0.9863695502281189,
+    "ratio": 1.2903944072855613
+   }
+  },
+  "authors-bf16-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/bf16-lossless.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 1.1910258531570435,
+    "motion": 6.89743709564209,
+    "ratio": 2.8805293274634174
+   },
+   "all": {
+    "grey": 0.6260318160057068,
+    "motion": 1.1981418132781982,
+    "ratio": 1.1535026795171026
+   },
+   "own": {
+    "grey": 0.5492609143257141,
+    "motion": 1.010062336921692,
+    "ratio": 1.3284028788718276
+   }
+  },
+  "ours-6": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/ourssix-lossless.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.5557736754417419,
+    "motion": 1.0970150232315063,
+    "ratio": 1.3441541737305864
+   },
+   "all": {
+    "grey": 0.5716689825057983,
+    "motion": 1.082680344581604,
+    "ratio": 1.0533357670614665
+   },
+   "own": {
+    "grey": 0.4489215016365051,
+    "motion": 0.7921979427337646,
+    "ratio": 1.0857292037491675
+   }
+  },
+  "ours-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/ours-lossless.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 1.2428326606750488,
+    "motion": 7.72523832321167,
+    "ratio": 3.0058255399866813
+   },
+   "all": {
+    "grey": 0.6465713977813721,
+    "motion": 1.3669524192810059,
+    "ratio": 1.1913481404164488
+   },
+   "own": {
+    "grey": 0.5964345932006836,
+    "motion": 1.2080434560775757,
+    "ratio": 1.4424937402276086
+   }
+  }
+ }
+}

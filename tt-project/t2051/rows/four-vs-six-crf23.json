@@ -1,0 +1,114 @@
+{
+ "label": "t2051 text s42 4 s, crf23, 4 forwards against the 6-forward clip",
+ "decoder": "ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB",
+ "block": 16,
+ "share": 0.2,
+ "frames": [
+  24,
+  106
+ ],
+ "blocks": 754,
+ "reference": "authors-fp32-6",
+ "clips": {
+  "authors-fp32-6": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/fp32six-crf23.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.04251917451620102,
+    "motion": 0.360575795173645,
+    "ratio": 1.0
+   },
+   "all": {
+    "grey": 0.07988078892230988,
+    "motion": 0.7016687393188477,
+    "ratio": 1.0
+   },
+   "own": {
+    "grey": 0.04251917451620102,
+    "motion": 0.360575795173645,
+    "ratio": 1.0
+   }
+  },
+  "authors-fp32-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/fp32-crf23.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.740675151348114,
+    "motion": 6.907722473144531,
+    "ratio": 17.41979141824345
+   },
+   "all": {
+    "grey": 0.08346928656101227,
+    "motion": 0.7856857180595398,
+    "ratio": 1.0449231622160426
+   },
+   "own": {
+    "grey": 0.06333764642477036,
+    "motion": 0.588291347026825,
+    "ratio": 1.489625495919186
+   }
+  },
+  "authors-bf16-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/bf16-crf23.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.7655911445617676,
+    "motion": 7.1054301261901855,
+    "ratio": 18.00578570193209
+   },
+   "all": {
+    "grey": 0.08572006225585938,
+    "motion": 0.802786111831665,
+    "ratio": 1.0730998455614733
+   },
+   "own": {
+    "grey": 0.06812706589698792,
+    "motion": 0.6048963665962219,
+    "ratio": 1.6022668989264963
+   }
+  },
+  "ours-6": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/ourssix-crf23.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.0891377180814743,
+    "motion": 0.8091111183166504,
+    "ratio": 2.09641224449243
+   },
+   "all": {
+    "grey": 0.08460163325071335,
+    "motion": 0.7435410618782043,
+    "ratio": 1.0590986192311502
+   },
+   "own": {
+    "grey": 0.05079406499862671,
+    "motion": 0.4251193404197693,
+    "ratio": 1.1946155017490454
+   }
+  },
+  "ours-4": {
+   "path": "/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/ours-crf23.mp4",
+   "frames": 107,
+   "encode": "yuv420p tv smpte170m",
+   "ref": {
+    "grey": 0.8482439517974854,
+    "motion": 8.0009126663208,
+    "ratio": 19.949680619370447
+   },
+   "all": {
+    "grey": 0.12738925218582153,
+    "motion": 1.0190672874450684,
+    "ratio": 1.5947420387862874
+   },
+   "own": {
+    "grey": 0.10599452257156372,
+    "motion": 0.8532721400260925,
+    "ratio": 2.492864073153085
+   }
+  }
+ }
+}

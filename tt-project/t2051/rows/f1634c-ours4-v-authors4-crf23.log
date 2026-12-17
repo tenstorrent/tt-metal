@@ -1,0 +1,2 @@
+base {"on_own_mask": 0.021916616708040237, "on_base_mask": 0.021916616708040237, "frames": 107, "own_mask_pixels": 25805}
+arm {"on_own_mask": 0.04457930848002434, "on_base_mask": 0.12066519260406494, "frames": 107, "own_mask_pixels": 25805}

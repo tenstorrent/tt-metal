@@ -1,0 +1,7 @@
+flick3 t2051 text s42 4 s, crf23, 4 forwards against the 6-forward clip: still-area flicker in grey levels, frames 24-106, the 20% of 16x16 blocks that move least (754 blocks); ratio = to authors-fp32-6; ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB
+clip                        pick ref   ratio  pick all   ratio  pick own   ratio   motion of the picked blocks (ref/all/own)
+authors-fp32-6                 0.043    1.00     0.080    1.00     0.043    1.00   0.36/0.70/0.36
+authors-fp32-4                 0.741   17.42     0.083    1.04     0.063    1.49   6.91/0.79/0.59
+authors-bf16-4                 0.766   18.01     0.086    1.07     0.068    1.60   7.11/0.80/0.60
+ours-6                         0.089    2.10     0.085    1.06     0.051    1.19   0.81/0.74/0.43
+ours-4                         0.848   19.95     0.127    1.59     0.106    2.49   8.00/1.02/0.85
