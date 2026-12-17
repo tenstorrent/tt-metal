@@ -97,3 +97,13 @@ cell; a miss lands nothing and the coordinator decides.
   sparse, full forwards dense), j3 = srv + scard (the card's whole wiring, full forwards sparse too; not a landing
   arm). Each one broker job of at most 600 s with BROKER_BOX_QUIET=1.
   Next: edit the driver and the three scripts, stage on the lane, ledger entries, launch the chain detached.
+- 19:58 PST: job plan changed (order 7006: the Sol arm goes in small03's job). j1 = srv + small03 + ssmall in one broker
+  job (13 clips, plan about 365 s of 570), j2 = srv + scard (the card's whole wiring, small 3-8 and full 1-3 sparse; not a
+  landing arm). drive2040.py: arms srv/small03/ssmall/scard, `_sol_on_stages` (process patch: T2040_SOL names the stages
+  that run Sol; the tree has no key for sparse first-stage forwards), each row carries `sol_steps` (stage, dense flag per
+  forward). gate2040.py: `gate2040.py <out/jN> <arm>...` checks done file, 3 timed clips an arm, no cache misses, the
+  wanted dense flags, the logged low-res latent size (32x56 as served, 26x46 for small03), the Sol log line and that each
+  arm's frames differ from srv's. stage2040-box.sh now stages the head's tree: `cp -al tree-44077ab2fda3
+  tree-d6bd9cd803a3` on the lane, rsync of the 7 files that differ, new COMMIT, hash check. Nothing on the lane yet, no
+  job sent. Next: edit chain2040-box.sh's tail (j1, gate, j2, gate; stamp d6bd9cd803a3), bash -n + killscan, run the
+  stage under `ttp lock --cpu yyz2-c21u08`, ledger entries, `ttp detach t2040-box ... chain2040-box.sh`, hand off waiting.

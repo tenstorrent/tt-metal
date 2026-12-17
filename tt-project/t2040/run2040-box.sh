@@ -2,8 +2,8 @@
 # Task 2040, body of one broker job on yyz2-c21u08 (FastH3's ErosMax lane, task 1999's READY-erosmax):
 #   bash run2040-box.sh <budget s> <job>-<try> [check]
 # run2040.sh (blx04) with the lane's paths and env -i: ErosMax fast (v1t), the web default first + last 10 s clip
-# (8 small + 3 full LCM, device LCM step on), 1344x768, on the tree of $W/COMMIT (ltx-rt tip 4f60c90b109a, which has
-# the second-pass sound fixes; build 91b739f8f40b). The env block is serving's worker env (dense attention, to_qkv
+# (8 small + 3 full LCM, device LCM step on), 1344x768, on the tree of $W/COMMIT (task 2040's branch head d6bd9cd803a3: ltx-rt
+# tip 0f426385c2fe and MINIMAX_H3_LOWRES_SIZE; build 91b739f8f40b fits it). The env block is serving's worker env (dense attention, to_qkv
 # hifi2, SDPA and FF-up lofi, balanced pins, tile overlap 32); drive2040.py's cells send the rest per request.
 # A job runs one process per part of its cells: part h with to_qkv hifi2 as served, part l with
 # MINIMAX_H3_QKV_MM_FIDELITY=lofi. Rows go to out/<job>/rows.jsonl, the folder every try of the job shares: a cell
@@ -16,7 +16,7 @@
 # Exit: 0 done, 7 stopped or out of time (send again), 6 failed, 3 a file is missing, 75 no room, 2 usage.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label <job>-<try>}; CHECK=${3:--}
-T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t2040; K=91b739f8f40b; B=$T/build-$K; W=${T2040_TREE:-$T/tree-4f60c90b109a}
+T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t2040; K=91b739f8f40b; B=$T/build-$K; W=${T2040_TREE:-$T/tree-d6bd9cd803a3}
 DRV=$Q/job/drive2040.py; IN=$Q/in; V=$T/models/erosmax-v1; MP=$T/models/minimax-h3; PY=$T/venv/bin
 LEAFS=$T/cache/dit/minimax-h3; LEAF=comfy_pruned_v1t_40222982712_resident_adaln
 FLOOR=205824 # MiB: 201 GiB

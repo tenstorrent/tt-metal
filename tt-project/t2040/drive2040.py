@@ -3,15 +3,18 @@
 # is in the output root is skipped, so a job that was cut is sent again under the same job name.
 # Task 2040's arms, all on the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), each a
 # single block with the attention schedule sent per request as serving would send it:
-#   srv      as served: H3_SOL_ATTN=0 (dense ring), to_qkv hifi2
-#   sol3     H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0 and _sol_on_refine: Sol (the preset's tau 1.13, every block) on the
-#            3 full forwards, the 8 small forwards dense. At tip 4f60c90b109a no switch does this: the refine pass
-#            calls _denoise(first_stage=True) and a first stage runs every forward dense (job j1 of 12-16, sent with
-#            the two keys alone, rendered srv's frames). _sol_on_refine patches this process only, not the tree.
-#   qkv      as served with to_qkv lofi; sol3qkv: both
-# to_qkv's fidelity is read at the model's build (MINIMAX_H3_QKV_MM_FIDELITY), so a job with qkv arms runs two
-# processes: part h (hifi2, as served) and part l (lofi); run2040.sh sets the env of each. A change of attention
-# schedule releases the denoise traces, so the block's untimed clip carries the recompile.
+#   srv      as served: H3_SOL_ATTN=0 (dense ring), first pass 896x512 (MINIMAX_H3_LOWRES_SCALE=2/3)
+#   small03  srv with MINIMAX_H3_LOWRES_SIZE=736x416: the 10Eros-Max card's 0.3 MP first pass (latent 46x26, 1.83x
+#            through the learned upscaler to 84x48). The key is the branch's (8147c9bed5a3).
+#   ssmall   served sizes, Sol (the preset's tau 1.13, every block, sinks) on small forwards 3-8, small 1-2 and the 3
+#            full forwards dense: H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 and _sol_on_stages (T2040_SOL=small). The card's
+#            node runs sparse from 0.2 of the schedule (sigma under 0.9796 at shift 12): our small forwards 3-8.
+#   scard    the card's whole wiring: ssmall and the 3 full forwards sparse too (T2040_SOL=small,full). Not a landing
+#            arm: the full-forward half was task 1998's arm sol3, which missed the flicker line.
+# At the tip no key runs a forward of a two-pass request sparse: _denoise_lowres and _denoise_refine call
+# _denoise(first_stage=True) and a first stage runs every forward dense. _sol_on_stages patches this process only,
+# not the tree. A change of attention schedule releases the denoise traces, so each block's untimed clip carries the
+# recompile. to_qkv stays hifi2 as served (part h, the one process of each job).
 # A cell is one request serving sends: length, recipe (RECIPES: small forwards + learned upscale + full forwards),
 # pictures (req: fl first + last, st start only, tx none) and the request env serving sends for it (request_env).
 #   pair cell:   MINIMAX_H3_LCM_DEVICE_STEP=1 (side `on`) against the switch unset (side `off`), both in this process
@@ -173,7 +176,10 @@ def _cell(
 
 
 DENSE = {"H3_SOL_ATTN": "0"}  # serving's worker env (tt-project/t1971/SERVED-RECIPES.md:7)
-SOL3 = {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "0"}
+SIZE, SOL_STAGES = K + "LOWRES_SIZE", "T2040_SOL"
+SMALL03 = {**DENSE, SIZE: "736x416"}
+SSMALL = {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "2", SOL_STAGES: "small"}
+SCARD = {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "2", SOL_STAGES: "small,full"}
 PARTS = {"h": "hifi2", "l": "lofi"}  # MINIMAX_H3_QKV_MM_FIDELITY of each part's process
 
 
@@ -181,28 +187,9 @@ def _web(name, extra, **kw):
     return _cell(name, 10, "l83", "fl", "1", pair=False, on=True, extra=extra, **kw)
 
 
-_J1 = [
-    _web("srv", DENSE),
-    _web("sol3", SOL3),
-    _web("srv2", DENSE, export=False),
-    _web("sol3r", SOL3, export=False),
-]
-JOBS = {
-    # one load: as served then Sol on the full forwards (exported), then both again (seconds only, the other order)
-    # j1 ran on 12-16 before _sol_on_refine: its sol3 cells are as served again. j4 is the same job with the patch.
-    "j1": _J1,
-    "j4": _J1,
-    # two loads in one job: as served (hifi2), then to_qkv lofi alone and with Sol
-    "j2": [
-        _web("srv", DENSE),
-        _web("qkv", DENSE, part="l"),
-        _web("sol3qkv", SOL3, part="l"),
-    ],
-    # not the card workflow's shape (0.3 MP at 1.83x, which one LOWRES_SCALE cannot give): half scale, 672x384, 2.0x
-    "j3": [
-        _web("srv", DENSE),
-        _web("small05", {**DENSE, K + "LOWRES_SCALE": "1/2"}),
-    ],
+JOBS = {  # each job: as served, then its arms, from the same noise per seed in one process
+    "j1": [_web("srv", DENSE), _web("small03", SMALL03), _web("ssmall", SSMALL)],
+    "j2": [_web("srv", DENSE), _web("scard", SCARD)],
 }
 
 
@@ -230,7 +217,7 @@ SOL_KEYS = (
     "H3_SOL_COUNT_LOWRES",
 )
 REQUEST_KEYS = (
-    tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP,) + SOL_KEYS
+    tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP, SIZE, SOL_STAGES) + SOL_KEYS
 )  # every key a request sets: unset before each clip
 
 
@@ -442,40 +429,63 @@ def _serve_ladder(pipeline):
     return list(pipeline.bucket_ladder)
 
 
-def _sol_on_refine(pipeline):
-    """Let a request that sends H3_SOL_ATTN=1 run its refine pass (the 3 full forwards) under the Sol schedule.
-    The tip's _denoise_refine calls _denoise(first_stage=True), and _set_sol_attention and _is_sol_dense_step keep a
-    first stage dense, so no switch reaches those forwards. Here the two see first_stage=False while the refine pass
-    of such a request runs, and nothing else changes: _denoise itself still gets first_stage=True (the sampler
-    choice, the prompt left in place, no step cache default). The small pass and every other request are untouched.
+SOL_SEEN = []  # [stage, dense] of each forward of the clip in hand, as the pipeline's own rule gave it: its row
+
+
+def _sol_on_stages(pipeline):
+    """Let a request that sends H3_SOL_ATTN=1 and T2040_SOL=<small|small,full> run those stages under the Sol
+    schedule. The tip's _denoise_lowres and _denoise_refine call _denoise(first_stage=True), and _set_sol_attention
+    and _is_sol_dense_step keep a first stage dense, so no key reaches those forwards. Here the two see
+    first_stage=False while a named stage of such a request runs, and nothing else changes: _denoise itself still
+    gets first_stage=True (the sampler choice, the prompt left in place, no step cache default). A full stage that is
+    named counts its forwards after the 8 small ones, as the card's node goes by sigma over the whole schedule
+    (H3_SOL_DENSE_STEPS=2: small 1-2 dense, everything after sparse). Every other request is untouched.
     A patch of this process for task 2040's rows; a landing needs the switch in the tree."""
-    inside = [False]
-    refine, set_sol, is_dense = pipeline._denoise_refine, pipeline._set_sol_attention, pipeline._is_sol_dense_step
+    where = []
+    lowres, refine = pipeline._denoise_lowres, pipeline._denoise_refine
+    set_sol, is_dense = pipeline._set_sol_attention, pipeline._is_sol_dense_step
 
     def sol():
-        return inside[0] and os.environ.get("H3_SOL_ATTN") == "1"
+        named = os.environ.get(SOL_STAGES, "").split(",")
+        return bool(where) and os.environ.get("H3_SOL_ATTN") == "1" and where[-1] in named
 
-    def refine_(*args, **kw):
-        inside[0] = True
-        try:
-            return refine(*args, **kw)
-        finally:
-            inside[0] = False
+    def stage(name, call):
+        def run(*args, **kw):
+            where.append(name)
+            try:
+                return call(*args, **kw)
+            finally:
+                where.pop()
+
+        return run
 
     def set_sol_(transformer, rung, logical_n, sink_tokens, *, first_stage=False):
         return set_sol(transformer, rung, logical_n, sink_tokens, first_stage=first_stage and not sol())
 
     def is_dense_(step, first_stage=False, **kw):
-        return is_dense(step, first_stage and not sol(), **kw)
+        on = sol()
+        dense = is_dense(step + (8 if on and where[-1] == "full" else 0), first_stage and not on, **kw)
+        if where:
+            SOL_SEEN.append([where[-1], bool(dense) or pipeline._sol_schedule is None])  # no schedule: dense ring
+        return dense
 
-    pipeline._denoise_refine, pipeline._set_sol_attention, pipeline._is_sol_dense_step = refine_, set_sol_, is_dense_
+    pipeline._denoise_lowres, pipeline._denoise_refine = stage("small", lowres), stage("full", refine)
+    pipeline._set_sol_attention, pipeline._is_sol_dense_step = set_sol_, is_dense_
 
 
 def _forwards(cell):
-    """Which of the recipe's forwards run dense and which sparse (the label of the cell's rows)."""
+    """Which of the recipe's forwards run dense and which sparse, and the first pass's size (the label of the
+    cell's rows)."""
     small, full = RECIPES[cell["recipe"]]["stages"]
-    sol = cell["extra"].get("H3_SOL_ATTN") == "1"
-    return "%d small dense + %d full %s" % (small, full, "Sol tau 1.13 every block" if sol else "dense")
+    named = cell["extra"].get(SOL_STAGES, "").split(",")
+    sol = "Sol tau 1.13 every block"
+    return "%d small %s at %s + %d full %s" % (
+        small,
+        "(1-2 dense, 3-%d %s)" % (small, sol) if "small" in named else "dense",
+        cell["extra"].get(SIZE, "896x512"),
+        full,
+        sol if "full" in named else "dense",
+    )
 
 
 def _forget(pipeline):
@@ -501,6 +511,7 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         os.environ.pop(key, None)
     os.environ.update(env)
     _side(clip["side"])
+    SOL_SEEN.clear()
     sent = {k: os.environ[k] for k in REQUEST_KEYS if k in os.environ}
     lines, sections, opened, step_end = [], {}, {}, []
 
@@ -567,6 +578,7 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         "sections_s": sections,
         "step_end_s": step_end,
         "stage_steps": recipe["stages"],
+        "sol_steps": [list(x) for x in SOL_SEEN],
         "upscale_s": round(sum(upscale), 3) if upscale else None,
         "decode_device_s": phase.get("device (dispatch)"),
         "decode_join_s": phase.get("blend"),
@@ -693,7 +705,7 @@ def _run(mesh_device):
             warmup=False,
         )
         pipeline._prepare_transformer()
-        _sol_on_refine(pipeline)
+        _sol_on_stages(pipeline)
         ladder = _serve_ladder(pipeline)
         # the switch's name: the pipeline module up to head 02551066d492, policy.py from the tip that lists the jobs
         dev_env = getattr(pme, "_LCM_DEVICE_STEP_ENV", None)
