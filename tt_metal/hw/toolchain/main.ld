@@ -133,6 +133,18 @@ OUTPUT_ARCH(riscv)
 #error "compiling for unknown"
 #endif
 
+/* Compute kernels: the compiler can generate the start-up code that initialises a kernel's static
+   objects (sfpi: a call to a function declared [[gnu::rvtt_init_data]], see firmware/src/tt-1xx/trisck.cc).
+   Those objects are in sections named .sbss.tt_init_code* and .bss.tt_init_code*, with no load
+   image; what is too large to initialise with a few stores is copied from an image in .tt_init_image*.
+   They get output sections of their own (.tt_init_data, .tt_init_image), so that .data and .bss hold
+   exactly the data that the compiler did not handle, which the kernel build then deals with
+   (jit_build/kernel_init_leftover.cpp). A compiler without the feature produces none of these input
+   sections, and the output sections stay empty.  */
+#if defined(TYPE_KERNEL) && defined(COMPILE_FOR_TRISC)
+#define KERNEL_INIT_CODE 1
+#endif
+
 ENTRY(_start)
 
 PHDRS {
@@ -225,7 +237,22 @@ SECTIONS
   . = ALIGN(ABSOLUTE(.) + MEM_PAD, 16);
   __fw_export_text_end = ABSOLUTE(.);
 #else
+#if defined(KERNEL_INIT_CODE)
+  /* Read-only images that compiler-generated start-up code copies from. Read where the kernel is
+     loaded, like the image of .data.  */
+  .tt_init_image : ALIGN(4)
+  {
+    *(.tt_init_image .tt_init_image.*)
+  } :text
+  /* The loader relocates references to this symbol only if it belongs to a section of the text
+     segment (llrt/tt_elffile.cpp). The linker gives a symbol that is defined between sections to the
+     section before it, but to the section after it if `.` has been assigned outside an output section
+     since the previous section. So the alignment is in the symbol's value, not a `. = ALIGN(4);` in
+     front of it.  */
+  __kernel_data_lma = ALIGN(., 4);
+#else
   __kernel_data_lma = .;
+#endif
 #endif
 
 /* Begin the data area.  */
@@ -272,6 +299,16 @@ SECTIONS
     KEEP (*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
     KEEP (*(.fini_array))
   } :data
+#if defined(KERNEL_INIT_CODE)
+  /* Objects that compiler-generated start-up code initialises. Nothing is loaded for them. The load
+     address continues .data's as .bss's does: the loader requires that of the segment when .data is
+     empty.  */
+  .tt_init_data (NOLOAD) : AT(LOADADDR(.empty.init_array.fini_array) + (ADDR(.tt_init_data) - ADDR(.empty.init_array.fini_array))) ALIGN(4)
+  {
+    *(.sbss.tt_init_code .sbss.tt_init_code.*)
+    *(.bss.tt_init_code .bss.tt_init_code.*)
+  } :data
+#endif
   SECTION(.bss, .empty.init_array.fini_array) ALIGN(4)
   {
     __ldm_bss_start = .;
@@ -316,6 +353,18 @@ SECTIONS
 #endif
          )
   }
+
+#if defined(KERNEL_INIT_CODE)
+  /* For the kernel build (jit_build/kernel_init_leftover.cpp), not loaded: the layout of this section
+     (1), then the bytes of .data and of .bss, which compiler-generated start-up code does not set
+     up. trisck.cc adds one more word when the kernel's start-up code is of that kind.  */
+  .tt_init_info 0 (INFO) :
+  {
+    LONG(1)
+    LONG(__ldm_data_end - __ldm_data_start) LONG(__ldm_bss_end - __ldm_bss_start)
+    KEEP(*(.tt_init_info))
+  }
+#endif
 
   .riscv.attributes 0 : { *(.riscv.attributes) } :attributes
 

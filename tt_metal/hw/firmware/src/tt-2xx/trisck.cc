@@ -47,6 +47,21 @@ thread_local uint32_t my_thread_id __attribute__((used));
 //     reinterpret_cast<volatile uint tt_reg_ptr*>(TENSIX_MAILBOX3_BASE)};
 // }  // namespace ckernel
 
+#if defined(__riscv_tt_init_code)
+// The compiler generates this kernel's start-up code, in place of the clear and copy of whatever
+// size the kernel's data has (do_crt1, do_thread_crt1): it replaces the call to the function
+// declared rvtt_init_data with code that initialises exactly the shared static objects the kernel
+// has, and the call to the one declared rvtt_init_tdata with code for its thread-local objects.
+// Those objects have no load image (see toolchain/script_tng.ld).
+extern "C" [[gnu::rvtt_init_data]] void __kernel_init_data();
+extern "C" [[gnu::rvtt_init_tdata]] void __kernel_init_tdata();
+// Shared data that is not a variable in the compilation (a table from libgcc, a constant or a string
+// the compiler keeps in memory) stays in .data and .bss. The kernel build defines this function,
+// sized for the kernel, only for a kernel that has such data (jit_build/kernel_init_leftover.cpp).
+// Otherwise this empty one is used; inlined at link time, it leaves no code.
+extern "C" [[gnu::weak]] void __kernel_init_leftover() {}
+#endif
+
 extern "C" [[gnu::section(".start")]]
 uint32_t _start() {
     // Enable GPREL optimizations.
@@ -70,6 +85,21 @@ uint32_t _start() {
     uint32_t launch_idx = *GET_MAILBOX_ADDRESS_DEV(launch_msg_rd_ptr);
     launch_msg_t tt_l1_ptr* launch_msg = &(*GET_MAILBOX_ADDRESS_DEV(launch))[launch_idx];
 
+#if defined(__riscv_tt_init_code)
+    // Marks the ELF for the kernel build: this start-up code sets up only what the three calls below
+    // cover, so data left in .data and .bss needs __kernel_init_leftover() (see the linker script).
+    [[gnu::used, gnu::section(".tt_init_info")]] static const uint32_t kernel_init_is_generated = 1;
+
+    // NEO0 initializes the shared data for this TRISC role, then publishes GO, which every NEO waits
+    // for below. Each NEO initializes its own thread-local data.
+    if (neo_id == 0) {
+        __kernel_init_data();
+        __kernel_init_leftover();
+        (*GET_MAILBOX_ADDRESS_DEV(shared_globals_ready))[MaxDMProcessorsPerCoreType + trisc_id] =
+            SHARED_GLOBALS_READY_GO;
+    }
+    __kernel_init_tdata();
+#else
     // Materialize &__tdata_lma[0] EXACTLY ONCE. Both uses below otherwise emit their own
     // `lui %hi(__tdata_lma)` + `addi %lo(...)`; instruction scheduling can sink one `lui` to after
     // its `addi`. tt-metalium's ELF relocator (tt_elffile.cpp) rewrites absolute addressing to
@@ -88,6 +118,7 @@ uint32_t _start() {
             SHARED_GLOBALS_READY_GO;
     }
     do_thread_crt1(tdata_lma);
+#endif
     // Wait until first thread in the group has set its slot to GO.
     while ((*GET_MAILBOX_ADDRESS_DEV(shared_globals_ready))[MaxDMProcessorsPerCoreType + trisc_id] !=
            SHARED_GLOBALS_READY_GO) {

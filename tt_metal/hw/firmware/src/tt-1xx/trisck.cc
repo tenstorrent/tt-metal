@@ -64,6 +64,19 @@ volatile tt_reg_ptr uint* PTR_CONST mailbox_base[4] = {
 #undef PTR_CONST
 }  // namespace ckernel
 
+#if defined(__riscv_tt_init_code)
+// The compiler generates this kernel's start-up code: it replaces the call to the function declared
+// rvtt_init_data with code that initialises exactly the static objects the kernel has, in place of
+// do_crt1's clear and copy of whatever size .bss and .data have. Those objects have no load image
+// and are placed in .tt_init_data (see toolchain/main.ld).
+extern "C" [[gnu::rvtt_init_data]] void __kernel_init_data();
+// Data that is not a variable in the compilation (a table from libgcc, a constant or a string the
+// compiler keeps in memory) stays in .data and .bss. The kernel build defines this function, sized
+// for the kernel, only for a kernel that has such data (jit_build/kernel_init_leftover.cpp).
+// Otherwise this empty one is used; inlined at link time, it leaves no code.
+extern "C" [[gnu::weak]] void __kernel_init_leftover() {}
+#endif
+
 extern "C" [[gnu::section(".start")]]
 uint32_t _start() {
     // Enable GPREL optimizations.
@@ -76,8 +89,16 @@ uint32_t _start() {
     ckernel::wait(KERNEL_RUN_TIME);
 #endif
 #else
+#if defined(__riscv_tt_init_code)
+    // Marks the ELF for the kernel build: this start-up code sets up only what the two calls below
+    // cover, so data left in .data and .bss needs __kernel_init_leftover() (see the linker script).
+    [[gnu::used, gnu::section(".tt_init_info")]] static const uint32_t kernel_init_is_generated = 1;
+    __kernel_init_data();
+    __kernel_init_leftover();
+#else
     extern uint32_t __kernel_data_lma[];
     do_crt1((uint32_t tt_l1_ptr*)__kernel_data_lma);
+#endif
 
 #if defined(UCK_CHLKC_UNPACK)
     // Make sure DBG_FEATURE_DISABLE register is cleared before every kernel is executed
