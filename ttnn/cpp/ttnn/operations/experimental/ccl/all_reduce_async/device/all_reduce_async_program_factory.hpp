@@ -6,7 +6,9 @@
 
 #include "all_reduce_async_device_operation_types.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <optional>
 #include <tuple>
@@ -15,20 +17,20 @@
 namespace ttnn::experimental::prim {
 
 struct AllReduceAsyncMeshWorkloadFactory {
-    // Program differs per mesh coordinate; this factory does not allocate GlobalSemaphores or Synchronize.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // One ProgramSpec per coordinate (the device index and the fabric routes differ). Allocates no GlobalSemaphores
+    // and does not Synchronize.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllReduceAsyncParams& operation_attributes,
         const AllReduceAsyncInputs& tensor_args,
         Tensor& output_tensor,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // Supersedes automatic buffer-binding patching, so this also refreshes buffer addresses.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // Rebinds the tensors and the caller's GlobalSemaphore, which is not in the program-cache key.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const AllReduceAsyncParams& operation_attributes,
         const AllReduceAsyncInputs& tensor_args,
         Tensor& output_tensor,
-        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim
