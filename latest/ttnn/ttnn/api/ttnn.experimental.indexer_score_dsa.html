@@ -370,7 +370,7 @@ raw-dot, per-GQA-group indexer, use <code class="docutils literal notranslate"><
 <dd class="field-odd">
 <ul class="simple">
 <li><p><span class="tt-api-param-name"><strong>q</strong></span><span class="tt-api-param-desc">[B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>k</strong></span><span class="tt-api-param-desc">[B, 1, T, D] bf16 or bfp8_b tiled, single shared head</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>k</strong></span><span class="tt-api-param-desc">[B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>weights</strong></span><span class="tt-api-param-desc">[B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale
 pre-folded).</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>chunk_start_idx</strong></span><span class="tt-api-param-desc">absolute global position of rank 0’s query row 0
@@ -383,12 +383,13 @@ whole mesh if unset). Single device: set to history + rank*Sq per rank.</span></
 (default) preserves legacy behavior; 4 enables compressed-key DSA.
 K sequence/output/kv_len are compressed rows, while query and
 chunk_start_idx geometry remain token units.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>program_config</strong></span><span class="tt-api-param-desc">work-unit knobs (q_chunk_size, k_chunk_size,
-head_group_size; elements, tile-aligned). Defaults always fit
-L1; raise head_group_size (0 = all resident) for performance.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>program_config</strong></span><span class="tt-api-param-desc">work-unit knobs (q_chunk_size, k_chunk_size;
+elements, tile-aligned). All heads stay resident in L1. Larger
+k_chunk_size (default 256, capped at T, or at one SP shard on the fused
+ring) runs fewer, wider matmul passes.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong></span><span class="tt-api-param-desc">optional DeviceComputeKernelConfig. Only
 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+are both block float); fp32_dest_acc_en / dst_full_sync_en must
 stay false (the custom LLK is validated for bf16 DEST half-sync).</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>cache_batch_idx</strong></span><span class="tt-api-param-desc">optional int. Selects the batch slot of a shared
 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
