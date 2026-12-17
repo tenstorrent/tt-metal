@@ -252,3 +252,23 @@ motion_smoothness 0.9931 under 0.9933 (miss, as on the device), ssmall both pass
   `/home/smarton/fasth3/data/t2040/after-j3.log`, rc in the run folder (`t2040-after3.rc`).
   Next: judge files `read/<arm>/judge-<arm>.txt`, the look, one ROWS note per arm, `j3.json` beside build_result.py
   (run 8287; static text in `j3-static.md` there), rebuild result.json with `cpu` and published `yes`.
+
+### j3 reads (21:32 PST 12-16): all three arms MISSED, no batch job, nothing lands
+Readers `t2040-after3` ended 21:29:05 PST rc=0. Judge files `/home/smarton/fasth3/data/t2040/read/<arm>/judge-<arm>.txt` (device-backend VBench).
+- w73a (7+3, cell arm-73): saves 0.616 s (13.446 -> 12.830), gap 4.830 s. MISSED: lap f0 -3.0/-1.2/-1.7 (bar 1.0), lap f8 -4.1/-2.8/-3.5,
+  lap f24 -3.5/-8.9/-4.9 (bar 2.5), hair f0 -0.015/-0.011/-0.015 (bar 0.007), hair f8 -0.020/-0.028/-0.026 (bar 0.009), luma f0 +0.11/+0.06.
+  Held: background ratio 1.035/0.915/1.006, own-mask flicker, VBench (background, motion NEAR), last frame, head shift, loudness, clipping, look.
+- w63a (6+3, cell arm-63): saves 1.309 s (12.137), gap 4.137 s. MISSED: lap f0 -3.6/+0.4/-2.0, f8 -5.4/-1.2/-3.3, f24 -8.3/-9.5/-6.1,
+  f120 -6.8/-10.3 (bar 5.6), hair f8, f24, luma last +0.07/+0.10 (bar 0.02), loudness +2.21/+1.45 LU. Held: background ratio 0.976/0.873/1.234,
+  own-mask flicker, VBench (NEAR), last frame PSNR, head shift, clipping, look.
+- w82a (8+2, cell arm-82): saves 1.884 s (11.562), gap 3.562 s. MISSED on every seed: last frame -1.14/-0.89/-0.90 dB (bar 0.5), lap f0 -7.1/-4.7/-5.8,
+  f8 -9.3/-5.5/-7.8, f24 -9.1/-7.9/-9.5, hair f0/f8/f24, luma f0 +1.01/+0.85/+0.91, f8, last. Background ratio 1.106/1.023/1.215 (inside 1.25).
+  The same numbers as task #1994's read on the older tree. Look: see the hand-off.
+- Look (subagent, 4 images a seed: worst frame, 2x crops f24 bg, f24 subject, f120 subject): w73a hold, w63a hold (borderline: s43 f120 sleeve smoother).
+- ROWS notes posted for arm-73 and arm-63 at 21:31 PST; arm-82 follows.
+- CPU rescore of the NEAR VBench lines (background_consistency, motion_smoothness; 12 clips): `t2040-cpuvb3` detached 21:28 PST,
+  list `/home/smarton/fasth3/data/t2040/score/list-cpu-j3.txt`, logs `score/cpu-j3-<arm>-s<seed>.log`, rc file
+  `tt-project/state/runs/8287/t2040-cpuvb3.rc`. j1/j2's took 28 min. No verdict depends on it (each arm misses other lines).
+Next step: when the rescore ends, `judge2040.py <arm> --forwards --vb-left score/cpu-j3-srv-s%s.log --vb-right score/cpu-j3-<arm>-s%s.log
+> read/<arm>/judge-<arm>-cpu.txt` for the three arms, then `python3 build_result.py done cpu "$(cat checks-text.txt)" yes` in the run
+folder (it reads j3.json there), `tp-commit --check`, `ttp obligation receipt o1118`.
