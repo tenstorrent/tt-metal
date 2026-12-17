@@ -1,14 +1,9 @@
 # TRIAL ONLY (perf-trial/llk-fd-jit-cache): cold vs warm JIT cache for the BH FD merge-gate shard 1/3.
 - name: LLK FD blackhole JIT cache trial
-  cmd: >-
-    bash -c 'echo NODE_CPU; nproc; lscpu | grep -E "Model name|^CPU\(s\)|MHz|Thread|Socket"; cat /sys/fs/cgroup/cpu.max 2>/dev/null;
-    cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null;
-    t=$SECONDS; ./build/test/tt_metal/unit_tests_llk --gtest_filter="*"; echo "PASS_COLD rc=$? s=$((SECONDS-t))";
-    t=$SECONDS; ./build/test/tt_metal/unit_tests_llk --gtest_filter="*"; echo "PASS_WARM rc=$? s=$((SECONDS-t))";
-    du -sh ~/.cache/tt-metal-cache; find ~/.cache/tt-metal-cache -name "*.elf" | wc -l'
+  cmd: ./trial_cache.sh
   skus:
     bh_p150b_civ2_viommu:
-      timeout: 35
+      timeout: 45
   team: llk
   budget_type: unit
   owner_id: U09UC143684 # Nemanja Divnic
