@@ -284,3 +284,30 @@ Next steps, in order:
   checks the tree, the proof, the head, the ltx-rt tip and the review, then starts `ttp push --detach` in
   `/home/smarton/fasth3/data/t2069/land`; (4) after the landing: `ttp note "landed: <commit URL> ..."`,
   `ttp obligation receipt o1132 "<evidence>"`, final hand-off with `no_push` naming the landed commit.
+
+## 14:22 PST 12-17: batch rows sent (ROWS 3), ltx-rt moved, rebased land head in checks + push (detached); step 2c open
+
+- ROWS 3 sent 14:13 PST (thread note inbox id 514bdbe88c4f0f39; text was tmp/rows3.txt): blx04 job 457 on tree
+  f57b88dd8e49, 10 at once: control 17.567 s, full 13.354 s a clip on the device (ready 17.661 / 13.451); first
+  request of each arm has the single clip's frames (control 3531904d...03eed4, full efb08f72...a886). Box hours
+  recorded (402 s).
+- ltx-rt moved 11f4a10239ba -> 294cf432c9e8 (MINIMAX_H3_FLASH_AUDIO_LEVEL, same Flash pipeline file). Land branch
+  rebased cleanly: head 188786f21201704edc73c55e1ca0b83191eecf9f, patch id equal to the reviewed c10a46571ead.
+  CPU tests on it: 147 passed (test_c2s_minimax_h3.py + test_flash_minimax_h3.py, log t2069tests.log of run 8451).
+  Review lane: pass on 188786f21201 (ponytail.json of run 8451). Key-unset proof: made on f57b88dd8e49 (job 457);
+  the rebased head differs from it only by upstream 294cf432c9e8 (a sound key, unset = unchanged); no clip was
+  rendered on 188786f21201 itself.
+- `ttp push` wants `ttp checks` on the land head first. Running detached as `t2069land` (run 8451):
+  `ttp checks --target origin/ltx-rt` in the land worktree, then `bash tt-project/t2069/push.sh <run 8451>`, which
+  starts `ttp push --detach`; the push marker and its `--result` probe are in
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/8451/t2069land.log`.
+- NEXT: (1) read t2069land.log: checks failed -> fix round; tip moved again -> rebase, checks, review of the new
+  head, push.sh with the new HEAD_WANT/BASE_WANT; push started -> `ttp push --result <MARKER> --pushed`; after the
+  landing `ttp note "landed: https://github.com/tenstorrent/tt-metal/commit/<sha> ..."`, `ttp obligation receipt
+  o1132 "<evidence>"`. (2) Step 2c (update 14:13 PST, budget 120): one blx04 broker job, at most 600 s, behind the
+  jobs of tasks 2073, 2075, 2076: kernel-zone profile of sparse_ring_sdpa on forward 4 of mode full, same tree and
+  noise as job 442 (build 91b739f8f40b; if the staged build has no kernel zones, say so in a note, build no tool):
+  compute, K/V transfer, mask pass, sync waits, rest summing to 27.33 ms a call, profiler overhead a bucket;
+  ab-check beside task 840 (13.21 ms a call = compute 7.56, mask pass 2.34, waits 2.92) via fasth3-reconcile; which
+  part of cut 1's 9.5 ms a call each bucket holds; gap against 8.0 s. Note name: ROWS 4 (ROWS 3 is the batch rows),
+  `ttp note` + thread note (`--reply d78e3f3d5f85a3c6`). (3) After landing: small cleanup follow-up (coarse_size).
