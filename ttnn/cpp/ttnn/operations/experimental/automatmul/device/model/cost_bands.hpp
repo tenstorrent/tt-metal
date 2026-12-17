@@ -125,6 +125,7 @@ struct AGroup {
 struct McRes {
     std::map<std::pair<int, int>, int> res;
     std::set<std::pair<int, int>> soft, xc;
+    std::map<int, std::set<int>> soft_x;  // FIT2b: group -> the groups whose routes cross its soft rectangles
 };
 
 struct PlanRates;  // P8: channel_rates' clock-free parts, cached on the plan (cost_bands.cpp)

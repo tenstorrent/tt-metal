@@ -147,9 +147,8 @@ inline double mc_linked_cyc(int64_t nbytes, double H, double D) {
 // XCH_WORST, s9C's loaded / idle ratios, replaced in xch_cycles by the atomic's trip and the flow's link share.)
 inline constexpr double XCH_FIX = 205.0;
 inline constexpr double XCH_PER_2K = 33.0;
-// FITTED (DESIGN §2.0 fitted residue): stacked 'split' senders whose routes cross: 3420 vs 2929 cycles per 64 KB chunk
-// alone (MEAS_dm s10.5, linked). Used in cost_bands.cpp mc_sets.
-inline constexpr double MC_RR_SPLIT_K = 1.17;
+// (FIT2b, DESIGN.md 2.48: MC_RR_SPLIT_K 1.17, s10.5's stacked 'split' ratio, replaced by cost_bands_sim.cpp soft_kf, the
+// stall measured per packet on exabox 290775)
 // (FIT2b, DESIGN.md 2.48: MC_CONFLICT_K 1.04 removed: conflicting far-corner linked streams run serially, mc_sets
 // factor 1; the 4 % over the serial sum, MEAS_dm s10.5, has no mechanism)
 // Resident activation owner (res_iter / closed A0): read barrier start -> multicast start 110-122 cycles (barrier on
