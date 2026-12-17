@@ -88,3 +88,31 @@ Fallback named by the spec: blx04 held more than 15 minutes (from about 22:26 PS
 yyz2-c21u08's broker not held with its full mesh: send the jobs there through the broker kit
 (templates/broker-box/send.sh, BROKER_BOX_QUIET=1, device-lint first, -t 600). At 22:11 PST that box was
 held by its health gate, so not usable then.
+
+## State 22:58 PST 12-16 (run 8327, after the reads)
+
+Done: job j1 (blx04 broker job 313, 22:36:59-22:42:29 PST, tree 0f426385c2fe, AICLK 1350, 12 clips, gate ok) and
+job j2 (blx04 broker job 315, 22:44:32-22:51:45 PST, AICLK 1350, 3 batch rows). `c1.done`, `c2.done`, `seq.done`,
+`words.done` all 0. Box hours booked (330 s, 433 s). FIRST note and the 10-at-once note are posted.
+
+Results in hand (Q = /home/smarton/fasth3/data/t2055):
+- 10 at once, seconds a clip to end of device work / to finished video (load1): 8 + 3 14.03 / 14.10 (120.5);
+  fast 3 + 1 6.73 / 6.80 (63.3); 3 + 2 8.66 / 8.73 (67.9). Single clip wall: 13.66, 6.48, 8.34 (fast32r 8.29).
+  Stage split: `$Q/read/secs-j1.txt`; batch rows: `python_env/bin/python tt-project/t2021/read2021.py $Q/out/j2`.
+- Words: every arm 10 of 10 on seeds 42-44, nothing outside the line (`$Q/read/words-j1.jsonl`).
+- Judge files `$Q/read/<arm>/judge-<arm>.txt` (device-backend VBench): all three arms COUNT MISSED.
+  Every arm: detail and hair against the start picture on all seeds, loudness over 1 LU, still-quarter flicker
+  on seed 44. fast31a: background ratio 1.286 on seed 44, last-frame PSNR -0.76 dB on seed 43, luma f8/f24.
+  fast32a and fast32r: VBench background_consistency 0.9711 / 0.9708 under bar 0.9741. Sound floor (from
+  `table-<arm>.md`, bar = 8 + 3's seed SD 1.96 dB, never 3 dB): fast31a +0.06 / +2.00 / +4.77, fast32a
+  +0.32 / +1.55 / +3.05, fast32r +0.58 / +3.01 / +7.06 dB.
+- Near lines waiting on a CPU rescore: motion_smoothness (all arms), background_consistency (fast31a).
+
+Next steps, in order:
+1. CPU rescore: list `$Q/score/list-cpu.txt` (12 clips, `background_consistency,motion_smoothness`, logs
+   `$Q/score/cpu-j1-<arm>-s<seed>.log`), detached as `t2055-cpuvb`; then
+   `judge2055.py <arm> --vb-left '.../cpu-j1-srv-s%s.log' --vb-right '.../cpu-j1-<arm>-s%s.log'` (check its options).
+2. The look on the stills and 2x crops in `/home/smarton/fasth3/private/fast-recipes-table/t2055-<arm>/`
+   (a subagent), per-seed table in that folder.
+3. `ttp note "ROWS ..."` per recipe, TABLE.md, tp-commit, `ttp obligation receipt o1126`, result.json
+   (`cells`, `message` = the table, `no_push`).
