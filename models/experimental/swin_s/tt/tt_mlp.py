@@ -36,8 +36,8 @@ class TtMLP:
             output_tensor = linear(
                 self.device,
                 input_tensor,
-                self.parameters[0].weight,
-                self.parameters[0].bias,
+                self.parameters.fc1.weight,
+                self.parameters.fc1.bias,
                 activation=self.activation_layer,
                 height_sharded=input_tensor.shape[-1] in HEIGHT_SHARDED_FC1_CHANNELS,
                 memory_config=self.memory_config,
@@ -47,8 +47,8 @@ class TtMLP:
         output_tensor = linear(
             self.device,
             output_tensor,
-            self.parameters[3].weight,
-            self.parameters[3].bias,
+            self.parameters.fc2.weight,
+            self.parameters.fc2.bias,
             height_sharded=output_tensor.shape[-1] in HEIGHT_SHARDED_FC2_CHANNELS,
             memory_config=self.memory_config,
         )

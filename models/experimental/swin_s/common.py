@@ -4,11 +4,12 @@
 
 import os
 
-import torch
 from loguru import logger
-from torchvision import models
+from transformers import SwinConfig, SwinForImageClassification
 
 SWIN_S_L1_SMALL_SIZE = 32768
+
+SWIN_S_HF_MODEL = "microsoft/swin-small-patch4-window7-224"
 
 # Blocks in each of Swin-S's four stages.
 SWIN_S_DEPTHS = [2, 2, 18, 2]
@@ -39,58 +40,20 @@ def swin_s_depths():
     return depths
 
 
-def load_torch_model(torch_model, i=0, j=0, module="model", model_location_generator=None):
-    if model_location_generator == None or "TT_GH_CI_INFRA" not in os.environ:
-        model = models.swin_s(weights="IMAGENET1K_V1")
-        state_dict = model.state_dict()
+def load_torch_model(model_location_generator=None, use_pretrained_weight=True, depths=None):
+    """The Hugging Face Swin-S classifier, the reference for the TT model, with ``depths`` blocks per stage.
+
+    With ``use_pretrained_weight`` it carries the ImageNet-1k weights of SWIN_S_HF_MODEL; otherwise the same
+    architecture with Hugging Face's random initialization. ``depths`` defaults to swin_s_depths(); a model with
+    fewer blocks per stage takes the weights of the blocks it has.
+    """
+    if model_location_generator is None or "TT_GH_CI_INFRA" not in os.environ:
+        model_name = SWIN_S_HF_MODEL
     else:
-        weights_path = (
-            model_location_generator("vision-models/swin_s", model_subdir="", download_if_ci_v2=True)
-            / "swin_s-5e29d889.pth"
-        )
-        state_dict = torch.load(weights_path)
-
-    if module == "mlp":
-        mlp_state_dict = {k: v for k, v in state_dict.items() if (k.startswith(f"features.{i}.{j}.mlp."))}
-        new_state_dict = {}
-        keys = [name for name, parameter in torch_model.state_dict().items()]
-        values = [parameter for name, parameter in mlp_state_dict.items()]
-
-        for i in range(len(keys)):
-            new_state_dict[keys[i]] = values[i]
-
-    elif module == "patchmerging":
-        patchmerging_state_dict = {k: v for k, v in state_dict.items() if (k.startswith(f"features.{i}."))}
-        new_state_dict = {}
-        keys = [name for name, parameter in torch_model.state_dict().items()]
-        values = [parameter for name, parameter in patchmerging_state_dict.items()]
-
-        for i in range(len(keys)):
-            new_state_dict[keys[i]] = values[i]
-
-    elif module == "attention":
-        ds_state_dict = {k: v for k, v in state_dict.items() if (k.startswith(f"features.{i}.{j}.attn."))}
-        new_state_dict = {}
-        keys = [name for name, parameter in torch_model.state_dict().items()]
-        values = [parameter for name, parameter in ds_state_dict.items()]
-
-        for i in range(len(keys)):
-            new_state_dict[keys[i]] = values[i]
-
-    elif module == "transformer_block":
-        ds_state_dict = {k: v for k, v in state_dict.items() if (k.startswith(f"features.{i}.{j}."))}
-        new_state_dict = {}
-        keys = [name for name, parameter in torch_model.state_dict().items()]
-        values = [parameter for name, parameter in ds_state_dict.items()]
-
-        for i in range(len(keys)):
-            new_state_dict[keys[i]] = values[i]
-
+        model_name = str(model_location_generator(SWIN_S_HF_MODEL, download_if_ci_v2=True))
+    depths = swin_s_depths() if depths is None else depths
+    if use_pretrained_weight:
+        model = SwinForImageClassification.from_pretrained(model_name, depths=depths)
     else:
-        # A model with fewer blocks per stage takes the weights of the blocks it has.
-        model_keys = torch_model.state_dict().keys()
-        new_state_dict = {k: v for k, v in state_dict.items() if k in model_keys}
-
-    torch_model.load_state_dict(new_state_dict)
-    torch_model.eval()
-    return torch_model
+        model = SwinForImageClassification(SwinConfig.from_pretrained(model_name, depths=depths))
+    return model.eval()

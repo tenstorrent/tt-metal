@@ -124,7 +124,7 @@ def evaluation(
                 final_output = ttnn.to_torch(output, mesh_composer=model.runner_infra.mesh_composer).to(torch.float)
                 predicted_id = final_output.argmax(dim=-1)
             else:
-                predicted_id = output.argmax(dim=-1)
+                predicted_id = output.logits.argmax(dim=-1)
 
         elif model_name == "vit":
             if model_type == "tt_model":
@@ -696,15 +696,11 @@ def run_swin_s_image_classification_eval(
 ):
     from models.demos.utils.common_demo_utils import get_batch
     from models.experimental.swin_s.common import load_torch_model
-    from models.experimental.swin_s.reference.swin_transformer import SwinTransformer
     from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
 
     batch_size = device_batch_size * device.get_num_devices()
     if model_type == "torch_model":
-        torch_model = SwinTransformer(
-            patch_size=[4, 4], embed_dim=96, depths=[2, 2, 18, 2], num_heads=[3, 6, 12, 24], window_size=[7, 7]
-        )
-        torch_model = load_torch_model(torch_model=torch_model, model_location_generator=model_location_generator)
+        torch_model = load_torch_model(model_location_generator=model_location_generator)
     else:
         swin_s_trace_2cq = SwinSPerformantRunner(
             device,
