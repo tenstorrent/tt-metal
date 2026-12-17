@@ -63,6 +63,10 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
 
 // Reads the control block in one L1 transfer. Fields can change during the read. During CONNECT, peer_domain_id
 // identifies the attempted peer. Throws std::runtime_error if inter-domain fabric is disabled.
+// Poll while traffic is active, including while waiting for work to finish. A nonzero invalid_source_fault is
+// the first invalid source channel from the peer. Service stops without crediting that slot. Coordinate cleanup
+// on both hosts to release outstanding sends. The fault remains readable through DRAIN and clears at the next
+// connect attempt's receiver handoff.
 InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 
 // Packets the sender could not split to fit the peer's slots since its last connect attempt.
@@ -96,6 +100,8 @@ void connect_inter_domain(
 // An idle port needs no command. The timeout must be 1 to 2^32 - 1 ms. A failed precondition throws
 // std::runtime_error without modifying the port.
 //
+// An invalid peer source channel ends service in NOTIFY_HOST without a marker exchange. The call throws
+// std::runtime_error naming the port, peer domain and source channel even if the fault races this request.
 // A graceful disconnect from service requires the peer's marker within `timeout`, which the router times. Without it
 // the router enters NOTIFY_HOST, which a late marker does not leave, and the call throws std::runtime_error naming that
 // state, without forcing a disconnect. A router already waiting for a marker restarts its wait with `timeout`; one in

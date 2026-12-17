@@ -1262,6 +1262,7 @@ inline bool inter_domain_connection_id_landed(Mailbox* mailbox, std::uint32_t co
 static_assert(sizeof(InterDomainRouterControl) == 160);
 static_assert(offsetof(InterDomainRouterControl, refused_packets) == 144);
 static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 148);
+static_assert(offsetof(InterDomainRouterControl, invalid_source_fault) == 152);
 static_assert(offsetof(InterDomainRouterControl, connection_id) == 156);
 static_assert(offsetof(InterDomainRouterControl, command) == 0);
 static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);

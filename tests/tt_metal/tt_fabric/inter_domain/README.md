@@ -164,6 +164,12 @@ done
 `BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
 markers while the exit worker holds its connection open with all credits returned.
 
+Poll `get_inter_domain_control(port)` while traffic is active. An invalid peer source channel stops the
+link in `NOTIFY_HOST` without acknowledging or crediting the slot. The first offending ID is in
+`invalid_source_fault` (zero means none). A graceful disconnect reports that ID and the peer domain.
+Run `force_disconnect_inter_domain_peer` on both hosts to release outstanding sends and confirm each drain
+before reconnecting. The ID survives cleanup and clears at the receiver handoff of the next connect attempt.
+
 Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
 Wait for separate evidence of completion before reusing those buffers or completion counters.
 

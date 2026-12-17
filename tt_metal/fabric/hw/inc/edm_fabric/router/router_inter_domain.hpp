@@ -24,7 +24,13 @@ FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
     if constexpr (!is_teardown_master) {
         while (!sync_requested(PHASE)) {
         }
+        router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
         outcome = inter_domain_control()->state == s;
+        if constexpr (PHASE == EriscSyncPhase::DRAINED) {
+            if (outcome) {
+                ckernel::store_blocking(&inter_domain_control()->invalid_source_fault, 0u);
+            }
+        }
     }
     sync_erisc(PHASE);
     return outcome;
@@ -335,6 +341,7 @@ struct MarkerTimeout {
     }
 };
 
+// An invalid source skips both markers and enters NOTIFY_HOST directly.
 // A graceful disconnect sends a marker and waits for the peer's. A pending FORCE_DISCONNECT or termination
 // interrupts both waits. Only the teardown master acknowledges the resulting request.
 // disconnect_timeout_ms bounds the marker's send and the wait for the peer's; each new DISCONNECT restarts it. Past
@@ -343,7 +350,8 @@ struct MarkerTimeout {
 __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
     auto* c = inter_domain_control();
     uint32_t request = inter_domain_request();
-    if (inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
+    bool notify_host = c->invalid_source_fault != 0;
+    if (!notify_host && inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
         MarkerTimeout timeout(c->disconnect_timeout_ms);
         const auto abort_marker_exchange = [c, &request, &timeout] {
             const uint32_t latest_request = inter_domain_request();
@@ -362,17 +370,18 @@ __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
             abort_marker_exchange);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
         // The peer's marker counts only when the router sees it before the timeout has expired.
-        const bool met =
-            sent && wait_until([c, connection_id] { return c->peer_marker == connection_id; }, abort_marker_exchange) &&
-            !timeout.expired();
-        if (!met && !terminating() && !forced(request)) {
-            set_inter_domain_state(InterDomainState::NOTIFY_HOST);
-            uint32_t polls = 0;
-            while (!terminating() && !forced(request)) {
-                c->command_ack = request;
-                request = inter_domain_request();
-                run_routing_now_and_then(polls);
-            }
+        notify_host =
+            !sent ||
+            !wait_until([c, connection_id] { return c->peer_marker == connection_id; }, abort_marker_exchange) ||
+            timeout.expired();
+    }
+    if (notify_host && !terminating() && !forced(request)) {
+        set_inter_domain_state(InterDomainState::NOTIFY_HOST);
+        uint32_t polls = 0;
+        while (!terminating() && !forced(request)) {
+            c->command_ack = request;
+            request = inter_domain_request();
+            run_routing_now_and_then(polls);
         }
     }
     c->command_ack = request;

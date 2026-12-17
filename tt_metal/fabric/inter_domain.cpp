@@ -168,6 +168,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           control_offset(port, ControlBlock::Field::oversized_drops),
           control_offset(port, ControlBlock::Field::peer_flag_reserved),
           control_offset(port, ControlBlock::Field::peer_flag),
+          control_offset(port, ControlBlock::Field::invalid_source_fault),
           control_offset(port, ControlBlock::Field::connection_id),
           // the peer's credit frames copy its receiver's counter block over this sender's
           config.to_sender_channel_remote_ack_counters_base_addr,
@@ -500,6 +501,14 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
             port.node,
             port.eth_chan,
             enchantum::to_string(after.state));
+        TT_FATAL(
+            after.invalid_source_fault == 0,
+            "inter-domain: {} eth channel {}: invalid source channel {} from domain {}, router in NOTIFY_HOST "
+            "until force_disconnect_inter_domain_peer resets it",
+            port.node,
+            port.eth_chan,
+            after.invalid_source_fault,
+            after.peer_domain_id);
         TT_THROW(
             "inter-domain: {} eth channel {}: no disconnect marker from the peer: the router timed out waiting and is "
             "in NOTIFY_HOST until force_disconnect_inter_domain_peer resets it",

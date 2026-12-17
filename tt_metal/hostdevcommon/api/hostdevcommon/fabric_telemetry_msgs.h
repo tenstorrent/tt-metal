@@ -161,6 +161,6 @@ struct InterDomainRouterControl {
     uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;
-    uint32_t padding4;
-    uint32_t connection_id;  // Host-owned. Nonzero ID of the current CONNECT attempt.
+    uint32_t invalid_source_fault;  // Receiver-owned. Zero or the first invalid source channel from the peer.
+    uint32_t connection_id;         // Host-owned. Nonzero ID of the current CONNECT attempt.
 };
