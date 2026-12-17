@@ -10,8 +10,13 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cunpack_common.h"
+#include "hal/cfg.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal/unpack.h"
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
 #include "tensor_shape.h"
@@ -19,6 +24,42 @@
 
 using namespace ckernel;
 using namespace ckernel::unpacker;
+
+namespace hal_lib
+{
+
+// One reduce UNPACR: explicit context 0, last (flush) set, Z increments per channel as given.
+constexpr hal::Operation reduce_unpack(
+    const hal::unpack::Engine engine, const std::uint8_t ch0_z, const std::uint8_t ch1_z, const hal::unpack::SrcHandoff handoff)
+{
+    return hal::unpack::Unpacker {engine}.operation().transfer(hal::unpack::Transfer {
+        .increments = {.channel0 = {.z = ch0_z}, .channel1 = {.z = ch1_z}},
+        .handoff    = handoff,
+    });
+}
+
+// Clear one source bank of the unpacker that owns it, waiting like an UNPACR:
+constexpr hal::Operation reduce_clear_src(const hal::unpack::Engine engine, const hal::unpack::ClearValue value)
+{
+    return hal::unpack::Unpacker {engine}.operation().clear(hal::unpack::Clear {.value = value, .handoff = hal::unpack::SrcHandoff::Keep});
+}
+
+// p_setadc::UNP_A / UNP_B as an address-counter client.
+template <std::uint32_t UNP_SEL>
+constexpr hal::counters::adc::AddrCounter reduce_for_unpacker(const hal::counters::adc::AddrCounter counter)
+{
+    static_assert(UNP_SEL == p_setadc::UNP_A || UNP_SEL == p_setadc::UNP_B, "UNP_SEL must be UNP_A or UNP_B");
+    if constexpr (UNP_SEL == p_setadc::UNP_A)
+    {
+        return counter.for_clients<hal::counters::adc::Client::Unpacker0>();
+    }
+    else
+    {
+        return counter.for_clients<hal::counters::adc::Client::Unpacker1>();
+    }
+}
+
+} // namespace hal_lib
 
 /**
  * @brief Whether the reduce unpacks the scaler into SrcA and the data into SrcB.
@@ -84,8 +125,20 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
     constexpr bool is_max        = pool_type == PoolType::MAX;
     constexpr bool swap_operands = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
 
-    constexpr std::uint32_t data_unpacker  = swap_operands ? p_srcs::SrcB : p_srcs::SrcA;
-    constexpr std::uint32_t data_clear_val = is_max ? p_unpacr_nop::CLR_SRC_NEGINF : p_unpacr_nop::CLR_SRC_0;
+    constexpr hal::unpack::Engine data_unpacker      = swap_operands ? hal::unpack::Engine::Unpacker1 : hal::unpack::Engine::Unpacker0;
+    constexpr hal::unpack::Engine scaler_unpacker    = swap_operands ? hal::unpack::Engine::Unpacker0 : hal::unpack::Engine::Unpacker1;
+    constexpr std::uint32_t scaler_adc               = swap_operands ? p_setadc::UNP_A : p_setadc::UNP_B;
+    constexpr hal::unpack::ClearValue data_clear_val = is_max ? hal::unpack::ClearValue::NegativeInfinity : hal::unpack::ClearValue::Zero;
+
+    // One face into its 16-row slot, bank kept; an operand's last UNPACR hands the bank to math.
+    static constexpr hal::Operation unpack_data_face    = hal_lib::reduce_unpack(data_unpacker, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+    static constexpr hal::Operation unpack_data_last    = hal_lib::reduce_unpack(data_unpacker, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+    static constexpr hal::Operation unpack_scaler_face  = hal_lib::reduce_unpack(scaler_unpacker, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+    static constexpr hal::Operation unpack_scaler_last  = hal_lib::reduce_unpack(scaler_unpacker, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+    static constexpr hal::Operation clear_srca          = hal_lib::reduce_clear_src(hal::unpack::Engine::Unpacker0, hal::unpack::ClearValue::Zero);
+    static constexpr hal::Operation clear_data          = hal_lib::reduce_clear_src(data_unpacker, data_clear_val);
+    static constexpr hal::Operation scaler_to_face0 =
+        hal_lib::reduce_for_unpacker<scaler_adc>(hal::counters::adc::AddrCounter {.channel0 = {.z = 0}}).operation();
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool is_tiny            = tensor_shape.face_r_dim < FACE_R_DIM;
@@ -95,8 +148,8 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
     LLK_ASSERT(
         !two_scaler_faces || tensor_shape_scaler.num_faces_c_dim == tensor_shape.num_faces_c_dim, "The scaler needs a face for every column of data faces");
 
-    const bool clear_data   = is_tiny;
-    const bool clear_scaler = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+    const bool clear_data_bank = is_tiny;
+    const bool clear_scaler    = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
 
     constexpr bool per_face_scaler       = reduce_dim == ReduceDim::REDUCE_COL;
     const std::uint32_t num_scaler_faces = tensor_shape_scaler.total_num_faces();
@@ -109,20 +162,20 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
     const std::uint32_t data_unpacrs   = is_tiny ? num_faces : 1;
     const std::uint32_t scaler_unpacrs = (per_face_scaler && !whole_scaler) ? num_faces : (two_scaler_faces ? 2 : 1);
     const std::uint32_t scaler_wraps   = wrap_scaler ? num_faces / num_scaler_faces - 1 : 0;
-    const std::uint32_t replay_len     = (clear_data ? 1 : 0) + (clear_scaler ? 1 : 0) + data_unpacrs + scaler_unpacrs + scaler_wraps;
 
-    load_replay_buf(
-        0,
-        replay_len,
-        [clear_data, clear_scaler, data_unpacrs, scaler_unpacrs, num_scaler_faces, wrap_scaler]
+    const hal::replay::BufferRange replay_range {
+        0 /*start*/, (clear_data_bank ? 1u : 0u) + (clear_scaler ? 1u : 0u) + data_unpacrs + scaler_unpacrs + scaler_wraps};
+    hal::replay::record(
+        replay_range,
+        [clear_data_bank, clear_scaler, data_unpacrs, scaler_unpacrs, num_scaler_faces, wrap_scaler]
         {
-            if (clear_data)
+            if (clear_data_bank)
             {
-                TTI_UNPACR_NOP(data_unpacker, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, data_clear_val, p_unpacr_nop::CLR_SRC);
+                hal::run(clear_data);
             }
             if (clear_scaler)
             {
-                TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
+                hal::run(clear_srca);
             }
 
             const auto unpack_data = [data_unpacrs]
@@ -130,22 +183,21 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
                 // Short faces go one by one into consecutive 16-row slots; dvalid only once the whole tile is in the bank.
                 for (std::uint32_t face = 0; face + 1 < data_unpacrs; face++)
                 {
-                    TTI_UNPACR(data_unpacker, 0b00010001 /*ch0_z+=1, ch1_z+=1*/, 0, 0, 0, 1, 0 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                    hal::run(unpack_data_face);
                 }
-                TTI_UNPACR(data_unpacker, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                hal::run(unpack_data_last);
             };
             const auto unpack_scaler = [scaler_unpacrs, num_scaler_faces, wrap_scaler]
             {
-                constexpr std::uint32_t scaler_unpacker = swap_operands ? p_srcs::SrcA : p_srcs::SrcB;
                 for (std::uint32_t face = 0; face + 1 < scaler_unpacrs; face++)
                 {
-                    TTI_UNPACR(scaler_unpacker, 0b00010001 /*ch0_z+=1, ch1_z+=1*/, 0, 0, 0, 1, 0 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                    hal::run(unpack_scaler_face);
                     if (wrap_scaler && (face + 1) % num_scaler_faces == 0)
                     {
-                        TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0001 /*ch0_z=0*/);
+                        hal::run(scaler_to_face0);
                     }
                 }
-                TTI_UNPACR(scaler_unpacker, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                hal::run(unpack_scaler_last);
             };
 
             if constexpr (swap_operands)
@@ -160,8 +212,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
             }
         });
 
-    ckernel_template tmp(1, 1, TT_OP_REPLAY(0, replay_len, 0, 0));
-    tmp.program();
+    hal::mop::program(hal::mop::loop(1 /*count*/, hal::mop::loop(1 /*count*/, hal::replay::get_operation(replay_range))));
 }
 
 /**
@@ -197,27 +248,32 @@ inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape,
     constexpr std::uint32_t data_adc   = swap_operands ? p_setadc::UNP_B : p_setadc::UNP_A;
     constexpr std::uint32_t scaler_adc = swap_operands ? p_setadc::UNP_A : p_setadc::UNP_B;
 
-    cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>((reduce_dim == ReduceDim::REDUCE_ROW));
+    namespace cfg = hal::cfg;
+
+    // Haloize (transpose) for row reductions; the value is a template constant, so the RMWCIB is an immediate.
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, (reduce_dim == ReduceDim::REDUCE_ROW) ? 1 : 0>();
 
     // Full-height data is read whole in one UNPACR; short faces are read one face at a time.
     const bool is_tiny            = tensor_shape.face_r_dim < FACE_R_DIM;
     const std::uint32_t data_rows = is_tiny ? tensor_shape.face_r_dim : tensor_shape.total_num_faces() * FACE_R_DIM;
-    TT_SETADCXX(data_adc, data_rows * FACE_C_DIM - 1, 0x0);
+    hal::counters::adc::set(
+        hal_lib::reduce_for_unpacker<data_adc>(hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = data_rows * FACE_C_DIM - 1}}));
 
     const bool whole_scaler = tensor_shape_scaler.total_num_faces() == tensor_shape.total_num_faces() && tensor_shape_scaler.face_r_dim == FACE_R_DIM;
 
     // The scaler reads one row per face, unless the swapped path reads it whole.
     if (swap_operands && _llk_unpack_AB_reduce_scaler_whole_tile_(tensor_shape, tensor_shape_scaler))
     {
-        TT_SETADCXX(scaler_adc, MAX_NUM_FACES * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+        hal_lib::set_unpacker_x_end<scaler_adc, MAX_NUM_FACES * FACE_R_DIM>();
     }
     else if (reduce_dim == ReduceDim::REDUCE_COL && whole_scaler)
     {
-        TT_SETADCXX(scaler_adc, tensor_shape.total_num_faces() * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+        hal::counters::adc::set(hal_lib::reduce_for_unpacker<scaler_adc>(
+            hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = tensor_shape.total_num_faces() * FACE_R_DIM * FACE_C_DIM - 1}}));
     }
     else
     {
-        config_unpacker_x_end<scaler_adc>(swap_operands && !_llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler) ? FACE_R_DIM : 1);
+        hal_lib::config_unpacker_x_end<scaler_adc>(swap_operands && !_llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler) ? FACE_R_DIM : 1);
     }
 
     _llk_unpack_AB_reduce_mop_config_<pool_type, reduce_dim>(tensor_shape, tensor_shape_scaler);
@@ -261,15 +317,17 @@ inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape)
 template <PoolType pool_type, ReduceDim reduce_dim>
 inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uint32_t address_b)
 {
+    namespace adc = hal::counters::adc;
+
     // Reset address counters for both unpackers
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
+    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
 
     // Program srcA and srcB base addresses
     // Get pointer to configuration registers for current state ID
-    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
 
+    const hal::cfg::StateBank bank = hal::cfg::state_bank();
     // Wait for free context
-    wait_for_next_context(2);
+    hal_lib::wait_for_next_context(2);
 
     constexpr bool swap_operands = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
 
@@ -277,20 +335,20 @@ inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uin
     // MAX REDUCE_ROW keeps original layout (data→SrcA transposed, scaler→SrcB) — GMPOOL only reads SrcA.
     const std::uint32_t addr_unp_a = swap_operands ? address_b : address_a;
     const std::uint32_t addr_unp_b = swap_operands ? address_a : address_b;
-    _llk_unpack_configure_addresses_(addr_unp_a, addr_unp_b, cfg);
+    _llk_unpack_configure_addresses_(addr_unp_a, addr_unp_b, bank);
 
-    // Trisc::SEMPOST for context acquire
-    semaphore_post(semaphore::UNPACK_SYNC);
+    // Trisc::SEMPOST for context acquire (MMIO)
+    hal::sync::semaphore::post<hal::sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
     // Stall unpacker until pending CFG writes from Trisc have completed
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
 
     // Execute the configured MOP
-    ckernel::ckernel_template::run();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
     // T6::SEMGET for context release
-    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    hal::sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
     // Switch unpacker config context
-    switch_config_context(unp_cfg_context);
+    hal_lib::switch_config_context(unp_cfg_context);
 }
