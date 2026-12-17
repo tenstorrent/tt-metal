@@ -55,10 +55,11 @@ public:
             } while (!update_local_global_page_coord());
         }
 
-        // Calculate NOC address for the final position
+        // Calculate NOC address for the final position. The end position has no page, and its address can lie past
+        // the bank's last byte, where encoding it traps.
         if constexpr (kLazy) {
             current_noc_addr = detail::kLazyNocAddr;
-        } else {
+        } else if (current_page_id_in_shard < end_page_id_in_shard) {
             const auto bank_shard = accessor.shard_to_bank(shard_id);
             PageMapping current_page_mapping{
                 .bank_id = bank_shard.bank_id,
