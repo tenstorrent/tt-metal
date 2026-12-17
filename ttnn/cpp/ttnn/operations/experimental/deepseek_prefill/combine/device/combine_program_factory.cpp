@@ -22,6 +22,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include <ttnn/global_semaphore.hpp>
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include "kernels/dataflow/combine_send_descriptor.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::combine {
 
@@ -492,30 +493,31 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         }
     }
 
-    // c_3: merged route_info + output_data (reader -> writer).
-    //   Per-page layout: [0..l1_alignment) = route_info (4 x uint32_t)
-    //                    [l1_alignment..page_size) = output data
-    //   One reserve/push per row replaces the previous c_3 + c_4 pair.
-    {
-        constexpr uint32_t rw_buffering = 2;
+    uint32_t max_untilizers_per_sender = 0;
+    for (const auto& group : sender_untilizer_groups) {
+        max_untilizers_per_sender = std::max(max_untilizers_per_sender, static_cast<uint32_t>(group.size()));
+    }
 
-        uint32_t route_info_page_size = l1_alignment;
-        uint32_t output_payload_page_size = detail::get_aligned_page_size(output_tensor);
-        uint32_t merged_page_size = route_info_page_size + output_payload_page_size;
+    // c_3: one send descriptor per receive_buf slot.
+    {
+        uint32_t descriptor_page_size =
+            tt::round_up(static_cast<uint32_t>(sizeof(CombineSendDescriptor)), l1_alignment);
         desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = rw_buffering * merged_page_size,
+            .total_size = max_untilizers_per_sender * SLOTS_PER_UNTILIZER * descriptor_page_size,
             .core_ranges = sender_core_grid,
             .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_3),
                 .data_format = tt::DataFormat::UInt8,
-                .page_size = merged_page_size,
+                .page_size = descriptor_page_size,
             }}},
         });
     }
 
     // c_5: packet header CB for fabric sends (writer-only)
     if (num_links > 0) {
-        constexpr uint32_t num_packet_headers = 2;
+        // One header per row packet, plus the 1D handshake's.
+        uint32_t num_packet_headers =
+            static_cast<uint32_t>(tt::div_up(detail::get_aligned_page_size(output_tensor), fabric_max_packet_size) + 1);
         auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
         uint32_t packet_header_cb_size = num_packet_headers * packet_header_size_bytes;
 
@@ -548,7 +550,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         static_cast<uint32_t>(tt::CBIndex::c_0),  // cb_dispatched_buffer_id
         static_cast<uint32_t>(tt::CBIndex::c_1),  // cb_dispatched_metadata_id
         static_cast<uint32_t>(tt::CBIndex::c_2),  // cb_experts_tok_counter_id
-        static_cast<uint32_t>(tt::CBIndex::c_3),  // cb_route_info_id (merged route_info + output_data)
+        static_cast<uint32_t>(tt::CBIndex::c_3),  // cb_route_info_id (send descriptors)
         static_cast<uint32_t>(tt::CBIndex::c_5),  // cb_packet_header_id
 
         // Page counts (4)
@@ -1135,16 +1137,12 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     // the writer_untilize loop and the reader_untilize/compute loop below agree on the same value.
     std::vector<uint32_t> untilizer_global_pos(num_untilizer_cores, 0);
     {
-        uint32_t max_k = 0;
-        for (uint32_t s = 0; s < num_cores; s++) {
-            max_k = std::max(max_k, static_cast<uint32_t>(sender_untilizer_groups[s].size()));
-        }
         std::vector<std::vector<uint32_t>> pos_by_sender_rank(num_cores);
         for (uint32_t s = 0; s < num_cores; s++) {
             pos_by_sender_rank[s].resize(sender_untilizer_groups[s].size());
         }
         uint32_t pos = 0;
-        for (uint32_t r = 0; r < max_k; r++) {
+        for (uint32_t r = 0; r < max_untilizers_per_sender; r++) {
             for (uint32_t s = 0; s < num_cores; s++) {
                 if (r < sender_untilizer_groups[s].size()) {
                     pos_by_sender_rank[s][r] = pos++;
@@ -1212,8 +1210,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 writer_untilize_runtime_args.push_back(data_ready_semaphore_ids[s][local_core_id]);
                 writer_untilize_runtime_args.push_back(credits_semaphore_ids[s][local_core_id]);
                 writer_untilize_runtime_args.push_back(local_core_id);
-                writer_untilize_runtime_args.push_back(expert_start);  // expert_start_idx
-                writer_untilize_runtime_args.push_back(expert_end);    // expert_end_idx
+                writer_untilize_runtime_args.push_back(expert_start);                         // expert_start_idx
+                writer_untilize_runtime_args.push_back(expert_end);                           // expert_end_idx
                 writer_untilize_runtime_args.push_back(untilizer_global_pos[untilizer_idx]);  // global batch start
                 writer_untilize_runtime_args.push_back(num_untilizer_cores);                  // global batch stride (G)
             }
@@ -1430,8 +1428,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             untilizer_rt_args.push_back(dispatched_metadata.mesh_tensor());
             untilizer_rt_args.push_back(untilizer_global_pos[j]);  // global batch start
             untilizer_rt_args.push_back(num_untilizer_cores);      // global batch stride (G)
-            desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(
-                untilizer_row_cores[j], untilizer_rt_args);
+            desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(untilizer_row_cores[j], untilizer_rt_args);
 
             // Compute kernel walks the same expert/batch iteration as reader_untilize and
             // writer_untilize (no per-batch signal CB).  Per-sender k_s + local_core_id drive
