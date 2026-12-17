@@ -67,8 +67,9 @@ ones this package applies (the ops' arguments):
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
-  2D_CBLK=1           C++: FASTBLK's per-block cost and the remainder switch at FIT2c's stamped 95 / 97 / 79 / 80 and 0
-                      instead of MEAS_cp s10's / the [NM] 60 (the default; DESIGN.md 2.48 FIT2 pieces 7 / 11; A / B only)
+  2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;
+                      old = MEAS_cp s10's 60 / 130 / 75 and the [NM] 60; default = the stamped 95 at 1 tile, the rest old
+                      (DESIGN.md 2.48 FIT2 pieces 7 / 11 / 13; A / B only)
   PIN1=1              C++: the µs latencies and launch floors measured at 1.35 GHz priced at the call's clock (their
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)

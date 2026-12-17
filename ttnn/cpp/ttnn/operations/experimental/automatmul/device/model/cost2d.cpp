@@ -132,7 +132,8 @@ constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A
 // Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
 // nb > 2. FIT2 (DESIGN §2.48 piece 7, FIT2c's probe, exabox 289682 QB2 p03t06 d0, the op's own compute zones: the block
 // boundary gap less the in-block gap, HiFi2 ibw 8): 95 / 97 / 79 / 80 at 1 / 2 / 3 / 4 tiles (K, stamped; was MEAS_cp
-// s10's 60 / 130 / 75 with 3 tiles their mean [A], still the default: debug hook 2D_CBLK=1 prices these, A / B).
+// s10's 60 / 130 / 75 with 3 tiles their mean [A]). Default: 95 at 1 tile (piece 13), s10's 130 / 102.5 / 75 at 2-4;
+// debug hook 2D_CBLK=1 prices all four stamps, 2D_CBLK=old s10's 60 too (A / B).
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 95.0, C_BLK_FB_2 = 97.0, C_BLK_FB_3 = 79.0;
 constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD = 75.0, C_REM_SWITCH_OLD = 60.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
@@ -256,16 +257,23 @@ double pack_sub_cycles(int64_t tiles, bool dst16);
 // constants; default "0", the earlier ones (MEAS_cp s10, the [NM] 60): the stamped ones moved QB2 picks 1-3 % slower on
 // device (exabox 290810, DESIGN §2.48 FIT2 piece 11, §4 FIT2-2), so they stay an A / B arm until the 2D block model
 // that reads them is right
+// FIT2 piece 13: the 1-tile FASTBLK block at its stamped 95 by default (2D_CBLK unset / "0"): alone it moves two picks,
+// both measured faster (Galaxy tra_m128_k4096 prep 1 x 1 -> 1 x 3 pad, exabox 290811: 25.881 -> 25.766 us; QB2
+// trb_m1024 in place 1 x 1 pcn 5 -> 1 x 3 pcn 6, 290810 d0: 155.23 -> 154.57); "old" prices it at MEAS_cp s10's 60 too
 bool cblk_measured() { return debug::get_or("2D_CBLK", "0") == "1"; }
+double cblk_fb1() { return debug::get_or("2D_CBLK", "0") == "old" ? C::C_BLK_FB_1_OLD : C::C_BLK_FB_1; }
 double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
 // the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
-double cblk_fb_min() { return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4}) : C::C_BLK_FB_1_OLD; }
+double cblk_fb_min() {
+    return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4})
+                           : std::min({cblk_fb1(), C::C_BLK_FB_2_OLD, C::C_BLK_FB_4_OLD});
+}
 
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
         if (!cblk_measured()) {
-            return t == 1 ? C::C_BLK_FB_1_OLD : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
+            return t == 1 ? cblk_fb1() : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
         }
         return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? C::C_BLK_FB_3 : C::C_BLK_FB_4));
     }
