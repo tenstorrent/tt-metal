@@ -711,6 +711,16 @@ def test_sdpa_mask_partial_k_tile(device, sq, sk, mask_kind, scale):
     assert torch.equal(tt_mask.cpu().to_torch_with_padded_shape(), mask_before)
 
 
+# The kernel scales the mask after adding it, so a negative scale would flip the -inf padding to +inf.
+@pytest.mark.parametrize("scale", [-0.125, 0.0])
+def test_sdpa_mask_rejects_nonpositive_scale(device, scale, expect_error):
+    tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    q, k, v = (tt(torch.randn(1, 2, 33, 64)) for _ in range(3))
+    mask = tt(torch.zeros(1, 1, 33, 33))
+    with expect_error(RuntimeError, "SDPA with attn_mask requires a positive scale"):
+        ttnn.transformer.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False, scale=scale)
+
+
 @pytest.mark.parametrize("dtype", [ttnn.bfloat8_b], ids=["bfp8"])
 @pytest.mark.parametrize("q_chunk_size", [128], ids=["q128"])
 @pytest.mark.parametrize("k_chunk_size", [128], ids=["k128"])

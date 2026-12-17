@@ -77,6 +77,9 @@ ttnn::Tensor scaled_dot_product_attention(
     if (attn_mask.has_value()) {
         const float effective_scale =
             scale.value_or(1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1])));
+        // The kernel scales the mask after adding it, so with a negative scale the -inf padding written
+        // below would become +inf.
+        TT_FATAL(effective_scale > 0.0f, "SDPA with attn_mask requires a positive scale, got {}", effective_scale);
         // The kernel reads the last partial K tile of the mask as is, so its padding columns must
         // be -inf or the padded keys get a share of the softmax. Block-float masks can't hold -inf
         // next to finite values in a row, so only bfloat16 masks are filled.
