@@ -33,6 +33,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
 #include "ckernel.h"
 #include "api/semaphore.h"
 #include "experimental/kernel_args.h"
@@ -197,13 +200,15 @@ void kernel_main() {
                 const uint32_t dst = dst_row + i * R * PAIR_BYTES;
                 for (uint32_t k = 0; k < 4; ++k) {
                     const uint32_t off = (k >> 1) * F32_TILE_BYTES + (k & 1) * F32_FACE_BYTES;
-                    noc_async_write(
-                        own ? src + off : src,
-                        get_noc_addr(root_x, root_y, dst + off),
-                        GATHER_ROWS_PER_CORE * F32_FACE_ROW_BYTES);
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(own ? src + off : src),
+                        UnicastEndpoint{},
+                        GATHER_ROWS_PER_CORE * F32_FACE_ROW_BYTES,
+                        {},
+                        {.noc_x = root_x, .noc_y = root_y, .addr = dst + off});
                 }
             }
-            noc_async_write_barrier();  // the rows must land before the root sees the increment
+            noc.async_write_barrier();  // the rows must land before the root sees the increment
             gather_sem.up(noc, root_x, root_y, 1);
         }
         local_partials_dfb.pop_front(2 * n_seg);
@@ -260,8 +265,13 @@ void kernel_main() {
                     const uint32_t pos = staged_rows[row + 1] * STICK;
                     const uint32_t len = staged_rows[row + 2] * STICK;
                     rm_stage_out_dfb.wait_front(W);
-                    noc_async_write(rm_stage_out_dfb.get_read_ptr() + pos, get_noc_addr(out_addr + dst), len);
-                    noc_async_write_barrier();
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(rm_stage_out_dfb.get_read_ptr() + pos),
+                        CoreLocalMem<uint32_t>(out_addr + dst),
+                        len,
+                        {},
+                        {});
+                    noc.async_write_barrier();
                     rm_stage_out_dfb.pop_front(W);
                 }
             }
@@ -302,15 +312,20 @@ void kernel_main() {
                 const uint32_t tile0 = (n * HT + row0 + r) * WT_TOTAL + wt0;
                 uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
                 for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                    noc_async_write_page(tile0 + wt, out_acc, src);
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(src),
+                        out_acc,
+                        out_acc.get_aligned_page_size(),
+                        {},
+                        {.page_id = tile0 + wt});
                     src += OUT_PAGE_BYTES;
                 }
             }
-            noc_async_writes_flushed();
+            noc.async_writes_flushed();
             output_tiles_dfb.pop_front(T);
         }
     }
     MaybeDeviceZoneScope("w_final_barrier");
-    noc_async_write_barrier();
-    noc_async_atomic_barrier();
+    noc.async_write_barrier();
+    noc.async_atomic_barrier();
 }

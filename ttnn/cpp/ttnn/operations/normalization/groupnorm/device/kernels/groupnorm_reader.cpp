@@ -54,6 +54,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
 #include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
@@ -338,6 +341,7 @@ void kernel_main() {
     [[maybe_unused]] const auto beta_acc =
         gn_args::tensor_accessor_of(tensor::get_token_if_present<"beta">(), AFF_PAGE_BYTES);
 #endif
+    Noc noc;
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
     const uint32_t K = resident_chunks < num_chunks ? resident_chunks : num_chunks;
@@ -380,11 +384,12 @@ void kernel_main() {
             const uint32_t tile0 = (row0g + r) * WT_TOTAL + wt0;
             uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
             for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                noc_async_write_page(tile0 + wt, out_acc, src);
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(src), out_acc, out_acc.get_aligned_page_size(), {}, {.page_id = tile0 + wt});
                 src += OUT_PAGE_BYTES;
             }
         }
-        noc_async_writes_flushed();
+        noc.async_writes_flushed();
         output_b_dfb.pop_front(T);
     };
 
@@ -401,14 +406,22 @@ void kernel_main() {
         // positions are block-invariant and the ring returns to its base). NoC writes, one state per size (each
         // issue programs only the two addresses): the write barrier does not wait on the gamma / beta read.
         const uint32_t map_base = group_map_dfb.get_write_ptr();
-        noc_async_write_one_packet_set_state(get_noc_addr(map_base), MEM_ZEROS_SIZE);
+        noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            CoreLocalMem<uint32_t>(map_base), MEM_ZEROS_SIZE, {});
         for (uint32_t off = 0; off < BF16_TILE_BYTES; off += MEM_ZEROS_SIZE) {
-            noc_async_write_one_packet_with_state(MEM_ZEROS_BASE, map_base + off);
+            noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                CoreLocalMem<uint32_t>(MEM_ZEROS_BASE), CoreLocalMem<uint32_t>(map_base + off), MEM_ZEROS_SIZE, {}, {});
         }
-        noc_async_write_barrier();
-        noc_async_write_one_packet_set_state(get_noc_addr(map_base), BF16_TILE_BYTES);
+        noc.async_write_barrier();
+        noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            CoreLocalMem<uint32_t>(map_base), BF16_TILE_BYTES, {});
         for (uint32_t t = 1; t < W; ++t) {
-            noc_async_write_one_packet_with_state(map_base, map_base + t * BF16_TILE_BYTES);
+            noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                CoreLocalMem<uint32_t>(map_base),
+                CoreLocalMem<uint32_t>(map_base + t * BF16_TILE_BYTES),
+                BF16_TILE_BYTES,
+                {},
+                {});
         }
         if constexpr (HAS_GAMMA) {
             // The affine maps in 2 KB steps of the zero tile (a Float32 map tile is two of them).
@@ -417,10 +430,11 @@ void kernel_main() {
             gamma_rows_dfb.reserve_back(AMAP_TILES);
             const uint32_t am_base = gamma_rows_dfb.get_write_ptr();
             for (uint32_t off = 0; off < AMAP_TILES * AMAP_TILE_BYTES; off += BF16_TILE_BYTES) {
-                noc_async_write_one_packet_with_state(map_base, am_base + off);
+                noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                    CoreLocalMem<uint32_t>(map_base), CoreLocalMem<uint32_t>(am_base + off), BF16_TILE_BYTES, {}, {});
             }
         }
-        noc_async_write_barrier();
+        noc.async_write_barrier();
         volatile tt_l1_ptr uint16_t* map = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(map_base);
         // Row r = v & 31 of tile v >> 5 has its one at column `lane`: per run, one strided store loop (16 elements
         // per face row).
@@ -512,11 +526,17 @@ void kernel_main() {
                 // copies the tile to DEST as is. Rows 1..31 must be zero (once: only row 0 is rewritten per block)
                 // and nothing is replicated. NoC writes from
                 // MEM_ZEROS, as in build_map (no gamma / beta read is in flight yet).
-                noc_async_write_one_packet_set_state(get_noc_addr(gs), MEM_ZEROS_SIZE);
+                noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                    CoreLocalMem<uint32_t>(gs), MEM_ZEROS_SIZE, {});
                 for (uint32_t off = 0; off < F32_TILE_BYTES; off += MEM_ZEROS_SIZE) {
-                    noc_async_write_one_packet_with_state(MEM_ZEROS_BASE, gs + off);
+                    noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        CoreLocalMem<uint32_t>(MEM_ZEROS_BASE),
+                        CoreLocalMem<uint32_t>(gs + off),
+                        MEM_ZEROS_SIZE,
+                        {},
+                        {});
                 }
-                noc_async_write_barrier();
+                noc.async_write_barrier();
             }
             volatile tt_l1_ptr uint32_t* gv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gs);
             for (uint32_t g = 0; g < 32; ++g) {
@@ -541,11 +561,20 @@ void kernel_main() {
                         const uint32_t dst = staging + t * AFF_TILE_STAGE + f * ROW0_READ_BYTES;
                         const uint32_t off = f < 2 ? AFF_HDR_BYTES + f * AFF_FACE_BYTES : 0;
                         if constexpr (!GAMMA_ONE) {
-                            noc_async_read(gamma_acc.get_noc_addr(t0 + t, off), dst, ROW0_READ_BYTES);
+                            noc.async_read(
+                                gamma_acc,
+                                CoreLocalMem<uint32_t>(dst),
+                                ROW0_READ_BYTES,
+                                {.page_id = t0 + t, .offset_bytes = off},
+                                {});
                         }
                         if constexpr (HAS_BETA) {
-                            noc_async_read(
-                                beta_acc.get_noc_addr(t0 + t, off), dst + AFFINE_STAGE_BYTES, ROW0_READ_BYTES);
+                            noc.async_read(
+                                beta_acc,
+                                CoreLocalMem<uint32_t>(dst + AFFINE_STAGE_BYTES),
+                                ROW0_READ_BYTES,
+                                {.page_id = t0 + t, .offset_bytes = off},
+                                {});
                         }
                     }
                 }
@@ -553,10 +582,16 @@ void kernel_main() {
                 const uint32_t lo = (xs * AFF_ELEM) & ~(ALIGN - 1);
                 const uint32_t len = ((xs + vc) * AFF_ELEM - lo + ALIGN - 1) & ~(ALIGN - 1);
                 if constexpr (!GAMMA_ONE) {
-                    noc_async_read(gamma_acc.get_noc_addr(0, lo), staging, len);
+                    noc.async_read(
+                        gamma_acc, CoreLocalMem<uint32_t>(staging), len, {.page_id = 0, .offset_bytes = lo}, {});
                 }
                 if constexpr (HAS_BETA) {
-                    noc_async_read(beta_acc.get_noc_addr(0, lo), staging + AFFINE_STAGE_BYTES, len);
+                    noc.async_read(
+                        beta_acc,
+                        CoreLocalMem<uint32_t>(staging + AFFINE_STAGE_BYTES),
+                        len,
+                        {.page_id = 0, .offset_bytes = lo},
+                        {});
                 }
             }
         }
@@ -584,7 +619,7 @@ void kernel_main() {
             constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
             DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
             gamma_rows_dfb.reserve_back(AMAP_TILES);
-            noc_async_read_barrier();
+            noc.async_read_barrier();
             if constexpr (AFF_BFP8) {
                 // bfloat8_b gamma / beta: each staged face's 16 row-0 mantissas -> 16 bf16 values over the same 64 B
                 // run (loaded before the stores), with the face row's shared exponent (+128); the map build below
@@ -706,7 +741,12 @@ void kernel_main() {
                     const uint32_t b1 = (kv[l - 1] * IN_ELEM + IN_ELEM + 15) & ~15u;
                     const uint32_t src_x = pilot_cores[gn_args::PILOT_CORE_WORDS * col];
                     const uint32_t src_y = pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1];
-                    noc_async_read(get_noc_addr(src_x, src_y, in_addr + b0), staging + pos, b1 - b0);
+                    noc.async_read(
+                        UnicastEndpoint{},
+                        CoreLocalMem<uint32_t>(staging + pos),
+                        b1 - b0,
+                        {.noc_x = src_x, .noc_y = src_y, .addr = in_addr + b0},
+                        {});
                     for (uint32_t j = lc; j < l; ++j) {
                         kv[j] = (pos + kv[j] * IN_ELEM - b0) >> 1;
                     }
@@ -714,6 +754,7 @@ void kernel_main() {
                 }
             } else {
                 uint32_t col = c / P, col_end = (col + 1) * P, state_col = ~0u;
+                uint32_t state_x = 0, state_y = 0;
                 for (; l < lb; ++l, c += CG) {
                     while (c >= col_end) {
                         ++col;
@@ -724,15 +765,18 @@ void kernel_main() {
                         (cl >> 5) * IN_TILE_BYTES + ((cl >> 4) & 1) * IN_FACE_BYTES + (cl & 15) * IN_ELEM;
                     kv[l] = l * (PILOT_SLOT_BYTES / 2) + ((off & 15) >> 1);
                     if (col != state_col) {
-                        noc_async_read_one_packet_set_state(
-                            get_noc_addr(
-                                pilot_cores[gn_args::PILOT_CORE_WORDS * col],
-                                pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1],
-                                in_addr),
-                            PILOT_SLOT_BYTES);
+                        state_x = pilot_cores[gn_args::PILOT_CORE_WORDS * col];
+                        state_y = pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1];
+                        noc.set_async_read_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                            UnicastEndpoint{}, PILOT_SLOT_BYTES, {.noc_x = state_x, .noc_y = state_y, .addr = in_addr});
                         state_col = col;
                     }
-                    noc_async_read_one_packet_with_state(in_addr + (off & ~15u), staging + l * PILOT_SLOT_BYTES);
+                    noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        UnicastEndpoint{},
+                        CoreLocalMem<uint32_t>(staging + l * PILOT_SLOT_BYTES),
+                        PILOT_SLOT_BYTES,
+                        {.noc_x = state_x, .noc_y = state_y, .addr = in_addr + (off & ~15u)},
+                        {});
                 }
             }
         }
@@ -756,20 +800,23 @@ void kernel_main() {
             // 2 * g_unit reads ahead of the pass-1 walk).
             for (uint32_t j = 0; j < 2; ++j) {
                 uint32_t state_col = ~0u;
+                uint32_t state_x = 0, state_y = 0;
                 for (uint32_t l = la; l < lb; ++l) {
                     uint32_t col;
                     const uint32_t off = extra_sample(l, j, col);
                     if (col != state_col) {
-                        noc_async_read_one_packet_set_state(
-                            get_noc_addr(
-                                pilot_cores[gn_args::PILOT_CORE_WORDS * col],
-                                pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1],
-                                in_addr),
-                            PILOT_SLOT_BYTES);
+                        state_x = pilot_cores[gn_args::PILOT_CORE_WORDS * col];
+                        state_y = pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1];
+                        noc.set_async_read_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                            UnicastEndpoint{}, PILOT_SLOT_BYTES, {.noc_x = state_x, .noc_y = state_y, .addr = in_addr});
                         state_col = col;
                     }
-                    noc_async_read_one_packet_with_state(
-                        in_addr + (off & ~15u), kscratch + (2 * l + j) * PILOT_SLOT_BYTES);
+                    noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        UnicastEndpoint{},
+                        CoreLocalMem<uint32_t>(kscratch + (2 * l + j) * PILOT_SLOT_BYTES),
+                        PILOT_SLOT_BYTES,
+                        {.noc_x = state_x, .noc_y = state_y, .addr = in_addr + (off & ~15u)},
+                        {});
                 }
             }
         }
@@ -789,7 +836,7 @@ void kernel_main() {
             rm_dfb.push_back(pages);
         }
 
-        noc_async_read_barrier();
+        noc.async_read_barrier();
         auto staged = [](volatile tt_l1_ptr uint16_t* h, uint32_t i) {
             return F32_IN ? (static_cast<uint32_t>(h[i + 1]) << 16) | h[i] : static_cast<uint32_t>(h[i]);
         };
@@ -853,11 +900,16 @@ void kernel_main() {
             st_dfb.reserve_back(n_staged * W);
             const uint32_t stage_base = st_dfb.get_write_ptr();
             const uint32_t tmpl = stage_base + n_staged * TR_BYTES;
-            noc_async_write(staging, get_noc_addr(tmpl), STICK);
-            noc_async_write_barrier();
+            noc.async_write(CoreLocalMem<uint32_t>(staging), CoreLocalMem<uint32_t>(tmpl), STICK, {}, {});
+            noc.async_write_barrier();
             for (uint32_t m = STICK; m < TR_BYTES; m *= 2) {
-                noc_async_write(tmpl, get_noc_addr(tmpl + m), m < TR_BYTES - m ? m : TR_BYTES - m);
-                noc_async_write_barrier();
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(tmpl),
+                    CoreLocalMem<uint32_t>(tmpl + m),
+                    m < TR_BYTES - m ? m : TR_BYTES - m,
+                    {},
+                    {});
+                noc.async_write_barrier();
             }
             for (uint32_t i = 0; i < n_staged; ++i) {
                 const uint32_t row = gn_args::STAGED_ROW_WORDS * i;
@@ -866,17 +918,22 @@ void kernel_main() {
                 const uint32_t len = staged_rows[row + 2] * STICK;
                 const uint32_t dst = stage_base + i * TR_BYTES;
                 if (pos > 0) {
-                    noc_async_write(tmpl, get_noc_addr(dst), pos);
+                    noc.async_write(CoreLocalMem<uint32_t>(tmpl), CoreLocalMem<uint32_t>(dst), pos, {}, {});
                 }
                 // The shard's sticks: a read of this core's own L1 by NoC address, so the transfer's local side is
                 // the stage row (the shard tail past its whole tile rows lies beyond the shard-backed CB).
-                noc_async_read(get_noc_addr(in_addr + src), dst + pos, len);
+                noc.async_read(CoreLocalMem<uint32_t>(in_addr + src), CoreLocalMem<uint32_t>(dst + pos), len, {}, {});
                 if (pos + len < TR_BYTES) {
-                    noc_async_write(tmpl + pos + len, get_noc_addr(dst + pos + len), TR_BYTES - pos - len);
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(tmpl + pos + len),
+                        CoreLocalMem<uint32_t>(dst + pos + len),
+                        TR_BYTES - pos - len,
+                        {},
+                        {});
                 }
             }
-            noc_async_write_barrier();
-            noc_async_read_barrier();
+            noc.async_write_barrier();
+            noc.async_read_barrier();
             st_dfb.push_back(n_staged * W);
         }
 
@@ -1001,17 +1058,33 @@ void kernel_main() {
         }
         if constexpr (IS_RM) {
             for (uint32_t s = HR; s < 32; ++s) {
-                noc_async_write(staging, get_noc_addr(base + (lr * 32 + s) * SLICE_BYTES), SLICE_BYTES);
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(staging),
+                    CoreLocalMem<uint32_t>(base + (lr * 32 + s) * SLICE_BYTES),
+                    SLICE_BYTES,
+                    {},
+                    {});
             }
         } else {
             [[maybe_unused]] volatile tt_l1_ptr uint8_t* last_ex = nullptr;
-            noc_async_write_one_packet_set_state(get_noc_addr(base), FACE_ROW_BYTES);
+            noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                CoreLocalMem<uint32_t>(base), FACE_ROW_BYTES, {});
             for (uint32_t wt = 0; wt < w_blk; ++wt) {
                 const uint32_t tile = base + (lr * W + wt) * IN_TILE_BYTES;
                 for (uint32_t r = HR; r < 32; ++r) {
                     const uint32_t row = tile + IN_HDR_BYTES + (r >> 4) * 2 * IN_FACE_BYTES + (r & 15) * FACE_ROW_BYTES;
-                    noc_async_write_one_packet_with_state(staging + wt * 32 * IN_ELEM, row);
-                    noc_async_write_one_packet_with_state(staging + (wt * 32 + 16) * IN_ELEM, row + IN_FACE_BYTES);
+                    noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        CoreLocalMem<uint32_t>(staging + wt * 32 * IN_ELEM),
+                        CoreLocalMem<uint32_t>(row),
+                        FACE_ROW_BYTES,
+                        {},
+                        {});
+                    noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        CoreLocalMem<uint32_t>(staging + (wt * 32 + 16) * IN_ELEM),
+                        CoreLocalMem<uint32_t>(row + IN_FACE_BYTES),
+                        FACE_ROW_BYTES,
+                        {},
+                        {});
                     if constexpr (IN_BFP8) {
                         // The two pad face rows' shared exponents (bytes of the header: no NoC-aligned run).
                         volatile tt_l1_ptr uint8_t* ex = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tile);
@@ -1030,7 +1103,7 @@ void kernel_main() {
                 }
             }
         }
-        noc_async_write_barrier();
+        noc.async_write_barrier();
     };
 
     for (uint32_t blk = 0; blk < num_blocks; ++blk) {
@@ -1090,16 +1163,23 @@ void kernel_main() {
                 // TILE: row 0 of faces 0 / 1 of each tile of tile row PILOT_ROW / 32 (64 B reads: bf16 rows 0-1,
                 // Float32 row 0), staged 128 B per tile. RM: the slice of stick PILOT_ROW, staged contiguously.
                 if constexpr (IS_RM) {
-                    noc_async_read(
-                        in_acc.get_noc_addr(n * HW + PILOT_ROW, wt0 * TILE_SEGMENT_BYTES), staging, vc * IN_ELEM);
+                    noc.async_read(
+                        in_acc,
+                        CoreLocalMem<uint32_t>(staging),
+                        vc * IN_ELEM,
+                        {.page_id = n * HW + PILOT_ROW, .offset_bytes = wt0 * TILE_SEGMENT_BYTES},
+                        {});
                 } else {
                     // Per tile (PILOT_TILE_STAGE): faces 0 / 1 at +0 / +64; bfloat8_b: the exponent section at +128.
                     for (uint32_t wt = 0; wt < w_blk; ++wt) {
                         for (uint32_t f = 0; f < (IN_BFP8 ? 3u : 2u); ++f) {
                             const uint32_t off = f < 2 ? IN_HDR_BYTES + f * IN_FACE_BYTES : 0;
-                            const uint64_t src =
-                                in_acc.get_noc_addr((n * HT + PILOT_ROW / 32) * WT_TOTAL + wt0 + wt, off);
-                            noc_async_read(src, staging + wt * PILOT_TILE_STAGE + f * ROW0_READ_BYTES, ROW0_READ_BYTES);
+                            noc.async_read(
+                                in_acc,
+                                CoreLocalMem<uint32_t>(staging + wt * PILOT_TILE_STAGE + f * ROW0_READ_BYTES),
+                                ROW0_READ_BYTES,
+                                {.page_id = (n * HT + PILOT_ROW / 32) * WT_TOTAL + wt0 + wt, .offset_bytes = off},
+                                {});
                         }
                     }
                 }
@@ -1143,7 +1223,12 @@ void kernel_main() {
                 // The slice's valid channels of each stick (a partial last slice ends at the stick's end, C channels).
                 const uint32_t seg_bytes = vc * IN_ELEM;
                 for (uint32_t s = 0; s < sticks; ++s) {
-                    noc_async_read(in_acc.get_noc_addr(page, wt0 * TILE_SEGMENT_BYTES), dst, seg_bytes);
+                    noc.async_read(
+                        in_acc,
+                        CoreLocalMem<uint32_t>(dst),
+                        seg_bytes,
+                        {.page_id = page, .offset_bytes = wt0 * TILE_SEGMENT_BYTES},
+                        {});
                     ++page;
                     dst += SLICE_BYTES;
                 }
@@ -1152,13 +1237,18 @@ void kernel_main() {
                     const uint32_t tile0 = (n * HT + row0 + r) * WT_TOTAL + wt0;
                     uint32_t dst = chunk_base + r * W * IN_TILE_BYTES;
                     for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                        noc_async_read_page(tile0 + wt, in_acc, dst);
+                        noc.async_read(
+                            in_acc,
+                            CoreLocalMem<uint32_t>(dst),
+                            in_acc.get_aligned_page_size(),
+                            {.page_id = tile0 + wt},
+                            {});
                         dst += IN_TILE_BYTES;
                     }
                 }
             }
 
-            noc_async_read_barrier();
+            noc.async_read_barrier();
 
             if constexpr (HR != 0) {
                 if (step == 0) {
@@ -1204,5 +1294,5 @@ void kernel_main() {
             try_b(true);
         }
     }
-    noc_async_write_barrier();
+    noc.async_write_barrier();
 }
