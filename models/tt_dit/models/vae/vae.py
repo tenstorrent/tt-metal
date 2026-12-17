@@ -48,9 +48,10 @@ class VaeContext:
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations,
-    # row-major upsamples and the convs' halo exchange use one program for every
-    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample` and
-    # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
+    # row-major upsamples, the convs' halo exchange and conv3d use one program for all image sizes
+    # (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample`,
+    # `ttnn.experimental.neighbor_pad_async` and `ttnn.experimental.conv3d`), at a higher host cost
+    # per call.
     # Sharded and other activations keep a program per size.
     runtime_shape: bool = False
 
@@ -379,6 +380,7 @@ class _VaeConv2dConv3d(Module):
             padding_mode="zeros",
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.compute_kernel_config,
+            runtime_shape=self._ctx.runtime_shape,
         )
 
         # [N, 1, H_out, W_out, C_out] → [N, H_out, W_out, C_out]
