@@ -79,3 +79,13 @@ Next:
    landing head with the arms in reverse order, `ttp push`, landed note, gap row, note to sulphur, then across recipes.
    No gain: hand off rejected with `no_push`, follow-ups: stage 2 set-up prepared during the upscaler wait; a batch driver
    through a server on the lane.
+
+## 19:42 PST 12-16 (run 8255, after the 4th compaction)
+- Batch job b10 = broker job 378 on yyz2-c21u08, sent 19:34 PST on tree dd4f83bbc40c (chain t2021-b10, rc file in run 8255).
+- Worktree head 0c002b7926fb: the lagged wait moved into class `_StepWaits` (pipeline, before `SeqLen`) with a
+  no-device test `test_decode_order_minimax_h3.py::test_a_stage_waits_for_a_step_only_once_the_next_one_is_queued`.
+  The two tests run through `ttp checks --tests ... --base origin/ltx-rt` (detached t2021-tests, run 8255).
+- A direct pytest needs the worktree's `ttnn/ttnn/*.py` (build eead2da1685c lacks `ttnn/comparison.py`): use ttp checks.
+- Next: read b10 (`python3 tt-project/t2021/read2021.py /home/smarton/fasth3/data/t2021/out/b10`), tp-commit
+  `tt-project/t2021/broker/b10-1.*`; a gain with byte-equal output: review lane, -land branch, a job on the landing
+  head with the arms in reverse order (on, off), push, notes; no gain: hand off rejected with no_push.
