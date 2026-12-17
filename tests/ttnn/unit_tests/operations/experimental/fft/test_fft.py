@@ -208,9 +208,7 @@ def test_tile_layout_is_auto_converted(device, N):
     """TILE input used to be rejected; now auto-converts to ROW_MAJOR for the FFT
     and converts back on return so the caller gets a TILE output."""
     torch_in = torch.randn(1, N, dtype=torch.float32)
-    tt_in = ttnn.from_torch(
-        torch_in, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
-    )
+    tt_in = ttnn.from_torch(torch_in, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     real, imag = ttnn.experimental.fft(tt_in)
     assert real.layout == ttnn.TILE_LAYOUT, "output layout must match input layout"
     assert imag.layout == ttnn.TILE_LAYOUT
