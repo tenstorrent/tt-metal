@@ -314,6 +314,18 @@ class RoundTimer:
                 if t.get("split") is not None:
                     self.by_split.setdefault((t["n"], t["width"], t["split"]), []).append(c | t.get("phases", {}))
                 self.done += 1
+                if (
+                    self.log is not None
+                    and os.environ.get("QWEN4_STEP_TIMING_RAW") == "1"
+                    and t.get("split") is not None
+                ):  # one line per step (cliff probe: exact per-cell medians)
+                    self.log(
+                        "[qwen4] wide step raw n=%d pairs=%d/%d model=%.3f%s",
+                        t["n"],
+                        *t["split"],
+                        1e3 * c["model"],
+                        "".join(f" {k}={1e3 * m:.3f}" for k, m in t.get("phases", {}).items()),
+                    )
                 if self.log is not None and self.done % self.every == 0:
                     self.report()
             self.t = {"df_in": now}
