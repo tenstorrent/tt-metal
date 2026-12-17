@@ -25,6 +25,10 @@ inline void llk_math_matmul_init(
     [[maybe_unused]] const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1) {
+    static_assert(
+        ckernel::experimental::llk_fpu_operand_format<IN0_DESC.format, DST_ACCUM_MODE>() &&
+            ckernel::experimental::llk_fpu_operand_format<IN1_DESC.format, DST_ACCUM_MODE>(),
+        "matmul_block_init (Quasar): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / MxInt8).");
     namespace qd = ckernel::experimental::llk_detail;
     constexpr DataFormat srca = qd::src_format(IN1_DESC.format, DST_ACCUM_MODE);
     constexpr DataFormat srcb = qd::src_format(IN0_DESC.format, DST_ACCUM_MODE);

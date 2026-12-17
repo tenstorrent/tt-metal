@@ -59,9 +59,6 @@ template <
 ALWI void matmul_block_init(LLKOperand<F0, S0> in0, LLKOperand<F1, S1> in1, std::uint32_t transpose = 0) {
     static_assert(is_legal_tile_shape(S0), "matmul_block_init: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_block_init: illegal tile shape for in1.");
-    static_assert(
-        llk_fpu_operand_format<F0, DST_ACCUM_MODE>() && llk_fpu_operand_format<F1, DST_ACCUM_MODE>(),
-        "matmul_block_init: unsupported operand format (Quasar: Float16_b / Float32 / MxFp8R / MxFp8P / MxInt8).");
     static_assert(ct_dim >= 1 && rt_dim >= 1 && kt_dim >= 1, "matmul_block_init: block dims must be >= 1.");
     static_assert(
         llk_matmul_supported<S0, S1, ct_dim, rt_dim, kt_dim>(),
