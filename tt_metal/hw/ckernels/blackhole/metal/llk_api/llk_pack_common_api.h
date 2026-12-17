@@ -38,6 +38,13 @@ template <>
 struct llk_pack_out32_api<1> {
     static constexpr bool value = llk_pack_out32_kind(pack_dst_format) == 1;
 };
+template <>
+struct llk_pack_in0_only32<1> {
+    static constexpr bool value = DST_ACCUM_MODE && llk_pack_out32(unpack_src_format[0]) &&
+                                  unpack_src_format[1] != static_cast<std::uint8_t>(DataFormat::Invalid) && !llk_pack_out32(unpack_src_format[1]);
+};
+template <>
+inline constexpr bool pack_release_after_push<DstSync::SyncHalf> = true;
 }  // namespace ckernel::packer
 
 /*************************************************************************
@@ -237,10 +244,16 @@ inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_();
  * back to the math thread.
  *
  * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @tparam order               Release form of _llk_pack_dest_section_done_ (ReleaseOrder); Default is the full sequence.
  */
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, ReleaseOrder order = ReleaseOrder::Default>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
+    if constexpr (order == ReleaseOrder::Default) {
+        // the two-argument form, which a kernel may wrap.
+        _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
+    } else {
+        _llk_pack_dest_section_done_ext_<DST_SYNC_MODE, is_fp32_dest_acc_en, true, order>();
+    }
 }
 
 /**

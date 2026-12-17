@@ -197,7 +197,12 @@ ALWI void tilize_block(
 #endif
         // Release dest
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+#ifdef ARCH_BLACKHOLE
+        // the release follows the pack: the next half's offset goes ahead of the drain (a size-mode kernel takes the Default release)
+        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en, LLK_SIZE_MODE ? ReleaseOrder::Default : ReleaseOrder::EarlyOffset>()));
+#else
         PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+#endif
     }
 }
 
@@ -399,7 +404,8 @@ ALWI void fast_tilize_block(
             PACK((llk_pack_fast_tilize_row_chunk(0, ocb, chunk)));
 
             MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-            PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+            // the release follows the pack: the next half's offset goes ahead of the drain (a size-mode kernel keeps the default call)
+            PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en, LLK_SIZE_MODE ? ReleaseOrder::Default : ReleaseOrder::EarlyOffset>()));
 
             tiles_done += chunk;
         }

@@ -87,6 +87,30 @@ inline void _llk_packer_set_math_semaphore_()
     hal::sync::semaphore::get<hal::sync::Semaphore::S1>(); // Indicate that packer is done and header is written into L1
 }
 
+// The early offset write is one RMWCIB of the offset's second byte: a WRCFG holds the config unit the other threads share for two
+// cycles, which delays a math re-init in the same window (a moe gate combine). Fast untilize moves the GPR offsets.
+static_assert((DEST_REGISTER_HALF_SIZE & 0xff) == 0 && (DEST_REGISTER_HALF_SIZE >> 8) <= 0xf, "the DEST half offset is in bits 8-11");
+constexpr std::uint32_t PACK_DEST_OFFSET_B1_MASK = 0xf;
+
+// The release forms of _llk_pack_dest_section_done_ (the compute API's tilize passes them). Default is the full sequence: the next half's offset
+// ahead of the drain wait where the kernel's traits allow it, and the late-offset release (the offset flips after the drain wait) where
+// pack_release_after_push is set (the compute API, the pack API shim) unless the call asks for EarlyOffset. EarlyOffset keeps the early
+// offset where pack_release_after_push is set (tilize_block, fast_tilize_block).
+enum class ReleaseOrder : std::uint32_t
+{
+    Default,
+    EarlyOffset
+};
+
+// The silicon form of the early offset write is the RMWCIB below, and it is the form every Blackhole card runs (test_pack.py with half
+// sync). A build with TT_METAL_TTSIM writes the offset from the GPRs instead, because ttsim does not model the cfg read of RMWCIB on the
+// offset register and aborts there; the row of this fork is in tests/TTSIM.md.
+#if defined(TT_METAL_TTSIM)
+inline constexpr bool llk_pack_offset_rmw_modeled = false;
+#else
+inline constexpr bool llk_pack_offset_rmw_modeled = true;
+#endif
+
 /**
  * @brief Finish a destination-register section: wait for pack, optionally clear dest, and release math.
  *
@@ -98,11 +122,15 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
  * @tparam clear_dest: Clear on release (default). If false, MATH must clear after acquiring each section.
+ * @tparam order: Release form (ReleaseOrder): Default is the full sequence, EarlyOffset keeps the early offset where
+ *         pack_release_after_push is set (tilize_block, fast_tilize_block).
+ * @note On half sync the next half's offset is written ahead of the drain wait unless the kernel takes the late-offset release; otherwise the
+ *       release flips the offset id and re-selects the packer dest registers.
  */
 // Wait for all writes to complete in L1 (header + data)
 // Tell math it can write again
 // Clear dest only when clear_dest is true
-template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true>
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true, ReleaseOrder order = ReleaseOrder::Default>
 inline void _llk_pack_dest_section_done_()
 {
     namespace tr   = hal::tensix_registers;
@@ -110,38 +138,98 @@ inline void _llk_pack_dest_section_done_()
 
     constexpr tr::DestWidth width = is_fp32_dest_acc_en ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
 
-    if constexpr (clear_dest)
+    // EarlyOffset: the release keeps the early next-half offset (tilize_block and fast_tilize_block pass it). Where pack_release_after_push is
+    // set (compute API, pack API shim) every other half-sync release takes the late-offset release; where it is not (direct LLK calls) the
+    // early offset applies.
+    constexpr bool after_pacr  = order == ReleaseOrder::EarlyOffset || !pack_release_after_push<Dst>;
+    // The next half's offset goes ahead of the drain wait, straight behind the last PACR of the section. The Blackhole part of
+    // tt-isa-documentation (TensixTile/TensixCoprocessor/PACR.md) says a PACR starts when the packer accepts it from its thread, which issues
+    // nothing after it until then, and that DEST_TARGET_REG_CFG_PACK_SEC0_Offset is sampled when the PACR starts, so a configuration write
+    // behind a PACR in the same thread does not change what that PACR samples. (Only the Wormhole part says the Dst offset is read as the
+    // packer reads each row.) The tt-llk pack tests with half sync (test_pack.py), whose sections release straight behind the last MOP,
+    // compare the result on silicon.
+    // Except with fp32 DEST and an unpack to DEST, or an unpack-bound matmul (llk_pack_late_start), where the earlier pack start contends
+    // with the unpackers for L1; a pack-bound matmul takes it there too. Kernels whose math waits on the release take the late-offset release
+    // (pack_main_release).
+    constexpr bool pack_bound   = ckernel::packer::llk_pack_matmul_pack_bound<static_cast<std::uint32_t>(Dst)>();
+    constexpr bool offset_first = Dst == DstSync::SyncHalf && !pack_size_mode<Dst> && after_pacr && !ckernel::packer::llk_pack_main_release<static_cast<std::uint32_t>(Dst)>() &&
+                                  (pack_bound || !((is_fp32_dest_acc_en && pack_reconfig_u2d<Dst>) ||
+                                                   ckernel::packer::llk_pack_late_start<static_cast<std::uint32_t>(Dst)>(is_fp32_dest_acc_en) ||
+                                                   ckernel::packer::llk_pack_copy<static_cast<std::uint32_t>(Dst)>(is_fp32_dest_acc_en)));
+    constexpr bool offset_by_gpr = pack_fast_untilize_linked<Dst> || !llk_pack_offset_rmw_modeled;
+    if constexpr (offset_first)
     {
-        sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::PackerIdle>(); // wait for pack to finish
-
-        if constexpr (Dst == DstSync::SyncFull)
+        const std::uint32_t done_half = dest_offset_id % 2;
+        hal_lib::flip_packer_dest_offset_id();
+        // Arithmetic pick of the next half's offset: a branch on the parity here lets GCC duplicate the loop body per half
+        if constexpr (offset_by_gpr)
         {
-            // ADDR_MOD_1: the hardware applies ZEROACC's ADDR_MOD in every mode
-            tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
+            hal::cfg::write<
+                hal::cfg::Access::TensixCfgUnit,
+                hal::cfg::DestTargetRegCfgPack::Offset,
+                hal::cfg::Sec::S0,
+                hal::cfg::GprTransferSize::Bits32,
+                hal::cfg::WrcfgCompletion::Deferred>(hal::gpr(p_gpr_pack::DEST_OFFSET_HI - (p_gpr_pack::DEST_OFFSET_HI - p_gpr_pack::DEST_OFFSET_LO) * done_half));
         }
         else
         {
-            static_assert(Dst == DstSync::SyncHalf);
-            tr::Dst.mark_invalid(tr::DstMarkInvalid {
-                .scope = tr::ZeroScope::Half, .index = dest_offset_id % 2, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
+            TT_RMWCIB1(PACK_DEST_OFFSET_B1_MASK, (DEST_REGISTER_HALF_SIZE >> 8) * (1 - done_half), DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
         }
-
-        // Tell math that it can write again
-        _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        if constexpr (clear_dest)
+        {
+            sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::PackerIdle>(); // wait for pack to finish
+            tr::Dst.mark_invalid(tr::DstMarkInvalid {
+                .scope = tr::ZeroScope::Half, .index = done_half, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
     }
     else
     {
-        // Without ZEROACC, block SEMGET itself until PACK has finished reading DST.
-        _llk_packer_set_math_semaphore_<p_stall::PACK>();
-    }
+        if constexpr (clear_dest)
+        {
+            sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::PackerIdle>(); // wait for pack to finish
 
-    if constexpr (Dst == DstSync::SyncHalf)
-    {
-        hal_lib::flip_packer_dest_offset_id();
-        hal_lib::select_packer_dest_registers<Dst>();
+            if constexpr (Dst == DstSync::SyncFull)
+            {
+                // ADDR_MOD_1: the hardware applies ZEROACC's ADDR_MOD in every mode
+                tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
+            }
+            else
+            {
+                static_assert(Dst == DstSync::SyncHalf);
+                tr::Dst.mark_invalid(tr::DstMarkInvalid {
+                    .scope = tr::ZeroScope::Half, .index = dest_offset_id % 2, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
+            }
+
+            // Tell math that it can write again
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            // Without ZEROACC, block SEMGET itself until PACK has finished reading DST.
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
+
+        if constexpr (Dst == DstSync::SyncHalf)
+        {
+            hal_lib::flip_packer_dest_offset_id();
+            hal_lib::select_packer_dest_registers<Dst>();
+        }
     }
 }
 
+// The same release for the forms that name a clear_dest and an order, under a name no kernel renames: a kernel may wrap
+// _llk_pack_dest_section_done_ with its first two template arguments.
+// @tparam order: the release form of _llk_pack_dest_section_done_.
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest, ReleaseOrder order>
+inline void _llk_pack_dest_section_done_ext_()
+{
+    _llk_pack_dest_section_done_<Dst, is_fp32_dest_acc_en, clear_dest, order>();
+}
 /**
  * @brief Initialize the packer destination-offset GPRs and select the dest registers.
  *
