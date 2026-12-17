@@ -23,10 +23,14 @@
 //     (one transaction in flight: latency-bound); 0 issues all tiles, then waits once
 //     (pipelined: throughput-bound).
 //
-// Timing: all threads meet at a barrier, thread 0 reads rdcycle, every thread issues its tiles
-// and waits for completion, all threads meet at a second barrier and thread 0 reads rdcycle
-// again. Thread 0 publishes the cycle count and the sweep parameters in the host-provided result
-// buffer through the uncached L1 alias. The host computes bandwidth as
+// Timing: every thread reads rdcycle itself, right before its first issue and right after its
+// completion wait, inside the issue function, so no barrier and no instruction-cache miss falls
+// in the window: the threads meet at a barrier before it and after it, and each issue function is
+// called once with zero tiles beforehand to bring its single 128 B block into the instruction
+// cache. Each thread publishes its start and end (low 32 bits) and thread 0 the sweep parameters
+// in the host-provided result buffer through the uncached L1 alias. The host takes the interval
+// from the earliest start to the latest end (the DM harts share a cycle count: they leave reset
+// together and run on the same clock) and computes bandwidth as
 // num_threads * num_tiles * tile_size / cycles, in bytes per DM (overlay) clock cycle.
 //
 // Diagnostic (outside the timed region): after the closing barrier each thread counts how many of
@@ -47,15 +51,18 @@ using namespace overlay;
 
 namespace {
 // Result buffer layout (uint32 words). Must match ResultWord in test_quasar_idma_perf.cpp.
-constexpr uint32_t RES_CYCLES = 0;
-constexpr uint32_t RES_NUM_TILES = 1;
-constexpr uint32_t RES_TILE_SIZE = 2;
-constexpr uint32_t RES_NUM_THREADS = 3;
-constexpr uint32_t RES_PACKET_BYTES = 4;
-constexpr uint32_t RES_VC_INC_PER_PACKET = 5;
-constexpr uint32_t RES_WAIT_PER_TILE = 6;
-constexpr uint32_t RES_USE_NOC = 7;
-constexpr uint32_t RES_TILES_LANDED_BASE = 8;  // one word per thread (up to 8)
+constexpr uint32_t RES_MAX_THREADS = 8;
+constexpr uint32_t RES_NUM_TILES = 0;
+constexpr uint32_t RES_TILE_SIZE = 1;
+constexpr uint32_t RES_NUM_THREADS = 2;
+constexpr uint32_t RES_PACKET_BYTES = 3;
+constexpr uint32_t RES_VC_INC_PER_PACKET = 4;
+constexpr uint32_t RES_WAIT_PER_TILE = 5;
+constexpr uint32_t RES_USE_NOC = 6;
+// One word per thread in each array.
+constexpr uint32_t RES_TILES_LANDED_BASE = 8;
+constexpr uint32_t RES_T_START_BASE = RES_TILES_LANDED_BASE + RES_MAX_THREADS;
+constexpr uint32_t RES_T_END_BASE = RES_T_START_BASE + RES_MAX_THREADS;
 
 inline volatile uint32_t* uncached_u32(uint32_t l1_addr) {
     return reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(l1_addr + MEM_L1_UNCACHED_BASE));
@@ -70,11 +77,18 @@ inline void setup_addrgen(uint32_t my_src, uint32_t my_dst, uint32_t tile_size, 
     setup_dest_inner_loop_addrgen_0(tile_size, my_bytes + 1);
 }
 
-// The issue loops: one address-generator push + one command-buffer issue per tile, then the completion wait. Each
-// lives in its own 64 B-aligned function so its placement in the instruction cache is the same in every build and for
-// both modes. Unaligned, the same 5-instruction IDMA loop measured between 7.5 and 8.3 DM cycles per transaction
-// depending on where it landed in the binary.
-__attribute__((noinline, aligned(64))) void issue_idma_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+struct Window {
+    uint64_t start;
+    uint64_t end;
+};
+
+// The timed issue loops: rdcycle, one address-generator push + one command-buffer issue per tile, the completion wait,
+// rdcycle. Each lives in its own 128 B-aligned function that fits in one 128 B block, so its placement in the
+// instruction cache is the same in every build and for both modes. Placement moved the result by up to ~110 cycles per
+// run (one extra block fetch when the function straddled a 128 B boundary) and the IDMA loop between 7.5 and 8.3 DM
+// cycles per transaction.
+__attribute__((noinline, aligned(128))) Window issue_idma_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+    const uint64_t start = get_timestamp();
     for (uint32_t i = 0; i < num_tiles; ++i) {
         push_both_addrgen_0();
         issue_cmdbuf_0();
@@ -85,9 +99,11 @@ __attribute__((noinline, aligned(64))) void issue_idma_tiles(uint32_t num_tiles,
     }
     while (!idma_acked_cmdbuf_0()) {
     }
+    return {start, get_timestamp()};
 }
 
-__attribute__((noinline, aligned(64))) void issue_noc_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+__attribute__((noinline, aligned(128))) Window issue_noc_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+    const uint64_t start = get_timestamp();
     for (uint32_t i = 0; i < num_tiles; ++i) {
         push_both_addrgen_0();
         issue_write_cmdbuf_0();
@@ -98,6 +114,7 @@ __attribute__((noinline, aligned(64))) void issue_noc_tiles(uint32_t num_tiles, 
     }
     while (!noc_nonposted_writes_acked_cmdbuf_0()) {
     }
+    return {start, get_timestamp()};
 }
 
 // Program cmdbuf 0 + addrgen 0 for addrgen-driven non-posted NOC writes of tile_size bytes to own_coord (loopback).
@@ -181,29 +198,29 @@ void kernel_main() {
         setup_idma(my_src, my_dst, tile_size, my_bytes, packet_bytes, vc_inc_per_packet != 0, thread_id);
     }
 
-    // Timed region: all threads start together, thread 0 takes the timestamps.
-    sync_threads();
-    uint64_t t_start = 0;
-    if (thread_id == 0) {
-        t_start = get_timestamp();
+    // Warm-up: zero tiles, so the issue function is in the instruction cache before the timed call. With nothing in
+    // flight the completion wait falls straight through.
+    if (use_noc) {
+        issue_noc_tiles(0, wait_per_tile);
+    } else {
+        issue_idma_tiles(0, wait_per_tile);
     }
 
+    // Timed region: each thread times its own issue + completion wait; the barriers stay outside the window.
+    sync_threads();
+    Window w;
     {
         // Profiler zone + attributes for the shared data-movement harness (python/test_data_movement.py); compiled out
         // unless the device profiler is enabled. Each DM thread times its own issue + wait.
         DeviceZoneScopedN("RISCV0");
-        if (use_noc) {
-            issue_noc_tiles(num_tiles, wait_per_tile);
-        } else {
-            issue_idma_tiles(num_tiles, wait_per_tile);
-        }
+        w = use_noc ? issue_noc_tiles(num_tiles, wait_per_tile) : issue_idma_tiles(num_tiles, wait_per_tile);
     }  // profiler zone
-
     sync_threads();
+
+    volatile uint32_t* res = uncached_u32(result_addr);
+    res[RES_T_START_BASE + thread_id] = static_cast<uint32_t>(w.start);
+    res[RES_T_END_BASE + thread_id] = static_cast<uint32_t>(w.end);
     if (thread_id == 0) {
-        const uint64_t t_end = get_timestamp();
-        volatile uint32_t* res = uncached_u32(result_addr);
-        res[RES_CYCLES] = static_cast<uint32_t>(t_end - t_start);
         res[RES_NUM_TILES] = num_tiles;
         res[RES_TILE_SIZE] = tile_size;
         res[RES_NUM_THREADS] = num_threads;

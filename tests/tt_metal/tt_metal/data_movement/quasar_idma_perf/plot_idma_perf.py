@@ -320,7 +320,7 @@ def plot_optimal(by_test, out):
                     f"{nb:.2f}",
                     b["packet_bytes"],
                     f"{b['bytes_per_cycle']:.2f}",
-                    f"{(b['bytes_per_cycle'] / nb - 1) * 100:+.0f}%" if n else "",
+                    f"{(b['bytes_per_cycle'] / nb - 1) * 100:+.0f}%" if n and nb > 0 else "",
                 ]
             )
     axes[0][0].set_ylabel("Bandwidth (B / DM cycle)")

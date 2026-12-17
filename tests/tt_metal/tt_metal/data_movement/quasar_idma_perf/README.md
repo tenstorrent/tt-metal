@@ -11,7 +11,7 @@ Every DM thread of the kernel copies `num_tiles` tiles of `tile_size` bytes from
 region to its own dst region. Both modes issue the same way, so they pay the same RISC-V cost:
 the hardware address generator produces src and dst, and each tile costs one
 `push_both_addrgen_0()` plus one command-buffer issue. The issue loop is the same five
-instructions in both modes, in its own 64 B-aligned function (see Caveats).
+instructions in both modes, in its own 128 B-aligned function (see Caveats).
 
 - **IDMA**: one IDMA transaction per tile (`issue_cmdbuf_0()`), completion via
   `idma_acked_cmdbuf_0()`. The request VC auto-increments and wraps over the 8 IDMA VCs, so
@@ -28,10 +28,13 @@ instructions in both modes, in its own 64 B-aligned function (see Caveats).
 - **Serialized**: every transaction is waited for before the next is issued, so one
   transaction is in flight and `cycles / tiles` is the latency of one transaction.
 
-Timing is `rdcycle` on the DM core (overlay clock), taken by thread 0 between two
-`sync_threads()` barriers around the copy loop. Bandwidth is
-`threads * tiles * tile_size / cycles` in bytes per DM cycle. The kernel writes the cycle
-count to L1. The host checks `dst == src` for every thread, and that each thread saw all of
+Each thread reads `rdcycle` on its DM core (overlay clock) right before its first issue and
+right after its completion wait, inside the issue function. The `sync_threads()` barriers
+before and after stay outside that window, and each issue function runs once with zero tiles
+first, so it is in the instruction cache when timed. The kernel writes every thread's start
+and end to L1. The host takes the interval from the earliest start to the latest end: the DM
+harts share a cycle count, and their starts land within 60-80 cycles of each other. Bandwidth
+is `threads * tiles * tile_size / cycles` in bytes per DM cycle. The host checks `dst == src` for every thread, and that each thread saw all of
 its tiles land by the time the completion wait returned. A point that fails either check
 fails the gtest.
 
@@ -102,9 +105,11 @@ Caveats:
   within a few percent of the numbers here.
 - The issue-bound numbers depend on where the issue loop lands in the binary, even with
   identical instructions. Across builds the same loop measured IDMA 7.5-8.3 and NOC
-  7.8-9.2 cycles per transaction; within one build, reruns agree within 2 %. The kernel
-  puts both loops in their own 64 B-aligned functions, so both modes see the same layout.
-  The NOC write-ack wait and the IDMA ack wait are different instructions, though.
+  7.8-9.2 cycles per transaction, and a function that straddled a 128 B boundary added
+  about 110 cycles to every point. The kernel puts each loop, with its timestamps, in its
+  own 128 B-aligned function that fits in one 128 B block and warms it before timing, so
+  both modes see the same layout. Within one build, reruns agree within 2 %. The NOC
+  write-ack wait and the IDMA ack wait are different instructions, though.
 
 ## Running
 

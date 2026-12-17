@@ -69,20 +69,23 @@ constexpr uint32_t kLargePacketSweepBudget = 6 * 96 * 1024;
 // that every packet size is packetizer-limited (~P/5 B/cycle, see the <= 4 KB results).
 constexpr uint32_t kMinPacketBytes = 16;
 constexpr uint32_t kLargeTileMinPacketBytes = 1024;
-constexpr uint32_t kNumIdmaVcs = 8;
 
 // Result words written by the kernel (uint32 each); must match idma_perf_sweep.cpp.
+// The three per-thread arrays hold kMaxThreads words each.
+constexpr uint32_t kMaxThreads = 8;
+static_assert(kUserDmCores <= kMaxThreads);
 enum ResultWord : uint32_t {
-    CYCLES = 0,
-    NUM_TILES = 1,
-    TILE_SIZE = 2,
-    NUM_THREADS = 3,
-    PACKET_BYTES = 4,
-    VC_INC_PER_PACKET = 5,
-    WAIT_PER_TILE = 6,
-    USE_NOC = 7,
+    NUM_TILES = 0,
+    TILE_SIZE = 1,
+    NUM_THREADS = 2,
+    PACKET_BYTES = 3,
+    VC_INC_PER_PACKET = 4,
+    WAIT_PER_TILE = 5,
+    USE_NOC = 6,
     TILES_LANDED_BASE = 8,
-    NUM_RESULT_WORDS = TILES_LANDED_BASE + kNumIdmaVcs,
+    T_START_BASE = TILES_LANDED_BASE + kMaxThreads,  // low 32 bits of rdcycle before the first issue
+    T_END_BASE = T_START_BASE + kMaxThreads,         // low 32 bits of rdcycle after the completion wait
+    NUM_RESULT_WORDS = T_END_BASE + kMaxThreads,
 };
 
 struct PointConfig {
@@ -99,7 +102,8 @@ struct PointConfig {
 struct PointResult {
     PointConfig cfg;
     uint32_t num_tiles = 0;
-    uint32_t cycles = 0;
+    uint32_t cycles = 0;      // earliest thread start to latest thread end
+    uint32_t start_skew = 0;  // latest thread start minus earliest
     bool data_ok = false;
     bool landed_ok = false;  // every thread saw all its tiles in dst once completion drained
     uint64_t total_bytes() const { return uint64_t(cfg.num_threads) * num_tiles * cfg.tile_size; }
@@ -124,7 +128,7 @@ SrcDstBuffers make_buffers(distributed::MeshDevice& mesh_device, uint32_t total_
         distributed::ReplicatedBufferConfig cfg = {.size = bytes};
         return distributed::MeshBuffer::create(cfg, local, &mesh_device);
     };
-    return {.src = make(total_bytes), .dst = make(total_bytes), .result = make(64)};
+    return {.src = make(total_bytes), .dst = make(total_bytes), .result = make(NUM_RESULT_WORDS * sizeof(uint32_t))};
 }
 
 PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& cfg) {
@@ -213,7 +217,6 @@ PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& c
 
     std::vector<uint32_t> result;
     slow_dispatch::ReadFromL1(mesh_device, core, result_base, NUM_RESULT_WORDS * sizeof(uint32_t), result);
-    res.cycles = result[CYCLES];
     const bool header_ok = result[NUM_TILES] == res.num_tiles && result[TILE_SIZE] == cfg.tile_size &&
                            result[NUM_THREADS] == cfg.num_threads && result[PACKET_BYTES] == cfg.packet_bytes &&
                            result[VC_INC_PER_PACKET] == (cfg.vc_inc_per_packet ? 1u : 0u) &&
@@ -232,6 +235,22 @@ PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& c
             result[USE_NOC]);
         return res;
     }
+    // Earliest start to latest end over the threads, relative to thread 0's start (modulo 2^32: every window is far
+    // shorter). start_skew is how far apart the threads began; a few hundred cycles at most, as they leave the same
+    // barrier.
+    int64_t first_start = 0;
+    int64_t last_start = 0;
+    int64_t last_end = 0;
+    for (uint32_t t = 0; t < cfg.num_threads; t++) {
+        const auto start = static_cast<int64_t>(static_cast<int32_t>(result[T_START_BASE + t] - result[T_START_BASE]));
+        const auto end = static_cast<int64_t>(static_cast<int32_t>(result[T_END_BASE + t] - result[T_START_BASE]));
+        first_start = std::min(first_start, start);
+        last_start = std::max(last_start, start);
+        last_end = std::max(last_end, end);
+    }
+    res.cycles = last_end > first_start ? static_cast<uint32_t>(last_end - first_start) : 0;
+    res.start_skew = static_cast<uint32_t>(last_start - first_start);
+
     res.landed_ok = true;
     for (uint32_t t = 0; t < cfg.num_threads; t++) {
         if (result[TILES_LANDED_BASE + t] != res.num_tiles) {
@@ -270,8 +289,8 @@ PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& c
 void log_point(uint32_t test_id, const PointResult& r) {
     log_info(
         tt::LogTest,
-        "{} perf test_id={} threads={} tile={:5} B packet={:5} B{} tiles={:3} bytes={:8} cycles={:8} -> {:7.2f} "
-        "B/cycle {}",
+        "{} perf test_id={} threads={} tile={:5} B packet={:5} B{} tiles={:3} bytes={:8} cycles={:8} "
+        "(start skew {:4}) -> {:7.2f} B/cycle {}",
         r.cfg.use_noc ? "NOC" : "IDMA",
         test_id,
         r.cfg.num_threads,
@@ -281,6 +300,7 @@ void log_point(uint32_t test_id, const PointResult& r) {
         r.num_tiles,
         r.total_bytes(),
         r.cycles,
+        r.start_skew,
         r.bytes_per_cycle(),
         r.ok() ? "OK" : (r.data_ok ? "NOT LANDED AT COMPLETION" : "DATA MISMATCH"));
 }
@@ -293,12 +313,12 @@ void write_csv(uint32_t test_id, const std::vector<PointResult>& results, const 
     const auto csv_path = out_dir / csv_name;
     std::ofstream csv(csv_path, std::ios::trunc);
     csv << "test_id,num_threads,tile_size,packet_bytes,vc_inc_per_packet,wait_per_tile,use_noc,num_tiles,total_bytes,"
-           "cycles,bytes_per_cycle,data_ok,landed_ok\n";
+           "cycles,bytes_per_cycle,data_ok,landed_ok,start_skew\n";
     for (const auto& r : results) {
         csv << test_id << ',' << r.cfg.num_threads << ',' << r.cfg.tile_size << ',' << r.cfg.packet_bytes << ','
             << int(r.cfg.vc_inc_per_packet) << ',' << int(r.cfg.wait_per_tile) << ',' << int(r.cfg.use_noc) << ','
             << r.num_tiles << ',' << r.total_bytes() << ',' << r.cycles << ',' << r.bytes_per_cycle() << ','
-            << int(r.data_ok) << ',' << int(r.landed_ok) << '\n';
+            << int(r.data_ok) << ',' << int(r.landed_ok) << ',' << r.start_skew << '\n';
     }
     log_info(tt::LogTest, "IDMA perf results written to {}", csv_path.string());
 }
@@ -309,6 +329,7 @@ bool run_points(
     const std::vector<PointConfig>& points,
     const std::string& csv_name) {
     std::vector<PointResult> results;
+    results.reserve(points.size());
     bool pass = true;
     for (PointConfig cfg : points) {
         cfg.test_id = test_id;
@@ -322,12 +343,12 @@ bool run_points(
 }
 
 // Pipelined tile-size sweep: default packet size, IDMA request VC advancing per transaction
-// (913/914), or stock NOC loopback writes (920/921).
+// (913/914), or NOC loopback writes with the 8 KB default packet size (920/921).
 std::vector<PointConfig> sweep_points(
     uint32_t num_threads, const std::vector<uint32_t>& tile_sizes, uint32_t max_bytes_per_thread, bool use_noc) {
     std::vector<PointConfig> points;
     points.reserve(tile_sizes.size());
-for (uint32_t tile_size : tile_sizes) {
+    for (uint32_t tile_size : tile_sizes) {
         points.push_back(
             {.num_threads = num_threads,
              .tile_size = tile_size,
@@ -343,6 +364,7 @@ for (uint32_t tile_size : tile_sizes) {
 std::vector<PointConfig> fixed_packet_points(
     const std::vector<uint32_t>& tile_sizes, uint32_t budget_per_core_count_one, bool large, uint32_t packet_bytes) {
     std::vector<PointConfig> points;
+    points.reserve(4 * tile_sizes.size());  // {IDMA, NOC} x {1, 6 cores}
     for (bool use_noc : {false, true}) {
         for (uint32_t num_threads : {1u, kUserDmCores}) {
             const uint32_t max_bytes = large ? budget_per_core_count_one / num_threads : budget_per_core_count_one;
