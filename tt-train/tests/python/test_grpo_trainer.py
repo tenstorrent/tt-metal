@@ -2678,3 +2678,421 @@ def test_qwen3_builds_load_and_resume_fp32_master_weights(fresh_device_mesh, tmp
         _assert_same_values(_gathered(resumed), loaded)
         del resumed
         ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+# ---------------------------------------------------------------------------
+# Configurable GRPO loss terms (#69968): asymmetric clipping, token_mean
+# normalization, Schulman k3 KL penalty, and probability-ratio masking.
+# ---------------------------------------------------------------------------
+
+
+def test_grpo_config_loss_term_defaults_and_validation(expect_error):
+    default_cfg = GRPOConfig(**_HOST_GRPO_CONFIG)
+    assert default_cfg.epsilon_high is None
+    assert default_cfg.loss_type == "per_completion"
+    assert default_cfg.kl_coef == 0.0
+    assert default_cfg.ratio_mask_min is None
+    assert default_cfg.ratio_mask_max is None
+
+    full_cfg = GRPOConfig(
+        **{
+            **_HOST_GRPO_CONFIG,
+            "epsilon": 0.2,
+            "epsilon_high": 0.28,
+            "loss_type": "token_mean",
+            "kl_coef": 0.01,
+            "ratio_mask_min": 0.5,
+            "ratio_mask_max": 2.0,
+        }
+    )
+    assert full_cfg.epsilon_high == 0.28
+    assert full_cfg.loss_type == "token_mean"
+    assert full_cfg.kl_coef == 0.01
+    assert full_cfg.ratio_mask_min == 0.5
+    assert full_cfg.ratio_mask_max == 2.0
+
+    for bad_overrides, pattern in (
+        ({"epsilon": -0.1}, "'epsilon' must be >= 0.0"),
+        ({"epsilon_high": -0.05}, "'epsilon_high' must be >= 0.0"),
+        ({"loss_type": "unknown"}, "'loss_type' must be one of"),
+        ({"kl_coef": -0.01}, "'kl_coef' must be >= 0.0"),
+        ({"ratio_mask_min": 0.0}, "'ratio_mask_min' must be > 0.0"),
+        ({"ratio_mask_max": -1.0}, "'ratio_mask_max' must be > 0.0"),
+        ({"ratio_mask_min": 2.0, "ratio_mask_max": 0.5}, "'ratio_mask_min'"),
+    ):
+        with expect_error(ValueError, pattern):
+            GRPOConfig(**{**_HOST_GRPO_CONFIG, **bad_overrides})
+
+
+def test_clipping_stats_asymmetric_upper_bound():
+    from ttml.trainers.grpo_trainer.grpo_trainer import clipping_stats
+
+    # ratio = exp(old - new). Choose old = 0, new = -log(ratio).
+    ratios = np.array([[1.25, 1.30, 0.85, 0.75], [1.25, 1.30, 0.85, 0.75]], dtype=np.float32)
+    old_np = np.zeros_like(ratios)
+    new_np = -np.log(ratios)
+    mask_np = np.ones_like(ratios)
+    adv_np = np.array([1.0, -1.0], dtype=np.float32)
+
+    # Symmetric eps=0.2 clips 1.25 and 1.30 for adv>0, and 0.75 for adv<0.
+    _, sym_clipped = clipping_stats(old_np, new_np, mask_np, adv_np, eps=0.2)
+    np.testing.assert_array_equal(sym_clipped, [True, True, False, False, False, False, False, True])
+
+    # Asymmetric eps=0.2, eps_high=0.28 keeps 1.25 unclipped while clipping 1.30 (adv>0) and 0.75 (adv<0).
+    _, asym_clipped = clipping_stats(old_np, new_np, mask_np, adv_np, eps=0.2, eps_high=0.28)
+    np.testing.assert_array_equal(asym_clipped, [False, True, False, False, False, False, False, True])
+
+
+def test_ratio_mask_stats_and_kl_stats():
+    from ttml.trainers.grpo_trainer.grpo_trainer import kl_stats, ratio_mask_stats
+
+    ratios = np.array([[0.4, 0.5, 1.0, 2.0, 2.5, 10.0]], dtype=np.float32)
+    old_np = np.zeros_like(ratios)
+    new_np = -np.log(ratios)
+    mask_np = np.array([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0]], dtype=np.float32)
+
+    masked = ratio_mask_stats(old_np, new_np, mask_np, ratio_mask_min=0.5, ratio_mask_max=2.0)
+    np.testing.assert_array_equal(masked, [True, False, False, False, True])
+
+    none_masked = ratio_mask_stats(old_np, new_np, mask_np)
+    np.testing.assert_array_equal(none_masked, [False, False, False, False, False])
+
+    ref_np = np.array([[1.0, 2.0, 3.0, 4.0, 5.0, 99.0]], dtype=np.float32)
+    policy_np = np.array([[1.0, 2.5, 2.5, 4.0, 6.0, 0.0]], dtype=np.float32)
+    d = np.array([0.0, 0.5, -0.5, 0.0, 1.0], dtype=np.float32)
+    expected_kl = np.exp(d) - d - 1.0
+    np.testing.assert_allclose(kl_stats(policy_np, ref_np, mask_np), expected_kl, rtol=1e-6, atol=1e-6)
+
+
+def test_count_batch_unmasked_tokens_respects_loss_mask():
+    from ttml.trainers.grpo_trainer.grpo_trainer import RolloutBatch, _count_batch_unmasked_tokens
+
+    batch = RolloutBatch(
+        weight_version=0,
+        prompts=[[1, 2], [3, 4]],
+        completions=[[10, 11, 12], [20, 21]],
+        logprobs=np.zeros((2, 3), dtype=np.float32),
+    )
+    assert _count_batch_unmasked_tokens(batch) == 5.0
+
+    batch.loss_mask = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    assert _count_batch_unmasked_tokens(batch) == 3.0
+
+
+def test_train_loop_host_wires_token_mean_kl_and_ratio_mask_metrics(monkeypatch):
+    """Host loop passes step_total_tokens and nlog_ref into _compute_loss_and_backward and logs kl_mean & ratio_masked_frac."""
+    captured_calls = []
+
+    def fake_loss_and_backward(self, nlog_new, m, old, adv, n, *, nlog_ref=None, step_total_tokens=None):
+        captured_calls.append(
+            {"global_len": n, "has_ref": nlog_ref is not None, "step_total_tokens": step_total_tokens}
+        )
+
+    monkeypatch.setattr(GRPOTrainer, "_compute_loss_and_backward", fake_loss_and_backward)
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_ref_nlog_probs",
+        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.full(inputs.shape, 0.5, np.float32)),
+    )
+
+    # _run_train_loop_on_host monkeypatches _compute_loss_and_backward, so install our spy cleanly via wrapper.
+    from ttml.trainers import GRPOMonitor
+
+    cfg = GRPOConfig(
+        **{
+            **_HOST_GRPO_CONFIG,
+            "num_iterations": 1,
+            "epsilon": 0.2,
+            "epsilon_high": 0.28,
+            "loss_type": "token_mean",
+            "kl_coef": 0.01,
+            "ratio_mask_min": 0.5,
+            "ratio_mask_max": 2.0,
+        }
+    )
+    recorded = {}
+
+    class _Monitor(GRPOMonitor):
+        def on_step_end(self, trainer, step, **kwargs):
+            recorded[step] = kwargs
+
+    class _Optimizer:
+        def get_lr(self):
+            return 1e-4
+
+        def step(self):
+            pass
+
+        def zero_grad(self):
+            pass
+
+    class _Source(RolloutBatchSource):
+        def __iter__(self):
+            yield _host_scored_batch()
+
+        def update_weights(self, model, step):
+            return 0.0
+
+    monitor = _Monitor(cfg)
+
+    def fake_build_policy(self, transformer_config, device_config, dataset_func):
+        self.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
+        self.tokenizer = _IdsTokenizer()
+        self._batch_layout = SimpleNamespace(
+            fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
+        )
+        self._optimizer = _Optimizer()
+        self._lr_scheduler = None
+        self._monitor_cb = monitor
+        self._completions_per_microbatch = 2
+        self._num_generation_batches = 1
+        self.rollout_batch_source = _Source()
+
+    monkeypatch.setattr(grpo_trainer_module, "init_distributed_training", lambda config, device_config: None)
+    monkeypatch.setattr(grpo_trainer_module, "is_rollout_rank", lambda config: False)
+    monkeypatch.setattr(GRPOTrainer, "_build_policy", fake_build_policy)
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_policy_nlog_probs",
+        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+    )
+
+    GRPOTrainer(
+        transformer_config=SimpleNamespace(model_type="llama"),
+        device_config=SimpleNamespace(enable_fsdp=False),
+        model_source=HF_MODEL_ID,
+        dataset_func=lambda: None,
+        config=cfg,
+        reward_funcs=[lambda completions, **_: list(_REWARDS)],
+        optimizer_dict={"type": "AdamW"},
+        callbacks=[monitor],
+    ).train()
+
+    # 2 micro-batches of 2 completions each -> both see global step_total_tokens == 4 * len(completion) == 4.0.
+    assert len(captured_calls) == 2
+    assert all(c["has_ref"] for c in captured_calls)
+    assert all(c["step_total_tokens"] == 4.0 for c in captured_calls)
+    # old_np = -(-0.5) = +0.5, new_np = 0.0 -> ratio = exp(0.5) = 1.6487 in [0.5, 2.0] -> ratio_masked_frac == 0.0.
+    assert recorded[1]["ratio_masked_frac"] == 0.0
+    # d = new_np - ref_np = -0.5 -> kl = exp(-0.5) - (-0.5) - 1.
+    expected_kl = float(np.exp(-0.5) - (-0.5) - 1.0)
+    assert recorded[1]["kl_mean"] == pytest.approx(expected_kl, rel=1e-5)
+
+
+def test_kl_coef_requires_ref_model_or_disable_adapters(expect_error):
+    """kl_coef > 0 fails fast in _compute_ref_nlog_probs when neither ref_model nor disable_adapters is present."""
+    trainer_stub = object.__new__(GRPOTrainer)
+    trainer_stub.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
+    trainer_stub._ref_model = None
+    trainer_stub._batch_layout = SimpleNamespace(mapper=None)
+    trainer_stub.config = GRPOConfig(**{**_HOST_GRPO_CONFIG, "kl_coef": 0.01})
+
+    with expect_error(ValueError, "kl_coef > 0"):
+        trainer_stub._compute_ref_nlog_probs(np.zeros((2, 4), dtype=np.uint32), np.zeros((2, 4), dtype=np.uint32))
+
+
+def test_compute_ref_nlog_probs_uses_disable_adapters_context(monkeypatch):
+    """When ref_model is None and model exposes disable_adapters(), _compute_ref_nlog_probs runs under no_grad + disable_adapters."""
+    events = []
+
+    class _FakeModel:
+        def __init__(self):
+            self._mode = RunMode.TRAIN
+            self.adapters_disabled = False
+
+        def get_run_mode(self):
+            return self._mode
+
+        def set_run_mode(self, mode):
+            self._mode = mode
+
+        def modules(self):
+            return [self]
+
+        def train(self):
+            self._mode = RunMode.TRAIN
+
+        def eval(self):
+            self._mode = RunMode.EVAL
+
+        @contextlib.contextmanager
+        def disable_adapters(self):
+            self.adapters_disabled = True
+            events.append("enter_disable")
+            try:
+                yield
+            finally:
+                self.adapters_disabled = False
+                events.append("exit_disable")
+
+    class _FakeTensor:
+        def __init__(self):
+            self.requires_grad = True
+
+        def set_requires_grad(self, flag):
+            self.requires_grad = flag
+
+    model = _FakeModel()
+    trainer_stub = object.__new__(GRPOTrainer)
+    trainer_stub.model = model
+    trainer_stub._ref_model = None
+    trainer_stub._batch_layout = SimpleNamespace(mapper=None)
+    trainer_stub.config = GRPOConfig(**{**_HOST_GRPO_CONFIG, "kl_coef": 0.01})
+
+    def fake_policy_nlog_probs(m, inputs, targets, **kwargs):
+        events.append(("forward", m.adapters_disabled, m.get_run_mode()))
+        return _FakeTensor()
+
+    monkeypatch.setattr(grpo_trainer_module, "policy_nlog_probs", fake_policy_nlog_probs)
+    monkeypatch.setattr(grpo_trainer_module, "no_grad", contextlib.nullcontext)
+
+    out = trainer_stub._compute_ref_nlog_probs(np.zeros((2, 4), dtype=np.uint32), np.zeros((2, 4), dtype=np.uint32))
+    assert out.requires_grad is False
+    assert events == ["enter_disable", ("forward", True, RunMode.EVAL), "exit_disable"]
+    assert model.get_run_mode() == RunMode.TRAIN
+    assert model.adapters_disabled is False
+
+
+def _torch_reference_grpo_loss(
+    old_np: np.ndarray,
+    new_np: np.ndarray,
+    mask_np: np.ndarray,
+    adv_np: np.ndarray,
+    *,
+    completions_batch_len: int,
+    eps: float,
+    eps_high: float | None = None,
+    loss_type: str = "per_completion",
+    step_total_tokens: float | None = None,
+    ref_np: np.ndarray | None = None,
+    kl_coef: float = 0.0,
+    ratio_mask_min: float | None = None,
+    ratio_mask_max: float | None = None,
+):
+    hi = eps if eps_high is None else eps_high
+    nlog_old = torch.tensor(old_np, dtype=torch.float32)
+    nlog_new = torch.tensor(new_np, dtype=torch.float32, requires_grad=True)
+    mask = torch.tensor(mask_np, dtype=torch.float32)
+    adv = torch.tensor(adv_np[:, None], dtype=torch.float32)
+
+    ratio = torch.exp(nlog_old - nlog_new)
+    clipped = torch.clamp(ratio, 1.0 - eps, 1.0 + hi)
+    surr = torch.minimum(ratio * adv, clipped * adv)
+
+    obj = surr
+    if kl_coef > 0.0 and ref_np is not None:
+        nlog_ref = torch.tensor(ref_np, dtype=torch.float32)
+        d = torch.clamp(nlog_new - nlog_ref, -20.0, 20.0)
+        kl = torch.exp(d) - d - 1.0
+        obj = surr - kl_coef * kl
+
+    eff_mask = mask.clone()
+    with torch.no_grad():
+        if ratio_mask_min is not None:
+            eff_mask = eff_mask * (ratio >= ratio_mask_min).float()
+        if ratio_mask_max is not None:
+            eff_mask = eff_mask * (ratio <= ratio_mask_max).float()
+
+    if loss_type == "token_mean":
+        denom = max(float(step_total_tokens if step_total_tokens is not None else 1.0), 1.0)
+        weight = eff_mask
+    else:
+        tokens_per_comp = torch.clamp(mask.sum(dim=1, keepdim=True), min=1.0)
+        weight = eff_mask / tokens_per_comp
+        denom = float(completions_batch_len)
+
+    loss = -(obj * weight).sum() / denom
+    loss.backward()
+    return float(loss.item()), nlog_new.grad.detach().numpy()
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize(
+    "case_name,loss_kwargs",
+    [
+        ("asymmetric_clip", {"eps_high": 0.28}),
+        ("token_mean", {"loss_type": "token_mean", "step_total_tokens": 12.0}),
+        ("kl_penalty", {"kl_coef": 0.01}),
+        ("ratio_mask", {"ratio_mask_min": 0.5, "ratio_mask_max": 2.0}),
+        (
+            "full_recipe",
+            {
+                "eps_high": 0.28,
+                "loss_type": "token_mean",
+                "step_total_tokens": 12.0,
+                "kl_coef": 0.01,
+                "ratio_mask_min": 0.5,
+                "ratio_mask_max": 2.0,
+            },
+        ),
+    ],
+)
+def test_compute_grpo_loss_device_matches_torch_reference(case_name, loss_kwargs):
+    """Device parity test on TT hardware for all #69968 loss terms and their backward gradients."""
+    B, Tp = 2, 32
+    # Carefully chosen ratios spanning <0.5, [0.5, 0.8), [0.8, 1.2), (1.2, 1.28), (1.28, 2.0), >2.0
+    # so every regime (ratio mask, asymmetric clip, unclipped, KL) is exercised simultaneously.
+    target_ratios_row0 = [0.40, 0.70, 1.00, 1.24, 1.35, 2.40]
+    target_ratios_row1 = [0.35, 0.75, 0.95, 1.25, 1.50, 2.20]
+    old_np = np.zeros((B, Tp), dtype=np.float32)
+    new_np = np.zeros((B, Tp), dtype=np.float32)
+    ref_np = np.zeros((B, Tp), dtype=np.float32)
+    mask_np = np.zeros((B, Tp), dtype=np.float32)
+    for row_idx, rlist in enumerate((target_ratios_row0, target_ratios_row1)):
+        for col_idx, r in enumerate(rlist):
+            old_np[row_idx, col_idx] = 2.0
+            new_np[row_idx, col_idx] = 2.0 - float(np.log(r))
+            ref_np[row_idx, col_idx] = 2.0 - 0.15 * (col_idx - 2)
+            mask_np[row_idx, col_idx] = 1.0
+    adv_np = np.array([1.2, -0.8], dtype=np.float32)
+
+    use_kl = loss_kwargs.get("kl_coef", 0.0) > 0.0
+    ref_loss, ref_grad = _torch_reference_grpo_loss(
+        old_np,
+        new_np,
+        mask_np,
+        adv_np,
+        completions_batch_len=B,
+        eps=0.2,
+        ref_np=ref_np if use_kl else None,
+        **loss_kwargs,
+    )
+
+    nlog_old = ttml.autograd.Tensor.from_numpy(old_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    nlog_old.set_requires_grad(False)
+    nlog_new = ttml.autograd.Tensor.from_numpy(new_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    nlog_new.set_requires_grad(True)
+    mask = ttml.autograd.Tensor.from_numpy(mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16)
+    mask.set_requires_grad(False)
+    adv_val = grpo_trainer_module.upload_micro_advantages(adv_np, None, 1)
+    adv_ttml = ttml.autograd.create_tensor(adv_val, requires_grad=False)
+    nlog_ref = None
+    if use_kl:
+        nlog_ref = ttml.autograd.Tensor.from_numpy(ref_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+        nlog_ref.set_requires_grad(False)
+
+    trainer_stub = object.__new__(GRPOTrainer)
+    loss = trainer_stub._compute_grpo_loss(
+        nlog_old,
+        nlog_new,
+        mask,
+        adv_ttml,
+        B,
+        0.2,
+        ddp_world_size=1,
+        nlog_probs_ref=nlog_ref,
+        **loss_kwargs,
+    )
+    loss.backward(retain_graph=False)
+    actual_loss = float(loss.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+    actual_grad = ttnn.to_torch(nlog_new.get_grad()).float().numpy()
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    assert actual_loss == pytest.approx(ref_loss, rel=2e-2, abs=1e-2), f"{case_name}: loss mismatch"
+    np.testing.assert_allclose(actual_grad, ref_grad, rtol=3e-2, atol=2e-3, err_msg=f"{case_name}: grad mismatch")
+    # Explicitly verify exact zero gradient on ratio-masked tokens (col 0: <0.5, col 5: >2.0) and pad tokens (col 6+).
+    if loss_kwargs.get("ratio_mask_min") is not None:
+        np.testing.assert_array_equal(actual_grad[:, 0], 0.0)
+    if loss_kwargs.get("ratio_mask_max") is not None:
+        np.testing.assert_array_equal(actual_grad[:, 5], 0.0)
+    np.testing.assert_array_equal(actual_grad[:, 6:], 0.0)
