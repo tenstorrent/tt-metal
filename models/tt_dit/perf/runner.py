@@ -19,6 +19,7 @@ from .spec import ReferenceFreeModelPerfSpec, SpecError, is_tt_machine
 # model_name -> the module that registers its runners
 MODEL_MODULES = {
     "wan2.2": "models.tt_dit.perf.runners.wan2_2",
+    "minimax-h3": "models.tt_dit.perf.runners.minimax_h3",
 }
 
 _RUNNERS: dict[tuple[str, str], type[Runner]] = {}

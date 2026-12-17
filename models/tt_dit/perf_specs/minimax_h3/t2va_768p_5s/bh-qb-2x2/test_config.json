@@ -1,0 +1,57 @@
+{
+  "note": "Naive QuietBox 2 bring-up: test_pipeline_minimax_h3.py test_t2va_end_to_end at 16:9 5 s, on _PRESETS_BH[(2, 2)]. Time bounds are estimates (block test: 7.57 s per warm forward x 49) and report-only until a --generate_baseline run replaces them.",
+  "model_name": "minimax-h3",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "default"
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2va-768p-5s",
+    "task": "t2va",
+    "prompt": "A red fox trots across a snowy field at dawn, its breath visible in the cold air. The low sun throws long blue shadows behind it, and loose snow lifts from each footfall.",
+    "seeds": [
+      0
+    ],
+    "width": 1344,
+    "height": 768,
+    "num_frames": 124,
+    "num_inference_steps": 50
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "timing": {
+      "warmup_runs": 1,
+      "timed_runs": 1
+    },
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.denoising_s": {
+      "high": 600.0,
+      "gate": "report",
+      "unit": "s",
+      "note": "estimate: 49 forwards x 7.57 s = 371 s, before any 2x2 tuning"
+    },
+    "time.total_s": {
+      "high": 900.0,
+      "gate": "report",
+      "unit": "s",
+      "note": "estimate: no stage is coresident on the 2x2, so each request reloads the text encoder, DiT and VAE"
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    }
+  }
+}
