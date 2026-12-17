@@ -432,9 +432,9 @@ def _xlogy_denormal_stimuli_specs():
     # +0, the smallest and the largest positive denormal, then FLT_MIN and 1.0 as finite
     # controls, then the smallest and the largest negative denormal. in0 is the positive ramp,
     # so the golden is -inf on lanes 0-2, in0 * ln(FLT_MIN) on lane 3, 0 on lane 4 and NaN on
-    # lanes 5-6. Lanes 1-2 pin the exexp(Biased) == 0 test of _calculate_log_body_on_reg_: an
-    # `in1 == 0.0F` test would return a finite in0 * ~-88 there (see its docstring), and
-    # _xlogy's golden flushes a positive denormal in1 to match the kernel. Lanes 5-6 pin the
+    # lanes 5-6. Lanes 1-2 pin calculate_log_body's +-0/subnormal -> -inf path (its input
+    # normalization flushes them to +0, then maps +0 to -inf), and _xlogy's golden flushes a
+    # positive denormal in1 to match the kernel. Lanes 5-6 pin the
     # NaN guard: `in1 < 0.0f` reads the sign bit of the unflushed register, so a negative
     # denormal is NaN, as log of a negative is, and the golden does not flush it. Only a
     # 32-bit input into a 32-bit Dest carries a denormal to the SFPU; on the datacopy path a

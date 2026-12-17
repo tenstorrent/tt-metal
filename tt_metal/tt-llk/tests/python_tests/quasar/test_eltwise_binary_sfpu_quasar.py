@@ -439,7 +439,7 @@ def test_eltwise_binary_sfpu_int_quasar(
 
 
 # ===========================================================================
-# Family 2 — float ops (add, sub, rsub, mul, div, atan2, copy_dest). Ported from test_sfpu_binary_float_quasar.py.
+# Family 2 — float ops (add, sub, rsub, mul, div, atan2, xlogy, copy_dest). Ported from test_sfpu_binary_float_quasar.py.
 # add/sub route the SFPU calculate_sfpu_binary ADD/SUB path (tenstorrent/tt-metal#49883).
 # Operand/result tile-index variants exercise result-over-operand aliasing.
 # ===========================================================================
@@ -461,7 +461,7 @@ def _get_valid_float_formats_dest_acc():
 
 def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
     """Map [0,1) uniform stimuli into op-appropriate ranges (div: ±[0.25,4] + special
-    lanes; atan2: ±5; add/sub/mul: ±250)."""
+    lanes; atan2: ±5; xlogy: x ±8, y log-uniform [1e-4,10]; add/sub/mul: ±250)."""
     torch_format = format_dict[data_format]
     if mathop == MathOperation.SfpuAtan2:
         # atan2(y, x): y = tile src0_idx, x = tile src1_idx. Signed ±5 gives mixed
@@ -479,6 +479,19 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
             flat[src0_idx * MAX_TILE_ELEMENTS + lane] = dividend
             flat[src1_idx * MAX_TILE_ELEMENTS + lane] = divisor
         return flat.reshape(scaled.shape)
+    if mathop == MathOperation.SfpuXlogy:
+        # xlogy(x, y) = x * ln(y): x in ±8, y log-uniform in [1e-4, 10] (matches the sfpu_domains span).
+        flat = src_A.to(torch.float32).flatten().clone()
+        x_lo = src0_idx * MAX_TILE_ELEMENTS
+        y_lo = src1_idx * MAX_TILE_ELEMENTS
+        flat[x_lo : x_lo + MAX_TILE_ELEMENTS] = (
+            flat[x_lo : x_lo + MAX_TILE_ELEMENTS] - 0.5
+        ) * 16.0
+        ln_lo, ln_hi = math.log(1e-4), math.log(10.0)
+        flat[y_lo : y_lo + MAX_TILE_ELEMENTS] = torch.exp(
+            flat[y_lo : y_lo + MAX_TILE_ELEMENTS] * (ln_hi - ln_lo) + ln_lo
+        )
+        return flat.to(torch_format).reshape(src_A.shape)
     # SfpuElwadd / SfpuElwsub / SfpuElwrsub / SfpuElwmul / SfpuCopyDest — symmetric ±250 range.
     scaled = ((src_A.to(torch.float32) - 0.5) * 500.0).to(torch_format)
     return scaled.flatten().reshape(scaled.shape)
@@ -487,7 +500,7 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
 def _prepare_float_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop):
     """Float stimuli: uniform [0,1) mapped to op-appropriate ranges by
     _prepare_float_inputs (div: ±[0.25,4] + special lanes; atan2: ±5;
-    add/sub/mul: ±250)."""
+    xlogy: x ±8, y log-uniform [1e-4,10]; add/sub/mul: ±250)."""
     spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -517,6 +530,9 @@ def _check_div_special_cases(res_tensor):
 
 _DIV_FP32_MAX_ULP = 4
 
+_XLOGY_FP32_MAX_ULP = 2
+_XLOGY_BF16_MAX_ULP = 1
+
 _FLOAT_VARIANTS = _get_valid_float_formats_dest_acc()
 _FLOAT_MATHOPS = [
     MathOperation.SfpuElwadd,
@@ -525,6 +541,7 @@ _FLOAT_MATHOPS = [
     MathOperation.SfpuElwmul,
     MathOperation.SfpuElwdiv,
     MathOperation.SfpuAtan2,
+    MathOperation.SfpuXlogy,
     MathOperation.SfpuCopyDest,
 ]
 
@@ -594,7 +611,7 @@ def test_eltwise_binary_sfpu_float_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    """Binary SFPU float ops (add, sub, rsub, mul, div, atan2, copy_dest)."""
+    """Binary SFPU float ops (add, sub, rsub, mul, div, atan2, xlogy, copy_dest)."""
     format_variant = resolve_quasar_sfpu_variant(
         MathOperation.SfpuElwadd, formats, dest_acc
     )
@@ -606,12 +623,21 @@ def test_eltwise_binary_sfpu_float_quasar(
     )
     # A 32-bit Dest DIV runs two Newton-Raphson steps in every approximation mode; the
     # default 5% tolerance would also pass the bare LUT seed, so gate it by ULP instead.
-    max_ulp = (
-        _DIV_FP32_MAX_ULP
-        if mathop == MathOperation.SfpuElwdiv
+    if (
+        mathop == MathOperation.SfpuElwdiv
         and formats.output_format == DataFormat.Float32
-        else None
-    )
+    ):
+        max_ulp = _DIV_FP32_MAX_ULP
+    elif mathop == MathOperation.SfpuXlogy:
+        # The 5% tolerance also passes the old cubic log, so gate on ULP to require the
+        # accurate log (matches the BH SfpuXlogy budget: fp32 2, bf16 1).
+        max_ulp = (
+            _XLOGY_FP32_MAX_ULP
+            if formats.output_format == DataFormat.Float32
+            else _XLOGY_BF16_MAX_ULP
+        )
+    else:
+        max_ulp = None
     _run_sfpu_binary_llk_golden(
         formats,
         dest_acc,

@@ -1881,6 +1881,11 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // Forwards APPROXIMATION_MODE to _init_reciprocal_ (LUT-only vs Newton).
         sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::DIV>();
     }
+    else if constexpr (OP == BinaryOp::XLOGY)
+    {
+        // Programs the mode-dependent log coefficients the XLOGY calculate step reads.
+        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::XLOGY, is_fp32_dest_acc_en>();
+    }
     else if constexpr (quasar_binary_op_is_max_min(OP))
     {
         _init_binary_max_min_();
@@ -2105,9 +2110,9 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
 {
     static_assert(
         TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL ||
-            OP == BinaryOp::MUL_SM_SHIFT23 || OP == BinaryOp::DIV || OP == BinaryOp::GT || OP == BinaryOp::LT || OP == BinaryOp::LE || OP == BinaryOp::GE ||
-            OP == BinaryOp::ATAN2 || OP == BinaryOp::COPY_DEST || OP == BinaryOp::GCD || OP == BinaryOp::LCM || quasar_binary_op_is_quant(OP) ||
-            quasar_binary_op_is_max_min(OP),
+            OP == BinaryOp::MUL_SM_SHIFT23 || OP == BinaryOp::DIV || OP == BinaryOp::XLOGY || OP == BinaryOp::GT || OP == BinaryOp::LT || OP == BinaryOp::LE ||
+            OP == BinaryOp::GE || OP == BinaryOp::ATAN2 || OP == BinaryOp::COPY_DEST || OP == BinaryOp::GCD || OP == BinaryOp::LCM ||
+            quasar_binary_op_is_quant(OP) || quasar_binary_op_is_max_min(OP),
         "This Quasar binary SFPU operation requires 32x32 tiles");
 
     if constexpr (BCAST_TYPE != BroadcastType::NONE)
@@ -2308,6 +2313,21 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
             TILE_SHAPE,
             calculate_sfpu_binary_div,
             (APPROXIMATION_MODE, BinaryOp::DIV, ITERATIONS, is_fp32_dest_acc_en),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            vector_mode);
+    }
+    else if constexpr (OP == BinaryOp::XLOGY)
+    {
+        // x * ln(y); stores raw like BH, so Default rounding only.
+        static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "XLOGY stores raw, so it implements Default rounding only");
+        SFPU_BINARY_CALL_TINY_TILE(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            TILE_SHAPE,
+            calculate_sfpu_binary,
+            (APPROXIMATION_MODE, BinaryOp::XLOGY, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
             dst_tile,

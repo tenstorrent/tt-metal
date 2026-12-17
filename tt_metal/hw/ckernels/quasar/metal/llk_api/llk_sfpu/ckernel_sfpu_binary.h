@@ -12,6 +12,7 @@
 #include "ckernel_sfpu_add.h"
 #include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
@@ -76,7 +77,7 @@ inline void calculate_sfpu_binary_two_row(
 }
 
 /**
- * @brief LLK caller for binary SFPU operations, currently supports ADD, SUB, RSUB, MUL and DIV.
+ * @brief LLK caller for binary SFPU operations, currently supports ADD, SUB, RSUB, MUL, DIV and XLOGY.
  *
  * @note DIV special cases (matching BH semantics):
  *   - 0 / 0 -> NaN
@@ -87,7 +88,7 @@ inline void calculate_sfpu_binary_two_row(
  * TILE_SHAPE is Quasar-only and comes last.
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
- * @tparam BINOP: selects which binary op to compute (ADD, SUB, RSUB, MUL or DIV)
+ * @tparam BINOP: selects which binary op to compute (ADD, SUB, RSUB, MUL, DIV or XLOGY)
  * @tparam ITERATIONS: number of sfpi rows to process (one call per face)
  * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB)
  * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
@@ -105,8 +106,8 @@ inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL ||
-            BINOP == BinaryOp::DIV,
-        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL and DIV");
+            BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY,
+        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL, DIV and XLOGY");
     static_assert(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
@@ -128,7 +129,11 @@ inline void calculate_sfpu_binary(
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        // XLOGY re-reads in0 after the log body (see below), so its top load is dead; skip it.
+        sfpi::vFloat in0;
+        if constexpr (BINOP != BinaryOp::XLOGY) {
+            in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        }
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
         sfpi::vFloat result = 0.0f;
 
@@ -162,6 +167,15 @@ inline void calculate_sfpu_binary(
                 // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
                 result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
+        } else if constexpr (BINOP == BinaryOp::XLOGY) {
+            // Accurate ln(in1) (log(1)==0); in0/in1 re-read after to keep them off the lreg-heavy log body.
+            result = calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, is_fp32_dest_acc_en>(
+                in1, 0 /*log_base_scale_factor*/);
+            result = result * sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+            sfpi::vFloat in1_r = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+            // calculate_log_body already returns NaN for a NaN in1; this only adds ln(negative) = NaN.
+            v_if(in1_r < 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
         }
 
         if constexpr (
@@ -293,17 +307,21 @@ inline void calculate_sfpu_binary_div(
 
 /**
  * @brief Initialisation hook for binary SFPU kernels.
- * For DIV, programs the Newton-Raphson reciprocal constant; no-op for MUL.
+ * For DIV, programs the Newton-Raphson reciprocal constant; for XLOGY, the log coefficients; no-op for MUL.
  *
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
+ * @tparam is_fp32_dest_acc_en: selects the mode-dependent log coefficients for XLOGY.
+ *   The default lets two-arg Quasar callers compile.
  */
-template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP>
+template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP, [[maybe_unused]] bool is_fp32_dest_acc_en = false>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV) {
         // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
         // needed in every mode, not just the non-approximate one.
         _init_reciprocal_</*APPROXIMATION_MODE=*/false>();
+    } else if constexpr (BINOP == BinaryOp::XLOGY) {
+        log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, is_fp32_dest_acc_en>();
     }
 }
 

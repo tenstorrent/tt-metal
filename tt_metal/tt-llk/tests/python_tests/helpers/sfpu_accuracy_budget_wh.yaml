@@ -1798,9 +1798,14 @@ SfpuSnakeBeta:
 - {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 4}
 SfpuXlogy:
-- {output: Float16, metric: TOLERANCE, atol: 0.12, note: 0.0989 measured}
-- {output: Float16_b, metric: TOLERANCE, atol: 0.6}
-- {output: Float32, metric: TOLERANCE, atol: 0.14, note: '0.116 measured, ~20% margin'}
+- {output: Float16_b, measured: 1, note: max 1 ULP}
+- {output: Float32, measured: 65536, note: max 65536 ULP}
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 2}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 0}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 2}
 Sigmoid:
 - {input: Float16, output: Float16, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 7}]}
 - {input: Float16, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
