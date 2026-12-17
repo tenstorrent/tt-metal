@@ -325,8 +325,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     const bool fused_bfp4 = cfg.y_l1 && !cfg.weights_bf8;
     const bool glm = fused_bfp4 && cfg.hidden == 6144 && cfg.intermediate == 2048 && cfg.num_global_experts == 256;
     const bool interleave = glm && E == 16 && cfg.max_tokens == 10240;
-    // On the 8x4 stage, a second full block in flight stalls streaming combine at 5K.
-    const bool short_window = glm && E == 8 && cfg.max_tokens == 5120;
+    // On GLM 8x4 the single-block window helps at 5K and with INT8 routed rows at 10K.
+    const bool short_window =
+        glm && E == 8 &&
+        (cfg.max_tokens == 5120 || (cfg.max_tokens == 10240 && cfg.y_quant == quantized_row::Format::Int8));
     const bool limit_start = fused_bfp4 && cfg.hidden == 5120 && cfg.intermediate == 2304 && E == 12 &&
                              cfg.num_global_experts == 384 && cfg.max_tokens == 8192;
     options["alternate_unpinned_loads"] = interleave;
