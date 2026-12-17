@@ -1,0 +1,32 @@
+PASSLINE-2052 (2026-12-16 21:25 PST, task 2052; written before any clip of this task is opened; not rewritten once one is)
+
+The case: HyperFlow H3 Flash, 10 s 1344x768 (243 frames), 6 forwards, padded 79872, start + last pictures. Arm = the balanced
+pins at 79872 (FLASH_BALANCED_RUNGS gets ("ref2va", 4, 8): (79872,); 6-forward jobs only) against as served, same video and
+audio noise, one job. Cells: voice (voice reference, as served) and sheet (picture sheet reference). Seeds 42, 43, 44 (saved
+job 5 sound, device job 1) and 52 (device job 1). Lines are RULE-1809's, copied: a line is read on each seed; missed on 2 or 3
+of 3 seeds it is a miss (line 3: on any seed). Seed 52 is a fourth read of every line; a miss there counts as a miss on one seed.
+ 1. seconds: the arm's mean clip time (single clip, same job) is at least 0.3 s under as served; and the 10-at-once row (e2e/10)
+    is read in job 2 and must show at least 0.3 s a clip too.
+ 2. still-pixel flicker (h3_clip_measures.still_flicker): arm at most 1.10 x as served.
+ 3. background stability (h3_bg_stability, pair as served / arm, ratio_mean): at most 1.10 on EACH seed. A cell that swims does
+    not land.
+ 4. start picture at frames 0 / 8 / 24 / 120 (h3_clip_measures.picture_offsets): luma within 2.0 grey levels of as served,
+    detail at least 90% of as served.
+ 5. last frame: PSNR against the last picture not more than 1.0 dB under as served.
+ 6. VBench (fasth3-score): mean imaging_quality not more than 0.004 under as served, motion_smoothness not more than 0.001 under
+    (CPU rescore for a line within 0.002 of its bar).
+ 7. the sound's own quality: full length, speech or sound present (not silent, not noise only), level (rms, dB) within 1.0 dB of
+    as served, share of clipped samples not more than 0.05 percentage points over as served; unread_loud_s (task 2047's
+    reader) of the arm not more than as served's + 0.5 s.
+ 8. voice cell: ECAPA cosine against the reference voice (tt-project/t1735/measure1735.py): the arm holds >= 0.68 on as many seeds
+    as as served, and its mean cosine is not lower than as served's by more than as served's own seed spread (max - min).
+    Words (share of the line understood): the arm not lower than as served's mean by more than 0.15.
+ 9. sheet cell: the sheet's character (ginger tabby with white paws) is in the clip at frames 8 / 24 / 60 / 120 / 180 / 235 on as
+    many seeds as as served.
+10. the look, side by side (as served | arm) at frames 8 / 60 / 120 / 180 / 240: a miss when the arm shows a defect as served
+    does not: smeared or blurred subject, broken or doubled shape, bands or blocks, colour cast, background that slides or is
+    repainted.
+Verdict: a cell passes with no line missed. The pins land (on by default for exactly the 6-forward 79872 cell) only if BOTH cells
+pass. A first-pass miss is reported, never a drop. A clear miss on any line closes the lever. Pair PSNR and sound cosine
+against as served are a first pass, reported, never a line. The as-served arm stands for dense.
+luma lines are read on raw clips; the serving host corrects them for users.
