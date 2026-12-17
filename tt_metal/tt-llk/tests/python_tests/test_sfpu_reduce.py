@@ -776,8 +776,8 @@ def _run_integer_reduce(
     return golden_tensor[:, 0], res_tensor[:, 0]
 
 
-# Int32 MAX/MIN maps operands through the swap-order map (int32_to_swap_order) before a plain SFPSWAP,
-# so the full Int32 range orders correctly, including INT32_MIN.
+# Int32 MAX/MIN orders the full Int32 range correctly, including INT32_MIN: rows map operands through the
+# swap-order map (int32_to_swap_order) before a plain SFPSWAP, columns rank raw words and select by sign bit.
 #
 @pytest.mark.parametrize(
     "mathop", [MathOperation.ReduceColumn, MathOperation.ReduceRow]
@@ -897,10 +897,10 @@ class SignBoundaryRow:
     others: tuple[int, ...]
 
 
-# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN reduce, rows and
-# columns on both arches, remaps negative values so that SFPSWAP orders them correctly (see
-# int32_to_swap_order); that turns -1 into -0, which only works if -0 is ranked just below 0. Random data
-# almost never tests it.
+# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN row reduce
+# remaps negative values so that SFPSWAP orders them correctly (see int32_to_swap_order); that turns -1
+# into -0, which only works if -0 is ranked just below 0. Column reduces pick by sign bit, so these rows also
+# cover the sign boundary there. Random data almost never tests it.
 SIGN_BOUNDARY_ROWS = [
     SignBoundaryRow(fill=-1, others=(0,)),  # max 0, min -1
     SignBoundaryRow(fill=0, others=(-1,)),  # max 0, min -1

@@ -1004,7 +1004,8 @@ inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t
  * representation seen by SFPSWAP (float, or the non-negative sign-magnitude range for UInt16)
  * is identical for MAX and MIN, so flipping bit 8 cleanly inverts the result for every format that
  * reaches here. Int32 and UInt32 MAX/MIN do not use this function; they take the dedicated
- * order-map path (perform_reduce_row_max_min_int32_uint32 / calculate_reduce_max_min_int32_uint32_col).
+ * paths (perform_reduce_row_max_min_int32_uint32 for rows with the order map,
+ * calculate_reduce_max_min_int32_uint32_col for columns without it).
  *
  * @tparam pool_type MAX or MIN.
  * @tparam INSTRUCTION_MODE Load/store instruction mode (FP32, FP16B or UINT16)
@@ -1569,8 +1570,8 @@ inline void fold_int_col_group_tail() {
  *        range (including INT32_MIN and bit-31-set UInt32).
  *
  * No order map: SFPSWAP ranks the raw words as sign-magnitude, which agrees with two's-complement (Int32) and unsigned
- * (UInt32) order except inside the bit-31-set half, where it is reversed. So one SFPSWAP tournament tracks the
- * sign-magnitude max hi and min lo of each column, and the true MAX is picked per lane by the sign bit:
+ * (UInt32) order except that the words with bit 31 set rank in reverse, below the rest. So one SFPSWAP tournament
+ * tracks the sign-magnitude max hi and min lo of each column, and the true MAX is picked per lane by the sign bit:
  *   Int32:  hi if hi >= 0, else lo (all negative: the reversed order makes lo the largest).
  *   UInt32: lo if lo has bit 31 set (some word >= 2^31: lo is the largest of those), else hi.
  * MIN = ~MAX(~x): every load is complemented and so is the result.
@@ -1595,12 +1596,19 @@ inline void calculate_reduce_max_min_int32_uint32_col() {
     constexpr bool invert = (pool_type == PoolType::MIN);
 
     // min to VD, max to VC for both pool types; a preceding manual column MAX may have left the direction inverted.
-    set_sfpswap_direction<false>();
+    set_sfpswap_direction<false /*invert*/>();
 
     // Column group k = manual_col_lreg(j, odd): upper face rows at UPPER[k], lower face rows at LOWER[k].
-    constexpr std::uint32_t ODD_COLUMNS = 2;
-    constexpr std::uint32_t UPPER[4] = {0, ODD_COLUMNS, 16, 16 + ODD_COLUMNS};
-    constexpr std::uint32_t LOWER[4] = {32, 32 + ODD_COLUMNS, 48, 48 + ODD_COLUMNS};
+    constexpr std::uint32_t UPPER[4] = {
+        UPPER_FACE_ADDRS[0] + COLUMN_OFFSETS[0],
+        UPPER_FACE_ADDRS[1] + COLUMN_OFFSETS[1],
+        UPPER_FACE_ADDRS[2] + COLUMN_OFFSETS[2],
+        UPPER_FACE_ADDRS[3] + COLUMN_OFFSETS[3]};
+    constexpr std::uint32_t LOWER[4] = {
+        LOWER_FACE_ADDRS[0] + COLUMN_OFFSETS[0],
+        LOWER_FACE_ADDRS[1] + COLUMN_OFFSETS[1],
+        LOWER_FACE_ADDRS[2] + COLUMN_OFFSETS[2],
+        LOWER_FACE_ADDRS[3] + COLUMN_OFFSETS[3]};
 
     // Groups 0-2 use LREG3 / LREG7 (group 3's pair, not yet live) as scratch.
     start_int_col_group<0, 0 + INT_COL_HI_OFFSET, UPPER[0], UPPER[0] + ROWS_PER_LOAD, invert>();
@@ -1668,7 +1676,7 @@ inline void calculate_reduce_max_min_int32_uint32_col() {
  * @tparam pool_type The PoolType enum value (MAX or MIN). MIN uses inverted swap direction for minimum reduction.
  * @tparam reduce_dim The reduction dimension: REDUCE_COL for column-wise, REDUCE_ROW for row-wise (MAX and MIN).
  * @tparam INSTRUCTION_MODE The instruction mode for the float/unsigned formats that reach here: DEFAULT (FP32,
- * FP16B) or UINT16. Int32 and UInt32 MAX/MIN use the dedicated order-map path
+ * FP16B) or UINT16. Int32 and UInt32 MAX/MIN use the dedicated paths
  * (calculate_reduce_max_min_int32_uint32_col / perform_reduce_row_max_min_int32_uint32), and UInt16 in a 32-bit Dest
  * the manual column path (calculate_reduce_max_min_uint16), instead.
  * @param block_ct_dim Number of tiles along x axis (column tiles, default 1).
@@ -1835,10 +1843,10 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
  *        butterfly-stage window above it, all in the SFPU half [0, 16) of the replay buffer (see the slot map).
  * @note Writes reduce state that calculate_reduce reads: the SFPU half of the replay buffer, the SFPU config register
  *       (LOADMACRO sequences and the swap direction) and, depending on format and pool type, LREG12 (the UInt16 mask,
- *       the float column AVG 1/32, or the Int32 / UInt32 swap-order constant) and, for UInt32 MAX/MIN only, LREG13
- *       (0x80000000 for uint32_to_swap_order). Another SFPU op's init between this and calculate_reduce breaks it,
- *       so call it again after anything else records into the SFPU half or writes those registers (a Prgm0/Prgm1
- *       write at calculate time included).
+ *       the float column AVG 1/32, or the Int32 / UInt32 row swap-order constant) and, for UInt32 MAX/MIN rows only,
+ *       LREG13 (0x80000000 for uint32_to_swap_order). Another SFPU op's init between this and calculate_reduce
+ *       breaks it, so call it again after anything else records into the SFPU half or writes those registers (a
+ *       Prgm0/Prgm1 write at calculate time included).
  * @tparam pool_type The reduction operation, currently supported: (SUM, AVG, MAX)
  * @tparam format The data format, currently supported: (Int32, UInt32, UInt16, Float32, Float16_b)
  * @param block_ct_dim Block dimension (used for MAX reduction to specify number of columns, default is 1 for single
@@ -1854,8 +1862,8 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
     // Int32 DEST holds two's-complement for every reduction.
     // SUM and AVG load with plain INT32 so the word reaches SFPIADD (a two's-complement adder) unchanged;
     // INT32_2S_COMP applies SignMagToTwosComp on load and would corrupt two's-complement negatives.
-    // Int32 MAX/MIN dispatch to init_reduce_max_min_int32_uint32 below (plain INT32 load, swap-order map,
-    // plain SFPSWAP, correct over the full range including INT32_MIN), so they do not use INSTRUCTION_MODE here.
+    // Int32 MAX/MIN dispatch to init_reduce_max_min_int32_uint32 below (plain INT32 load, plain SFPSWAP; the row path
+    // adds the swap-order map), so they do not use INSTRUCTION_MODE here.
     constexpr InstrModLoadStore INSTRUCTION_MODE = (format == DataFormat::Float16_b)
                                                        ? InstrModLoadStore::DEFAULT
                                                        : GetSfpLoadStoreInstrMod<format, is_fp32_dest_accum_en>();
@@ -1945,22 +1953,21 @@ inline void calculate_reduce(std::uint32_t block_ct_dim = 1, std::uint32_t block
     // Int32 load/store mode per reduction. DEST holds two's-complement Int32 for every reduction.
     //   SUM (two's-complement): plain INT32 so SFPIADD (a two's-complement adder) gets the word unchanged;
     //        INT32_2S_COMP applies SignMagToTwosComp on load and would corrupt negatives.
-    //   MAX/MIN (two's-complement): plain INT32 (bits preserved), feeding the swap-order path (see
-    //        int32_max_min below: each operand is mapped into SFPSWAP's order, then plain SFPSWAPs), which is
-    //        correct over the full Int32 range including INT32_MIN. This applies to BOTH the column reduce and the row
-    //        reduce, so a multi-axis reduce (e.g. ttir.max dim=[1,2]) that chains column-then-row over the same DEST
-    //        stays consistent (both axes leave/consume plain two's-complement).
+    //   MAX/MIN (two's-complement): plain INT32 (bits preserved) for both the column and the row reduce, correct
+    //        over the full Int32 range including INT32_MIN (see int32_max_min below: the row path maps each operand
+    //        into SFPSWAP's order, the column path ranks raw words and selects by sign bit). A multi-axis reduce
+    //        (e.g. ttir.max dim=[1,2]) that chains column-then-row over the same DEST stays consistent (both
+    //        axes leave/consume plain two's-complement).
     //   AVG (two's-complement): plain INT32, like SUM, so the column sum and perform_int_average's
     //        divide-by-32 see the word unchanged.
-    //   UInt32 MAX/MIN: the same path with the UInt32 order map (to_swap_order<SwapOrder::UINT32>) on every
-    //        load, which maps unsigned order onto SFPSWAP's sign-magnitude order (that order alone would rank
-    //        words with bit 31 set below the rest).
+    //   UInt32 MAX/MIN: the same, with the row path applying the UInt32 order map (to_swap_order<SwapOrder::UINT32>)
+    //        on every load, which maps unsigned order onto SFPSWAP's sign-magnitude order (that order alone would
+    //        rank words with bit 31 set below the rest).
     constexpr bool uint32_max_min =
         (format == DataFormat::UInt32 && (pool_type == PoolType::MAX || pool_type == PoolType::MIN));
     constexpr bool int32_max_min =
         uint32_max_min || (format == DataFormat::Int32 && (pool_type == PoolType::MAX || pool_type == PoolType::MIN));
-    // Int32 and UInt32 MAX/MIN (both column and row) use the dedicated swap-order path, which loads with plain
-    // INT32 (see the per-reduction note above).
+    // Int32 and UInt32 MAX/MIN (both column and row) load with plain INT32 (see the per-reduction note above).
     constexpr InstrModLoadStore INSTRUCTION_MODE = int32_max_min ? InstrModLoadStore::INT32
                                                    : (format == DataFormat::Float16_b)
                                                        ? InstrModLoadStore::DEFAULT
@@ -1985,7 +1992,8 @@ inline void calculate_reduce(std::uint32_t block_ct_dim = 1, std::uint32_t block
     // Dispatch to appropriate reduction kernel based on PoolType
     if constexpr (pool_type == PoolType::MAX || pool_type == PoolType::MIN) {
         if constexpr (int32_max_min) {
-            // Int32 / UInt32 MAX/MIN: every load mapped into SFPSWAP's order (handles INT32_MIN and bit 31).
+            // Int32 / UInt32 MAX/MIN: the row path maps every load into SFPSWAP's order (handles INT32_MIN and bit 31);
+            // the column path ranks raw words and selects by sign bit.
             constexpr SwapOrder swap_order = uint32_max_min ? SwapOrder::UINT32 : SwapOrder::INT32;
             if constexpr (reduce_dim == ReduceDim::REDUCE_COL) {
                 // The column kernel is single-tile (32x32) and ignores block_ct_dim/block_rt_dim, so guard the
