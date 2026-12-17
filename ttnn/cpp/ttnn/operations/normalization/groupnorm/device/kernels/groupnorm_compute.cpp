@@ -49,7 +49,7 @@
 
 // Debug builds only (watcher / LLK asserts, i.e. --dev): the asserts inflate TRISC text, and GCC's IPA
 // constant-propagation clones of the per-chunk wrappers then overflow the 70 688 B kernel-config ring on the RM
-// root binary (measured up to 3.5 KB over). Production builds keep the clones: measured faster (sharded TILE
+// binary (measured up to 3.5 KB over). Production builds keep the clones: measured faster (sharded TILE
 // vae_16384x512 70.0 us vs 78.0 us without them).
 #if defined(WATCHER_ENABLED) || defined(WATCHER_NOINLINE) || defined(ENABLE_LLK_ASSERT)
 #pragma GCC optimize("no-ipa-cp-clone")
@@ -111,9 +111,6 @@ constexpr uint32_t R = get_arg(args::r);
 // and dfb::output_rm). Sharded RM untilizes each normalized chunk into the output shard.
 constexpr bool SHARDED = get_arg(args::sharded) != 0;
 constexpr bool UNTILIZE_OUT = SHARDED && IS_RM;
-// One binary per role (the unit root combines and finalizes). Compile-time so the block loop is not unswitched on
-// it (two copies of the whole per-block body would not fit the kernel-config ring under the watcher build).
-constexpr bool IS_ROOT = get_arg(args::is_root) != 0;
 // Images per statistic unit (sharded: an image band of the grid; interleaved: 1). dfb::group_stats holds
 // [rstd, mean*rstd] per image, then e.
 constexpr uint32_t NU = get_arg(args::nu);
@@ -1605,9 +1602,9 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
 // DEST window. Measured (root finalize zone): unet_rm_ip_1024x1280 whole op 27.1 -> 24.3 us with the publish hand-off;
 // mean*rstd is computed here too.
 
-constexpr auto cb_fin_out = dfb::stats_out;    // the root's writer multicasts it into dfb::group_stats
-constexpr uint32_t N_STATS = 2 * NU + 1;       // dfb::group_stats pages: [rstd, mean*rstd] per image, then e
-constexpr uint32_t E_IDX = 2 * NU;             // e's page
+constexpr auto cb_fin_out = dfb::stats_out;  // the root's writer multicasts it into dfb::group_stats
+constexpr uint32_t N_STATS = 2 * NU + 1;     // dfb::group_stats pages: [rstd, mean*rstd] per image, then e
+constexpr uint32_t E_IDX = 2 * NU;           // e's page
 
 // RAW LLK (bypasses compute_kernel_lib::matmul_block + a finalize PostComputeFn): the helper acquires DEST
 // itself after its input waits, so nothing can be staged in the DEST window ahead of the gathered partials. Here the k
@@ -1748,6 +1745,15 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
     }
 }
 
+// The unit root's combine (members skip it). The role is a runtime argument; the branch lives in this out-of-line
+// call so the block loops carry no role test to unswitch on (two copies of a per-block body would not fit the
+// kernel-config ring under the watcher build).
+NOINLINE_BLOCK_OP void finalize_if_root(bool is_root, uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
+    if (is_root) {
+        finalize_raw(inv_n_bits, eps_bits, n_img);
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -1756,6 +1762,7 @@ void kernel_main() {
     const uint32_t resident_chunks = get_arg(args::resident_chunks);
     const uint32_t inv_n_bits = get_arg(args::inv_n_bits);
     const uint32_t eps_bits = get_arg(args::eps_bits);  // common to every core; a cache hit rewrites it
+    const bool is_root = get_arg(args::is_root) != 0;
     // NU == 1 (every unit holds one image: all even shards, DRAM) folds the per-image loops to their constant trip.
     const uint32_t n_img_rt = get_arg(args::n_img);        // images of the unit (root: statistic sets)
     const uint32_t seg_img0_rt = get_arg(args::seg_img0);  // unit image of this core's first segment
@@ -1777,7 +1784,7 @@ void kernel_main() {
 
     // The constant -1 tile (bf16, in0 of the root finalize's -k and sender-sum matmuls), resident for the whole
     // kernel. Only the unit root reads it.
-    if constexpr (IS_ROOT) {
+    if (is_root) {
         DataflowBuffer neg_one_dfb(dfb::neg_one);
         eltwise_chain(
             IterationShape::one_tile(), FillScalar<Dst::D0>{-1.0f}, PackTile<output(dfb::neg_one)>{neg_one_dfb});
@@ -1858,9 +1865,7 @@ void kernel_main() {
             }
             // dfb::pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the end).
         }
-        if constexpr (IS_ROOT) {
-            finalize_raw(inv_n_bits, eps_bits, n_img);
-        }
+        finalize_if_root(is_root, inv_n_bits, eps_bits, n_img);
         {
             MaybeDeviceZoneScope("c_wait_stats");
             group_stats_dfb.wait_front(N_STATS);
@@ -2009,9 +2014,7 @@ void kernel_main() {
         }
 
         // ---------------- combine_group_stats (root) ----------------
-        if constexpr (IS_ROOT) {
-            finalize_raw(inv_n_bits, eps_bits, 1);
-        }
+        finalize_if_root(is_root, inv_n_bits, eps_bits, 1);
 
         // ---------------- expand_stats_to_channels ----------------
         bool centred = false;

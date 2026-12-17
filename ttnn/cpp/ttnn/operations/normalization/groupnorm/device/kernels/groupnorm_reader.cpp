@@ -321,7 +321,7 @@ void kernel_main() {
     [[maybe_unused]] const auto out_acc = TensorAccessor(tensor::out);
     [[maybe_unused]] const auto gamma_acc = gn_args::optional_tensor_accessor(tensor::get_token_if_present<"gamma">());
     [[maybe_unused]] const auto beta_acc = gn_args::optional_tensor_accessor(tensor::get_token_if_present<"beta">());
-    Noc noc;
+    Noc noc = gn_args::runtime_noc(get_arg(args::noc));
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
     const uint32_t K = resident_chunks < num_chunks ? resident_chunks : num_chunks;

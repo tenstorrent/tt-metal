@@ -15,6 +15,7 @@
 #include "api/dataflow/dfb_binding_token.h"
 #endif
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
+#include "api/dataflow/noc.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "api/tensor/tensor_accessor.h"
 #endif
@@ -23,11 +24,10 @@
 // factory declares each by the lower_snake name used here; the kernels read them as args::<name>, dfb::<name> and
 // tensor::<name>.
 //
-// Kernels in the program: the readers (NCRISC), the writers (BRISC) and the compute kernels, each group holding only
-// the kernels its variant creates:
-//   readers  [NoC pairing (read NOC0, write NOC1), swapped pairing (read NOC1)]
-//   writers  [root, root swapped, member, member swapped]
-//   compute  [root, member]
+// Kernels in the program: one reader (NCRISC), one writer (BRISC) and one compute kernel, each on every used core. A
+// core's role (unit root or member) and NoC pairing (reader / writer NoC) are runtime arguments: dispatch writes a
+// common runtime argument once per core rectangle of each kernel group, so one kernel group keeps the bound tensors'
+// addresses and eps to one or two rectangles.
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 // Every kernel names all of the dataflow buffers as dfb::<name>, including the ones its variant never touches (a
 // discarded if-constexpr branch still names them), but the host binds a buffer to a kernel only where it produces or
@@ -138,6 +138,16 @@ FORCE_INLINE uint32_t local_base_address(Token token) {
     } else {
         return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&LocalTensorAccessor<uint32_t>(token)[0]));
     }
+}
+
+// This core's NoC (the runtime noc argument). Interleaved plans swap the reader / writer NoCs on some cores, so their
+// data-movement kernels run in dynamic NoC mode, which counts each RISC's transfers per NoC. A dedicated-NoC kernel
+// owns only its compiled NoC: the firmware syncs and checks that NoC's counters alone.
+FORCE_INLINE Noc runtime_noc(uint32_t noc_id) {
+    if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
+        ASSERT(noc_id == NOC_INDEX);
+    }
+    return Noc(static_cast<uint8_t>(noc_id));
 }
 #endif
 
