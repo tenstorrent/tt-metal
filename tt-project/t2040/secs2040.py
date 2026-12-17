@@ -11,11 +11,15 @@ def mean(v):
     return sum(v) / len(v) if v else None
 
 
-# Which of the 8 small and 3 full forwards run dense and which sparse (coordinator's 12:47 PST update, for message id
-# 6773's schedule: full attention early, sparse in the middle, full at the end). No arm here is dense, sparse, dense.
-DENSE11 = "small 1-8 dense, full 1-3 dense"
-SOL3 = "small 1-8 dense, full 1-3 sparse (Sol tau 1.13, the card's 13% SLA); no dense end"
-FORWARDS = {"srv": DENSE11, "srv2": DENSE11, "qkv": DENSE11, "small05": DENSE11, "sol3": SOL3, "sol3r": SOL3, "sol3qkv": SOL3}
+# Which of the 8 small and 3 full forwards run dense and which sparse, and the first pass's size: the text of
+# drive2040.py's _forwards for this task's arms. The job's own `cell` rows of clips.jsonl replace it when they are there.
+SOL = "Sol tau 1.13 every block"
+FORWARDS = {
+    "srv": "8 small dense at 896x512 + 3 full dense",
+    "small03": "8 small dense at 736x416 + 3 full dense",
+    "ssmall": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full dense" % SOL,
+    "scard": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full %s" % (SOL, SOL),
+}
 
 
 def fmt(x, n=3):
@@ -24,6 +28,7 @@ def fmt(x, n=3):
 
 def main(path, arms):
     rows = [json.loads(l) for l in open(path) if l.strip()]
+    cells = {r["cell"]: r["forwards"] for r in rows if r.get("row") == "cell" and r.get("forwards")}
     rows = [r for r in rows if r.get("row") == "clip" and r.get("kind") == "timed"]
     by = {}
     join = {a: arg for arg in arms if "+" in arg for a in arg.split("+")}  # srv+srv2: both blocks as one arm
@@ -45,7 +50,7 @@ def main(path, arms):
         s_steady = mean(steps[1:small]) if small > 1 else None
         f_steady = mean(steps[small + 1 : small + full]) if full > 1 else None
         out = {
-            "arm": arm, "forwards": FORWARDS.get(arm.split("+")[0], "?"), "n": len(rs), "recipe": rs[0]["recipe"], "req": rs[0]["req"], "env": rs[0].get("env"),
+            "arm": arm, "forwards": cells.get(arm) or FORWARDS.get(arm.split("+")[0], "?"), "n": len(rs), "recipe": rs[0]["recipe"], "req": rs[0]["req"], "env": rs[0].get("env"),
             "wall_s": round(mean(wall), 3), "wall_sd": round(st.pstdev(wall), 3), "wall_each": wall,
             "sections_s": {k: round(v, 3) for k, v in sec.items() if v is not None},
             "sections_sum": round(sum(v for v in sec.values() if v is not None), 3),

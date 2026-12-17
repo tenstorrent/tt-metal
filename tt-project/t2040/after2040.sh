@@ -4,7 +4,9 @@
 # still-pixel flicker (stage-flk2040.sh), the background-stability rows (t990/bgstab.py, order 6745), 2x crops of the
 # subject and of the tool's own still-background box (crop2040.py), VBench (fasth3-score), the rule's lines (judge2040.py) and
 # the seconds (secs2040.py). It opens no clip to judge it and posts nothing: the look and the ROWS note are the worker's.
-# usage: bash after2040.sh <job> <arm> [<arm> ...]      e.g. after2040.sh j1 sol3;  after2040.sh j2 qkv sol3qkv
+# usage: bash after2040.sh <job> <arm> [<arm> ...]      after2040.sh j1 small03 ssmall;  after2040.sh j2 scard;
+#        after2040.sh j3 ssmall (j3 only when j1 failed). Each arm is read against `srv` of the SAME job.
+# Pairs land in $SHEETS/t2040-<arm>/, rows in $D/read/<arm>/ (one job an arm folder: its file `job` names it).
 # AFTER_PARTS=local: only the reads on blx04's own CPUs (pairs, crops, background stability), which seq2040.sh keeps
 # off the host while a job of ours is timed; AFTER_PARTS=remote: the rest (scoring, clip rows, sheet, flicker, judge,
 # seconds). Safe to rerun: rows that exist are kept, fasth3-score skips scored clips.
@@ -18,21 +20,27 @@ SCORE=$ROOT/tt-project/harness/bin/fasth3-score
 TTP=$ROOT/tt-project/harness/bin/ttp
 PIC=/home/smarton/fasth3/data/t1912/in/home.png
 SHEETS=/home/smarton/fasth3/private/web-default-beyond-list
-STAMP=${T2040_STAMP:-"blx04 12-16 02551066d492"}   # render date, box and tree commit, on every pane
+STAMP=${T2040_STAMP:-"yyz2-c21u08 12-16 d6bd9cd803a3"}   # box, render date (PST) and tree commit, on every pane (chain2040-box.sh's stamp)
 JOB=$1; shift
 PARTS=${AFTER_PARTS:-all}
 say() { echo "after2040 $JOB $(TZ=America/Los_Angeles date '+%H:%M:%S %Z'): $*"; }
-label() { case $1 in sol3) echo "Sol on 3 full fwd";; qkv) echo "to_qkv lofi";; sol3qkv) echo "Sol 3 full + qkv lofi";;
-  small05) echo "first pass 672x384 proxy";; *) echo "$1";; esac; }
+label() { case $1 in small03) echo "first pass 736x416";; ssmall) echo "Sol on small fwd 3-8";;
+  scard) echo "Sol on small 3-8 + 3 full fwd";; *) echo "$1";; esac; }
 O=$D/out/$JOB
 [ -s $O/clips.jsonl ] || { say "no $O/clips.jsonl"; exit 1; }
+# one job an arm folder: ssmall is in j1 and in j3, and rows that exist are kept
+for ARM in "$@"; do
+  [ $ARM != srv ] || { say "srv is the comparison side of every arm, not an arm"; exit 1; }
+  J=$(cat $D/read/$ARM/job 2>/dev/null)
+  [ "${J:-$JOB}" = $JOB ] || { say "$D/read/$ARM holds job $J's reads of $ARM: move it and $SHEETS/t2040-$ARM away first"; exit 1; }
+done
 mkdir -p $D/score $D/read
 rc=0
 
 # 1. pairs files and the scoring list (srv's clips once a job)
 LIST=$D/score/list-$JOB.txt; : > $LIST.new
 for ARM in "$@"; do
-  R=$D/read/$ARM; mkdir -p $R $SHEETS/$ARM
+  R=$D/read/$ARM; mkdir -p $R $SHEETS/t2040-$ARM; echo $JOB > $R/job
   $CPU $PY $T/pairs2040.py $O srv $ARM $R --picture $PIC --name $ARM > $R/pairs.log 2>&1 || { say "pairs2040.py failed for $ARM"; rc=1; continue; }
   P=$R/pairs-srv-$ARM.tsv
   [ -s "$P" ] || { say "no pairs file ($P)"; rc=1; continue; }
@@ -70,7 +78,7 @@ for ARM in "$@"; do
   R=$D/read/$ARM; P=$R/pairs-srv-$ARM.tsv; LL="as served  $STAMP"; RL="$(label $ARM)  $STAMP"
   [ -s "$P" ] || continue
   if [ $PARTS != local ] && [ ! -s $R/rows-$ARM.jsonl ]; then
-    $TTP lock --cpu yyz2-c31u02 -- bash $T/stage-pic2040.sh $ARM "$P" $R $SHEETS/$ARM srv $ARM "$LL" "$RL" diff > $R/stage-pic.log 2>&1 \
+    $TTP lock --cpu yyz2-c31u02 -- bash $T/stage-pic2040.sh $ARM "$P" $R $SHEETS/t2040-$ARM srv $ARM "$LL" "$RL" diff > $R/stage-pic.log 2>&1 \
       || { say "stage-pic failed for $ARM: $(tail -1 $R/stage-pic.log | cut -c1-200)"; rc=2; }
   fi
   if [ $PARTS != local ] && [ ! -s $R/flk-$ARM.jsonl ]; then
@@ -79,11 +87,11 @@ for ARM in "$@"; do
   fi
   if [ $PARTS != remote ] && [ ! -s $R/bgstab-$ARM.jsonl ]; then
     awk -F'\t' '!/^#/ && NF {print $3, $1, $2}' "$P" > $R/bgpairs-$ARM.txt
-    $CPU $PY $ROOT/tt-project/t990/bgstab.py --pairs $R/bgpairs-$ARM.txt --out $R/bgstab-$ARM.jsonl --viz $SHEETS/$ARM/bg > $R/bgstab.log 2>&1 \
+    $CPU $PY $ROOT/tt-project/t990/bgstab.py --pairs $R/bgpairs-$ARM.txt --out $R/bgstab-$ARM.jsonl --viz $SHEETS/t2040-$ARM/bg > $R/bgstab.log 2>&1 \
       || { say "bgstab failed for $ARM: $(tail -1 $R/bgstab.log | cut -c1-200)"; rc=2; }
   fi
-  [ $PARTS = remote ] || { CROP_BG_ROWS=$R/bgstab-$ARM.jsonl $CPU $PY $T/crop2040.py "$P" $SHEETS/$ARM "$LL" "$RL" > $R/crops-$ARM.txt 2>&1 || { say "crops failed for $ARM"; rc=2; }; }
-  chmod -R a+rX $SHEETS/$ARM 2>/dev/null
+  [ $PARTS = remote ] || { CROP_BG_ROWS=$R/bgstab-$ARM.jsonl $CPU $PY $T/crop2040.py "$P" $SHEETS/t2040-$ARM "$LL" "$RL" > $R/crops-$ARM.txt 2>&1 || { say "crops failed for $ARM"; rc=2; }; }
+  chmod -R a+rX $SHEETS/t2040-$ARM 2>/dev/null
 done
 [ $PARTS != local ] || { say "local parts done rc=$rc"; exit $rc; }
 wait $SP
@@ -97,6 +105,5 @@ for ARM in "$@"; do
     || { say "judge failed for $ARM"; rc=2; }
 done
 python3 $T/secs2040.py $O/clips.jsonl > $D/read/secs-$JOB.txt 2>&1 || { say "secs failed"; rc=2; }
-[ $JOB != j4 ] || python3 $T/secs2040.py $O/clips.jsonl srv+srv2 sol3+sol3r > $D/read/secs-$JOB-joined.txt 2>&1
-say "done rc=$rc: $D/read/{$(echo "$@" | tr ' ' ',')}/judge-*.txt $D/read/secs-$JOB.txt sheets $SHEETS"
+say "done rc=$rc: $D/read/{$(echo "$@" | tr ' ' ',')}/judge-*.txt $D/read/secs-$JOB.txt sheets $SHEETS/t2040-<arm>"
 exit $rc
