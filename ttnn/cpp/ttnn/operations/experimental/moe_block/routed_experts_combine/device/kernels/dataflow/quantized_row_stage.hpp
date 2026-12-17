@@ -37,7 +37,8 @@ struct RowStager {
     static_assert(valid_shape(format, H, producers), "quantized_row: a row shape the format cannot carry");
     static constexpr uint32_t kTiles = flat_tiles(H);
     static constexpr uint32_t kData = data_bytes(format, H);
-    static constexpr uint32_t kCellWords = cell_exponents(H, producers) / 4;  // a cell's exponent words
+    static constexpr uint32_t kCellWords =
+        is_quantized(format) ? cell_exponents(H, producers) / 4 : 0;  // a cell's exponent words
 
     // Fp8E4m3: an exponent byte -> its FP16 factor's bits
     uint16_t factor_bits[format == Format::Fp8E4m3 ? 256 : 1];

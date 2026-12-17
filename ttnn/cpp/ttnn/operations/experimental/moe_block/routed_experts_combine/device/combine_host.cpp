@@ -29,7 +29,7 @@ RowSlot row_slot(uint32_t W, uint32_t format, uint32_t producers) {
     p.producers = qr::is_quantized(f) ? producers : 0;
     p.row_bytes = qr::row_bytes(f, W, p.producers);
     p.out_row_bytes = W * 2;
-    p.row_tiles = (W + qr::kFlatTileValues - 1) / qr::kFlatTileValues;
+    p.row_tiles = qr::flat_tiles(W);
     p.slot_bytes = align64(align64(p.row_bytes) + 32);
     p.row_page_bytes = qr::row_page_bytes(f);
     p.factor_page_bytes = qr::factor_page_bytes(f);

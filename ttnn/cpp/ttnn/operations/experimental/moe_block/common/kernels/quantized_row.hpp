@@ -50,7 +50,7 @@ inline constexpr uint32_t kCellBytes = 16;                               // a pr
 constexpr bool is_quantized(Format f) { return f != Format::Bf16; }
 constexpr uint32_t value_bytes(Format f) { return f == Format::Bf16 ? 2 : 1; }
 
-constexpr uint32_t flat_tiles(uint32_t h) { return h / kFlatTileValues; }
+constexpr uint32_t flat_tiles(uint32_t h) { return (h + kFlatTileValues - 1) / kFlatTileValues; }
 constexpr uint32_t data_bytes(Format f, uint32_t h) { return h * value_bytes(f); }
 // a producer core's exponent bytes (its H / P columns / 16)
 constexpr uint32_t cell_exponents(uint32_t h, uint32_t producers) { return h / producers / kGroupValues; }
@@ -61,9 +61,12 @@ constexpr uint32_t row_bytes(Format f, uint32_t h, uint32_t producers) {
 }
 // the row's shape is one the format can carry
 constexpr bool valid_shape(Format f, uint32_t h, uint32_t producers) {
-    return h % kFlatTileValues == 0 &&
-           (!is_quantized(f) || (producers > 0 && h % (producers * kGroupValues) == 0 &&
-                                 cell_exponents(h, producers) <= kCellBytes && cell_exponents(h, producers) % 4 == 0));
+    // BF16 rows can end in a partial page. Only the quantized layouts require full unpacker tiles.
+    if (!is_quantized(f)) {
+        return true;
+    }
+    return h % kFlatTileValues == 0 && producers > 0 && h % (producers * kGroupValues) == 0 &&
+           cell_exponents(h, producers) <= kCellBytes && cell_exponents(h, producers) % 4 == 0;
 }
 
 // ---- the consumer's CBs (quantized_row_stage.hpp fills them, quantized_row_weigh.hpp reads them) ----
