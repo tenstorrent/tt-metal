@@ -660,6 +660,11 @@ void bind_automatmul(nb::module_& mod) {
         [](tt::tt_metal::distributed::MeshDevice* device) { return amm::new_device(device); }, nb::arg("device"),
         R"doc(Per-device setup (the dies' clock contour, the table store): -> (contour key, measured contour in use).)doc");
     mod.def(
+        "automatmul_contour_cache_path",
+        [](const std::vector<uint64_t>& chip_ids) { return prim::clk::cache_path(prim::clk::key_of(chip_ids)); },
+        nb::arg("chip_ids"),
+        R"doc(CALFIX: the contour cache file of a mesh with these chip ids (a long key is hashed into the name).)doc");
+    mod.def(
         "automatmul_set_clock",
         [](tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) { amm::set_clock(device, mhz); },
         nb::arg("device"), nb::arg("mhz") = nb::none(),
