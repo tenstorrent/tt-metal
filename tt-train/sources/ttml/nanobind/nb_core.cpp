@@ -5,6 +5,7 @@
 #include "nb_core.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -15,6 +16,8 @@
 
 #include <iomanip>
 #include <sstream>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <ttnn/distributed/api.hpp>
 #include <ttnn/distributed/distributed_tensor.hpp>
 
 #include "nanobind/nb_export_enum.hpp"
@@ -23,6 +26,7 @@
 #include "tt-metalium/mesh/multihost/distributed_context.hpp"
 #include "ttnn/distributed/create_socket.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -349,6 +353,58 @@ void py_module(nb::module_& m) {
             nb::arg("tensor"),
             nb::arg("cluster_axis") = nb::none(),
             "Raw all_reduce without autograd tracking. Returns a new ttnn::Tensor.");
+
+        using BorrowedShards = std::vector<nb::ndarray<uint16_t, nb::numpy, nb::c_contig, nb::device::cpu>>;
+        // One borrowed bf16 host tensor per mesh device (no copy: each reads its numpy buffer in place), combined into
+        // a mesh host tensor. The caller keeps the arrays alive and unmodified until any upload of it has completed.
+        static auto borrowed_mesh_host_tensor = [](const BorrowedShards& shards, const char* what) {
+            TT_FATAL(!shards.empty(), "{}: no shards", what);
+            auto& device = ttml::autograd::ctx().get_device();
+            const auto& first = shards.front();
+            ttsl::SmallVector<uint32_t> dims;
+            for (size_t i = 0; i < first.ndim(); ++i) {
+                dims.push_back(static_cast<uint32_t>(first.shape(i)));
+            }
+            const tt::tt_metal::Shape shape(dims);
+            std::vector<ttnn::Tensor> host;
+            host.reserve(shards.size());
+            for (const auto& a : shards) {
+                TT_FATAL(
+                    a.ndim() == first.ndim() && a.size() == first.size(),
+                    "{}: every shard must have the first one's shape",
+                    what);
+                auto* data = reinterpret_cast<bfloat16*>(const_cast<uint16_t*>(a.data()));
+                host.push_back(ttnn::Tensor::from_borrowed_data<bfloat16>(
+                    ttsl::Span<bfloat16>(data, a.size()), shape, tt::tt_metal::MemoryPin{}));
+            }
+            return host.size() == 1 ? host.front() : ttnn::distributed::from_host_shards(host, device.shape());
+        };
+
+        py_distributed.def(
+            "borrowed_shards_to_device",
+            [](const BorrowedShards& shards) {
+                auto& device = ttml::autograd::ctx().get_device();
+                const ttnn::Tensor combined = borrowed_mesh_host_tensor(shards, "borrowed_shards_to_device");
+                nb::gil_scoped_release release;
+                return ttnn::to_device(combined, &device, tt::tt_metal::MemoryConfig{});
+            },
+            nb::arg("shards"),
+            R"doc(
+            Upload one bf16 tensor per mesh device without a host copy: ``shards`` are C-contiguous uint16 numpy arrays
+            (bf16 bits), one per device in mesh row-major coordinate order, all the same shape (each device's tensor,
+            row-major). They are wrapped as borrowed host tensors, combined, and copied to the device. Keep them alive
+            and unmodified until the upload has completed on device (e.g. until the next device synchronize).
+            )doc");
+
+        py_distributed.def(
+            "borrowed_shards_host",
+            [](const BorrowedShards& shards) { return borrowed_mesh_host_tensor(shards, "borrowed_shards_host"); },
+            nb::arg("shards"),
+            R"doc(
+            The mesh host tensor ``borrowed_shards_to_device`` uploads, without uploading it: for
+            ``ttnn.copy_host_to_device_tensor`` into a preallocated device tensor on a chosen command queue. It reads the
+            numpy arrays in place; keep them alive and unmodified until that copy has completed (e.g. its event).
+            )doc");
 
         py_distributed.def(
             "placements_per_axis",
