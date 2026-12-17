@@ -43,7 +43,7 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
     const auto& shape = input.padded_shape();
     const uint32_t W = shape[-1];
     const uint32_t Ht = static_cast<uint32_t>(shape.volume() / W / TILE_HEIGHT);
-    const uint32_t num_forwarders = (args.ring_size <= 1) ? 0u : (args.second_ring_size > 1 ? 2u : 1u);
+    const auto num_forwarders = static_cast<uint32_t>(args.gathers.size());
 
     DitFusedDistributedGroupnormGrid grid;
     grid.num_virtual_cols =
@@ -213,12 +213,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     MeshDevice* device = input_tensor.device();
     auto* mesh_device = input_tensor.device();
 
-    const bool is_local = (args.ring_size <= 1);
+    const bool is_local = args.gathers.empty();
     const bool use_mux = !is_local;
-    // For input sharded on both mesh axes, a second forwarder exchanges the
-    // merged stats over the second axis.
-    const bool two_axes = use_mux && args.second_ring_size > 1;
-    const uint32_t num_forwarders = use_mux ? (two_axes ? 2u : 1u) : 0u;
+    // With two gathers, gather 1's forwarder exchanges the stats already
+    // merged over gather 0's axis.
+    const bool two_axes = args.gathers.size() == 2;
+    const auto num_forwarders = static_cast<uint32_t>(args.gathers.size());
 
     TT_FATAL(input_mask.has_value(), "dit_fused_distributed_groupnorm requires an input_mask (welford GroupNorm)");
 
@@ -329,9 +329,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // There is one exchange per mesh axis, each with its own topology (ring or
-    // linear). Forwarder 0 exchanges over cluster_axis, forwarder 1 (two_axes
-    // only) over second_cluster_axis.
+    // There is one exchange per gather, each with its own topology (ring or
+    // linear). Forwarder i runs gathers[i].
     // ------------------------------------------------------------------------
     struct AxisExchange {
         uint32_t cluster_axis = 0;
@@ -350,16 +349,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         uint32_t page_offset = 0;
     };
     std::vector<AxisExchange> exchanges;
-    if (use_mux) {
+    uint32_t page_offset = 0;
+    for (const auto& gather : args.gathers) {
         exchanges.push_back(
-            {.cluster_axis = args.cluster_axis, .ring_size = args.ring_size, .topology = args.topology});
-    }
-    if (two_axes) {
-        exchanges.push_back(
-            {.cluster_axis = args.second_cluster_axis,
-             .ring_size = args.second_ring_size,
-             .topology = args.second_topology,
-             .page_offset = args.ring_size});
+            {.cluster_axis = gather.cluster_axis,
+             .ring_size = gather.ring_size,
+             .topology = gather.topology,
+             .page_offset = page_offset});
+        page_offset += gather.ring_size;
     }
     for (auto& ex : exchanges) {
         ex.forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
@@ -484,7 +481,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
     TT_FATAL(
         !use_mux || stats_dram_tensor != nullptr,
-        "dit_fused_distributed_groupnorm requires the stats DRAM scratch at tensor_return_value[1] when ring_size > 1");
+        "dit_fused_distributed_groupnorm requires the stats DRAM scratch at tensor_return_value[1] when there are "
+        "gathers");
 
     if (use_mux) {
         const uint32_t max_payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
@@ -505,14 +503,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const KernelSpecName WRITER{WRITER_KERNEL};
     const KernelSpecName COMPUTE{COMPUTE_KERNEL};
     // Forwarder f, its fabric arrival and go semaphores, its global semaphore and its fabric
-    // connections are entry f of these, f = 0 for cluster_axis and f = 1 for second_cluster_axis.
-    const std::array<KernelSpecName, 2> FORWARDER{KernelSpecName{"forwarder"}, KernelSpecName{"second_forwarder"}};
+    // connections are entry f of these, f = 0 for gather 0 and f = 1 for gather 1.
+    const std::array<KernelSpecName, 2> FORWARDER{KernelSpecName{"forwarder"}, KernelSpecName{"gather1_forwarder"}};
 
     const SemaphoreSpecName REDUCE_SENDER_SEM{"reduce_sender"};
     const SemaphoreSpecName REDUCE_RECEIVER_SEM{"reduce_receiver"};
     const std::array<SemaphoreSpecName, 2> ARRIVAL_SEM{
-        SemaphoreSpecName{"arrival"}, SemaphoreSpecName{"second_arrival"}};
-    const std::array<SemaphoreSpecName, 2> GO_SEM{SemaphoreSpecName{"go"}, SemaphoreSpecName{"second_go"}};
+        SemaphoreSpecName{"arrival"}, SemaphoreSpecName{"gather1_arrival"}};
+    const std::array<SemaphoreSpecName, 2> GO_SEM{SemaphoreSpecName{"go"}, SemaphoreSpecName{"gather1_go"}};
 
     const TensorParamName INPUT{INPUT_TENSOR};
     const TensorParamName OUTPUT{OUTPUT_TENSOR};
@@ -521,16 +519,16 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const TensorParamName INPUT_MASK{INPUT_MASK_TENSOR};
     const TensorParamName STATS_DRAM{STATS_DRAM_TENSOR};
     const std::array<GlobalSemaphoreParamName, 2> OUT_READY{
-        GlobalSemaphoreParamName{"out_ready"}, GlobalSemaphoreParamName{"second_out_ready"}};
+        GlobalSemaphoreParamName{"out_ready"}, GlobalSemaphoreParamName{"gather1_out_ready"}};
 
     const ScratchpadSpecName PACKET{"packet"};
     const ScratchpadSpecName STATS_LOCAL{"stats_local"};
     const ScratchpadSpecName STATS_GATHERED{"stats_gathered"};
     using tt::tt_metal::experimental::FabricConnectionsSpecName;
     const std::array<FabricConnectionsSpecName, 2> FORWARD{
-        FabricConnectionsSpecName{"forward"}, FabricConnectionsSpecName{"second_forward"}};
+        FabricConnectionsSpecName{"forward"}, FabricConnectionsSpecName{"gather1_forward"}};
     const std::array<FabricConnectionsSpecName, 2> BACKWARD{
-        FabricConnectionsSpecName{"backward"}, FabricConnectionsSpecName{"second_backward"}};
+        FabricConnectionsSpecName{"backward"}, FabricConnectionsSpecName{"gather1_backward"}};
 
     // The input, output and intermediate DFBs are streamed one tile at a time
     // by every kernel, so their depth only sets how far a producer can run
@@ -540,7 +538,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
     // Kernels are the stock welford GroupNorm _metal2 kernels plus the shared fused-norm CCL forwarder. The
     // fused-specific behaviour lives behind two defines in the two reader kernels, GN_DISTRIBUTED_AG (the
-    // cross-device stats exchange, set when ring_size > 1) and GN_RUNTIME_SIZE_ARGS (the Welford combines
+    // cross-device stats exchange, set when there are gathers) and GN_RUNTIME_SIZE_ARGS (the Welford combines
     // that take the size-dependent counts at run time). The arithmetic is the stock one.
     const std::string gn_kernel_base = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
     const std::string ccl_kernel_base = "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/";
@@ -565,7 +563,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     if (welford_fp32_alias) {
         reader_defines["WELFORD_FP32_ALIAS"] = "1";
     }
-    // Only the cross-device path enables the fabric AG + batched handshake. ring_size == 1 leaves
+    // Only the cross-device path enables the fabric AG + batched handshake. No gathers leaves
     // the stock per-group lock-step untouched.
     if (use_mux) {
         reader_defines["GN_DISTRIBUTED_AG"] = "1";
@@ -607,15 +605,15 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     };
     KernelSpec::CompileTimeArgs reader_sender_ct = reader_receiver_ct;
     if (use_mux) {
-        reader_sender_ct["ring_size"] = args.ring_size;
+        reader_sender_ct["ring_size"] = args.gathers[0].ring_size;
         reader_sender_ct["stick_bytes"] = stick_bytes;
         reader_sender_ct["num_chunks_per_device"] = num_chunks_per_device;
     }
-    // Only the master runs the exchanges, so only it gets the second one.
+    // Only the master runs the exchanges, so only it gets gather 1.
     KernelSpec::CompilerOptions::Defines sender_reader_defines = reader_defines;
     if (two_axes) {
         sender_reader_defines["GN_DISTRIBUTED_AG_2D"] = "1";
-        reader_sender_ct["second_ring_size"] = args.second_ring_size;
+        reader_sender_ct["gather1_ring_size"] = args.gathers[1].ring_size;
     }
 
     // The readers move data by address and count tiles with explicit push/pop: opt their DFBs out of
@@ -665,7 +663,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         }
     }
     if (two_axes) {
-        for (const char* name : {"second_fwd_noc_x", "second_fwd_noc_y"}) {
+        for (const char* name : {"gather1_fwd_noc_x", "gather1_fwd_noc_y"}) {
             reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
         }
     }
@@ -702,8 +700,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         reader->tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"});
     }
     if (use_mux) {
-        // The kernel names each semaphore by its spec name: arrival and go for cluster_axis,
-        // second_arrival and second_go for second_cluster_axis.
+        // The kernel names each semaphore by its spec name: arrival and go for gather 0,
+        // gather1_arrival and gather1_go for gather 1.
         for (uint32_t f = 0; f < num_forwarders; f++) {
             reader_sender_spec.semaphore_bindings.push_back(
                 SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM[f], .accessor_name = ARRIVAL_SEM[f].get()});
@@ -984,8 +982,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         reader_sender_run_args.common_runtime_arg_values.emplace("my_forwarder_index", 0u);
     }
     if (two_axes) {
-        reader_sender_run_args.common_runtime_arg_values.emplace("second_fwd_noc_x", forwarder_virtual[1].x);
-        reader_sender_run_args.common_runtime_arg_values.emplace("second_fwd_noc_y", forwarder_virtual[1].y);
+        reader_sender_run_args.common_runtime_arg_values.emplace("gather1_fwd_noc_x", forwarder_virtual[1].x);
+        reader_sender_run_args.common_runtime_arg_values.emplace("gather1_fwd_noc_y", forwarder_virtual[1].y);
     }
 
     for (size_t i = 0; i < mcast_groups.size(); ++i) {
@@ -1307,9 +1305,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
         tt::tt_metal::ScratchpadSpec packet_spec{.unique_id = PACKET, .size_per_node = 2 * packet_bytes};
         packet_spec.advanced_options.override_placement = fabric_cores;
-        // The second exchange stages its stick in a second stats_local slot and gathers its
-        // second_ring_size sticks after the first exchange's ring_size.
-        const uint32_t gathered_sticks = args.ring_size + (two_axes ? args.second_ring_size : 0u);
+        // Gather 1 stages its stick in a second stats_local slot and gathers its sticks after
+        // gather 0's.
+        const uint32_t gathered_sticks = sizing.total_pages;
         spec.scratchpads = {
             std::move(packet_spec),
             tt::tt_metal::ScratchpadSpec{.unique_id = STATS_LOCAL, .size_per_node = stick_bytes * num_forwarders},
@@ -1335,9 +1333,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_mesh_workload_artifacts(
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     ttnn::device_operation::MeshWorkloadArtifacts artifacts;
     for (const auto& range : tensor_coords.ranges()) {
-        // The local path (ring_size == 1) runs one program per range; the all-gather path one per chip, whose
+        // The local path (no gathers) runs one program per range; the all-gather path one per chip, whose
         // device index, fabric routes and fabric sides differ.
-        if (operation_attributes.ring_size <= 1) {
+        if (operation_attributes.gathers.empty()) {
             artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
                 operation_attributes, range.start_coord(), range, tensor_args, tensor_return_value));
             continue;
