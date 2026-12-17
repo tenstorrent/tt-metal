@@ -12,6 +12,9 @@ PHASE=${1:?phase}; BUDGET=${2:?budget}
 case $PHASE in
   coarse1) ARMS=control,coarse;;
   full1) ARMS=full,control;;   # the new arm first: a failure of it shows before the control's two minutes
+  # mode full under tt-metal's streaming profiler (the 12:55 PST update): the clips stop at the audio section's start
+  profprime) ARMS=fullprof; FIFO=1;;   # fills the profiled kernels' cache ($Q/jit_prof); no op table
+  prof1) ARMS=fullprof; FIFO=32;;      # the op table of the newest forwards, written when the device closes
   *) echo "job2069: unknown phase $PHASE"; exit 2;;
 esac
 Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
@@ -44,6 +47,16 @@ export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WA
 export MINIMAX_H3_AUDIO_T_SHARD=0 TT_DIT_HOST_WEIGHT_CACHE=1 MINIMAX_H3_LORA_STRENGTH=1.0 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
 mkdir -p $Q/cwd $Q/tmp $O
 rm -f $O/stop
+PEX=()
+if [ -n "${FIFO:-}" ]; then
+  [ -e $D/prof2069.py ] || { echo "job2069: missing $D/prof2069.py"; exit 3; }
+  CLOSE_S=$((5 * FIFO + 30)); JIT=$Q/jit_prof; mkdir -p $JIT
+  PEX=(TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFILER_FIFO_MB=$FIFO TT_METAL_CACHE=$JIT
+    T2069_PROF=$D/prof2069.py T2069_PROF_STOP=audio T2069_PROF_CLOSE=$CLOSE_S)
+  [ $PHASE = prof1 ] && PEX+=(TT_METAL_STREAMING_PROFILER_OPS_CSV=$O/ops.$JOB.csv)
+  [ -e $O/complete-$PHASE ] || rm -f $O/fullprof-s42.json   # a job sent again renders its profiled clips again
+  echo "job2069: profiler FIFO $FIFO MiB, close $CLOSE_S s, jit ${JIT##*/} ($(ls $JIT 2>/dev/null | wc -l) entries)"
+fi
 [ -e $O/complete-$PHASE ] && { echo "job2069: $PHASE complete already"; exit 0; }
 [ -e $O/failed-$PHASE ] && { echo "job2069: $PHASE failed earlier: $(head -c 300 $O/failed-$PHASE)"; exit 6; }
 TRIES=$(( $(cat $O/tries-$PHASE 2>/dev/null || echo 0) + 1 )); echo $TRIES > $O/tries-$PHASE
@@ -65,6 +78,7 @@ RUNLOG=$O/run-$PHASE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   export T2069_OUT=$O T2069_IN=$IN T2069_ARMS=$ARMS T2069_FRAMES=243 T2069_SEED=42 T2069_WARM_SEED=41 T2069_JOB=$JOB
   export T2069_DEADLINE=$JDL T2069_STOP_FILE=$O/stop T2069_FLASH=$F T2069_TREE=$W T2069_ENV_YAML=$ENVF T2069_V6_META=$V6
   export T2069_NO_LEAF=0 T2069_AICLK="$AICLK"
+  [ ${#PEX[@]} -gt 0 ] && export "${PEX[@]}"
   exec nice -n 5 timeout --foreground -k 10 $((left + 25)) $PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W \
     -p conftest -sv -p no:cacheprovider $DRV -k test_t2069 --timeout=$((left + 20)) > $RUNLOG 2>&1
 ) &
@@ -74,7 +88,12 @@ wait $PID; rc=$?
 aiclk "end rc $rc"
 grep -n -m 3 -E "Traceback|Error|FAILED|refus" $RUNLOG | cut -c1-300
 grep -E "^T2069 " $RUNLOG | cut -c1-900 | tail -n 40
-if [ -e $O/done ] && [ $rc = 0 ]; then
+if [ -e $O/done ] && [ $rc = 0 ] && [ -n "${FIFO:-}" ]; then
+  ok=1; [ -e $O/fullprof-s42.json ] || ok=0
+  [ $PHASE = prof1 ] && { [ -s $O/ops.$JOB.csv ] || ok=0; }
+  ls -l $O/ops.$JOB.csv $O/prof.$JOB.*.json 2>/dev/null
+  [ $ok = 1 ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete"; exit 0; }
+elif [ -e $O/done ] && [ $rc = 0 ]; then
   n=0; want=0
   for a in ${ARMS//,/ }; do want=$((want + 1)); [ -e $O/$a-s42.json ] && [ -s $O/$a-s42.mp4 ] && n=$((n + 1)); done
   [ $n = $want ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete, $n clips"; exit 0; }

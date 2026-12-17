@@ -15,7 +15,7 @@ CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2069; CHAIN_LOG=$Q/chain2069.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="the matched control of task 2064, the Flash Ref2VA weights and the warm kernel caches are on the project host, both arms of the pair run in one job on that box, and the order asks for file paths there."
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2069 FASTH3_BLX04_REASON="$REASON"
-KIT="blx04-submit.sh job2069.sh env2069.yaml drive2069.py fasth3_ab.py"
+KIT="blx04-submit.sh job2069.sh env2069.yaml drive2069.py fasth3_ab.py prof2069.py"
 TREE=$Q/tree-237ff7bee8f8
 for f in $KIT; do [ -e $S/$f ] || { echo "chain2069: missing $S/$f, nothing submitted"; exit 3; }; done
 for f in $TREE/pytest.ini $TREE/TREE_COMMIT /home/smarton/fasth3/data/t2058/dit_ours/minimax-h3 \
@@ -47,7 +47,7 @@ for CONFIG in $CONFIGS; do
     ok=${CHAIN_JOB_EXIT:-6}
     rows=$(ls $O/*-s42.json 2>/dev/null | wc -l); clips=$(ls $O/*-s42.mp4 2>/dev/null | wc -l)
     echo "$(TZ=America/Los_Angeles date +%H:%M:%S) PST $CONFIG try $t: job ${CHAIN_JOB_ID:-none} exit $ok, $rows rows and $clips MP4s on disk in $O" | tee -a $Q/chain2069-steps.log
-    $TTP note "t2069 blx04 job $CONFIG try $t: broker job ${CHAIN_JOB_ID:-none} exit $ok, $rows rows and $clips MP4s (control, coarse; seed 42) on disk in $O" >/dev/null 2>&1 || true
+    $TTP note "t2069 blx04 job $CONFIG try $t: broker job ${CHAIN_JOB_ID:-none} exit $ok, $rows rows and $clips MP4s on disk in $O" >/dev/null 2>&1 || true
     $TTP progress report result --key "t2069-$CONFIG-$t" "broker job ${CHAIN_JOB_ID:-none} of $CONFIG ended with exit $ok: $rows rows and $clips MP4s on disk in $O" >/dev/null 2>&1 || true
     [ "$ok" = 7 ] || break
   done

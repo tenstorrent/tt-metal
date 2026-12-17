@@ -50,6 +50,16 @@ DEADLINE = float(os.environ.get("T2069_DEADLINE", "0") or 0) or time.time() + 50
 STOP_FILE = Path(os.environ.get("T2069_STOP_FILE") or (OUT / "stop-request"))
 V6_META = os.environ.get("T2069_V6_META", "/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/meta.json")
 WARM_NEED_S = float(os.environ.get("T2069_WARM_NEED_S", "150"))  # a cold clip of an arm (kernels, programs)
+PROF = None
+if os.environ.get("T2069_PROF"):  # the op id recorder (prof2069.py), installed before the pipeline is built
+    import importlib.util
+
+    _ps = importlib.util.spec_from_file_location("prof2069", os.environ["T2069_PROF"])
+    PROF = importlib.util.module_from_spec(_ps)
+    _ps.loader.exec_module(PROF)
+    PROF.install()
+PROF_STOP = os.environ.get("T2069_PROF_STOP", "audio")
+PROF_CLOSE = float(os.environ.get("T2069_PROF_CLOSE", "190"))  # the device close writes the op table
 KEEP_RAW = os.environ.get("T2069_RAW", "1") == "1"  # the frames as the pipeline gave them (yuv420, 376 MB a clip)
 WIDTH, HEIGHT, FPS, FORWARDS, TASK = 1344, 768, 24, 6, "ref2va"
 C2S_KEY = "MINIMAX_H3_FLASH_C2S"
@@ -57,6 +67,7 @@ ARM_VALUE = {
     "control": None,
     "coarse": "coarse",
     "full": "full",
+    "fullprof": "full",  # mode full under tt-metal's streaming profiler (T2069_PROF): clips stopped before the decodes
 }  # the key's value for the arm's requests (None: not set)
 # The first render's start-noise hashes (task 1870, v6/dump/meta.json), used when T2069_V6_META cannot be read.
 V6_NOISE = {"cond_anchor": "d53b5df415da332cd106", "video": "86f4a49fd5b0211e64e8", "audio": "0373310fab9b8f55dd36"}
@@ -321,16 +332,23 @@ def _build(mesh_device):
     return pipeline, pins, _serve_ladder(pipeline)
 
 
-def _render(pipeline, prompt, refs, frames, seed):
+def _render(pipeline, prompt, refs, frames, seed, label=None, stop_at=None):
     marks, steps, lines = {}, [], []
 
     def on_event(ev):
         now = time.time()
         what = type(ev).__name__
+        rec = {"kind": what, "t": round(now - t0, 3)}
         if what == "DenoiseStep":
             steps.append({"step": ev.step, "total": ev.total, "sigma": float(ev.sigma), "t": now})
+            rec.update(step=ev.step, total=ev.total, sigma=float(ev.sigma))
         elif hasattr(ev, "name"):
             marks.setdefault(f"{ev.name}:{'start' if what == 'SectionStart' else 'end'}", []).append(now)
+            rec["name"] = ev.name
+        if PROF and label:
+            PROF.mark(label, rec)
+            if stop_at and what == "SectionStart" and rec.get("name") == stop_at:
+                raise PROF.Stop
 
     def sink(message):  # the pipeline's `_log` and the C2S lines are loguru INFO lines
         text = message.record["message"]
@@ -355,6 +373,10 @@ def _render(pipeline, prompt, refs, frames, seed):
         )
         video = out.video
         video = video.result() if hasattr(video, "result") else video
+    except BaseException as e:
+        if PROF is None or not isinstance(e, PROF.Stop):
+            raise
+        out = video = None  # a profiled clip, stopped at the section it was asked to stop at
     finally:
         t1 = time.time()
         logger.remove(handle)
@@ -370,7 +392,8 @@ def _render(pipeline, prompt, refs, frames, seed):
     seq = getattr(pipeline, "last_seq_len", None)
     return {
         "out": out,
-        "video": np.ascontiguousarray(video),
+        "video": None if video is None else np.ascontiguousarray(video),
+        "stopped": out is None,
         "call_s": round(t1 - t0, 3),
         "t0": t0,
         "t1": t1,
@@ -583,6 +606,55 @@ def _row_path(arm):
     return OUT / f"{arm}-s{SEED}.json"
 
 
+def _prof_arm(pipeline, arm, prompt, refs, ctx, state):
+    """Mode full under tt-metal's streaming profiler: a warm clip and one clip of the timed seed, each stopped at the
+    audio section's start. The profiler keeps the newest forwards; the op table is written when the device closes."""
+    assert PROF is not None, "arm fullprof needs T2069_PROF"
+    row = None
+    with _arm_env(arm):
+        for label, seed in (("warm", WARM_SEED), ("prof", SEED)):
+            if _left() < PROF_CLOSE + 60.0:
+                raise OutOfTime(f"{label}: {_left():.0f} s left, the profiler's close needs {PROF_CLOSE:.0f} s")
+            watch = threading.Timer(
+                max(1.0, _left() - PROF_CLOSE),
+                lambda: signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM),
+            )
+            watch.daemon = True
+            watch.start()
+            path = OUT / f"prof.{JOB}.{label}.json"
+            try:
+                r = _render(pipeline, prompt, refs, FRAMES, seed, label=label, stop_at=PROF_STOP)
+            except BaseException as e:
+                PROF.dump(path, clip=label, ended=type(e).__name__)
+                raise
+            finally:
+                watch.cancel()
+            kept = PROF.dump(path, clip=label, ended="Stop" if r["stopped"] else "whole clip")
+            state["calls"] += 1
+            keys = (
+                "call_s sections steps step_end_rel step_gaps forward_s cache_misses log_lines padded stopped".split()
+            )
+            row = {
+                "row": "prof",
+                "arm": arm,
+                "clip": label,
+                "seed": seed,
+                "job": JOB,
+                **{k: r[k] for k in keys},
+                "settings": r["settings"],
+                "noise": r["noise"],
+                "host_state": r["host_state"],
+                "prof_json": str(path),
+                "prof_records": kept,
+                "op_id": PROF.ops(),
+                "profiler": {k: os.environ.get(k) for k in os.environ if k.startswith("TT_METAL_STREAMING_PROFILER")},
+                "driver": ctx["driver"],
+            }
+            _append(OUT / "results.jsonl", row)
+            _say(f"prof clip {label} seed {seed}: gaps {r['step_gaps']}, {kept} records, {_left():.0f} s left")
+    _row_path(arm).write_text(json.dumps(row))
+
+
 def _arm(pipeline, arm, prompt, refs, ctx, state):
     name = f"{arm}-s{SEED}"
     if _row_path(arm).exists():
@@ -752,7 +824,7 @@ def _run(mesh_device):
     refs = _refs(first, last)
     state = {"calls": 0}
     for arm in todo:
-        _arm(pipeline, arm, prompt, refs, ctx, state)
+        (_prof_arm if arm == "fullprof" else _arm)(pipeline, arm, prompt, refs, ctx, state)
     rows = {a: json.loads(_row_path(a).read_text()) for a in ARMS if _row_path(a).exists()}
     if len(rows) == len(ARMS):
         pair = {
