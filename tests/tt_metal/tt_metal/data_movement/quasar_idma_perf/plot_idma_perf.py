@@ -31,6 +31,7 @@ Usage::
 import argparse
 import csv
 import glob
+import math
 import os
 import sys
 from collections import defaultdict
@@ -112,6 +113,12 @@ def engine_limits(ax, xmax):
         ax.text(xmax, y + 2, text, ha="right", va="bottom", fontsize=8, color=TEXT_2)
 
 
+def bw_ylim(ax):
+    """Bandwidth axis from 0 to just above the highest plotted point, and at least past the 128 B/cycle line."""
+    top = max((max(line.get_ydata(), default=0) for line in ax.get_lines()), default=0)
+    ax.set_ylim(0, max(140, math.ceil(top * 1.08 / 20) * 20))
+
+
 def end_label(ax, x, y, text, dy=0):
     ax.annotate(text, (x, y), xytext=(6, dy), textcoords="offset points", va="center", fontsize=8.5, color=TEXT)
 
@@ -160,7 +167,7 @@ def plot_bandwidth(by_test, out):
     engine_limits(ax, tiles[-1])
     log2_axis(ax, tiles, "Tile size (B)")
     ax.set_xlim(tiles[0] / 1.3, tiles[-1] * 2.2)
-    ax.set_ylim(0, 140)
+    bw_ylim(ax)
     ax.set_ylabel("Bandwidth (B / DM cycle)")
     ax.set_title(
         f"{name}\nPipelined L1 -> L1 copy on one Tensix: all tiles issued, then one wait. Both issue through the\n"
@@ -299,7 +306,7 @@ def plot_optimal(by_test, out):
             )
         engine_limits(ax, tiles[-1])
         log2_axis(ax, tiles, "Tile size (B)")
-        ax.set_ylim(0, 140)
+        bw_ylim(ax)
         ax.set_title(f"{cores} DM core{'s' if cores > 1 else ''}", loc="left")
         ax.legend(loc="upper left")
         for t in tiles:
@@ -379,7 +386,7 @@ def plot_serialized(by_test, out):
     ax_l.legend(loc="upper left")
     log2_axis(ax_b, tiles, "Tile size (B)")
     engine_limits(ax_b, tiles[-1])
-    ax_b.set_ylim(0, 140)
+    bw_ylim(ax_b)
     ax_b.set_ylabel("Bandwidth (B / DM cycle)")
     ax_b.set_title("Bandwidth with one transaction in flight", loc="left")
     fig.suptitle(
@@ -475,7 +482,7 @@ def plot_fixed_packet(by_test, out):
         engine_limits(ax, tiles[-1])
         log2_axis(ax, tiles, "Tile size (B)")
         ax.set_xlim(tiles[0] / 1.3, tiles[-1] * 1.8)
-        ax.set_ylim(0, 140)
+        bw_ylim(ax)
         ax.set_title(f"{cores} DM core{'s' if cores > 1 else ''}", loc="left")
         ax.legend(loc="upper left")
     axes[0][0].set_ylabel("Bandwidth (B / DM cycle)")
