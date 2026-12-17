@@ -71,7 +71,8 @@ struct alignas(64) Rx {
     // NoC addresses of the receiver's ring base and of its sent count, the credit atomic's target.
     uint64_t ring_noc_addr = 0;
     uint64_t sent_noc_addr = 0;
-    // L1 address of this core's acked word for the receiver, uncached.
+    // L1 address of this core's acked word for the receiver, cached (PrefetcherPipe::ReceiverRing says when that
+    // copy is current).
     uint32_t acked_addr = 0;
     // Units credited (the pipe's sent word), the acked count as last read (it only grows, so an old one undercounts
     // the free space), and units written and not credited yet.
@@ -385,8 +386,14 @@ private:
         if (want_bytes < to_end && used + want * units_per_block <= ring.total_units) {
             return want;
         }
+        // A cached read is an L2 hit where the uncached word costs an L1 round trip, and usually current: each ack is
+        // a snooped write. One that lags only shows less room, so the uncached word settles a count that looks short.
         x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr);
         used = x.sent - x.acked_seen + x.inflight_units;
+        if (used + want * units_per_block > ring.total_units) {
+            x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr + MEM_L1_UNCACHED_BASE);
+            used = x.sent - x.acked_seen + x.inflight_units;
+        }
         const uint32_t free_units = ring.total_units - used;
         const uint32_t free_bytes = free_units * L1_ALIGNMENT;
         uint32_t blocks = want;
