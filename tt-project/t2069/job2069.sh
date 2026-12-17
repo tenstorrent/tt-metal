@@ -18,7 +18,7 @@ Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
 PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; MP=/home/smarton/models/minimax-h3; F=/home/smarton/fasth3/data/flash
 IN=/home/smarton/fasth3/data/flash-fl-voice-packet/fixture   # anchor-first.png, anchor-last.png, voice.wav, prompt-served.txt
 V6=/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/meta.json   # the first render's start-noise hashes
-SHA=${3:?the staged tree's 12-digit commit (chain2069.sh passes it)}
+SHA=${3:?tree commit, 12 digits (chain2069.sh passes it)}
 # The tree of the task's commit (stage-tree.sh), the shared build of its key (fasth3-build --key 2e7c94ca15d4 =
 # 91b739f8f40b, the build job2058.sh ran 0f426385c2fe on: the two commits differ in Python files only), and the weight
 # cache job2058.sh used for our tree (it holds the Flash ref2va leaf of jobs 413-415; leaf writes are allowed as in
