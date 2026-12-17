@@ -4,6 +4,14 @@ Records, source and the card only. No device job, render, build or speed measure
 Luma lines are read on raw clips; the serving host corrects them for users. A speed gain that makes the background swim does not ship.
 Target: "Target for the 10 s clip: 8.0 s or less on the device." (user msg 3131). Rule: correction #1320 (search beyond the list).
 
+**Correction, 12-16 22:40 PST (task 2054, Step 0): row 1 (decode tile overlap 32, about 0.17 s) is in the base and is
+no open cut.** Serving sets `H3_VAE_TILE_OVERLAP=32` in the env of every ErosMax V1 worker
+(`ltx_server/h3.py:273` `EROS_V1_VAE_ENV`, `config.py:2483-2488`, serving commit cf35b886990 of 12-06) and the env key
+wins for every decode (`policy.vae_tile_overlap`); the jobs behind the 13.457 s base ran with it
+(`t1998/run1998-box.sh:45`, `t2021/run2021-box.sh:36`). Where this record counts 0.17 s for it (the answer paragraph,
+the open-cuts line, row 1 and the 0.45 s bundle), read 0 s: the bundle is about 0.28 s (estimate). Row 2 (decode
+`attn` off) is open, but `attn` was set on 12-09 to fix the sign-text flicker users saw (task 1549).
+
 ## Answer in one paragraph
 No exact lever on this recipe is over 0.3 s. The ones on no list yet are the decode tile overlap (0.17 s, estimate) and
 the decode `attn` fidelity (0.10 s, estimate); with the set-up prepared ahead (at most 0.18 s) and to_qkv LoFi (0.18 s)
@@ -37,7 +45,7 @@ Every row: measured (task, job) or estimate. An estimate never sets a verdict.
 
 | # | Cell | Lever | s/clip | Basis | Picture effect | Cost of one try | Risk |
 |---|------|-------|--------|-------|----------------|-----------------|------|
-| 1 | b decode | `H3_VAE_TILE_OVERLAP=32` on the 8+3 job (the switch exists, policy.py `vae_tile_overlap()`; two-pass jobs do not get it). Grid 4x7 -> 4x6: 13 passes of about 91 ms on 392 tile-units -> 336 | 0.17 | estimate; measured 1.287 -> 1.114 s on the one-pass 4-forward job (commits 91179de6a19a, 2b2e9aef9905) | tile seams only (pixels in the 32 px overlap blend change): recipe-level, needs the seam and detail rows | 1 job about 10 min, CPU rescore | low |
+| 1 | b decode | **Corrected 12-16 (task 2054): already in the base through serving's worker env, 0 s open; see the correction above.** As first written: `H3_VAE_TILE_OVERLAP=32` on the 8+3 job (the switch exists, policy.py `vae_tile_overlap()`; two-pass jobs do not get it). Grid 4x7 -> 4x6: 13 passes of about 91 ms on 392 tile-units -> 336 | 0.17 | estimate; measured 1.287 -> 1.114 s on the one-pass 4-forward job (commits 91179de6a19a, 2b2e9aef9905) | tile seams only (pixels in the 32 px overlap blend change): recipe-level, needs the seam and detail rows | 1 job about 10 min, CPU rescore | low |
 | 2 | b decode | start-picture jobs decode at `attn` fidelity (+0.10 s); `H3_VAE_DECODER_MM_FIDELITY=off` | 0.10 | estimate (ba296b215de6 sizing) | rounding only in the decoder matmuls | same job as 1 | low |
 | 3 | c encoders | prepare the next stage's set-up (AdaLN rows, trace hand-off) ahead | <= 0.18 | estimate (task 2021) | exact | code change + 1 job | medium: warm traces |
 | 4 | a inside forward | to_qkv LoFi (ErosMax serves qkv HiFi2, FF-up LoFi, SDPA LoFi, pins balanced: t2033, t1150) | 0.18 | estimate (task 2041 op-share rows) | rounding, seed-dependent detail (t1844 fp32 order read) | 1 job + detail rows | medium |
