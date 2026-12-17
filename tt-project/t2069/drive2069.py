@@ -16,6 +16,7 @@ the first render's noise hook (flash-fl-voice-packet/kit/drive1842.py). Settings
 
 import contextlib
 import faulthandler
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -58,6 +59,11 @@ if os.environ.get("T2069_PROF"):  # the op id recorder (prof2069.py), installed 
     PROF = importlib.util.module_from_spec(_ps)
     _ps.loader.exec_module(PROF)
     PROF.install()
+# step 3 (10 at once): each arm renders this many requests back to back; 0 = the pair mode
+BATCH = int(os.environ.get("T2069_BATCH", "0"))
+BATCH_EST = {"control": 17.3, "full": 13.1, "coarse": 14.5}  # seconds a call (jobs 432 and 442 of this task)
+BATCH_WARM = {"control": 18.0, "full": 50.0, "coarse": 40.0}  # an arm's untimed first clip (job 442)
+BATCH_REF = os.environ.get("T2069_BATCH_REF", "")  # the folder with the single clips' rows (<arm>-s42.json)
 PROF_STOP = os.environ.get("T2069_PROF_STOP", "audio")
 PROF_CLOSE = float(os.environ.get("T2069_PROF_CLOSE", "190"))  # the device close writes the op table
 KEEP_RAW = os.environ.get("T2069_RAW", "1") == "1"  # the frames as the pipeline gave them (yuv420, 376 MB a clip)
@@ -655,6 +661,139 @@ def _prof_arm(pipeline, arm, prompt, refs, ctx, state):
     _row_path(arm).write_text(json.dumps(row))
 
 
+def _batch_cost(arms, n):
+    return sum(BATCH_WARM[a] + 1.05 * n * BATCH_EST[a] + 5.0 for a in arms)
+
+
+def _ready(video, out, name, b0, i):
+    """A request's host work, on the one host thread behind the device: the frames' hash and the MP4 with its sound."""
+    t = time.time()
+    sha = hashlib.sha256(video.tobytes()).hexdigest()
+    th = time.time()
+    d = OUT / "batch"
+    silent, wav, mp4 = d / f"{name}.video-only.mp4", d / f"{name}.wav", d / f"{name}.mp4"
+    _write_mp4(video, str(silent))
+    sound, err = False, None
+    try:
+        _, pcm = _pcm(out.audio)
+        _write_wav(pcm, int(out.sampling_rate), str(wav))
+        mux = _mux_ffmpeg(silent, wav, mp4)
+        sound = bool(mux["ok"])
+        err = None if sound else str({k: mux.get(k) for k in ("rc", "stderr", "error")})[:300]
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"[:300]
+    if sound:
+        silent.unlink(missing_ok=True)
+        wav.unlink(missing_ok=True)
+    else:
+        os.replace(silent, mp4)
+    t1 = time.time()
+    return {
+        "i": i,
+        "name": name,
+        "frames_sha256": sha,
+        "hash_s": round(th - t, 3),
+        "export_s": round(t1 - th, 3),
+        "host_s": round(t1 - t, 3),
+        "ready_s": round(t1 - b0, 3),
+        "mp4_has_sound": sound,
+        "mux_error": err,
+        "mp4_bytes": mp4.stat().st_size,
+    }
+
+
+def _batch_arm(pipeline, arm, prompt, refs, ctx, state):
+    """Step 3: n requests of one arm at once. They are queued together and one worker calls the pipeline back to
+    back; each clip's hash and export run on one host thread behind it. The clock starts at the first request."""
+    n = state["batch_n"]
+    if _left() < _batch_cost([arm], n):
+        raise OutOfTime(f"{_left():.0f} s left, the batch of {arm} needs {_batch_cost([arm], n):.0f} s")
+    (OUT / "batch").mkdir(exist_ok=True)
+    results = OUT / "results.jsonl"
+    ref = Path(BATCH_REF) / f"{arm}-s{SEED}.json" if BATCH_REF else None
+    ref = json.loads(ref.read_text()).get("frames_sha256") if ref and ref.exists() else None
+    with _arm_env(arm):
+        w = _render(pipeline, prompt, refs, FRAMES, WARM_SEED)  # the arm's untimed first clip
+        del w["out"], w["video"]
+        _AUDIO_LATENTS.clear()
+        state["calls"] += 1
+        warm = {k: w[k] for k in ("call_s", "sections", "step_gaps", "forward_s", "cache_misses", "padded")}
+        _append(results, {"row": "warm", "arm": arm, "seed": WARM_SEED, "job": JOB, **warm, "settings": w["settings"]})
+        _say(f"warm clip {arm} seed {WARM_SEED}: call {w['call_s']} s, gaps {w['step_gaps']}, {_left():.0f} s left")
+        if _left() < 1.05 * n * BATCH_EST[arm] + 20.0:
+            raise OutOfTime(f"{_left():.0f} s left after the warm clip of {arm}, {n} requests do not fit")
+        clips, futs = [], []
+        with ThreadPoolExecutor(1) as host:
+            b0 = time.time()
+            for i in range(n):
+                r = _render(pipeline, prompt, refs, FRAMES, SEED + i)
+                video, out = r.pop("video"), r.pop("out")
+                _AUDIO_LATENTS.clear()
+                state["calls"] += 1
+                futs.append(host.submit(_ready, video, out, f"{arm}-r{i:02d}-s{SEED + i}", b0, i))
+                del video, out
+                clip = {
+                    "row": "clip",
+                    "arm": arm,
+                    "i": i,
+                    "seed": SEED + i,
+                    "job": JOB,
+                    "start_s": round(r["t0"] - b0, 3),
+                    "dev_end_s": round(r["t1"] - b0, 3),
+                    **{k: r[k] for k in ("call_s", "forward_s", "step_gaps", "sections", "cache_misses", "noise")},
+                    "host_state": r["host_state"],
+                }
+                clips.append(clip)
+                _append(results, clip)
+            ready = [f.result() for f in futs]
+    for x in ready:
+        _append(results, {"row": "ready", "arm": arm, "job": JOB, **x})
+    calls = [c["call_s"] for c in clips]
+    dev_s, ready_s = clips[-1]["dev_end_s"], max(x["ready_s"] for x in ready)
+    row = {
+        "row": "batch",
+        "arm": arm,
+        "job": JOB,
+        "requests": n,
+        "seeds": [SEED, SEED + n - 1],
+        "dev_s": dev_s,
+        "ready_s": ready_s,
+        "dev_per_clip_s": round(dev_s / n, 3),
+        "ready_per_clip_s": round(ready_s / n, 3),
+        "call_mean_s": round(statistics.mean(calls), 3),
+        "call_min_s": min(calls),
+        "call_max_s": max(calls),
+        "between_calls_s": round(sum(b["start_s"] - a["dev_end_s"] for a, b in zip(clips, clips[1:])), 3),
+        "forward_s": round(statistics.median(c["forward_s"] for c in clips), 3),
+        "sections_mean_s": {
+            k: round(statistics.mean(sum(c["sections"].get(k, [])) for c in clips), 3) for k in clips[0]["sections"]
+        },
+        "hash_mean_s": round(statistics.mean(x["hash_s"] for x in ready), 3),
+        "export_mean_s": round(statistics.mean(x["export_s"] for x in ready), 3),
+        "host_mean_s": round(statistics.mean(x["host_s"] for x in ready), 3),
+        "sound_in_every_mp4": all(x["mp4_has_sound"] for x in ready),
+        "distinct_frames": len({x["frames_sha256"] for x in ready}),
+        "first_request_frames_sha256": ready[0]["frames_sha256"],
+        "single_clip_frames_sha256": ref,
+        "first_request_same_frames_as_single_clip": (ready[0]["frames_sha256"] == ref) if ref else None,
+        "first_request_noise": clips[0]["noise"],
+        "settings": w["settings"],
+        "warm_call_s": w["call_s"],
+        "host_state": _host_state(),
+        "driver": ctx["driver"],
+        "path": "driver queue: the arm's requests are queued at once and one worker calls the pipeline back to back; "
+        "hash and export (MP4 with sound) on one host thread behind it; no server",
+    }
+    _append(results, row)
+    _row_path(arm).write_text(json.dumps(row))
+    _say(
+        f"batch {arm}: {n} requests, device {dev_s} s ({row['dev_per_clip_s']} a clip), ready {ready_s} s "
+        f"({row['ready_per_clip_s']} a clip), call mean {row['call_mean_s']} s, {_left():.0f} s left"
+    )
+    if _STOP["why"]:
+        raise OutOfTime(f"{_STOP['why']} during the batch of {arm}")
+
+
 def _arm(pipeline, arm, prompt, refs, ctx, state):
     name = f"{arm}-s{SEED}"
     if _row_path(arm).exists():
@@ -823,8 +962,13 @@ def _run(mesh_device):
     )
     refs = _refs(first, last)
     state = {"calls": 0}
+    if BATCH:  # the same count for every arm; lowered (not under 5) until the job's time holds all of them
+        state["batch_n"] = BATCH
+        while state["batch_n"] > 5 and _batch_cost(todo, state["batch_n"]) + 15.0 > _left():
+            state["batch_n"] -= 1
     for arm in todo:
-        (_prof_arm if arm == "fullprof" else _arm)(pipeline, arm, prompt, refs, ctx, state)
+        run_arm = _batch_arm if BATCH else _prof_arm if arm == "fullprof" else _arm
+        run_arm(pipeline, arm, prompt, refs, ctx, state)
     rows = {a: json.loads(_row_path(a).read_text()) for a in ARMS if _row_path(a).exists()}
     if len(rows) == len(ARMS):
         pair = {

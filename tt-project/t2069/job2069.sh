@@ -15,6 +15,8 @@ case $PHASE in
   # mode full under tt-metal's streaming profiler (the 12:55 PST update): the clips stop at the audio section's start
   profprime) ARMS=fullprof; FIFO=1;;   # fills the profiled kernels' cache ($Q/jit_prof); no op table
   prof1) ARMS=fullprof; FIFO=32;;      # the op table of the newest forwards, written when the device closes
+  # step 3: 10 requests of each arm at once (the control block first, then mode full), both arms in one job
+  batch1) ARMS=control,full; BATCH=10;;
   *) echo "job2069: unknown phase $PHASE"; exit 2;;
 esac
 Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
@@ -57,6 +59,8 @@ if [ -n "${FIFO:-}" ]; then
   [ -e $O/complete-$PHASE ] || rm -f $O/fullprof-s42.json   # a job sent again renders its profiled clips again
   echo "job2069: profiler FIFO $FIFO MiB, close $CLOSE_S s, jit ${JIT##*/} ($(ls $JIT 2>/dev/null | wc -l) entries)"
 fi
+# a batch job sent again runs both arms again (one job holds both arms)
+[ -n "${BATCH:-}" ] && [ ! -e $O/complete-$PHASE ] && rm -f $O/control-s42.json $O/full-s42.json
 [ -e $O/complete-$PHASE ] && { echo "job2069: $PHASE complete already"; exit 0; }
 [ -e $O/failed-$PHASE ] && { echo "job2069: $PHASE failed earlier: $(head -c 300 $O/failed-$PHASE)"; exit 6; }
 TRIES=$(( $(cat $O/tries-$PHASE 2>/dev/null || echo 0) + 1 )); echo $TRIES > $O/tries-$PHASE
@@ -75,6 +79,7 @@ left=$((JDL - $(date +%s)))
 RUNLOG=$O/run-$PHASE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
 (
   cd $Q/cwd
+  [ -n "${BATCH:-}" ] && export T2069_BATCH=$BATCH T2069_BATCH_REF=$Q/out/full1
   export T2069_OUT=$O T2069_IN=$IN T2069_ARMS=$ARMS T2069_FRAMES=243 T2069_SEED=42 T2069_WARM_SEED=41 T2069_JOB=$JOB
   export T2069_DEADLINE=$JDL T2069_STOP_FILE=$O/stop T2069_FLASH=$F T2069_TREE=$W T2069_ENV_YAML=$ENVF T2069_V6_META=$V6
   export T2069_NO_LEAF=0 T2069_AICLK="$AICLK"
@@ -93,6 +98,9 @@ if [ -e $O/done ] && [ $rc = 0 ] && [ -n "${FIFO:-}" ]; then
   [ $PHASE = prof1 ] && { [ -s $O/ops.$JOB.csv ] || ok=0; }
   ls -l $O/ops.$JOB.csv $O/prof.$JOB.*.json 2>/dev/null
   [ $ok = 1 ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete"; exit 0; }
+elif [ -e $O/done ] && [ $rc = 0 ] && [ -n "${BATCH:-}" ]; then
+  n=$(grep -c '"row": "batch", "arm": "[a-z]*", "job": "'$JOB'"' $O/results.jsonl)
+  [ "$n" = 2 ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2069: $PHASE complete, $n batch rows"; exit 0; }
 elif [ -e $O/done ] && [ $rc = 0 ]; then
   n=0; want=0
   for a in ${ARMS//,/ }; do want=$((want + 1)); [ -e $O/$a-s42.json ] && [ -s $O/$a-s42.mp4 ] && n=$((n + 1)); done
