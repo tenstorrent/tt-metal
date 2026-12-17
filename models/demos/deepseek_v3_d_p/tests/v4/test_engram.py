@@ -2,11 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only Engram contracts with a tiny indexed FP8 checkpoint."""
+"""Host-only Engram contracts with synthetic and real FP8 checkpoints."""
 
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.engram import EngramLayout, NgramHashState
 from models.demos.deepseek_v3_d_p.tt.v4.engram import EngramInputs
 
 
@@ -99,17 +101,51 @@ def test_compression_mismatch(checkpoint, expect_error):
         EngramInputs(checkpoint)
 
 
+def _reference_rows(root, layer, hashes):
+    """Decode only the rows selected by the HF hashes, directly from the indexed shards."""
+    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+
+    def gather(part):
+        name = f"layers.{layer}.engram.embed.{part}"
+        with safe_open(root / index[name], framework="pt") as shard:
+            table = shard.get_slice(name)
+            return torch.stack([table[i].float() for i in hashes.flatten().tolist()])
+
+    return (gather("weight") * gather("scale").repeat_interleave(32, dim=-1)).bfloat16().view(len(hashes), -1)
+
+
 def test_checkpoint_rows():
-    """Resume at row 32 using only the three preceding tokens of this chunk."""
-    if not os.getenv("DSV41_GOLDEN_CHUNK"):
-        pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
-    chunk = Path(os.environ["DSV41_GOLDEN_CHUNK"])
-    prepare = EngramInputs(Path(os.environ["DSV41_HF"]))
-    with safe_open(chunk / "model.safetensors", framework="pt") as f:
-        tokens = f.get_slice("tokens")[29:192]
-    _, history = prepare(tokens[:3], valid=3)
-    rows, _ = prepare(tokens[3:], valid=160, history=history)
-    for layer in (1, 14):
-        with safe_open(chunk / f"layer_{layer:02}.safetensors", framework="pt") as f:
-            expected = f.get_slice("engram_rows")[32:192]
-        torch.testing.assert_close(rows[layer].float(), expected, rtol=0, atol=0)
+    """Compare text-only, request-local history with the upstream full-sequence cache."""
+    root = Path(os.environ["DSV41_HF"])
+    config = json.loads((root / "config.json").read_text())["text_config"]
+    tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+    tokens = torch.tensor(tokenizer.encode("The café opened early. THE CAFE served tea.", add_special_tokens=False).ids)
+    args = SimpleNamespace(**config)
+    args.engram_pad_id = config["engram_pad_token_id"]
+    args.max_batch_size, args.max_seq_len = 1, len(tokens)
+
+    class ReferenceTokenizer:
+        backend_tokenizer = tokenizer
+
+        def __len__(self):
+            return tokenizer.get_vocab_size()
+
+    layout = EngramLayout.from_args(args)
+    assert layout.layer_ids == (1, 14)
+    reference = NgramHashState(args, layout, ReferenceTokenizer())
+    hashes = reference(tokens[None], start_pos=0)[0]
+    assert hashes.shape == (len(tokens), 2, 24)  # 2-, 3-, 4-grams with eight heads each
+    prepare = EngramInputs(root)
+    assert torch.equal(prepare._token_map, reference.token_map)
+    sequence = torch.cat((torch.full((3,), -1), reference.token_map[tokens]))
+    assert torch.equal(prepare._hashes(sequence), hashes)
+
+    whole, end = prepare(tokens, valid=len(tokens))
+    split = 3
+    first, history = prepare(tokens[:split], valid=split)
+    rest, resumed_end = prepare(tokens[split:], valid=len(tokens) - split, history=history)
+    assert torch.equal(resumed_end, end)
+    for i, layer in enumerate(layout.layer_ids):
+        expected = _reference_rows(root, layer, hashes[:, i])
+        torch.testing.assert_close(whole[layer], expected, rtol=0, atol=0)
+        torch.testing.assert_close(torch.cat((first[layer], rest[layer])), expected, rtol=0, atol=0)
