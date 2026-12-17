@@ -216,13 +216,53 @@ struct HeldTail {
     bool pending = false;
 };
 
+// Sets the write command buffer's registers that are the same for every write_with_trid: the transaction type and
+// the request and response VCs. They hold until another write on this buffer sets them, and in the pusher only
+// write_with_trid writes on it, so push_tensor sets them once per tensor and each write sets only what changes.
+FORCE_INLINE void prepare_writes() {
+#if !defined(NOC_API_V1)
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8, CMD_BUF_MISC_WRITE_TRANS);
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8, NOC_UNICAST_WRITE_VC);
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, NOC_OVERLAY_WR_RESP_VC);
+#endif
+}
+
 // A NoC write of `len` bytes from this core's L1 to `dst`, tagged `trid`, on the write command buffer and
-// NOC_UNICAST_WRITE_VC: what Noc::async_write<NocOptions::TXN_ID> issues.
+// NOC_UNICAST_WRITE_VC: what Noc::async_write<NocOptions::TXN_ID> issues, less the registers prepare_writes set.
 FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint32_t trid) {
     DEBUG_SANITIZE_NOC_TXN_ID(noc_index, trid);
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
+#if defined(NOC_API_V1)
     ncrisc_noc_fast_write_any_len<noc_mode, true>(
         noc_index, write_cmd_buf, src, dst, len, NOC_UNICAST_WRITE_VC, false, false, 1, true, false, trid);
+#else
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_TR_ID_REG_OFFSET / 8, trid);
+#if defined(NOC_API_V3)
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, noc_v3_local_operand(src));
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, dst);
+#else
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, src);
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, static_cast<uint32_t>(dst));
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf,
+        TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8,
+        static_cast<uint32_t>(dst >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+#endif
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
+    __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
+    const uint32_t num_packets = (len + NOC_OVERLAY_MAX_BYTES_IN_PACKET - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET;
+    noc_nonposted_writes_num_issued[noc_index] += num_packets;
+    noc_nonposted_writes_acked[noc_index] += num_packets;
+#endif
 }
 
 // The pusher, which lives as long as the kernel does. Its runs stay in flight from one tensor to the next, and from
@@ -274,6 +314,7 @@ public:
             }
             // As many blocks as the first kernel planned, which a group selector may make fewer than the tensor holds.
             uint32_t blocks = 0;
+            prepare_writes();
             issue_tail();
             if (!tensor_prefetcher::wait_for_tensor_blocks(requests, slot, e, blocks, [&] { return credit_sent(); })) {
                 abandon();
@@ -306,6 +347,7 @@ public:
     // Credits every run in flight and closes the pipes, which persists their cursors. False if termination was
     // requested first.
     [[gnu::cold, gnu::noinline]] bool finish(const FifoConsumer& requests) {
+        prepare_writes();
         issue_tail();
         WAYPOINT("TPFW");
         while (queue_.in_flight > 0) {
@@ -321,6 +363,7 @@ public:
 
     // At termination: waits for every write to leave and closes the pipes without crediting what is in flight.
     [[gnu::cold, gnu::noinline]] void abandon() {
+        prepare_writes();
         issue_tail();
         for (uint32_t k = 0; k < kMaxRuns; ++k) {
             noc_async_write_flushed_with_trid(kTrids[k]);
@@ -454,6 +497,7 @@ private:
         // Blocks lie back to back in a share, so one write moves several, only when their footprint is their size.
         const uint32_t contiguous_blocks = footprint == entry_size ? TensorStream::max_run_blocks(entry_size) : 1;
         uint32_t to_write = num_receivers * blocks;
+        prepare_writes();
         // Plan each receiver's first run for this tensor's blocks, from where its last run ended.
         for (uint32_t i = 0; i < num_receivers; ++i) {
             Rx& x = rx_[i];
