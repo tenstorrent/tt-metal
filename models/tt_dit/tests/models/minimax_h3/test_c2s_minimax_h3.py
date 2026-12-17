@@ -8,14 +8,17 @@ are given, and which requests run it."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from loguru import logger
 from PIL import Image
 
+from ....models.transformers.minimax_h3 import attention_minimax_h3
 from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     C2S_COARSE_FORWARDS,
     C2S_ENV,
+    C2S_MODES,
     C2S_RATIO,
     c2s_mode,
     c2s_noise_rows,
@@ -24,12 +27,17 @@ from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     coarse_size,
     coarse_window,
     fourier_resize,
+    local_block_mask,
+    local_device_tensors,
+    local_mask_stats,
+    local_radius,
 )
 from ....pipelines.minimax_h3.packing import patchify_video_latents, unpatchify_video_tokens
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, LOWRES_UPSCALE_ENV, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_STEPS_JOB_ENV, MiniMaxH3FlashPipeline
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from .test_lowres_steps_minimax_h3 import (
     CHANNELS,
     FRAMES,
@@ -370,3 +378,135 @@ def test_a_job_under_an_unknown_c2s_mode_is_refused_before_the_base_call(monkeyp
     pipeline = _gate_pipeline(monkeypatch)
     with expect_error(ValueError, C2S_ENV):
         pipeline("a prompt", **_FIRST_LAST_VOICE)
+
+
+# Mode full: the late local window (CPU only).
+_SMALL_SEGMENTS, _SMALL_GRID, _SMALL_SP = (70,), (8, 8, 12), 2
+_SMALL_RADIUS = (0, 1)
+
+
+@pytest.fixture(scope="module")
+def small_geometry():
+    # Two blocks per shard above the shortest rung, so the layout has pad blocks.
+    padded = vsa_min_padded_len(_SMALL_SEGMENTS, _SMALL_GRID, _SMALL_SP) + 2 * 64 * _SMALL_SP
+    return build_vsa_geometry(_SMALL_SEGMENTS, _SMALL_GRID, sp_factor=_SMALL_SP, padded_len=padded)
+
+
+def test_c2s_full_key_accepts_full():
+    assert "full" in C2S_MODES
+    assert c2s_mode({C2S_ENV: "full"}) == "full"
+
+
+def test_c2s_local_radius_of_the_clip_grid():
+    assert local_radius((72, 24, 42)) == (2, 4)
+
+
+def _brute_force_mask(geometry, radius):
+    """The window rule from the packed token grid, one block pair at a time."""
+    t, h, w = geometry.video_grid
+    video_start = geometry.seq_len - t * h * w
+    kinds = []
+    for start, count, exempt in zip(
+        geometry.block_starts.tolist(), geometry.valid_counts.tolist(), geometry.is_exempt.tolist()
+    ):
+        if count == 0:
+            kinds.append("pad")
+            continue
+        rows = geometry.gather_index[start : start + count].tolist()
+        assert min(rows) >= 0
+        if exempt:
+            assert max(rows) < video_start
+            kinds.append("prefix")
+            continue
+        tokens = [r - video_start for r in rows]
+        assert 0 <= min(tokens) and max(tokens) < t * h * w
+        tiles = {((tok // w % h) // 4, (tok % w) // 4) for tok in tokens}
+        assert len(tiles) == 1
+        kinds.append(tiles.pop())
+    expected = np.zeros((len(kinds), len(kinds)), dtype=bool)
+    for q, kq in enumerate(kinds):
+        for k, kk in enumerate(kinds):
+            if "pad" in (kq, kk):
+                continue
+            if "prefix" in (kq, kk):
+                expected[q, k] = True
+            else:
+                expected[q, k] = abs(kq[0] - kk[0]) <= radius[0] and abs(kq[1] - kk[1]) <= radius[1]
+    return kinds, expected
+
+
+def test_c2s_local_mask_on_a_small_geometry(small_geometry):
+    geometry = small_geometry
+    mask = local_block_mask(geometry, _SMALL_RADIUS)
+    kinds, expected = _brute_force_mask(geometry, _SMALL_RADIUS)
+    n = len(kinds)
+    assert mask.dtype == torch.bool and tuple(mask.shape) == (n, n)
+    pad = np.array([kind == "pad" for kind in kinds])
+    prefix = np.array([kind == "prefix" for kind in kinds])
+    assert pad.any() and prefix.any() and not (pad | prefix).all()
+    got = mask.numpy()
+    assert not got[pad].any() and not got[:, pad].any()
+    assert got[np.ix_(prefix, ~pad)].all() and got[np.ix_(~pad, prefix)].all()
+    video = ~(pad | prefix)
+    assert (got[np.ix_(video, video)] == expected[np.ix_(video, video)]).all()
+    assert (got == expected).all()
+    # A radius of zero columns and one row is a real cut: some video pairs are dropped, some are kept.
+    assert 0 < got[np.ix_(video, video)].sum() < video.sum() ** 2
+
+
+def test_c2s_local_device_tensors_layout(small_geometry):
+    geometry, heads = small_geometry, 3
+    sp = geometry.sp_factor
+    mask = local_block_mask(geometry, _SMALL_RADIUS)
+    bps = geometry.blocks_per_shard
+    nb_pad = -(-bps // 32) * 32
+    dev_mask, dev_counts = local_device_tensors(mask, geometry.valid_counts, sp, heads)
+    assert tuple(dev_mask.shape) == (sp, heads, nb_pad, sp * nb_pad)
+    assert tuple(dev_counts.shape) == (1, 1, 1, sp * nb_pad)
+    assert (dev_mask == dev_mask[:, :1]).all()
+    col = lambda g: (g // bps) * nb_pad + g % bps  # noqa: E731
+    seen = torch.zeros(sp * nb_pad, dtype=torch.bool)
+    for gq in range(mask.shape[0]):
+        for gk in range(mask.shape[1]):
+            assert int(dev_mask[gq // bps, 0, gq % bps, col(gk)]) == int(mask[gq, gk])
+    for g in range(mask.shape[0]):
+        assert int(dev_counts[0, 0, 0, col(g)]) == int(geometry.valid_counts[g])
+        seen[col(g)] = True
+    # Everything off the blocks' columns and rows is zero.
+    assert int(dev_mask.sum()) == int(mask.sum()) * heads
+    assert int(dev_counts[0, 0, 0, ~seen].sum()) == 0
+
+
+def test_c2s_local_mask_stats(small_geometry):
+    geometry = small_geometry
+    mask = local_block_mask(geometry, _SMALL_RADIUS)
+    stats = local_mask_stats(geometry, mask)
+    assert stats["block_pairs_kept"] == int(mask.sum())
+    for key, value in stats.items():
+        if key.endswith("_kept"):
+            assert value <= stats[key[: -len("_kept")]], key
+    assert stats["remote_blocks_needed"] <= stats["remote_blocks"]
+    assert stats["blocks"] == mask.shape[0]
+    assert stats["real_blocks"] + stats["pad_blocks"] == stats["blocks"]
+    assert stats["mask_sha256"] == local_mask_stats(geometry, mask)["mask_sha256"]
+    wider = local_mask_stats(geometry, local_block_mask(geometry, (1, 1)))
+    assert wider["mask_sha256"] != stats["mask_sha256"] and wider["block_pairs_kept"] > stats["block_pairs_kept"]
+
+
+def test_c2s_local_clip_size_plan():
+    grid = (72, 24, 42)
+    padded = vsa_min_padded_len((5629,), grid, 8)
+    geometry = build_vsa_geometry((5629,), grid, sp_factor=8, padded_len=padded)
+    radius = local_radius(geometry.video_grid)
+    assert radius == (2, 4)
+    stats = local_mask_stats(geometry, local_block_mask(geometry, radius))
+    assert (stats["video_tile_pairs_kept"], stats["video_tile_pairs"]) == (614304, 1411344)
+
+
+def test_c2s_full_default_path_is_untouched():
+    assert attention_minimax_h3.dispatch_record is None
+    assert MiniMaxH3Pipeline._tile_layout(SimpleNamespace()) is False
+    assert MiniMaxH3FlashPipeline._c2s == "off"
+    stage = SimpleNamespace(_c2s="off", _c2s_bound=False)
+    assert MiniMaxH3FlashPipeline._tile_stage(stage, object(), None, False) is None
+    assert MiniMaxH3Pipeline._tile_stage(SimpleNamespace(), object(), None, False) is None
