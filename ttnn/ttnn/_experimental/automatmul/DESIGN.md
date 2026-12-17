@@ -9703,16 +9703,17 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   512 (6 west), harvest-independent in rank. The price is unchanged (a sub-device stays outside the il closed form,
   §2.46 BLK-1), so no pick moves; the device result is below.
 
-- **Gates (offline; the tree merged with 491ebfadc3f, FAB).** krn audit (`tools/krn_audit_h.cpp` = FAB's krn_audit with
-  the geometry of probe_geometry: the model's phys_x and readers, the die's columns as die_phys_x): the 830 release
-  runs, 857 programs, doors OK under both tables, 0 response-VC lock exposures, fence OK, fabric off and fabric=1 alike;
-  the K5 / K6 / K7 launch check on the model and the die (grd=1, the real kernels): 857 / 857 OK; coverage 268 clean +
-  the 12 GCL refusals (unchanged). Pick diff against 491ebfadc3f: the 9 moves above, nothing else. Planning (830 runs,
-  cold, one thread, this Mac): median 5.5 ms, p99 53 ms, max 76 ms. Accuracy (the 547-config set, SCORER_ACCURACY.md,
-  each record forced to its measured config): priced on its die's columns (the harness's die mode: how a price is
-  compared with a measurement now, harvest accounted for) identical to 491ebfadc3f, stamped -0.0063 / rms 0.0669,
-  solved +0.0055 / 0.0572, 0 samples moved; priced on the column model -0.0077 / 0.0671 and +0.0046 / 0.0569 (81 samples
-  move, largest tra_m32 prep +0.099, q27_o_p512 -0.095, sub84_m32 prep -0.077: the harvest error).
+- **Gates (offline; the tree merged with 5b6359f783e: FAB and CLK).** krn audit (`tools/krn_audit_h.cpp` = FAB's
+  krn_audit with the geometry of probe_geometry: the model's phys_x and readers, the die's bank rows, the die's columns
+  as die_phys_x): the 830 release runs, 857 programs, doors OK under both tables, 0 response-VC lock exposures, fence
+  OK, fabric off and fabric=1 alike; the K5 / K6 / K7 launch check on the model and the die (grd=1, the real kernels):
+  857 / 857 OK; coverage 268 clean + the 12 GCL refusals (unchanged). Pick diff against 5b6359f783e: the 9 moves above,
+  nothing else (also against 491ebfadc3f). Planning (830 runs, cold, one thread, this Mac): median 6.5 ms, p99 53 ms,
+  max 78 ms. Accuracy (the 547-config set, SCORER_ACCURACY.md, each record forced to its measured config; the stamped
+  clock through CLK's clk::set_pin, as FIT's harness): priced on its die's columns (the harness's die mode: how a price
+  is compared with a measurement now, harvest accounted for) identical to 5b6359f783e, stamped -0.0066 / rms 0.0669,
+  solved +0.0055 / 0.0572, 0 samples moved; priced on the column model -0.0079 / 0.0670 and +0.0046 / 0.0569 (81
+  samples move, largest tra_m32 prep +0.099, sub84_m32 prep -0.077, l8_qkv_p1k -0.069: the harvest error).
 
 ## 3. Rejected or removed: do not retry
 
