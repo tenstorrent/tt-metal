@@ -60,6 +60,14 @@ ones this package applies (the ops' arguments):
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
+  OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
+                      launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
+  RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
+                      2 also re-orients the transposed 2D (weight strips on NoC0). With it: RD1_WS=<cycles> (each
+                      further 1 KiB piece's issue, stateful), RD1_IL=1 (il cross-door tiles split on NoC1, else read
+                      on NoC0), RD1_ILX=0 (RD1_IL without the split cross-door term), RD1_ILH=1 (RD1_IL in two
+                      halves), RD1_IN0N0=1|2 (the 1D in0 pages on NoC0; 2: bound only)
+  IL_DOORSLOT=1       C++ (KRN study): the 1D il door slots counted per door, not pooled per bank
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
                       routes (DESIGN.md 2.45 PRV-2; held off until its pick moves are measured)
   2D_QPATH=1          C++: the 2D in1 issue pacing (IN1_PACED) from each request path's queue, NIU_Q + (DOOR_RD +
@@ -99,7 +107,8 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV",
-                   "FABRIC_BIT", "1D_DED"})
+                   "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED"})
 
 
 def _check(names, where):

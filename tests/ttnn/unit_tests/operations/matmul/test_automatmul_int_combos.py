@@ -107,7 +107,7 @@ def info_of(w, fid_name, dst32):
     if not isinstance(w, amm.AutoMatmulWeight):
         w = amm._raw_weight(w, fid_name, False)
     if not dst32:
-        w = w.__dict__.get("_dst_copies", {}).get(False, w)
+        w = next((c for k, c in w.__dict__.get("_dst_copies", {}).items() if not k[0]), w)  # (dst_fp32, act_exact) copies
     return dict(w.last_info or {})
 
 
