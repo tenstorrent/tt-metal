@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -21,6 +23,7 @@ from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.tensor import from_torch, pad_single
 from ....utils.tracing import StateTensor, traced_function
+from . import attention_minimax_h3
 from .agmm_config import AgmmMode
 from .sol_prepass import SolGeometry, SolRouteConstants
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
@@ -417,6 +420,8 @@ class MiniMaxH3Transformer3DModel(Module):
         floor = frozenset(agmm_table_floor_rows)
         self._floor_rows = {True: floor, False: floor & frozenset(agmm_balanced_rows)}
         self._sdpa_step_fidelity = None  # see `set_sdpa_matmul_fidelity`
+        self._local_routing_key = None
+        self._dispatch_by_key: dict = {}
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
             [
@@ -720,6 +725,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 self._sol_dense_step,
                 self._balanced_rows_pins,
                 self._sdpa_step_fidelity,
+                self._local_routing_key,
             ),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
@@ -734,6 +740,8 @@ class MiniMaxH3Transformer3DModel(Module):
         hidden = self.block_stack(
             hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
         )
+        if attention_minimax_h3.dispatch_record is not None:
+            self._report_dispatch(carry.trace_key, traced)
         return self.epilogue(hidden, carry)
 
     def epilogue(self, hidden: ttnn.Tensor, carry: H3Carry, /) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -1031,6 +1039,25 @@ class MiniMaxH3Transformer3DModel(Module):
         for tracer in tracers:
             if tracer is not None:
                 tracer.release_trace()
+
+    def set_local_routing(self, routing: dict | None, key=None) -> None:
+        """Bind C2S's late local attention to every block: `routing` holds the sparse op's block mask and block
+        counts, `key` names their geometry for the trace key. None is dense."""
+        for block in self.transformer_blocks:
+            block.attn.local_routing = routing
+        self._local_routing_key = key if routing is not None else None
+
+    def _report_dispatch(self, trace_key, traced: bool) -> None:
+        """One log line per forward: which spatial self-attention the blocks ran. A trace replay runs the ops its
+        capture recorded, so it reports the record of the capture under the same trace key."""
+        record = attention_minimax_h3.dispatch_record
+        how = "trace replay"
+        if record:
+            self._dispatch_by_key[trace_key] = dict(Counter(record))
+            record.clear()
+            how = "trace capture" if traced else "untraced"
+        ran = self._dispatch_by_key.get(trace_key, "not recorded (captured before the record was on)")
+        logger.info(f"C2S dispatch ({how}, rung {trace_key[0]}): attention calls by op {ran}")
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""

@@ -18,6 +18,24 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ...models.transformers.minimax_h3 import attention_minimax_h3
+from ...utils.tensor import from_torch
+from ...utils.tracing import StateTensor
+from .c2s_minimax_h3 import (
+    C2S_COARSE_FORWARDS,
+    C2S_ENV,
+    C2S_RATIO,
+    c2s_mode,
+    c2s_noise_rows,
+    c2s_restore_rows,
+    coarse_size,
+    coarse_window,
+    local_block_mask,
+    local_device_tensors,
+    local_mask_key,
+    local_mask_stats,
+    local_radius,
+)
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .pipeline_minimax_h3_turbo import _TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES
@@ -96,6 +114,7 @@ _ADOPT_SAVES = (
     "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active bucket_ladder".split()
 )
 _FLASH_STATE = "flash_subfolder flash_dir flash_layout _flash_config _flash_digest _flash_time_embedding".split()
+_C2S_STATE = "_c2s _c2s_late _c2s_host _c2s_held _c2s_bound _c2s_warm".split()
 
 
 @dataclass(frozen=True)
@@ -309,6 +328,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
+    _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
+    _c2s_late = False  # mode full: whether the request at hand has its coarse stage, so its late forwards run local
+    _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
+    _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
+    _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
+    _c2s_warm: frozenset[int] = frozenset()  # mode full: the rungs whose local attention programs are compiled
 
     # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
     # (the authors' encode, commit 0ef5cfaa8ead) made Flash's voice clips unintelligible from the same noise (task
@@ -466,6 +491,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         previous, overwritten = pipeline._adopted_from
         for name in (*_FLASH_STATE, "_adopted_from"):
             delattr(pipeline, name)
+        for name in _C2S_STATE:  # mode full's host mask, its device buffers and what it bound: set only once it ran
+            vars(pipeline).pop(name, None)
+        attention_minimax_h3.dispatch_record = None
         for name, value in overwritten.items():
             setattr(pipeline, name, value)
         pipeline.__class__ = previous
@@ -522,11 +550,58 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self._text_job = all(kwargs.get(name) is None for name in ("image", "last_image", "references"))
         references = kwargs.get("references") or ()
         self._sheet_job = any(reference.kind == "image" and not reference.anchor for reference in references)
+        self._c2s = "off" if self._warming else c2s_mode(os.environ)
+        self._c2s_late = False
+        if self._c2s != "off":
+            # C2S runs on the 6-forward grid of a request with a voice whose pictures are start or last pictures.
+            reason = None
+            if num_inference_steps - 1 != FLASH_DEFAULT_FORWARDS:
+                reason = f"it has {num_inference_steps - 1} forwards, not {FLASH_DEFAULT_FORWARDS}"
+            elif not any(reference.kind == "audio" for reference in references):
+                reason = "it has no voice reference"
+            elif not all(reference.kind == "audio" or reference.anchor for reference in references):
+                reason = "it has a reference that is no voice and no start or last picture"
+            if reason:
+                logger.info(
+                    f"{C2S_ENV}={self._c2s} does not run for this request: {reason}; it runs as with the key off"
+                )
+                self._c2s = "off"
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
+        if self._c2s != "off":
+            size = coarse_size(*request[2:])
+            # Mode full's late local attention follows its coarse stage only: with no coarse grid every forward is dense.
+            self._c2s_late = self._c2s == "full" and size is not None
+            return (C2S_COARSE_FORWARDS, *size) if size else f"{C2S_ENV} has no coarse grid for this latent"
         # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
         return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
+
+    def _lowres_keyed(self) -> bool:
+        return self._c2s != "off" or super()._lowres_keyed()
+
+    def _lowres_noise_rows(self, rows: torch.Tensor, *video_shape) -> torch.Tensor:
+        if self._c2s != "off":
+            return c2s_noise_rows(rows, *video_shape)
+        return super()._lowres_noise_rows(rows, *video_shape)
+
+    def _lowres_window(self, scheduler: MiniMaxH3Scheduler, steps: int) -> MiniMaxH3Scheduler:
+        if self._c2s == "off":
+            return super()._lowres_window(scheduler, steps)
+        part = coarse_window(scheduler, steps, C2S_RATIO[0] / C2S_RATIO[1])
+        logger.info(
+            f"C2S coarse stage: {steps} forwards on video sigmas {part.sigmas.tolist()} of the coarse grid "
+            f"(full grid {scheduler.sigmas[: steps + 1].tolist()}); the audio schedule is unchanged"
+        )
+        return part
+
+    def _lowres_handoff(
+        self, lowres_rows: torch.Tensor, noise_rows: torch.Tensor, sigma: float, video_shape: tuple, last: bool
+    ) -> torch.Tensor:
+        if self._c2s == "off":
+            return super()._lowres_handoff(lowres_rows, noise_rows, sigma, video_shape, last)
+        logger.info(f"C2S: the video returns to the full grid at sigma {sigma} with the start noise's high band")
+        return c2s_restore_rows(lowres_rows, noise_rows, sigma, *video_shape)
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:
@@ -535,6 +610,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         super()._before_denoise(rung, canvas, steps)
+        if self._c2s_late != (attention_minimax_h3.dispatch_record is not None):
+            attention_minimax_h3.dispatch_record = [] if self._c2s_late else None
         self._lofi_steps = lofi_steps(
             os.environ.get(SDPA_LOFI_FORWARDS_FLAG),
             _own_rungs(self, FLASH_LOFI_RUNGS),
@@ -542,6 +619,53 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             canvas and self._pixels(canvas),
             steps,
             self._warming,
+        )
+
+    def _tile_layout(self) -> bool:
+        return self._c2s_late
+
+    def _tile_warm(self, geometry) -> bool:
+        """Mode `full`: the local attention's programs are not the dense ones, and its routing is a trace key of its
+        own. The first full-grid stage at a rung compiles them untraced, as a cold rung does, before `block_stack`
+        captures that key."""
+        return not self._c2s_late or geometry is None or geometry.padded_len in self._c2s_warm
+
+    def _tile_stage(self, transformer, geometry, traced: bool) -> None:
+        """Mode `full`: bind the late local attention's block mask for a full-grid stage, unbind it for any other.
+
+        The mask depends only on the geometry, so the host form of the latest geometry is kept. It is written to the
+        device again at every stage, into the one buffer pair of its rung: a buffer written once could have been
+        overwritten by a trace replay (see `StateTensor`), and a pair or a trace per prompt length would never be
+        freed.
+        """
+        if not self._c2s_late or geometry is None:
+            if self._c2s_bound:  # a coarse stage, or a request with the mode off after one with it on
+                transformer.set_local_routing(None)
+                self._c2s_bound = False
+            return
+        radius = local_radius(geometry.video_grid)
+        key = local_mask_key(geometry, radius)
+        if self._c2s_host is None or self._c2s_host[0] != key:
+            mask = local_block_mask(geometry, radius)
+            heads = self.transformer_config["num_attention_heads"] // self.tp_factor
+            self._c2s_host = (key, *local_device_tensors(mask, geometry.valid_counts, self.sp_factor, heads))
+            stats = local_mask_stats(geometry, mask)
+            self._log(f"C2S local window: tile radius {radius} (rows, columns) in every frame: {stats}")
+        _key, mask, counts = self._c2s_host
+        shapes = (tuple(mask.shape), tuple(counts.shape))  # set by the rung alone, so it is the trace key too
+        if self._c2s_held is None:
+            self._c2s_held = {}
+        mask_state, counts_state = self._c2s_held.setdefault(shapes, (StateTensor(), StateTensor()))
+        for state, host, axes in ((mask_state, mask, [self.sp_axis, None, None, None]), (counts_state, counts, None)):
+            on_device = from_torch(
+                host, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes
+            )
+            state.update(on_device, traced=traced)
+        transformer.set_local_routing({"block_mask": mask_state.value, "block_counts": counts_state.value}, shapes)
+        self._c2s_bound = True
+        self._c2s_warm |= {geometry.padded_len}
+        self._log(
+            f"C2S full-grid stage at rung {geometry.padded_len}: local attention bound ({'traced' if traced else 'untraced'})"
         )
 
     def _before_step(self, transformer, step: int) -> None:

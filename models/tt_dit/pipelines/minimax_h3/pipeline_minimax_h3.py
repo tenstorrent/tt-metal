@@ -3183,7 +3183,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         lowres_noise = None
         if isinstance(lowres, tuple):
             lowres_noise = beside.submit(
-                lambda: lowres_noise_rows(
+                lambda: self._lowres_noise_rows(
                     request_noise.result()[1],
                     num_latent_frames,
                     latent_height,
@@ -3265,7 +3265,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # whose other references are anchored pictures: the stage sees those shrunk to its own size as a frame job's
         # are. A request with no soundtrack runs its one pass.
         lowres = (
-            LOWRES_STEPS_ENV in os.environ
+            self._lowres_keyed()
             and any(reference.kind == "audio" for reference in prepared)
             and all(reference.kind == "audio" or reference.anchor for reference in prepared)
             and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
@@ -3466,6 +3466,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
+    def _tile_layout(self) -> bool:
+        """Whether a full-grid stage lays its rows out in VSA's 4x4x4 tiles though VSA is off."""
+        return False
+
+    def _tile_warm(self, geometry) -> bool:
+        """Whether the programs of the routing `_tile_stage` binds for this geometry are compiled at its rung."""
+        return True
+
+    def _tile_stage(self, transformer, geometry, traced: bool) -> None:
+        """Called once per denoising stage, before its forwards, with its tile geometry (None: the packed order)."""
+
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         """Per-stage state a subclass keeps for `_before_step`: the request's rung, its latent canvas (None on a
         low-res stage) and its number of forwards; nothing by default."""
@@ -3563,7 +3574,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._bind_kv_gather_pair(transformer)
         dram_probe.report("after transformer load, before denoise")
         vsa_grid = None
-        if self.vsa_config is not None:
+        if self.vsa_config is not None or self._tile_layout():
             p_t, p_h, p_w = self.patch_size
             vsa_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
         with self._track_cache_misses(on_event, "denoising"):
@@ -4841,6 +4852,32 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 reason = str(error)
         return reason or (steps, int(lowres_height), int(lowres_width))
 
+    def _lowres_keyed(self) -> bool:
+        """Whether a reference request with a voice asks for a first stage at a smaller latent."""
+        return LOWRES_STEPS_ENV in os.environ
+
+    def _lowres_noise_rows(self, rows: torch.Tensor, *video_shape) -> torch.Tensor:
+        """Noise `rows` of the full latent as the first stage's noise at its smaller latent."""
+        return lowres_noise_rows(rows, *video_shape)
+
+    def _lowres_window(self, scheduler: MiniMaxH3Scheduler, steps: int) -> MiniMaxH3Scheduler:
+        """The video schedule of the first stage's `steps` forwards."""
+        return scheduler.window(0, steps, to_clean=True)
+
+    def _lowres_handoff(
+        self, lowres_rows: torch.Tensor, noise_rows: torch.Tensor, sigma: float, video_shape: tuple, last: bool
+    ) -> torch.Tensor:
+        """The first stage's video rows as full-latent rows at `sigma`, under the request's noise `noise_rows`;
+        `last` when no forward follows."""
+        return lowres_handoff_rows(
+            lowres_rows,
+            noise_rows,
+            sigma,
+            *video_shape,
+            os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if last else "trilinear"),
+            upscaler=self._learned_upscale,
+        )
+
     def _lowres_keyframe_rows(
         self,
         scheduler: MiniMaxH3Scheduler,
@@ -4853,7 +4890,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The encoded rows of a request's pictures at a low-res first stage's latent `size`, noise-augmented as the
         rows at the `canvas` size are, under the low frequencies of the same conditioning `noise` (its `blocks`
         blocks at the canvas size): no further draw."""
-        low = lowres_noise_rows(noise, blocks, *canvas, self.vae_config.latent_channels, self.patch_size, *size)
+        low = self._lowres_noise_rows(noise, blocks, *canvas, self.vae_config.latent_channels, self.patch_size, *size)
         return scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, low)
 
     def _first_pass(
@@ -4948,7 +4985,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         else:
             lowres_layout, job = lowres_job
-        lowres_rows = lowres_noise.result() if lowres_noise else lowres_noise_rows(video_rows[num_cond:], *video_shape)
+        lowres_rows = (
+            lowres_noise.result() if lowres_noise else self._lowres_noise_rows(video_rows[num_cond:], *video_shape)
+        )
         if num_cond:
             assert lowres_condition_rows.shape[0] == lowres_layout.num_condition_video_rows, (
                 f"{lowres_condition_rows.shape[0]} low-res conditioning rows but the low-res layout expects "
@@ -4967,7 +5006,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             prompt_embeds,
             lowres_rows,
             audio_rows,
-            scheduler.window(0, steps, to_clean=True),
+            self._lowres_window(scheduler, steps),
             audio_scheduler.window(0, steps),
             on_event=on_event,
             first_stage=True,
@@ -4979,13 +5018,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         if pdd is not None:
             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
-        handoff = lowres_handoff_rows(
+        handoff = self._lowres_handoff(
             lowres_rows[lowres_layout.num_condition_video_rows :],
             video_rows[num_cond:],
             float(scheduler.sigmas[steps]),
-            *video_shape,
-            os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if steps == total else "trilinear"),
-            upscaler=self._learned_upscale,
+            video_shape,
+            steps == total,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
@@ -5315,14 +5353,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
         # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
         # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
+        # And the first stage of a tile routing a subclass binds (`_tile_warm`): its attention runs other programs.
         cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
         cond_bound = cond_video.value is not None
-        warm = (state.warm if rows_pins else state.warm_table) and cond_bound
+        warm = (state.warm if rows_pins else state.warm_table) and cond_bound and self._tile_warm(vsa_geometry)
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()
 
-        if vsa_geometry is not None:
+        self._tile_stage(transformer, vsa_geometry, traced)
+        if vsa_geometry is not None and self.vsa_config is not None:
             if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
                 state.vsa_prepass = VSAPrepass(
                     rung=rung,
