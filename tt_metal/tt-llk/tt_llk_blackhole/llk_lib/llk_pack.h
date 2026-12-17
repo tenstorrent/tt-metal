@@ -23,7 +23,7 @@ using namespace ckernel::packer;
 /**
  * @brief Configure the packer address-modification (ADDR_MOD) slots for the selected pack mode.
  *
- * Programs hal::AddressModifier::AddrMod0/1/2 with the src Y and Z increment/clear patterns the pack MOP relies
+ * Programs hal::AddressModifier::AddrMod0/1/2 (and AddrMod3 for the tilize layout) with the src Y and Z increment/clear patterns the pack MOP relies
  * on to traverse the destination register and step through faces for the given layout.
  * The dest (channel-1) counters are left alone: output placement comes from L1_Dest_addr and
  * the packer's own write pointer, and channel-1 strides are zero outside fast-untilize.
@@ -54,9 +54,12 @@ inline void _llk_pack_configure_addrmod_()
         constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
         // Increment faces by 2 (jump 2 dest address 32)
         constexpr hal_lib::addr_mod::Pack next_face_pair {.y_src = {.clr = 1}, .z_src = {.incr = 1}};
+        // The tile's last PACR: the per-tile byte-wise pack leaves Z to it.
+        constexpr hal_lib::addr_mod::Pack rewind_tile {.y_src = {.clr = 1}, .z_src = {.clr = 1}};
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_4_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_face_pair>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_tile>();
     }
     else
     {
@@ -145,9 +148,9 @@ inline void _llk_pack_mop_config_(
             // (replay_buf_len = face_r_dim - 1 = 0 is an invalid replay length, and num_instrs_per_face
             // underflows).
             LLK_ASSERT(num_faces == 2, "Tilize with face_r_dim == 1 supports num_faces == 2 only");
-            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_2, close the tile.
+            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_3, close the tile.
             constexpr std::uint32_t both_faces = packer.transfer(hal::pack::Transfer {
-                .address_modifier = hal::AddressModifier::AddrMod2,
+                .address_modifier = hal::AddressModifier::AddrMod3,
                 .interfaces       = hal::pack::ReadInterfaces::Row0To1,
                 .datum_override   = ZERO_OUTPUT_FLAG,
                 .boundary         = hal::pack::TileBoundary::Last,
@@ -215,8 +218,9 @@ inline void _llk_pack_mop_config_(
             .datum_override   = ZERO_OUTPUT_FLAG,
         };
         const std::uint32_t half_tile_end = packer.transfer(face1_last_row);
-        // ... close the tile only when it is actually done.
-        face1_last_row.boundary        = hal::pack::TileBoundary::Last;
+        // ... close the tile only when it is actually done, with ADDR_MOD_3, which leaves Z at 0.
+        face1_last_row.address_modifier = hal::AddressModifier::AddrMod3;
+        face1_last_row.boundary         = hal::pack::TileBoundary::Last;
         const std::uint32_t tile_close = packer.transfer(face1_last_row);
 
         hal::mop::program(
@@ -625,8 +629,15 @@ inline void _llk_pack_close_fast_untilize_(const std::uint32_t pack_src_format)
  * @tparam mutex_ADC: When true, serialize the per-tile SETADC issues against mutex::THREAD2_ADC. Needed
  *         only when another thread borrows the pack thread's ADCs. Exposed upstream as
  *         llk_pack_mutex_ADC / pack_tile_mutex_ADC.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
  * @tparam w_invalidate: True marks the W offset state stale (program_packer_destination, LLK_PACK_W_INVALIDATE); false leaves that
  *         to the caller, which must store pack_state itself (llk_pack_block's own packs); both emit the same hardware sequence.
+ * @tparam skip_z_reset: With rmw_dest and PackMode::Default, leave out the SETADCZW that resets the Z counters after the run. The caller then
+ *         asserts the invariant: Z is 0 on entry and the last PACR of the program that runs (ADDR_MOD_1 of the default MOP, ADDR_MOD_3 of the
+ *         tilize MOP) leaves it at 0; a pack MOP whose last PACR does not clear Z, or a custom kernel MOP, breaks the next pack silently.
+ *         False (the default) keeps the reset, so the byte-wise form alone does not rely on it.
+ * @note The byte-wise form (rmw_dest, PackMode::Default) writes the destination ahead of the DEST write address. It is off by default:
+ *       production per tile packs program the destination from GPRs.
  * @param tile_index: Index of the source tile in the destination register.
  * @param address: L1 destination address for the packed tile.
  * @note Call @ref _llk_pack_init_ with matching template/runtime args before this function, and
@@ -639,7 +650,9 @@ template <
     bool is_fp32_dest_acc_en,
     PackMode pack_mode = PackMode::Default,
     bool mutex_ADC     = false,
-    bool w_invalidate  = true>
+    bool rmw_dest      = false,
+    bool w_invalidate  = true,
+    bool skip_z_reset  = false>
 inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t address)
 {
     static_assert(
@@ -649,12 +662,23 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
+    if constexpr (rmw_dest)
+    {
+        program_packer_destination_t<false, w_invalidate>(address);
+    }
+
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    hal_lib::program_packer_destination<w_invalidate>(address);
+    if constexpr (!rmw_dest)
+    {
+        hal_lib::program_packer_destination<w_invalidate>(address);
+    }
 
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
+    // With skip_z_reset the caller relies on every pack program leaving Z at 0 (the last PACR of the default and tilize MOPs clears it; the
+    // others reset it) and on the pack dest init resetting it at kernel start: the byte-wise form then leaves the reset out.
+    if constexpr (!(rmw_dest && skip_z_reset && pack_mode == PackMode::Default))
     {
         hal_lib::AdcMutexGuard<mutex_ADC> guard;
         hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}

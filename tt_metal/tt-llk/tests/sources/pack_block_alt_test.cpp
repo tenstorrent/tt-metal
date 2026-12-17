@@ -206,8 +206,8 @@ static inline std::uint32_t alt_page_bytes(const std::uint32_t fmt)
     return fmt == static_cast<std::uint32_t>(DataFormat::Float32) ? PAGE_BYTES_FLOAT32 : (bfp8 ? PAGE_BYTES_BFP8_B : (fp8 ? PAGE_BYTES_FP8 : PAGE_BYTES_FLOAT16B));
 }
 
-// llk_pack_block's block forms write the destination by bytes under full sync (llk_pack_rmw_tile), its per-tile packs
-// except at half sync with fp32 DEST and an unpack to DEST (llk_pack_rmw_per_tile)
+// llk_pack_block's block forms write the destination by bytes under full sync (llk_pack_rmw_tile); its per-tile packs keep the
+// word write (llk_pack_rmw_per_tile is false)
 constexpr bool alt_rmw = dest_sync == DstSync::SyncFull;
 
 template <bool fp32>
