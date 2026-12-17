@@ -38,10 +38,14 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     device/mode1d/mode1d_program.hpp
     device/ccl/ccl_model.hpp
     device/ccl/ccl_program.hpp
+    device/gcb/gcb_program.hpp
+    device/gcb/gcb_device_operation.hpp
 )
 
 set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
     device/automatmul_device_operation.cpp
+    device/gcb/gcb_program.cpp
+    device/gcb/gcb_device_operation.cpp
     device/automatmul_program_factory.cpp
     device/amm_hw.cpp
     device/amm_debug.cpp

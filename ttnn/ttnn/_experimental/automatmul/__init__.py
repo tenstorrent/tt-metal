@@ -689,8 +689,12 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
        output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
-    global_cb, prefetcher_pipes: refused (the DRAM prefetcher; tt-metal refuses a worker-sender global CB on Blackhole;
-       automatmul reads the weight itself). An empty prefetcher_pipes (ttnn's default) is accepted.
+    global_cb (GCB, DESIGN.md 2.49): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
+       weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
+       the ring (global_cb's receivers, shard i = K block i), memory_config L1 width-sharded on the ring (tt-metal's
+       gather_in0 contract); program_config's blocking is ignored as everywhere. automatmul's program reads the global
+       CB in place and hands each page back to the prefetcher as soon as it is consumed. prefetcher_pipes: refused (no
+       model passes them); an empty prefetcher_pipes (ttnn's default) is accepted.
     in0_column_offset (USE): a's K columns start at this tile-aligned column of a wider interleaved a (ttnn.linear's
        argument): converted, one ttnn.slice of those columns before the call (last_info io says so).
     fallback (USE, DESIGN.md §2.40): True runs a call automatmul refuses (ValueError / TypeError / NotImplementedError,
@@ -761,10 +765,8 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
                          "sub-device's workers); to run on exactly this grid, use ttnn.matmul / ttnn.linear (or "
                          "fallback=True)")
-    _check_config_grid(a, program_config, sub_device_id)
-    if global_cb is not None:
-        raise ValueError("automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; "
-                         "automatmul reads the weight from DRAM itself: drop global_cb and the prefetcher for this call")
+    if global_cb is None:  # GCB: the ring is the activation's shard grid (tt-metal's gather_in0), not the config's
+        _check_config_grid(a, program_config, sub_device_id)
     if optional_output_tensor is not None:
         if output_tensor is not None and output_tensor is not optional_output_tensor:
             raise ValueError("pass one of output_tensor / optional_output_tensor")
@@ -786,6 +788,12 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
         # call with a fused activation gets its own layout copy (without one the programs are the same)
         act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
+    if global_cb is not None:  # GCB (DESIGN.md 2.49): the weight arrives through tt-metal's prefetcher
+        return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
+                           act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
+                           transpose_b=transpose_b, memory_config=memory_config, output_tensor=output_tensor,
+                           sub_device_id=sub_device_id, in0_column_offset=in0_column_offset,
+                           untilize_out=getattr(program_config, "untilize_out", False), output_tile=output_tile)
     raw = isinstance(w, ttnn.Tensor)
     t_raw = w
     if raw:
@@ -851,6 +859,50 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(y)
         return r
+    return y
+
+
+def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias, transpose_a,
+                transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset, untilize_out, output_tile):
+    """GCB (DESIGN.md 2.49): tt-metal's gather_in0 + global_cb call. The weight w is the prefetcher's DRAM tensor (its
+    shape and dtype only: the data arrives through global_cb from ttnn.dram_prefetcher); the activation is L1
+    width-sharded on the ring cores (global_cb's receivers), the output L1 width-sharded on the ring. What tt-metal's
+    gather_in0 refuses (a bias, transpose_a / transpose_b) is refused; a prepared AutoMatmulWeight is refused (the data
+    is the prefetcher's)."""
+    if isinstance(w, AutoMatmulWeight):
+        raise ValueError("automatmul: global_cb takes the prefetcher's ttnn weight tensor (its data arrives through the "
+                         "global CB), not a prepared AutoMatmulWeight")
+    if not isinstance(w, ttnn.Tensor):
+        raise TypeError("w must be a ttnn weight tensor with global_cb")
+    if bias is not None or transpose_a or transpose_b or in0_column_offset is not None:
+        raise ValueError("automatmul: global_cb with a bias, transpose_a, transpose_b or in0_column_offset is not "
+                         "supported (tt-metal's gather_in0 refuses them too)")
+    if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
+        raise ValueError(f"automatmul: global_cb: output_tile {list(output_tile.tile_shape)} unsupported (32x32 tiles)")
+    act = _act_arg(activation)
+    if _is_swiglu(act):
+        raise ValueError('automatmul: global_cb: activation="swiglu" needs automatmul\'s paired weight')
+    out_mm = output_tensor if trail is None else None
+    y, info = _op().automatmul_gcb_matmul(
+        a, w, global_cb, activation=act, dtype=dtype, memory_config=memory_config, output_tensor=out_mm,
+        fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
+        act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id)
+    io = []
+    if trail is not None:
+        z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
+        ttnn.deallocate(y)
+        y = z
+        io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
+    if untilize_out:  # tt-metal's 1D config with a row-major output
+        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(y)
+        y = r
+        io.append("untilize_out: ttnn.to_layout after the call (converted)")
+    info = dict(info)
+    info["io"] = io
+    _note_raw(w, info)
+    if output_tensor is not None and trail is None and not untilize_out:
+        return output_tensor
     return y
 
 

@@ -28,6 +28,10 @@
 // AMM_WSLOT (host define, VOC 2026-11-26; wstream.cpp): a weight ring of slots of AMM_WSLOT tiles for both strip widths
 // (no common LCM ring); the block (KB x W tiles, row stride W) fills the front of its slot, so waits / pops / window
 // offsets count slots. Not used by a resident strip.
+// AMM_KV (host define, GCB 2026-12-17, DESIGN.md 2.49): only the first AMM_KV K tiles are real; block b multiplies its
+// first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
+// weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
+// still waited for and popped. Without it every block is KB deep (the other programs: unchanged).
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -126,6 +130,14 @@ inline void body() {
     constexpr uint32_t SKIP = get_compile_time_arg_val(14);
 
     DeviceZoneScopedN("C_ALL");
+#ifdef AMM_KV
+    constexpr uint32_t KVT = AMM_KV;
+    auto nk_of = [](uint32_t b) -> uint32_t {
+        return KVT > b * KB ? ((KVT - b * KB) < KB ? (KVT - b * KB) : KB) : 0u;
+    };
+#else
+    auto nk_of = [](uint32_t) -> uint32_t { return KB; };
+#endif
     constexpr uint32_t ablk = MR * KB;
     constexpr uint32_t wblk = KB * W;
 #ifdef AMM_WSLOT
@@ -162,14 +174,17 @@ inline void body() {
             }
             const uint32_t i0 = A_RES ? b * ablk : 0;
             const uint32_t i1 = W_RES ? b * wblk : 0;
+            const uint32_t nk = nk_of(b);
             if constexpr (!SKIP) {
                 if constexpr (FAST) {
-                    for (uint32_t t = 0; t < MR; ++t) {
-                        UNPACK((amm::unpack_row(cb_in0, cb_in1, i0 + t * KB, i1, W, KB, W)));
-                        MATH((amm::row_k_block(t * W, KB)));
+                    if (nk > 0) {
+                        for (uint32_t t = 0; t < MR; ++t) {
+                            UNPACK((amm::unpack_row(cb_in0, cb_in1, i0 + t * KB, i1, W, nk, W)));
+                            MATH((amm::row_k_block(t * W, nk)));
+                        }
                     }
                 } else {
-                    for (uint32_t kk = 0; kk < KB; ++kk) {
+                    for (uint32_t kk = 0; kk < nk; ++kk) {
                         matmul_block(cb_in0, cb_in1, i0 + kk, i1 + kk * W, 0, AMM_IN1_TR, W, MR, KB);
                     }
                 }
@@ -225,6 +240,10 @@ inline void body() {
                     if constexpr (SKIP) {
                     } else if constexpr (FAST) {
                         for (uint32_t j = 0; j < KCB; ++j) {
+                            const uint32_t nk = nk_of(b0 + j);
+                            if (nk == 0) {
+                                continue;
+                            }
                             for (uint32_t t = 0; t < SBH; ++t) {
                                 UNPACK((amm::unpack_row(
                                     cb_in0,
@@ -232,14 +251,15 @@ inline void body() {
                                     i0 + j * ablk + (sr * SBH + t) * KB,
                                     i1 + j * wslot + sc * SBW,
                                     SBW,
-                                    KB,
+                                    nk,
                                     W)));
-                                MATH((amm::row_k_block(t * SBW, KB)));
+                                MATH((amm::row_k_block(t * SBW, nk)));
                             }
                         }
                     } else {
                         for (uint32_t j = 0; j < KCB; ++j) {
-                            for (uint32_t kk = 0; kk < KB; ++kk) {
+                            const uint32_t nk = nk_of(b0 + j);
+                            for (uint32_t kk = 0; kk < nk; ++kk) {
                                 matmul_block(
                                     cb_in0,
                                     cb_in1,
