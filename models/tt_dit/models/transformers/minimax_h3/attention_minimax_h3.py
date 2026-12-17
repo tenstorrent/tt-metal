@@ -17,7 +17,12 @@ from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS
-from ....utils.device_constants import BLACKHOLE_COMPUTE_GRID, WORMHOLE_COMPUTE_GRID, compute_grid_key
+from ....utils.device_constants import (
+    BLACKHOLE_COMPUTE_GRID,
+    BLACKHOLE_P150_COMPUTE_GRID,
+    WORMHOLE_COMPUTE_GRID,
+    compute_grid_key,
+)
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
@@ -28,9 +33,10 @@ from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
 # Blackhole 4x8, measured per block: (320, 384) is 5 % faster at 4736 rows/device, (256, 512) 5 % faster at 13664.
 # Wormhole 4x8: (256, 512) in both classes, one program; the fastest pair at 13664 rows/device and within 0.4 % of
-# it at 4736.
+# it at 4736. Blackhole P150 (QuietBox 2, 2x2): the Galaxy Blackhole pairs, not yet measured on this grid.
 DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
     BLACKHOLE_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
+    BLACKHOLE_P150_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
     WORMHOLE_COMPUTE_GRID: {"short": (256, 512), "long": (256, 512)},
 }
 

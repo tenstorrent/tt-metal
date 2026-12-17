@@ -10,6 +10,8 @@ import ttnn
 
 # compute_with_storage_grid_size() of each chip, as (x, y).
 BLACKHOLE_COMPUTE_GRID = (12, 10)
+# A P150 card (QuietBox 2) leaves one more column to the system than a Blackhole Galaxy chip.
+BLACKHOLE_P150_COMPUTE_GRID = (11, 10)
 WORMHOLE_COMPUTE_GRID = (8, 9)
 
 
