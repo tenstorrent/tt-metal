@@ -25,7 +25,7 @@ void kernel_main() {
     const auto s1 = TensorAccessor(tensor::output);
     Noc noc;
     DataflowBuffer cb_out0(dfb::src0);
-    Scratchpad<uint32_t> pad(scratch::pad);
+    Scratchpad<volatile uint32_t> pad(scratch::pad);
 
     const uint32_t tile_size = cb_out0.get_entry_size();
 
@@ -35,19 +35,17 @@ void kernel_main() {
     {
         const uint32_t num_elems = tile_size / sizeof(uint32_t);
         const auto pad_lock = pad.scoped_lock(0, num_elems);
-        volatile tt_l1_ptr uint32_t* pad_buffer = &pad[0];
         for (uint32_t z = 0; z < num_elems; z++) {
-            pad_buffer[z] = pad_value;
+            pad[z] = pad_value;
         }
     }
 
     uint32_t src_tile_id = 0;
     uint32_t dst_tile_id = 0;
 
-    const CoreLocalMem<uint32_t> pad_src = pad.local_mem();
     auto pad_tiles = [&](uint32_t num_tiles) {
         for (uint32_t pad_tile = 0; pad_tile < num_tiles; pad_tile++) {
-            noc.async_write(pad_src, s1, tile_size, {.offset_bytes = 0}, {.page_id = dst_tile_id, .offset_bytes = 0});
+            noc.async_write(pad, s1, tile_size, {.offset_bytes = 0}, {.page_id = dst_tile_id, .offset_bytes = 0});
             dst_tile_id++;
         }
         noc.async_write_barrier();

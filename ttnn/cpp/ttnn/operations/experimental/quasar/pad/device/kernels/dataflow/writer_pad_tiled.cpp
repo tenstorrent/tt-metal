@@ -48,18 +48,17 @@ void kernel_main() {
     const auto s0 = TensorAccessor(tensor::dst);
     Noc noc;
     DataflowBuffer cb_input(dfb::cb_input);
-    Scratchpad<uint8_t> pad(scratch::pad);
+    Scratchpad<volatile uint8_t> pad(scratch::pad);
 
     // Fill the pad page, generalized for any contiguous dtype. The scoped lock's release makes the stores
     // visible to the NoC writes below: on Quasar DM they land in the RISC's caches, and the release flushes
     // them to L1 (it does nothing on WH/BH).
     {
         const auto pad_lock = pad.scoped_lock(0, page_size);
-        volatile tt_l1_ptr uint8_t* pad_val_page = &pad[0];
         const volatile tt_l1_ptr uint8_t* pad_val = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(&pad_value);
         for (uint32_t i = 0; i < num_elements; i++) {
             for (uint32_t b = 0; b < element_size; b++) {
-                pad_val_page[i * element_size + b] = pad_val[b];
+                pad[i * element_size + b] = pad_val[b];
             }
         }
     }
