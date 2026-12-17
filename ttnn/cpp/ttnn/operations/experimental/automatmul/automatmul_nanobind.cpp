@@ -650,7 +650,7 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_input_tile_height",
         [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M) {
-            // CAL (DESIGN §2.48): the weight's device's clock model
+            // CAL (DESIGN §2.50): the weight's device's clock model
             const prim::clk::ModelScope clk_scope(layout->clock ? layout->clock->get() : nullptr);
             prim::cost::Planner pl(*layout, prim::cost::CostEpi{}, std::nullopt);
             return pl.plan(M, std::nullopt, prim::cost::Force{}, false, false).first.tile_h;
@@ -673,7 +673,7 @@ void bind_automatmul(nb::module_& mod) {
             const auto c = amm::clock_info(device);
             out["pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
             out["source"] = nb::cast(c.source);
-            // CAL (DESIGN §2.48): the device's own model (no process model any more): its pin covers every die
+            // CAL (DESIGN §2.50): the device's own model (no process model any more): its pin covers every die
             out["model_pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
             out["model_all_pinned"] = nb::cast(c.pin_mhz.has_value());
             out["contour"] = nb::cast(c.contour);

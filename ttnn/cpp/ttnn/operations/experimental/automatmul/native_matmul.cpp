@@ -288,6 +288,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.bq = c.bq;  // NAT round 3: the batched mode
         k.bg = c.bg;
         k.bl1 = c.bl1;  // NWT-3
+        k.natw = c.natw;  // R2D: the in-place weight read in natural column order
         chunks.push_back(k);
     }
     return chunks;
@@ -464,7 +465,7 @@ Tensor matmul(
     bool tra) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
-    // CAL (DESIGN §2.48): every price of this call under the weight's device's clock model (its contour and pin only)
+    // CAL (DESIGN §2.50): every price of this call under the weight's device's clock model (its contour and pin only)
     const auto mdl = layout->clock ? layout->clock->get() : model_of(a.device());
     const prim::clk::ModelScope clk_scope(mdl);
     if (shape.rank() < 2) {
@@ -678,7 +679,7 @@ Tensor mlp(
     const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
     const bool fused = plan.has_value() && *plan == "fused";  // FUSED_AUTO off
     const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
-    // CAL (DESIGN §2.48): mlp_price under the weights' device's clock model
+    // CAL (DESIGN §2.50): mlp_price under the weights' device's clock model
     const prim::clk::ModelScope clk_scope(layout_gu->clock ? layout_gu->clock->get() : model_of(a.device()));
     if (fused && !sharded(a.memory_config()) && !sharded(omc)) {
         // the CB room the caller leaves (_cb_room(a, dn, M, th, omc, None): an L1 output about to be allocated)
@@ -856,7 +857,7 @@ std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(
     cost::CostEpi epi;
     epi.act = prim::hw::act_key(activation);  // as given (the weight's act; no implementation bits added)
     epi.odt = fp32_out ? prim::Dt::FP32 : prim::Dt::BF16;
-    // CAL (DESIGN §2.48): the weight's device's clock model (the default model for a weight without a device)
+    // CAL (DESIGN §2.50): the weight's device's clock model (the default model for a weight without a device)
     const prim::clk::ModelScope clk_scope(w.clock ? w.clock->get() : nullptr);
     cost::Planner pl(w, epi, cb_room);
     const auto [pick, cands] = pl.plan(M, th, force_of(force), in_l1, out_l1);

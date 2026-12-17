@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Per-device setup on first sight (port of automatmul._new_device / _clockcal.install): the checks (a supported device,
-// every die with die 0's worker map and DRAM bank table), the device's clock model (CAL, DESIGN §2.48: its own contour
+// every die with die 0's worker map and DRAM bank table), the device's clock model (CAL, DESIGN §2.50: its own contour
 // from AMM_DIE_CONTOUR, the mesh's cache record keyed by the dies' 64-bit ASIC ids and checked against the firmware
 // bundle and the TDP cap, or the measured record for the mesh's lowest TDP cap; and its pin), and the argument-table
 // store reserved while L1 is normally still empty. Each MeshDevice has its own model: opening another device or a
@@ -47,13 +47,13 @@ bool galaxy();
 std::vector<std::optional<double>> tdp_limits_w(tt::tt_metal::distributed::MeshDevice* device);
 std::optional<double> tdp_limit_w(tt::tt_metal::distributed::MeshDevice* device);
 // the contour of a mesh without a cache record, by its lowest TDP cap: the measured record with the largest cap at or
-// below it (75 W Galaxy record; nullopt = the 125 W QB2 default), else the lowest record (DESIGN §2.48)
+// below it (75 W Galaxy record; nullopt = the 125 W QB2 default), else the lowest record (DESIGN §2.50)
 std::optional<ttnn::experimental::prim::automatmul::clk::Contour> default_contour(std::optional<double> tdp);
 // CAL task 4: std::invalid_argument unless every die of the mesh has die 0's grid, translated worker map and DRAM bank
 // table (new_device checks it on first sight)
 void check_dies(tt::tt_metal::distributed::MeshDevice* device);
 
-// CAL (DESIGN §2.48): the device's clock model slot (shared with its weight layouts) and its current model; plans of
+// CAL (DESIGN §2.50): the device's clock model slot (shared with its weight layouts) and its current model; plans of
 // the device are priced under it (clk::ModelScope)
 std::shared_ptr<ttnn::experimental::prim::automatmul::clk::ModelSlot> model_slot(
     tt::tt_metal::distributed::MeshDevice* device);

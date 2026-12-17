@@ -363,7 +363,7 @@ def _cfg(info):
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 def test_use_mesh_independent_plans(mesh_device):
-    """CAL (DESIGN.md §2.48): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
+    """CAL (DESIGN.md §2.50): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
     on the first; a second submesh appearing afterwards, pinned to another clock (amm.set_clock) and called, leaves the
     first one's plans as they were: no re-plan (the plan cache is not cleared when a new device appears), the same
     configurations, and its contour id and pin do not move. The submeshes' TDP caps are their own dies'. (Only the
@@ -408,7 +408,7 @@ def test_use_mesh_independent_plans(mesh_device):
 
 
 def test_use_calibrate(device, monkeypatch, tmp_path):
-    """CAL (DESIGN.md §2.48): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
+    """CAL (DESIGN.md §2.50): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
     counts here), writes the cache record under AMM_CACHE_DIR and installs it for the device (its plans re-derive);
     re-reading the sources with the cache present uses the record (same plans as right after calibrate); without it the
     plans are the ones from before calibrate (nothing else changed)."""

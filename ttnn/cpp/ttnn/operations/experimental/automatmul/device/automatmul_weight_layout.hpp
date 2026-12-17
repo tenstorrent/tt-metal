@@ -119,7 +119,7 @@ struct WeightLayout {
     mutable uint64_t cached_hash_ = 0;
     // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
     mutable std::shared_ptr<CallCache> call_cache;
-    // CAL (DESIGN §2.48): the clock model of the device the weight is on (die_contour.cpp model_slot, set with the
+    // CAL (DESIGN §2.50): the clock model of the device the weight is on (die_contour.cpp model_slot, set with the
     // geometry: probe_geometry); its plans are priced under it. Null: an offline layout (the default model). Not content
     std::shared_ptr<clk::ModelSlot> clock;
 };

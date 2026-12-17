@@ -71,7 +71,7 @@ const Contour& tdp_p03t08() {
     return c;
 }
 
-// CAL (DESIGN §2.48): the clock model in use. A ModelScope sets this thread's model (the planning entries: their
+// CAL (DESIGN §2.50): the clock model in use. A ModelScope sets this thread's model (the planning entries: their
 // device's); outside any scope the process default model, which use_contour / reset_contour / apply / set_pin replace
 // (offline tools and tests). Every model gets a new generation (curve_cached's key). The default's models are kept
 // alive for the process (readers hold a raw pointer; they are replaced only by those calls, a handful per process).

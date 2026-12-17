@@ -540,7 +540,7 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    / bias / bf8 x / batch-folded x; a line reduce-scatter is split only (GCL-3); FusedRSD misses the Qwen TP8 widths
    (GCL-4); no 2D fabric (GCL-6).
 9. **Mesh semantics.** Only conversions of row-major / height-sharded / ND / odd-tile device weights are single-device.
-   A mesh runs one SPMD program planned and priced on die 0's harvested columns. CAL (DESIGN §2.48): each MeshDevice
+   A mesh runs one SPMD program planned and priced on die 0's harvested columns. CAL (DESIGN §2.50): each MeshDevice
    has its own clock model (no process-wide minimum, no plan-cache clear when another device or a submesh opens), and
    every die's translated worker map and DRAM bank table are checked against die 0's at first sight (ValueError).
 10. **program_config's tuning ignored; a smaller grid and core_grid refused.** Apart from fused_activation and
@@ -563,5 +563,5 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else the mesh's cache record (written by
     `amm.calibrate(device)`, CAL), else the measured record with the largest cap at or below the lowest chip TDP cap of
     the mesh's dies (75 W Galaxy, 125 W QB2). Galaxies at 130-190 W are priced on the 125 W record and a QB2 under a
-    lowered cap on the 75 W one (margin, not a model of the cap: DESIGN §2.48) until calibrated. Pinned clocks
+    lowered cap on the 75 W one (margin, not a model of the cap: DESIGN §2.50) until calibrated. Pinned clocks
     (amm.set_clock / AMM_AICLK_MHZ) and the source / cap log line: done (CLK, CAL).
