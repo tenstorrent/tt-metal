@@ -1,5 +1,15 @@
 # What FastH3 has staged on exabox (`/data/smarton/fasth3/`)
 
+> **2026-12-17, task 2071: most of what this file lists is no longer on exabox.** `/data` was 96% full
+> (ttproject's note 12c73cc4f8828be1). Removed from `/data/smarton/fasth3/`: `dit_cache/`, `models/`, `t1451/`
+> (Flash weights, caches, packed trees), `trees/`, `jit/`, `cpm-cache/`, `uv-cache/`, `python_env/`, `ccache/`,
+> `t48/`, `t1424/in/`, `vbench_env/`, `vbench_cache/`, and the result folders `runs/`, `score/`, `t789/`, `t832/`,
+> `t1029/` (their files are on blx04: fetched run folders, or `/home/smarton/fasth3/data/exabox-keep/` for what
+> was only there; lists in `tt-project/t2071/`). Kept: `bin/` (toolkit), `nodes/` (pre-check files), `uv-python/`
+> and the small task folders. Before the next exabox job every weight, cache, tree and environment must be staged
+> again from blx04 with the scripts named below; for scoring: `tt-project/exabox/score-stage.sh cache`, then
+> `env` (until then `fasth3-score` skips its exabox route by itself). The tables below are the record of 12-09.
+
 Written by task 1585. Read of the login node at **00:12 EST 12-09** (05:12:33 UTC), one ssh over the shared
 connection; raw output: `tt-project/t1585/exabox-read2.txt` (script: `tt-project/t1585/read2.remote.sh`).
 Node states read again at **00:23 EST 12-09** (`exabox-read3.txt`, `exabox-read4.txt` there).
