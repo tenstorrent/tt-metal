@@ -132,7 +132,8 @@ constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A
 // Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
 // nb > 2. FIT2 (DESIGN §2.48 piece 7, FIT2c's probe, exabox 289682 QB2 p03t06 d0, the op's own compute zones: the block
 // boundary gap less the in-block gap, HiFi2 ibw 8): 95 / 97 / 79 / 80 at 1 / 2 / 3 / 4 tiles (K, stamped; was MEAS_cp
-// s10's 60 / 130 / 75 with 3 tiles their mean [A], still the default: debug hook 2D_CBLK=1 prices these, A / B).
+// s10's 60 / 130 / 75 with 3 tiles their mean [A]). Default: 95 at 1 tile (piece 13), s10's 130 / 102.5 / 75 at 2-4;
+// debug hook 2D_CBLK=1 prices all four stamps, 2D_CBLK=old s10's 60 too (A / B).
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 95.0, C_BLK_FB_2 = 97.0, C_BLK_FB_3 = 79.0;
 constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD = 75.0, C_REM_SWITCH_OLD = 60.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
