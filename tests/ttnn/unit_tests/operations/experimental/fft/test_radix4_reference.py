@@ -284,8 +284,7 @@ def test_op_count_matches_plan():
     r2_bflys = log2_N * (N // 2)
     # Radix-4 (fused): (log2(N)/2) stages × N/4 butterflies/stage = 6144 bflys
     r4_bflys = (log2_N // 2) * (N // 4)
-    print(f"  N={N}  r2 butterflies={r2_bflys}  r4 butterflies={r4_bflys}  "
-          f"ratio={r4_bflys/r2_bflys:.3f}")
+    print(f"  N={N}  r2 butterflies={r2_bflys}  r4 butterflies={r4_bflys}  " f"ratio={r4_bflys/r2_bflys:.3f}")
     assert r2_bflys == 24576
     assert r4_bflys == 6144
     # 4x fewer butterflies, but each does ~2x the complex math.
