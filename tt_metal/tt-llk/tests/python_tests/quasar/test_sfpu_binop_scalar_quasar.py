@@ -32,6 +32,7 @@ from helpers.param_config import (
     quasar_sfpu_fpu_route_variants,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -237,9 +238,11 @@ def _run_sfpu_binop_scalar_quasar(
         "dest_acc": variant.dest_acc,
     }
     # Functional ids run the op type (op::BinopWithScalar); perf ids and compute_api_kernels ids run the kernels the
-    # Compute API calls by name.
+    # Compute API calls by name. Compile-only: the template adds no perf column.
     if is_perf or compute_api_kernels:
-        test_config_kwargs["templates"].append(SFPU_COMPUTE_API_KERNELS(True))
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types if is_perf else None,

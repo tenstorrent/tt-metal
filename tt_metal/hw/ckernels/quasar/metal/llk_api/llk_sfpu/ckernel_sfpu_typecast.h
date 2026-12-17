@@ -266,6 +266,11 @@ sfpi_inline void _calculate_typecast_arith_sfp_rows_() {
 // 8-bit result as a whole 32-bit word.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
+    if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
+        // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
+        _calculate_typecast_uint16_to_fp32_<ITERATIONS>();
+        return;
+    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
@@ -343,7 +348,20 @@ struct SfpuDestOp<
     // F32 and I32 tiles say Dest is 32-bit: a bf16 result is stored as fp32 there.
     static constexpr bool bf16_as_fp32 =
         DST_FMT == DataFormat::Float16_b && (LAYOUT == sfpi::DataLayout::F32 || LAYOUT == sfpi::DataLayout::I32);
-    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST || bf16_as_fp32, ITERATIONS>(); }
+    static void calculate() {
+        if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
+            // calculate_typecast has rows of its own for this pair; the op type runs the TypecastMath rows.
+            detail::DestLoop<
+                1 /*ARITY*/,
+                TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+                LAYOUT,
+                OUT_LAYOUT,
+                ITERATIONS,
+                TILE_SHAPE>::calculate();
+        } else {
+            calculate_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST || bf16_as_fp32, ITERATIONS>();
+        }
+    }
 };
 
 /** @brief Dest typecast op type from SM32 tiles to bf16: SM32 tiles say Dest is 32-bit, so the result is stored as

@@ -168,7 +168,6 @@ sfpi_inline void piecewise_rational_unroll_segment(
 // USE_PARITY template parameter allows per-call parity control without macros.
 // ============================================================================
 
-// Nothing calls this.
 template <
     uint32_t NUM_DEGREE,
     uint32_t DEN_DEGREE,

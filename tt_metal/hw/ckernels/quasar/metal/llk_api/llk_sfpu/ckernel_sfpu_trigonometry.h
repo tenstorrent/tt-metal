@@ -787,13 +787,11 @@ struct SfpuDestOp<AsinMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
 
 // asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
 // program registers as well (asin_acos_init ignores its template parameter).
-// Nothing calls this.
 inline void asin_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();
 }
 
-// Nothing calls this.
 inline void acos_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();

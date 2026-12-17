@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-The compile-time guards of the Quasar SFPU op types (``dest_op_t<OP, LAYOUT>``): a wrong layout, a wrong value
-count, a float where the op takes fp32 bits, an unknown mode. Each case is one call compiled against the Quasar
+The compile-time guards of the Quasar SFPU model, on its two layers. The op types (``dest_op_t<OP, LAYOUT>``):
+a wrong layout, a wrong value count, a float where the op takes fp32 bits, an unknown mode. The Compute API
+(``SfpuOp<OP, REG, TILES...>``): wrong ``init()`` values, wrong ``tile()`` values, a Dest-only op on SrcS, a
+``U32`` Dest layout, an Int32 L1 tile beside a Dest tile. Each case is one call compiled against the Quasar
 headers with the sfpi compiler. A good call must compile; a bad call must stop at the named ``static_assert``.
 
 Compile-only (``-fsyntax-only``), so it needs no Quasar device.
@@ -42,6 +44,9 @@ void run_unary(VALUES... values) {{
 
 void probe() {{ {call}; }}
 """
+
+# The flags of this probe alone: an LLK test build of the math thread.
+_PROBE_FLAGS = ["-DENV_LLK_INFRA", "-DLLK_TRISC_MATH", "-DCOMPILE_FOR_TRISC=1"]
 
 # (id, the call, the static_assert text it must stop at; None: it must compile)
 _CASES = [
@@ -109,6 +114,93 @@ _CASES = [
     ),
 ]
 
+# A kernel of the SFPU thread that includes the Compute API header. It states what a kernel build takes from
+# generated headers: DFB 0 to 2 hold 32x32 bfloat16 tiles, DFB 3 to 5 32x32 Int32 tiles, Dest is 16 bits wide.
+_SFPU_OP_PROBE_SOURCE = """
+#define TRISC_ISOLATE_SFPU
+#include <cstdint>
+
+#include "tensix_types.h"
+
+constexpr std::uint8_t PROBE_BFLOAT16 = static_cast<std::uint8_t>(DataFormat::Float16_b);
+constexpr std::uint8_t PROBE_INT32 = static_cast<std::uint8_t>(DataFormat::Int32);
+#define PROBE_DFBS(FLOAT_DFB, INT_DFB) {{FLOAT_DFB, FLOAT_DFB, FLOAT_DFB, INT_DFB, INT_DFB, INT_DFB}}
+
+constexpr bool APPROX = false;
+constexpr std::uint8_t unpack_src_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
+constexpr std::uint8_t unpack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
+constexpr std::uint8_t unpack_tile_r_dim[32] = PROBE_DFBS(32, 32);
+constexpr std::uint8_t unpack_tile_c_dim[32] = PROBE_DFBS(32, 32);
+constexpr std::uint8_t pack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
+constexpr std::uint8_t pack_tile_r_dim[32] = PROBE_DFBS(32, 32);
+constexpr std::uint8_t pack_tile_c_dim[32] = PROBE_DFBS(32, 32);
+constexpr bool DST_ACCUM_MODE = false;
+#define DST_SYNC_MODE DstSync::SyncHalf
+
+#include "api/compute/experimental/sfpu.h"
+
+using namespace ckernel;
+
+void probe() {{ {call}; }}
+"""
+
+# The flags of this probe alone: the SFPU thread, three constants the JIT defines for every kernel build and
+# the headers of the Compute API need, and the include paths of those headers.
+_SFPU_OP_PROBE_FLAGS = [
+    "-DCOMPILE_FOR_TRISC=3",
+    "-DPROGRAMMABLE_CORE_TYPE=0",
+    "-DNUM_DRAM_BANKS=2",
+    "-DNUM_L1_BANKS=2",
+    f"-I{_TT_METAL / 'hw/ckernels/quasar/metal/llk_io'}",
+    f"-I{_TT_METAL / 'hw/inc/internal/tt-2xx'}",
+    f"-I{_TT_METAL / 'hw/inc/internal/tt-2xx/quasar/noc'}",
+]
+
+# (id, the call, the static_assert text it must stop at; None: it must compile)
+_SFPU_OP_CASES = [
+    (
+        "sfpu_op_tile_values",
+        "SfpuOp<op::Clamp, SfpuReg::Dest, Dest<0>>::tile(0, VectorMode::RC, 0xBF800000u, 0x3F800000u)",
+        None,
+    ),
+    (
+        "sfpu_op_init_values",
+        "SfpuOp<op::Fmod, SfpuReg::Dest, Dest<0>>::init(0x3f37e282u, 0x3fb232d3u)",
+        None,
+    ),
+    (
+        "sfpu_op_init_stray_value",
+        "SfpuOp<op::Abs, SfpuReg::Dest, Dest<0>>::init(1u)",
+        "SfpuOp::init(): wrong number of values for this op tag",
+    ),
+    (
+        "sfpu_op_init_floats",
+        "SfpuOp<op::Fmod, SfpuReg::Dest, Dest<0>>::init(0.71f, 1.39f)",
+        # The part of the text with no fixed-width type name: fix_cstdint.py rewrites those in this file.
+        "a float as its fp32 bits",
+    ),
+    (
+        "sfpu_op_tile_one_value",
+        "SfpuOp<op::Clamp, SfpuReg::Dest, Dest<0>>::tile(0, VectorMode::RC, 1u)",
+        "SfpuOp::tile(): wrong run-time values for this op tag",
+    ),
+    (
+        "sfpu_op_requant_on_srcs",
+        "SfpuOp<op::Requant, SfpuReg::SrcS, Unpack<3, 4>, Pack<5>>::init(0x40400000u, 0x40000000u)",
+        "op::Requant and op::Dequant are Dest only",
+    ),
+    (
+        "sfpu_op_dest_u32",
+        "SfpuOp<op::Abs, SfpuReg::Dest, Dest<sfpi::DataLayout::U32>>::init()",
+        "the SFPU model has no U32 layout",
+    ),
+    (
+        "sfpu_op_int32_beside_dest",
+        "SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<0>, Unpack<3>, Pack<5>>::init()",
+        "a Dest input takes float ops",
+    ),
+]
+
 
 def _variant_include():
     """The include path of the Quasar variant, taken from the directories that exist under ``arch``."""
@@ -119,7 +211,7 @@ def _variant_include():
     return [f"-I{arch_dirs[variant]}"]
 
 
-def _compile(call):
+def _compile(source, flags):
     # The probe goes in on stdin: the command line holds fixed flags and repo paths only.
     return subprocess.run(
         [
@@ -131,12 +223,9 @@ def _compile(call):
             "-ftt-constinit",
             "-ftt-consteval",
             "-DTENSIX_FIRMWARE",
-            "-DENV_LLK_INFRA",
             "-DKERNEL_BUILD",
             "-DENABLE_LLK_ASSERT",
             "-DARCH_QUASAR",
-            "-DLLK_TRISC_MATH",
-            "-DCOMPILE_FOR_TRISC=1",
             f"-I{_TESTS_ROOT / 'sfpi/include'}",
             *_variant_include(),
             f"-I{_QUASAR_LLK}",
@@ -154,11 +243,12 @@ def _compile(call):
             f"-I{_LLK_SFPU}",
             f"-I{_TT_METAL / 'hw/inc/internal/tt-2xx/tt-2.0.0/meta'}",
             f"-I{_TT_METAL.parent / 'ttnn/cpp/ttnn/operations/experimental'}",
+            *flags,
             "-x",
             "c++",
             "-",
         ],
-        input=_PROBE_SOURCE.format(call=call),
+        input=source,
         capture_output=True,
         text=True,
         timeout=180,
@@ -166,9 +256,14 @@ def _compile(call):
 
 
 @pytest.mark.parametrize(
-    "call, message", [pytest.param(c, m, id=i) for i, c, m in _CASES]
+    "source, flags, call, message",
+    [pytest.param(_PROBE_SOURCE, _PROBE_FLAGS, c, m, id=i) for i, c, m in _CASES]
+    + [
+        pytest.param(_SFPU_OP_PROBE_SOURCE, _SFPU_OP_PROBE_FLAGS, c, m, id=i)
+        for i, c, m in _SFPU_OP_CASES
+    ],
 )
-def test_sfpu_op_type_guard(call, message):
+def test_sfpu_op_type_guard(source, flags, call, message):
     if not _LLK_SFPU.is_dir():
         pytest.skip(
             "the tt-metal Quasar SFPU headers are absent; the probe includes them"
@@ -176,7 +271,7 @@ def test_sfpu_op_type_guard(call, message):
     if not _COMPILER.exists():
         pytest.skip(f"sfpi compiler not present at {_COMPILER}")
 
-    build = _compile(call)
+    build = _compile(source.format(call=call), flags)
     if message is None:
         assert (
             build.returncode == 0

@@ -141,7 +141,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en>(num_passes * tiles_per_block);
             }
         }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::SFPU_ISOLATE)
         {
             for (std::uint32_t pass = 0; pass < num_passes; ++pass)
             {

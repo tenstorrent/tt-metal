@@ -125,7 +125,7 @@ SRCS_UNARY_OP(not_equal_zero, ZeroComp<SfpuType::not_equal_zero>);
 SRCS_UNARY_OP(polygamma, Polygamma<>);
 SRCS_UNARY_OP(power, UnaryPower<true /*IS_POSITIVE_EXPONENT*/>);
 SRCS_UNARY_OP(power_iterative, UnaryPowerIterative);
-SRCS_UNARY_OP(prelu, LeakyRelu);
+SRCS_UNARY_OP(prelu, Prelu);
 SRCS_UNARY_OP(rdiv, Rdiv<>);
 SRCS_UNARY_OP(reciprocal, Recip<>);
 SRCS_UNARY_OP(relu, Relu);

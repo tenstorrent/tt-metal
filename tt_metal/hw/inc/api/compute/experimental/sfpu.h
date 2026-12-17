@@ -80,6 +80,7 @@
 #include "ckernel_sfpu_mul_int32.h"
 #include "ckernel_sfpu_negative.h"
 #include "ckernel_sfpu_polygamma.h"
+#include "ckernel_sfpu_prelu.h"
 #include "ckernel_sfpu_quant.h"
 #include "ckernel_sfpu_rdiv.h"
 #include "ckernel_sfpu_recip.h"
@@ -355,8 +356,8 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     // clang-format off
     /**
      * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1; Mask and MaskPosinf
-     * need odst == idst0). DST must be acquired via *acquire_dst* and the SFPU thread must hold the Dest loan:
-     * tile_regs_borrow. An op that takes values needs vector_mode written before them:
+     * are cheaper with odst == idst0). DST must be acquired via *acquire_dst* and the SFPU thread must hold the Dest
+     * loan: tile_regs_borrow. An op that takes values needs vector_mode written before them:
      * tile(idst0, idst1, odst, VectorMode::RC, value).
      * The kernel packs from the result layout of the tag, which can differ from the loaded one (Quant, Dequant).
      *
@@ -387,9 +388,15 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode, values...)));
     }
 
-    // The layout the op leaves its result in. The next op of a chain names its tiles Dest<ThisOp::out_layout>.
+    // The layout the op leaves its result in. The next op of a chain names its tiles Dest<ThisOp::out_layout>. A bf16
+    // result in a 32-bit Dest is stored as fp32 and reported as F32. Exception: a Typecast to a layout of the other
+    // Dest width (F16a, U16, SM16 in a 32-bit Dest; F32, I32, SM32 in a 16-bit one) reports the layout it stores,
+    // which Dest<> does not take in that kernel.
 #ifdef TRISC_ISOLATE_SFPU
-    static constexpr sfpi::DataLayout out_layout = sfpu::op_out_layout<OP, detail::sfpu_dest_tiles<DEST>::layout>;
+    static constexpr sfpi::DataLayout out_layout =
+        DST_ACCUM_MODE && sfpu::op_out_layout<OP, detail::sfpu_dest_tiles<DEST>::layout> == sfpi::DataLayout::F16b
+            ? sfpi::DataLayout::F32
+            : sfpu::op_out_layout<OP, detail::sfpu_dest_tiles<DEST>::layout>;
 #else
     static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::None;  // the math is on the SFPU thread only
 #endif
