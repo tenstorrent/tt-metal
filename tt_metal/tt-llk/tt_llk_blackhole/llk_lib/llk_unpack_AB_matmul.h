@@ -657,7 +657,8 @@ constexpr bool unpack_AB_matmul_hoist_rows()
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
- * @tparam one_tile_calls: Reserved, not read by any kernel in this change.
+ * @tparam one_tile_calls: A 1x1 row whose streamed operand is a whole face unpacks with one direct UNPACR and skips the MOP's
+ *                        address advance, so every call must write both base addresses (the next call does).
  * @tparam stream_z: The value passed to @ref _llk_unpack_AB_matmul_init_.
  * @tparam reuse_dir: The value passed to @ref _llk_unpack_AB_matmul_init_; the call's held operand follows it (matmul_call_reuse_a).
  * @param held_a: The held operand of a reuse_dir 3 call: 1 holds in0, 0 holds in1, matmul_held_a_init the one the init
@@ -737,6 +738,8 @@ inline void _llk_unpack_AB_matmul_(
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
+    // read by the two-row assert and the one-tile call test
+    const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
     if (!reuse_a)
     {
@@ -756,7 +759,6 @@ inline void _llk_unpack_AB_matmul_(
     if constexpr (matmul_two_row<reuse_dir>())
     {
         static_assert(kernel_broadcast_a == 0 && kernel_broadcast_b == 0, "the two-row scheme has no kernel broadcast");
-        const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
         LLK_ASSERT(!unpA_partial_face && !unpB_partial_face, "matmul: the two-row scheme needs whole faces");
         // Two held tiles (rows of in0 in SrcB for reuse_dir 4, columns of in1 in SrcA for 6) go to the two banks of their source, then the
         // streamed tiles are unpacked once for both; an odd held dimension ends on one held tile.
@@ -932,8 +934,20 @@ inline void _llk_unpack_AB_matmul_(
             }
         }
 
-        // Run the MOP.
-        if constexpr (hoisted)
+        if (one_tile_calls && ct_dim == 1 && rt_dim == 1 && !(reuse_a ? unpA_partial_face : unpB_partial_face))
+        {
+            // a one-tile row: the step the MOP runs after its UNPACR is dead (the base address write, or the replay's INCADCZW Z step,
+            // which the stream_z reset below undoes), and the next call writes a fresh base
+            if (reuse_a)
+            {
+                hal::run(hal_lib::MatmulUnpackA::tile);
+            }
+            else
+            {
+                hal::run(hal_lib::MatmulUnpackB::tile);
+            }
+        }
+        else if constexpr (hoisted)
         {
             TT_INSN(unp_cfg_context == 0 ? mop_0 : mop_1);
         }

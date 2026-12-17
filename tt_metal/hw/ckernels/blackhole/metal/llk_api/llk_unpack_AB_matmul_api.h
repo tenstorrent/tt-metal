@@ -90,7 +90,7 @@ inline void llk_unpack_AB_matmul_init_impl(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, matmul_held_a_arg<lib_dir>(held_a));
 }
 
-// kt_per_section, out_format, unkeyed_hoist and unhoist choose hoist_rows below; one_tile_key is reserved, not read by any kernel in this change.
+// kt_per_section, out_format, unkeyed_hoist and unhoist choose hoist_rows below; one_tile_key chooses one_tile_calls.
 template <
     std::uint32_t auto_ttsync = false,
     std::uint32_t kt_per_section = 0,
@@ -141,7 +141,7 @@ inline void llk_unpack_AB_matmul_impl(
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         stream_z,
         matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>,
-        false>(
+        one_tile_key || llk_unpack_AB_matmul_named_1x1_long_k()>(
         base_address_a,
         base_address_b,
         tile_index_a,

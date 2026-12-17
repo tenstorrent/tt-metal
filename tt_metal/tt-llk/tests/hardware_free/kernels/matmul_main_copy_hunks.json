@@ -166,12 +166,12 @@
      "reason": "[LLK][BH][MATMUL] Unpack row invariants hoisted: on the polling path the row addresses and MOP words are computed once per call (hoist_rows) and each row only advances them, so the unpack thread no longer multiplies per row. Not with Auto TTSync or kernel broadcast."
     },
     {
-     "original_first_line": " * @tparam one_tile_calls: Reserved, not read by any kernel in this change.",
+     "original_first_line": " * @tparam one_tile_calls: A 1x1 row whose streamed operand is a whole face unpacks with one direct UNPACR and skips the MOP's",
      "copy_first_line": "",
-     "original_lines": 7,
+     "original_lines": 8,
      "copy_lines": 0,
-     "sha256": "e63581f202c0225d",
-     "reason": "[LLK][BH][MATMUL] Unpack row invariants hoisted: on the polling path the row addresses and MOP words are computed once per call (hoist_rows) and each row only advances them, so the unpack thread no longer multiplies per row. Not with Auto TTSync or kernel broadcast."
+     "sha256": "6cede0e4709de787",
+     "reason": "[LLK][BH][MATMUL] Direct UNPACR for one-tile calls: a one-tile row issues its UNPACR directly instead of through the MOP (one_tile_calls): the MOP's base address advance after it is dead, the next call writes a fresh base."
     },
     {
      "original_first_line": "template <",
@@ -216,17 +216,17 @@
     {
      "original_first_line": "    const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);",
      "copy_first_line": "",
-     "original_lines": 1,
+     "original_lines": 3,
      "copy_lines": 0,
-     "sha256": "f926a3801eaaae6a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "4ac11a2774c0a789",
+     "reason": "[LLK][BH][MATMUL] Direct UNPACR for one-tile calls: a one-tile row issues its UNPACR directly instead of through the MOP (one_tile_calls): the MOP's base address advance after it is dead, the next call writes a fresh base."
     },
     {
      "original_first_line": "    // The poll path computes its row invariants once: on short rows the unpack thread waits on its RISC's instruction count",
      "copy_first_line": "",
-     "original_lines": 81,
+     "original_lines": 80,
      "copy_lines": 0,
-     "sha256": "4c4027253bfb918c",
+     "sha256": "ce99e33baab0d185",
      "reason": "[LLK][BH][MATMUL] Unpack row invariants hoisted: on the polling path the row addresses and MOP words are computed once per call (hoist_rows) and each row only advances them, so the unpack thread no longer multiplies per row. Not with Auto TTSync or kernel broadcast."
     },
     {
@@ -278,12 +278,12 @@
      "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
-     "original_first_line": "        if constexpr (hoisted)",
-     "copy_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);",
-     "original_lines": 16,
-     "copy_lines": 1,
-     "sha256": "126f51b2f3264f21",
-     "reason": "[LLK][BH][MATMUL] Unpack row invariants hoisted: on the polling path the row addresses and MOP words are computed once per call (hoist_rows) and each row only advances them, so the unpack thread no longer multiplies per row. Not with Auto TTSync or kernel broadcast. [LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+     "original_first_line": "        if (one_tile_calls && ct_dim == 1 && rt_dim == 1 && !(reuse_a ? unpA_partial_face : unpB_partial_face))",
+     "copy_first_line": "        // Run the MOP.",
+     "original_lines": 29,
+     "copy_lines": 2,
+     "sha256": "159e17e69bade6da",
+     "reason": "[LLK][BH][MATMUL] Direct UNPACR for one-tile calls: a one-tile row issues its UNPACR directly instead of through the MOP (one_tile_calls): the MOP's base address advance after it is dead, the next call writes a fresh base. [LLK][BH][MATMUL] Unpack row invariants hoisted: on the polling path the row addresses and MOP words are computed once per call (hoist_rows) and each row only advances them, so the unpack thread no longer multiplies per row. Not with Auto TTSync or kernel broadcast. [LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": "        if constexpr (auto_ttsync != 2)",
@@ -372,11 +372,11 @@
      "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the init and the call pass auto_ttsync on; static_asserts allow it only in a kernel the firmware restores. llk_unpack_AB_matmul_kernel_ttsync keeps the polling unpack in the chunk gated delta kernels (32 or 33 configured CBs at HiFi4 with a 32-bit DEST), as it does for a LoFi kernel bound by the kernel config buffer.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
-     "original_first_line": "// kt_per_section, out_format, unkeyed_hoist and unhoist choose hoist_rows below; one_tile_key is reserved, not read by any kernel in this change.",
+     "original_first_line": "// kt_per_section, out_format, unkeyed_hoist and unhoist choose hoist_rows below; one_tile_key chooses one_tile_calls.",
      "copy_first_line": "",
      "original_lines": 10,
      "copy_lines": 0,
-     "sha256": "a2e836df5e5ad8a5",
+     "sha256": "af3f8c170a80ac82",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
@@ -392,8 +392,8 @@
      "copy_first_line": "    _llk_unpack_AB_matmul_(",
      "original_lines": 19,
      "copy_lines": 1,
-     "sha256": "20db9e33060b436d",
-     "reason": "[LLK][BH][MATMUL] Unpack row invariants hoisted: the call's hoist_rows argument, which was false, now comes from the hoist keys the call already forwards (unkeyed_hoist, unhoist, kt_per_section, out_format; an earlier PR of this stack forwards them with the reuse direction and stream Z). unpack_AB_matmul_hoist_rows picks the keyed cells; an unkeyed call hoists unless the kernel is size bound or has a 32-bit DEST above LoFi."
+     "sha256": "d8a968b710d22f3a",
+     "reason": "[LLK][BH][MATMUL] Direct UNPACR for one-tile calls: one_tile_key or a long-K 1x1 named block (llk_unpack_AB_matmul_named_1x1_long_k) turns it on."
     },
     {
      "original_first_line": "        kt_dim,",

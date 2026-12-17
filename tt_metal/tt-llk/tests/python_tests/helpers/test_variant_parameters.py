@@ -245,6 +245,14 @@ class MATMUL_ONE_STALL_END(TemplateParameter):
 
 
 @dataclass
+class MATMUL_ONE_TILE_CALLS(TemplateParameter):
+    """Blackhole matmul_test: the unpack call passes one_tile_calls, so a 1x1 block unpacks with one direct UNPACR instead of the MOP."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ONE_TILE_CALLS"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
 
