@@ -199,3 +199,33 @@ This task gives rows and pairs only: no verdict here lands anything.
   each Sol arm (bgstab files of after1998.sh), pairs in /home/smarton/fasth3/private/web-default-beyond-list/<arm>/,
   then `ttp note "ROWS beyond-list arms ..."`, result.json with `message`, remove the lane folder t1998, close ledger #11218.
   The ROWS note must say: Sol rows come from a process patch, the tip has no switch for it.
+
+### Run 8207, 17:45 PST 12-16: all device rows read, pairs complete, lane cleaned, ROWS note sent
+- Chain t1998-box3 ended rc=0 at 17:28 PST. Broker jobs on yyz2-c21u08: 336 (j4: srv, sol3), 338 (j2: srv, qkv, sol3qkv),
+  342 (j3: srv, small05); scoring jobs 345 / 348 / 351. All booked with fasth3-box-hours.
+- Rows (lane seconds, chip clock 1350 MHz, 0 trace misses; never set beside a blx04 row). Full text:
+  tt-project/t1998/ROWS-beyond-list.md (written by rows1998.py from data/t1998/read; copy in the pair folder as ROWS.txt).
+  - as served 13.456 s = 0.341 + 0.295 + 11.546 (8 small 5.350 + 3 full 6.180) + 0.057 + 1.196 + residue 0.022.
+  - sol3 12.162 s, saves 1.29 s (full forwards 1.277). Background ratio 1.054 1.147 1.091 (in). Misses: still-quarter
+    flicker +0.099 +0.100 +0.114 (bar 0.009, all seeds), |luma - picture| f0 +0.29 +0.22 +0.24 (bar 0.04, all seeds),
+    device VBench motion 0.9932 under 0.9933.
+  - qkv 13.258 s against 13.438, saves 0.18 s. Background in. Misses: luma f0 and f8 on all seeds, detail on s44, lap f120
+    s43, last frame PSNR s42.
+  - sol3qkv 12.012 s, saves 1.43 s. Background ratio 1.160 1.300 1.168: over 1.25 on s43 = swims, no candidate.
+  - small05 11.095 s against 13.461, saves 2.37 s. Dynamic degree 0.667 against 1.0, detail down on all seeds.
+  - bf8, small03: could not run (lines 53-58).
+- Earlier figures of the same stages: task 1997's estimates (Sol on the 3 full forwards 0.9-1.4 s, to_qkv lofi about 0.2 s,
+  smaller first pass 1.7-2.1 s, bf8 0.4-0.7 s); task 1006 (blx04, v1.0 Turbo text at 4 steps): a full forward 1.78 s dense
+  -> 1.24 s sparse = 0.54 s; here 1.913 -> 1.482 = 0.43 s at tau 1.13. Task 1180 (v1t reference jobs, Sol on the last
+  forward): background ratio 1.216 on seed 42, 'Sol adds flicker'.
+- Pairs: /home/smarton/fasth3/private/web-default-beyond-list/{sol3,qkv,sol3qkv,small05}/ + INDEX.txt + ROWS.txt
+  (index1998.py, rows1998.py; rerun both after the CPU rescore).
+- Lane folder /mnt/raid/smarton/fasth3-lane/t1998 on yyz2-c21u08 removed by the msg 5106 rule (copy of its 55 small files:
+  /home/smarton/fasth3/data/t1998/lane-final/); ledger #11218 closed; #11170 (data and pairs on blx04) stays for the look.
+- CPU rescore of the two VBench lines within 0.002 of their bars (background_consistency, motion_smoothness; 15 clips,
+  list /home/smarton/fasth3/data/t1998/score/list-cpu.txt): `ttp detach t1998-cpu2` (run 8207), first sent to
+  yyz2-d26u08, moved by the route to yyz2-c31u02 at 17:38 PST. Logs data/t1998/score/cpu-<side>-s<seed>.log.
+- Order 6938 (17:30 PST, for task 1971): no step here changes; the background ratio is the swim line here already.
+- Next: when t1998-cpu2.rc exists: `python tt-project/t1998/index1998.py && python tt-project/t1998/rows1998.py`,
+  copy ROWS-beyond-list.md to the pair folder (ROWS.txt) and to tt-project/t1998/, read the `CPU ...` lines per arm,
+  one `ttp note` with them, tp-commit, result.json with `message`. Nothing lands (no_push).
