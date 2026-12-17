@@ -1,7 +1,9 @@
 # Task 2069: C2S on HyperFlow-Flash (first + last with a voice)
 
-State at 11:24 PST 12-17 (run 8431, after 5 compactions): design done, packet CPU check passed, acceptance note sent
-(thread note id 5246e85dea245065), no code yet.
+State at 11:29 PST 12-17 (run 8431, after 6 compactions): design done, packet CPU check passed, acceptance note sent
+(thread note id 5246e85dea245065). Code on disk, uncommitted, untested: `c2s_minimax_h3.py` (module) and the four
+base hooks in `pipeline_minimax_h3.py` (`_lowres_keyed`, `_lowres_noise_rows`, `_lowres_window`, `_lowres_handoff`,
+defaults = old code). Pending: Flash overrides, tests, commit, obligation progress, driver + job.
 
 ## Scene (coordinator update 10:58 PST)
 Hedgehog first + last + voice packet of task 1870: `/home/smarton/fasth3/data/flash-fl-voice-packet/`
