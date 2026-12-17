@@ -417,7 +417,9 @@ def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
     ],
 )
 @pytest.mark.parametrize("dest_format", [DataFormat.Float16_b, DataFormat.Float16])
-def test_eltwise_unary_sfpu_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
+def test_eltwise_unary_sfpu_dest_rounding(
+    mathop: MathOperation, dest_format: DataFormat
+):
     _check_unary_dest_rounding(mathop, dest_format)
 
 
