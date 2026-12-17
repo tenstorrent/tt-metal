@@ -1541,6 +1541,47 @@ def test_softmax_sharded_non_tile_aligned_width(device, W, mask_kind, numeric_st
 
 
 @pytest.mark.parametrize(
+    "mask_h, mask_w, valid",
+    [
+        (128, 96, False),  # Width mismatch only.
+        (96, 128, True),  # A partial repeat across two shards.
+        (64, 128, True),  # A complete repeat across two shards.
+    ],
+)
+def test_scale_causal_mask_hw_dims_validates_mask_geometry(device, mask_h, mask_w, valid, expect_error):
+    """The hw-dims reader repeats complete mask rows across flattened heads."""
+    torch.manual_seed(0)
+    H, W = 128, 128
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [H // 2, W], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    program_config = ttnn.SoftmaxShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=(2, 1), subblock_w=4, block_h=H // 64, block_w=W // 32
+    )
+    torch_input = torch.randn((1, 1, H, W), dtype=torch.bfloat16) * 4
+    torch_mask = torch.randn((1, 1, mask_h, mask_w), dtype=torch.bfloat16)
+
+    ttnn_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config
+    )
+    ttnn_mask = ttnn.from_torch(torch_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if valid:
+        result = ttnn.scale_causal_mask_hw_dims_softmax_in_place(
+            ttnn_input, 0.125, ttnn_mask, program_config=program_config
+        )
+        repeated_mask = torch_mask.float().repeat(1, 1, (H + mask_h - 1) // mask_h, 1)[..., :H, :]
+        expected = torch.softmax(torch_input.float() * 0.125 + repeated_mask, dim=-1)
+        torch.testing.assert_close(ttnn.to_torch(result).float(), expected, atol=0.002, rtol=0.06)
+    else:
+        with expect_error(RuntimeError, "Mask width must match the input and mask height must be positive"):
+            ttnn.scale_causal_mask_hw_dims_softmax_in_place(ttnn_input, 0.125, ttnn_mask, program_config=program_config)
+
+
+@pytest.mark.parametrize(
     "W, block_h, subblock_w",
     [
         (100, 2, 2),  # 4 tiles per row in 2 subblocks: the padding sits in the second

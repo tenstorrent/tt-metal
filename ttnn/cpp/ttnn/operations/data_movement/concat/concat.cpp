@@ -198,6 +198,10 @@ MassagedConcat build_non_aligned_last_dim_concat(
         const uint32_t common_align =
             rm_width_concat ? rm_width_concat_common_alignment(tensors, output_memory_config) : 0;
         return std::all_of(tensors.begin(), tensors.end(), [&](const ttnn::Tensor& tensor) {
+            // TILE inputs: concat works on whole tiles, so the padded width never needs a byte-alignment check.
+            if (tensor.layout() == ttnn::Layout::TILE) {
+                return true;
+            }
             const uint32_t align = rm_width_concat ? common_align : tensor.mesh_buffer().alignment();
             return (tensor.padded_shape()[dim] * tensor.element_size()) % align == 0;
         });

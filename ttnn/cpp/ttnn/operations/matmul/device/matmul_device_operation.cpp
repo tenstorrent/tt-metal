@@ -11,6 +11,7 @@
 #include "ttnn/mesh_device_operation_utils.hpp"
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "tt-metalium/vocabulary/hal_types.hpp"
@@ -255,6 +256,12 @@ void validate_matmul_optional_tensors(
             "Type mismatch between optional output tensor {} & output tensor {}",
             optional_output_tensor_c->dtype(),
             attributes.output_dtype.value());
+        const auto expected_layout = attributes.untilize_out ? Layout::ROW_MAJOR : Layout::TILE;
+        TT_FATAL(
+            optional_output_tensor_c->layout() == expected_layout,
+            "Layout mismatch between optional output tensor {} & output tensor {}",
+            optional_output_tensor_c->layout(),
+            expected_layout);
         TT_FATAL(
             optional_output_tensor_c->memory_config() == attributes.output_mem_config,
             "Memory config mismatch between optional output tensor {} & output "
@@ -2806,6 +2813,8 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor_b = args.input_tensors.at(1);
     const auto& optional_input_tensors = args.optional_input_tensors;
 
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor_a, "matmul");
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor_b, "matmul");
     if (attributes.output_dtype.has_value()) {
         ttnn::operations::matmul::validate_matmul_output_dtype(attributes.output_dtype.value());
     }
