@@ -18,7 +18,6 @@
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <array>
@@ -33,16 +32,16 @@
 #include "impl/allocator/allocator.hpp"
 #include "pinned_memory_cache.hpp"
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include "device/device_impl.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "tt-metalium/workload/legacy/host_api.hpp"
-#include "tt-metalium/observability/profiler/device_profiler.hpp"
-#include "tt-metalium/mesh/mesh_config.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
 #include "tt_metal/fabric/routing_table_generator.hpp"
-#include "tt-metalium/vocabulary/shape_base.hpp"
+#include <tt-metalium/vocabulary/shape_base.hpp>
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
@@ -51,7 +50,7 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/physical_system_descriptor.hpp"
-#include <experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
@@ -84,9 +83,6 @@
 #include "mesh_device_view_impl.hpp"
 #include "dummy_mesh_command_queue.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#ifdef TT_METAL_USE_EMULE
-#include "emule_mesh_command_queue.hpp"
-#endif
 
 namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
@@ -1757,7 +1753,7 @@ void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
         tensor_prefetcher_->release_trace(trace_id);
     }
 
-    tt::tt_metal::experimental::inspector::ReleaseTraceDebugEntries(trace_id);
+    Inspector::release_trace(metal_context(), trace_id);
 
     this->unregister_active_trace(trace_id);
 }
@@ -1927,15 +1923,6 @@ bool MeshDeviceImpl::initialize_impl(
     mesh_command_queues_.reserve(this->num_hw_cqs());
     if (metal_env().get_rtoptions().get_fast_dispatch()) {
         for (std::size_t cq_id = 0; cq_id < this->num_hw_cqs(); cq_id++) {
-#ifdef TT_METAL_USE_EMULE
-            // Emulated devices have no dispatch firmware or sysmem command rings; tt-emule's queue gives the
-            // fast-dispatch semantics instead.
-            if (metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-                mesh_command_queues_.push_back(emule::create_mesh_command_queue(
-                    pimpl_wrapper, cq_id, std::bind(&MeshDeviceImpl::lock_api, this), active_distributed_context_));
-                continue;
-            }
-#endif
             mesh_command_queues_.push_back(std::make_unique<FDMeshCommandQueue>(
                 pimpl_wrapper,
                 cq_id,
