@@ -94,12 +94,15 @@ def run_mm_cfg(x: ttnn.Tensor, w: ttnn.Tensor, cfg: tuple, compute, dtype) -> tt
                                             dtype=dtype)  # fmt: skip
 
 
-def _table_cfg(x: ttnn.Tensor, w: ttnn.Tensor, dtype) -> tuple | None:
+def _table_cfg(x: ttnn.Tensor, w: ttnn.Tensor, dtype, cfg_rows: int | None = None) -> tuple | None:
+    """The table blocking for x's shape; `cfg_rows`: pick it as for that many rows (a row chunk of a bigger input takes
+    the whole input's blocking: the same K blocking, so the same sums per row)."""
     xs, ws = list(x.padded_shape), list(w.padded_shape)
-    if any(d != 1 for d in xs[:-2]) or xs[-2] < 512:
+    rows = cfg_rows or xs[-2]
+    if any(d != 1 for d in xs[:-2]) or rows < 512:
         return None
     key = _bf16_key(xs[-1] // TILE, ws[-1] // TILE, x.dtype, w.dtype, dtype)
-    if xs[-2] < BIG_ROWS:
+    if rows < BIG_ROWS:
         return MM_TAIL_CFG.get(key)
     return MM_BIG_CFG.get(key)
 
@@ -156,12 +159,14 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     )  # fmt: skip
 
 
-def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
+def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None,
+           cfg_rows: int | None = None) -> ttnn.Tensor:  # fmt: skip
     """x @ w (+ bias): a tabled minimal_matmul blocking, else a narrow / wide multicast config where it fits, else
-    ttnn's auto config. The same fidelity and fp32 accumulation either way; only the K blocking differs."""
+    ttnn's auto config. The same fidelity and fp32 accumulation either way; only the K blocking differs. `cfg_rows`:
+    the table blocking as for that many rows (`_table_cfg`)."""
     flat = bias is None and all(d == 1 for d in list(w.padded_shape)[:-2]) and x.layout == ttnn.TILE_LAYOUT
     if flat:
-        cfg = _table_cfg(x, w, dtype)
+        cfg = _table_cfg(x, w, dtype, cfg_rows)
         if cfg is not None:
             return run_mm_cfg(x, w, cfg, compute, dtype)
         if not x.memory_config().is_sharded():
@@ -210,11 +215,13 @@ def all_gather(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int, use_hyperparams
 class MeshLayout:
     """Mesh axes and collectives for one DiT. `sp` / `tp` are the extents of `sp_axis` / `tp_axis`.
     `rs_rows`: set while a sublayer runs on the row-split residual; `all_reduce` then stops after the reduce-scatter
-    along the rows (device t keeps rows t * R / tp ... of the sum, all columns)."""
+    along the rows (device t keeps rows t * R / tp ... of the sum, all columns).
+    `cfg_rows`: set while a sublayer runs on a row chunk of R rows: its linears take R rows' matmul blockings."""
 
     def __init__(self, mesh_device: ttnn.MeshDevice, ccl_manager, sp_axis: int, tp_axis: int):
         self.mesh_device, self.ccl_manager, self.sp_axis, self.tp_axis = mesh_device, ccl_manager, sp_axis, tp_axis
         self.rs_rows = False
+        self.cfg_rows: int | None = None
         self._gathered: dict = {}
         # the fused matmul + reduce-scatter's permanent L1 counter arrays, made while L1 holds nothing else: made at
         # first use they would sit below whatever L1 buffers are live then and cap later ops' circular buffers
@@ -354,7 +361,7 @@ class MeshLayout:
         device's rows, K gathered) and one full-K matmul against the weight's TP shards stacked in TP order (fp32
         accumulation over the whole K instead of tp bf16-rounded partial sums)."""
         if not self.a2a_ok(x):
-            return self.all_reduce(matmul(x, w, compute=compute, dtype=ttnn.bfloat16))
+            return self.all_reduce(matmul(x, w, compute=compute, dtype=ttnn.bfloat16, cfg_rows=self.cfg_rows))
         xa = self.tp_all_to_all(x, 2, 3)  # [1, 1, R / tp, tp * K_local]
         wf = self.gathered_weight(w, 2)
         cfg = MM_A2A_CFG.get((wf.padded_shape[-2] // TILE, wf.padded_shape[-1] // TILE))
@@ -400,6 +407,9 @@ class ModalityMasks(list):
     bf16: list[ttnn.Tensor] | None = None
     tail: list[tuple[int, int]] | None = None
     pad_rows: torch.Tensor | None = None  # host bool per row, SP device order: rows past the sequence (MoE)
+    modality: torch.Tensor | None = None  # host modality id per row (-1 padding), SP device order (row chunks)
+    pad_ids: ttnn.Tensor | None = None  # the MoE's routing-id mask of pad_rows, made by the first MoE layer, shared
+    tail_cfg_rows: int | None = None  # a row chunk's masks: the whole input's tail rows (their matmul blocking)
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, extras: bool = True) -> ModalityMasks:
@@ -658,17 +668,21 @@ class MagiLinear(Module):
 
     def _modsplit(self, x: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
         """y = x @ W_video on every row, then the tail row-tiles (`masks.tail`: the local row-tile ranges holding audio
-        / text rows on some device, at the end of each sequence's rows) again by the K-concatenated matmul, written
-        over y's rows in place. Video rows: the same products, another K blocking."""
-        tail = masks.tail
-        assert 1 <= len(tail) <= 2, tail
-        y = matmul(x, self.modality_weight(0), compute=self.compute, dtype=dtype)
-        n0, d1 = tail[0][1] - tail[0][0], (tail[1][0] if len(tail) > 1 else 0)
-        xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, tail[0][0], d1, sum(b - a for a, b in tail)))
-        yt = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype)
-        ttnn.deallocate(xc)
-        patch_rows(y, yt, n0, tail[0][0], d1)
-        ttnn.deallocate(yt)
+        / text rows on some device, at the end of each sequence's rows; a row chunk's: those of its rows, maybe none)
+        again by the K-concatenated matmul, written over y's rows in place (two ranges a pass). Video rows: the same
+        products, another K blocking. A row chunk's tail takes the whole input's tail blocking (`tail_cfg_rows`)."""
+        tail, cfg_rows = masks.tail, self.layout.cfg_rows
+        y = matmul(x, self.modality_weight(0), compute=self.compute, dtype=dtype, cfg_rows=cfg_rows)
+        tail_rows = masks.tail_cfg_rows if cfg_rows else None
+        assert len(tail) <= 2 or tail_rows, tail
+        for i in range(0, len(tail), 2):
+            pair = tail[i : i + 2]
+            n0, d1 = pair[0][1] - pair[0][0], (pair[1][0] if len(pair) > 1 else 0)
+            xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, pair[0][0], d1, sum(b - a for a, b in pair)))
+            yt = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype, cfg_rows=tail_rows)
+            ttnn.deallocate(xc)
+            patch_rows(y, yt, n0, pair[0][0], d1)
+            ttnn.deallocate(yt)
         return y
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16) -> ttnn.Tensor:
@@ -680,10 +694,11 @@ class MagiLinear(Module):
             if pre[0] is x:
                 return pre[1]
             ttnn.deallocate(pre[1])
+        cfg_rows = self.layout.cfg_rows
         if self.num_modality == 1:
             return matmul(x, self.weight.data, bias=self.bias.data if self.bias is not None else None,
-                          compute=self.compute, dtype=dtype)  # fmt: skip
-        if masks.tail and x.padded_shape[-2] >= BIG_ROWS:
+                          compute=self.compute, dtype=dtype, cfg_rows=cfg_rows)  # fmt: skip
+        if masks.tail is not None and (cfg_rows or x.padded_shape[-2]) >= BIG_ROWS:
             return self._modsplit(x, masks, dtype)
         xc = mask_kcat(x, list(masks)[: self.num_modality])
         y = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype)

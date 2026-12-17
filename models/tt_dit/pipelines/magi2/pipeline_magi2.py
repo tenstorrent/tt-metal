@@ -403,7 +403,7 @@ class Magi2Pipeline:
             ref_hw, special = (refs.hw, refs.special) if refs else ((), None)
             ref_tokens = refs.tokens() if refs else ()
             seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw)
-            pair = PreviewSequencePair(*seqs)
+            pair = PreviewSequencePair(*seqs, release_parts=True)
             text_rows = model.prepare_pair_text(pair, (text, null_text), special)
             self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
                                  text_tokens=[x.shape[0] for x in (text, null_text)])  # fmt: skip

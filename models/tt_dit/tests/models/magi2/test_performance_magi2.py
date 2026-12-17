@@ -268,14 +268,32 @@ def _config_id(mode, kind, precision, refine) -> str:
     return "-".join([mode] + ([kind] if mode != "t2v" else []) + [precision, "refine" if refine else "preview"])
 
 
+class _OpsProxy:
+    """A stand-in for an op namespace with some ops replaced (the nanobind module's attributes are not patched)."""
+
+    def __init__(self, ops, **overrides):
+        self._ops, self.__dict__["_overrides"] = ops, overrides
+
+    def __getattr__(self, name):
+        return self._overrides.get(name) or getattr(self._ops, name)
+
+
 class DramPeak:
-    """The largest DRAM use per chip at the preview's high-water points (its embedding, each attention call) during
-    the first denoising step of each call: allocator queries on the host, no device syncs."""
+    """The largest DRAM use per chip at the preview's high-water points (its embedding, each attention call, each MoE
+    combine: the experts' output, its row index and the gathered routing live) during the first denoising step of each
+    call: allocator queries on the host, no device syncs. `points`: per point (GiB used at most, largest free block at
+    least)."""
 
     def __init__(self, mesh_device, monkeypatch):
+        from models.tt_dit.models.transformers.magi2 import moe_magi2 as mm
+
         self.mesh_device, self.armed, self.active, self.peak, self.new_programs = mesh_device, False, False, 0.0, 0
+        self.points: dict[str, list[float]] = {}
         for name in ("embed_rows", "ring_attention_with_sink"):
-            monkeypatch.setattr(tm, name, self._probe(getattr(tm, name)))
+            monkeypatch.setattr(tm, name, self._probe(getattr(tm, name), name.split("_")[0]))
+        combine = "moe_routed_combine_reduce_scatter"
+        monkeypatch.setattr(mm, "moe_ops", _OpsProxy(mm.moe_ops, **{combine: self._probe(getattr(mm.moe_ops, combine),
+                                                                                           "moe")}))  # fmt: skip
         forward_cfg = tm.Magi2PreviewTransformer.forward_cfg
 
         def first_step(model, *args, **kwargs):
@@ -290,18 +308,25 @@ class DramPeak:
 
         monkeypatch.setattr(tm.Magi2PreviewTransformer, "forward_cfg", first_step)
 
-    def _probe(self, fn):
+    def _probe(self, fn, point: str):
         def probed(*args, **kwargs):
             if self.active:
                 view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.DRAM)
-                self.peak = max(self.peak, view.total_bytes_allocated_per_bank * view.num_banks / 2**30)
+                used = view.total_bytes_allocated_per_bank * view.num_banks / 2**30
+                free = view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30
+                self.peak = max(self.peak, used)
+                p = self.points.setdefault(point, [0.0, 1e9])
+                p[0], p[1] = max(p[0], used), min(p[1], free)
             return fn(*args, **kwargs)
 
         return probed
 
     def start(self) -> None:
         """Probe the next call's first step."""
-        self.armed, self.peak = True, 0.0
+        self.armed, self.peak, self.points = True, 0.0, {}
+
+    def summary(self) -> dict:
+        return {k: {"used": round(u, 3), "largest_free": round(f, 3)} for k, (u, f) in self.points.items()}
 
 
 @MESH_PRODUCTION
@@ -363,7 +388,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             **pipe.run_info, "timings": timings, "clip1_build_s": build or None,
             "stages_s": stages, "host_other_s": timings["call_s"] - stages,
             "run_s": sum(timings.get(k, 0.0) for k in RUN_PARTS),
-            "dram_gib": {"preview_first_step_peak": round(peak.peak, 3),
+            "dram_gib": {"preview_first_step_peak": round(peak.peak, 3), "preview_points": peak.summary(),
                          "after_call": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
                          "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)},
             "programs": dict(counts), "new_programs": new_programs, "first_step_new_programs": peak.new_programs,
@@ -389,6 +414,36 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     assert not failures, failures
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize("n_images", [0, 2], ids=["t2v", "ref2vid"])
+def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
+    """The preview's latents (100 steps, full size, lossless) with the MoE layers on fixed row chunks vs on all rows at
+    once, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC; s/step) and close. They differ
+    only by the MoE ring balancing's per-call plan (MultiHeadMoELayer.forward_chunks)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"))  # fmt: skip
+    count_stage_programs(pipe, mesh_device, dram=True)
+    monkeypatch.setattr(pipe, "decode_video", lambda latent: None)
+    prompt, images = ref2vid_inputs(1, n_images) if n_images else (PROMPT, None)
+    pipe.load(refine=False, images=bool(n_images))
+    block = pipe.transformer.block
+    out = {}
+    for c in (tm.MOE_CHUNK_ROWS, 0):
+        block.moe_chunk_rows = c
+        pipe.timings = {}
+        result = pipe(prompt, images=images, seed=SEED, refine=False, decode_audio=False)
+        out[c] = (result["video_latent"], result["audio_latent"], pipe.timings["preview_s_per_step"])
+    block.moe_chunk_rows = tm.MOE_CHUNK_ROWS
+    for i, name in enumerate(("video", "audio")):
+        a, b = out[tm.MOE_CHUNK_ROWS][i].float().flatten(), out[0][i].float().flatten()
+        pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+        logger.info(f"MOE CHUNKS LATENT {n_images} images {name}: bit-identical {(a == b).float().mean().item():.6f}, "
+                    f"max |diff| {(a - b).abs().max():.4g} (|x| max {b.abs().max():.3g}), PCC {pcc:.6f}; s/step "
+                    f"chunked {out[tm.MOE_CHUNK_ROWS][2]:.3f}, all rows {out[0][2]:.3f}")  # fmt: skip
+        assert pcc > 0.99, (name, pcc)
 
 
 # (name, cond text tokens, cond text rows, reference images' latent (h, w), reference rows, padding rows to no expert):
@@ -439,7 +494,7 @@ def test_preview_step_layouts(mesh_device):
     results = {}
     for name, n_text, text_rows, ref_hw, ref_rows, skip_padding in STEP_LAYOUTS:
         for m in moes:
-            m.skip_padding = skip_padding
+            m.skip_padding, m.keep_routing = skip_padding, True  # _expert_load: the last row chunk's routing
         texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
         refs = [torch.randn(a * b, cfg.z_dim, generator=gen) for a, b in ref_hw]
         special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
@@ -464,7 +519,7 @@ def test_preview_step_layouts(mesh_device):
                          "steady_s": round(min(times[1:]), 4), **load}  # fmt: skip
         logger.info(f"STEP LAYOUT {name} {json.dumps(results[name])}")
     for m in moes:
-        m.skip_padding = True
+        m.skip_padding, m.keep_routing = True, False
     logger.info(f"STEP LAYOUTS {json.dumps(results)}")
 
 
@@ -522,8 +577,8 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
             release_pool(pipe.layout.ccl_manager)
         fits = n
         log_dram(mesh_device, f"after {n} images")
-        logger.info(f"REF CAPACITY {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB, after "
-                    f"it {peak[0]:.2f} GiB used, largest free {peak[1]:.2f}")  # fmt: skip
+        logger.info(f"REF CAPACITY {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB "
+                    f"{json.dumps(probe.summary())}, after it {peak[0]:.2f} GiB used, largest free {peak[1]:.2f}")  # fmt: skip
     logger.info(f"REF CAPACITY max {fits} images of {side} x {side}")
 
 

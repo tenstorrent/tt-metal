@@ -53,7 +53,7 @@ from .layers_magi2 import (
 )
 from .mhc_mix import mhc_mix, mhc_mix_sk
 from .mhc_stats import PendingStats, coef_consts, mhc_coef, mhc_fincoef, mhc_post_stats, mhc_stats
-from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer
+from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer, RowChunks
 from .ops_magi2 import MHCSinkhorn, replicated, ring_attention_with_sink, sink_tensor
 
 HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
@@ -64,6 +64,9 @@ SINKHORN_CORES = 29  # cores of the pre-mix op that run the Sinkhorn normalisati
 SDPA_K_CHUNK = 512
 SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
+# The row-split residual's MoE layers run on fixed chunks of this many rows per SP device (MultiHeadMoELayer.
+# forward_chunks): their working buffers (the experts' output is sized for every route) stay the same at any length.
+MOE_CHUNK_ROWS = 2048
 
 
 def sdpa_score_bound(q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, head_dim: int) -> float:
@@ -367,10 +370,11 @@ class PreviewLayer(Module):
         return s_new
 
     def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n, *,
-                lmasks=None) -> ttnn.Tensor:  # fmt: skip
+                lmasks=None, chunks: RowChunks | None = None) -> ttnn.Tensor:  # fmt: skip
         """s [1, 1, R, 12288] bf16 -> same. `lmasks`: s is row-split over TP ([1, 1, R / tp, 12288]) and lmasks the
         modality masks of those rows; the normed sublayer input is gathered along the rows for the sublayer, whose
-        row-parallel output comes back reduce-scattered along the rows."""
+        row-parallel output comes back reduce-scattered along the rows. `chunks`: an MoE layer runs on those row
+        chunks (MultiHeadMoELayer.forward_chunks)."""
         assert self.sinkhorn, "load_torch_state_dict first"
         lay = self.layout
         lm = masks if lmasks is None else lmasks
@@ -380,6 +384,11 @@ class PreviewLayer(Module):
             x, h_res = self._pre(s, coefs, where)
             nrm = sub.pre_norm
             x = nrm.fused(x, lm if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
+            if lmasks is not None and chunks is not None and isinstance(sub, MultiHeadMoELayer):
+                out = sub.forward_chunks(x, chunks)
+                ttnn.deallocate(x)
+                s = self._post(s, coefs[1], h_res, out, where)
+                continue
             if lmasks is not None:
                 # the attention's qkv / gate linears straight from the local rows (all-to-all + all-gather matmul)
                 xn = x
@@ -392,6 +401,8 @@ class PreviewLayer(Module):
                 out = sub(x, rope, masks, logical_n) if sub is self.attention else sub(x, masks)
             finally:
                 lay.rs_rows = False
+            if lmasks is not None:
+                ttnn.deallocate(x)
             s = self._post(s, coefs[1], h_res, out, where)
         return s
 
@@ -462,24 +473,62 @@ class PreviewBlock(Module):
         for a, b in zip(layers, layers[1:]):
             a.next_layer = (b,)
         self._lmasks = None
+        self._chunks = None  # (masks, rows, chunk rows, RowChunks or None)
+        self.moe_chunk_rows = MOE_CHUNK_ROWS  # 0: the MoE layers on all rows at once (comparisons)
 
     def _local_masks(self, masks, lay: MeshLayout) -> ModalityMasks:
         """The modality masks of this TP device's rows, once per masks object."""
         if self._lmasks is None or self._lmasks[0] is not masks:
+            self.release_masks()
             self._lmasks = (masks, ModalityMasks(lay.rows_local(m) for m in masks))
         return self._lmasks[1]
 
-    def forward(self, s, rope, masks, logical_n):
+    def _row_chunks(self, masks, lay: MeshLayout, rows: int) -> RowChunks | None:
+        """The MoE layers' row chunks of `rows` rows per SP device (None: one pass, when they would be one chunk, the
+        chunking is off or the masks carry no per-row modality), once per masks object."""
+        hit = self._chunks
+        if hit is None or hit[0] is not masks or hit[1:3] != (rows, self.moe_chunk_rows):
+            if self._chunks is not None and self._chunks[3] is not None:
+                self._chunks[3].release()
+            c = self.moe_chunk_rows
+            ok = c and getattr(masks, "modality", None) is not None and rows > c
+            self._chunks = (masks, rows, c, RowChunks(lay, masks, rows, c) if ok else None)
+            moe = next((layer.mlp.moe_mlp for layer in self.layers if isinstance(layer.mlp, MultiHeadMoELayer)), None)
+            if self._chunks[3] is not None and moe is not None:  # the padding-id masks now, not between activations
+                for cm in self._chunks[3].masks:
+                    moe._pad_id_mask(cm)
+        return self._chunks[3]
+
+    def release_masks(self) -> None:
+        """Frees the row-split masks, the row chunks' masks and the shared padding-id masks of the last sequence."""
+        if self._lmasks is not None:
+            for t in self._lmasks[1]:
+                ttnn.deallocate(t)
+            if self._lmasks[0].pad_ids is not None:
+                ttnn.deallocate(self._lmasks[0].pad_ids)
+                self._lmasks[0].pad_ids = None
+            self._lmasks = None
+        if self._chunks is not None:
+            if self._chunks[3] is not None:
+                self._chunks[3].release()
+            self._chunks = None
+
+    def forward(self, s, rope, masks, logical_n, *, free_input: bool = False):
+        """`free_input`: s is the caller's to drop (freed once the row-split copy is made)."""
         layers = list(self.layers)
         if not layers:
             return s
         lay = layers[0].layout
-        if lay.tp > 1 and s.padded_shape[-2] >= BIG_ROWS:  # the row-split residual
-            assert s.padded_shape[-2] % (TILE * lay.tp) == 0, s.padded_shape
+        rows = s.padded_shape[-2]
+        if lay.tp > 1 and rows >= BIG_ROWS:  # the row-split residual
+            assert rows % (TILE * lay.tp) == 0, s.padded_shape
             lmasks = self._local_masks(masks, lay)
+            chunks = self._row_chunks(masks, lay, rows)
             x = lay.rows_local(s)
+            if free_input:
+                ttnn.deallocate(s)
             for layer in layers:
-                x = layer(x, rope, masks, logical_n, lmasks=lmasks)
+                x = layer(x, rope, masks, logical_n, lmasks=lmasks, chunks=chunks)
             return lay.rows_full(x)
         for layer in layers:
             s = layer(s, rope, masks, logical_n)
@@ -551,6 +600,7 @@ class PreviewSequence:
         self.coords = coords
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         self.masks = modality_masks(torch.cat([modality, torch.full((self.padded - self.n,), -1)]), layout)
+        self.masks.modality = torch.cat([modality, torch.full((self.padded - self.n,), -1)])
         self.masks.pad_rows = torch.arange(self.padded) >= self.n  # the MoE routes these to no expert
         # the row-tiles past the video on some device, to the end of the rows (the text bucket's, not the prompt's)
         local = self.padded // layout.sp
@@ -567,6 +617,13 @@ class PreviewSequence:
             self.clean_mask = self.masks[2]
         # row of each reference image's special token
         self.special_rows = [nva + n_text + sum(self.ref_lens[:k]) for k in range(len(self.ref_hw))]
+
+    def release_device_state(self) -> None:
+        """Frees the device RoPE tables, masks and time masks (a pair made from this sequence holds its own)."""
+        m = self.masks
+        for t in [self.rope.cos, self.rope.sin_s, *m, *(m.bf16 or []), m.onehot, self.noisy_mask, self.clean_mask]:
+            if t is not None:
+                ttnn.deallocate(t)
 
     def modality_of(self, rows: torch.Tensor) -> torch.Tensor:
         """The modality id of each row (0 video, 1 audio, 2 text; -1 past the tokens)."""
@@ -588,9 +645,11 @@ class PreviewSequence:
 
 class PreviewSequencePair:
     """Two sequences (CFG cond and uncond) in one set of rows: each device holds its rows of the first sequence then
-    its rows of the second. Every op but attention is per row; attention runs per sequence (`segments`)."""
+    its rows of the second. Every op but attention is per row; attention runs per sequence (`segments`).
+    `release_parts`: the sequences' own device RoPE tables and masks are freed once concatenated (the pair is then
+    the only one run; their host geometry stays)."""
 
-    def __init__(self, first: PreviewSequence, second: PreviewSequence):
+    def __init__(self, first: PreviewSequence, second: PreviewSequence, *, release_parts: bool = False):
         self.seqs, self.layout = (first, second), first.layout
         sp = first.layout.sp
         self.local = (first.padded // sp, second.padded // sp)
@@ -603,11 +662,15 @@ class PreviewSequencePair:
             self.masks.tail = [fm.tail[0], (r0 // TILE + sm.tail[0][0], r0 // TILE + sm.tail[0][1])]
         self.masks.onehot = cat(fm.onehot, sm.onehot)
         self.masks.pad_rows = torch.cat([fm.pad_rows.view(sp, r0), sm.pad_rows.view(sp, r1)], dim=1).reshape(-1)
+        self.masks.modality = torch.cat([fm.modality.view(sp, r0), sm.modality.view(sp, r1)], dim=1).reshape(-1)
         self.masks.bf16 = [cat(a, b) for a, b in zip(fm.bf16, sm.bf16)]
         self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
         self.clean_mask = cat(first.clean_mask, second.clean_mask) if first.ref_hw or second.ref_hw else self.masks[2]
         self.rope = PartialRope.concat_rows(first.rope, second.rope)
         self.n = first.n + second.n
+        if release_parts:
+            for seq in self.seqs:
+                seq.release_device_state()
 
     def rows(self, xs: list[torch.Tensor]) -> ttnn.Tensor:
         return ttnn.concat([s.rows(x) for s, x in zip(self.seqs, xs)], dim=2)
@@ -899,9 +962,11 @@ class Magi2PreviewTransformer(Module):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
         or PreviewSequencePair (its masks, RoPE and to_host)."""
         h = self.embed(seq, x, text_rows, t)
+        ttnn.deallocate(x)
         s = self._block_traced(h, seq, logical_n) if self.trace else None
-        if s is None:
-            s = self.block(h, seq.rope, seq.masks, logical_n)
+        if s is None:  # untraced: h is freed inside, once its row-split copy is made (a trace keeps its input)
+            s = self.block(h, seq.rope, seq.masks, logical_n, free_input=True)
+        del h
         return seq.to_host(self.post_adapter(s, seq.masks))
 
     def _block_traced(self, h: ttnn.Tensor, seq, logical_n) -> ttnn.Tensor | None:
@@ -921,19 +986,13 @@ class Magi2PreviewTransformer(Module):
         return self._tracer(h, tracer_blocking_execution=False)
 
     def release_run_buffers(self) -> None:
-        """Frees what a forward leaves for the next one that is not a weight: the MoE layers' last routing and padding
-        id masks, and the row-split masks of the last sequence."""
+        """Frees what a forward leaves for the next one that is not a weight: the MoE layers' last routing (tests),
+        the row-split masks, the MoE row chunks' masks and the padding id masks of the last sequence."""
         for m in self._all_modules():
             if getattr(m, "last_routing", None) is not None:
                 ttnn.deallocate(m.last_routing)
                 m.last_routing = None
-            if getattr(m, "_pad_ids", None) is not None:
-                ttnn.deallocate(m._pad_ids[1])
-                m._pad_ids = None
-        if self.block._lmasks is not None:
-            for t in self.block._lmasks[1]:
-                ttnn.deallocate(t)
-            self.block._lmasks = None
+        self.block.release_masks()
 
     def release_trace(self) -> None:
         if self._tracer is not None:

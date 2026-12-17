@@ -48,7 +48,7 @@ from models.tt_dit.models.transformers.magi2.mhc_stats import (
     mhc_post_stats,
     mhc_stats,
 )
-from models.tt_dit.models.transformers.magi2.moe_magi2 import MultiHeadMoELayer
+from models.tt_dit.models.transformers.magi2.moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer
 from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
 from models.tt_dit.tests.models.magi2.common import (
@@ -77,6 +77,14 @@ GALAXY_TRACE = pytest.mark.parametrize(
     [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 64_000_000}, id="4x8")],
     indirect=True,
 )
+
+
+@pytest.fixture(autouse=True)
+def _keep_routing(monkeypatch):
+    """The MoE layers keep their last routing (device_topk reads it)."""
+    monkeypatch.setattr(CoreMultiHeadMoE, "keep_routing", True)
+
+
 # The routed experts at HiFi2 put the MoE layer's error above the bf16 modules' 1 % bar.
 MOE_RMSE = 0.015
 PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT = (8, 16, 28), 250, 98
@@ -381,6 +389,62 @@ def test_preview_block(mesh_device):
                                     dev_idx[:, tok.perm])  # fmt: skip
     # two layers carry two attention floors
     assert_quality(expected, out, pcc=0.9997, relative_rmse=0.025)
+
+
+@GALAXY
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("chunk_rows", [2048, 4096])
+def test_moe_row_chunks(mesh_device, chunk_rows):
+    """The row-split residual's MoE layer on fixed row chunks (MultiHeadMoELayer.forward_chunks) vs one pass over all
+    rows, on a CFG pair past BIG_ROWS rows per device with a reference image (two tail ranges, an overlapping last
+    chunk): every row's routing bit-identical; the layer output equal but for the ring balancing's per-call plan
+    (which SP device's bf16 combine partial sum holds a moved expert's term), logged."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(77)
+    layout = mesh_layout(mesh_device)
+    sp, tp = layout.sp, layout.tp
+    video, ref_hw = (16, 32, 64), [(30, 56)]
+    seqs = [tm.PreviewSequence(layout, video, PREVIEW_AUDIO, n, ref_hw=ref_hw) for n in (PREVIEW_TEXT, 429)]
+    pair = tm.PreviewSequencePair(*seqs)
+    rows = sum(pair.local)
+    assert rows >= lm.BIG_ROWS and rows // tp > chunk_rows // tp, rows
+    block = tm.PreviewBlock(layout, [2])
+    list(block.layers)[0].load_torch_state_dict(_ref_layer(P, 2, gen).state_dict())
+    moe = list(block.layers)[0].mlp.moe_mlp
+    xs = [structured_hidden(q.n, tm.HIDDEN * tm.MHC_STREAMS, gen) for q in seqs]
+    s_host = ttnn.concat([q.rows(x, dtype=ttnn.bfloat16) for q, x in zip(seqs, xs)], dim=2)
+
+    routings = []
+    forward = moe.forward
+
+    def recorded(x, masks=None):
+        out = forward(x, masks)
+        routings.append(tensor.to_torch(moe.last_routing, mesh_axes=[None, layout.tp_axis, layout.sp_axis, None]))
+        return out
+
+    moe.forward = recorded
+    outs = {}
+    for c in (0, chunk_rows):
+        block.moe_chunk_rows = c
+        routings.clear()
+        out = block(ttnn.clone(s_host), pair.rope, pair.masks, pair.segments, free_input=True)
+        outs[c] = (pair.to_host(out), list(routings), block._chunks[3])
+        ttnn.deallocate(out)
+    (full, (r_full,), _), (chunked, r_chunks, plan) = outs[0], outs[chunk_rows]
+    assert plan is not None and len(r_chunks) == len(plan.starts), (len(r_chunks), plan and plan.starts)
+    rl, c = rows // tp, plan.c
+    r_full = r_full.view(r_full.shape[1], sp, rows, -1)
+    for start, r in zip(plan.starts, r_chunks):
+        idx = torch.cat([t * rl + start + torch.arange(c) for t in range(tp)])
+        r = r.view(r.shape[1], sp, tp * c, -1)
+        differ = int((r != r_full[:, :, idx]).sum())
+        assert differ == 0, f"chunk at {start}: {differ} routing values differ"
+    for i, (a, b) in enumerate(zip(full, chunked)):
+        same = (a.view(-1) == b.view(-1)).float().mean().item()
+        logger.info(f"MOE CHUNKS {chunk_rows} sequence {i}: {len(plan.starts)} chunks of {c * tp} rows (starts "
+                    f"{plan.starts}), bit-identical values {same:.6f}, max |diff| {(a - b).abs().max():.3g}")  # fmt: skip
+        assert_quality(a, b, pcc=0.99999, relative_rmse=0.002)
+    block.release_masks()
 
 
 @GALAXY
