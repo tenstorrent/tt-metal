@@ -258,9 +258,8 @@ jobs:
             > dockerfile/upstream_test_images/Dockerfile-generated
           cat dockerfile/upstream_test_images/Dockerfile-generated
       # Gates the image (OCI labels, Trivy) before anything is pushed, then attaches
-      # the SBOM. No misconfig scanner: the image holds a full tt-metal clone, so it
-      # would flag every Dockerfile in the tree (DS-0002, DS-0029), which are build
-      # recipes for other images, not this image's configuration.
+      # the SBOM. The image holds a full tt-metal clone, so the ignorefile scopes out the
+      # Dockerfiles in that tree.
       - name: Build and push
         uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         with:
@@ -275,7 +274,7 @@ jobs:
           image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
           # Signing needs id-token/attestations permissions on this job. Off until granted.
           attest-sbom: "false"
-          trivy-scanners: vuln,secret,crypto
+          trivy-ignorefile: .github/trivy/source-tree-dockerfiles.trivyignore.yaml
           # CPython's test suite (lib/python3.X/test/) and Python packages
           # (future, tornado, ...) ship TLS test fixtures that the crypto scan
           # reports as private keys. The first glob covers both, since * also
