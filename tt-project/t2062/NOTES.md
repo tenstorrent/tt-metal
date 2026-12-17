@@ -81,7 +81,37 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
 - Obligation progress for o1128 and o1129 sent about 03:25 PST; next due by about 05:25 PST.
 - on_pass_cmd is not used: the daemon may record a hand-off from it without a model wake (not checked).
 
+## State added 03:42 PST 12-17 (run 8367 hands off here)
+- j1 DONE: blx04 broker job 376, 03:28:56-03:33:59 PST, exit 0, `gate j1 fast31a e41 e51 e31cs: ok`. 15 clips with
+  sound in /home/smarton/fasth3/data/t2062/out/j1 (clip-<arm>-s<seed>.mp4, arms srv fast31a e41 e51 e31cs).
+- 12 pairs made (localpairs2062.sh; 1280x366, 243 frames, sound) in /home/smarton/fasth3/private/t2062/pairs/
+  t2062-<arm>/<arm>-s<seed>.mp4 with stills; SHA256-raw-clips.txt there (15 lines). One still looked at (e41 s42 f24:
+  labels and sides right). `ttp note "FIRST: ..."` sent 03:39 PST.
+- Single-clip seconds of j1 (secs2062.py on out/j1/clips.jsonl; saved in /home/smarton/fasth3/data/t2062/read/
+  secs-j1.jsonl; blx04, chip clock 1350, no trace misses; pipeline call without the export of 0.24-0.31 s):
+  | arm | mean s | each seed | load1 | small fwd | full fwd (first) | denoise | enc / pic enc / sound / decode |
+  |---|---|---|---|---|---|---|---|
+  | srv 8 + 3 | 13.805 | 14.003 13.642 13.769 | 55.5 58.1 61.3 | 0.667 | 2.402 then 1.918 | 11.729 | 0.44 / 0.315 / 0.068 / 1.23 |
+  | fast31a 3 + 1 | 6.494 | 6.46 6.55 6.473 | 56.5 55.0 53.0 | 0.654 | 2.419 | 4.503 | 0.396 / 0.293 / 0.057 / 1.222 |
+  | e41 4 + 1 | 7.185 | 7.12 7.371 7.063 | 52.2 50.6 52.9 | 0.656 | 2.399 | 5.149 | 0.419 / 0.313 / 0.058 / 1.218 |
+  | e51 5 + 1 | 7.805 | 7.852 7.741 7.822 | 49.0 47.6 46.7 | 0.659 | 2.398 | 5.825 | 0.378 / 0.301 / 0.057 / 1.215 |
+  | e31cs 3 + 1 by key | 6.425 | 6.412 6.396 6.466 | 45.1 48.5 49.5 | 0.655 | 2.36 | 4.441 | 0.391 / 0.295 / 0.058 / 1.213 |
+  The host was not clean (load1 45-61, not from this task). Run to run on the same settings: fast31a 6.494 against
+  e31cs 6.425 (0.07 s). The full forward's first step (2.36-2.42 s) holds the upscale (0.31-0.35 s).
+- Interim reply to note 66b2e2f9d47efc9b sent 03:40 PST (note id 48f4afd5986feb70; text in
+  /home/smarton/fasth3/data/t2062/read/reply-interim.txt): clip and pair paths, one line per arm with seconds.
+  Obligation progress o1128 and o1129 sent 03:40 PST; next due by 05:40 PST.
+- j2 and j3 not sent yet: chain c3 (detach `t2062-blx04c`) retries every 30 s; refused at 03:34 PST (task 2058's job
+  377), 03:37 PST (another owner's job waited) and 03:38 PST ("blx04 held by a live stream": users first).
+- Not read yet on j1: the rows against PASS-LINES.md (after2062.sh), words, flicker, VBench. Scoring: every
+  Beanfield host unreachable at 03:30 PST (`fasth3-score-bean up`: usable false), so the VBench device backend is not
+  available; `fasth3-exabox-conn up` passed.
+
 ## Next step
+0. Reads on j1 now (the local parts): they run 4 threads at nice 19 on cores 16-23 through fasth3-cpu. First look at
+   `tail -n 3 /home/smarton/fasth3/data/t2062/chain.log`: if a job of this task runs on the device, wait for its
+   `out/<job>/done`. 5 + 1 at once is expected near 8.0 s, so if j2 starts while our reads run, say so on its row;
+   j3 times fast 3 + 1 at once again, which shows the effect.
 1. When j1 is done (`/home/smarton/fasth3/data/t2062/out/j1/done`): `python3 tt-project/t2062/gate2062.py
    /home/smarton/fasth3/data/t2062/out/j1 fast31a e41 e51 e31cs`; pairs first:
    `bash tt-project/t2062/localpairs2062.sh j1 fast31a e41 e51 e31cs` (12 pairs, 3-4 min: run it detached or two arms a
