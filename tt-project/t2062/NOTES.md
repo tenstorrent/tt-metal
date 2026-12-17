@@ -107,6 +107,12 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
   Beanfield host unreachable at 03:30 PST (`fasth3-score-bean up`: usable false), so the VBench device backend is not
   available; `fasth3-exabox-conn up` passed.
 
+- 03:42 PST: the local reads of j1 run detached (`t2062-readj1` of run 8367: `AFTER_PARTS=local after2062.sh j1 fast31a
+  e41 e51 e31cs`: pairs files, background stability, crops; log and rc tt-project/state/runs/8367/t2062-readj1.{log,rc};
+  outputs /home/smarton/fasth3/data/t2062/read/<arm>/). Started while blx04 was held by a live stream and no job of
+  this task ran. After it: `AFTER_PARTS=remote` (clip rows, sheet, flicker on yyz2-c31u02, scoring, judge, seconds)
+  when the routes answer; else the clip rows and flicker one at a time through fasth3-cpu, never beside a timed job.
+
 ## Next step
 0. Reads on j1 now (the local parts): they run 4 threads at nice 19 on cores 16-23 through fasth3-cpu. First look at
    `tail -n 3 /home/smarton/fasth3/data/t2062/chain.log`: if a job of this task runs on the device, wait for its
