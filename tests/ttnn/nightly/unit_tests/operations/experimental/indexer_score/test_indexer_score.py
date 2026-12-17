@@ -140,7 +140,7 @@ def run_dsa(
 ):
     """Run indexer_score_dsa (relu + learned gates + head-sum) and return the bf16 score as torch.
 
-    q (srcB) and k (srcA) may be bfp8_b; weights stay bf16. (The block-cyclic K remap derives sp from the
+    q and k may be bfp8_b; k also accepts bfp4_b. Weights stay bf16. (The block-cyclic K remap derives sp from the
     mesh and so is exercised on a real SP mesh -- see the multidevice tests -- not simulated single-chip.)
     """
     out = ttnn.experimental.indexer_score_dsa(
@@ -280,6 +280,35 @@ def test_indexer_score_accuracy(device, sp_rank, q_dtype, case_id, heads):
     )
     ref = indexer_score_dsa_ref(q, k, w, chunk_start)
     assert_indexer_match(out, ref, GLX_SQ, GLX_T, check_neg=True)
+
+
+@pytest.mark.parametrize(
+    "heads, sq, t, q_dtype",
+    [
+        pytest.param(1, 64, 512, ttnn.bfloat16, id="msa_single_unit"),
+        pytest.param(8, 128, 1024, ttnn.bfloat16, id="dsa_mcast_q_bf16"),
+        pytest.param(8, 128, 1024, ttnn.bfloat8_b, id="dsa_mcast_q_bfp8"),
+    ],
+)
+def test_indexer_score_bfp4_k(device, heads, sq, t, q_dtype):
+    """Widen the stored keys losslessly so only the scorer's K format changes."""
+    q, k, w = make_inputs(heads, GLX_DIM, sq, t)
+    q_tt = to_device(q, device, dtype=q_dtype)
+    k4 = to_device(k, device, dtype=ttnn.bfloat4_b)
+    k8 = to_device(ttnn.to_torch(k4), device, dtype=ttnn.bfloat8_b)
+
+    # MSA uses one 64 x 512 unit. DSA uses a 2 x 2 grid to multicast both Q and K.
+    kwargs = dict(chunk_start_idx=t - sq, program_config=glx_config(heads))
+    if heads == 1:
+        score = ttnn.experimental.indexer_score_msa
+        kwargs["num_groups"] = 1
+        kwargs["scale"] = GLX_DIM**-0.5
+    else:
+        score = ttnn.experimental.indexer_score_dsa
+        kwargs["weights"] = to_device(w, device)
+    expected = ttnn.to_torch(score(q_tt, k8, **kwargs))
+    actual = ttnn.to_torch(score(q_tt, k4, **kwargs))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
@@ -1157,7 +1186,7 @@ _MATH_UTIL_CASES = [
         "minimax_m3",
         run_indexer_m3,
         lambda: m3_valid_tiles() * (32 * 32) * (2 * M3_DIM),
-        43.5,
+        44.7,
         "HiFi2",
         INDEXER_PERF_MARGIN,
     ),

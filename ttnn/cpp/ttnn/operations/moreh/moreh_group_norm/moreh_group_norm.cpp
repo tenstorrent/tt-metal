@@ -24,6 +24,10 @@ std::vector<std::optional<Tensor>> moreh_group_norm(
     const std::optional<MemoryConfig>& mean_memory_config,
     const std::optional<MemoryConfig>& rstd_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    TT_FATAL(
+        are_required_outputs.size() == 3,
+        "moreh_group_norm: are_required_outputs must have 3 entries (output, mean, rstd), got {}",
+        are_required_outputs.size());
     return ttnn::prim::moreh_group_norm(
         input,
         num_groups,

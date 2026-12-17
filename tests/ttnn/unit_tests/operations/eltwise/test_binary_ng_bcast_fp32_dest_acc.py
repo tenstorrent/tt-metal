@@ -169,3 +169,160 @@ def test_binary_ng_bcast_bf16_in_fp32_out_matrix(device, op_name, bcast_input, w
     assert torch.equal(
         out, ref
     ), f"{op_name} COL_{bcast_input.upper()} W={w_tiles}: max abs diff = {(out - ref).abs().max()}"
+
+
+# ─── bf16 inputs, fp32 output, every broadcast (issue 67031) ───────────────
+
+_FULL_SHAPE = (2, 64, 64)
+_BCAST_SHAPES = {"none": (2, 64, 64), "scalar": (2, 1, 1), "col": (2, 64, 1), "row": (2, 1, 64)}
+
+
+def _bf16_device(device, t):
+    return ttnn.from_torch(t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+
+def _fp32_output(device):
+    return ttnn.from_torch(torch.zeros(_FULL_SHAPE), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+
+@pytest.mark.parametrize("bcast", list(_BCAST_SHAPES))
+@pytest.mark.parametrize("op_name", ["add", "multiply", "maximum"])
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+def test_binary_bf16_in_fp32_out_bcast(device, op_name, bcast, bcast_input):
+    torch.manual_seed(0)
+    full = torch.randint(-8, 8, _FULL_SHAPE).float()
+    small = torch.randint(-8, 8, _BCAST_SHAPES[bcast]).float()
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+
+    result = getattr(ttnn, op_name)(
+        _bf16_device(device, lhs), _bf16_device(device, rhs), output_tensor=_fp32_output(device)
+    )
+    assert torch.equal(ttnn.to_torch(result), getattr(torch, op_name)(lhs, rhs))
+
+
+# maximum rejects mixed input dtypes, so the mixed fp32/bf16 pairs only use add and multiply.
+_ROW_BCAST_DTYPE_CASES = [
+    (op, full_dtype, small_dtype)
+    for full_dtype, small_dtype in [(ttnn.bfloat8_b, ttnn.bfloat8_b), (ttnn.bfloat4_b, ttnn.bfloat4_b)]
+    for op in ["add", "multiply", "maximum"]
+] + [
+    (op, full_dtype, small_dtype)
+    for full_dtype, small_dtype in [(ttnn.float32, ttnn.bfloat16), (ttnn.bfloat16, ttnn.float32)]
+    for op in ["add", "multiply"]
+]
+
+
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize(
+    "op_name, full_dtype, small_dtype",
+    _ROW_BCAST_DTYPE_CASES,
+    ids=[f"{op}-full_{f.name.lower()}-row_{r.name.lower()}" for op, f, r in _ROW_BCAST_DTYPE_CASES],
+)
+def test_binary_row_bcast_fp32_out_other_dtypes(device, op_name, bcast_input, full_dtype, small_dtype):
+    """Row broadcasts into a float32 output with block-float or mixed-width inputs. The reference is computed from
+    the values the device holds after quantization."""
+    torch.manual_seed(0)
+    full = ttnn.from_torch(
+        torch.randint(-8, 8, _FULL_SHAPE).float(), dtype=full_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(-8, 8, _BCAST_SHAPES["row"]).float(), dtype=small_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=_fp32_output(device))
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).float(), ttnn.to_torch(rhs).float())
+    assert torch.equal(ttnn.to_torch(result), expected)
+
+
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize("op_name", ["add", "multiply"])
+@pytest.mark.parametrize("output_dtype", [ttnn.uint32, ttnn.int32], ids=["uint32", "int32"])
+def test_uint16_row_bcast_32_bit_output(device, op_name, bcast_input, output_dtype):
+    """uint16 row broadcasts into a 32-bit output run with fp32 DEST and keep Wormhole's LLK row broadcast; unlike
+    the 16-bit float sources, they are exact there."""
+    torch.manual_seed(0)
+    full = ttnn.from_torch(
+        torch.randint(0, 200, _FULL_SHAPE, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(0, 200, _BCAST_SHAPES["row"], dtype=torch.int32),
+        dtype=ttnn.uint16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+    output = ttnn.from_torch(
+        torch.zeros(_FULL_SHAPE, dtype=torch.int32), dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=output)
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).to(torch.int64), ttnn.to_torch(rhs).to(torch.int64))
+    assert torch.equal(ttnn.to_torch(result).to(torch.int64), expected)
+
+
+@pytest.mark.parametrize("bcast", list(_BCAST_SHAPES))
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_bf16_in_fp32_out_bcast(device, variant, bcast):
+    cond = torch.arange(torch.Size(_FULL_SHAPE).numel()).reshape(_FULL_SHAPE) % 3 != 0
+    shape = _BCAST_SHAPES[bcast]
+    value = (torch.arange(torch.Size(shape).numel()).reshape(shape) % 7 + 10).float()
+    if variant == "TTS":
+        args, expected = (_bf16_device(device, value), 3.0), torch.where(cond, value, 3.0)
+    else:
+        args, expected = (3.0, _bf16_device(device, value)), torch.where(cond, 3.0, value)
+
+    result = ttnn.where(_bf16_device(device, cond), *args, output_tensor=_fp32_output(device))
+    assert torch.equal(ttnn.to_torch(result), expected)
+
+
+# A row operand against a column operand: both are broadcast (ROW_A_COL_B / ROW_B_COL_A).
+_ROW, _COL = (2, 1, 64), (2, 64, 1)
+
+
+@pytest.mark.parametrize("op_name", ["add", "multiply", "maximum"])
+@pytest.mark.parametrize("lhs_shape, rhs_shape", [(_ROW, _COL), (_COL, _ROW)], ids=["row_col", "col_row"])
+def test_binary_bf16_in_fp32_out_row_col_bcast(device, op_name, lhs_shape, rhs_shape):
+    torch.manual_seed(0)
+    lhs = torch.randint(-8, 8, lhs_shape).float()
+    rhs = torch.randint(-8, 8, rhs_shape).float()
+
+    result = getattr(ttnn, op_name)(
+        _bf16_device(device, lhs), _bf16_device(device, rhs), output_tensor=_fp32_output(device)
+    )
+    assert torch.equal(ttnn.to_torch(result), getattr(torch, op_name)(lhs, rhs))
+
+
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+@pytest.mark.parametrize("cond_shape, value_shape", [(_ROW, _COL), (_COL, _ROW)], ids=["row_col", "col_row"])
+def test_where_bf16_in_fp32_out_row_col_bcast(device, variant, cond_shape, value_shape):
+    cond = torch.arange(torch.Size(cond_shape).numel()).reshape(cond_shape) % 3 != 0
+    value = (torch.arange(torch.Size(value_shape).numel()).reshape(value_shape) % 7 + 10).float()
+    if variant == "TTS":
+        args, expected = (_bf16_device(device, value), 3.0), torch.where(cond, value, 3.0)
+    else:
+        args, expected = (3.0, _bf16_device(device, value)), torch.where(cond, 3.0, value)
+
+    result = ttnn.where(_bf16_device(device, cond), *args, output_tensor=_fp32_output(device))
+    assert torch.equal(ttnn.to_torch(result), expected)
+
+
+@pytest.mark.parametrize("op_name", ["add", "multiply", "maximum"])
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bf16", "bfp8", "bfp4"])
+def test_binary_row_bcast_fp32_out_unaligned(device, op_name, bcast_input, dtype):
+    """Row broadcast into a float32 output on shapes with tile padding: height 33 and width 50."""
+    torch.manual_seed(0)
+    full_shape, row_shape = (2, 33, 50), (2, 1, 50)
+    full = ttnn.from_torch(
+        torch.randint(-8, 8, full_shape).float(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(-8, 8, row_shape).float(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+    output = ttnn.from_torch(torch.zeros(full_shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=output)
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).float(), ttnn.to_torch(rhs).float())
+    assert torch.equal(ttnn.to_torch(result), expected)
