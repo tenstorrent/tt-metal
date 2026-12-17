@@ -99,9 +99,14 @@ in two runs in a row, it opens an issue with the command above, filled in, for a
 what it would do.
 
 For a regression, the author of the culprit commit the bisect finds is assigned and expected to fix or revert
-it. Only if nobody acts within a grace period (48 working hours by default; label `autofix:skip` to opt out)
-does an AI agent draft a fix PR, and it leaves draft only when it is small, passes the runtime pipelines it could
-affect compared with main, and is labelled `pr-risk:low`. Code owners approve it; nothing merges automatically.
+it. Only if nobody acts within a grace period (48 working hours by default, 8 for p1; label `autofix:skip` to
+opt out) does an AI agent draft a fix PR, labelled `ai-generated`. It leaves draft only when it is small, passes
+the runtime pipelines it could affect compared with main, and is labelled `pr-risk:low`; review is requested
+only after pre-commit, PR Gate (with clang-tidy) and the static checks pass, and the agent may repair a failed
+check at most twice. Code owners approve it; nothing merges automatically. The same watch covers the nightly
+(Runtime) Unit and Sanity Tests: a job that fails its test step two nights in a row gets one issue (or one
+comment on the CI auto-triage issue for that job), a rerun to rule out a flaky failure, a bisect on the SKU's
+runner and the same author-first fix flow. See `tests/perf/autofix/HANDOFF.md`.
 
 ## Comparing two runs
 
