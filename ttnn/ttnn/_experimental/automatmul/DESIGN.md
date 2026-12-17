@@ -9057,6 +9057,21 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   change nothing (17.206 both). ILCF2's reader chain (1.84 k a block) is the right term but short by ~14 % per block and
   in the tail (writer ~3 k after the last landing); pcn 2 runs no faster (18.08) although its chain is half: open, the
   sub-device stays on CH_MED.
+- **Galaxy landing check (exabox 288114, bh_110a_sc16 bh-glx-110-a09u08, die 10 = the 0x3ffb chip; tree
+  w_31e739a3e6e, the 288011 tree; template v2 blk_ibw15w.sbatch, reset first, end reset served, host reset on exit rc 0).**
+  io (test_io_transpose_b + weight_tiles): 11 passed. Race (p_race.py, the picks trb pcn 1 ibw 16 / trbn pcn 3 ibw 8):
+  100 k producer calls each, both consumer NoCs, comparator check 1, 0 bad words (noc0 and noc1, trb and trbn). PCC
+  0.999969 on every amm arm. Sustained us (cmp4r, ABBA a / b; AICLK as measured, the die's 75 W site TDP):
+
+  | cell | new pick (ILNOC1 + TRB8) | ILNOC1 off (1D_ILNOC1=0) | tt (ds, fix_glx_blk) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | 1D pcn 1 ibw 16 amm: 27.951 / 27.952 (1.33 GHz) | pcn 1 ibw 16 tt: 30.208 / 30.238 | r3 ci56 ibw16: 31.808 / 31.800 (1.34) | 0.879 | 26.25 |
+  | trb_n2k_m32 | 1D pcn 3 ibw 8 (q 1): 39.720 / 39.698 (1.34) | pcn 3 ibw 4: 55.12 / 55.15 | r3 ci64 ibw4: 44.114 / 44.131 (1.35) | 0.900 | 34.79 |
+
+  Both new picks are under tt and under the off arm (the new trb_m32 arm ran at a lower AICLK, 1.326 against tt's
+  1.345, and still wins). Pass: landable. The price is under the device by 6 % (trb_m32) and 12 % (trb_n2k, the
+  BLK-1b share-starvation miss, as on QB2). Offline DRAM audit of this tree (krn build.sh over the scorer_acc cases): 830
+  runs, 0 exposed, doors OK.
 
 ## 3. Rejected or removed: do not retry
 
