@@ -31,6 +31,16 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
                                    const DeviceTensorRequirements& req = {}) {
         check_device_tensor(tensor, kOp, name, req);
         check_same_device(tensor, query, kOp, name, "query");
+        const auto& tile = tensor.tensor_spec().tile();
+        TT_FATAL(
+            tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
+            "{}: {} requires {}x{} tiles, got {}x{}",
+            kOp,
+            name,
+            tt::constants::TILE_HEIGHT,
+            tt::constants::TILE_WIDTH,
+            tile.get_height(),
+            tile.get_width());
         check_shape(tensor, kOp, name, expected);
     };
     const auto [B, H, S, d] = shape.to_array_4D();
@@ -69,6 +79,10 @@ std::optional<std::string> relay_sdpa_bw_unsupported_reason(
         }
         if (t->device() != query.device()) {
             return "query, key and value must be on the same device";
+        }
+        const auto& tile = t->tensor_spec().tile();
+        if (tile.get_height() != tt::constants::TILE_HEIGHT || tile.get_width() != tt::constants::TILE_WIDTH) {
+            return "it needs 32x32 tiles for query, key and value";
         }
     }
     const auto& shape = query.logical_shape();

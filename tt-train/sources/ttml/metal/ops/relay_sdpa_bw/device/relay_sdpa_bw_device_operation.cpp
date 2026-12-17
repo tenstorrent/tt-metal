@@ -22,6 +22,19 @@ DeviceTensorRequirements fp32_req() {
     return {.dtypes = {tt::tt_metal::DataType::FLOAT32}};
 }
 
+void check_standard_tile(const ttnn::Tensor& tensor, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
+        "{}: {} requires {}x{} tiles, got {}x{}",
+        kOp,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width());
+}
+
 void check_operand(
     const ttnn::Tensor& tensor,
     const ttnn::Tensor& query,
@@ -30,6 +43,7 @@ void check_operand(
     const DeviceTensorRequirements& req = {}) {
     check_device_tensor(tensor, kOp, name, req);
     check_same_device(tensor, query, kOp, name, "query");
+    check_standard_tile(tensor, name);
     check_shape(tensor, kOp, name, expected);
 }
 
@@ -64,6 +78,7 @@ ttnn::Tensor gradient_tensor(
 void validate_relay_plan_inputs(
     const ttnn::Tensor& query, const ttnn::Tensor& key, std::optional<uint32_t> block_tiles) {
     check_device_tensor(query, kOp, "query");
+    check_standard_tile(query, "query");
     TT_FATAL(query.device()->arch() == tt::ARCH::BLACKHOLE, "{} is only supported on Blackhole.", kOp);
     const auto& shape = query.logical_shape();
     TT_FATAL(
@@ -76,6 +91,7 @@ void validate_relay_plan_inputs(
 
     check_device_tensor(key, kOp, "key");
     check_same_device(key, query, kOp, "key", "query");
+    check_standard_tile(key, "key");
     const auto& key_shape = key.logical_shape();
     TT_FATAL(
         key_shape.rank() == 4U && key_shape[0] == shape[0] && key_shape[1] > 0U && shape[1] % key_shape[1] == 0U &&
@@ -102,6 +118,7 @@ void RelaySDPABackwardDeviceOperation::validate_on_program_cache_miss(
 
     check_device_tensor(t.row_scalar, kOp, "row_scalar", fp32_req());
     check_same_device(t.row_scalar, t.query, kOp, "row_scalar", "query");
+    check_standard_tile(t.row_scalar, "row_scalar");
     const auto& rs = t.row_scalar.logical_shape();
     TT_FATAL(
         rs == ttnn::Shape({B, H, S, 1U}) || rs == stat_shape,

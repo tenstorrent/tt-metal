@@ -385,8 +385,9 @@ TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
     // B = 2, G = 3 exercises batched multi-head GQA with a middle slot (kHeadSeeded | kHeadCarryIn | kHeadCarryOut).
     const RelayShape s{.B = 2, .H = 3, .S = 512, .d = 64, .block_tiles = std::nullopt, .Hk = 1};
     const auto& device = ttml::autograd::ctx().get_device();
-    const auto pick = [&](uint32_t seq_len, uint32_t head_dim = s.d) {
-        return ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(device, seq_len, head_dim, std::nullopt)
+    const auto pick = [&](uint32_t seq_len, std::optional<uint32_t> head_dim = std::nullopt) {
+        return ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+                   device, seq_len, head_dim.value_or(s.d), std::nullopt)
             .block_tiles;
     };
     EXPECT_EQ(pick(128U), 1U);
@@ -697,8 +698,21 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
                 tt::tt_metal::CoreRangeSet{tt::tt_metal::CoreRange{{0, 0}, {0, 1}}},
                 {128U, 64U},
                 tt::tt_metal::ShardOrientation::ROW_MAJOR}});
+    const auto tiny_tile = [](const ttnn::Shape& shape, tt::tt_metal::DataType dtype) {
+        return ttnn::create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                shape,
+                tt::tt_metal::TensorLayout(
+                    dtype,
+                    tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({16U, 32U})),
+                    ttnn::DRAM_MEMORY_CONFIG)),
+            &ttml::autograd::ctx().get_device());
+    };
+    const auto tiny_q = tiny_tile(q.logical_shape(), tt::tt_metal::DataType::BFLOAT16);
+    const auto tiny_fp32_q = tiny_tile(q.logical_shape(), tt::tt_metal::DataType::FLOAT32);
+    const auto tiny_stat = tiny_tile(stat.logical_shape(), tt::tt_metal::DataType::FLOAT32);
 
-    for (const auto& bad_tensor : {fp32_q, rm_q, sharded_q}) {
+    for (const auto& bad_tensor : {fp32_q, rm_q, sharded_q, tiny_q}) {
         EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(bad_tensor, q, q).has_value());
         EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(q, bad_tensor, q).has_value());
         EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(q, q, bad_tensor).has_value());
@@ -706,6 +720,10 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(fp32_q, fp32_q, fp32_q, q, q, stat, 1U); }, "dtype");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(rm_q, rm_q, rm_q, q, q, stat, 1U); }, "TILE");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, sharded_q, q, q, stat, 1U); }, "INTERLEAVED");
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, tiny_q, q, q, stat, 1U); }, "32x32 tiles");
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, tiny_q, q, q, q, stat, 1U); }, "32x32 tiles");
+    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, tiny_stat, 1U); }, "32x32 tiles");
+    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, stat, 1U, tiny_fp32_q); }, "32x32 tiles");
 
     const auto bad_dout = relay_empty(ttnn::Shape({1U, 2U, 256U, 64U}));
     const auto bad_row = relay_empty(ttnn::Shape({1U, 1U, 240U, 1U}), tt::tt_metal::DataType::FLOAT32);
