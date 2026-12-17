@@ -12618,6 +12618,35 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   +0.31): with many shallow blocks the starvation regime test fires on every block, which the device does not show.
   il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
   il_head at ibw 1 and q27 at ibw 5), not this form.
+  **FIT2 (2026-12-17): what the data says about the tail; still F, not replaced.**
+  - The loss is ILNOC1's. il_head (M 32, K 5120, N 62080) on the Galaxy: with ILNOC1 off the run sits ~10 % over its
+    response-link bound at every depth (ibw 1-16: 1121-1180 k cycles vs 1048 k); with it on the door bound (897 k) is
+    the bound and the excess grows with the depth (ibw 1 / 2 / 4 / 8 / 16: +7 / +12 / +22 / +36 / +45 %; per block
+    boundary 0.1 / 0.6 / 3.1 / 13.3 / 36.8 k cycles = 2 / 5 / 14 / 30 / 41 % of the block's door time). QB2 (exabox
+    289682, p03t06 d0, pcn 20 1 x 4): on 816 / 881 / 891 us at ibw 4 / 8 / 16, off 902 / 907 / 915 (bound ~683 on).
+    ILNOC1 is also what makes edge (a): RISCV_0 pushes in1 block k only after the NoC1 RISC's count, which follows
+    in0 block k's arrival, and posts block k + 1's address after that push (in0r_il.cpp order 0), so without ILNOC1 the
+    readers run ahead freely within their slots and with it every reader issues block k + 1 after in0 block k.
+  - Each reader keeps one block in flight (its next block issues ~100 cycles after its own landing; 288011, 273902,
+    289682 zones), so the run-ahead is in blocks, bounded by the credit window (credit k + 1 waits for the reader's
+    NoC0 landing of k - 1, in0r_il.cpp).
+  - The rows upstream of the doors' merges are starved by blocks, not by a share of one block: 289682's per-request
+    stamps (block 1, first 64 requests per core) put the start of block 1 (= the core's block-0 landing) at 9 k .. 154 k
+    cycles with ILNOC1 (rows 2-4, the farthest upstream of the row-11 doors, at 136-151 k; rows 6-10 at 54-63 k) and
+    9 k .. 225 k without (rows 2-4 at 184-213 k), against a ~58 k-cycle block: ~2.5 blocks of skew under the credit
+    window with ILNOC1, ~3.7 without. In 273902 (q27 m128 2 / 16) the starved row (y 2) lands blocks 2-4 behind the
+    others' next blocks and the in0 credit stalls (I0_RECV 4.4-5.0 k cycles every 4 blocks) let it catch up.
+  - Tried and rejected (offline): (i) the block's response-link flow shop (each door's merge order, the responses
+    through their links): 0 with ILNOC1, i.e. the opposite of the data; (ii) BLK-1b's il_starve on [K, N] (FIT's try),
+    with and without order 0's credit edge (credit k + 1 after the landing of k - 1): its all-or-nothing queue test
+    (S enters only when the backlog falls to Cw) spirals through the in0 block's door reads and starves S for 3 blocks
+    on q27 m128 2 / 16 (S's block 0 at 25.8 k vs 8.3 k measured); il_head 18 / 4, 8, 16 drops to 763 / 739 / 734
+    (measured 813 / 908 / 968).
+  - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
+    block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
+    the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+- **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
+  39 pick moves offline: land with their own device ABBA.
 - **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
   them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
   (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the
