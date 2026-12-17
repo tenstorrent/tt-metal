@@ -1,9 +1,9 @@
 # Task 2051: Flash at 4 forwards, why the text clips flicker (records and saved states only)
 
-State at 21:25 PST 2026-12-16: finished. No render, no device job, no CPU replay. The only new
+State at 21:23 PST 2026-12-16: finished; the terminal reply went at 21:22 PST as note 51147528164e87c8 (request 780c68b11037966f) and result.json is written. No render, no device job, no CPU replay. The only new
 numbers are two flicker scripts run on clips that were already saved (CPU, under `fasth3-cpu`).
-Next step: none. If this run died before the hand-off: send the terminal reply on note thread
-5be02df7aeb2d8a3 (request 780c68b11037966f) and write result.json from this file.
+Next step: none. Do not send the reply again (thread
+5be02df7aeb2d8a3).
 
 ## Answer
 
