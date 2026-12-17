@@ -18,6 +18,7 @@ import warnings
 
 import pytest
 import torch
+from helpers import unpack as unpack_module
 from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks import (
@@ -451,6 +452,23 @@ def test_partial_tiles_round_trip(num_faces, face_r_dim):
     assert len(l1) == 2 * n
     back = QUASAR.unpack_from_l1(l1, DataFormat.Float16_b, geometry=geometry)
     assert torch.equal(back.float(), x)
+
+
+@pytest.mark.parametrize("decode", ["batched", "per_tile"])
+@pytest.mark.parametrize("num_faces, face_r_dim", [(1, 1), (2, 1), (1, 8), (4, 16)])
+def test_int4_partial_tiles_round_trip(monkeypatch, decode, num_faces, face_r_dim):
+    """A one-row Int4 face is 8 B, padded to 16 B in L1. The padding must not
+    decode as datums, on either decode path."""
+    if decode == "per_tile":
+        monkeypatch.delitem(unpack_module._ARRAY_DECODERS, DataFormat.Int4)
+    n = num_faces * face_r_dim * 16
+    geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim, tile_count=2)
+    x = torch.arange(2 * n) % 15 - 7
+    l1 = QUASAR.pack_to_l1(x, DataFormat.Int4, geometry=geometry)
+    back = QUASAR.unpack_from_l1(l1, DataFormat.Int4, geometry=geometry)
+    assert torch.equal(back.long(), x)
+    src = QUASAR.l1_to_srcA(l1, DataFormat.Int4, geometry=geometry)
+    assert torch.equal(src.long(), x)
 
 
 def test_int4_is_sign_magnitude_two_per_byte_and_unpacks_to_int8():

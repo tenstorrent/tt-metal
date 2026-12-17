@@ -16,6 +16,7 @@ from helpers.format_config import (
     REG_EXP_SATURATE_AT,
     DataFormat,
     e8m0_scale_factors,
+    l1_align,
 )
 
 from .bfp_format_utils import BFP_BLOCK
@@ -128,6 +129,29 @@ def _decode_int4(packed, twos_complement=False):
     nibbles[1::2] = raw >> 4
     magnitude = (nibbles & 0x07).astype(np.int8)
     return np.where(nibbles & 0x08, -magnitude, magnitude)
+
+
+def _without_4bit_face_padding(
+    tile_bytes, output_format, bytes_per_tile, num_faces, face_r_dim
+):
+    """`tile_bytes` without the 16 B face alignment ``_pack_4bit_integer_datums`` adds.
+
+    A face of 4-bit datums is only 8 B at ``face_r_dim=1``. A stride without
+    that padding, such as the default 32x32 one, is returned unchanged.
+    """
+    if output_format != DataFormat.Int4:
+        return tile_bytes
+    face_bytes = face_r_dim * FACE_C_DIM // 2
+    padded_face_bytes = l1_align(face_bytes)
+    if (
+        padded_face_bytes == face_bytes
+        or bytes_per_tile != num_faces * padded_face_bytes
+    ):
+        return tile_bytes
+    faces = np.frombuffer(bytes(tile_bytes), dtype=np.uint8).reshape(
+        -1, padded_face_bytes
+    )
+    return faces[:, :face_bytes].tobytes()
 
 
 def unpack_fp16(packed_list):
@@ -843,6 +867,9 @@ def _unpack_tiles_batched(
             output_dtype,
         )
 
+    tiles = _without_4bit_face_padding(
+        tiles, output_format, bytes_per_tile, num_faces, face_r_dim
+    )
     # Sign-magnitude or two's complement only matters to the signed integers.
     values = decoder(tiles, twos_complement)
     if values.dtype.kind == "f" and _has_nan(values):
@@ -930,7 +957,13 @@ def unpack_res_tiles(
     for tile in range(tile_count):
         start_idx = tile * tile_stride_bytes
         end_idx = start_idx + elements_per_tile_needed
-        tile_data = packed_list[start_idx:end_idx]
+        tile_data = _without_4bit_face_padding(
+            packed_list[start_idx:end_idx],
+            output_format,
+            elements_per_tile_needed,
+            num_faces,
+            face_r_dim,
+        )
 
         if unpack_func in (unpack_bfp8_b, unpack_bfp4_b, unpack_bfp2_b):
             unpacked_tile = unpack_func(
