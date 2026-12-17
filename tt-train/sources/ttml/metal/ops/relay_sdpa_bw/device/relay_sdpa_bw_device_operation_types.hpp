@@ -8,6 +8,7 @@
 #include <optional>
 #include <tuple>
 
+#include "metal/common/const_utils.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {
@@ -15,6 +16,8 @@ namespace ttml::metal::ops::relay_sdpa_bw::device {
 struct RelaySDPABackwardParams {
     // Rows per block in tiles, one of {1, 2, 4}; nullopt picks the largest fitting block_tiles.
     std::optional<uint32_t> block_tiles{};
+    // Causal or None (full attention); Arbitrary is not supported.
+    AttentionMaskType mask_type{AttentionMaskType::Causal};
 };
 
 struct RelaySDPABackwardInputs {

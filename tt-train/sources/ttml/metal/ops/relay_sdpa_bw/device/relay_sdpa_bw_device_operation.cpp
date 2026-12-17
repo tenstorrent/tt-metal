@@ -76,7 +76,14 @@ ttnn::Tensor gradient_tensor(
 }  // namespace
 
 void validate_relay_plan_inputs(
-    const ttnn::Tensor& query, const ttnn::Tensor& key, std::optional<uint32_t> block_tiles) {
+    const ttnn::Tensor& query,
+    const ttnn::Tensor& key,
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type) {
+    TT_FATAL(
+        is_supported_relay_mask_type(mask_type),
+        "{}: only Causal and None attention masks are supported (Arbitrary mask is not supported)",
+        kOp);
     check_device_tensor(query, kOp, "query");
     check_standard_tile(query, "query");
     TT_FATAL(query.device()->arch() == tt::ARCH::BLACKHOLE, "{} is only supported on Blackhole.", kOp);
@@ -101,12 +108,12 @@ void validate_relay_plan_inputs(
 
     const auto S = shape[2];
     const auto d = shape[3];
-    (void)plan_relay_layout(*query.device(), S, d, block_tiles);
+    (void)plan_relay_layout(*query.device(), S, d, block_tiles, mask_type);
 }
 
 void RelaySDPABackwardDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& t) {
-    validate_relay_plan_inputs(t.query, t.key, args.block_tiles);
+    validate_relay_plan_inputs(t.query, t.key, args.block_tiles, args.mask_type);
     const auto& shape = t.query.logical_shape();
     const auto& key_shape = t.key.logical_shape();
     const auto [B, H, S, d] = shape.to_array_4D();
@@ -161,12 +168,13 @@ ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation::tenso
     const ttnn::Tensor& score_seed,
     const ttnn::Tensor& row_scalar,
     std::optional<uint32_t> block_tiles,
+    ttml::metal::AttentionMaskType mask_type,
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
     const std::optional<ttnn::Tensor>& preallocated_grad_value) {
     using Op = ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.block_tiles = block_tiles},
+        Op::operation_attributes_t{.block_tiles = block_tiles, .mask_type = mask_type},
         Op::tensor_args_t{
             .query = query,
             .key = key,
