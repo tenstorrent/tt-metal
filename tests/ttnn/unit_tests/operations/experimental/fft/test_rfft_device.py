@@ -42,10 +42,10 @@ def scipy_packed_to_full(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.Te
     assert out_re.shape == out_im.shape
     B, half = out_re.shape
 
-    dc = out_re[:, 0]                      # (B,) — real
-    nyquist = out_im[:, 0]                 # (B,) — real
-    body_re = out_re[:, 1:half].clone()    # (B, half-1)
-    body_im = out_im[:, 1:half].clone()    # (B, half-1)
+    dc = out_re[:, 0]  # (B,) — real
+    nyquist = out_im[:, 0]  # (B,) — real
+    body_re = out_re[:, 1:half].clone()  # (B, half-1)
+    body_im = out_im[:, 1:half].clone()  # (B, half-1)
 
     full = torch.zeros(B, half + 1, dtype=torch.complex64)
     full[:, 0] = dc.to(torch.complex64)
