@@ -15,6 +15,15 @@
 namespace ttnn::prim {
 
 struct TransposeWHShardedRMProgramFactory {
+    // How the compute kernel writes each output row. use_narrow_row: the narrow-row pack writes it straight into
+    // the output shard. use_out_staging: full tile rows go into a staging buffer of 2 * Ht tiles, and the writer
+    // copies each row into the shard at its row pitch. Neither: full tile rows go straight into the shard.
+    struct OutputPath {
+        bool use_narrow_row;
+        bool use_out_staging;
+    };
+    static OutputPath select_output_path(const Tensor& input_tensor, uint32_t output_element_size);
+
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const TransposeParams& operation_attributes, const TransposeInputs& tensor_args, Tensor& output_tensor);
 
