@@ -58,7 +58,6 @@ void kernel_main() {
 
     constexpr uint32_t num_cols_tile_gamma_beta = get_arg(args::num_cols_tile_gamma_beta);
 
-    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr uint32_t per_core_N = get_arg(args::per_core_N);
     constexpr uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     constexpr uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
@@ -77,7 +76,6 @@ void kernel_main() {
 
     const uint32_t block_h = get_arg(args::block_h);
     constexpr uint32_t block_w = get_arg(args::block_w);
-    constexpr uint32_t block_hw = get_arg(args::block_hw);
 
     constexpr bool use_welford = get_arg(args::groupnorm_mode) > 0;
 

@@ -734,7 +734,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             {
                 {"is_mcast_sender", 1u},  // stock hardcodes 1 on all cores
                 {"num_cols_tile_gamma_beta", per_core_Nt},
-                {"per_core_M", 0u},  // unused by the writer; zero keeps the size out of the kernel
                 {"per_core_N", per_core_Nt},
                 {"per_core_N_bytes", per_core_N * datum_size_bytes},
                 {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
@@ -750,7 +749,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
                 {"num_out_blocks", num_out_blocks},
                 {"block_w", block_wt},
-                {"block_hw", 0u},  // unused by the writer; zero keeps the size out of the kernel
                 {"groupnorm_mode", groupnorm_mode},
                 {"tile_width", tile_w},
             },
@@ -808,7 +806,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
         .compile_time_args =
             {
-                {"num_cores_per_mcast_group", 0u},  // unused by compute; zero keeps the size out of the kernel
                 {"batch", num_batches_per_core},
                 {"group", num_groups_per_core},
                 {"block_w", block_wt},
