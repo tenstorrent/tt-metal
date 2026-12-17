@@ -69,7 +69,7 @@
 - Reading: S clean but S2 broken -> (2); SB clean, S broken -> (1); stage-1 stats bad at late frames -> (3);
   S and S2 frames_sha differ -> nondeterministic memory corruption.
 
-## State at 22:30 PST 12-16 and next step
+## State at 22:20 PST 12-16 and next step
 - Record edits of the 22:13 update are committed on fasth3-opt: t2050/EXACT-CUTS.md 7b761b79f976, t2046/FLASH-GAP.md
   3aa10e652ea6 (pins measured and closed; gap line back to 7.0-7.25 s; small first forward "miss as built, diagnostic
   approved"). At the final hand-off set their small-first-forward wording to the final verdict (tp-commit).
