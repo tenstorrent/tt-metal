@@ -13,6 +13,7 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.tests._util import LOGITS_PCC, PRECISION, TEXT_PRECISION, gate, pcc
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
+from models.experimental.alpamayo2_edge.tt.text.rope import from_pair_order
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
@@ -82,7 +83,7 @@ def test_language_model(device, cfg, sample_inputs, official):
         sampler.set_token(token)
         step_logits = model.decode(
             model.embed(sampler.token, DECODE_MEMORY_CONFIG),
-            *rope.cos_sin(ttnn.to_device(TtDecodeRope.host_position(index + rope_delta), device)),
+            *rope.decode_tables(ttnn.to_device(TtDecodeRope.host_position(index + rope_delta), device)),
             ttnn.to_device(TtLayerKVCache.host_index(index), device),
         )
         logits.append(logits_to_torch(step_logits))
@@ -99,7 +100,10 @@ def test_language_model(device, cfg, sample_inputs, official):
         cache = model.caches[layer]
         for name, tensor in (("K", cache.keys), ("V", cache.values)):
             expected = official[name.lower()][layer][:, :, : seq + steps].float()
-            kv[f"{name}{layer}"] = (expected, ttnn.to_torch(tensor)[:, :, : seq + steps].float())
+            actual = ttnn.to_torch(tensor)[:, :, : seq + steps].float()
+            if name == "K":
+                actual = from_pair_order(actual, cfg.text.head_dim)
+            kv[f"{name}{layer}"] = (expected, actual)
     row_pccs = {
         key: torch.tensor([pcc(expected[:, :, row], actual[:, :, row]) for row in range(seq, seq + steps)])
         for key, (expected, actual) in kv.items()

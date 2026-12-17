@@ -16,13 +16,13 @@ from models.experimental.alpamayo2_edge.tt.model_config import TILE, sdpa_progra
 EXPERT_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 ACTION_DTYPE = ttnn.float32
 # Measured on a P100 for the 64 action tokens, the fastest of ttnn's default, 1D and 2D multicast and
-# DRAM-sharded programs that each read and write the activations interleaved in L1. The wide outputs split
-# their columns over most of the grid; the narrow ones with a long input split the two tile rows over the
-# grid's rows as well.
-EXPERT_QKV_MATMUL = Matmul1DConfig(per_core_N=2, in0_block_w=4)
-EXPERT_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(8, 2))
-EXPERT_FC1_MATMUL = Matmul1DConfig(per_core_N=2, in0_block_w=4)
-EXPERT_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(8, 2))
+# DRAM-sharded programs that each read and write the activations interleaved in L1. The wide outputs take six
+# column tiles per core: with a 512-wide input, fewer cores multicasting it beat more cores computing less. The
+# narrow ones with a long input split the two tile rows over the grid's rows as well.
+EXPERT_QKV_MATMUL = Matmul1DConfig(per_core_N=6, in0_block_w=16)
+EXPERT_O_PROJ_MATMUL = MatmulConfig(in0_block_w=16, transpose_mcast=False, grid=(8, 2))
+EXPERT_FC1_MATMUL = Matmul1DConfig(per_core_N=6, in0_block_w=16)
+EXPERT_FC2_MATMUL = MatmulConfig(in0_block_w=12, transpose_mcast=False, grid=(8, 2))
 # Columns of cores the RMSNorm's blocks span, one row of cores per tile row: the fastest measured on a P100,
 # its resharding in and out included.
 EXPERT_NORM_COLUMNS = 4

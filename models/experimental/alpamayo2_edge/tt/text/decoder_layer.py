@@ -49,10 +49,10 @@ class TtTextDecoderLayer(LightweightModule):
         ttnn.deallocate(normed)
         return self._residual(x, attn, self.prefill_norm, self.mlp.forward_prefill)
 
-    def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
+    def forward_decode(self, x, cos, sin, trans_mat, cache_index, cache: TtLayerKVCache):
         """``x`` is the residual stream, sharded as ``decode_residual_memory_config``; returns ``x`` holding
         the layer's output."""
         normed = self.input_layernorm(x, **self.decode_norm)
-        attn = self.self_attn.forward_decode(normed, cos, sin, cache_index, cache)
+        attn = self.self_attn.forward_decode(normed, cos, sin, trans_mat, cache_index, cache)
         ttnn.deallocate(normed)
         return self._residual(x, attn, self.decode_norm, self.mlp.forward_decode)

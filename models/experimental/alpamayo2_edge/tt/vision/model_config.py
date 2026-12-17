@@ -36,11 +36,11 @@ class SdpaConfig:
         return sdpa_program_config(device, self.q_chunk, self.k_chunk)
 
 
-# Per tile-padded frame length, measured with the group's fused QKV output and residual
-# stream live in L1. The keys are the camera frames of a 1080 x 1920 capture: 364 patches
-# (cross and rear cameras) pad to 384 rows, 720 (front wide and tele) to 736. Any other
-# frame size runs one frame per call on the default.
-SDPA_CONFIGS = {384: SdpaConfig(6, 64, 384), 736: SdpaConfig(2, 256, 128)}
+# Per tile-padded frame length, measured on a stream prompt's new frames, one per camera,
+# largest first: two 736-row frames, then four 384-row ones. The keys are the camera frames of
+# a 1080 x 1920 capture: 364 patches (cross and rear cameras) pad to 384 rows, 720 (front wide
+# and tele) to 736. Any other frame size runs one frame per call on the default.
+SDPA_CONFIGS = {384: SdpaConfig(4, 128, 128), 736: SdpaConfig(2, 256, 128)}
 DEFAULT_SDPA_CONFIG = SdpaConfig(1, 128, 128)
 
 
@@ -49,10 +49,12 @@ def sdpa_config(frame_rows: int) -> SdpaConfig:
 
 
 def residual_grid(device, hidden_size: int) -> ttnn.CoreGrid:
-    """The residual stream's grid: the sequence over every core column, the hidden state over
-    the most core rows its tiles split over evenly (11 x 9 on a P100)."""
+    """The residual stream's grid: a group's tile rows over the most core columns they split over evenly, the
+    hidden state over the most core rows its tiles split over evenly (10 x 9 on a P100)."""
     grid = device.compute_with_storage_grid_size()
-    return ttnn.CoreGrid(x=grid.x, y=largest_divisor(hidden_size // TILE, grid.y))
+    return ttnn.CoreGrid(
+        x=largest_divisor(GROUP_SEQ_LEN // TILE, grid.x), y=largest_divisor(hidden_size // TILE, grid.y)
+    )
 
 
 def check_group_configs(device_grid, residual: ttnn.CoreGrid, matmuls: "VisionMatmuls"):
@@ -65,12 +67,18 @@ def check_group_configs(device_grid, residual: ttnn.CoreGrid, matmuls: "VisionMa
         ("fc1", matmuls.fc1, GROUP_SEQ_LEN),
         ("projector fc1", PROJECTOR_FC1_MATMUL, MERGED_GROUP_ROWS),
     ):
-        m_cores = residual.x if config.transpose_mcast else residual.y
+        grid = config.grid or (residual.x, residual.y)
+        m_cores = grid[0] if config.transpose_mcast else grid[1]
         per_core_m = math.ceil(rows // TILE / m_cores)
         assert (
             config.out_block_h is None or per_core_m % config.out_block_h == 0
         ), f"{name}: {per_core_m} tile rows per core do not split into row blocks of {config.out_block_h}"
-    for name, config in (("patch embedding", PATCH_EMBED_MATMUL), ("out_proj", matmuls.out_proj)):
+    for name, config in (
+        ("patch embedding", PATCH_EMBED_MATMUL),
+        ("out_proj", matmuls.out_proj),
+        ("projector fc1", PROJECTOR_FC1_MATMUL),
+        ("projector fc2", PROJECTOR_FC2_MATMUL),
+    ):
         x, y = config.grid
         assert (
             x <= device_grid.x and y <= device_grid.y
@@ -103,12 +111,11 @@ def residual_layernorm_program_config(seq_len: int, hidden: int, residual: ttnn.
 
 
 # Every group runs at one sequence length, its frames packed into at most this many
-# tile-padded rows. The size is bounded by L1: a group's largest live set, the fused QKV
-# output beside the split heads, has to fit. On a P100 it is 12 tile rows per residual-grid
-# column, which the QKV and fc1 output row blocks of 4 divide, and after the projector's
-# 4-to-1 merge 33 tile rows, 4 per core on the residual grid's 9 rows, which
-# PROJECTOR_FC1's out_block_h of 2 divides.
-GROUP_SEQ_LEN = 132 * TILE
+# tile-padded rows. A stream prompt encodes each camera's newest frame, 94 tile rows with the
+# driving cameras' frame sizes; the group is the smallest above that whose tile rows split
+# evenly over most of a P100's 11 core columns (10) and whose 4-to-1 merge is whole tiles, so
+# a stream's steady state runs one group with little padding.
+GROUP_SEQ_LEN = 100 * TILE
 # The patch merger's rows per group: the configs below are measured for 2x2 patches per token.
 PATCHES_PER_TOKEN = 4
 MERGED_GROUP_ROWS = GROUP_SEQ_LEN // PATCHES_PER_TOKEN
@@ -123,11 +130,11 @@ MERGED_GROUP_ROWS = GROUP_SEQ_LEN // PATCHES_PER_TOKEN
 PATCH_EMBED_MATMUL = MatmulConfig(
     in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 9), max_rows=GROUP_SEQ_LEN // 4
 )
-# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on the residual
-# grid, so a core holds several tile rows (up to four on a P100) and reuses each weight
-# block across them.
-PROJECTOR_FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
-PROJECTOR_FC2_MATMUL = MatmulConfig(in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
+# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass, interleaved in L1, so
+# a core holds several tile rows and reuses each weight block across them. Its output widths,
+# 144 and 64 tiles, split into the subblocks below over 11 core columns and not over 10.
+PROJECTOR_FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, grid=(11, 9))
+PROJECTOR_FC2_MATMUL = MatmulConfig(in0_block_w=8, out_subblock_w=3, transpose_mcast=False, grid=(11, 9))
 
 
 @dataclass(frozen=True)
@@ -156,8 +163,8 @@ def vision_matmuls(precision: Precision) -> VisionMatmuls:
             fc2=MatmulConfig(in0_block_w=5, out_subblock_w=4, transpose_mcast=True, sharded_output=True),
         )
     return VisionMatmuls(
-        qkv=MatmulConfig(in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4),
+        qkv=MatmulConfig(in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=2),
         out_proj=MatmulConfig(in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 10)),
-        fc1=MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True),
+        fc1=MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=2, sharded_output=True),
         fc2=MatmulConfig(in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True),
     )

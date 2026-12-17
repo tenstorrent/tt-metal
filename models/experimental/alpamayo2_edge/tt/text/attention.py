@@ -24,6 +24,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
+from models.experimental.alpamayo2_edge.tt.text.rope import to_pair_order, transformation_matrix
 
 
 class TtTextAttention(LightweightModule):
@@ -43,7 +44,8 @@ class TtTextAttention(LightweightModule):
         self.scale = config.head_dim**-0.5
         # Prefill and decode each keep their own copy of the weights: decode reads them DRAM-sharded,
         # which the prefill matmuls' blocks do not match.
-        qkv = torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1)
+        q, k, v = (linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v"))
+        qkv = torch.cat([to_pair_order(q, self.head_dim), to_pair_order(k, self.head_dim), v], dim=1)
         o_proj = linear_weight(state_dict, f"{prefix}o_proj")
         self.qkv = as_weight(qkv, device)
         self.o_proj = as_weight(o_proj, device)
@@ -57,6 +59,7 @@ class TtTextAttention(LightweightModule):
         self.prefill_compute_config = precision.prefill.compute_config(device)
         self.rotary_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
+        self.trans_mat = transformation_matrix(device)
         self.sdpa_decode_program_config = sdpa_decode_program_config(device, precision.kv_cache)
 
     def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
@@ -79,11 +82,11 @@ class TtTextAttention(LightweightModule):
             memory_config=PREFILL_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        q_rot = ttnn.experimental.rotary_embedding_hf(
-            q, chunk.cos, chunk.sin, compute_kernel_config=self.rotary_compute_config
-        )
-        k_rot = ttnn.experimental.rotary_embedding_hf(
-            k, chunk.cos, chunk.sin, compute_kernel_config=self.rotary_compute_config
+        q_rot, k_rot = (
+            ttnn.experimental.rotary_embedding_llama(
+                t, chunk.cos, chunk.sin, self.trans_mat, compute_kernel_config=self.rotary_compute_config
+            )
+            for t in (q, k)
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -111,9 +114,10 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(concat)
         return out
 
-    def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
+    def forward_decode(self, x, cos, sin, trans_mat, cache_index, cache: TtLayerKVCache):
         """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0, sharded as the decode residual, as is
-        the output; ``cache_index`` is an int32 device tensor ``[1]``. Does not consume ``x``."""
+        the output; ``cos``, ``sin``, ``trans_mat`` from ``TtDecodeRope.decode_tables``; ``cache_index`` is an
+        int32 device tensor ``[1]``. Does not consume ``x``."""
         qkv_sharded = self.qkv_decode(x)
         qkv = ttnn.sharded_to_interleaved(qkv_sharded, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(qkv_sharded)
@@ -124,11 +128,11 @@ class TtTextAttention(LightweightModule):
             qkv, num_heads=self.num_heads, num_kv_heads=self.num_kv_heads, memory_config=heads_memory_config
         )
         ttnn.deallocate(qkv)
-        q_rot = ttnn.experimental.rotary_embedding_hf(
-            q, cos, sin, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
-        )
-        k_rot = ttnn.experimental.rotary_embedding_hf(
-            k, cos, sin, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
+        q_rot, k_rot = (
+            ttnn.experimental.rotary_embedding_llama(
+                t, cos, sin, trans_mat, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
+            )
+            for t in (q, k)
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)

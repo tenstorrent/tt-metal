@@ -2,23 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 """Host math of the Alpamayo 2 Edge action path, checked against the official model's capture.
 
-Ported from NVlabs alpamayo2-edge: the Fourier features of the per-waypoint action input projection
+Follows the official package: the Fourier features of the per-waypoint action input projection
 (`action_in_proj.py`), the Euler flow-matching sampler's times (`diffusion/flow_matching.py`), and the course-heading
 unicycle decoder (`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`,
 `geometry/rotation.py`). The TT model builds its flow's inputs with the Fourier frequencies and flow times here, and
@@ -45,7 +31,7 @@ def fourier_freqs(dim: int, max_freq: float) -> torch.Tensor:
 def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor:
     """x [...] -> [..., dim]: [sin | cos] * sqrt(2) at `fourier_freqs(dim, max_freq)`."""
     arg = x[..., None] * fourier_freqs(dim, max_freq) * 2 * torch.pi
-    return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
+    return math.sqrt(2) * torch.cat((arg.sin(), arg.cos()), dim=-1)
 
 
 def flow_times(steps: int) -> torch.Tensor:
@@ -59,15 +45,15 @@ def flow_times(steps: int) -> torch.Tensor:
 # ---------------------------------------------------------------------------------------------------------------------
 
 # Course offset fade-in speeds [m/s] and the bound on a raw course offset [rad], from the course action space.
-_COURSE_FADE_START_MPS = 0.5
-_COURSE_FADE_END_MPS = 1.0
-_MAX_COURSE_OFFSET_RAD = 0.05
+_COURSE_FADE_MPS = (0.5, 1.0)
+_COURSE_OFFSET_LIMIT_RAD = 0.05
 
 
 def _unwrap_angle(phi: torch.Tensor) -> torch.Tensor:
     d = torch.diff(phi, dim=-1)
     d = torch.atan2(torch.sin(d), torch.cos(d))
-    return torch.cat([phi[..., :1], phi[..., :1] + torch.cumsum(d, dim=-1)], dim=-1)
+    start = phi[..., :1]
+    return torch.cat((start, start + d.cumsum(dim=-1)), dim=-1)
 
 
 def _so3_to_yaw(rot: torch.Tensor) -> torch.Tensor:
@@ -110,16 +96,18 @@ def _history_speed(dxy: torch.Tensor, theta: torch.Tensor, dt: float, v_lambda: 
     return torch.cholesky_solve(rhs.unsqueeze(-1), torch.linalg.cholesky(lhs)).squeeze(-1)
 
 
-def _course_offset(chord_xy: torch.Tensor, yaw: torch.Tensor, chord_dt: float) -> torch.Tensor:
-    """Course minus body yaw along a position chord (modulo pi), zeroed past the bound and faded in with speed."""
-    cos_yaw, sin_yaw = torch.cos(yaw), torch.sin(yaw)
-    along = cos_yaw * chord_xy[..., 0] + sin_yaw * chord_xy[..., 1]
-    across = cos_yaw * chord_xy[..., 1] - sin_yaw * chord_xy[..., 0]
-    offset = torch.atan2(across * torch.sign(along), along.abs())
-    offset = torch.where(offset.abs() > _MAX_COURSE_OFFSET_RAD, torch.zeros_like(offset), offset)
-    speed = torch.linalg.vector_norm(chord_xy, dim=-1) / chord_dt
-    fade = (speed - _COURSE_FADE_START_MPS) / (_COURSE_FADE_END_MPS - _COURSE_FADE_START_MPS)
-    return offset * fade.clamp(min=0.0, max=1.0)
+def _course_minus_yaw(step: torch.Tensor, yaw: torch.Tensor, step_dt: float) -> torch.Tensor:
+    """Course minus body yaw over the displacement `step` (modulo pi), zeroed past the bound and faded in with speed."""
+    forward_axis = torch.stack((yaw.cos(), yaw.sin()), dim=-1)
+    left_axis = torch.stack((-yaw.sin(), yaw.cos()), dim=-1)
+    forward = (step * forward_axis).sum(dim=-1)
+    lateral = (step * left_axis).sum(dim=-1)
+    # Reversing flips both components; folding the forward sign into the lateral one keeps the angle modulo pi.
+    offset = torch.atan2(lateral * forward.sign(), forward.abs())
+    offset = offset.masked_fill(offset.abs() > _COURSE_OFFSET_LIMIT_RAD, 0.0)
+    fade_start, fade_end = _COURSE_FADE_MPS
+    speed = step.norm(dim=-1) / step_dt
+    return offset * ((speed - fade_start) / (fade_end - fade_start)).clamp(0.0, 1.0)
 
 
 def estimate_t0_states(
@@ -132,7 +120,7 @@ def estimate_t0_states(
     theta = _unwrap_angle(_so3_to_yaw(hist_rot))
     v = _history_speed(xy[..., 1:, :] - xy[..., :-1, :], theta, acfg.dt, acfg.v_lambda, acfg.v_ridge)
     last_yaw = _unwrap_angle(_so3_to_yaw(hist_rot[..., -2:, :, :]))
-    course = _course_offset(xy[..., -1, :] - xy[..., -2, :], last_yaw.mean(dim=-1), acfg.dt)
+    course = _course_minus_yaw(xy[..., -1, :] - xy[..., -2, :], last_yaw.mean(dim=-1), acfg.dt)
     return v[..., -1], course
 
 
@@ -159,7 +147,7 @@ def action_to_traj(
         [
             theta0.unsqueeze(-1),
             theta0.unsqueeze(-1)
-            + torch.cumsum(kappa * velocity[..., :-1] * dt, dim=-1)
+            + (kappa * velocity[..., :-1] * dt).cumsum(dim=-1)
             + torch.cumsum(kappa * accel * (0.5 * dt**2), dim=-1),
         ],
         dim=-1,

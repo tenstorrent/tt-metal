@@ -30,8 +30,10 @@ PREFILL_INPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
 PREFILL_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
-# KV cache rows: the prompt, its chain of thought and the expert's action rows at the end must fit.
-MAX_CACHE_LEN = 4096
+# KV cache rows: the prompt, its chain of thought and the expert's action rows at the end must fit. The expert
+# attends over every row on each flow step, so the cache is the fewest whole pages above a driving prompt's
+# ~3.3k tokens with room for a long chain of thought.
+MAX_CACHE_LEN = 3584
 # Prefill pads the prompt to a multiple of these rows. Causal attention keeps the padding rows out of
 # every prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
 # decode attention reads up to it, so no step reads a padding row.
@@ -60,20 +62,33 @@ def prefill_chunk_rows(prefill: MatmulPrecision) -> int:
 # (``prefill_grid``): its rows of cores take a chunk's tile rows, its columns the output columns.
 PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
 PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
-PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
-# Tile rows per core of an fc1 pass, the most measured to fit on a P100 (1280 rows over 10 core rows).
-PREFILL_FC1_TILE_ROWS_PER_CORE = 4
+# The core rows of a P100's grid, over which the fc1 passes below were measured to fit in L1.
+P100_CORE_ROWS = 10
 
 
 def prefill_fc1_matmul(prefill: MatmulPrecision) -> MatmulConfig:
     """No 2D multicast fc1 fits a whole chunk's circular buffers in L1, so fc1 runs a chunk in passes of at most
     ``max_rows``, leaving room for the decoder's residual stream and normed input."""
     if not prefill.fp32_accumulation:
-        # bf16 accumulation halves the accumulation buffer, so whole per-core blocks fit; 832-row passes are the
-        # largest that fit beside a 3328-row chunk. Measured at LoFi.
-        return MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=832)
+        # bf16 accumulation halves the accumulation buffer, so whole per-core blocks fit. With a bf8 output
+        # (``prefill_mlp_intermediate_dtype``), two passes of a 3328-row chunk fit; each pass reads the weights
+        # from DRAM again, so fewer passes are faster. Measured at LoFi.
+        return MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=1664)
     # The fp32 accumulation buffer covers ``out_block_h`` of a core's tile rows at a time.
     return MatmulConfig(in0_block_w=4, transpose_mcast=False, max_rows=1280, out_block_h=2)
+
+
+def prefill_fc2_matmul(prefill: MatmulPrecision) -> MatmulConfig:
+    if not prefill.fp32_accumulation:
+        # bf16 accumulation lets an output subblock take more tiles than ``DEST_TILES``.
+        return MatmulConfig(in0_block_w=8, out_subblock_w=6, transpose_mcast=False)
+    return MatmulConfig(in0_block_w=8, transpose_mcast=False)
+
+
+def prefill_mlp_intermediate_dtype(prefill: MatmulPrecision) -> ttnn.DataType:
+    """fc1's output dtype: bf8 at bf16 accumulation, which halves the intermediate's L1 and the square's and fc2's
+    reads of it; bf16 otherwise."""
+    return ttnn.bfloat16 if prefill.fp32_accumulation else ttnn.bfloat8_b
 
 
 def prefill_grid(device) -> ttnn.CoreGrid:
@@ -86,9 +101,10 @@ def check_fc1_pass_fits(fc1: MatmulConfig, grid: ttnn.CoreGrid):
     """The prefill matmul configs are measured on a P100; fail here, not inside an op, on a grid where
     fc1's passes hold more tile rows per core than were measured to fit in L1."""
     tile_rows = math.ceil(fc1.max_rows // TILE / grid.y)
-    assert tile_rows <= PREFILL_FC1_TILE_ROWS_PER_CORE, (
+    measured = math.ceil(fc1.max_rows // TILE / P100_CORE_ROWS)
+    assert tile_rows <= measured, (
         f"fc1 passes of {fc1.max_rows} rows hold {tile_rows} tile rows per core over "
-        f"{grid.y} core rows, more than the {PREFILL_FC1_TILE_ROWS_PER_CORE} measured to fit in L1"
+        f"{grid.y} core rows, more than the {measured} measured to fit in L1"
     )
 
 
