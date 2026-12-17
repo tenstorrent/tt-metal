@@ -818,6 +818,18 @@ bool owl1_enabled() {
     }
     return on;
 }
+// R2D (DESIGN §2.49): debug hook 2D_RXLAW ("1": MC_RX_S / MC_COL_RX replaced by FIT2's receiver-port law, a
+// multicast whose receivers also take another flow's packets lands at 1 + 0.5 f of its data time; default off until
+// its pick moves are measured). Read once per debug::set generation, per thread.
+bool rxlaw_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_RXLAW", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 // PRV-3 (DESIGN §2.45): Q_RD per request path. Debug hook 2D_QPATH (_debug.py): "1" derives Q per request path instead
 // of the lumped Q_RD 48; default off until its pick moves are measured (§2.45). Read once per debug::set generation,
 // per thread.
@@ -1395,13 +1407,28 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     }
     p.npk1 = B1 / 16384;
     p.mccol1 = -1.0;
+    // R2D (DESIGN §2.49, 2D_RXLAW): FIT2's receiver-port law (DESIGN §2.48 FIT2 piece 2; class H, probes N6-N8 P5h /
+    // P5i): a multicast whose receivers also take another flow's packets lands at S = 1 + 0.5 f of its data time (B /
+    // 64 B per cycle), f the share of its time the other flow interleaves at the receiver NIU. The row multicast's f is
+    // the existing overlap min(1, the other window / the period) (rx_s0 / rx_s1 x mc, so rx_s = 0.5 x data / mc); the
+    // column multicast's f (MC_COL_X) is the row multicast's duty over the block, min(1, mc / tb). No fitted constant.
+    const bool rxlaw = rxlaw_enabled() && nby > 1 && nbx > 1;
+    if (rxlaw) {
+        if (!tr) {
+            b.rx_s0 = 0.5 * (p.B0 / C::LINK_B_CLK) / std::max(1.0, p.mc0c);
+        } else {
+            b.rx_s1 = 0.5 * (B1 / C::LINK_B_CLK) / std::max(1.0, p.mc1c);
+            p.mccol0 = 0.5 * (p.B0 / C::LINK_B_CLK) * std::min(1.0, p.mc1c / std::max(1.0, p.tb_c));
+        }
+    }
     // MC_COL_X: the column multicast's extra while in0 lands in the same receivers (MC_COL_RX per 16 KB); PF4 (DESIGN
     // §2.4 PF4, N16-1): with read-ahead the worst column's next-block responses that turn into its column at bank
     // endpoint rows 1 .. nby - 2 cross the multicast's links (resp_overlap: their bytes, and one response packet per
     // entering router per 16 KB multicast packet). No new constant.
     if (nby > 1 && !tr) {  // MC_COL_X
         if (nbx > 1) {
-            p.mccol1 = p.npk1 * C::MC_COL_RX;
+            p.mccol1 = rxlaw ? 0.5 * (B1 / C::LINK_B_CLK) * std::min(1.0, p.mc0c / std::max(1.0, p.tb_c))
+                             : p.npk1 * C::MC_COL_RX;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
             const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.out_perm);
