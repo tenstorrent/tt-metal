@@ -357,6 +357,7 @@ ProgramDescriptor build_ring_program_descriptor(
     tt::tt_metal::TensorAccessorArgs(has_valid_end ? tensors.valid_end_tensor->mesh_tensor() : q.mesh_tensor())
         .append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);  // page table: classic factory only
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);  // valid length: classic factory only
     std::vector<uint32_t> writer_ct = common_ct;
     tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);
     // The block maxima tensor's accessor (the output's when absent, keeping the layout fixed).
@@ -527,6 +528,7 @@ ProgramDescriptor build_ring_program_descriptor(
         reader_common.push_back(0u);
     }
     reader_common.push_back(0u);  // PageTable: classic factory only, held at 0 here to keep the enum layout
+    reader_common.push_back(0u);  // ValidLength: classic factory only, held at 0 here to keep the enum layout
     reader_common.append(shard_order);
     reader_common.append(fused_rt);
     append_multicast_axes(reader_common, phys);
