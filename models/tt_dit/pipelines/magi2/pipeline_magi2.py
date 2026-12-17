@@ -245,15 +245,17 @@ class Magi2Pipeline:
         self.timings: dict[str, float] = {}
         self.run_info: dict = {}  # the last call's token counts
 
-    def load(self, *, refine: bool = True) -> None:
-        """Every model not loaded yet (the refiner only with `refine`), before any runs, in the order their transient
-        load peaks need: the audio decoder (its conv weights are prepared on device, up to 3 GiB at a time; loaded
-        even for calls without audio, so a later one cannot need that peak with the DiTs resident) and the VAE while
-        most of DRAM is free, then the DiTs."""
+    def load(self, *, refine: bool = True, images: bool = False) -> None:
+        """Every model not loaded yet (the refiner only with `refine`, the host image encoder only with `images`),
+        before any runs, in the order their transient load peaks need: the audio decoder (its conv weights are prepared
+        on device, up to 3 GiB at a time; loaded even for calls without audio, so a later one cannot need that peak
+        with the DiTs resident) and the VAE while most of DRAM is free, then the DiTs."""
         loads = [(self.text_encoder, self.load_text_encoder), (self.audio_decoder, self.load_audio_decoder),
                  (self.vae, self.load_vae), (self.transformer, self.load_transformer)]  # fmt: skip
         if refine:
             loads.append((self.refiner, self.load_refiner))
+        if images:
+            loads.append((self.image_encoder, self.load_image_encoder))
         for model, load in loads:
             if model is None:
                 load()
@@ -344,6 +346,17 @@ class Magi2Pipeline:
         self.image_encoder = Wan22ImageEncoder.from_checkpoint_dir(self.checkpoint_dir, LATENT_MEAN, LATENT_STD)
         self.timings["image_encoder_load_s"] = time.time() - t0
 
+    def check_request(self, prompt: str, images) -> None:
+        """Before any model runs: more reference images than the last bucket is an error; a prompt past
+        text_max_length tokens is truncated, as the reference encoder does (logged)."""
+        n_images = len(parse_images(images))
+        if n_images:
+            self.ref_rows(n_images)  # raises past the last bucket
+            prompt = ensure_figure_tokens(prompt)
+        n = self._tokenizer()([normalize_prompt(prompt)], return_tensors="pt")["input_ids"].shape[1]
+        if n > self.config.text_max_length:
+            logger.warning(f"prompt of {n} tokens: truncated to {self.config.text_max_length} (as the reference)")
+
     def encode_images(self, images) -> ReferenceImages | None:
         """`_encode_images`: the images argument (a path or image = <Figure 1>, or {"<Figure N>": path} / its JSON) ->
         their latents at the config's `ref_image_type`, in sorted key order (None without images). All images must
@@ -356,7 +369,7 @@ class Magi2Pipeline:
         t0 = time.time()
         pixels = [preprocess_image(image_dict[k], c.ref_image_type, c.height, c.width) for k in keys]
         self.timings["image_preprocess_s"] = time.time() - t0
-        if self.image_encoder is None:
+        if self.image_encoder is None:  # load() loads it with the other models for a call with images
             self.load_image_encoder()
         t0 = time.time()
         latents = [self.image_encoder(p) for p in pixels]
@@ -632,7 +645,8 @@ class Magi2Pipeline:
         (loads included)."""
         t_call = time.time()
         self.run_info = {}
-        self.load(refine=refine)
+        self.check_request(prompt, images)
+        self.load(refine=refine, images=bool(parse_images(images)))
         refs = self.encode_images(images)
         if refs is not None:
             prompt = ensure_figure_tokens(prompt)

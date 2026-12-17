@@ -40,6 +40,7 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     ref2vid_inputs,
     write_video,
 )
+from models.tt_dit.utils import tensor
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 pytestmark = FULL_SIZE
@@ -373,32 +374,55 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     assert not loads, f"the second clip loaded {loads}"
 
 
-# (name, cond text tokens, cond text rows, reference images' latent (h, w), reference rows): the step cost by layout.
+# (name, cond text tokens, cond text rows, reference images' latent (h, w), reference rows, padding rows to no expert):
+# the step cost by layout.
 STEP_LAYOUTS = [
-    ("t2v-768", 766, None, [], None),
-    ("t2v-2048", 2029, None, [], None),
-    ("i2v-original-2048", 2029, None, [(30, 56)], None),
-    ("i2v-square-2048", 2029, None, [(20, 20)], None),
-    ("t2v-4096", 2029, 4096, [], None),
-    ("i2v-original-fixed", 2029, 4096, [(30, 56)], 3137),
-    ("ref2vid-square-fixed", 2029, 4096, [(20, 20)] * 2, 802),
+    ("t2v-768", 766, None, [], None, True),
+    ("t2v-768-pad-routed", 766, None, [], None, False),
+    ("t2v-2048", 2029, None, [], None, True),
+    ("t2v-4096", 2029, 4096, [], None, True),
+    ("i2v-original-2048", 2029, None, [(30, 56)], None, True),
+    ("i2v-square-2048", 2029, None, [(20, 20)], None, True),
+    ("i2v-original-fixed", 2029, 4096, [(30, 56)], 3137, True),
+    ("i2v-original-fixed-pad-routed", 2029, 4096, [(30, 56)], 3137, False),
+    ("ref2vid-square-fixed", 2029, 4096, [(20, 20)] * 2, 802, True),
 ]
+
+
+def _expert_load(model) -> dict:
+    """The routed rows per expert of the first MoE layer's last call, over the mesh: max, mean over the used experts,
+    and the rows sent to no expert."""
+    from models.tt_dit.models.transformers.magi2.moe_magi2 import CoreMultiHeadMoE
+
+    moe = next(m for m in model._all_modules() if isinstance(m, CoreMultiHeadMoE))
+    lay = moe.layout
+    r = tensor.to_torch(moe.last_routing, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0, :, :, : moe.top_k]
+    ids = r.to(torch.int64).flatten()
+    routed = ids[ids != 0xFFFF]
+    counts = torch.bincount(routed, minlength=moe.num_heads * moe.num_experts).float()
+    return {"max_rows_per_expert": int(counts.max()), "mean_rows_per_used_expert": round(float(counts[counts > 0].mean()), 1),
+            "unrouted_choices": int((ids == 0xFFFF).sum())}  # fmt: skip
 
 
 @MESH_PRODUCTION
 @pytest.mark.timeout(3600)
 def test_preview_step_layouts(mesh_device):
     """The steady preview CFG step (untraced, lossless, real weights) per sequence layout: where the reference images'
-    extra time goes (their tokens, the longer prompt, the reserved rows)."""
+    extra time goes (their tokens, the longer prompt, the reserved rows, the padding rows' expert routing)."""
+    from models.tt_dit.models.transformers.magi2.moe_magi2 import CoreMultiHeadMoE
+
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
+    moes = [m for m in model._all_modules() if isinstance(m, CoreMultiHeadMoE)]
     (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
     gen = torch.Generator().manual_seed(SEED)
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
     results = {}
-    for name, n_text, text_rows, ref_hw, ref_rows in STEP_LAYOUTS:
+    for name, n_text, text_rows, ref_hw, ref_rows, skip_padding in STEP_LAYOUTS:
+        for m in moes:
+            m.skip_padding = skip_padding
         texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
         refs = [torch.randn(a * b, cfg.z_dim, generator=gen) for a, b in ref_hw]
         special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
@@ -413,14 +437,17 @@ def test_preview_step_layouts(mesh_device):
                 model.forward_cfg(pair, rows, tv, ta, 500.0, refs)
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t0)
-            padded = [s.padded for s in seqs]
+            padded, tokens = [s.padded for s in seqs], [s.n for s in seqs]
+            load = _expert_load(model)
             del pair, rows, seqs
             ttnn.synchronize_device(mesh_device)
         model.release_run_buffers()
         release_pool(pipe.layout.ccl_manager)
-        results[name] = {"tokens": [n_text + sum(1 + a * b for a, b in ref_hw), 429 + sum(1 + a * b for a, b in ref_hw)],
-                         "padded": padded, "first_s": round(times[0], 2), "steady_s": round(min(times[1:]), 4)}  # fmt: skip
+        results[name] = {"tokens": tokens, "padded": padded, "first_s": round(times[0], 2),
+                         "steady_s": round(min(times[1:]), 4), **load}  # fmt: skip
         logger.info(f"STEP LAYOUT {name} {json.dumps(results[name])}")
+    for m in moes:
+        m.skip_padding = True
     logger.info(f"STEP LAYOUTS {json.dumps(results)}")
 
 

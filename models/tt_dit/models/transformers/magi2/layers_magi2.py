@@ -399,6 +399,7 @@ class ModalityMasks(list):
     onehot: ttnn.Tensor | None = None
     bf16: list[ttnn.Tensor] | None = None
     tail: list[tuple[int, int]] | None = None
+    pad_rows: torch.Tensor | None = None  # host bool per row, SP device order: rows past the sequence (MoE)
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, extras: bool = True) -> ModalityMasks:

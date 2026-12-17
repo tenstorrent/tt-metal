@@ -86,6 +86,8 @@ class CoreMultiHeadMoE(Module):
         self._expert_table: ttnn.Tensor | None = None
         self._fused_sems: tuple | None = None
         self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 3k] uint16 (tests)
+        self._pad_ids: tuple | None = None  # (pad_rows, its routing-id mask): see forward
+        self.skip_padding = True  # padding rows to no expert (False: routed like any row; for comparisons)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -189,9 +191,25 @@ class CoreMultiHeadMoE(Module):
         self._fused_sems = None
         super().deallocate_weights()
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def _pad_id_mask(self, pad_rows: torch.Tensor | None) -> ttnn.Tensor | None:
+        """uint16 [1, hl, R, 3k] (this SP device's rows): 0xFFFF in the expert ids of the padding rows, 0 elsewhere;
+        OR-ed into the routing so padding rows go to no expert ("no row"). Without it they are identical rows that
+        all pick the same experts and load those experts' cores. Made once per pad_rows (a sequence's)."""
+        if pad_rows is None or not bool(pad_rows.any()):
+            return None
+        if self._pad_ids is None or self._pad_ids[0] is not pad_rows:
+            if self._pad_ids is not None:
+                ttnn.deallocate(self._pad_ids[1])
+            k = self.top_k
+            m = torch.zeros(1, self.local_heads, pad_rows.numel(), 3 * k, dtype=torch.int32)
+            m[0, :, pad_rows, :k] = 0xFFFF
+            self._pad_ids = (pad_rows, self.layout.rows(m, dtype=ttnn.uint16))
+        return self._pad_ids[1]
+
+    def forward(self, x: ttnn.Tensor, pad_rows: torch.Tensor | None = None) -> ttnn.Tensor:
         """x [1, 1, R, hl * d] bf16 (this device's head group of the split linear's output) -> [1, hl, R, d] bf16: per
-        (head, row) the routed experts' outputs summed with their routing weights."""
+        (head, row) the routed experts' outputs summed with their routing weights. `pad_rows` (host bool, every SP
+        device's R rows in device order): the padding rows, routed to no expert (their output rows are not used)."""
         lay, hl, d, k = self.layout, self.local_heads, self.d, self.top_k
         ccl, sa = lay.ccl_manager, lay.sp_axis
         self.prepare()
@@ -207,10 +225,15 @@ class CoreMultiHeadMoE(Module):
             route_scale=self.route_scale, **hyper,
         )  # fmt: skip
         ttnn.deallocate(x_a)
+        routing = ttnn.reshape(routing, [1, hl, r, routing.shape[-1]])
+        pad_ids = self._pad_id_mask(pad_rows) if self.skip_padding else None
+        if pad_ids is not None:
+            unpadded = routing
+            routing = ttnn.bitwise_or(unpadded, pad_ids)
+            ttnn.deallocate(unpadded)
         self.last_routing = routing
         ttnn.deallocate(x_heads)
-        routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
-                                 use_hyperparams=True)  # fmt: skip
+        routing_all = all_gather(ccl, routing, dim=2, mesh_axis=sa, use_hyperparams=True)
         counts, offsets, x_row_index, combine_row_index, x_b_all = moe_ops.moe_routing_index_all_gather(
             routing_all, self._expert_table, hl * self.num_experts, x_b, 2, sa,
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
@@ -303,7 +326,7 @@ class MultiHeadMoELayer(Module):
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         """x [1, 1, R, 3072] bf16 (pre_norm's output, applied by PreviewLayer) -> [1, 1, R, 3072] bf16; `masks` with
         their bf16 copies (layers_magi2.modality_masks)."""
-        heads = self.moe_mlp(self.split_linear(x))  # [1, hl, R, 256]
+        heads = self.moe_mlp(self.split_linear(x), getattr(masks, "pad_rows", None))  # [1, hl, R, 256]
         x1 = swiglu7(self.shared_expert_fc1(x))
         x2 = swiglu7(self.modality_specific_shared_expert_fc1(x, masks))
         xc = moe_kcat(heads, x1, x2, list(masks)[:3])

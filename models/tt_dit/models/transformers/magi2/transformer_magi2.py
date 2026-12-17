@@ -549,6 +549,7 @@ class PreviewSequence:
         self.coords = coords
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         self.masks = modality_masks(torch.cat([modality, torch.full((self.padded - self.n,), -1)]), layout)
+        self.masks.pad_rows = torch.arange(self.padded) >= self.n  # the MoE routes these to no expert
         # the row-tiles past the video on some device, to the end of the rows (the text bucket's, not the prompt's)
         local = self.padded // layout.sp
         self.masks.tail = [(max(0, self.n_video - (layout.sp - 1) * local) // TILE, local // TILE)]
@@ -592,6 +593,7 @@ class PreviewSequencePair:
         if fm.tail and sm.tail:  # each sequence's audio / text row-tiles, the second's after the first's rows
             self.masks.tail = [fm.tail[0], (r0 // TILE + sm.tail[0][0], r0 // TILE + sm.tail[0][1])]
         self.masks.onehot = cat(fm.onehot, sm.onehot)
+        self.masks.pad_rows = torch.cat([fm.pad_rows.view(sp, r0), sm.pad_rows.view(sp, r1)], dim=1).reshape(-1)
         self.masks.bf16 = [cat(a, b) for a, b in zip(fm.bf16, sm.bf16)]
         self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
         self.clean_mask = cat(first.clean_mask, second.clean_mask) if first.ref_hw or second.ref_hw else self.masks[2]
@@ -866,12 +868,15 @@ class Magi2PreviewTransformer(Module):
         return self._tracer(h, tracer_blocking_execution=False)
 
     def release_run_buffers(self) -> None:
-        """Frees what a forward leaves for the next one that is not a weight: the MoE layers' last routing and the
-        row-split masks of the last sequence."""
+        """Frees what a forward leaves for the next one that is not a weight: the MoE layers' last routing and padding
+        id masks, and the row-split masks of the last sequence."""
         for m in self._all_modules():
             if getattr(m, "last_routing", None) is not None:
                 ttnn.deallocate(m.last_routing)
                 m.last_routing = None
+            if getattr(m, "_pad_ids", None) is not None:
+                ttnn.deallocate(m._pad_ids[1])
+                m._pad_ids = None
         if self.block._lmasks is not None:
             for t in self.block._lmasks[1]:
                 ttnn.deallocate(t)

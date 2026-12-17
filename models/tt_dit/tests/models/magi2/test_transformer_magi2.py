@@ -299,7 +299,7 @@ def test_preview_mlp(mesh_device):
 def device_topk(moe, n: int) -> torch.Tensor:
     """The routed experts' (CoreMultiHeadMoE) last top-k choice as [heads, n, k], expert ids within each head."""
     lay = moe.layout
-    routing = tensor.to_torch(moe.last_routing, mesh_axes=[lay.tp_axis, lay.sp_axis, None])
+    routing = tensor.to_torch(moe.last_routing, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]
     return routing[:, :n, : moe.top_k].to(torch.int64) % moe.num_experts
 
 
