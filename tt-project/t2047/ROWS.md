@@ -1,6 +1,6 @@
 # Task 2047: the Flash sound rows of task 2003 and task 2037 with two more reader columns
 
-This head was written at 20:24 PST 12-16, before the reader ran over any clip (the commit that adds this file holds
+This head was written at 20:22 PST 12-16, before the reader ran over any clip (the commit that adds this file holds
 only the head, the reader read2047.py and its run script). It is not changed after; rows and reading come below it.
 
 ## Rule (from the spec, word for word)
