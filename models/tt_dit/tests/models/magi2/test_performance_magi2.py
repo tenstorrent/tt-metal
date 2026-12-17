@@ -601,14 +601,17 @@ def _live_device_tensors() -> dict[int, tuple]:
             errors.add(type(e).__name__ + ": " + str(e).splitlines()[0][:120])
 
     for o in gc.get_objects():
-        if isinstance(o, dict):
-            for k, v in o.items():
-                if isinstance(v, ttnn.Tensor):
-                    add(v, f"dict[{str(k)[:40]}]")
-        elif isinstance(o, (list, tuple)):
-            for v in o:
-                if isinstance(v, ttnn.Tensor):
-                    add(v, type(o).__name__)
+        try:  # lazy modules' dicts and the like can raise on access
+            if type(o) is dict:
+                for k, v in list(o.items()):
+                    if type(v) is ttnn.Tensor:
+                        add(v, f"dict[{str(k)[:40]}]")
+            elif type(o) in (list, tuple):
+                for v in o:
+                    if type(v) is ttnn.Tensor:
+                        add(v, type(o).__name__)
+        except Exception:  # noqa: BLE001
+            continue
     if errors:
         logger.info(f"REFINER MEMORY tensor scan errors: {sorted(errors)[:5]}")
     return out
