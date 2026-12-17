@@ -70,6 +70,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_ROW_MOP,
+    MATMUL_TINY_ROWS,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -620,11 +621,66 @@ def test_math_matmul_tiny_tile_high_throttle(
     run_math_matmul(math_fidelity, matmul_config, throttle, False)
 
 
+# Tiny in0 blocks with rt_dim > ct_dim on the default row form with the row end fold: matmul_configure_mop_rows_tiny must end a reuse_b row on a MVMUL that
+# frees the held source when row_end_fold is set; without it the call hangs. The full 32x32 pair runs the same blocks on matmul_configure_mop_rows.
+# Each cell is compared bit for bit with the per-tile MOP. Same smoke/nightly marker as the neighbouring tiny cells.
+TINY_ROWS_COMBINATIONS = sweep_matmul_tile_shape_pairs(
+    MATMUL_FORMATS,
+    DEST_ACC_MODES,
+    MATMUL_TINY_IN0_PAIRS + [((32, 32), (32, 32))],
+    ct_dims=(1,),
+    kt_dims=(1,),
+    rt_dims=(2,),
+)
+
+
+@pytest.mark.nightly
+@parametrize(
+    **flat_axes(
+        ("math_fidelity", *MATMUL_CONFIG_AXES),
+        [
+            (fidelity, *matmul_config_columns(config))
+            for config in TINY_ROWS_COMBINATIONS
+            for fidelity in ALL_MATH_FIDELITIES
+        ],
+    )
+)
+def test_math_matmul_tiny_rows(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    stochastic_rnd,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
+):
+    if get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row form is Blackhole only")
+    matmul_config = matmul_config_from_axes(
+        formats,
+        dest_acc,
+        dest_sync,
+        stochastic_rnd,
+        dst_index,
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_transpose_faces,
+    )
+    run_math_matmul(math_fidelity, matmul_config, 0, False, tiny_rows=True)
+
+
 def run_math_matmul(
     math_fidelity,
     matmul_config,
     throttle,
     row_mop,
+    tiny_rows=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -733,7 +789,7 @@ def run_math_matmul(
         )
     num_blocks = 1 if dest_straddles_half else 4
 
-    def make_config(mop_per_row):
+    def make_config(mop_per_row, tiny=False):
         return TestConfig(
             "sources/matmul_test.cpp",
             formats,
@@ -742,6 +798,16 @@ def run_math_matmul(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
+                *(
+                    [
+                        MATMUL_TINY_ROWS(
+                            matmul_config.tile_dimensions.ct_dim,
+                            matmul_config.tile_dimensions.rt_dim,
+                        )
+                    ]
+                    if tiny
+                    else []
+                ),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
                 LOOP_FACTOR(1),
@@ -794,9 +860,9 @@ def run_math_matmul(
             uses_pack_api_shim=True,
         )
 
-    configuration = make_config(row_mop)
-    if row_mop:
-        # The row MOP must match the per-tile MOP bit for bit; the golden tolerance alone would
+    configuration = make_config(row_mop, tiny_rows)
+    if row_mop or tiny_rows:
+        # The row MOP and the tiny rows must match the per-tile MOP bit for bit; the golden tolerance alone would
         # pass a result missing fidelity phases. Build both first: compile-producer skips at run().
         per_tile = make_config(False)
         configuration.prepare()
@@ -804,7 +870,7 @@ def run_math_matmul(
     res_from_L1 = configuration.run().result
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-    if row_mop:
+    if row_mop or tiny_rows:
         per_tile_tensor = torch.tensor(per_tile.run().result, dtype=torch_format)
         bits = torch.int32 if torch_format == torch.float32 else torch.int16
         n_diff = int((res_tensor.view(bits) != per_tile_tensor.view(bits)).sum())
