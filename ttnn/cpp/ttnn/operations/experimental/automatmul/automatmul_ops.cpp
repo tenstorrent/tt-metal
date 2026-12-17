@@ -127,16 +127,56 @@ AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     return amm::prepare_rs_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), cluster_axis);
 }
 
+AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
+    const Tensor& w, const std::string& fidelity, uint32_t kbw, std::optional<uint32_t> cluster_axis, bool swiglu) {
+    return amm::wrap_ag_weight(w, fid_of(fidelity), kbw, cluster_axis, swiglu);
+}
+
+AutomatmulCollectiveWeight automatmul_wrap_rs_weight(
+    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis) {
+    return amm::wrap_rs_weight(w, fid_of(fidelity), cluster_axis);
+}
+
+namespace {
+amm::CclOpts ccl_opts(
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    amm::CclOpts o;
+    o.dtype = dtype;
+    o.memory_config = memory_config;
+    o.bias = bias;
+    o.output = output_tensor;
+    o.gather_buffer = gather_buffer;
+    o.w_tensor = w_tensor;
+    return o;
+}
+}  // namespace
+
 Tensor automatmul_all_gather_matmul(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
-    const std::optional<std::string>& path, const std::string& kernel_dir) {
-    return amm::all_gather_matmul(x, *w, activation, path, kernel_dir);
+    const std::optional<std::string>& path, const std::string& kernel_dir,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    return amm::all_gather_matmul(
+        x, *w, activation, path, kernel_dir,
+        ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
 }
 
 Tensor automatmul_matmul_reduce_scatter(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
-    const std::string& kernel_dir) {
-    return amm::matmul_reduce_scatter(x, *w, path, kernel_dir);
+    const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    if (gather_buffer) {
+        throw std::invalid_argument("automatmul: matmul_reduce_scatter takes no gather buffer");
+    }
+    return amm::matmul_reduce_scatter(
+        x, *w, path, kernel_dir, ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
 }
 
 }  // namespace ttnn::operations::experimental

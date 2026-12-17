@@ -101,8 +101,8 @@ place; not a strip weight from torch). It never catches the trace-capture refusa
 not tt-metal's interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each
 stored as one contiguous K-major byte range (`HEIGHT_SHARDED` `[8 * T * 32, 32]` tensor). Columns are dealt to the
 strips channel-interleaved (strip 0 of every channel, then strip 1, ...), so adjacent columns come from different
-channels. Convert from torch through `prepare_weight` only. `mlp()` and the fused collectives keep their own narrower
-checks ("Fused collectives" below; SUPPORT_MATRIX.md).
+channels. Convert from torch through `prepare_weight` only. `mlp()` keeps its own narrower checks (SUPPORT_MATRIX.md); the
+fused collectives take what tt-metal's fused ops take ("Fused collectives").
 
 ## Using it in a ttnn model
 
@@ -431,21 +431,47 @@ for w, Ms, kw in model_calls:                 # still warm up before a trace cap
   tiles); a ttnn weight read in place costs nothing. A conversion route allocates its one converted copy for the
   call's duration. The fused collectives keep persistent gather / scatter buffers per mesh and shape.
 
-## Fused collectives
+## Fused collectives (all-gather + matmul, matmul + reduce-scatter)
 
-`amm.all_gather_matmul(x, w, activation=None, path=None)` and `amm.matmul_reduce_scatter(x, w, path=None)` fuse the
-tensor-parallel collective into the matmul (DESIGN.md §2.23). Limits:
+Two collectives with the matmul fused in, on one axis of a mesh (QB2's (1, 4) ring; a Galaxy's 8 x 4 mesh on either
+axis, ring or line as the fabric connects each group). GCL2 (2026-12-17, DESIGN.md §2.52): they take what tt-metal's
+fused ops take, under tt-metal's own signatures, so a model swaps the call:
 
-* x must be bf16 in TILE layout with 32x32 tiles (ValueError otherwise), shaped `[1, 1, S, K']` per die with S a
-  multiple of 32 (RuntimeError otherwise). An x not in DRAM interleaved is copied to DRAM first. The output is DRAM
-  interleaved bf16; there are no memory_config, dtype or bias arguments and no persistent output.
-* Weights are prepared from torch only: `prepare_ag_weight(mesh, ...)` / `prepare_rs_weight(mesh, ...)`.
-* The signatures differ from tt-metal's `all_gather_minimal_matmul_async` / `matmul_reduce_scatter_async`, so these
-  are not drop-ins for those calls.
-* Any group of either axis of a 2D mesh: QB2's (1, 4), and a Galaxy 8 x 4 on axis 0 (the 8-die columns) or axis 1
-  (the 4-die rows). Pass `cluster_axis` to the prepare call. Each group runs as a ring where the fabric closes it
-  (FABRIC_1D_RING) or as a line (FABRIC_1D); `_ccl.topology(mesh, axis)` says which. The kernels use the 1D fabric only
-  (no 2D fabric configs), and on a line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter).
+```python
+amm = ttnn.experimental.automatmul   # (ttnn._experimental.automatmul)
+# was: ttnn.experimental.all_gather_minimal_matmul_async(x, w, ...)[0]
+y = amm.all_gather_minimal_matmul_async(x, w, multi_device_global_semaphore=sems, num_links=2, cluster_axis=0,
+                                        memory_config=mc, dtype=ttnn.bfloat16, compute_kernel_config=ckc,
+                                        persistent_output_buffer=gather_buf, fuse_swiglu=False, bias_tensor=b)[0]
+# was: ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(x, w, 3, sems, offset, ...)
+mm, rs = amm.minimal_matmul_strided_reduce_scatter_async(x, w, 3, sems, offset, cluster_axis=0, bias=b,
+                                                         compute_kernel_config=ckc, dtype=ttnn.bfloat16)
+# also amm.all_gather_matmul_async (-> [ag, mm]) and amm.matmul_reduce_scatter_async (-> [mm, rs])
+# automatmul's own calls (priced path choice, prepared weights too):
+y = amm.all_gather_matmul(x, w, cluster_axis=0, dtype=ttnn.bfloat16, memory_config=mc, bias=b)
+z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
+```
+
+* **Weights** are the same ttnn tensors tt-metal's ops read, read in place: per die [K, N'] for the all-gather (K the
+  gathered width; tt-metal's fuse_swiglu tile-pair layout with `fuse_swiglu=True` / `swiglu=True`), [K_r, N] for the
+  reduce-scatter; bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or DRAM width-sharded. No torch-side preparation. The
+  torch-prepared weights (`prepare_ag_weight` / `prepare_rs_weight`) still work with `all_gather_matmul` /
+  `matmul_reduce_scatter`.
+* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b (gathered as they
+  are: a bf8 x halves the gathered bytes) or fp32 (gathered by ttnn.all_gather); any placement (DRAM interleaved is
+  read in place, others are copied there first).
+* **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
+  `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
+  persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,
+  `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
+* **Ignored** (automatmul places its own workers on the fabric the mesh has): semaphores, links, workers, buffers per
+  channel, core offsets, configs, topology, force_transpose. **Refused** (ValueError): FSDP weight gathers,
+  transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input.
+* **Paths**: the all-gather prices its fused program against the split (its own gather, then automatmul on the full
+  grid) per call shape. The reduce-scatter's fused programs serve bf16 x and output, DRAM interleaved, a prepared
+  weight, no bias; any other call runs automatmul's matmul then tt-metal's reduce_scatter_minimal_async (the tt-metal
+  signatures always do: they return the matmul's output too). Open the mesh with FABRIC_1D or FABRIC_1D_RING; under a
+  2D fabric config both collectives run tt-metal's collectives around automatmul's matmul.
 * After a fused collective ran on a device, `amm.release(device)` is refused.
 
 ## Environment switches
@@ -1060,7 +1086,8 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x
   per die [1, 1, S, K / n] (gather) or [1, 1, S, K_r] (reduce-scatter). Every group of the axis runs at once, as a ring
   where the fabric connects its ends (FABRIC_1D_RING on a torus-cabled Galaxy) or as a line (FABRIC_1D); the kernels
-  use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING. `_ccl.topology(mesh, axis)` says which. On a
-  line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23.
+  use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING (under a 2D config: tt-metal's collectives
+  around automatmul's matmul). `_ccl.topology(mesh, axis)` says which. On a line the reduce-scatter runs the split
+  path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23, §2.52 ("Fused collectives" above).
 * **Versus tt-metal main** (the strongest tt config per point, same chip, DESIGN.md §0.1; 35 shape-precisions x 10 M,
   exabox 75 W chips: geomean automatmul / tt 0.857 over 643 pairs, 13 tt wins with their mechanisms): see DESIGN.md §2.21.

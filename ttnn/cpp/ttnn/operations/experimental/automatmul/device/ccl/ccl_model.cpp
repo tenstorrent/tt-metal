@@ -16,6 +16,7 @@
 
 #include "../amm_hw.hpp"
 #include "../amm_debug.hpp"
+#include "../amm_lock_scheme.hpp"  // FabricScope
 #include "../model/plan_bands.hpp"  // py_round
 #include "../model/clock.hpp"
 
@@ -317,10 +318,26 @@ Placement choose_workers(
 }
 
 // ------------------------------------------------------------------------------------------------ plans
-cost::CostEpi ccl_epi(const std::optional<std::string>& act) {
+namespace {
+thread_local std::optional<uint32_t> t_room;
+}
+CclRoomScope::CclRoomScope(std::optional<uint32_t> room) : old(t_room) { t_room = room; }
+CclRoomScope::~CclRoomScope() { t_room = old; }
+uint32_t ccl_cb_budget() {
+    if (!t_room) {
+        return L1_CB_BUDGET_2D;
+    }
+    const uint32_t fence = 128;  // FENCE_CB (ccl_program.cpp program_2d)
+    return std::min<uint32_t>(L1_CB_BUDGET_2D, *t_room > fence ? *t_room - fence : 0);
+}
+
+cost::CostEpi ccl_epi(const std::optional<std::string>& act, Dt idt, Dt odt, bool bias, Dt bdt) {
     cost::CostEpi e;
-    e.act = hw::act_variant(hw::act_key(act), Dt::BF16);
-    e.odt = Dt::BF16;
+    e.act = hw::act_variant(hw::act_key(act), odt);
+    e.odt = odt;
+    e.idt = idt;    // GCL2: the activation's (and the gathered pages') dtype
+    e.bias = bias;  // GCL2: a fused bias (2D epilogue)
+    e.bdt = bdt;
     e.half32 = false;
     return e;
 }
@@ -339,8 +356,28 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     }
     kw.rem = a.rem;
     kw.amm_only = true;
+    // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
+    // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
+    kw.atb = hw::dt_tile_bytes(epi.idt, 32);
+    kw.bias = epi.bias && !hw::is_pair(epi.act);
+    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
+    kw.dst16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());
+    kw.il = w.il;
+    kw.trb = w.trb;
+    kw.mmb = w.ttr && w.tr_tiles();
+    kw.l1b = w.l1_banks;
+    if (w.l1_banks) {
+        kw.phys_x = &w.phys_x;
+        kw.gx = w.gx;
+        kw.l1shr = w.l1_shr;
+        kw.l1shc = w.l1_shc;
+    }
     std::optional<Plan2D> best;
     const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
+    // GCL2 (FAB's open item, DESIGN.md 2.52): a collective always runs with fabric enabled, and its 2D programs' NoC1
+    // in0 reads are split to <= 1 KiB (xfu_in0_sender's amm_dram_read; program_2d's AMM_RD1 on mm2d_in0_sender): price
+    // them under the fabric bit, as cost2d prices the split reads of any program built under it
+    const FabricScope fab_scope(true);
     for (uint32_t ibw : a.ibws) {
         if (w.Kt / ibw < a.min_blocks) {
             continue;
@@ -348,7 +385,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
         kw.ibw_only = ibw;
         std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
         try {
-            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, true, 0, 0, 0, false}, a.grid, L1_CB_BUDGET_2D, w.tb,
+            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false}, a.grid, ccl_cb_budget(), w.tb,
                              std::nullopt, hw::act_cycles(epi.act, 0), a.m_mult, kw);
         } catch (const std::exception&) {
             r.reset();
@@ -533,7 +570,10 @@ double tt_rs_us(uint32_t S) {
 
 double split_us(double t_amm, uint32_t S) { return t_amm + tt_rs_us(S); }
 
-double dram_bw() { return 8 * 54.5 * 1e3; }  // 8 x _cost2d CH_PG_GBPS, bytes per us
+// GCL2 (FIT2, 2026-12-17): the 8 channels at the GDDR channel's rate for the collectives' 2 KiB pages (bf16 tiles:
+// the partials, the received blocks, the outputs), noc::CH_GBPS x req_eff(2048) = 63.3 x 0.99 = 62.7 GB/s each,
+// bytes per us; it replaces the fitted CH_PG_GBPS 54.5 (cost2d)
+double dram_bw() { return 8 * noc::CH_GBPS * req_eff(2048.0) * 1e3; }
 
 std::pair<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> rs_phase_rw(
     const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads) {
@@ -555,7 +595,7 @@ bool stash_fits(const cost2d::Chunk& c, const WeightLayout& w) {
     const int64_t pcm = c.cfg.pcm, pcn = c.cfg.pcn, ibw = c.cfg.ibw;
     const int64_t stash = cdiv(nb, c.cfg.grid_x) * pcm * ibw * 2048;
     const int64_t cbs = 3 * pcm * ibw * 2048 + 3 * pcn * ibw * int64_t(w.tb) + pcm * pcn * (4096 + 2048);
-    return cbs + stash <= int64_t(L1_CB_BUDGET_2D);
+    return cbs + stash <= int64_t(ccl_cb_budget());
 }
 
 double dram_us(double rd, double wr, double f) {
@@ -597,7 +637,7 @@ clk::SolveResult<CallSt<D>> call_clock(const WeightLayout& w, Call call) {
 
 AgPrice price_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
-    const AmmPlan& amm, const RingGeo* ring, const cost::Geometry* geo) {
+    const AmmPlan& amm, const RingGeo* ring, const cost::Geometry* geo, bool out_l1) {
     const uint32_t Mt = S / 32;
     std::vector<uint32_t> ibws;
     for (uint32_t d : divisors(kbw)) {
@@ -608,6 +648,7 @@ AgPrice price_ag(
     Plan2DArgs a;
     a.ibws = ibws;
     a.grid = mm_grid(ring);
+    a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
     const auto p_red = plan_2d(w, epi, S, a);
     const bool gn = ring != nullptr && gen(*ring);  // GCL: any group but the 4-die ring
     double t_full = INF;

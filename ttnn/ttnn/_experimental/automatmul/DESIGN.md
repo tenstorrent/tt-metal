@@ -10065,6 +10065,211 @@ Planning (one thread, cold) max 85.5 ms (glx q27_qkvg_p128 prep; 435b97704d4 102
 KRESP_PASSES removed; noc.cpp door_hol_frac(k) exact, portfair / portfair_finish removed; cost1d.cpp door_fluid;
 cost_bands_sim.cpp and cost2d.cpp the bias split; _debug.py hook KRESP removed. No kernel changed.
 
+### 2.52 The fused collectives take what tt-metal's fused ops take (GCL2, 2026-12-17)
+
+User decision (2026-12-17): the fused collectives must match tt-metal's support. Before: bf16 TILE x [1, 1, S, K'] only,
+torch-prepared weights only, automatmul's own signatures, no output dtype / memory_config / bias / persistent output.
+Branch `tcheda/automatmul-gcl2`. [D] = from source, [M] = measured.
+
+**tt-metal's fused collective-matmul ops (inventory, this tree) [D].**
+
+| op | x / weight / bias dtypes | layouts, memory | options | returns | BH model callers |
+|---|---|---|---|---|---|
+| all_gather_minimal_matmul_async (AGMM) | bf16 / bf8_b / bf4_b / fp32 each, any mix | TILE; any memory (TensorAccessor); x rank >= 2, leading dims fold into M, M % 32; weight [K, N] (leading 1), DRAM interleaved or width-sharded | bias [.., 1, N], fused_activation, fuse_swiglu (tile-pair [g, u] weight), addcmul ternary, dtype, memory_config, compute_kernel_config, persistent_output_buffer (the gathered x, x's dtype), chunks / chunk_sizes, cluster_axis, FSDP (persistent_weight_buffer), config, links / workers / buffers, force_transpose, use_mcast | [mm chunks] | qwen36 tp_common.py:663 / :713 (x bf16, or bf8 under QWEN36_AGMM_BF8; w bf8_b, MLP bf4_b SwiGLU; out DRAM or L1 (gdn out S <= 2048); ping-pong gather buffers) |
+| strided_all_gather_minimal_matmul_async | x's dtype (no validation of its own) | dim 3, batch 1 | bias, fused_activation, ternary, chunks, swiglu, read_local_slice | [ag, mm..] | tt_dit only |
+| all_gather_matmul_async | any float (generic matmul) | rank 4, dim 3 | bias, activation (str), dtype, memory_config_ag / _mm, 1D / 2D program config, persistent_output_buffer | [ag, mm] | QB2 demos (gemma4: fp32 x and output; muse_glimmer) |
+| llama_all_gather_matmul_async | TILE 32 x 32 | sharded ag memory (hard-coded aggregate) | 1D ring gather_in0 config, global_cb | mm | none (WH TG tests only) |
+| matmul_reduce_scatter_async | generic matmul | dim 3, whole mesh | bias, activation, dtype, both persistent buffers required | [mm, rs] | muse_glimmer (QB2); qwen36's call is unreachable |
+| matmul_reduce_scatter_prefill | x bf16 / bf8_b; w bf16 / bf8_b / bf4_b | interleaved only, W rank 2 | cluster_axis, scatter_dim -1 / -2, output_tensor; output bf16 always | rs | deepseek_v3_d_p (not BH Galaxy / QB2 here) |
+| minimal_matmul_strided_reduce_scatter_async (MMRS) | bf16 / bf8_b / bf4_b / fp32 | Ring only, dim 3 | bias (each die's, before the reduction), fused_activation, addcmul on the RS output, dtype, L1 handoff | [mm, rs] | gpt_oss, minimax_m3, tt_dit (mm deallocated or ignored) |
+| llama_rs_matmul | TILE 32 x 32, sharded | cluster_axis 1, 2 / 4 dies, 1D gather_in0 | second weight, global_cb | [mm, (mm2), rs] | llama70b_galaxy decode, not taken on BH |
+
+**Decisions.**
+- **Signatures**: `automatmul.all_gather_minimal_matmul_async`, `all_gather_matmul_async`,
+  `minimal_matmul_strided_reduce_scatter_async`, `matmul_reduce_scatter_async` take tt-metal's arguments by the same
+  names and return what tt-metal returns, so a model swaps `ttnn.experimental.X` for `automatmul.X`. Transport and
+  tuning arguments (semaphores, links, workers, buffers per channel, core offsets, configs, topology, force_transpose,
+  use_mcast) are accepted and ignored: automatmul places its own workers on the fabric the mesh has. Refused with
+  ValueError: FSDP (fsdp_cluster_axis, persistent_weight_buffer), transpose_a / b, sub-devices and core grids, a fused
+  activation before a reduction, a two-tensor (K-concatenated) RS input. Not wrapped: llama_all_gather_matmul_async and
+  llama_rs_matmul (Wormhole TG prefetcher ops: sharded ring configs and global CBs, no BH caller) and
+  matmul_reduce_scatter_prefill (an M-scatter, scatter_dim -2, deepseek only) and strided_all_gather (tt_dit only).
+- **Weights read in place.** A ttnn mesh tensor [K, N'] (AG) or [K_r, N] (RS) per die, as tt-metal's ops take it:
+  wrap_weight's layouts (bf16 / bf8_b / bf4_b / fp32; DRAM interleaved: strips with a row stride where N' / 32 % 8 == 0,
+  else tile by tile; DRAM width-sharded), the fuse_swiglu tile-pair weight as a paired layout. The weight object keeps
+  the layout, never the tensor (each call passes it, as `_RAW` for matmul). The prepared (torch) weights stay.
+  - **Natural G.** A prepared AG weight is K-permuted per die to the order the gather fills G (own slice, r - 1,
+    r + 1, ...: §2.23). A ttnn weight keeps its natural K order, so the gather writes G in natural K order instead
+    (`XAG_NAT`, xag_common.h): segment k of the forward worker carries slice rank - k, the backward worker's rank + k,
+    and its source page (this die's G) and destination page (the neighbour's G) are the same page `gn(slice)`; the
+    split's matmul then reads G with the natural weight as it stands. The fused program keeps the ring K order (the
+    pipelining over arrivals): the in0 sender maps ring-order block j to the natural columns (`XAG_ORD`,
+    xfu_in0_sender.cpp), and the in1 senders read the natural weight rows of each ring-order K block (`AMM_KMAP`,
+    mm2d_in1_sender_writer.cpp: the tile read's block start and the strips' first row). Every map is per K block of the
+    in0 width (ibw | kbw), a closed form of (rank, ring order); the gate events and the gather schedule are unchanged.
+    Natural G runs the store-and-forward gather only (the multicast debug hook is ignored there).
+- **x dtypes.** bf16 / bf8_b / bf4_b are gathered as they are: the workers' pages and packets take the x tile size
+  (TB = 2048 / 1088 / 576 B, two tiles per packet: <= 4352 B, the BH fabric's default payload), G has x's dtype and
+  the 2D in0 CB unpacks it (Epilogue::idt). A bf8 x halves the gathered bytes; the gather's price is per packet (the
+  workers' loops bind, §2.23 X9), so its price does not change, only the matmul's in0 bytes. fp32 x: two 4 KiB tiles
+  exceed the payload; tt-metal's all_gather (natural order) then automatmul's matmul (a ttnn weight only).
+- **Output**: dtype (default x's, as tt-metal) packed by the 2D writers (bf16 / bf8_b / bf4_b / fp32); DRAM or L1
+  interleaved native, any other memory_config converted from DRAM interleaved (one ttnn op); a persistent output is
+  written in place ([..., M, N'] in the call's dtype, TILE, interleaved; else ValueError).
+- **Bias**: the 2D epilogue's fused bias (per die [.., 1, N']), not with SwiGLU (ValueError). RS: each die's bias is
+  added to its partial before the reduction (tt-metal's MMRS / matmul_reduce_scatter_async semantics).
+- **Gather buffer**: tt-metal's persistent_output_buffer is used as G (x's dtype, DRAM interleaved, n K' wide, >= M
+  rows); its address is baked into the fused programs, so the call is keyed by it (the port's two ping-pong buffers:
+  two program sets).
+- **Batch-folded x**: [..., S, K'] with S % 32 == 0 folds into M as a zero-copy view; the output unfolds.
+- **Refusals**: every user-input refusal is ValueError (the TT_FATALs of rows_of / the K check / the weight kind
+  became std::invalid_argument).
+- **RS**: the fused RS programs (FusedRS / RS1 / RSD) still serve X8's call (bf16 x and output, DRAM interleaved,
+  a prepared weight, no bias); any other call runs the split (automatmul's matmul with the option, tt-metal's
+  reduce_scatter_minimal_async; partials bf16, fp32 for an fp32 output; bf8_b / bf4_b outputs typecast after). The
+  tt-metal RS signatures return [mm, rs] and mm must be real (the persistent intermediate of
+  matmul_reduce_scatter_async; MMRS's callers deallocate it): they run automatmul's matmul, then the RS.
+- **2D fabric configs (GCL-6, served by composition).** The fused kernels use the 1D fabric API. Under FABRIC_2D /
+  2D_TORUS_* (`GetFabricConfig`), ring_of probes no 1D connections (geo.L = 0) and every call runs the split with
+  tt-metal's collectives (ttnn::all_gather, reduce_scatter_minimal_async) and automatmul's matmul; a prepared
+  (K-permuted) AG weight is refused there.
+- **Pricing**: ccl plan_2d sets the candidate filters from the call (CandKw atb, bias, dst16, il / trb / mmb, L1 weight)
+  as Planner::plan2d_kw does; for X8's prepared bf16 call every one is the CandKw default, so those prices are unchanged.
+  An L1 output prices the 2D writers' L1 pages (Io dout false).
+- **Not served, with the reason**: addcmul and chunks are converted (one ttnn.addcmul / one ttnn.slice per chunk after
+  the matmul); SwiGLU + bias; fp32 x on the fused path; a bf8 x in 4-tile packets (the fused scatter-with-increment
+  header carries 2 chunks: NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS); GCL-3 (a fused RS on a line) and GCL-4
+  (FusedRSD's bank pairs at the Galaxy block widths): performance paths, not I/O; their calls run the split RS, which
+  measured faster than tt-metal at 13 of the 15 Galaxy RS points (§2.23).
+
+**Offline checks (tree 6db758b2023).** krn audit (`scratchpad/gcl2/tools/krn`, fake rings as KRN's coverage): 14 new
+GCL2 cases (QB2 ring: natural weight tile by tile, strips and width-sharded; bf8 / bf4 x; bias; L1 output; bf8 / fp32
+output; Galaxy fake groups: ring 8, line 8, line 4, ring 4 with natural weights and bf8 x), 128 programs: doors clean
+under both tables, 0 lock exposures with the fabric EDM writes, fence check clean. The 55 coverage cases (every
+collective builder included) produce byte-identical program dumps against ed7043f203c (their op lists, excluding the
+harness's define summary). Non-collective model sources unchanged: the 830-run prices are identical by construction.
+On 32a1696fff9 against 491ebfadc3f (pharn, 830 runs, `scratchpad/gcl2/tools/krn/out_p/p830_*`): 0 of 830 picks
+change, every price identical (2D 380, BANDS 315, native 50, 1D 85: new / old 1.0000); the files differ only in the
+planning-time stamp.
+After merging tcheda/automatmul 5b6359f783e (CLK: DESIGN 2.47 is CLK's; this section renumbered 2.50) as
+d240541f147: 830 runs against 5b6359f783e, 0 pick changes, every price identical; the 33 collective audit cases' programs
+identical to 32a1696fff9's (doors under both tables, 0 lock exposures with the EDM writes, fence check clean).
+Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
+automatmul (3 third-party: tracy, emscripten); staged /data/tcheda/dbkx/gcl2_289d1638572/krn_tree.tar.
+
+**Merged tcheda/automatmul 491ebfadc3f (FAB: the fabric bit).** Conflicts only in docs and the Python layer (GCL2's
+collective calls kept; the README's two collective sections made one). FAB's open pricing item taken (coordinator,
+2026-12-17): ccl_model priced the collectives' 2D in0 reads unsplit though their kernels split them on NoC1
+(xfu_in0_sender's amm_dram_read, program_2d's AMM_RD1 on mm2d_in0_sender). plan_2d now prices under the fabric bit
+(prim::FabricScope(true): a collective always runs with fabric), and so does the split path's amm_plan (its matmul runs
+under native_matmul's fabric bit). Offline (33 collective cases, the coverage set plus GCL2's): every program identical
+(no pick changes); 2D prices +0.00-4.2 % (QB2 AG <= +0.05 %, QB2 RS <= +0.05 %; Galaxy FusedRS1 8-ring +2.9 / +4.2 %,
+natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM writes, fence). The bias read split
+(FAB's other open item) is not in the collectives' 2D programs' price either; not taken here.
+
+**Device checks.**
+- TTOP QB2 qb2-120-p04t01 (one-shot run, reset first and last rc 0), tree 289d1638572: test_automatmul_ccl_io.py one
+  process per case: **75 passed, 4 skipped** (the Galaxy-only 2D fabric cases and a prepared weight with an fp32 x,
+  which the call refuses), 0 failed: every in-place weight (bf16 / bf8 / bf4 / fp32 DRAM, bf8 width-sharded; S 128 and
+  512, N' 1024 strips and 1056 tile by tile) on the fused, split and priced paths; bf8 / bf4 / fp32 x (in place and
+  prepared); bias, bias + relu, bf8 / fp32 output, L1 and L1 width-sharded output, a persistent output, the caller's
+  gather buffer, batch-folded x, the default output dtype of a bf8 x; the fuse_swiglu tile-pair weight; the tt-metal
+  signatures (all_gather_minimal_matmul_async with chunks 1 / 2, minimal_matmul_strided_reduce_scatter_async,
+  matmul_reduce_scatter_async with both persistent buffers); the RS options; the ValueError refusals.
+- TTOP QB2 qb2-120-p04t01, tree 289d1638572 (pre-check; scratchpad gcl2/ttop/rb_out_0841):
+  - word-compare race (p_race_gcl2.py, every call's whole per-die output read back and compared with the first call's,
+    the planted check per path): 9 paths x 5000 calls (natural fused tile by tile and strips, natural split, bf8 / bf4
+    x fused, bf8 x split, bias, L1 output, bf8 output): 0 changed words, comparator check 1, PCC >= 0.99997 each;
+  - the drop-in bench (gcl2_bench.py: amm.all_gather_minimal_matmul_async / minimal_matmul_strided_reduce_scatter_async
+    on the same ttnn weight, x and arguments as tt-metal's op; one side per process, rounds a / b; sustained 10-call trace
+    and the in-replay P), Qwen3.8-27B TP4 per-die shapes, S 128-4096, x bf16 and bf8: **50 / 50 points at or below
+    tt-metal's strongest candidate, geomean 0.678** (AG bf16 0.56-0.90, bf8 0.21-0.91 (mlp_gu 128: tt's fused SwiGLU
+    AGMM 418 us); RS split vs tt split / split_mm 0.58-0.71; tt's MMRS refused the (0, 8) core offset on QB2's grid
+    (TT_FATAL in ccl_common.cpp:495), so its points are tt's split candidates). The last RS amm round (b) was cut by the
+    sandbox pod restart (09:20 UTC), so the RS rows are round a only. Official: the exabox jobs on 32a1696fff9.
+- TTOP QB2 qb2-120-p04t01, tree 32a1696fff9: **the landing race** (p_race_gcl2c.py, KRN's p_race.py method with the
+  collective as the producer: a traced loop of (producer, consumer NoC0, producer, consumer NoC1), race_c.cpp SPMD on
+  every die reading the fresh per-die output in 1 KiB pieces and comparing it with the first call's copy): 7 new kernel
+  paths (natural fused, strips and tile by tile; natural split; bf8 / bf4 x fused; bias; bf8 output) x **100 k producer
+  calls**: 0 mismatching words on both consumer NoCs, warm pass 0, comparator check >= 1 every path, PCC >= 0.99997.
+  Reset first and last rc 0.
+- **Exabox QB2 289176** (qb2-120-p03t06, gcl2.sbatch, template v2, reset first / end / exit rc 0; tree 32a1696fff9;
+  `scratchpad/gcl2/exa/out_289176`): test_automatmul_ccl_io.py 75 passed / 4 skipped (as above), 0 failed;
+  test_automatmul_ccl.py (the regression suite, X8 / GCL paths on prepared weights) **49 / 49 passed**; the 100 k
+  consumer race on the 7 new paths: 0 mismatching words on both NoCs, warm 0, comparator check >= 1, PCC >= 0.99997;
+  the word-compare smoke (9 paths x 5000): 0 changed words; the drop-in bench (as the TTOP pre-check, rounds a / b
+  each side): **50 / 50 points at or below tt-metal's strongest candidate, geomean 0.676**:
+
+  | op (per die, TP4) | x | S 128 | 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|---|---|
+  | gdn_in 5120 -> 4160 | bf16 | 0.568 s | 0.809 | 0.819 | 0.832 | 0.860 |
+  | attn_qkv 5120 -> 4096 | bf16 | 0.552 s | 0.787 | 0.814 | 0.829 | 0.839 |
+  | gdn_out 6144 -> 1280 | bf16 | 0.532 | 0.720 | 0.726 | 0.744 | 0.899 |
+  | mlp_gu SwiGLU 5120 -> 2 x 4352 (bf4_b) | bf16 | 0.209 s | 0.436 | 0.645 | 0.786 | 0.878 |
+  | gdn_in | bf8 | 0.593 s | 0.773 | 0.820 | 0.818 | 0.822 |
+  | attn_qkv | bf8 | 0.553 s | 0.775 | 0.819 | 0.816 | 0.816 |
+  | gdn_out | bf8 | 0.539 | 0.740 | 0.757 | 0.776 | 0.935 |
+  | mlp_gu | bf8 | 0.200 s | 0.413 | 0.654 | 0.833 | 0.831 |
+  | down 4352 -> 5120 (RS) | bf16 | 0.558 | 0.671 | 0.732 | 0.667 | 0.722 |
+  | wo 1536 -> 5120 (RS) | bf16 | 0.620 | 0.641 | 0.643 | 0.628 | 0.616 |
+
+  amm / tt, sustained 10-call us, each side the mean of its two rounds; "s" = the priced pick is the split (else the
+  fused AG; the RS signature always splits). tt's strongest per point: tt_fused (AGMM, the Qwen port's config) except
+  gdn_out / qkv at S 128 (tt_split) and the RS rows (tt_split / tt_split_mm). tt's MMRS candidate did not run on QB2
+  (the H3 core offset (0, 8): TT_FATAL ccl_common.cpp:495 "selection.all_placeable"); not re-tuned for QB2's grid.
+  Stamped AICLK amm / tt mostly 1.05-1.35 / 1.08-1.35 GHz.
+- **Exabox Galaxy 289177** (bh-glx-110-a09u02, 75 W site cap; reset first / end / exit rc 0; tree 32a1696fff9):
+  test_automatmul_ccl_io.py's Galaxy subset (glx_sel.py: ring both axes for every test but the in-place sweep, the line
+  on axis 1 for the fused paths, signatures, refusals and RS options, the 2D fabric test): **128 passed, 8 skipped,
+  0 failed**. Skips: matmul_reduce_scatter_async (whole-mesh semantics, two axes on a Galaxy) and a prepared weight
+  with an fp32 x (refused by design). test_fabric_2d (GCL-6, FABRIC_2D, both axes): passed.
+- **Exabox Galaxy 289178** (bh-glx-110-a09u20; reset first / end / exit rc 0; tree 32a1696fff9): the 100 k consumer
+  race on the 7 new paths x both axes x ring (FABRIC_1D_RING) and line (FABRIC_1D): **28 records, 0 mismatching words
+  on both consumer NoCs, warm 0, comparator check >= 1 each, PCC >= 0.99997**; the word-compare smoke (ring, both
+  axes, 9 paths x 2000 calls): 0 changed words. test_automatmul_glxmesh.py's ring collectives: 58 / 59 passed; **1
+  failed: rsd S 4096 axis 1** (TT_THROW: the 2D program's static CBs clash with an L1 buffer, by 1728 B). Mechanism:
+  the fabric-bit pricing of the 2D plans (above) moved this call's FusedRSD plan from 2 M chunks to 1 (141.7 -> 142.6
+  us priced; the 1-chunk plan's CBs plus the RS stash fill the fixed 1400 KB budget) while the collectives' plans never
+  looked at the device's L1 room: the argument-table store (32-64 KB per core) sits below the top of L1. Fix (GCL2):
+  the collectives plan with the device's CB room as native_matmul does (cost::cb_room_from_allocator, an L1 output's
+  bytes per bank subtracted; the call key carries it), less the 2D writers' 128 B fence CB: plan_2d's budget, the RS
+  stash checks (stash_fits, stash_bytes) take ccl_cb_budget() = min(1400 KB, room - 128 B). Offline (no device: the
+  full budget) unchanged. Device recheck: below.
+- **Recheck of the CB-room fix (tree 676a699cd04).** Exabox Galaxy 289421 (bh-glx-110-a09u14; resets rc 0):
+  test_automatmul_glxmesh.py's ring RS and traced CCL cases **17 / 17 passed**, rsd S 4096 on both axes included.
+  Exabox QB2 289422 (qb2-120-p01t01; resets rc 0): test_automatmul_ccl_io.py 75 passed / 4 skipped, 0 failed;
+  test_automatmul_ccl.py 49 / 49.
+- **Final merge (62809fc7a4f = tcheda/automatmul b10086ad493 + GCL2; FIT took 2.48, this section is 2.50; INT renumbered it 2.52 on landing, after PLN 2.50 and USE2 2.51).** Offline:
+  830 runs against b10086ad493: 0 pick changes, every price identical; the 34 collective audit cases (the coverage
+  set, GCL2's, the rsd 4096 call): programs identical to the pre-merge tree's, doors clean under both tables, 0 lock
+  exposures with the EDM writes, fence check clean (11 planner refusals: the known GCL split cases).
+  Fresh-clone sandbox build of 62809fc7a4f (gcl2_build.sh through the build gate; clang-20 Release, -Werror):
+  BUILD_OK, 0 warnings in automatmul (3 third-party). The device checks above ran on 32a1696fff9 / 676a699cd04; since
+  then only the derived dram_bw (prices only, 0 path changes on 45 calls) and the merges of other agents' branches.
+- **ccl_model's DRAM rate derived (FIT2's request, 2026-12-17).** dram_bw() was 8 x 54.5 GB/s (cost2d's fitted
+  CH_PG_GBPS); now 8 x noc::CH_GBPS x req_eff(2048) = 8 x 63.3 x 0.99 = 501 GB/s (the collectives' DRAM traffic is
+  2 KiB pages: partials, received blocks, outputs). It enters the fused RS prices (dram_us: FusedRS1 phases, FusedRSD
+  stages). Offline, 45 calls (QB2 down / wo / the test's RS shape, Galaxy q_down / q_wo / l70_ff1 / rsd, two AG shapes;
+  S 128-4096; `scratchpad/gcl2/tools/krn/out/prb` vs `prg`): **0 path changes**; fused RS prices -1.0 to +3.2 %,
+  decoupled -0.2 to +4.3 % (q4 wo 4096: 669 -> 698 us). That a faster channel raises some prices is not isolated
+  yet: the candidate is the clock solve (X9: the call's clock at its activity, which the DRAM terms feed); the AG
+  prices do not read dram_bw (unchanged).
+- **Exabox Galaxy 289179** (bh-glx-110-a09u02, 75 W; the 8 x 4 mesh under FABRIC_1D_RING, every group at once; tree
+  32a1696fff9): the drop-in bench, Qwen3.8-27B TP8 (axis 0, rings of 8) and Llama-70B FF1 / FF2 (axis 1, rings of 4),
+  S 128-4096, rounds a / b each side: **65 points, geomean 0.800, 11 over tt-metal** (release blockers):
+  - x bf16: 0.27-0.97 except q_gdn_out 4096 (split 1000 vs tt_fused 856: 1.169) and q_mlp_gu (bf4_b) 4096 (1.000, a
+    tie); the RS signature (split) 0.49-0.91 against tt's MMRS / split.
+  - x bf8 (QWEN36_AGMM_BF8 on both sides): q_gdn_out 512-4096 1.05-1.54, q_gdn_in / q_attn_qkv 1024-4096 1.00-1.10,
+    l70_ff2 1024 1.06; the rest 0.27-0.99.
+  - Mechanism (stamps and the candidates): tt-metal's gather gains 15-35 % from a bf8 x (its link time halves: tt_split =
+    ttnn.all_gather + linear runs gdn_out 2048 in 333 us at bf8, 441 at bf16), automatmul's does not: the store-and-
+    forward gather moves 2-tile packets whatever the dtype (1088 B tiles: 2176 B of the 4352 B payload) and its time is
+    per packet (the workers' loops, §2.23 X9), so a bf8 x keeps the packet count; gdn_out (N 640 per die, 7/8 of x
+    gathered over a ring of 8) is gather-bound. Fix candidates (not built): 4-tile bf8 packets (a 4-chunk scatter write
+    plus a separate counter increment every CH packets: the fused scatter-with-increment header carries 2 chunks), the
+    multicast gather on gather-bound shapes (§2.23 GCL-1: gdn_out 4096 811 vs 925 us at bf16), or tt-metal's
+    all_gather in the split where its link time binds (needs a price for tt's gather: none from first principles).
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
@@ -12192,7 +12397,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   price (matmul-bound at the floor clock: X5-2's sustained-clock gap); the split RS ran 0.84-0.95 under before the
   Galaxy RS table (now +27 us at q_down 1024, not re-measured). The stamped AICLK of a whole CCL call averages the
   matmul's floor with the collective's low-power tail (1.0-1.35 GHz), so it is not the matmul's clock.
-- **GCL-6: 2D fabric configs.** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
+- **GCL-6: 2D fabric configs (GCL2, 2026-12-17: served by composition, §2.52: tt-metal's collectives around
+  automatmul's matmul; the fused kernels stay 1D).** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
   multicasts), so a mesh opened under FABRIC_2D / 2D_TORUS_* (main's Qwen3-32B Galaxy tests, ttt_compat) cannot run
   them; such a model uses tt-metal's collectives around automatmul.matmul. Porting needs the 2D header
   (HybridMeshPacketHeader, routes by (mesh, chip)).

@@ -685,6 +685,12 @@ void bind_automatmul(nb::module_& mod) {
             return amm::ccl_prices(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def(
+        "automatmul_ccl_tt_rs",
+        [](const Tensor& p, amm::CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           const std::optional<Tensor>& output_tensor) { return amm::ccl_tt_rs(p, w, memory_config, output_tensor); },
+        nb::arg("p"), nb::arg("w"), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        R"doc(GCL2: tt-metal's reduce-scatter of a matmul output over the weight's groups (the split path's second half).)doc");
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def(
         "automatmul_ccl_topology",
@@ -954,12 +960,21 @@ void bind_automatmul(nb::module_& mod) {
     ttnn::bind_function<"automatmul_all_gather_matmul", "ttnn.experimental.">(
         mod, R"doc(y_r = act(gather(x) @ W_r) on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4; ring or line); x bf16 TILE [1, 1, S, K / n], S % 32 == 0; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
-        nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "");
+        nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
+    ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
+        mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
+        &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
+        nb::arg("cluster_axis") = nb::none(), nb::arg("swiglu") = false);
+    ttnn::bind_function<"automatmul_wrap_rs_weight", "ttnn.experimental.">(
+        mod, R"doc(GCL2: matmul_reduce_scatter's weight read in place: a ttnn mesh tensor [K_r, N] per die.)doc",
+        &ops::automatmul_wrap_rs_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_matmul_reduce_scatter", "ttnn.experimental.">(
         mod,
         R"doc(out_r = columns r of sum_q x_q @ W_q on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4); x bf16 TILE [1, 1, S, K_r], S % 32 == 0; path: None (priced), "decoupled", "fused" or "split".)doc",
         &ops::automatmul_matmul_reduce_scatter, nb::arg("x"), nb::arg("w"), nb::arg("path") = nb::none(),
-        nb::arg("kernel_dir") = "");
+        nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
 
     // ---- introspection and experiment hooks (the package's weight objects, _debug, _ccl)
     mod.def(
