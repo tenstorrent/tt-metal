@@ -10,7 +10,7 @@ from helpers.data_format_inference import (
     infer_data_formats,
     unpacks_to_dest,
 )
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     UntilizeGolden,
     get_golden_generator,
@@ -337,3 +337,37 @@ def test_pack_untilize(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# Rows split into blocks of 6 and 8 tiles of 4-byte output datums (tt-llk#1405): Float32
+# out of a 16-bit Dest in Half sync, and Float32 and Int32 out of a 32-bit Dest, which
+# only reaches blocks this wide in Full sync.
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
+    ],
+    dest_acc=lambda formats: [
+        (
+            DestAccumulation.Yes
+            if formats.input_format in (DataFormat.Float32, DataFormat.Int32)
+            else DestAccumulation.No
+        )
+    ],
+    dest_sync=lambda dest_acc: [
+        DestSync.Full if dest_acc == DestAccumulation.Yes else DestSync.Half
+    ],
+    input_dimensions=[[64, 384], [64, 512]],
+)
+def test_pack_untilize_wide_blocks(formats, dest_acc, dest_sync, input_dimensions):
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        input_dimensions,
+        dest_sync,
+        0,
+    )
