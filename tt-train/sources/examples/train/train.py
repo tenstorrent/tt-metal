@@ -543,6 +543,15 @@ def run_training(
             fused = ttml.fsdp.fused_linear_parameters(model)
             print(f"FSDP: {len(fused)} linear weights are gathered inside their forward matmul", flush=True)
 
+    # Must run after fully_shard. A matmul can gather only one operand: where FSDP already gathers the weight inside the
+    # matmul, the layer's sequence all-gather / reduce-scatter stay separate ops.
+    if device_cfg.sp_fused_linear:
+        sp_fused = ttml.parallel.fuse_sequence_parallel(model)
+        print(
+            f"SP: {len(sp_fused)} linear layers marked to run their sequence collective inside their matmul",
+            flush=True,
+        )
+
     # Materialize after fully_shard rewrote the mappers, so weights allocate already-sharded.
     if lazy_init:
         print("Materializing parameters...", flush=True)
