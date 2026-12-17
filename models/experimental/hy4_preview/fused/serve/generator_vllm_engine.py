@@ -402,13 +402,20 @@ class HYV4EngineForCausalLM:
                 f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
             )
         if role == "decode":
-            # Full-capacity frame count (excluding block 0 null frame): max_batch_size * ceil(max_seq_len / FRAME).
+            # TEMPORARY (Option A preemption guard until host-RAM KV frame swap,
+            # tenstorrent/tt-metal#68943, is integrated): decode-only builds have
+            # no prefill stack to recompute preempted requests. Require enough
+            # pool frames to hold max_batch_size sequences up to max_seq_len
+            # (+1 for vLLM's null block 0), paired with TTScheduler capping
+            # total KV-holding requests on kv_consumer to max_num_seqs.
             need_no_preempt = int(max_batch_size) * (-(-int(max_seq_len) // FRAME)) + 1
             if frames < need_no_preempt:
-                logger.warning(
-                    f"HY4_VLLM engine class [role=decode]: pool_frames={frames} is below full-capacity "
-                    f"{need_no_preempt} ({max_batch_size} seqs x {-(-int(max_seq_len) // FRAME)} frames + null block); "
-                    "decode-only builds have no prefill stack to recompute preempted requests."
+                raise ValueError(
+                    f"HY4_VLLM engine class [role=decode]: {POOL_ENV}={frames} is below full-capacity "
+                    f"{need_no_preempt} ({max_batch_size} seqs x {-(-int(max_seq_len) // FRAME)} frames + null block). "
+                    "Decode-only builds have no prefill stack to recompute preempted requests (temporary guard until "
+                    "host-RAM KV frame swap is integrated); raise HY4_VLLM_POOL_FRAMES, lower --max-num-seqs or "
+                    "--max-model-len, or set HY4_VLLM_MODEL_ARGS={'role': 'both'}."
                 )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
             if role != "decode":

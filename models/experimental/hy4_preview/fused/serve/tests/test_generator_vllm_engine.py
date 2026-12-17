@@ -1479,12 +1479,21 @@ def test_initialize_vllm_model_maps_kv_role_to_role_and_key_slots(monkeypatch):
     )
     assert p_eng.role == "prefill" and seen[-1]["role"] == "prefill" and seen[-1]["key_slots"] == "frame"
 
-    # 2. kv_consumer -> role='decode', key_slots='frame'.
+    # 2. kv_consumer -> role='decode', key_slots='frame' (with full-capacity pool_frames >= 8*8+1=65).
+    monkeypatch.setenv(POOL_ENV, "65")
     monkeypatch.setenv(MODEL_ARGS_ENV, "{}")
     d_eng = HYV4EngineForCausalLM.initialize_vllm_model(
         None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_consumer"
     )
     assert d_eng.role == "decode" and seen[-1]["role"] == "decode" and seen[-1]["key_slots"] == "frame"
+
+    # 2b. TEMPORARY Option A guard: kv_consumer refuses undersized pool_frames (< 8*8+1=65).
+    monkeypatch.setenv(POOL_ENV, "64")
+    with pytest.raises(ValueError, match="full-capacity 65"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_consumer"
+        )
+    monkeypatch.setenv(POOL_ENV, "40")
 
     # 3. kv_role=None / 'kv_both' -> role='both'.
     both_eng = HYV4EngineForCausalLM.initialize_vllm_model(
