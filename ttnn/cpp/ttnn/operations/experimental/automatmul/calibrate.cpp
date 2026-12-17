@@ -95,7 +95,7 @@ const std::map<int, std::pair<uint32_t, uint32_t>>& grids() {
 
 // a host float vector -> a [1, 1, 32, n x 32] TILE tensor in DRAM on every die (replicated; weight_prep's upload path:
 // through a bfloat16 host buffer, as ttnn.from_torch)
-Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, distributed::MeshDevice* device) {
+Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, tt::tt_metal::distributed::MeshDevice* device) {
     auto get = [&](DataType dt) -> HostBuffer {  // the host dtype the conversion asks for (weight_prep.cpp upload)
         if (dt == DataType::BFLOAT16) {
             std::vector<bfloat16> v;
@@ -114,7 +114,7 @@ Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, dis
 }
 
 struct Probe {
-    distributed::MeshDevice* dev;
+    tt::tt_metal::distributed::MeshDevice* dev;
     std::string kdir;
     std::map<std::string, std::pair<Tensor, Tensor>> ops;  // by weight dtype: (activation, weight)
     std::optional<Tensor> res;
@@ -229,7 +229,7 @@ struct Probe {
         return pd;
     }
 
-    void sync() { distributed::Synchronize(*dev, std::nullopt); }
+    void sync() { tt::tt_metal::distributed::Synchronize(*dev, std::nullopt); }
 
     // one run: -> (host seconds, every core's wall cycles on every die)
     std::pair<double, std::vector<uint32_t>> run(uint32_t gx, uint32_t gy, const std::string& wdt, const std::string& fid,
@@ -317,7 +317,7 @@ const std::vector<std::pair<std::string, std::string>>& calibrate_precisions() {
     return p;
 }
 
-std::string calibrate(distributed::MeshDevice* device, const CalibrateOptions& opt) {
+std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const CalibrateOptions& opt) {
     new_device(device);  // the checks (supported, every die's tables) and the device's model before any program
     const auto g = device->compute_with_storage_grid_size();
     const bool settle = galaxy();
