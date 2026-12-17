@@ -136,6 +136,7 @@ DB_SCHEMA = [
     Column("reduce_block_ct_dim", "int64", True, "configuration"),
     Column("reduce_rows_per_dest", "int64", True, "configuration"),
     Column("reinit_after_copy", "bool", True, "configuration"),
+    Column("reinit_per_block", "bool", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
     Column("reuse_dest_type", "string", True, "configuration"),

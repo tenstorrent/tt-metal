@@ -3196,3 +3196,15 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
+        )
