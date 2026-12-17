@@ -1103,3 +1103,18 @@ one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 20
   pairs, off left, on right; the coordinator takes the cell off), touch c21-j20.read. (3) j21: read c21-j21.sound.txt,
   check lcm_on_device in out/c21-j21/clips.jsonl, post 'VERDICT tx10 sound 45-50: ...', touch c21-j21.read. (4) the
   final table, a row a cell, and the hand-off.
+
+## Final table draft (16:53 PST 12-16, run 8173)
+
+- `tt-project/t1971/TABLE-draft.md`: 19 rows from the records (14 switch cells; ts, w62a, w42a, es10, ef10 as "not a
+  switch pair" or left out), with `pending` where j19, j20 and j21 still owe rows and `not in records` where a value
+  was never read (a subagent drafted it from NOTES.md, SERVED-RECIPES.md and the data dir's note-*.txt; no number was
+  computed). Its "Open points" list is to be settled in the final table, among them: tx10 is on by default
+  (c3aa12b56948) while its sound line misses on seed 44 (j21 decides); fl6's saving reads 0.857 s and 0.856 s in two
+  notes; fl5p4's background line is told three ways (note-j4, note-fl5p4nine, note-nine-vb: the nine-seed note is
+  the last word); tx10p4's first-read loudness names three seeds past 1 LU in one note and two in another; fl10p4's
+  sound re-read is on tree 8f14ca6224ce (j18, blx04), the other picker cells' on 4f60c90b109a (lane). Check each
+  against its source before it goes in the final table; the draft is not posted.
+- The copy back from the lane box takes about 12 min a job now (about 250 MB a job through the shared queue), so j19's
+  four jobs end about 18:45 PST, past the 17:55 PST due time of order o1077: each picker cell's sound row is posted
+  as its job is back (`fasth3-cpu python sound1971.py c21-j19` prints done cells and marks the rest partial).
