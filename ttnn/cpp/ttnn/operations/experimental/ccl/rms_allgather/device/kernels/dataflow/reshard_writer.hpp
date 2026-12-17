@@ -27,7 +27,7 @@ inline void write_minimal_resharded_data(
     tt_l1_ptr uint32_t* segment_args) {
     ASSERT(cb_out_obj.get_id() == cb_out);
     ASSERT(cb_out_resharded_obj.get_id() == cb_out_resharded);
-    const uint32_t out_single_tile_size_bytes = get_tile_size(cb_out);
+    const uint32_t out_single_tile_size_bytes = cb_out_obj.get_tile_size();
     uint32_t args_idx = 0;
     uint32_t worker_core_read_offset = 0;
 
