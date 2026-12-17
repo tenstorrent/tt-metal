@@ -13,10 +13,13 @@
 #include <tt_stl/assert.hpp>
 
 #include "hostdev/remote_dfb_config_layout.h"
+#include "impl/buffers/tensor_prefetcher_bench.hpp"
 #include "impl/buffers/tensor_prefetcher_fifo.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
+#include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
+#include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 
 namespace tt::tt_metal {
@@ -35,7 +38,39 @@ static_assert(
 uint32_t kernel_state_zone_bytes(const TensorPrefetcherKernelInfo& kernel) {
     return (kernel.state_bytes + fifo::kLineBytes - 1) / fifo::kLineBytes * fifo::kLineBytes;
 }
+
+// The items of TT_METAL_TENSOR_PREFETCHER_BENCH (kernels/tensor_prefetcher_bench.h): NAME or NAME=VALUE, comma
+// separated, VALUE defaulting to "1".
+std::map<std::string, std::string> bench_items(const llrt::RunTimeOptions& rtoptions) {
+    std::map<std::string, std::string> items;
+    const std::string& spec = rtoptions.get_tensor_prefetcher_bench();
+    size_t start = 0;
+    while (start < spec.size()) {
+        size_t end = spec.find(',', start);
+        if (end == std::string::npos) {
+            end = spec.size();
+        }
+        const std::string item = spec.substr(start, end - start);
+        if (!item.empty()) {
+            const size_t eq = item.find('=');
+            if (eq == std::string::npos) {
+                items[item] = "1";
+            } else {
+                items[item.substr(0, eq)] = item.substr(eq + 1);
+            }
+        }
+        start = end + 1;
+    }
+    return items;
+}
 }  // namespace
+
+uint32_t tensor_prefetcher_stage_ring_capacity(
+    const fifo::RegionLayout& layout, uint32_t unused_l1_size, const llrt::RunTimeOptions& rtoptions) {
+    const uint32_t bench_bytes =
+        rtoptions.get_tensor_prefetcher_bench().empty() ? 0 : tensor_prefetcher_bench::kAreaBytes;
+    return layout.stage_ring_bytes(unused_l1_size > bench_bytes ? unused_l1_size - bench_bytes : 0);
+}
 
 fifo::RegionLayout tensor_prefetcher_region_layout(const Cluster& cluster) {
     uint32_t num_dram_banks = 1;
@@ -133,6 +168,8 @@ void TensorPrefetcherKernel::GenerateStaticConfigs() {
     const DispatchMemMap& mem_map = get_dispatch_mem_map();
     region_base_ = mem_map.unused_l1_base();
     layout_ = tensor_prefetcher_region_layout(descriptor_.cluster());
+    stage_ring_capacity_ =
+        tensor_prefetcher_stage_ring_capacity(layout_, mem_map.unused_l1_size(), descriptor_.rtoptions());
     // The topology adds these kernels only where dispatch_engine_hosts_tensor_prefetcher holds.
     TT_ASSERT(mem_map.unused_l1_size() >= layout_.min_region_bytes());
 }
@@ -147,21 +184,57 @@ void TensorPrefetcherKernel::CreateKernel() {
         state_offset += kernel_state_zone_bytes(kernels[j]);
         trid_offset += kernels[j].trids;
     }
-    const std::map<std::string, std::string> defines = {
+    std::map<std::string, std::string> defines = {
         {"TENSOR_PREFETCHER_REGION_BASE", std::to_string(region_base_)},
         {"TENSOR_PREFETCHER_LANES", std::to_string(layout_.lanes)},
         {"TENSOR_PREFETCHER_KERNEL_STATE_BYTES", std::to_string(layout_.kernel_state_bytes)},
-        {"TENSOR_PREFETCHER_STAGE_RING_SIZE",
-         std::to_string(layout_.stage_ring_bytes(get_dispatch_mem_map().unused_l1_size()))},
+        {"TENSOR_PREFETCHER_STAGE_RING_SIZE", std::to_string(stage_ring_capacity_)},
         {"TENSOR_PREFETCHER_KERNEL_INDEX", std::to_string(k)},
         {"TENSOR_PREFETCHER_STATE_BASE", std::to_string(region_base_ + state_offset)},
         {"TENSOR_PREFETCHER_STATE_SIZE", std::to_string(kernels[k].state_bytes)},
         {"TENSOR_PREFETCHER_TRID_OFFSET", std::to_string(trid_offset)},
         {"TENSOR_PREFETCHER_TRIDS", std::to_string(kernels[k].trids)},
     };
+    const auto& rtoptions = descriptor_.rtoptions();
+    if (!rtoptions.get_tensor_prefetcher_bench().empty()) {
+        // Benchmarking only (kernels/tensor_prefetcher_bench.h): the area results go to follows the stage ring.
+        defines["TENSOR_PREFETCHER_BENCH_AREA"] = std::to_string(bench_area());
+        for (const auto& [name, value] : bench_items(rtoptions)) {
+            if (name == "READER_PASSES" || name == "PUSHER_RUNS") {
+                // The first kernel reads and the last pushes.
+                if ((name == "READER_PASSES") == (k == 0)) {
+                    defines["TENSOR_PREFETCHER_BENCH_IN_FLIGHT"] = value;
+                }
+                continue;
+            }
+            if (name == "OPT") {
+                continue;  // the optimization level, below
+            }
+            defines["TENSOR_PREFETCHER_BENCH_" + name] = value;
+        }
+        if (defines.contains("TENSOR_PREFETCHER_BENCH_FAKE_DRAM")) {
+            // The fake reads come from the first worker's L1, past what its firmware reserves.
+            const CoreCoord src = descriptor_.cluster().get_virtual_coordinate_from_logical_coordinates(
+                device_id_, CoreCoord(0, 0), CoreType::WORKER);
+            defines["TENSOR_PREFETCHER_BENCH_FAKE_SRC_X"] = std::to_string(src.x);
+            defines["TENSOR_PREFETCHER_BENCH_FAKE_SRC_Y"] = std::to_string(src.y);
+            defines["TENSOR_PREFETCHER_BENCH_FAKE_SRC_ADDR"] = std::to_string(
+                descriptor_.hal().get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED));
+        }
+    }
     // Built for speed, as the CQ prefetch and dispatch kernels are: the reader and pusher loops run once per NoC
     // transfer, and at -Os their bookkeeping costs as much core time as the transfers they issue.
-    configure_kernel_variant(kernels[k].file, {}, defines, KernelBuildOptLevel::O2);
+    KernelBuildOptLevel opt_level = KernelBuildOptLevel::O2;
+    if (!rtoptions.get_tensor_prefetcher_bench().empty()) {
+        // Benchmarking: OPT=Os|O2|O3 builds the kernels at another level.
+        const auto items = bench_items(rtoptions);
+        if (const auto opt = items.find("OPT"); opt != items.end()) {
+            opt_level = opt->second == "Os"   ? KernelBuildOptLevel::Os
+                        : opt->second == "O3" ? KernelBuildOptLevel::O3
+                                              : KernelBuildOptLevel::O2;
+        }
+    }
+    configure_kernel_variant(kernels[k].file, {}, defines, opt_level);
 }
 
 void TensorPrefetcherKernel::ConfigureCore() {
@@ -173,7 +246,15 @@ void TensorPrefetcherKernel::ConfigureCore() {
     }
     const CoreCoord core(logical_core_.x, logical_core_.y);
     std::vector<uint32_t> control(fifo::kControlBytes / sizeof(uint32_t), 0);
+    // Until a Start says otherwise, the kernels lay out the whole ring.
+    control[fifo::kStageRingBytesOffset / sizeof(uint32_t)] = stage_ring_capacity_;
+    control[fifo::kStageRunsPerShareOffset / sizeof(uint32_t)] = fifo::kDefaultStageRunsPerShare;
     detail::WriteToDeviceL1(device_, core, region_base_, control, CoreType::DISPATCH);
+    if (!descriptor_.rtoptions().get_tensor_prefetcher_bench().empty()) {
+        // The microbenchmarks hand-shake through flags here that must start at 0.
+        std::vector<uint32_t> bench(tensor_prefetcher_bench::kAreaBytes / sizeof(uint32_t), 0);
+        detail::WriteToDeviceL1(device_, core, bench_area(), bench, CoreType::DISPATCH);
+    }
     std::vector<uint32_t> counters(
         (layout_.sender_state_zone_offset() - layout_.staged_offset()) / sizeof(uint32_t), 0);
     detail::WriteToDeviceL1(device_, core, region_base_ + layout_.staged_offset(), counters, CoreType::DISPATCH);
@@ -182,6 +263,10 @@ void TensorPrefetcherKernel::ConfigureCore() {
         detail::WriteToDeviceL1(
             device_, core, region_base_ + layout_.kernel_state_zone_offset(), state, CoreType::DISPATCH);
     }
+}
+
+uint32_t TensorPrefetcherKernel::bench_area() const {
+    return region_base_ + layout_.stage_ring_offset() + stage_ring_capacity_;
 }
 
 std::optional<TerminationInfo> TensorPrefetcherKernel::GetTerminationInfo() const {

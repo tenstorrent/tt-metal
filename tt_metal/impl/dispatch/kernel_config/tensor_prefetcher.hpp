@@ -38,6 +38,12 @@ std::span<const TensorPrefetcherKernelInfo> tensor_prefetcher_kernels();
 // devices, each bank's one sender endpoint, and the state of every kernel in tensor_prefetcher_kernels().
 tensor_prefetcher_fifo::RegionLayout tensor_prefetcher_region_layout(const Cluster& cluster);
 
+// Bytes of stage ring the Tensor prefetcher region holds on a dispatch engine with `unused_l1_size` bytes of L1 above
+// its CQ zones, laid out as `layout`. With TT_METAL_TENSOR_PREFETCHER_BENCH set, the bench area
+// (tensor_prefetcher_bench.hpp) follows the ring and takes its bytes from it.
+uint32_t tensor_prefetcher_stage_ring_capacity(
+    const tensor_prefetcher_fifo::RegionLayout& layout, uint32_t unused_l1_size, const llrt::RunTimeOptions& rtoptions);
+
 // Whether fast dispatch runs the Tensor prefetcher kernels beside the CQ kernels: only on a dispatch
 // engine (not the Tensix dispatch cores) serving a single CQ, with the region its layout needs unused above
 // the CQ zones, on devices with no more DRAM banks than a slot can name (tensor_prefetcher_fifo::kMaxLanes).
@@ -75,9 +81,12 @@ public:
 private:
     // This kernel's index in tensor_prefetcher_kernels().
     uint32_t index() const;
+    // The L1 address of the bench area, right after the stage ring; only with TT_METAL_TENSOR_PREFETCHER_BENCH set.
+    uint32_t bench_area() const;
 
     uint32_t region_base_ = 0;
     tensor_prefetcher_fifo::RegionLayout layout_;
+    uint32_t stage_ring_capacity_ = 0;
 };
 
 }  // namespace tt::tt_metal

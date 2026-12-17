@@ -40,11 +40,21 @@ inline constexpr uint32_t kTerminateOffset = 0 * kLineBytes;
 inline constexpr uint32_t kFifoWrOffset = 1 * kLineBytes;
 // Slots kernel `k` (its index in tensor_prefetcher_kernels()) has retired so far (monotonic).
 constexpr uint32_t fifo_rd_offset(uint32_t k) { return (2 + k) * kLineBytes; }
+// Bytes of the stage ring the kernels lay their shares out in, whole cache lines, at most the ring the region holds
+// (TENSOR_PREFETCHER_STAGE_RING_SIZE). Written by the host while the kernels are idle: at launch, and at Start.
+// The kernels read it as they plan each tensor and lay the ring out again when it changes.
+inline constexpr uint32_t kStageRingBytesOffset = fifo_rd_offset(kMaxKernels);
+// How many runs a receiver's share of the stage ring holds: one read, and one write to the receiver, moves at most
+// 1/this of the share (whole blocks, at least one). A run's bytes stay taken from the read's issue until the write
+// has left L1, so with one run per share the reader, the pusher and the NoC take turns on each receiver; with more,
+// the reader fills one run while the pusher sends another. Written by the host with kStageRingBytesOffset.
+inline constexpr uint32_t kStageRunsPerShareOffset = kStageRingBytesOffset + kLineBytes;
+inline constexpr uint32_t kDefaultStageRunsPerShare = 1;
 // Signal slot `slot_index` (tensor_prefetcher_request.hpp), which a WAIT_SIGNAL request names: the dispatcher
 // writes a CQ fence slot and device kernels increment an op signal slot. A line apiece, which also keeps each
 // slot L1-aligned, as a dispatcher write must be. Zeroed by the host at Start.
 constexpr uint32_t signal_slot_offset(uint32_t slot_index) {
-    return fifo_rd_offset(kMaxKernels) + slot_index * kLineBytes;
+    return kStageRunsPerShareOffset + kLineBytes + slot_index * kLineBytes;
 }
 inline constexpr uint32_t kControlBytes = signal_slot_offset(kNumSignalSlots);
 

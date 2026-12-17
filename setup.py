@@ -376,6 +376,7 @@ class CMakeBuild(build_ext):
             # The Tensor prefetcher kernels and the host/device shared headers they include:
             # a wheel run resolves kernel includes against the wheel, not TT_METAL_HOME.
             "impl/buffers/kernels/**/*",
+            "impl/buffers/tensor_prefetcher_bench.hpp",
             "impl/buffers/tensor_prefetcher_fifo.hpp",
             "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",

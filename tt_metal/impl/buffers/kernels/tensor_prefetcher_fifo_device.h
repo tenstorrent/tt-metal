@@ -11,7 +11,8 @@
 //   TENSOR_PREFETCHER_REGION_BASE        L1 base of the region
 //   TENSOR_PREFETCHER_LANES              lanes per request slot (fifo::RegionLayout)
 //   TENSOR_PREFETCHER_KERNEL_STATE_BYTES all the kernels' own state (fifo::RegionLayout)
-//   TENSOR_PREFETCHER_STAGE_RING_SIZE    bytes of the region's stage ring
+//   TENSOR_PREFETCHER_STAGE_RING_SIZE    bytes of the region's stage ring; the host says how much of it the kernels
+//                                        lay out (fifo::kStageRingBytesOffset)
 //   TENSOR_PREFETCHER_KERNEL_INDEX       this kernel's index in tensor_prefetcher_kernels(): its FIFO consumer
 //   TENSOR_PREFETCHER_STATE_BASE         L1 base of this kernel's own state, zeroed before launch
 //   TENSOR_PREFETCHER_STATE_SIZE         bytes of this kernel's own state
@@ -52,7 +53,14 @@ static_assert(kTrids.size() >= 1 && kTrids.end() <= dispatch_noc_trids::kTensorP
 // Groups of this kernel's transactions in flight, one per id, retired in the order they were issued: slot k's
 // transactions carry kTrids[k], and the oldest group is in slot `oldest`.
 struct TridQueue {
+#ifdef TENSOR_PREFETCHER_BENCH_IN_FLIGHT
+    // Benchmarking: fewer groups in flight than this kernel has ids (tensor_prefetcher_bench.h).
+    static constexpr uint32_t kSlots =
+        TENSOR_PREFETCHER_BENCH_IN_FLIGHT < kTrids.size() ? TENSOR_PREFETCHER_BENCH_IN_FLIGHT : kTrids.size();
+    static_assert(kSlots >= 1);
+#else
     static constexpr uint32_t kSlots = kTrids.size();
+#endif
     uint32_t oldest = 0;
     uint32_t in_flight = 0;
 
@@ -105,7 +113,8 @@ inline constexpr Region region{
     .layout = fifo::RegionLayout{
         .lanes = TENSOR_PREFETCHER_LANES, .kernel_state_bytes = TENSOR_PREFETCHER_KERNEL_STATE_BYTES}};
 inline constexpr uint32_t stage_ring_base = region.stage_ring_base();
-inline constexpr uint32_t stage_ring_size = TENSOR_PREFETCHER_STAGE_RING_SIZE;
+// The most stage ring bytes the region holds. The kernels lay out as many as the host says (stage_ring_bytes()).
+inline constexpr uint32_t stage_ring_capacity = TENSOR_PREFETCHER_STAGE_RING_SIZE;
 
 // What the reader and the pusher tell each other about a receiver's share of the stage ring: the bytes the reader has
 // staged that the pusher has not yet pushed (sent on, so the reader may stage into them again), counting the gaps
@@ -118,7 +127,7 @@ namespace stage_counts {
 // (10 cycles to read, against about 38 for an uncached L1 word). A counter counts kLineBytes units in 16 bits: shares,
 // block footprints and end-of-share gaps are whole lines, and the ring is under 4 MiB.
 static_assert(fifo::kMaxReceivers <= 2 * overlay::LLK_INTF_COUNTER_SIZE);
-static_assert(stage_ring_size / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
+static_assert(stage_ring_capacity / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
 FORCE_INLINE constexpr uint64_t group(uint32_t i) { return i / overlay::LLK_INTF_COUNTER_SIZE; }
 FORCE_INLINE constexpr uint64_t counter(uint32_t i) { return i % overlay::LLK_INTF_COUNTER_SIZE; }
 // The first of the L1 words the other builds count in says the counters are reset. The host zeroes it before launch.
@@ -153,6 +162,21 @@ FORCE_INLINE uint32_t unpushed(uint32_t i) { return *region.staged(i) - *region.
 #endif
 }  // namespace stage_counts
 
+// How many runs the host has the kernels cut each receiver's share into (fifo::kStageRunsPerShareOffset), at least 1.
+// Written with stage_ring_bytes(), and read as each tensor is planned.
+FORCE_INLINE uint32_t stage_runs_per_share() {
+    const uint32_t runs = *region_ptr<uint32_t>(region.base, fifo::kStageRunsPerShareOffset);
+    ASSERT(runs > 0);
+    return runs;
+}
+
+// The stage ring bytes the host has the kernels lay their shares out in, at most stage_ring_capacity. The host writes
+// it only while the kernels are idle, so a kernel reads it as it plans a tensor.
+FORCE_INLINE uint32_t stage_ring_bytes() {
+    const uint32_t bytes = *region_ptr<uint32_t>(region.base, fifo::kStageRingBytesOffset);
+    ASSERT(bytes <= stage_ring_capacity && bytes % fifo::kLineBytes == 0);
+    return bytes;
+}
 inline constexpr uint32_t kernel_state_base = TENSOR_PREFETCHER_STATE_BASE;
 inline constexpr uint32_t kernel_state_size = TENSOR_PREFETCHER_STATE_SIZE;
 
@@ -331,6 +355,8 @@ struct TensorStream : StageGeometry {
     uint32_t num_receivers = 0;
     // Blocks of each of the tensor's groups per receiver; a group selector decides how many groups arrive.
     uint32_t block_count = 0;
+    // The most blocks one read or one write to a receiver moves: its 1/stage_runs_per_share() of a share.
+    uint32_t share_run_blocks = 1;
     uint8_t lane[fifo::kMaxReceivers];
     uint8_t receiver_in_lane[fifo::kMaxReceivers];
 
@@ -344,7 +370,11 @@ struct TensorStream : StageGeometry {
     static uint32_t max_run_blocks(uint32_t block_bytes) {
         return block_bytes >= kMaxRunBytes ? 1 : kMaxRunBytes / block_bytes;
     }
+#ifdef TENSOR_PREFETCHER_BENCH_MAX_RUN_BYTES
+    static constexpr uint32_t kMaxRunBytes = TENSOR_PREFETCHER_BENCH_MAX_RUN_BYTES;
+#else
     static constexpr uint32_t kMaxRunBytes = 256 * 1024;
+#endif
 };
 
 // How many blocks of `footprint` bytes fit in `bytes`, at most `max_blocks`. Divides only when fewer than
@@ -423,8 +453,10 @@ FORCE_INLINE void plan_tensor(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_
             stream.receiver_in_lane[i] = r;
         }
     }
-    stream.share_bytes = fifo::stage_share_bytes(stage_ring_size, stream.num_receivers);
+    stream.share_bytes = fifo::stage_share_bytes(stage_ring_bytes(), stream.num_receivers);
     stream.block_footprint = fifo::stage_block_footprint(stream.block_bytes);
+    const uint32_t run_bytes = stream.share_bytes / stage_runs_per_share();
+    stream.share_run_blocks = run_bytes < stream.block_footprint ? 1 : run_bytes / stream.block_footprint;
     // The host checks the fit at queue time.
     ASSERT(stream.block_bytes <= fifo::max_stage_block_bytes(stream.share_bytes));
 }

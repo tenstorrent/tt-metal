@@ -53,6 +53,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <type_traits>
 #include <utility>
 
@@ -60,9 +61,13 @@
 #include "api/dataflow/noc.h"
 #include "api/debug/assert.h"
 #include "api/debug/waypoint.h"
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_bench.h"
 #include "tt_metal/impl/buffers/kernels/tensor_prefetcher_fifo_device.h"
 
 namespace tensor_prefetcher {
+
+namespace tb = tt::tt_metal::tensor_prefetcher_bench;
+using bench::reader_profile;
 
 static_assert(fifo::kMaxReceivers <= 32, "A pass tracks its receivers in one 32-bit mask");
 
@@ -136,6 +141,7 @@ struct releases_blocks<BlockSource, std::void_t<decltype(std::declval<BlockSourc
 // Returns whether any pass landed.
 template <typename BlockSource>
 FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
+    const uint32_t t0 = reader_profile.now();
     bool landed = false;
     Noc noc;
     while (state.queue.in_flight > 0 && noc.is_read_trid_flushed(kTrids[state.queue.oldest])) {
@@ -155,6 +161,7 @@ FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
         state.queue.pop();
         landed = true;
     }
+    reader_profile.add_since(tb::kStageLandCycles, t0);
     return landed;
 }
 
@@ -190,10 +197,17 @@ bool stage_tensor(
     for (uint32_t i = 0; i < stream.num_receivers; ++i) {
         next_block[i] = 0;
     }
-    const uint32_t max_run_blocks = reads_runs<BlockSource>::value ? stream.max_run_blocks() : 1;
+    const uint32_t max_run_blocks =
+        reads_runs<BlockSource>::value ? std::min(stream.max_run_blocks(), stream.share_run_blocks) : 1;
     uint32_t to_issue = stream.num_receivers * blocks;
+    bench::refresh_mode();
+    bench::refresh_pmc();
+    const uint32_t t_tensor = reader_profile.now();
+    [[maybe_unused]] const uint32_t i_tensor = reader_profile.instret();
+    [[maybe_unused]] const auto pmc_tensor = reader_profile.pmc();
     WAYPOINT("TRSW");
     while (to_issue > 0) {
+        reader_profile.add(tb::kStageLoops);
         bool progressed = land_passes(state, source);
         bool waiting_on_pusher = false;
         if (!state.queue.full()) {
@@ -211,6 +225,7 @@ bool stage_tensor(
                     cursor.run_blocks(stream, blocks_left < max_run_blocks ? blocks_left : max_run_blocks);
                 uint32_t free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
                 if (free_bytes < cursor.run_bytes_taken(stream, longest)) {
+                    reader_profile.add(tb::kStagePushedReloads);
                     state.pushed_seen[i] = state.staged[i] - stage_counts::unpushed(i);
                     free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
                     if (free_bytes < first_taken) {
@@ -229,17 +244,21 @@ bool stage_tensor(
                 }
                 state.issued[i] += cursor.run_bytes_taken(stream, num_blocks);
                 const uint32_t dst = stream.stage_addr(i, cursor.place_run(stream, num_blocks));
+                const uint32_t t_read = reader_profile.now();
                 if constexpr (reads_runs<BlockSource>::value) {
                     source.read(i, next_block[i], num_blocks, dst);
                 } else {
                     source.read(i, next_block[i], dst);
                 }
+                reader_profile.add_since(tb::kStageReadIssueCycles, t_read);
+                reader_profile.add(tb::kStageReads);
                 state.pass_blocks[slot][i] = static_cast<uint16_t>(num_blocks);
                 next_block[i] += num_blocks;
                 to_issue -= num_blocks;
                 reading |= 1u << i;
             }
             if (reading != 0) {
+                reader_profile.add(tb::kStagePasses);
                 state.pass_receivers[slot] = reading;
                 state.pass_geometry[slot] = stream;
                 state.queue.push();
@@ -250,9 +269,12 @@ bool stage_tensor(
             // Nothing landed and nothing to read. The waypoint says whether every id has a pass in flight (TRSL),
             // a receiver's share waits for the pusher to send what it holds (TRSP), or every unfinished receiver
             // waits for the block source (TRSB).
+            reader_profile.add(tb::kStageIdleLoops);
             if (state.queue.full()) {
+                reader_profile.add(tb::kStageQueueFullLoops);
                 WAYPOINT("TRSL");
             } else if (waiting_on_pusher) {
+                reader_profile.add(tb::kStageWaitPusherLoops);
                 WAYPOINT("TRSP");
             } else {
                 WAYPOINT("TRSB");
@@ -265,18 +287,32 @@ bool stage_tensor(
         }
         WAYPOINT("TRSW");
     }
+    reader_profile.add_since(tb::kStageTensorCycles, t_tensor);
+    reader_profile.add_since_instret(tb::kStageTensorInstret, i_tensor);
+    reader_profile.add_since_pmc(tb::kStagePmc, pmc_tensor);
+    reader_profile.publish();
     WAYPOINT("TRSD");
     return true;
 }
 
+// How the stage ring is laid out: for how many receivers, and each one's share. Both are 0 before the first request.
+struct StageLayout {
+    uint32_t num_receivers = 0;
+    uint32_t share_bytes = 0;
+
+    bool fits(const TensorStream& stream) const {
+        return stream.num_receivers == num_receivers && stream.share_bytes == share_bytes;
+    }
+};
+
 // Stages every tensor of a PREFETCH slot, one tensor at a time, and returns once every block has landed.
-// `layout_receivers` is the receiver count the stage ring is laid out for (0 before the first request); a request
-// for a different count first waits for the pusher to empty the ring. False if termination was requested.
+// `layout` is how the stage ring is laid out; a request for a different receiver count, or after the host has
+// changed the ring's size, first waits for the pusher to empty the ring. False if termination was requested.
 template <typename BlockSource>
 bool stage_request(
     const FifoConsumer& requests,
     volatile tt_l1_ptr fifo::SlotHeader* slot,
-    uint32_t& layout_receivers,
+    StageLayout& layout,
     ReaderState& state,
     BlockSource& source) {
     ASSERT(slot->num_lanes > 0);
@@ -284,17 +320,20 @@ bool stage_request(
     if (header->base.cmd_id != tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH) {
         return true;  // DRAIN is the pusher's alone.
     }
+    const uint32_t t_request = reader_profile.now();
     const uint32_t num_tensors = header->prefetch.num_entries;
     TensorStream stream;
     for (uint32_t e = 0; e < num_tensors; ++e) {
+        const uint32_t t_boundary = reader_profile.now();
         plan_tensor(slot, e, stream);
-        if (stream.num_receivers != layout_receivers) {
-            // Every tensor of a request has the same receivers, so this is its first tensor.
+        if (!layout.fits(stream)) {
+            // Every tensor of a request has the same receivers, and the ring's size changes only between requests,
+            // so this is its first tensor.
             ASSERT(e == 0);
-            if (!wait_for_pusher(requests, layout_receivers)) {
+            if (!wait_for_pusher(requests, layout.num_receivers)) {
                 return false;
             }
-            layout_receivers = stream.num_receivers;
+            layout = {.num_receivers = stream.num_receivers, .share_bytes = stream.share_bytes};
             state.empty_shares();
         }
         uint32_t blocks = 0;
@@ -307,21 +346,27 @@ bool stage_request(
             return false;
         }
         source.begin_tensor(slot, e, stream, blocks);
+        reader_profile.add_since(tb::kStageBoundaryCycles, t_boundary);
         if (!stage_tensor(requests, stream, blocks, source, state)) {
             return false;
         }
     }
     // Nothing stays in flight past the request: the next one may lay the ring out for other receivers, or not come.
-    return land_all_passes(requests, state, source);
+    const bool served = land_all_passes(requests, state, source);
+    reader_profile.add_since(tb::kStageRequestCycles, t_request);
+    return served;
 }
 
 // Serves the request FIFO, staging every PREFETCH slot's blocks from `source`, until termination.
 template <typename BlockSource>
 void run_reader(BlockSource& source) {
+#if defined(TENSOR_PREFETCHER_BENCH_MICRO) && defined(ARCH_QUASAR)
+    bench::run_reader_micro();
+#endif
     stage_counts::reset();
-    uint32_t layout_receivers = 0;
+    StageLayout layout;
     serve_requests([&](const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {
-        return stage_request(requests, slot, layout_receivers, reader_state, source);
+        return stage_request(requests, slot, layout, reader_state, source);
     });
 }
 

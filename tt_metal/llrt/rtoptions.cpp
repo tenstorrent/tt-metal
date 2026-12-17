@@ -310,6 +310,11 @@ enum class EnvVarID {
     // ========================================
     TT_METAL_SHM_TRACKING_DISABLED,  // Shared memory tracking for memory monitor tools (0 enables it)
     TT_METAL_SHM_VERBOSE,            // Enable verbose logging for SHM tracking
+
+    // ========================================
+    // BENCHMARKING
+    // ========================================
+    TT_METAL_TENSOR_PREFETCHER_BENCH,  // Bench-only defines for the dispatch-engine Tensor prefetcher kernels
 };
 
 // Environment variable name for TT-Metal root directory
@@ -2509,6 +2514,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: 0 (disabled)
         // Usage: export TT_METAL_SHM_VERBOSE=1
         case EnvVarID::TT_METAL_SHM_VERBOSE: this->shm_verbose = is_env_enabled(value); break;
+
+        // TT_METAL_TENSOR_PREFETCHER_BENCH
+        // Benchmarking only: comma-separated NAME or NAME=VALUE items, each compiled into the dispatch-engine Tensor
+        // prefetcher kernels as TENSOR_PREFETCHER_BENCH_<NAME> (VALUE defaults to 1). Never set in production; see
+        // tt_metal/impl/buffers/kernels/tensor_prefetcher_bench.h for the names.
+        // Default: unset
+        // Usage: export TT_METAL_TENSOR_PREFETCHER_BENCH=FAKE_DRAM=1,PROFILE
+        case EnvVarID::TT_METAL_TENSOR_PREFETCHER_BENCH: this->tensor_prefetcher_bench = value; break;
     }
 }
 

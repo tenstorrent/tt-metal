@@ -33,9 +33,11 @@
 #include "api/debug/assert.h"
 #include "api/debug/waypoint.h"
 #include "dev_mem_map.h"
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_bench.h"
 #include "tt_metal/impl/buffers/kernels/tensor_prefetcher_fifo_device.h"
 
 namespace fifo = tt::tt_metal::tensor_prefetcher_fifo;
+namespace tb = tt::tt_metal::tensor_prefetcher_bench;
 using experimental::DramSenderConfigPage;
 using experimental::PrefetcherPipe;
 using tensor_prefetcher::blocks_in;
@@ -47,6 +49,7 @@ using tensor_prefetcher::stage_ring_base;
 namespace stage_counts = tensor_prefetcher::stage_counts;
 using tensor_prefetcher::TensorStream;
 using tensor_prefetcher::TridQueue;
+using tensor_prefetcher::bench::pusher_profile;
 
 static_assert(!tensor_prefetcher::kPlansBlocks, "The pusher sends what a kernel before it planned");
 
@@ -235,7 +238,7 @@ FORCE_INLINE void prepare_writes() {
 FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint32_t trid) {
     DEBUG_SANITIZE_NOC_TXN_ID(noc_index, trid);
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
-#if defined(NOC_API_V1)
+#if defined(NOC_API_V1) || defined(TENSOR_PREFETCHER_BENCH_ISSUE_FULL)
     ncrisc_noc_fast_write_any_len<noc_mode, true>(
         noc_index, write_cmd_buf, src, dst, len, NOC_UNICAST_WRITE_VC, false, false, 1, true, false, trid);
 #else
@@ -293,9 +296,11 @@ public:
         if (pipes_ && !pipes_->carries(slot) && !finish(requests)) {
             return false;
         }
+        const uint32_t t_request = pusher_profile.now();
         const uint32_t num_tensors = header->prefetch.num_entries;
         TensorStream stream;
         for (uint32_t e = 0; e < num_tensors; ++e) {
+            const uint32_t t_boundary = pusher_profile.now();
             tensor_prefetcher::plan_tensor(slot, e, stream);
             if (stream.num_receivers != layout_receivers_ || stream.share_bytes != layout_share_bytes_) {
                 // Every tensor of a request has the same receivers, and the ring's size changes only between
@@ -316,10 +321,12 @@ public:
             uint32_t blocks = 0;
             prepare_writes();
             issue_tail();
+            const uint32_t t_plan = pusher_profile.now();
             if (!tensor_prefetcher::wait_for_tensor_blocks(requests, slot, e, blocks, [&] { return credit_sent(); })) {
                 abandon();
                 return false;
             }
+            pusher_profile.add_since(tb::kPushPlanWaitCycles, t_plan);
             // A selector that picks no group leaves nothing to send, and the pipes keep the entry size they had.
             if (blocks == 0) {
                 continue;
@@ -330,6 +337,7 @@ public:
                 }
                 pipes_.emplace(slot, num_lanes, stream.block_bytes, rx_);
             }
+            pusher_profile.add_since(tb::kPushBoundaryCycles, t_boundary);
             if (!push_tensor(requests, stream, blocks)) {
                 return false;
             }
@@ -341,7 +349,9 @@ public:
         const bool next_continues =
             next != nullptr && next->command == fifo::kSlotRequest && pipes_ && pipes_->carries(next) &&
             LanePage(next, 0).header()->base.cmd_id == tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH;
-        return next_continues || finish(requests);
+        const bool served = next_continues || finish(requests);
+        pusher_profile.add_since(tb::kPushRequestCycles, t_request);
+        return served;
     }
 
     // Credits every run in flight and closes the pipes, which persists their cursors. False if termination was
@@ -377,6 +387,7 @@ private:
     // their receivers' cursors take them in. Each run's last packet carries the NoC flush tag, so its receiver commits
     // the run before the credit. Leaving L1 is also what frees the run's stage bytes. Returns whether any was credited.
     [[gnu::hot, gnu::noinline]] bool credit_sent() {
+        const uint32_t t0 = pusher_profile.now();
         bool credited = false;
         // The newest run waits for its held-back last packet (issue_tail) before it can leave.
         const uint32_t held_back = tail_.pending ? 1 : 0;
@@ -387,6 +398,7 @@ private:
             // The pipe's credit (PrefetcherPipe::ReceiverRing). Its sent and cursor words are written back once, when
             // LanePipes closes: nothing reads them while it is open.
             x.sent += run.units;
+            [[maybe_unused]] const uint32_t t_atomic = pusher_profile.now();
             noc_fast_atomic_increment<noc_mode>(
                 noc_index,
                 write_at_cmd_buf,
@@ -397,23 +409,28 @@ private:
                 false /*linked*/,
                 true /*posted*/,
                 MEM_NOC_ATOMIC_RET_VAL_ADDR);
+            pusher_profile.add_since(tb::kPushCreditAtomicCycles, t_atomic);
             x.inflight_units -= run.units;
             --x.runs;
             stage_counts::add_pushed(run.receiver, run.pushed - x.pushed);
             x.pushed = run.pushed;
             queue_.pop();
             credited = true;
+            pusher_profile.add(tb::kPushCredits);
         }
+        pusher_profile.add_since(tb::kPushCreditCycles, t0);
         return credited;
     }
 
     // Issues the newest run's flush-tagged last packet, if it is still held back.
     void issue_tail() {
         if (tail_.pending) {
+            [[maybe_unused]] const uint32_t t0 = pusher_profile.now();
             noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/true);
             write_with_trid(tail_.src, tail_.dst, tail_.len, tail_.trid);
             noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
             tail_.pending = false;
+            pusher_profile.add_since(tb::kPushTailCycles, t0);
         }
     }
 
@@ -431,9 +448,13 @@ private:
         }
         // A cached read is an L2 hit where the uncached word costs an L1 round trip, and usually current: each ack is
         // a snooped write. One that lags only shows less room, so the uncached word settles a count that looks short.
+#if defined(TENSOR_PREFETCHER_BENCH_ACK_UNCACHED)
+        if (true) {
+#else
         x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr);
         used = x.sent - x.acked_seen + x.inflight_units;
         if (used + want * units_per_block > ring.total_units) {
+#endif
             x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr + MEM_L1_UNCACHED_BASE);
             used = x.sent - x.acked_seen + x.inflight_units;
         }
@@ -495,7 +516,7 @@ private:
         const uint32_t footprint = stream.block_footprint;
         const uint32_t share_bytes = stream.share_bytes;
         // Blocks lie back to back in a share, so one write moves several, only when their footprint is their size.
-        const uint32_t contiguous_blocks = footprint == entry_size ? TensorStream::max_run_blocks(entry_size) : 1;
+        const uint32_t contiguous_blocks = footprint == entry_size ? stream.share_run_blocks : 1;
         uint32_t to_write = num_receivers * blocks;
         prepare_writes();
         // Plan each receiver's first run for this tensor's blocks, from where its last run ended.
@@ -506,9 +527,17 @@ private:
         }
         // The receiver a scan for new runs starts from, which moves on every scan.
         uint32_t first_receiver = 0;
+        tensor_prefetcher::bench::refresh_mode();
+        tensor_prefetcher::bench::refresh_pmc();
+        const uint32_t t_tensor = pusher_profile.now();
+        [[maybe_unused]] const uint32_t i_tensor = pusher_profile.instret();
+        [[maybe_unused]] const auto pmc_tensor = pusher_profile.pmc();
         WAYPOINT("TPPW");
         while (to_write > 0) {
+            pusher_profile.add(tb::kPushLoops);
             bool progressed = credit_sent();
+            [[maybe_unused]] const uint32_t t_scan = pusher_profile.now();
+            [[maybe_unused]] uint32_t t_excluded = 0;
             // Start runs while a slot is free: to each receiver with blocks staged and room in its ring, as many of
             // its staged blocks as lie back to back in its share and fit in its ring before the ring's end, in one
             // write placed after its runs in flight.
@@ -523,6 +552,7 @@ private:
                 // whole runs, and a run never crosses the share's end, so every staged byte past the skipped ones is
                 // another block's footprint up to the end of the share. The unpushed bytes count the runs in flight.
                 uint32_t num_blocks = x.run_blocks;
+                pusher_profile.add(tb::kPushStagedReloads);
                 const uint32_t staged_bytes = x.pushed + stage_counts::unpushed(i) - x.written;
                 if (staged_bytes < x.run_need) {
                     if (staged_bytes < x.run_skip + footprint) {
@@ -531,13 +561,20 @@ private:
                     num_blocks = (staged_bytes - x.run_skip) / footprint;
                 }
                 const LaneRing& ring = pipes_->lane_ring(x.lane);
+                const uint32_t t_space = pusher_profile.now();
                 num_blocks = ring_space(x, ring, entry_size, units_per_block, num_blocks);
+                if constexpr (tensor_prefetcher::bench::kProfile) {
+                    const uint32_t d = pusher_profile.now() - t_space;
+                    pusher_profile.add(tb::kPushSpaceCycles, d);
+                    t_excluded += d;
+                }
                 if (num_blocks == 0) {
                     waiting_on_receiver = true;
                     continue;
                 }
                 const uint32_t slot = queue_.next();
                 const uint32_t trid = kTrids[slot];
+                const uint32_t t_issue = pusher_profile.now();
                 // The previous run's last packet goes out now, so its payload streamed while this run was planned.
                 issue_tail();
                 const uint32_t len = num_blocks * entry_size;
@@ -555,6 +592,13 @@ private:
                 tail_.len = len - head;
                 tail_.trid = trid;
                 tail_.pending = true;
+                if constexpr (tensor_prefetcher::bench::kProfile) {
+                    const uint32_t d = pusher_profile.now() - t_issue;
+                    pusher_profile.add(tb::kPushIssueCycles, d);
+                    t_excluded += d;
+                    pusher_profile.add(tb::kPushRuns);
+                    pusher_profile.add(tb::kPushBlocks, num_blocks);
+                }
                 // A write that reaches the ring's end is credited the gap after it, and the next starts at the base.
                 uint32_t units = num_blocks * units_per_block;
                 const uint32_t end = x.next_offset + len;
@@ -580,33 +624,47 @@ private:
                 to_write -= num_blocks;
                 progressed = true;
             }
+            if constexpr (tensor_prefetcher::bench::kProfile) {
+                pusher_profile.add(tb::kPushScanCycles, pusher_profile.now() - t_scan - t_excluded);
+            }
             first_receiver = first_receiver + 1 == num_receivers ? 0 : first_receiver + 1;
             if (!progressed) {
+                pusher_profile.add(tb::kPushIdleLoops);
+                [[maybe_unused]] const uint32_t t_idle = pusher_profile.now();
                 if (tail_.pending) {
                     // Nothing else to do: finish the newest run, so it can be credited.
                     issue_tail();
+                    pusher_profile.add_since(tb::kPushIdleCycles, t_idle);
                     continue;
                 }
                 // Nothing to credit or write. The waypoint says whether writes in flight are what is left (TPPF), a
                 // staged block waits for its receiver to free ring space (TPPC), or every unfinished receiver with a
                 // free run slot waits for the reader to stage its next block (TPPR).
                 if (queue_.in_flight != 0) {
+                    pusher_profile.add(tb::kPushWaitFlightLoops);
                     WAYPOINT("TPPF");
                 } else if (waiting_on_receiver) {
+                    pusher_profile.add(tb::kPushWaitReceiverLoops);
                     WAYPOINT("TPPC");
                 } else {
+                    pusher_profile.add(tb::kPushWaitReaderLoops);
                     WAYPOINT("TPPR");
                 }
                 if (requests.terminate_requested()) {
                     abandon();
                     return false;
                 }
+                pusher_profile.add_since(tb::kPushIdleCycles, t_idle);
                 continue;
             }
             WAYPOINT("TPPW");
         }
         // The last run's last packet goes out now: the next tensor may be a while coming.
         issue_tail();
+        pusher_profile.add_since(tb::kPushTensorCycles, t_tensor);
+        pusher_profile.add_since_instret(tb::kPushTensorInstret, i_tensor);
+        pusher_profile.add_since_pmc(tb::kPushPmc, pmc_tensor);
+        pusher_profile.publish();
         WAYPOINT("TPPD");
         return true;
     }
@@ -665,6 +723,9 @@ static_assert(
 }  // namespace
 
 void kernel_main() {
+#if defined(TENSOR_PREFETCHER_BENCH_MICRO) && defined(ARCH_QUASAR)
+    tensor_prefetcher::bench::run_pusher_micro();
+#endif
     // The reader resets the stage counts as it starts.
     WAYPOINT("TPCW");
     while (!tensor_prefetcher::stage_counts::ready()) {

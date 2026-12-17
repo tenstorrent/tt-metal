@@ -83,7 +83,20 @@ public:
         ASSERT(block == selected_[i] * block_count_ + group_block_[i]);
         uint32_t dram_addr =
             slab_base_[i] + groups_.group(selected_[i]) * group_stride_ + group_block_[i] * block_dram_stride_;
-        if (block_dram_stride_ == block_bytes_) {
+#if defined(TENSOR_PREFETCHER_BENCH_FAKE_DRAM)
+        // Benchmarking (tensor_prefetcher_bench.h): the same reads with the same ids, from a worker's L1 (1) or 64 B
+        // of it (2), so DRAM does not set the pace; unless the host's mode word says to read DRAM.
+        if ((tensor_prefetcher::bench::mode & tt::tt_metal::tensor_prefetcher_bench::kModeRealSource) == 0) {
+            noc_async_read(
+                get_noc_addr(
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_X,
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_Y,
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_ADDR),
+                dst,
+                TENSOR_PREFETCHER_BENCH_FAKE_DRAM == 2 ? 64 : num_blocks * block_bytes_);
+        } else
+#endif
+            if (block_dram_stride_ == block_bytes_) {
             noc_async_read(get_noc_addr_from_bank_id<true>(bank_[i], dram_addr), dst, num_blocks * block_bytes_);
         } else {
             // Strip per-tile DRAM alignment padding (e.g. 544 B MXFP4 / 1056 B MXFP8 tiles stored at

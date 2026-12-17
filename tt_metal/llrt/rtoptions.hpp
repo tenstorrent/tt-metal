@@ -528,6 +528,9 @@ class RunTimeOptions {
     bool shm_tracking_disabled = true;
     bool shm_verbose = false;
 
+    // TT_METAL_TENSOR_PREFETCHER_BENCH, unparsed.
+    std::string tensor_prefetcher_bench;
+
     SanitizerSettings sanitizer_settings;
 
 public:
@@ -631,6 +634,12 @@ public:
 
     bool get_shm_tracking_disabled() const { return shm_tracking_disabled; }
     bool get_shm_verbose() const { return shm_verbose; }
+
+    // Benchmarking only: the dispatch-engine Tensor prefetcher's bench defines, unparsed
+    // (TT_METAL_TENSOR_PREFETCHER_BENCH).
+    const std::string& get_tensor_prefetcher_bench() const { return tensor_prefetcher_bench; }
+    // Benchmarking only: takes effect when fast dispatch next builds its kernels (the next device open).
+    void set_tensor_prefetcher_bench(const std::string& value) { tensor_prefetcher_bench = value; }
 
     // Info from inspector environment variables, setters included so that user
     // can override with a SW call.
