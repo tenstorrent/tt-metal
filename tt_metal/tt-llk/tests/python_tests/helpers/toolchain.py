@@ -1,13 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""The SFPI toolchain a session compiles with: where it is and which release it is.
+"""The SFPI toolchain a session compiles with: where it is and which build it is.
 
 SFPI is released far more often than the harness changes, so the harness does
 not carry or pin it. It takes the toolchain from ``LLK_SFPI_ROOT`` or finds it,
-reads the release from the compiler and requires only ``MIN_SFPI_VERSION``. A
-release other than the one ``LLK_HOME`` pins (``tests/sfpi-version``) is
+reads the build from the compiler and requires only ``MIN_SFPI_VERSION``. A
+build other than the one ``LLK_HOME`` pins (``tests/sfpi-version``) is
 reported, and is an error only with ``LLK_SFPI_STRICT=1``; so is, under that
-variable, a toolchain that cannot be shown to be the pinned release.
+variable, a tree with no pin to check the toolchain against.
+
+Releases are not the only builds SFPI ships: a trial toolchain is named for the
+release it was built from (``8.7.0-commute``) or for no release at all
+(``replay-69849``). That name is what ``sfpi-version`` pins and what the
+compiler reports, so builds are told apart by name. The release that orders a
+build against the minimum is read out of its name, and for the pin out of
+``sfpi_base`` when the name holds none.
 """
 
 from __future__ import annotations
@@ -31,19 +38,43 @@ SYSTEM_SFPI_ROOT = Path("/opt/tenstorrent/sfpi")
 MIN_SFPI_VERSION = (8, 2, 0)
 
 _COMPILER = Path("compiler") / "bin" / "riscv-tt-elf-g++"
-# ``riscv-tt-elf-g++ --version`` starts ``riscv-tt-elf-g++ (tenstorrent/sfpi:7.95.0[1101]) 15.1.0``.
+# ``riscv-tt-elf-g++ --version`` starts ``riscv-tt-elf-g++ (tenstorrent/sfpi:8.7.0[1178]) 16.2.0``:
+# the build's name, then the build number in brackets.
 _BANNER_MARK = "tenstorrent/sfpi:"
 
 
-class SfpiVersion(NamedTuple):
-    """An SFPI release as its compiler reports it."""
+def _release_of(name: str) -> Optional[tuple[int, ...]]:
+    """The MAJOR.MINOR.MICRO an SFPI build's name starts with, or None when it names no release.
 
-    text: str  # as printed, e.g. "7.95.0[1101]"
-    # None for a build that is not MAJOR.MINOR.MICRO: a trial toolchain, which cannot be ordered.
+    A release is its own name (``8.7.0``); a trial carries the release it was built from
+    (``8.7.0-commute``), or no release at all (``replay-69849``). An ``-rc`` build is the one
+    name this reads generously: it is the work before its release, not after it.
+    """
+    numbers = name.partition("-")[0].split(".")
+    if len(numbers) == 3 and all(number.isdecimal() for number in numbers):
+        return tuple(int(number) for number in numbers)
+    return None
+
+
+class SfpiVersion(NamedTuple):
+    """An SFPI build as its compiler reports it."""
+
+    text: str  # as printed, e.g. "8.7.0-commute[1174]"
+    name: str  # the build, without its build number: "8.7.0-commute", as a tree pins it
+    # None for a build whose name holds no release: nothing orders it against the minimum.
     release: Optional[tuple[int, ...]]
 
     def __str__(self) -> str:
         return self.text
+
+
+class SfpiPin(NamedTuple):
+    """The SFPI build a tree pins, as its ``tests/sfpi-version`` gives it."""
+
+    name: str  # sfpi_version, the build to install
+    # The release sfpi_version names, else the one sfpi_base does: a trial's base release,
+    # which the compiler's banner need not carry. None when neither names one.
+    release: Optional[tuple[int, ...]]
 
 
 def in_tree_sfpi_root(llk_home: Path) -> Path:
@@ -88,29 +119,24 @@ def missing_sfpi_message(llk_home: Path) -> str:
     )
     return (
         f"No SFPI toolchain found. Looked for:\n{tried}\n"
-        f"Install the release LLK_HOME pins (tests/sfpi-version) and set {SFPI_ROOT_ENV} to its root, "
+        f"Install the build LLK_HOME pins (tests/sfpi-version) and set {SFPI_ROOT_ENV} to its root, "
         "the directory that holds compiler/ and include/."
     )
 
 
 def parse_sfpi_banner(banner: str) -> SfpiVersion:
-    """The release in the first line of ``riscv-tt-elf-g++ --version``."""
+    """The build in the first line of ``riscv-tt-elf-g++ --version``."""
     _, mark, rest = banner.partition(_BANNER_MARK)
     text, closed, _ = rest.partition(")")
     if not (mark and closed and text):
         raise ValueError(f"not an SFPI compiler banner: {banner.splitlines()[:1]}")
-    numbers = text.partition("[")[0].split(".")
-    release = (
-        tuple(int(number) for number in numbers)
-        if len(numbers) == 3 and all(number.isdecimal() for number in numbers)
-        else None
-    )
-    return SfpiVersion(text=text, release=release)
+    name = text.partition("[")[0]
+    return SfpiVersion(text=text, name=name, release=_release_of(name))
 
 
 @lru_cache(maxsize=None)
 def installed_sfpi_version(root: Path) -> SfpiVersion:
-    """The release of the toolchain at ``root``, asked of its compiler."""
+    """The build of the toolchain at ``root``, asked of its compiler."""
     compiler = root / _COMPILER
     try:
         banner = subprocess.run(
@@ -131,19 +157,28 @@ def installed_sfpi_version(root: Path) -> SfpiVersion:
         raise RuntimeError(f"{compiler} is not an SFPI compiler: {error}") from error
 
 
-def pinned_sfpi_release(llk_home: Path) -> Optional[tuple[int, ...]]:
-    """The release ``LLK_HOME``'s ``tests/sfpi-version`` pins, or None when the tree has no readable pin."""
+def pinned_sfpi_build(llk_home: Path) -> Optional[SfpiPin]:
+    """The build ``LLK_HOME``'s ``tests/sfpi-version`` pins, or None when the tree has no readable pin.
+
+    A file of shell assignments: ``sfpi_version='8.7.0-commute'`` names the build to install,
+    and ``sfpi_base='8.7.0'`` the release a trial was built from, empty for a release itself.
+    This file is the one place that says both; a trial's compiler reports only its name.
+    """
     pin = Path(llk_home) / "tests" / "sfpi-version"
     if not pin.is_file():
         return None
-    # A file of shell assignments, one of them sfpi_version='7.96.0'.
+    assigned = {}
     for line in pin.read_text().splitlines():
-        name, assigned, value = line.partition("=")
-        if assigned and name.strip() == "sfpi_version":
-            numbers = value.strip().strip("'\"").split(".")
-            if all(number.isdecimal() for number in numbers):
-                return tuple(int(number) for number in numbers)
-    return None
+        field, is_assignment, value = line.partition("=")
+        if is_assignment:
+            assigned[field.strip()] = value.strip().strip("'\"")
+    name = assigned.get("sfpi_version")
+    if not name:
+        return None
+    return SfpiPin(
+        name=name,
+        release=_release_of(name) or _release_of(assigned.get("sfpi_base", "")),
+    )
 
 
 def sfpi_strict() -> bool:
@@ -177,26 +212,21 @@ def report_unusable_sfpi(error: RuntimeError) -> None:
 def check_sfpi(root: Path, llk_home: Path) -> SfpiVersion:
     """The toolchain at ``root`` is new enough for the harness; say so when it is not the one ``llk_home`` pins.
 
-    Under ``LLK_SFPI_STRICT=1`` only a toolchain shown to be the pinned release passes: a build
-    without a release number, or a tree without a readable pin, is an error as well.
+    Builds are compared by name, which is what both the compiler and the pin give for a release
+    and for a trial alike. Under ``LLK_SFPI_STRICT=1`` only the pinned build passes, and a tree
+    with no pin to check against is an error as well.
     """
     version = usable_sfpi_version(root)
-    pinned = pinned_sfpi_release(llk_home)
-    if version.release is None:
-        report_sfpi_drift(
-            f"SFPI {version} at {root} is not a numbered release; "
-            "it cannot be checked against the minimum or the pin."
-        )
-    elif pinned is None:
-        # Not drift, and nothing to say without strict: a tree need not pin a release.
+    pinned = pinned_sfpi_build(llk_home)
+    if pinned is None:
+        # Not drift, and nothing to say without strict: a tree need not pin a build.
         if sfpi_strict():
             raise RuntimeError(
                 f"LLK_HOME has no readable pin (tests/sfpi-version) to check SFPI {version} at {root} "
-                f"against, and {SFPI_STRICT_ENV}=1 requires the pinned release."
+                f"against, and {SFPI_STRICT_ENV}=1 requires the pinned build."
             )
-    elif pinned != version.release:
-        pin = ".".join(str(number) for number in pinned)
+    elif pinned.name != version.name:
         report_sfpi_drift(
-            f"SFPI {version} at {root} is not the release LLK_HOME pins ({pin}, tests/sfpi-version)."
+            f"SFPI {version} at {root} is not the build LLK_HOME pins ({pinned.name}, tests/sfpi-version)."
         )
     return version
