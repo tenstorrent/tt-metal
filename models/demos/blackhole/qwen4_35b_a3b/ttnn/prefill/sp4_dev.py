@@ -598,6 +598,7 @@ class Sp4Ops:
         """P0 (D-441): the chunk is through every layer, so its QSA position tables (keyed by (p0, n); the next chunk has other keys) are dead: free them now instead of at the request end
         (7.0 GB/chip at a 15999 prompt, 40 GB at 32K, ``qsa_prefill.sparse_table_bytes``).  ``QWEN4_PF_P0=0`` (the old order) and ``KEEP_PREP_ENV`` = 1 (tables cached across requests) keep them.
         """
+        self.steady.note_chunk((getattr(ci.chunk, "start", None), getattr(ci.chunk, "end", None)))
         free = os.environ.get(P0_ENV, "1") == "1" and os.environ.get(KEEP_PREP_ENV, "0") != "1"
         qps = [L.qp for L in self.layers if L.qp is not None]
         stores = list({id(q._store): q._store for q in qps}.values())

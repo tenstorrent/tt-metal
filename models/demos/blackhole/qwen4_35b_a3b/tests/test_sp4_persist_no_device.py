@@ -502,3 +502,24 @@ def test_a_pooled_replay_between_chunks_is_not_a_late_allocation(monkeypatch):
         assert persist_guard.LATE == []
     finally:
         persist_guard.request_end()
+
+
+def test_eval22_foreign_chunk_first_shape_is_not_billed_as_a_repeat_leak(monkeypatch):
+    """eval22 (D-811): (lane 1, n 486) repeated and 'grew' +16384 B/bank because chunks of OTHER in-flight requests (new (start, end) shapes) ran since the previous mark.  Under QWEN4_SPEC_CHUNKED_PREFILL=1
+    that is a first-use warning; a repeat with only already-seen chunk shapes that grows is still a leak; flag off = old behaviour.
+    """
+    for flag, excused in (("1", True), ("0", False)):
+        monkeypatch.setenv(persist_guard.CHUNKED_ENV, flag)
+        persist_guard.LATE.clear(), persist_guard.FIRST_USE.clear()
+        seq = iter([(100, 1), (110, 1), (130, 1), (140, 1), (150, 1)])
+        st = persist_guard.Steady(lambda: next(seq))
+        k = (1, 486, ((0, 486),))
+        st.mark("r")  # baseline
+        st.note_chunk((0, 486))
+        st.mark("r", k)  # first use: +10 warning
+        st.note_chunk((131072, 135168))  # another request's chunk, first time
+        st.mark("r", k)  # repeat, +20
+        assert (persist_guard.LATE == []) is excused
+        st.note_chunk((0, 486)), st.note_chunk((131072, 135168))  # nothing new ran
+        st.mark("r", k)  # repeat, +10: a leak either way
+        assert len(persist_guard.LATE) == (1 if excused else 2)

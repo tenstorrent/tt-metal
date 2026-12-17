@@ -32,6 +32,7 @@ FIRST_USE_LOG = logging.getLogger(
 )  # the first-use growth WARNING: a name WITHOUT the gate string (see the module docstring)
 STRICT_ENV = "QWEN4_PREFILL_STRICT"
 BYTES_RAISE_ENV = "QWEN4_PERSIST_BYTES_RAISE"
+CHUNKED_ENV = "QWEN4_SPEC_CHUNKED_PREFILL"  # 1: interleaved chunked prefill: a chunk shape first run since the previous mark excuses the growth (``Steady.note_chunk``)
 TRACE_ENV = "QWEN4_PERSIST_TRACE"  # 1: print the DRAM bytes per bank and the delta at every step of an SP4 request (attribution of a byte-net hit; diagnostic only)
 LATE: list = []  # (what, key) of every late allocation seen by this process
 FIRST_USE: list = (
@@ -108,14 +109,24 @@ class Steady:
 
     def __init__(self, probe):
         self.probe, self.prev, self.seen = probe, None, set()
+        self.chunks, self.new_chunk = set(), False
+
+    def note_chunk(self, geom) -> None:
+        """eval22 (D-811): under ``QWEN4_SPEC_CHUNKED_PREFILL=1`` chunks of several requests interleave, so the DRAM growth since the previous mark may come from a chunk of ANOTHER in-flight request that
+        ran a (start, end) shape for the first time (its program binaries); the request finishing next would be billed for it and a repeat (lane, n) flagged as a leak.  Called by ``Sp4Ops.end_chunk``.
+        """
+        if os.environ.get(CHUNKED_ENV) == "1" and geom not in self.chunks:
+            self.chunks.add(geom)
+            self.new_chunk = True
 
     def mark(self, what: str, key=None) -> None:
         cur = self.probe()
         prev, self.prev = self.prev, cur
+        new_chunk, self.new_chunk = self.new_chunk, False
         if cur and prev and cur[1] == prev[1] and cur[0] > prev[0]:
             msg = f"{what}: +{cur[0] - prev[0]} B per bank since the previous request, no capture in between"
-            if (
-                key is not None and key not in self.seen
+            if key is not None and (
+                key not in self.seen or new_chunk
             ):  # first use of this (lane, n): the binaries of its new programs
                 FIRST_USE.append((key, cur[0] - prev[0]))
                 FIRST_USE_LOG.warning(

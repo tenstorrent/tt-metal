@@ -236,6 +236,7 @@ def test_run_chunk_calls_end_chunk_of_the_views_that_have_it(monkeypatch):
 def ops(layers):
     o = object.__new__(sp4_dev.Sp4Ops)
     o.layers, o.io = layers, None
+    o.steady = sp4_dev.persist_guard.Steady(lambda: None)
     return o
 
 

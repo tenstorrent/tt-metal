@@ -561,6 +561,7 @@ def test_end_chunk_frees_the_rows_tables_whatever_p0_and_keep_prep_say(monkeypat
     q2.__dict__.update(a.q.__dict__)  # the next QSA layer of the view: same store
     o = object.__new__(sp4_dev.Sp4Ops)
     o.layers, o.io = [SimpleNamespace(qp=a.q), SimpleNamespace(qp=q2)], None
+    o.steady = sp4_dev.persist_guard.Steady(lambda: None)
     monkeypatch.setenv(sp4_dev.persist_guard.TRACE_ENV, "1")
     monkeypatch.setattr(sp4_dev.persist_guard, "trace", lambda what, io: None)
     monkeypatch.setenv(sp4_dev.P0_ENV, "0")
