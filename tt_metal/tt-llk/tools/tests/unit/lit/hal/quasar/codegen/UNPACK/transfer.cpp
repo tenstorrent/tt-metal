@@ -42,29 +42,59 @@ extern "C" __attribute__((noinline, used)) void unpack_constants_srca_srcb()
 {
     unp::Unpacker0.tile<unp::DataValid::Set>(tdma::buffer_descriptor<0>, {.src_tile = 5u, .dst_tile = 12u});
     unp::Unpacker0.tile_inc<unp::DataValid::Keep, unp::Tile {.src_tile = 1u, .dst_tile = 2u}>(tdma::buffer_descriptor<1>);
-    unp::Unpacker0.face<unp::DataValid::Keep, unp::Face {.src_face = 2u, .dst_face = 1u}, tdma::L1TileStep::Step4, tdma::RegTileStep::Step2>(
-        tdma::buffer_descriptor<2>);
-    unp::Unpacker0.face_inc<unp::DataValid::Set, unp::Face {.src_face = 1u, .dst_face = 0u}, tdma::L1TileStep::Step1, tdma::RegTileStep::Step0>(
-        tdma::buffer_descriptor<3>);
-    unp::Unpacker0
-        .row<unp::DataValid::Keep, unp::Row {.src_row = 7u, .dst_row = 3u, .src_face = 1u, .dst_face = 2u}, tdma::L1TileStep::Step8, tdma::RegTileStep::Step1>(
-            tdma::buffer_descriptor<4>);
-    unp::Unpacker0.row_inc<
-        unp::DataValid::Set,
-        unp::Row {.src_row = 1u, .dst_row = 1u, .src_face = 0u, .dst_face = 0u},
-        tdma::L1TileStep::Step64,
-        tdma::RegTileStep::Step4>(tdma::buffer_descriptor<5>);
-    unp::Unpacker0.stride<unp::DataValid::Keep, 3u, 8u>(tdma::buffer_descriptor<6>, {.l1_row = 16u, .l1_tile = 5u});
-    unp::Unpacker0.stride_inc<unp::DataValid::Set, 1u, tdma::StrideTileStep::Step16, 0u>(tdma::buffer_descriptor<7>, {.l1_row = 0u});
+    constexpr unp::FaceConfig srca_face {
+        .dvalid   = unp::DataValid::Keep,
+        .src_face = 2u,
+        .dst_face = 1u,
+        .src_step = tdma::L1TileStep::Step4,
+        .dst_step = tdma::RegTileStep::Step2,
+    };
+    unp::Unpacker0.face<srca_face>(tdma::buffer_descriptor<2>);
+    constexpr unp::FaceConfig srca_face_inc {.dvalid = unp::DataValid::Set, .src_face = 1u, .dst_face = 0u, .src_step = tdma::L1TileStep::Step1};
+    unp::Unpacker0.face_inc<srca_face_inc>(tdma::buffer_descriptor<3>);
+    constexpr unp::RowConfig srca_row {
+        .dvalid   = unp::DataValid::Keep,
+        .src_row  = 7u,
+        .dst_row  = 3u,
+        .src_face = 1u,
+        .dst_face = 2u,
+        .src_step = tdma::L1TileStep::Step8,
+        .dst_step = tdma::RegTileStep::Step1,
+    };
+    unp::Unpacker0.row<srca_row>(tdma::buffer_descriptor<4>);
+    constexpr unp::RowConfig srca_row_inc {
+        .dvalid   = unp::DataValid::Set,
+        .src_row  = 1u,
+        .dst_row  = 1u,
+        .src_face = 0u,
+        .dst_face = 0u,
+        .src_step = tdma::L1TileStep::Step64,
+        .dst_step = tdma::RegTileStep::Step4,
+    };
+    unp::Unpacker0.row_inc<srca_row_inc>(tdma::buffer_descriptor<5>);
+    unp::Unpacker0.stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 3u, .dst_row_inc = 8u}>(
+        tdma::buffer_descriptor<6>, {.l1_row = 16u, .l1_tile = 5u});
+    constexpr unp::StrideIncConfig srca_stride_inc {
+        .dvalid      = unp::DataValid::Set,
+        .row_mask    = 1u,
+        .tile_step   = tdma::StrideTileStep::Step16,
+        .dst_row_inc = 0u,
+    };
+    unp::Unpacker0.stride_inc<srca_stride_inc>(tdma::buffer_descriptor<7>, {.l1_row = 0u});
 
     unp::Unpacker1.tile<unp::DataValid::Keep>(tdma::buffer_descriptor<8>, {.src_tile = 255u, .dst_tile = 511u});
     unp::Unpacker1.tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 4u, .dst_tile = 0u}>(tdma::buffer_descriptor<9>);
-    unp::Unpacker1.face<unp::DataValid::Set, unp::Face {.src_face = 3u, .dst_face = 2u}>(tdma::buffer_descriptor<10>);
-    unp::Unpacker1.face_inc<unp::DataValid::Keep, unp::Face {.src_face = 1u, .dst_face = 1u}, tdma::L1TileStep::Step32>(tdma::buffer_descriptor<11>);
-    unp::Unpacker1.row<unp::DataValid::Set, unp::Row {.src_row = 15u, .dst_row = 0u, .src_face = 3u, .dst_face = 0u}>(tdma::buffer_descriptor<12>);
-    unp::Unpacker1.row_inc<unp::DataValid::Keep, unp::Row {.src_row = 2u, .dst_row = 4u, .src_face = 1u, .dst_face = 1u}>(tdma::buffer_descriptor<13>);
-    unp::Unpacker1.stride<unp::DataValid::Set, 7u, 15u>(tdma::buffer_descriptor<14>, {.l1_row = 63u, .l1_tile = 7u});
-    unp::Unpacker1.stride_inc<unp::DataValid::Keep, 0u, tdma::StrideTileStep::Step128, 4u>(tdma::buffer_descriptor<15>, {.l1_row = 4u});
+    unp::Unpacker1.face<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 3u, .dst_face = 2u}>(tdma::buffer_descriptor<10>);
+    constexpr unp::FaceConfig srcb_face_inc {.dvalid = unp::DataValid::Keep, .src_face = 1u, .dst_face = 1u, .src_step = tdma::L1TileStep::Step32};
+    unp::Unpacker1.face_inc<srcb_face_inc>(tdma::buffer_descriptor<11>);
+    constexpr unp::RowConfig srcb_row {.dvalid = unp::DataValid::Set, .src_row = 15u, .dst_row = 0u, .src_face = 3u, .dst_face = 0u};
+    unp::Unpacker1.row<srcb_row>(tdma::buffer_descriptor<12>);
+    constexpr unp::RowConfig srcb_row_inc {.dvalid = unp::DataValid::Keep, .src_row = 2u, .dst_row = 4u, .src_face = 1u, .dst_face = 1u};
+    unp::Unpacker1.row_inc<srcb_row_inc>(tdma::buffer_descriptor<13>);
+    unp::Unpacker1.stride<unp::StrideConfig {.dvalid = unp::DataValid::Set, .row_mask = 7u, .dst_row_inc = 15u}>(
+        tdma::buffer_descriptor<14>, {.l1_row = 63u, .l1_tile = 7u});
+    constexpr unp::StrideIncConfig srcb_stride_inc {.dvalid = unp::DataValid::Keep, .tile_step = tdma::StrideTileStep::Step128, .dst_row_inc = 4u};
+    unp::Unpacker1.stride_inc<srcb_stride_inc>(tdma::buffer_descriptor<15>, {.l1_row = 4u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_unpack_constants_srca_srcb()
@@ -95,22 +125,31 @@ extern "C" __attribute__((noinline, used)) void unpack_constants_srcs_dest()
 {
     unp::Unpacker2.tile<unp::DataValid::Set>(tdma::buffer_descriptor<16>, {.src_tile = 2u, .dst_tile = 1u});
     unp::Unpacker2.tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u, .dst_tile = 0u}>(tdma::buffer_descriptor<17>);
-    unp::Unpacker2.face<unp::DataValid::Keep, unp::Face {.src_face = 1u, .dst_face = 0u}>(tdma::buffer_descriptor<18>);
-    unp::Unpacker2.face_inc<unp::DataValid::Set, unp::Face {.src_face = 2u, .dst_face = 3u}, tdma::L1TileStep::Step2>(tdma::buffer_descriptor<19>);
-    unp::Unpacker2.row<unp::DataValid::Keep, unp::Row {.src_row = 3u, .dst_row = 2u, .src_face = 0u, .dst_face = 1u}>(tdma::buffer_descriptor<20>);
-    unp::Unpacker2.row_inc<unp::DataValid::Set, unp::Row {.src_row = 4u, .dst_row = 5u, .src_face = 2u, .dst_face = 3u}>(tdma::buffer_descriptor<21>);
-    unp::Unpacker2.stride<unp::DataValid::Keep, 2u, 2u>(tdma::buffer_descriptor<22>, {.l1_row = 8u, .l1_tile = 1u});
-    unp::Unpacker2.stride_inc<unp::DataValid::Set, 4u, tdma::StrideTileStep::Step2, 0u>(tdma::buffer_descriptor<23>, {.l1_row = 0u});
+    unp::Unpacker2.face<unp::FaceConfig {.dvalid = unp::DataValid::Keep, .src_face = 1u, .dst_face = 0u}>(tdma::buffer_descriptor<18>);
+    constexpr unp::FaceConfig srcs_face_inc {.dvalid = unp::DataValid::Set, .src_face = 2u, .dst_face = 3u, .src_step = tdma::L1TileStep::Step2};
+    unp::Unpacker2.face_inc<srcs_face_inc>(tdma::buffer_descriptor<19>);
+    constexpr unp::RowConfig srcs_row {.dvalid = unp::DataValid::Keep, .src_row = 3u, .dst_row = 2u, .src_face = 0u, .dst_face = 1u};
+    unp::Unpacker2.row<srcs_row>(tdma::buffer_descriptor<20>);
+    constexpr unp::RowConfig srcs_row_inc {.dvalid = unp::DataValid::Set, .src_row = 4u, .dst_row = 5u, .src_face = 2u, .dst_face = 3u};
+    unp::Unpacker2.row_inc<srcs_row_inc>(tdma::buffer_descriptor<21>);
+    unp::Unpacker2.stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 2u, .dst_row_inc = 2u}>(
+        tdma::buffer_descriptor<22>, {.l1_row = 8u, .l1_tile = 1u});
+    constexpr unp::StrideIncConfig srcs_stride_inc {.dvalid = unp::DataValid::Set, .row_mask = 4u, .tile_step = tdma::StrideTileStep::Step2};
+    unp::Unpacker2.stride_inc<srcs_stride_inc>(tdma::buffer_descriptor<23>, {.l1_row = 0u});
 
     unp::Unpacker0.to_dest().tile<unp::DataValid::Keep>(tdma::buffer_descriptor<24>, {.src_tile = 3u, .dst_tile = 7u});
     unp::Unpacker0.to_dest().tile_inc<unp::DataValid::Keep, unp::Tile {.src_tile = 1u, .dst_tile = 1u}>(tdma::buffer_descriptor<25>);
-    unp::Unpacker0.to_dest().face<unp::DataValid::Keep, unp::Face {.src_face = 2u, .dst_face = 2u}>(tdma::buffer_descriptor<26>);
-    unp::Unpacker0.to_dest().face_inc<unp::DataValid::Set, unp::Face {.src_face = 1u, .dst_face = 1u}, tdma::L1TileStep::Step0, tdma::RegTileStep::Step1>(
-        tdma::buffer_descriptor<27>);
-    unp::Unpacker0.to_dest().row<unp::DataValid::Keep, unp::Row {.src_row = 0u, .dst_row = 0u, .src_face = 1u, .dst_face = 1u}>(tdma::buffer_descriptor<28>);
-    unp::Unpacker0.to_dest().row_inc<unp::DataValid::Set, unp::Row {.src_row = 8u, .dst_row = 8u, .src_face = 0u, .dst_face = 0u}>(tdma::buffer_descriptor<29>);
-    unp::Unpacker0.to_dest().stride<unp::DataValid::Keep, 5u, 8u>(tdma::buffer_descriptor<30>, {.l1_row = 32u, .l1_tile = 3u});
-    unp::Unpacker0.to_dest().stride_inc<unp::DataValid::Set, 6u, tdma::StrideTileStep::Step4, 0u>(tdma::buffer_descriptor<31>, {.l1_row = 1u});
+    unp::Unpacker0.to_dest().face<unp::FaceConfig {.dvalid = unp::DataValid::Keep, .src_face = 2u, .dst_face = 2u}>(tdma::buffer_descriptor<26>);
+    constexpr unp::FaceConfig dest_face_inc {.dvalid = unp::DataValid::Set, .src_face = 1u, .dst_face = 1u, .dst_step = tdma::RegTileStep::Step1};
+    unp::Unpacker0.to_dest().face_inc<dest_face_inc>(tdma::buffer_descriptor<27>);
+    constexpr unp::RowConfig dest_row {.dvalid = unp::DataValid::Keep, .src_row = 0u, .dst_row = 0u, .src_face = 1u, .dst_face = 1u};
+    unp::Unpacker0.to_dest().row<dest_row>(tdma::buffer_descriptor<28>);
+    constexpr unp::RowConfig dest_row_inc {.dvalid = unp::DataValid::Set, .src_row = 8u, .dst_row = 8u, .src_face = 0u, .dst_face = 0u};
+    unp::Unpacker0.to_dest().row_inc<dest_row_inc>(tdma::buffer_descriptor<29>);
+    unp::Unpacker0.to_dest().stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 5u, .dst_row_inc = 8u}>(
+        tdma::buffer_descriptor<30>, {.l1_row = 32u, .l1_tile = 3u});
+    constexpr unp::StrideIncConfig dest_stride_inc {.dvalid = unp::DataValid::Set, .row_mask = 6u, .tile_step = tdma::StrideTileStep::Step4};
+    unp::Unpacker0.to_dest().stride_inc<dest_stride_inc>(tdma::buffer_descriptor<31>, {.l1_row = 1u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_unpack_constants_srcs_dest()
@@ -140,26 +179,39 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_constants_srcs_
 extern "C" __attribute__((noinline, used)) void unpack_special_ops()
 {
     unp::Unpacker0.counters().reset_src();
-    unp::Unpacker0.tilize<unp::DataValid::Set, tdma::ZCounterReset::None, 1u, 0u>(tdma::buffer_descriptor<0>);
-    unp::Unpacker1.tilize<unp::DataValid::Set, tdma::ZCounterReset::SrcZ, 0u, 0u>(tdma::buffer_descriptor<1>);
-    unp::Unpacker0.to_dest().tilize<unp::DataValid::Keep, tdma::ZCounterReset::Both, 2u, 3u>(tdma::buffer_descriptor<2>);
+    unp::Unpacker0.tilize<unp::TilizeConfig {.dvalid = unp::DataValid::Set, .src_z_inc = 1u}>(tdma::buffer_descriptor<0>);
+    unp::Unpacker1.tilize<unp::TilizeConfig {.dvalid = unp::DataValid::Set, .reset = tdma::ZCounterReset::SrcZ}>(tdma::buffer_descriptor<1>);
+    constexpr unp::TilizeConfig dest_tilize {.dvalid = unp::DataValid::Keep, .reset = tdma::ZCounterReset::Both, .src_z_inc = 2u, .dst_z_inc = 3u};
+    unp::Unpacker0.to_dest().tilize<dest_tilize>(tdma::buffer_descriptor<2>);
 
     unp::Unpacker0.to_metadata().tile<unp::DataValid::Keep>(tdma::buffer_descriptor<3>, {.src_tile = 9u, .dst_tile = 2u});
     unp::Unpacker0.to_metadata().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u, .dst_tile = 1u}>(tdma::buffer_descriptor<4>);
 
-    unp::Unpacker0.row_broadcast<unp::DataValid::Set, unp::BroadcastRow {.src_face = 2u, .src_row = 9u}>(
+    unp::Unpacker0.row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Set, .source = {.src_face = 2u, .src_row = 9u}}>(
         tdma::buffer_descriptor<5>, {.src_tile = 4u, .dst_tile = 1u});
-    unp::Unpacker1.row_broadcast_inc<unp::DataValid::Set, unp::BroadcastRow {.src_face = 3u, .src_row = 15u}, unp::Tile {.src_tile = 1u, .dst_tile = 0u}>(
-        tdma::buffer_descriptor<6>);
-    unp::Unpacker2.row_broadcast<unp::DataValid::Keep, unp::BroadcastRow {.src_face = 0u, .src_row = 5u}>(
+    constexpr unp::RowBroadcastIncConfig srcb_row_broadcast_inc {
+        .dvalid = unp::DataValid::Set,
+        .source = {.src_face = 3u, .src_row = 15u},
+        .inc    = {.src_tile = 1u, .dst_tile = 0u},
+    };
+    unp::Unpacker1.row_broadcast_inc<srcb_row_broadcast_inc>(tdma::buffer_descriptor<6>);
+    unp::Unpacker2.row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Keep, .source = {.src_face = 0u, .src_row = 5u}}>(
         tdma::buffer_descriptor<7>, {.src_tile = 31u, .dst_tile = 3u});
-    unp::Unpacker0.to_dest()
-        .row_broadcast_inc<unp::DataValid::Keep, unp::BroadcastRow {.src_face = 1u, .src_row = 12u}, unp::Tile {.src_tile = 2u, .dst_tile = 1u}>(
-            tdma::buffer_descriptor<8>);
+    constexpr unp::RowBroadcastIncConfig dest_row_broadcast_inc {
+        .dvalid = unp::DataValid::Keep,
+        .source = {.src_face = 1u, .src_row = 12u},
+        .inc    = {.src_tile = 2u, .dst_tile = 1u},
+    };
+    unp::Unpacker0.to_dest().row_broadcast_inc<dest_row_broadcast_inc>(tdma::buffer_descriptor<8>);
 
-    unp::Unpacker0.clear<unp::DataValid::Keep, unp::ClearValue::NegativeInfinity, unp::BankScope::Current, unp::BankWait::UnpackerBank>();
-    unp::Unpacker1.clear<unp::DataValid::Set>();
-    unp::Unpacker1.clear<unp::DataValid::Keep, unp::ClearValue::Zero, unp::BankScope::All, unp::BankWait::FpuBank>();
+    constexpr unp::ClearConfig srca_clear {
+        .dvalid = unp::DataValid::Keep,
+        .value  = unp::ClearValue::NegativeInfinity,
+        .wait   = unp::BankWait::UnpackerBank,
+    };
+    unp::Unpacker0.clear<srca_clear>();
+    unp::Unpacker1.clear<unp::ClearConfig {.dvalid = unp::DataValid::Set}>();
+    unp::Unpacker1.clear<unp::ClearConfig {.dvalid = unp::DataValid::Keep, .banks = unp::BankScope::All}>();
     unp::Unpacker0.set_dvalid();
     unp::Unpacker1.set_dvalid<unp::BankWait::UnpackerBank>();
 }
@@ -193,10 +245,12 @@ extern "C" __attribute__((noinline, used)) void unpack_runtime_offsets(const std
 {
     constexpr auto bd = tdma::buffer_descriptor<13>;
     unp::Unpacker0.tile<unp::DataValid::Set>(bd, {.src_tile = 1u, .dst_tile = tile});
-    unp::Unpacker1.face<unp::DataValid::Keep, unp::Face {.src_face = 1u}, tdma::L1TileStep::Step8>(bd);
-    unp::Unpacker0.to_dest().row<unp::DataValid::Set, unp::Row {.dst_row = 9u}, tdma::L1TileStep::Step0, tdma::RegTileStep::Step4>(bd);
-    unp::Unpacker0.face<unp::DataValid::Keep>(bd);
-    unp::Unpacker2.row<unp::DataValid::Set>(bd);
+    constexpr unp::FaceConfig srcb_face {.dvalid = unp::DataValid::Keep, .src_face = 1u, .src_step = tdma::L1TileStep::Step8};
+    unp::Unpacker1.face<srcb_face>(bd);
+    constexpr unp::RowConfig dest_row {.dvalid = unp::DataValid::Set, .dst_row = 9u, .dst_step = tdma::RegTileStep::Step4};
+    unp::Unpacker0.to_dest().row<dest_row>(bd);
+    unp::Unpacker0.face<unp::FaceConfig {.dvalid = unp::DataValid::Keep}>(bd);
+    unp::Unpacker2.row<unp::RowConfig {.dvalid = unp::DataValid::Set}>(bd);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_offsets(const std::uint32_t tile)
@@ -211,8 +265,9 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_offsets
 extern "C" __attribute__((noinline, used)) void unpack_runtime_stride(const std::uint32_t l1_row, const std::uint32_t tile)
 {
     constexpr auto bd = tdma::buffer_descriptor<5>;
-    unp::Unpacker0.stride_inc<unp::DataValid::Set, 1u>(bd, {.l1_row = l1_row});
-    unp::Unpacker1.stride<unp::DataValid::Keep, 2u, 4u>(bd, {.l1_tile = tile});
+    constexpr unp::StrideIncConfig srca_stride_inc {.dvalid = unp::DataValid::Set, .row_mask = 1u};
+    unp::Unpacker0.stride_inc<srca_stride_inc>(bd, {.l1_row = l1_row});
+    unp::Unpacker1.stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 2u, .dst_row_inc = 4u}>(bd, {.l1_tile = tile});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_stride(const std::uint32_t l1_row, const std::uint32_t tile)
@@ -225,7 +280,8 @@ extern "C" __attribute__((noinline, used)) void unpack_runtime_misc(const std::u
 {
     constexpr auto bd = tdma::buffer_descriptor<19>;
     unp::Unpacker0.to_metadata().tile<unp::DataValid::Set>(bd, {.src_tile = src_tile});
-    unp::Unpacker0.to_dest().row_broadcast<unp::DataValid::Keep, unp::BroadcastRow {.src_face = 3u, .src_row = 12u}>(bd, {.dst_tile = dst_tile});
+    unp::Unpacker0.to_dest().row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Keep, .source = {.src_face = 3u, .src_row = 12u}}>(
+        bd, {.dst_tile = dst_tile});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_misc(const std::uint32_t src_tile, const std::uint32_t dst_tile)
@@ -240,11 +296,11 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_misc(co
 extern "C" __attribute__((noinline, used)) void program_mop_with_unpack()
 {
     hal::mop::program(hal::mop::loop<1u>(
-        unp::Unpacker1.operation().clear<unp::DataValid::Set>(),
+        unp::Unpacker1.operation().clear<unp::ClearConfig {.dvalid = unp::DataValid::Set}>(),
         hal::mop::loop<4u>(
             unp::Unpacker0.operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u}>(tdma::buffer_descriptor<0>),
-            unp::Unpacker1.operation().face_inc<unp::DataValid::Set, unp::Face {.src_face = 1u}>(tdma::buffer_descriptor<1>)),
-        unp::Unpacker0.operation().tilize<unp::DataValid::Set, tdma::ZCounterReset::SrcZ>(tdma::buffer_descriptor<0>)));
+            unp::Unpacker1.operation().face_inc<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 1u}>(tdma::buffer_descriptor<1>)),
+        unp::Unpacker0.operation().tilize<unp::TilizeConfig {.dvalid = unp::DataValid::Set, .reset = tdma::ZCounterReset::SrcZ}>(tdma::buffer_descriptor<0>)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_unpack()
@@ -281,11 +337,19 @@ namespace unp  = hal::unpack;
 extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
     unp::Unpacker0.tile<unp::DataValid::Set>(tdma::buffer_descriptor<31>, {.src_tile = 255u, .dst_tile = 511u});
-    unp::Unpacker1.face_inc<unp::DataValid::Keep, unp::Face {.src_face = 3u, .dst_face = 3u}, tdma::L1TileStep::Step64, tdma::RegTileStep::Step4>(
-        tdma::buffer_descriptor<0>);
-    unp::Unpacker2.row<unp::DataValid::Set, unp::Row {.src_row = 15u, .dst_row = 15u, .src_face = 3u, .dst_face = 3u}>(tdma::buffer_descriptor<1>);
-    unp::Unpacker0.to_dest().stride<unp::DataValid::Keep, 7u, 15u>(tdma::buffer_descriptor<2>, {.l1_row = 63u, .l1_tile = 7u});
-    unp::Unpacker0.row_broadcast<unp::DataValid::Set, unp::BroadcastRow {.src_face = 3u, .src_row = 15u}>(
+    constexpr unp::FaceConfig srcb_face_inc {
+        .dvalid   = unp::DataValid::Keep,
+        .src_face = 3u,
+        .dst_face = 3u,
+        .src_step = tdma::L1TileStep::Step64,
+        .dst_step = tdma::RegTileStep::Step4,
+    };
+    unp::Unpacker1.face_inc<srcb_face_inc>(tdma::buffer_descriptor<0>);
+    constexpr unp::RowConfig srcs_row {.dvalid = unp::DataValid::Set, .src_row = 15u, .dst_row = 15u, .src_face = 3u, .dst_face = 3u};
+    unp::Unpacker2.row<srcs_row>(tdma::buffer_descriptor<1>);
+    unp::Unpacker0.to_dest().stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 7u, .dst_row_inc = 15u}>(
+        tdma::buffer_descriptor<2>, {.l1_row = 63u, .l1_tile = 7u});
+    unp::Unpacker0.row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Set, .source = {.src_face = 3u, .src_row = 15u}}>(
         tdma::buffer_descriptor<3>, {.src_tile = 31u, .dst_tile = 3u});
     unp::Unpacker0.to_metadata().tile<unp::DataValid::Keep>(tdma::buffer_descriptor<4>, {.src_tile = 31u, .dst_tile = 3u});
 }
@@ -301,5 +365,5 @@ extern "C" __attribute__((noinline, used)) void checked_runtime_tile(const std::
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void checked_runtime_bcast(const std::uint32_t src_tile)
 {
-    unp::Unpacker1.row_broadcast<unp::DataValid::Set>(tdma::buffer_descriptor<0>, {.src_tile = src_tile});
+    unp::Unpacker1.row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Set}>(tdma::buffer_descriptor<0>, {.src_tile = src_tile});
 }

@@ -14,6 +14,9 @@
 /**
  * @brief Compile-time greedy multi-row move planner (`hal::move::Span`).
  *
+ * Compose multiple transfers or spans with `hal::sequence<a, b>`. Use its `.count` for the
+ * total instruction count and `hal::run(hal::sequence<a, b>)` to issue them in order.
+ *
  * @note Address-modifier contract (unverifiable from `AddrModId` alone):
  *       - `address_modifier` applies to every intermediate instruction and MUST keep traversal RWC
  *         counters stationary (use Layer 1 @ref hal::move::Transfer for counter-incrementing loops).
@@ -49,9 +52,6 @@ inline constexpr bool is_span_v = false;
 
 template <typename Source, typename Destination>
 inline constexpr bool is_span_v<Span<Source, Destination>> = true;
-
-template <typename T>
-inline constexpr bool is_descriptor_v = is_transfer_v<T> || is_span_v<T>;
 
 enum class PlanError : std::uint8_t
 {
@@ -306,27 +306,6 @@ template <auto SpanDesc>
 inline __attribute__((always_inline)) std::enable_if_t<detail::is_span_v<std::remove_cv_t<decltype(SpanDesc)>>> transfer()
 {
     hal::run(hal::sequence<SpanDesc>);
-}
-
-/** @brief Return the total instruction count across two or more compile-time @ref Transfer / @ref Span descriptors. */
-template <auto First, auto Second, auto... Rest>
-[[nodiscard]] constexpr std::enable_if_t<
-    detail::is_descriptor_v<std::remove_cv_t<decltype(First)>> && detail::is_descriptor_v<std::remove_cv_t<decltype(Second)>> &&
-        (detail::is_descriptor_v<std::remove_cv_t<decltype(Rest)>> && ...),
-    std::uint32_t>
-instruction_count()
-{
-    return instruction_count<First>() + instruction_count<Second>() + (instruction_count<Rest>() + ... + 0u);
-}
-
-/** @brief Emit two or more compile-time @ref Transfer / @ref Span descriptors in order as immediate `MOV*` instructions. */
-template <auto First, auto Second, auto... Rest>
-inline __attribute__((always_inline)) std::enable_if_t<
-    detail::is_descriptor_v<std::remove_cv_t<decltype(First)>> && detail::is_descriptor_v<std::remove_cv_t<decltype(Second)>> &&
-    (detail::is_descriptor_v<std::remove_cv_t<decltype(Rest)>> && ...)>
-transfer()
-{
-    hal::run(hal::sequence<First, Second, Rest...>);
 }
 
 } // namespace hal::move

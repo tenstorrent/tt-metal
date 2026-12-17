@@ -80,7 +80,7 @@ extern "C" __attribute__((noinline, used)) void reference_semwait_all_banks()
 
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
-    hal::run(hs::wait::stall_operation<hs::StallTarget::Pack, hs::StallCondition::Packer0Idle>());
+    hal::run(hs::wait::operation::stall<hs::StallTarget::Pack, hs::StallCondition::Packer0Idle>());
     hal::run(hs::semaphore<14>.operation().wait<hs::StallTarget::Sfpu, hs::SemaphoreCondition::WhileMaximum>());
 }
 

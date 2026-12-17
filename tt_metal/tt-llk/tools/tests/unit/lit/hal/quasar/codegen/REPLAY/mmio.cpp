@@ -113,7 +113,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_wait_bank_availab
 
 extern "C" __attribute__((noinline, used)) void mmio_write_constant_slot()
 {
-    mmio::write(31u, hal::nop::thread_operation());
+    mmio::write(31u, hal::nop::operation::thread());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mmio_write_constant_slot()
@@ -148,7 +148,7 @@ extern "C" __attribute__((noinline, used)) void mmio_stage_bank(const hal::Opera
 {
     mmio::wait_bank_available();
     mmio::write(0u, op);
-    mmio::write(1u, hal::nop::scalar_operation());
+    mmio::write(1u, hal::nop::operation::scalar());
     mmio::commit_bank();
 }
 
@@ -165,7 +165,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_stage_bank(const 
 
 extern "C" __attribute__((noinline, used)) void mmio_load_bank_ops()
 {
-    mmio::load_bank<0u>(hal::nop::thread_operation(), hal::nop::scalar_operation(), hal::nop::thread_operation());
+    mmio::load_bank<0u>(hal::nop::operation::thread(), hal::nop::operation::scalar(), hal::nop::operation::thread());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_ops()
@@ -183,7 +183,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_ops()
 extern "C" __attribute__((noinline, used)) void mmio_load_bank_live_ops(const hal::Operation op0, const hal::Operation op1)
 {
     const auto image = mmio::load_bank<5u>(op0, op1);
-    replay::run(image);
+    image.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_live_ops(const hal::Operation op0, const hal::Operation op1)
@@ -233,7 +233,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t0_exit()
 extern "C" __attribute__((noinline, used)) void mmio_t0_write_last_slot()
 {
     mmio::wait_bank_available();
-    mmio::write(31u, hal::nop::thread_operation());
+    mmio::write(31u, hal::nop::operation::thread());
     mmio::commit_bank();
 }
 
@@ -293,7 +293,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t2_exit()
 extern "C" __attribute__((noinline, used)) void mmio_t2_write_last_slot()
 {
     mmio::wait_bank_available();
-    mmio::write(15u, hal::nop::thread_operation());
+    mmio::write(15u, hal::nop::operation::thread());
     mmio::commit_bank();
 }
 
@@ -353,7 +353,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t3_exit()
 extern "C" __attribute__((noinline, used)) void mmio_t3_write_last_slot()
 {
     mmio::wait_bank_available();
-    mmio::write(31u, hal::nop::thread_operation());
+    mmio::write(31u, hal::nop::operation::thread());
     mmio::commit_bank();
 }
 
@@ -372,7 +372,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t3_write_last_slo
 
 extern "C" __attribute__((noinline, used)) void assert_t0_valid_constant_write()
 {
-    mmio::write(31u, hal::nop::thread_operation());
+    mmio::write(31u, hal::nop::operation::thread());
 }
 
 // ASSERT_T0-LABEL: <assert_t0_valid_constant_write>:
@@ -381,7 +381,7 @@ extern "C" __attribute__((noinline, used)) void assert_t0_valid_constant_write()
 
 extern "C" __attribute__((noinline, used)) void assert_t0_runtime_write(const std::uint32_t slot)
 {
-    mmio::write(slot, hal::nop::thread_operation());
+    mmio::write(slot, hal::nop::operation::thread());
 }
 
 // ASSERT_T0-LABEL: <assert_t0_runtime_write>:
@@ -389,7 +389,7 @@ extern "C" __attribute__((noinline, used)) void assert_t0_runtime_write(const st
 
 extern "C" __attribute__((noinline, used)) void assert_t0_valid_constant_load_bank()
 {
-    mmio::load_bank<30u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
+    mmio::load_bank<30u>(hal::nop::operation::thread(), hal::nop::operation::scalar());
 }
 
 // ASSERT_T0-LABEL: <assert_t0_valid_constant_load_bank>:
@@ -401,7 +401,7 @@ extern "C" __attribute__((noinline, used)) void assert_t0_valid_constant_load_ba
 
 extern "C" __attribute__((noinline, used)) void assert_t1_valid_constant_write()
 {
-    mmio::write(31u, hal::nop::thread_operation());
+    mmio::write(31u, hal::nop::operation::thread());
 }
 
 // ASSERT_T1-LABEL: <assert_t1_valid_constant_write>:
@@ -410,7 +410,7 @@ extern "C" __attribute__((noinline, used)) void assert_t1_valid_constant_write()
 
 extern "C" __attribute__((noinline, used)) void assert_t1_runtime_write(const std::uint32_t slot)
 {
-    mmio::write(slot, hal::nop::thread_operation());
+    mmio::write(slot, hal::nop::operation::thread());
 }
 
 // ASSERT_T1-LABEL: <assert_t1_runtime_write>:
@@ -430,7 +430,7 @@ extern "C" __attribute__((noinline, used)) void assert_t1_last_slot_load_bank(co
 
 extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_write()
 {
-    mmio::write(15u, hal::nop::thread_operation());
+    mmio::write(15u, hal::nop::operation::thread());
 }
 
 // ASSERT_T2-LABEL: <assert_t2_valid_constant_write>:
@@ -439,7 +439,7 @@ extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_write()
 
 extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_load_bank()
 {
-    mmio::load_bank<14u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
+    mmio::load_bank<14u>(hal::nop::operation::thread(), hal::nop::operation::scalar());
 }
 
 // ASSERT_T2-LABEL: <assert_t2_valid_constant_load_bank>:
@@ -448,7 +448,7 @@ extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_load_ba
 
 extern "C" __attribute__((noinline, used)) void assert_t2_runtime_write(const std::uint32_t slot)
 {
-    mmio::write(slot, hal::nop::thread_operation());
+    mmio::write(slot, hal::nop::operation::thread());
 }
 
 // ASSERT_T2-LABEL: <assert_t2_runtime_write>:

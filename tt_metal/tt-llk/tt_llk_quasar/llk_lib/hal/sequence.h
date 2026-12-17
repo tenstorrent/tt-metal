@@ -73,7 +73,7 @@ constexpr auto compose()
  * constexpr auto release = hal::tensix_registers::SrcB.operation().clear_dvalid();
  * constexpr auto body = hal::sequence<setup_counters, copy_rows, release>;
  * const auto image = hal::replay::record<0>(body);
- * hal::replay::run(image);
+ * image.run();
  * @endcode
  */
 template <auto... Steps>

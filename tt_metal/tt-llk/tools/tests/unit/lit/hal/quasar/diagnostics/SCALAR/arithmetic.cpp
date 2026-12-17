@@ -58,33 +58,33 @@ namespace hs = hal::scalar;
 #include "common.h"
 
 // Absolute instruction words for immediate-mode SETGPR (including bits [15:14] spanning Payload_SigSelSize).
-static_assert(hs::set_operation(hal::gpr_low<0>(), 0x0000u) == 0x45000000u);
-static_assert(hs::set_operation(hal::gpr_low<5>(), 0xcdefu) == 0x45cdef0au);
-static_assert(hs::set_operation(hal::gpr_high<63>(), 0xffffu) == 0x45ffff7fu);
+static_assert(hs::operation::set(hal::gpr_low<0>(), 0x0000u) == 0x45000000u);
+static_assert(hs::operation::set(hal::gpr_low<5>(), 0xcdefu) == 0x45cdef0au);
+static_assert(hs::operation::set(hal::gpr_high<63>(), 0xffffu) == 0x45ffff7fu);
 
 // Absolute instruction words for all supported signal-mode SETGPR combinations.
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MaxExp>(hal::gpr_low<0>()) == 0x45000080u);
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MaxExp>(hal::gpr_high<5>()) == 0x4500008bu);
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MaxExp, hs::SignalWidth::Bits32>(hal::gpr<3>()) == 0x45400086u);
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits32>(hal::gpr<63>()) == 0x454001feu);
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MaxExp, hs::SignalWidth::Bits128>(hal::gpr<0>()) == 0x45800080u);
-static_assert(hs::set_signal_operation<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits128>(hal::gpr<4>()) == 0x45800188u);
-static_assert(hs::set_signal_operation<hs::Signal::Packer1MaxExp, hs::SignalWidth::Bits128>(hal::gpr<8>()) == 0x45800290u);
-static_assert(hs::set_signal_operation<hs::Signal::Packer1MinExp, hs::SignalWidth::Bits128>(hal::gpr<60>()) == 0x458003f8u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MaxExp>(hal::gpr_low<0>()) == 0x45000080u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MaxExp>(hal::gpr_high<5>()) == 0x4500008bu);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MaxExp, hs::SignalWidth::Bits32>(hal::gpr<3>()) == 0x45400086u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits32>(hal::gpr<63>()) == 0x454001feu);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MaxExp, hs::SignalWidth::Bits128>(hal::gpr<0>()) == 0x45800080u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits128>(hal::gpr<4>()) == 0x45800188u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer1MaxExp, hs::SignalWidth::Bits128>(hal::gpr<8>()) == 0x45800290u);
+static_assert(hs::operation::set_signal<hs::Signal::Packer1MinExp, hs::SignalWidth::Bits128>(hal::gpr<60>()) == 0x458003f8u);
 
 // Absolute instruction words for all 6 binary GPR ALU opcodes in GPR and immediate modes.
-static_assert(hs::add_operation(hal::gpr<3>(), hal::gpr<1>(), hal::gpr<2>()) == 0x58003081u);
-static_assert(hs::add_operation(hal::gpr<63>(), hal::gpr<0>(), hs::imm(63u)) == 0x5883ffc0u);
-static_assert(hs::subtract_operation(hal::gpr<4>(), hal::gpr<6>(), hal::gpr<5>()) == 0x59004146u);
-static_assert(hs::multiply_low_u16_operation(hal::gpr<7>(), hal::gpr<8>(), hs::imm(10u)) == 0x5a807288u);
-static_assert(hs::bit_and_operation(hal::gpr<1>(), hal::gpr<2>(), hal::gpr<3>()) == 0x5b0010c2u);
-static_assert(hs::bit_or_operation(hal::gpr<1>(), hal::gpr<2>(), hs::imm(0x3fu)) == 0x5b841fc2u);
-static_assert(hs::bit_xor_operation(hal::gpr<1>(), hal::gpr<2>(), hal::gpr<3>()) == 0x5b0810c2u);
-static_assert(hs::shift_left_operation(hal::gpr<2>(), hal::gpr<1>(), hs::imm(31u)) == 0x5c8027c1u);
-static_assert(hs::shift_right_operation(hal::gpr<2>(), hal::gpr<1>(), hal::gpr<3>()) == 0x5c0420c1u);
-static_assert(hs::compare_operation<hs::Compare::GreaterThan>(hal::gpr<4>(), hal::gpr<1>(), hal::gpr<2>()) == 0x5d004081u);
-static_assert(hs::compare_operation<hs::Compare::LessThan>(hal::gpr<4>(), hal::gpr<1>(), hs::imm(7u)) == 0x5d8441c1u);
-static_assert(hs::compare_operation<hs::Compare::Equal>(hal::gpr<4>(), hal::gpr<1>(), hs::imm(0u)) == 0x5d884001u);
+static_assert(hs::operation::add(hal::gpr<3>(), hal::gpr<1>(), hal::gpr<2>()) == 0x58003081u);
+static_assert(hs::operation::add(hal::gpr<63>(), hal::gpr<0>(), hs::imm(63u)) == 0x5883ffc0u);
+static_assert(hs::operation::subtract(hal::gpr<4>(), hal::gpr<6>(), hal::gpr<5>()) == 0x59004146u);
+static_assert(hs::operation::multiply_low_u16(hal::gpr<7>(), hal::gpr<8>(), hs::imm(10u)) == 0x5a807288u);
+static_assert(hs::operation::bit_and(hal::gpr<1>(), hal::gpr<2>(), hal::gpr<3>()) == 0x5b0010c2u);
+static_assert(hs::operation::bit_or(hal::gpr<1>(), hal::gpr<2>(), hs::imm(0x3fu)) == 0x5b841fc2u);
+static_assert(hs::operation::bit_xor(hal::gpr<1>(), hal::gpr<2>(), hal::gpr<3>()) == 0x5b0810c2u);
+static_assert(hs::operation::shift_left(hal::gpr<2>(), hal::gpr<1>(), hs::imm(31u)) == 0x5c8027c1u);
+static_assert(hs::operation::shift_right(hal::gpr<2>(), hal::gpr<1>(), hal::gpr<3>()) == 0x5c0420c1u);
+static_assert(hs::operation::compare<hs::Compare::GreaterThan>(hal::gpr<4>(), hal::gpr<1>(), hal::gpr<2>()) == 0x5d004081u);
+static_assert(hs::operation::compare<hs::Compare::LessThan>(hal::gpr<4>(), hal::gpr<1>(), hs::imm(7u)) == 0x5d8441c1u);
+static_assert(hs::operation::compare<hs::Compare::Equal>(hal::gpr<4>(), hal::gpr<1>(), hs::imm(0u)) == 0x5d884001u);
 
 void valid_calls()
 {
@@ -230,22 +230,22 @@ void f()
 //--- alu-imm-oob.cpp
 #include "common.h"
 
-constexpr auto bad = hs::add_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(64u));
+constexpr auto bad = hs::operation::add(hal::gpr<0>(), hal::gpr<1>(), hs::imm(64u));
 
 //--- shift-imm-oob.cpp
 #include "common.h"
 
-constexpr auto bad = hs::shift_left_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(32u));
+constexpr auto bad = hs::operation::shift_left(hal::gpr<0>(), hal::gpr<1>(), hs::imm(32u));
 
 //--- set-low-oob.cpp
 #include "common.h"
 
-constexpr auto bad = hs::set_operation(hal::gpr_low<0>(), 0x10000u);
+constexpr auto bad = hs::operation::set(hal::gpr_low<0>(), 0x10000u);
 
 //--- set-high-oob.cpp
 #include "common.h"
 
-constexpr auto bad = hs::set_operation(hal::gpr_high<0>(), 0x10000u);
+constexpr auto bad = hs::operation::set(hal::gpr_high<0>(), 0x10000u);
 
 //--- runtime-lit-alu-oob.cpp
 #include "common.h"

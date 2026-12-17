@@ -182,13 +182,13 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_mmio_set_and_
 
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
-    hal::run(hs::set_operation(hal::gpr_low<2>(), 0x55aau));
-    hal::run(hs::set_operation(hal::gpr_high<2>(), 0xaa55u));
-    hal::run(hs::set_signal_operation<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits32>(hal::gpr<4>()));
-    hal::run(hs::set_signal_operation<hs::Signal::Packer1MinExp, hs::SignalWidth::Bits128>(hal::gpr<8>()));
-    hal::run(hs::add_operation(hal::gpr<3>(), hal::gpr<1>(), hal::gpr<2>()));
-    hal::run(hs::shift_right_operation(hal::gpr<4>(), hal::gpr<3>(), hs::imm(5u)));
-    hal::run(hs::compare_operation<hs::Compare::LessThan>(hal::gpr<5>(), hal::gpr<4>(), hs::imm(10u)));
+    hal::run(hs::operation::set(hal::gpr_low<2>(), 0x55aau));
+    hal::run(hs::operation::set(hal::gpr_high<2>(), 0xaa55u));
+    hal::run(hs::operation::set_signal<hs::Signal::Packer0MinExp, hs::SignalWidth::Bits32>(hal::gpr<4>()));
+    hal::run(hs::operation::set_signal<hs::Signal::Packer1MinExp, hs::SignalWidth::Bits128>(hal::gpr<8>()));
+    hal::run(hs::operation::add(hal::gpr<3>(), hal::gpr<1>(), hal::gpr<2>()));
+    hal::run(hs::operation::shift_right(hal::gpr<4>(), hal::gpr<3>(), hs::imm(5u)));
+    hal::run(hs::operation::compare<hs::Compare::LessThan>(hal::gpr<5>(), hal::gpr<4>(), hs::imm(10u)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operations()

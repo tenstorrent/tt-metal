@@ -50,10 +50,11 @@ namespace hs = hal::sync;
 #include "common.h"
 
 // Absolute STALLWAIT instruction words across slot positions and targets.
-static_assert(hs::wait::stall_operation<hs::StallTarget::Cfg, hs::StallCondition::FpuIdle>() == 0xa240000cu);
+static_assert(hs::wait::operation::stall<hs::StallTarget::Cfg, hs::StallCondition::FpuIdle>() == 0xa240000cu);
 static_assert(
-    hs::wait::stall_operation<hs::StallTarget::Fpu, hs::StallCondition::FpuIdle, hs::StallCondition::SfpuIdle, hs::StallCondition::SrcBValid>() == 0xa2204accu);
-static_assert(hs::wait::stall_operation<hs::StallTarget::All, hs::StallCondition::AllTdmaIdle>() == 0xa2ff8000u);
+    hs::wait::operation::stall<hs::StallTarget::Fpu, hs::StallCondition::FpuIdle, hs::StallCondition::SfpuIdle, hs::StallCondition::SrcBValid>() ==
+    0xa2204accu);
+static_assert(hs::wait::operation::stall<hs::StallTarget::All, hs::StallCondition::AllTdmaIdle>() == 0xa2ff8000u);
 
 // Absolute SEMWAIT instruction words across banks.
 static_assert((hs::semaphore<1> | hs::semaphore<3>).operation().wait<hs::StallTarget::Fpu, hs::SemaphoreCondition::WhileZero>() == 0xa620200au);

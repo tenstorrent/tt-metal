@@ -10,6 +10,8 @@
 namespace hal::debug
 {
 
+namespace operation
+{
 /**
  * @brief Encode a core-wide Tensix debug halt instruction (HALT).
  *
@@ -21,10 +23,11 @@ namespace hal::debug
  * @note Like NOP, HALT is not stalled by the TTSync retire queue and bypasses unit-specific
  *       STALLWAIT/SEMWAIT masks; only @ref hal::sync::StallTarget::All stalls it.
  */
-constexpr hal::Operation halt_operation()
+constexpr hal::Operation halt()
 {
     return hal::detail::make_operation(TT_OP_HALT);
 }
+} // namespace operation
 
 /**
  * @brief Halt the NEO core and raise the calling thread's halt interrupt (HALT).
@@ -37,7 +40,7 @@ constexpr hal::Operation halt_operation()
  */
 inline __attribute__((always_inline)) void halt()
 {
-    hal::detail::run_immediate<halt_operation()>();
+    hal::detail::run_immediate<operation::halt()>();
 }
 
 } // namespace hal::debug

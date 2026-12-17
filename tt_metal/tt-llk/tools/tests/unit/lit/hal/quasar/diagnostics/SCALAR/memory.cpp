@@ -59,45 +59,48 @@ namespace hs = hal::scalar;
 #include "common.h"
 
 // Absolute instruction words for LOADREG and STOREREG.
-static_assert(hs::load_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE) == 0x68000000u);
-static_assert(hs::load_local_operation(hal::gpr<5>(), LOCAL_REGS_BASE + 0x180u) == 0x68140060u);
-static_assert(hs::load_local_operation(hal::gpr<63>(), TILE_COUNTERS_BASE - 4u) == 0x68FC2FFFu);
-static_assert(hs::store_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE) == 0x67000000u);
-static_assert(hs::store_local_operation(hal::gpr<2>(), LOCAL_REGS_BASE + 0x2004u) == 0x67080801u);
-static_assert(hs::store_local_operation(hal::gpr<63>(), TILE_COUNTERS_BASE - 4u) == 0x67FC2FFFu);
+static_assert(hs::operation::load_local(hal::gpr<0>(), LOCAL_REGS_BASE) == 0x68000000u);
+static_assert(hs::operation::load_local(hal::gpr<5>(), LOCAL_REGS_BASE + 0x180u) == 0x68140060u);
+static_assert(hs::operation::load_local(hal::gpr<63>(), TILE_COUNTERS_BASE - 4u) == 0x68FC2FFFu);
+static_assert(hs::operation::store_local(hal::gpr<0>(), LOCAL_REGS_BASE) == 0x67000000u);
+static_assert(hs::operation::store_local(hal::gpr<2>(), LOCAL_REGS_BASE + 0x2004u) == 0x67080801u);
+static_assert(hs::operation::store_local(hal::gpr<63>(), TILE_COUNTERS_BASE - 4u) == 0x67FC2FFFu);
 
 // Absolute instruction words for STOREIND MemSel=0 (local indirect).
-static_assert(hs::store_local_indirect_operation(hal::gpr<5>(), hal::gpr<3>()) == 0x66400143u);
-static_assert(hs::store_local_indirect_operation(hal::gpr<63>(), hal::gpr<63>()) == 0x66400FFFu);
+static_assert(hs::operation::store_local_indirect(hal::gpr<5>(), hal::gpr<3>()) == 0x66400143u);
+static_assert(hs::operation::store_local_indirect(hal::gpr<63>(), hal::gpr<63>()) == 0x66400FFFu);
 
 // Absolute instruction words for LOADIND across widths, offsets, and auto-increments.
-static_assert(hs::load_l1_operation<hs::TransferWidth::Bits128>(hal::gpr<4>(), hal::gpr<1>()) == 0x49000101u);
-static_assert(hs::load_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>()) == 0x494000C2u);
+static_assert(hs::operation::load_l1<hs::TransferWidth::Bits128>(hal::gpr<4>(), hal::gpr<1>()) == 0x49000101u);
+static_assert(hs::operation::load_l1<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>()) == 0x494000C2u);
 static_assert(
-    hs::load_l1_operation<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<6>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_low<2>())) == 0x498111C6u);
+    hs::operation::load_l1<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<6>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_low<2>())) == 0x498111C6u);
 static_assert(
-    hs::load_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<0>())) == 0x494060C2u);
+    hs::operation::load_l1<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<0>())) ==
+    0x494060C2u);
 static_assert(
-    hs::load_l1_operation<hs::TransferWidth::Bits8>(hal::gpr<62>(), hal::gpr<63>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_high<63>())) ==
+    hs::operation::load_l1<hs::TransferWidth::Bits8>(hal::gpr<62>(), hal::gpr<63>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_high<63>())) ==
     0x49DFFFBFu);
 // Non-incrementing offset may safely share a GPR with the load destination.
-static_assert(hs::load_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<9>(), hal::gpr<2>(), hs::offset(hal::gpr_low<9>())) == 0x49448242u);
+static_assert(hs::operation::load_l1<hs::TransferWidth::Bits32>(hal::gpr<9>(), hal::gpr<2>(), hs::offset(hal::gpr_low<9>())) == 0x49448242u);
 // 8-bit and 16-bit loads preserve bits [31:16], so gpr_high<Dst> does not overlap the destination.
 static_assert(
-    hs::load_l1_operation<hs::TransferWidth::Bits16>(hal::gpr<9>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_high<9>())) == 0x4984D242u);
+    hs::operation::load_l1<hs::TransferWidth::Bits16>(hal::gpr<9>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_high<9>())) ==
+    0x4984D242u);
 static_assert(
-    hs::load_l1_operation<hs::TransferWidth::Bits8>(hal::gpr<9>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_high<9>())) == 0x49C4D242u);
+    hs::operation::load_l1<hs::TransferWidth::Bits8>(hal::gpr<9>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_high<9>())) == 0x49C4D242u);
 
 // Absolute instruction words for STOREIND MemSel=1 across widths, offsets, and auto-increments.
-static_assert(hs::store_l1_operation<hs::TransferWidth::Bits128>(hal::gpr<8>(), hal::gpr<1>()) == 0x66200201u);
-static_assert(hs::store_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>()) == 0x666000C2u);
+static_assert(hs::operation::store_l1<hs::TransferWidth::Bits128>(hal::gpr<8>(), hal::gpr<1>()) == 0x66200201u);
+static_assert(hs::operation::store_l1<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>()) == 0x666000C2u);
 static_assert(
-    hs::store_l1_operation<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<6>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_low<2>())) == 0x66A111C6u);
+    hs::operation::store_l1<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<6>(), hs::auto_inc<hs::AutoIncrement::Bytes2>(hal::gpr_low<2>())) ==
+    0x66A111C6u);
 static_assert(
-    hs::store_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<0>())) ==
+    hs::operation::store_l1<hs::TransferWidth::Bits32>(hal::gpr<3>(), hal::gpr<2>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<0>())) ==
     0x666060C2u);
 static_assert(
-    hs::store_l1_operation<hs::TransferWidth::Bits8>(hal::gpr<63>(), hal::gpr<63>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_high<63>())) ==
+    hs::operation::store_l1<hs::TransferWidth::Bits8>(hal::gpr<63>(), hal::gpr<63>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_high<63>())) ==
     0x66FFFFFFu);
 
 void valid_calls()
@@ -250,22 +253,22 @@ void f()
 //--- constexpr-load-below-base.cpp
 #include "common.h"
 
-constexpr auto bad = hs::load_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE - 4u);
+constexpr auto bad = hs::operation::load_local(hal::gpr<0>(), LOCAL_REGS_BASE - 4u);
 
 //--- constexpr-load-at-end.cpp
 #include "common.h"
 
-constexpr auto bad = hs::load_local_operation(hal::gpr<0>(), TILE_COUNTERS_BASE);
+constexpr auto bad = hs::operation::load_local(hal::gpr<0>(), TILE_COUNTERS_BASE);
 
 //--- constexpr-store-cfg-alias.cpp
 #include "common.h"
 
-constexpr auto bad = hs::store_local_operation(hal::gpr<0>(), CFG_REGS_BASE);
+constexpr auto bad = hs::operation::store_local(hal::gpr<0>(), CFG_REGS_BASE);
 
 //--- constexpr-store-misaligned.cpp
 #include "common.h"
 
-constexpr auto bad = hs::store_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE + 2u);
+constexpr auto bad = hs::operation::store_local(hal::gpr<0>(), LOCAL_REGS_BASE + 2u);
 
 //--- runtime-lit-load-below.cpp
 #include "common.h"

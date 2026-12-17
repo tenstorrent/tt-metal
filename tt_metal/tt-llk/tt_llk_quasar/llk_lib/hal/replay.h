@@ -10,6 +10,7 @@
 
 #include "ckernel.h"
 #include "ckernel_ops.h"
+#include "nop.h"
 #include "sequence.h"
 #include "sync.h"
 #include "t6_debug_map.h"
@@ -70,27 +71,8 @@ inline constexpr bool DOUBLE_BANKED = detail::is_double_banked<T>();
 template <hal::Thread T = hal::CurrentThread>
 inline constexpr std::uint32_t BUFFER_SIZE = detail::buffer_size<T>();
 
-/**
- * @brief Describe a contiguous sequence in the current TRISC's active replay bank.
- *
- * Valid ranges satisfy count >= 1 and start + count <= BUFFER_SIZE<>, keeping accesses within the
- * active bank without wrapping or spilling into the alternate bank.
- */
 template <std::uint32_t Start, std::uint32_t Count>
-struct Range
-{
-    static_assert(Start < BUFFER_SIZE<> && Count > 0 && Count <= BUFFER_SIZE<> - Start, "Replay range must be nonempty and fit in the active bank");
-    static constexpr std::uint32_t start = Start;
-    static constexpr std::uint32_t count = Count;
-
-    /** @brief Select slots relative to this image, not the entire bank. */
-    template <std::uint32_t Offset, std::uint32_t Length>
-    constexpr auto subrange() const
-    {
-        static_assert(Offset < Count && Length > 0 && Length <= Count - Offset, "Replay subrange must fit in the recorded image");
-        return Range<Start + Offset, Length> {};
-    }
-};
+struct Range;
 
 /**
  * @brief Select bank-switching (REPLAY.last) and MMIO mutex handoff (REPLAY.set_mutex) behavior
@@ -156,13 +138,49 @@ constexpr bool recordable(const hal::Operation op)
 } // namespace detail
 
 /**
+ * @brief Non-owning handle for contiguous slots in the current TRISC's active replay bank.
+ *
+ * Recording or staging an image establishes its contents. A handle specifies only its
+ * location; switching banks or overwriting those slots changes what it will play.
+ */
+template <std::uint32_t Start, std::uint32_t Count>
+struct Range
+{
+    static_assert(Start < BUFFER_SIZE<> && Count > 0 && Count <= BUFFER_SIZE<> - Start, "Replay range must be nonempty and fit in the active bank");
+    static constexpr std::uint32_t start = Start;
+    static constexpr std::uint32_t count = Count;
+
+    /** @brief Select slots relative to this image, not the entire bank. */
+    template <std::uint32_t Offset, std::uint32_t Length>
+    static constexpr auto subrange()
+    {
+        static_assert(Offset < Count && Length > 0 && Length <= Count - Offset, "Replay subrange must fit in the recorded image");
+        return Range<Start + Offset, Length> {};
+    }
+
+    /** @brief Encode playback without issuing it, e.g. for a MOP instruction slot. */
+    template <BankAction Action = BankAction::Keep>
+    static constexpr hal::Operation operation()
+    {
+        return hal::detail::make_operation(detail::encode<false, Action>(Range {}));
+    }
+
+    /** @brief Play this range. Record or commit a bank before the first playback after reset. */
+    template <BankAction Action = BankAction::Keep>
+    static inline __attribute__((always_inline)) void run()
+    {
+        hal::detail::run_immediate<operation<Action>()>();
+    }
+};
+
+/**
  * @brief Record a static program from hal/sequence.h and return its exact playback range.
  *
  * Recording does not execute the body. The range describes slots in the active bank;
  * it neither owns the bank nor changes the caller's bank handoff responsibilities.
  */
 template <std::uint32_t Start, BankAction Action = BankAction::Keep, hal::Operation... Ops>
-inline __attribute__((always_inline)) auto record(hal::Sequence<Ops...> body)
+inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count> record(hal::Sequence<Ops...> body)
 {
     static_assert((detail::recordable(Ops) && ...), "Replay cannot record REPLAY, MOP, MOP_CFG, RV_WRCFG, RV_UNPACR or RV_PACR");
     constexpr Range<Start, decltype(body)::count> image {};
@@ -172,7 +190,7 @@ inline __attribute__((always_inline)) auto record(hal::Sequence<Ops...> body)
 }
 
 /**
- * @brief Record a fixed-length body with live payloads (e.g. SFPU tile offsets).
+ * @brief Record a callback with live payloads. Unlike @ref record, this cannot check its length or instructions.
  *
  * @tparam Start: First slot in this TRISC's active bank.
  * @tparam Count: Exact number of instructions emitted by the callback.
@@ -199,41 +217,12 @@ template <
     typename Callable,
     typename... Args,
     std::enable_if_t<std::is_invocable_v<Callable, Args...>, int> = 0>
-inline __attribute__((always_inline, flatten)) Range<Start, Count> record_callback(Callable &&callable, Args &&...args)
+inline __attribute__((always_inline, flatten)) Range<Start, Count> unchecked_record(Callable &&callable, Args &&...args)
 {
     constexpr Range<Start, Count> image {};
     hal::detail::run_immediate<detail::encode<true, Action>(image)>();
     std::forward<Callable>(callable)(std::forward<Args>(args)...);
     return image;
-}
-
-/**
- * @brief Replay a buffer range on the current TRISC.
- *
- * @tparam Action: Bank-switching and MMIO mutex handoff action when replay finishes.
- * @param range: Buffer range to expand into the instruction stream.
- * @note Call @ref record or commit a bank via @ref mmio before the first replay after reset;
- *       hardware stalls execute-replay until a replay load has completed.
- */
-template <BankAction Action = BankAction::Keep, std::uint32_t Start, std::uint32_t Count>
-inline __attribute__((always_inline)) void run(Range<Start, Count> range)
-{
-    hal::detail::run_immediate<detail::encode<false, Action>(range)>();
-}
-
-/**
- * @brief Encode a replay operation without issuing it.
- *
- * @tparam Action: Bank-switching and MMIO mutex handoff action when replay finishes.
- * @param range: Buffer range the encoded operation will replay.
- * @note Use the result where another expander accepts an encoded operation, such as a MOP field, or
- *       issue it later with @ref hal::run.
- * @note Usable in constant expressions, where an invalid range is a compile error.
- */
-template <BankAction Action = BankAction::Keep, std::uint32_t Start, std::uint32_t Count>
-constexpr hal::Operation operation(Range<Start, Count> range)
-{
-    return hal::detail::make_operation(detail::encode<false, Action>(range));
 }
 
 /**
@@ -317,7 +306,7 @@ inline __attribute__((always_inline)) void enter()
  * synchronization.
  *
  * @note On double-banked threads, realignment overwrites slot 0 with a NOP via @ref record and
- *       leaves that alignment LDREPLAY in the instruction pipeline; subsequent @ref record / @ref run
+ *       leaves that alignment LDREPLAY in the instruction pipeline; subsequent @ref record / @ref Range::run
  *       instructions are FIFO-ordered behind it and a subsequent @ref enter drains it, but a manual
  *       `unit_idle<BusyUnit::Replay>()` immediately after @ref exit may return before the LDREPLAY
  *       reaches the replay unit.
@@ -335,7 +324,7 @@ inline __attribute__((always_inline)) void exit()
         aperture[detail::MUTEX_1_WORD] = 0u;
         if (aperture[detail::REPLAY_WRITE_ID] != aperture[detail::REPLAY_READ_ID])
         {
-            record_callback<0u, 1u, BankAction::Release>([] { TTI_NOP; });
+            record<0u, BankAction::Release>(hal::sequence<hal::nop::operation::thread()>);
         }
     }
 }

@@ -70,7 +70,7 @@
 // INVALID_ACTION: error: static assertion failed: Replay BankAction must be Keep, LockForMmio, Release, or ReleaseAndLockForMmio
 // INT_COUNT: error: 'need_stall' is not a constant expression
 // NEGATIVE_COUNT: error: narrowing conversion
-// MISSING_CALLABLE: error: no matching function for call to 'record
+// MISSING_CALLABLE: error: no matching function for call to 'unchecked_record
 // DELETED_WRITE: error: use of deleted function 'void hal::replay::mmio::write
 // NO_MATCHING_LOAD_BANK: error: no matching function for call to 'load_bank
 // LIVE_START: 'start' is not a constant expression
@@ -122,19 +122,18 @@ constexpr std::uint32_t expected_word(const std::uint32_t start, const std::uint
     return (0x04u << 24) | (start << 14) | (count << 4) | (last << 3) | (set_mutex << 2);
 }
 
-static_assert(static_cast<std::uint32_t>(replay::operation(replay::Range<0, replay::BUFFER_SIZE<>> {})) == expected_word(0u, replay::BUFFER_SIZE<>, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(replay::Range<0, replay::BUFFER_SIZE<>> {}.operation()) == expected_word(0u, replay::BUFFER_SIZE<>, 0u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(replay::operation(replay::Range<replay::BUFFER_SIZE<> - 1u, 1u> {})) == expected_word(replay::BUFFER_SIZE<> - 1u, 1u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(replay::operation(replay::Range<5u, 7u> {})) == expected_word(5u, 7u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(replay::operation<replay::BankAction::LockForMmio>(replay::Range<5u, 7u> {})) == expected_word(5u, 7u, 0u, 1u));
+    static_cast<std::uint32_t>(replay::Range<replay::BUFFER_SIZE<> - 1u, 1u> {}.operation()) == expected_word(replay::BUFFER_SIZE<> - 1u, 1u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(replay::Range<5u, 7u> {}.operation()) == expected_word(5u, 7u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(replay::Range<5u, 7u> {}.operation<replay::BankAction::LockForMmio>()) == expected_word(5u, 7u, 0u, 1u));
 
 #if (COMPILE_FOR_TRISC % 4) != 0
 static_assert(
-    static_cast<std::uint32_t>(replay::operation<replay::BankAction::Release>(replay::Range<replay::BUFFER_SIZE<> - 1u, 1u> {})) ==
+    static_cast<std::uint32_t>(replay::Range<replay::BUFFER_SIZE<> - 1u, 1u> {}.operation<replay::BankAction::Release>()) ==
     expected_word(replay::BUFFER_SIZE<> - 1u, 1u, 1u, 0u));
-static_assert(static_cast<std::uint32_t>(replay::operation<replay::BankAction::Release>(replay::Range<3u, 6u> {})) == expected_word(3u, 6u, 1u, 0u));
-static_assert(
-    static_cast<std::uint32_t>(replay::operation<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<3u, 6u> {})) == expected_word(3u, 6u, 1u, 1u));
+static_assert(static_cast<std::uint32_t>(replay::Range<3u, 6u> {}.operation<replay::BankAction::Release>()) == expected_word(3u, 6u, 1u, 0u));
+static_assert(static_cast<std::uint32_t>(replay::Range<3u, 6u> {}.operation<replay::BankAction::ReleaseAndLockForMmio>()) == expected_word(3u, 6u, 1u, 1u));
 #endif
 
 //--- record-start-outside.cpp
@@ -142,7 +141,7 @@ static_assert(
 
 extern "C" void probe()
 {
-    hal::replay::record_callback<32, 1>([] { TTI_NOP; });
+    hal::replay::unchecked_record<32, 1>([] { TTI_NOP; });
 }
 
 //--- record-count-zero.cpp
@@ -150,7 +149,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::record_callback<0, 0>([] {});
+    hal::replay::unchecked_record<0, 0>([] {});
 }
 
 //--- run-start-outside.cpp
@@ -158,7 +157,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::run(hal::replay::Range<32, 1> {});
+    hal::replay::Range<32, 1> {}.run();
 }
 
 //--- run-count-zero.cpp
@@ -166,7 +165,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::run(hal::replay::Range<0, 0> {});
+    hal::replay::Range<0, 0> {}.run();
 }
 
 //--- run-past-last-slot.cpp
@@ -174,7 +173,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::run(hal::replay::Range<31, 2> {});
+    hal::replay::Range<31, 2> {}.run();
 }
 
 //--- operation-start-outside.cpp
@@ -182,35 +181,35 @@ extern "C" void probe()
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation(hal::replay::Range<32, 1> {});
+constexpr auto op = hal::replay::Range<32, 1> {}.operation();
 
 //--- operation-count-too-large.cpp
 #include <cstdint>
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation(hal::replay::Range<0, 33> {});
+constexpr auto op = hal::replay::Range<0, 33> {}.operation();
 
 //--- operation-overflow.cpp
 #include <cstdint>
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation(hal::replay::Range<1, 0xffffffffu> {});
+constexpr auto op = hal::replay::Range<1, 0xffffffffu> {}.operation();
 
 //--- operation-constant-past-last-slot.cpp
 #include <cstdint>
 
 #include "hal/replay.h"
 
-constexpr auto operation = hal::replay::operation(hal::replay::Range<30, 4> {});
+constexpr auto operation = hal::replay::Range<30, 4> {}.operation();
 
 //--- t2-start-outside.cpp
 #include "hal/replay.h"
 
 extern "C" void probe()
 {
-    hal::replay::run(hal::replay::Range<16, 1> {});
+    hal::replay::Range<16, 1> {}.run();
 }
 
 //--- t2-past-last-slot.cpp
@@ -218,7 +217,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::record_callback<15, 2>(
+    hal::replay::unchecked_record<15, 2>(
         []
         {
             TTI_NOP;
@@ -231,21 +230,21 @@ extern "C" void probe()
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation(hal::replay::Range<0, 17> {});
+constexpr auto op = hal::replay::Range<0, 17> {}.operation();
 
 //--- t2-constant-operation-past-bank.cpp
 #include <cstdint>
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation(hal::replay::Range<12, 5> {});
+constexpr auto op = hal::replay::Range<12, 5> {}.operation();
 
 //--- t0-record-release.cpp
 #include "hal/replay.h"
 
 extern "C" void probe()
 {
-    hal::replay::record_callback<0, 2, hal::replay::BankAction::Release>(
+    hal::replay::unchecked_record<0, 2, hal::replay::BankAction::Release>(
         []
         {
             TTI_NOP;
@@ -258,7 +257,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::run<hal::replay::BankAction::Release>(hal::replay::Range<0, 2> {});
+    hal::replay::Range<0, 2> {}.run<hal::replay::BankAction::Release>();
 }
 
 //--- t0-operation-release.cpp
@@ -268,7 +267,7 @@ extern "C" void probe()
 
 extern "C" std::uint32_t probe()
 {
-    return hal::replay::operation<hal::replay::BankAction::Release>(hal::replay::Range<0, 2> {}).word;
+    return hal::replay::Range<0, 2> {}.operation<hal::replay::BankAction::Release>().word;
 }
 
 //--- t0-constant-operation-release.cpp
@@ -276,14 +275,14 @@ extern "C" std::uint32_t probe()
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation<hal::replay::BankAction::Release>(hal::replay::Range<0, 2> {});
+constexpr auto op = hal::replay::Range<0, 2> {}.operation<hal::replay::BankAction::Release>();
 
 //--- t0-run-release-and-lock.cpp
 #include "hal/replay.h"
 
 extern "C" void probe()
 {
-    hal::replay::run<hal::replay::BankAction::ReleaseAndLockForMmio>(hal::replay::Range<0, 2> {});
+    hal::replay::Range<0, 2> {}.run<hal::replay::BankAction::ReleaseAndLockForMmio>();
 }
 
 //--- t0-constant-operation-release-and-lock.cpp
@@ -291,7 +290,7 @@ extern "C" void probe()
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation<hal::replay::BankAction::ReleaseAndLockForMmio>(hal::replay::Range<0, 2> {});
+constexpr auto op = hal::replay::Range<0, 2> {}.operation<hal::replay::BankAction::ReleaseAndLockForMmio>();
 
 //--- mmio-write-past-32.cpp
 #include "hal/nop.h"
@@ -299,7 +298,7 @@ constexpr auto op = hal::replay::operation<hal::replay::BankAction::ReleaseAndLo
 
 extern "C" void probe()
 {
-    hal::replay::mmio::write(32u, hal::nop::thread_operation());
+    hal::replay::mmio::write(32u, hal::nop::operation::thread());
 }
 
 //--- mmio-write-past-16.cpp
@@ -308,7 +307,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::mmio::write(16u, hal::nop::thread_operation());
+    hal::replay::mmio::write(16u, hal::nop::operation::thread());
 }
 
 //--- mmio-write-negative-slot.cpp
@@ -317,7 +316,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::mmio::write(-1, hal::nop::thread_operation());
+    hal::replay::mmio::write(-1, hal::nop::operation::thread());
 }
 
 //--- mmio-write-bool-slot.cpp
@@ -326,7 +325,7 @@ extern "C" void probe()
 
 void probe()
 {
-    hal::replay::mmio::write(true, hal::nop::thread_operation());
+    hal::replay::mmio::write(true, hal::nop::operation::thread());
 }
 
 //--- mmio-write-op-slot.cpp
@@ -335,7 +334,7 @@ void probe()
 
 void probe()
 {
-    hal::replay::mmio::write(hal::nop::thread_operation(), hal::nop::scalar_operation());
+    hal::replay::mmio::write(hal::nop::operation::thread(), hal::nop::operation::scalar());
 }
 
 //--- mmio-load-bank-past-32.cpp
@@ -344,7 +343,7 @@ void probe()
 
 extern "C" void probe()
 {
-    hal::replay::mmio::load_bank<31u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
+    hal::replay::mmio::load_bank<31u>(hal::nop::operation::thread(), hal::nop::operation::scalar());
 }
 
 //--- mmio-load-bank-past-16.cpp
@@ -353,7 +352,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::mmio::load_bank<15u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
+    hal::replay::mmio::load_bank<15u>(hal::nop::operation::thread(), hal::nop::operation::scalar());
 }
 
 //--- mmio-load-bank-negative-start.cpp
@@ -362,7 +361,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::mmio::load_bank<-1>(hal::nop::thread_operation());
+    hal::replay::mmio::load_bank<-1>(hal::nop::operation::thread());
 }
 
 //--- mmio-load-bank-empty.cpp
@@ -387,7 +386,7 @@ void probe()
 
 void probe()
 {
-    hal::replay::mmio::load_bank(hal::nop::thread_operation());
+    hal::replay::mmio::load_bank(hal::nop::operation::thread());
 }
 
 //--- mmio-load-bank-retired-start.cpp
@@ -396,7 +395,7 @@ void probe()
 
 void probe(std::uint32_t start)
 {
-    hal::replay::mmio::load_bank(start, hal::nop::thread_operation());
+    hal::replay::mmio::load_bank(start, hal::nop::operation::thread());
 }
 
 //--- mmio-load-bank-runtime-start.cpp
@@ -405,7 +404,7 @@ void probe(std::uint32_t start)
 
 void probe(std::uint32_t start)
 {
-    hal::replay::mmio::load_bank<start>(hal::nop::thread_operation());
+    hal::replay::mmio::load_bank<start>(hal::nop::operation::thread());
 }
 
 //--- mmio-load-bank-bool-start.cpp
@@ -414,7 +413,7 @@ void probe(std::uint32_t start)
 
 void probe()
 {
-    hal::replay::mmio::load_bank<true>(hal::nop::thread_operation());
+    hal::replay::mmio::load_bank<true>(hal::nop::operation::thread());
 }
 
 //--- forged-thread.cpp
@@ -429,7 +428,7 @@ constexpr std::uint32_t bad_size = hal::replay::BUFFER_SIZE<static_cast<hal::Thr
 
 extern "C" void probe()
 {
-    hal::replay::run<static_cast<hal::replay::BankAction>(4)>(hal::replay::Range<0, 2> {});
+    hal::replay::Range<0, 2> {}.run<static_cast<hal::replay::BankAction>(4)>();
 }
 
 //--- forged-action-constexpr.cpp
@@ -437,7 +436,7 @@ extern "C" void probe()
 
 #include "hal/replay.h"
 
-constexpr auto op = hal::replay::operation<static_cast<hal::replay::BankAction>(4)>(hal::replay::Range<0, 2> {});
+constexpr auto op = hal::replay::Range<0, 2> {}.operation<static_cast<hal::replay::BankAction>(4)>();
 
 //--- operation-int-count.cpp
 #include <cstdint>
@@ -446,7 +445,7 @@ constexpr auto op = hal::replay::operation<static_cast<hal::replay::BankAction>(
 
 std::uint32_t probe(const bool need_stall)
 {
-    return hal::replay::operation(hal::replay::Range<22, need_stall ? 3 : 2> {}).word;
+    return hal::replay::Range<22, need_stall ? 3 : 2> {}.operation().word;
 }
 
 //--- run-negative-count.cpp
@@ -454,7 +453,7 @@ std::uint32_t probe(const bool need_stall)
 
 void probe()
 {
-    hal::replay::run(hal::replay::Range<0, -1> {});
+    hal::replay::Range<0, -1> {}.run();
 }
 
 //--- record-missing-callable.cpp
@@ -462,5 +461,5 @@ void probe()
 
 void probe()
 {
-    hal::replay::record_callback<0, 2>(hal::replay::BankAction::Keep);
+    hal::replay::unchecked_record<0, 2>(hal::replay::BankAction::Keep);
 }

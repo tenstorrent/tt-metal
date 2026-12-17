@@ -553,9 +553,11 @@ inline __attribute__((always_inline)) void memory()
 namespace wait
 {
 
+namespace operation
+{
 /** @brief Encode STALLWAIT for up to three completion conditions without issuing it. */
 template <StallTarget Targets, StallCondition First, StallCondition... Others>
-inline constexpr hal::Operation stall_operation()
+inline constexpr hal::Operation stall()
 {
     static_assert(detail::is_valid(Targets), "Quasar STALLWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
     static_assert(sizeof...(Others) <= 2u, "Quasar STALLWAIT accepts at most three wait conditions");
@@ -566,6 +568,7 @@ inline constexpr hal::Operation stall_operation()
     constexpr std::uint32_t slots[3u + sizeof...(Others)] = {hal::to_underlying(First), hal::to_underlying(Others)...};
     return hal::detail::make_operation(TT_OP_STALLWAIT(hal::to_underlying(Targets), slots[2], slots[1], slots[0]));
 }
+} // namespace operation
 
 /**
  * @brief Install a STALLWAIT in the current thread's wait gate for up to three conditions.
@@ -579,7 +582,7 @@ inline constexpr hal::Operation stall_operation()
 template <StallTarget Targets, StallCondition First, StallCondition... Others>
 inline __attribute__((always_inline)) void stall()
 {
-    hal::detail::run_immediate<stall_operation<Targets, First, Others...>()>();
+    hal::detail::run_immediate<operation::stall<Targets, First, Others...>()>();
 }
 
 /**

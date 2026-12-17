@@ -67,6 +67,9 @@ inline constexpr RowCount Four {4u};
 inline constexpr RowCount Eight {8u};
 inline constexpr RowCount Face {16u};
 
+// SFPI 8.5 accepts runtime arguments to consteval functions under -std=c++17 -ftt-consteval.
+// Keep faces, face, FaceIndex::row and relative_row templated to enforce compile-time bounds.
+
 /** @brief Return the row count of @p Count whole 16-row faces (`1..64`). */
 template <std::uint32_t Count>
 [[nodiscard]] constexpr RowCount faces()

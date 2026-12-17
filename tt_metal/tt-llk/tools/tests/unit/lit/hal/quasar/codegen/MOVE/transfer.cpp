@@ -370,7 +370,7 @@ extern "C" __attribute__((noinline, used)) void reference_transpose_and_broadcas
 }
 
 // -----------------------------------------------------------------------------
-// Replay composition via instruction_count<Span>() & MOP composition via operation<Transfer>()
+// Replay composition via hal::sequence and MOP composition via operation<Transfer>()
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void replay_and_mop_composition()
 {
@@ -432,7 +432,7 @@ extern "C" __attribute__((noinline, used)) void semantic_factories()
     constexpr auto t_low  = mv::transpose_face(mv::Dest {0, mv::DestAccess::Low32}, mv::SrcB {16}, advance);
     constexpr auto t_part = mv::transpose_rows(mv::Dest {4}, mv::SrcB {4}, mv::rows::Eight, hold);
 
-    mv::transfer<c_a2d, c_d2a, c_b2a, b_row, b_col0, b_scal, t_norm, t_low, t_part>();
+    hal::run(hal::sequence<c_a2d, c_d2a, c_b2a, b_row, b_col0, b_scal, t_norm, t_low, t_part>);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_semantic_factories()
@@ -472,9 +472,9 @@ extern "C" __attribute__((noinline, used)) void reference_semantic_factories()
 }
 
 // -----------------------------------------------------------------------------
-// Variadic composition: 4-face transpose-dest in replay + heterogeneous Transfer/Span
+// Sequence composition: 4-face transpose-dest in replay + heterogeneous Transfer/Span
 // -----------------------------------------------------------------------------
-extern "C" __attribute__((noinline, used)) void variadic_composition()
+extern "C" __attribute__((noinline, used)) void sequence_composition()
 {
     constexpr auto hold = rwc::addr_mod<1>;
 
@@ -489,10 +489,10 @@ extern "C" __attribute__((noinline, used)) void variadic_composition()
     constexpr mv::Transfer<mv::SrcA, mv::Dest> op0 {.from = {0u}, .to = {0u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<0>};
     constexpr auto op1 = mv::copy_rows(mv::SrcB {0}, mv::SrcA {0}, mv::rows::Eight, rwc::addr_mod<2>);
     constexpr mv::Transfer<mv::Dest, mv::SrcA> op2 {.from = {16u}, .to = {8u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<3>};
-    mv::transfer<op0, op1, op2>();
+    hal::run(hal::sequence<op0, op1, op2>);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_variadic_composition()
+extern "C" __attribute__((noinline, used)) void reference_sequence_composition()
 {
     TTI_REPLAY(0u, 16u, 0u, 0u, 0u, 1u);
     TTI_MOVD2B(0u, 0u, 1u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 0u);

@@ -48,7 +48,7 @@ extern "C" __attribute__((noinline, used)) void gather_short()
 {
     const auto image = replay::record<0>(hal::sequence<gather<0>, gather<2>, release_b>);
     static_assert(image.count == 3 && std::is_empty_v<decltype(image)>);
-    replay::run(image);
+    image.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_gather_short()
@@ -65,7 +65,7 @@ extern "C" __attribute__((noinline, used)) void gather_long()
     constexpr auto body = hal::sequence<gather<0>, gather<1>, gather<0>, gather<1>, gather<0>, gather<1>, gather<0>, gather<2>, release_b>;
     const auto image    = replay::record<0>(body);
     static_assert(image.count == 9);
-    hal::run(replay::operation(image));
+    hal::run(image.operation());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_gather_long()
@@ -89,7 +89,7 @@ extern "C" __attribute__((noinline, used)) void mixed_counters()
     constexpr auto tail = hal::sequence<gather<2>, release_b>;
     const auto image    = replay::record<27>(hal::sequence<setup, tail>);
     static_assert(image.count == 5);
-    replay::run(image.subrange<3, 2>());
+    image.subrange<3, 2>().run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mixed_counters()
@@ -118,7 +118,7 @@ static_assert(hal::sequence<read_faces, read_faces, read_faces, read_faces, rele
 
 extern "C" __attribute__((noinline, used)) void transpose_dest()
 {
-    replay::run(replay::record<0>(transpose));
+    replay::record<0>(transpose).run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_transpose_dest()

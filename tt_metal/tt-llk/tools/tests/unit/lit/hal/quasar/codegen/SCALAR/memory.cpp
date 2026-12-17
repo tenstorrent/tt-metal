@@ -117,13 +117,13 @@ extern "C" __attribute__((noinline, used)) void reference_l1_store_ops()
 
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
-    hal::run(hs::load_local_operation(hal::gpr<2>(), LOCAL_REGS_BASE + 0x180u));
-    hal::run(hs::store_local_operation(hal::gpr<3>(), LOCAL_REGS_BASE + 0x184u));
-    hal::run(hs::store_local_indirect_operation(hal::gpr<4>(), hal::gpr<5>()));
-    hal::run(hs::load_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<6>(), hal::gpr<1>()));
-    hal::run(hs::load_l1_operation<hs::TransferWidth::Bits128>(hal::gpr<12>(), hal::gpr<1>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_low<2>())));
-    hal::run(hs::store_l1_operation<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<1>()));
-    hal::run(hs::store_l1_operation<hs::TransferWidth::Bits32>(hal::gpr<8>(), hal::gpr<1>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<2>())));
+    hal::run(hs::operation::load_local(hal::gpr<2>(), LOCAL_REGS_BASE + 0x180u));
+    hal::run(hs::operation::store_local(hal::gpr<3>(), LOCAL_REGS_BASE + 0x184u));
+    hal::run(hs::operation::store_local_indirect(hal::gpr<4>(), hal::gpr<5>()));
+    hal::run(hs::operation::load_l1<hs::TransferWidth::Bits32>(hal::gpr<6>(), hal::gpr<1>()));
+    hal::run(hs::operation::load_l1<hs::TransferWidth::Bits128>(hal::gpr<12>(), hal::gpr<1>(), hs::auto_inc<hs::AutoIncrement::Bytes16>(hal::gpr_low<2>())));
+    hal::run(hs::operation::store_l1<hs::TransferWidth::Bits16>(hal::gpr<7>(), hal::gpr<1>()));
+    hal::run(hs::operation::store_l1<hs::TransferWidth::Bits32>(hal::gpr<8>(), hal::gpr<1>(), hs::auto_inc<hs::AutoIncrement::Bytes4>(hal::gpr_high<2>())));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operations()

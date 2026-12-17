@@ -32,19 +32,51 @@ struct Tile
 };
 
 /** @brief Compile-time face offsets / post-increments for `face` / `face_inc`. */
-struct Face
+struct FaceConfig
 {
-    std::uint32_t src_face = 0u; ///< Source face offset / post-increment (`0..3`).
-    std::uint32_t dst_face = 0u; ///< Destination face offset / post-increment (`0..3`).
+    DataValid dvalid                = DataValid::Keep;
+    std::uint32_t src_face          = 0u; ///< Source face offset / post-increment (`0..3`).
+    std::uint32_t dst_face          = 0u; ///< Destination face offset / post-increment (`0..3`).
+    hal::tdma::RegTileStep src_step = hal::tdma::RegTileStep::Step0;
+    hal::tdma::L1TileStep dst_step  = hal::tdma::L1TileStep::Step0;
 };
 
 /** @brief Compile-time row and face offsets / post-increments for `row` / `row_inc`. */
-struct Row
+struct RowConfig
 {
-    std::uint32_t src_row  = 0u; ///< Source row offset / post-increment (`0..15`).
-    std::uint32_t dst_row  = 0u; ///< Destination row offset / post-increment (`0..15`).
-    std::uint32_t src_face = 0u; ///< Source face offset / post-increment (`0..3`).
-    std::uint32_t dst_face = 0u; ///< Destination face offset / post-increment (`0..3`).
+    DataValid dvalid                = DataValid::Keep;
+    std::uint32_t src_row           = 0u; ///< Source row offset / post-increment (`0..15`).
+    std::uint32_t dst_row           = 0u; ///< Destination row offset / post-increment (`0..15`).
+    std::uint32_t src_face          = 0u; ///< Source face offset / post-increment (`0..3`).
+    std::uint32_t dst_face          = 0u; ///< Destination face offset / post-increment (`0..3`).
+    hal::tdma::RegTileStep src_step = hal::tdma::RegTileStep::Step0;
+    hal::tdma::L1TileStep dst_step  = hal::tdma::L1TileStep::Step0;
+};
+
+/** @brief Programmed fields for `stride`; see @ref Stride for live offsets. */
+struct StrideConfig
+{
+    DataValid dvalid              = DataValid::Keep;
+    StrideSrcRowMode src_row_mode = StrideSrcRowMode::Offset;
+    std::uint32_t src_row_inc     = 0u; ///< Increment mode only: advance by `4 * src_row_inc` rows (`0` resets).
+};
+
+/** @brief Programmed fields for `stride_inc`; see @ref StrideInc for live offsets. */
+struct StrideIncConfig
+{
+    DataValid dvalid                    = DataValid::Keep;
+    StrideSrcRowMode src_row_mode       = StrideSrcRowMode::Offset;
+    hal::tdma::StrideTileStep tile_step = hal::tdma::StrideTileStep::Step1;
+    std::uint32_t src_row_inc           = 0u; ///< Increment mode only: advance by `4 * src_row_inc` rows (`0` resets).
+};
+
+/** @brief Programmed fields for `untilize`. */
+struct UntilizeConfig
+{
+    DataValid dvalid               = DataValid::Keep;
+    hal::tdma::ZCounterReset reset = hal::tdma::ZCounterReset::None; ///< Z-counter reset mask applied after the transfer.
+    std::uint32_t src_z_inc        = 0u;                             ///< Source Z-counter post-increment (`0..3`).
+    std::uint32_t dst_z_inc        = 0u;                             ///< Destination Z-counter post-increment (`0..3`).
 };
 
 /** @brief Live offsets for `stride` with an explicit source row. */
@@ -130,18 +162,18 @@ constexpr hal::tdma::counters::Target counter_target(const Engine engine)
     return engine == Engine::Packer0 ? hal::tdma::counters::Target::Packer0 : hal::tdma::counters::Target::Packer1;
 }
 
-template <StrideSrcRowMode Mode, std::uint32_t SrcRowInc, typename Params>
+template <auto Config, typename Params>
 constexpr std::uint32_t stride_src_row(const Params params)
 {
-    static_assert(is_valid(Mode), "PACR_STRIDE StrideSrcRowMode must be Offset or Increment");
-    if constexpr (Mode == StrideSrcRowMode::Increment)
+    static_assert(is_valid(Config.src_row_mode), "PACR_STRIDE StrideSrcRowMode must be Offset or Increment");
+    if constexpr (Config.src_row_mode == StrideSrcRowMode::Increment)
     {
-        static_assert(SrcRowInc <= STRIDE_SRC_ROW_MUL4_MAX, "PACR_STRIDE SrcRowInc must be in [0, 63]");
-        return SrcRowInc;
+        static_assert(Config.src_row_inc <= STRIDE_SRC_ROW_MUL4_MAX, "PACR_STRIDE src_row_inc must be in [0, 63]");
+        return Config.src_row_inc;
     }
     else
     {
-        static_assert(SrcRowInc == 0u, "PACR_STRIDE SrcRowInc requires Increment mode");
+        static_assert(Config.src_row_inc == 0u, "PACR_STRIDE src_row_inc requires Increment mode");
         hal::detail::require(params.src_row_mul4 <= STRIDE_SRC_ROW_MUL4_MAX, "PACR_STRIDE src_row_mul4 must be in [0, 63]");
         return params.src_row_mul4;
     }
@@ -226,7 +258,7 @@ inline constexpr __attribute__((always_inline)) RvWords encode_rv_untilize(const
  *
  * @note Pass `hal::tdma::buffer_descriptor<Id>` to select the hardware slot. Offsets are
  *       relative to the current counters. `tile` takes live offsets; `face` and `row` take
- *       template offsets (default zero), e.g. `face<DataValid::Keep, Face {.src_face = 1u}>(bd)`.
+ *       template offsets (default zero), e.g. `face<FaceConfig {.dvalid = DataValid::Keep, .src_face = 1u}>(bd)`.
  *       The `_inc` forms take post-increments as template arguments. Face and row transfers
  *       also program independent source and destination tile steps in either mode.
  *       `stride_inc` always advances the L1 tile by at least `StrideTileStep::Step1`.
@@ -297,205 +329,170 @@ public:
         }
 
         /** @brief Encode a non-incrementing face transfer (`PACR{0,1}_FACE`). */
-        template <
-            DataValid DV,
-            Face Offset                    = Face {},
-            hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-            hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-            std::uint32_t Id>
+        template <FaceConfig Config, std::uint32_t Id>
         constexpr hal::Operation face(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            static_assert(Offset.src_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE src_face must be in [0, 3]");
-            static_assert(Offset.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE dst_face must be in [0, 3]");
-            static_assert(hal::tdma::detail::is_valid(SrcStep), "PACR FACE SrcStep must be a valid hal::tdma::RegTileStep");
-            static_assert(hal::tdma::detail::is_valid(DstStep), "PACR FACE DstStep must be a valid hal::tdma::L1TileStep");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
+            static_assert(Config.src_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE src_face must be in [0, 3]");
+            static_assert(Config.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE dst_face must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(Config.src_step), "PACR FACE src_step must be a valid hal::tdma::RegTileStep");
+            static_assert(hal::tdma::detail::is_valid(Config.dst_step), "PACR FACE dst_step must be a valid hal::tdma::L1TileStep");
 
-            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
-            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
-            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+            constexpr std::uint32_t src_step = hal::to_underlying(Config.src_step);
+            constexpr std::uint32_t dst_step = hal::to_underlying(Config.dst_step);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(Config.dvalid);
 
             if constexpr (Eng == Engine::Packer0)
             {
-                return hal::detail::make_operation(TT_OP_PACR0_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(TT_OP_PACR0_FACE(Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
             else
             {
-                return hal::detail::make_operation(TT_OP_PACR1_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(TT_OP_PACR1_FACE(Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
         }
 
         /** @brief Encode an incrementing-index face transfer (`PACR{0,1}_FACE_INC`). */
-        template <
-            DataValid DV,
-            Face Inc                       = Face {},
-            hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-            hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-            std::uint32_t Id>
+        template <FaceConfig Config, std::uint32_t Id>
         constexpr hal::Operation face_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            static_assert(Inc.src_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE src_face increment must be in [0, 3]");
-            static_assert(Inc.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE dst_face increment must be in [0, 3]");
-            static_assert(hal::tdma::detail::is_valid(SrcStep), "PACR FACE SrcStep must be a valid hal::tdma::RegTileStep");
-            static_assert(hal::tdma::detail::is_valid(DstStep), "PACR FACE DstStep must be a valid hal::tdma::L1TileStep");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
+            static_assert(Config.src_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE src_face increment must be in [0, 3]");
+            static_assert(Config.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR FACE dst_face increment must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(Config.src_step), "PACR FACE src_step must be a valid hal::tdma::RegTileStep");
+            static_assert(hal::tdma::detail::is_valid(Config.dst_step), "PACR FACE dst_step must be a valid hal::tdma::L1TileStep");
 
-            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
-            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
-            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+            constexpr std::uint32_t src_step = hal::to_underlying(Config.src_step);
+            constexpr std::uint32_t dst_step = hal::to_underlying(Config.dst_step);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(Config.dvalid);
 
             if constexpr (Eng == Engine::Packer0)
             {
-                return hal::detail::make_operation(TT_OP_PACR0_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(TT_OP_PACR0_FACE_INC(Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
             else
             {
-                return hal::detail::make_operation(TT_OP_PACR1_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(TT_OP_PACR1_FACE_INC(Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
         }
 
         /** @brief Encode a non-incrementing 16-datum row transfer (`PACR{0,1}_ROW`). */
-        template <
-            DataValid DV,
-            Row Offset                     = Row {},
-            hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-            hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-            std::uint32_t Id>
+        template <RowConfig Config, std::uint32_t Id>
         constexpr hal::Operation row(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            static_assert(Offset.src_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW src_row must be in [0, 15]");
-            static_assert(Offset.dst_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW dst_row must be in [0, 15]");
-            static_assert(Offset.src_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW src_face must be in [0, 3]");
-            static_assert(Offset.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW dst_face must be in [0, 3]");
-            static_assert(hal::tdma::detail::is_valid(SrcStep), "PACR ROW SrcStep must be a valid hal::tdma::RegTileStep");
-            static_assert(hal::tdma::detail::is_valid(DstStep), "PACR ROW DstStep must be a valid hal::tdma::L1TileStep");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
+            static_assert(Config.src_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW src_row must be in [0, 15]");
+            static_assert(Config.dst_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW dst_row must be in [0, 15]");
+            static_assert(Config.src_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW src_face must be in [0, 3]");
+            static_assert(Config.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW dst_face must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(Config.src_step), "PACR ROW src_step must be a valid hal::tdma::RegTileStep");
+            static_assert(hal::tdma::detail::is_valid(Config.dst_step), "PACR ROW dst_step must be a valid hal::tdma::L1TileStep");
 
-            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
-            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
-            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+            constexpr std::uint32_t src_step = hal::to_underlying(Config.src_step);
+            constexpr std::uint32_t dst_step = hal::to_underlying(Config.dst_step);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(Config.dvalid);
 
             if constexpr (Eng == Engine::Packer0)
             {
                 return hal::detail::make_operation(
-                    TT_OP_PACR0_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+                    TT_OP_PACR0_ROW(Config.dst_row, Config.src_row, Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
             else
             {
                 return hal::detail::make_operation(
-                    TT_OP_PACR1_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+                    TT_OP_PACR1_ROW(Config.dst_row, Config.src_row, Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
         }
 
         /** @brief Encode an incrementing-index 16-datum row transfer (`PACR{0,1}_ROW_INC`). */
-        template <
-            DataValid DV,
-            Row Inc                        = Row {},
-            hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-            hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-            std::uint32_t Id>
+        template <RowConfig Config, std::uint32_t Id>
         constexpr hal::Operation row_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            static_assert(Inc.src_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW src_row increment must be in [0, 15]");
-            static_assert(Inc.dst_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW dst_row increment must be in [0, 15]");
-            static_assert(Inc.src_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW src_face increment must be in [0, 3]");
-            static_assert(Inc.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW dst_face increment must be in [0, 3]");
-            static_assert(hal::tdma::detail::is_valid(SrcStep), "PACR ROW SrcStep must be a valid hal::tdma::RegTileStep");
-            static_assert(hal::tdma::detail::is_valid(DstStep), "PACR ROW DstStep must be a valid hal::tdma::L1TileStep");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
+            static_assert(Config.src_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW src_row increment must be in [0, 15]");
+            static_assert(Config.dst_row <= hal::tdma::ROW_IDX_MAX, "PACR ROW dst_row increment must be in [0, 15]");
+            static_assert(Config.src_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW src_face increment must be in [0, 3]");
+            static_assert(Config.dst_face <= hal::tdma::FACE_IDX_MAX, "PACR ROW dst_face increment must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(Config.src_step), "PACR ROW src_step must be a valid hal::tdma::RegTileStep");
+            static_assert(hal::tdma::detail::is_valid(Config.dst_step), "PACR ROW dst_step must be a valid hal::tdma::L1TileStep");
 
-            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
-            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
-            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+            constexpr std::uint32_t src_step = hal::to_underlying(Config.src_step);
+            constexpr std::uint32_t dst_step = hal::to_underlying(Config.dst_step);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(Config.dvalid);
 
             if constexpr (Eng == Engine::Packer0)
             {
-                return hal::detail::make_operation(TT_OP_PACR0_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(
+                    TT_OP_PACR0_ROW_INC(Config.dst_row, Config.src_row, Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
             else
             {
-                return hal::detail::make_operation(TT_OP_PACR1_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+                return hal::detail::make_operation(
+                    TT_OP_PACR1_ROW_INC(Config.dst_row, Config.src_row, Config.dst_face, Config.src_face, dst_step, src_step, Id, dv_bits));
             }
         }
 
         /**
          * @brief Encode a non-incrementing-tile strided transfer (`PACR_STRIDE`, `Tile_Idx_Inc = 0`).
-         *
-         * @tparam SrcRowInc: In Increment mode, advance by `4 * SrcRowInc` rows (`0` resets).
-         *         Offset mode takes `src_row_mul4` from the live arguments instead.
          * @note Packs up to 4 × 16-datum rows aligned to 4-row boundaries. MX output formats are unsupported,
          *       and Y/Z wraparound is disabled (tile counters still wrap at `WrapTileDim` when non-zero).
          */
-        template <DataValid DV, StrideSrcRowMode SrcRowMode = StrideSrcRowMode::Offset, std::uint32_t SrcRowInc = 0u, std::uint32_t Id>
-        constexpr __attribute__((always_inline)) hal::Operation stride(hal::tdma::BufferDescriptorSlot<Id>, const Stride<SrcRowMode> params = {}) const
+        template <StrideConfig Config, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation stride(hal::tdma::BufferDescriptorSlot<Id>, const Stride<Config.src_row_mode> params = {}) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
             hal::detail::require(params.l1_row <= hal::tdma::STRIDE_L1_ROW_MAX, "PACR_STRIDE l1_row must be in [0, 63]");
             hal::detail::require(params.l1_tile <= hal::tdma::STRIDE_L1_TILE_MAX, "PACR_STRIDE l1_tile must be in [0, 7]");
-            const auto src_row = detail::stride_src_row<SrcRowMode, SrcRowInc>(params);
+            const auto src_row = detail::stride_src_row<Config>(params);
             return hal::detail::make_operation(TT_OP_PACR_STRIDE(
                 src_row,
-                hal::to_underlying(SrcRowMode),
+                hal::to_underlying(Config.src_row_mode),
                 params.l1_tile,
                 0u,
                 params.l1_row,
                 Id,
                 static_cast<std::uint32_t>(hal::to_underlying(Eng)),
-                hal::to_underlying(DV)));
+                hal::to_underlying(Config.dvalid)));
         }
 
         /** @brief Encode an incrementing-tile strided transfer (`PACR_STRIDE`, `Tile_Idx_Inc = 1`; see @ref stride). */
-        template <
-            DataValid DV,
-            StrideSrcRowMode SrcRowMode    = StrideSrcRowMode::Offset,
-            hal::tdma::StrideTileStep Step = hal::tdma::StrideTileStep::Step1,
-            std::uint32_t SrcRowInc        = 0u,
-            std::uint32_t Id>
-        constexpr __attribute__((always_inline)) hal::Operation stride_inc(hal::tdma::BufferDescriptorSlot<Id>, const StrideInc<SrcRowMode> params = {}) const
+        template <StrideIncConfig Config, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation stride_inc(
+            hal::tdma::BufferDescriptorSlot<Id>, const StrideInc<Config.src_row_mode> params = {}) const
         {
-            static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
+            static_assert(detail::is_valid(Config.dvalid), "Pack DataValid must be Keep or Clear");
             hal::detail::require(params.l1_row <= hal::tdma::STRIDE_L1_ROW_MAX, "PACR_STRIDE l1_row must be in [0, 63]");
-            static_assert(hal::tdma::detail::is_valid(Step), "PACR_STRIDE Step must be a valid hal::tdma::StrideTileStep");
-            const auto src_row = detail::stride_src_row<SrcRowMode, SrcRowInc>(params);
+            static_assert(hal::tdma::detail::is_valid(Config.tile_step), "PACR_STRIDE tile_step must be a valid hal::tdma::StrideTileStep");
+            const auto src_row = detail::stride_src_row<Config>(params);
             return hal::detail::make_operation(TT_OP_PACR_STRIDE(
                 src_row,
-                hal::to_underlying(SrcRowMode),
-                hal::to_underlying(Step),
+                hal::to_underlying(Config.src_row_mode),
+                hal::to_underlying(Config.tile_step),
                 1u,
                 params.l1_row,
                 Id,
                 static_cast<std::uint32_t>(hal::to_underlying(Eng)),
-                hal::to_underlying(DV)));
+                hal::to_underlying(Config.dvalid)));
         }
 
         /**
          * @brief Encode a multi-cycle hardware untilize transfer (`PACR_UNTILIZE`).
          *
          * Available on `Packer0` (`Dest -> L1`) only (`Packer1` is reserved).
-         *
-         * @tparam DV: Whether to clear source data-valid on completion.
-         * @tparam Reset: Z-counter reset mask applied after the transfer.
-         * @tparam SrcZInc: Source Z-counter post-increment (`0..3`).
-         * @tparam DstZInc: Destination Z-counter post-increment (`0..3`).
          * @note Requires slot @p Id to be configured with `hal::tdma::TileSize::Tile32x32` and non-strided
          *       Dest read mode; disables face/row (Y/Z) counter wraparound.
          */
-        template <
-            DataValid DV,
-            hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None,
-            std::uint32_t SrcZInc          = 0u,
-            std::uint32_t DstZInc          = 0u,
-            std::uint32_t Id>
+        template <UntilizeConfig Config, std::uint32_t Id>
         constexpr hal::Operation untilize(hal::tdma::BufferDescriptorSlot<Id>) const
         {
             static_assert(Eng == Engine::Packer0, "PACR_UNTILIZE only supports Packer0 (Dest -> L1)");
-            static_assert(detail::is_valid(DV), "PACR_UNTILIZE DataValid must be Keep or Clear");
-            static_assert(hal::tdma::detail::is_valid(Reset), "PACR_UNTILIZE ZCounterReset must be None, SrcZ, DstZ, or Both");
-            static_assert(SrcZInc <= hal::tdma::Z_INC_MAX, "PACR_UNTILIZE SrcZInc must be in [0, 3]");
-            static_assert(DstZInc <= hal::tdma::Z_INC_MAX, "PACR_UNTILIZE DstZInc must be in [0, 3]");
+            static_assert(detail::is_valid(Config.dvalid), "PACR_UNTILIZE DataValid must be Keep or Clear");
+            static_assert(hal::tdma::detail::is_valid(Config.reset), "PACR_UNTILIZE ZCounterReset must be None, SrcZ, DstZ, or Both");
+            static_assert(Config.src_z_inc <= hal::tdma::Z_INC_MAX, "PACR_UNTILIZE src_z_inc must be in [0, 3]");
+            static_assert(Config.dst_z_inc <= hal::tdma::Z_INC_MAX, "PACR_UNTILIZE dst_z_inc must be in [0, 3]");
 
-            return hal::detail::make_operation(
-                TT_OP_PACR_UNTILIZE(0u /*Reserved*/, hal::to_underlying(Reset), DstZInc, SrcZInc, 0u /*Packer0*/, Id, hal::to_underlying(DV)));
+            return hal::detail::make_operation(TT_OP_PACR_UNTILIZE(
+                0u /*Reserved*/, hal::to_underlying(Config.reset), Config.dst_z_inc, Config.src_z_inc, 0u /*Packer0*/, Id, hal::to_underlying(Config.dvalid)));
         }
     };
 
@@ -520,82 +517,52 @@ public:
     }
 
     /** @brief Issue a non-incrementing face transfer (`PACR{0,1}_FACE`). */
-    template <
-        DataValid DV,
-        Face Offset                    = Face {},
-        hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-        hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-        std::uint32_t Id>
+    template <FaceConfig Config, std::uint32_t Id>
     inline __attribute__((always_inline)) void face(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::detail::run_immediate<Operations {}.template face<DV, Offset, SrcStep, DstStep>(bd)>();
+        hal::detail::run_immediate<Operations {}.template face<Config>(bd)>();
     }
 
     /** @brief Issue an incrementing-index face transfer (`PACR{0,1}_FACE_INC`). */
-    template <
-        DataValid DV,
-        Face Inc                       = Face {},
-        hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-        hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-        std::uint32_t Id>
+    template <FaceConfig Config, std::uint32_t Id>
     inline __attribute__((always_inline)) void face_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::detail::run_immediate<Operations {}.template face_inc<DV, Inc, SrcStep, DstStep>(bd)>();
+        hal::detail::run_immediate<Operations {}.template face_inc<Config>(bd)>();
     }
 
     /** @brief Issue a non-incrementing 16-datum row transfer (`PACR{0,1}_ROW`). */
-    template <
-        DataValid DV,
-        Row Offset                     = Row {},
-        hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-        hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-        std::uint32_t Id>
+    template <RowConfig Config, std::uint32_t Id>
     inline __attribute__((always_inline)) void row(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::detail::run_immediate<Operations {}.template row<DV, Offset, SrcStep, DstStep>(bd)>();
+        hal::detail::run_immediate<Operations {}.template row<Config>(bd)>();
     }
 
     /** @brief Issue an incrementing-index 16-datum row transfer (`PACR{0,1}_ROW_INC`). */
-    template <
-        DataValid DV,
-        Row Inc                        = Row {},
-        hal::tdma::RegTileStep SrcStep = hal::tdma::RegTileStep::Step0,
-        hal::tdma::L1TileStep DstStep  = hal::tdma::L1TileStep::Step0,
-        std::uint32_t Id>
+    template <RowConfig Config, std::uint32_t Id>
     inline __attribute__((always_inline)) void row_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::detail::run_immediate<Operations {}.template row_inc<DV, Inc, SrcStep, DstStep>(bd)>();
+        hal::detail::run_immediate<Operations {}.template row_inc<Config>(bd)>();
     }
 
     /** @brief Issue a non-incrementing-tile strided transfer (`PACR_STRIDE`, `Tile_Idx_Inc = 0`). */
-    template <DataValid DV, StrideSrcRowMode SrcRowMode = StrideSrcRowMode::Offset, std::uint32_t SrcRowInc = 0u, std::uint32_t Id>
-    inline __attribute__((always_inline)) void stride(hal::tdma::BufferDescriptorSlot<Id> bd, const Stride<SrcRowMode> params = {}) const
+    template <StrideConfig Config, std::uint32_t Id>
+    inline __attribute__((always_inline)) void stride(hal::tdma::BufferDescriptorSlot<Id> bd, const Stride<Config.src_row_mode> params = {}) const
     {
-        hal::run(Operations {}.template stride<DV, SrcRowMode, SrcRowInc>(bd, params));
+        hal::run(Operations {}.template stride<Config>(bd, params));
     }
 
     /** @brief Issue an incrementing-tile strided transfer (`PACR_STRIDE`, `Tile_Idx_Inc = 1`). */
-    template <
-        DataValid DV,
-        StrideSrcRowMode SrcRowMode    = StrideSrcRowMode::Offset,
-        hal::tdma::StrideTileStep Step = hal::tdma::StrideTileStep::Step1,
-        std::uint32_t SrcRowInc        = 0u,
-        std::uint32_t Id>
-    inline __attribute__((always_inline)) void stride_inc(hal::tdma::BufferDescriptorSlot<Id> bd, const StrideInc<SrcRowMode> params = {}) const
+    template <StrideIncConfig Config, std::uint32_t Id>
+    inline __attribute__((always_inline)) void stride_inc(hal::tdma::BufferDescriptorSlot<Id> bd, const StrideInc<Config.src_row_mode> params = {}) const
     {
-        hal::run(Operations {}.template stride_inc<DV, SrcRowMode, Step, SrcRowInc>(bd, params));
+        hal::run(Operations {}.template stride_inc<Config>(bd, params));
     }
 
     /** @brief Issue a multi-cycle hardware untilize transfer (`PACR_UNTILIZE`, `Packer0` only). */
-    template <
-        DataValid DV,
-        hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None,
-        std::uint32_t SrcZInc          = 0u,
-        std::uint32_t DstZInc          = 0u,
-        std::uint32_t Id>
+    template <UntilizeConfig Config, std::uint32_t Id>
     inline __attribute__((always_inline)) void untilize(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::detail::run_immediate<Operations {}.template untilize<DV, Reset, SrcZInc, DstZInc>(bd)>();
+        hal::detail::run_immediate<Operations {}.template untilize<Config>(bd)>();
     }
 
     /** @brief Issue direct whole-tile `RV_PACR` (`ttrv_pacr`; see @ref RvTile). */
