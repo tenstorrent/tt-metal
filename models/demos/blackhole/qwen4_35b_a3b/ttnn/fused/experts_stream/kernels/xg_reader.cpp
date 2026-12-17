@@ -19,6 +19,11 @@
 #include "rg_mc.h"  // K-M: 32 live rows = RG_BLOCKS row blocks, one core each; one reader per group streams, the rest receive by multicast
 #endif
 
+#ifndef XG_BUFS
+#define XG_BUFS \
+    3  // NBLK > 1: 4 (the compute keeps a (gate, up) column pair, 2 blocks, resident for all NBLK row blocks)
+#endif
+
 #ifndef NBLK
 #define NBLK \
     1  // K2a-2: row blocks of ROWS rows each (ROWS = 8, NBLK = 2: 16 live rows); one block = the original single short
@@ -90,22 +95,11 @@ void kernel_main() {
         ;
     rg_mc::Group grp = rg_mc::make(rg_base);
     if (!grp.sender) {  // receiver: no DRAM read, every chunk of the sender lands in the same slot of this core's cb_w
-        const uint32_t total = num_sel * cols;
-        for (uint32_t q = 0; q < total; ++q) {
-            cb_reserve_back(cb_w, kt);
-            rg_mc::grant(grp);
-            rg_mc::wait_chunk(grp);
-            cb_push_back(cb_w, kt);
-        }
-        noc_async_atomic_barrier();
+        rg_mc::receive<XG_BUFS>(grp, cb_w, kt, num_sel * cols);
         return;
     }
 #endif
 
-#ifndef XG_BUFS
-#define XG_BUFS \
-    3  // NBLK > 1: 4 (the compute keeps a (gate, up) column pair, 2 blocks, resident for all NBLK row blocks)
-#endif
     constexpr uint32_t num_buffers = XG_BUFS;
     constexpr uint32_t extra_in_flight = 1;
 #ifdef COMPUTE_ONLY

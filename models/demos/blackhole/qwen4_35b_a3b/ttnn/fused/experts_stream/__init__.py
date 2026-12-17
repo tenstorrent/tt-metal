@@ -15,6 +15,7 @@ non-robust branches (one device, mesh (1, 1)).
 
 from __future__ import annotations
 
+import random
 import struct
 from pathlib import Path
 
@@ -165,12 +166,12 @@ EXCLUDE_EXTRA: list = []  # logical cores every placement keeps free (bench hook
 def group_placement(opt, grid, noc, per_bank: int, group: int, exclude=()):
     """K-M: `per_bank` row-group windows per DRAM bank.  A window = `group` adjacent logical cores of ONE grid row whose NoC (virtual) x
     are consecutive (a multicast rectangle must not span a non-worker column), sender = the end nearest the bank's optimal worker
-    (it reads DRAM, so it keeps the K2a placement), the other cores = receivers (block 1 .. group - 1 by distance); nearest row first
-    (the bank's own row, then y -/+ 1, 2 ...), then nearest sender x.  opt: [(x, y)] per bank; grid: (gx, gy); noc: (x, y) -> (nx, ny).
+    (it reads DRAM), the other cores = receivers (block 1 .. group - 1 by increasing x); the sender is ALWAYS the low-x end: the NoC0 multicast
+    then runs east (+x, the NoC0 direction) over the receivers only; a sender at the high-x end would send west on NoC0 and wrap round the
+    whole row (audit D-790 finding 2).  Nearest row first (the bank's own row, then y -/+ 1, 2 ...), then the sender x nearest the bank's worker.  opt: [(x, y)] per bank; grid: (gx, gy); noc: (x, y) -> (nx, ny).
     Returns {bank: [[(x, y)] * group, ...]}: every group sender first (block 0)."""
     gx, gy = grid
     used = {tuple(c) for c in exclude}
-    out = {b: [] for b in range(len(opt))}
 
     def ok(y, x0):
         cells = [(x0 + i, y) for i in range(group)]
@@ -179,27 +180,42 @@ def group_placement(opt, grid, noc, per_bank: int, group: int, exclude=()):
         n = [noc(c) for c in cells]
         return all(n[i + 1][0] == n[i][0] + 1 and n[i + 1][1] == n[i][1] for i in range(group - 1))
 
-    for _ in range(per_bank):
-        for b, (wx, wy) in enumerate(opt):
-            best = None
-            for dy in sorted(range(-gy + 1, gy), key=lambda d: (abs(d), d)):
-                if not 0 <= wy + dy < gy:
-                    continue
-                for x0 in range(gx - group + 1):
-                    if ok(wy + dy, x0):
-                        d = min(abs(x0 - wx), abs(x0 + group - 1 - wx))
-                        if best is None or (d, x0) < best[:2]:
-                            best = (d, x0, wy + dy)
-                if best:
-                    break  # the nearest row with a free window
-            assert best, f"group placement: no free window of {group} cores for bank {b}"
-            _, x0, y = best
-            left = abs(x0 - wx) <= abs(x0 + group - 1 - wx)
-            cells = [(x0 + i, y) for i in range(group)]
-            cells = cells if left else cells[::-1]  # sender first, receivers by distance
-            used.update(cells)
-            out[b].append(cells)
-    return out
+    def greedy(order):
+        used.clear()
+        used.update(tuple(c) for c in exclude)
+        out = {b: [] for b in range(len(opt))}
+        for _ in range(per_bank):
+            for b in order:
+                wx, wy = opt[b]
+                best = None
+                for dy in sorted(range(-gy + 1, gy), key=lambda d: (abs(d), d)):
+                    if not 0 <= wy + dy < gy:
+                        continue
+                    for x0 in range(gx - group + 1):
+                        if ok(wy + dy, x0):
+                            d = abs(x0 - wx)  # the sender is cells[0] = x0
+                            if best is None or (d, x0) < best[:2]:
+                                best = (d, x0, wy + dy)
+                    if best:
+                        break  # the nearest row with a free window
+                if not best:
+                    return None, b
+                _, x0, y = best
+                cells = [(x0 + i, y) for i in range(group)]  # sender first (low x), receivers east of it
+                used.update(cells)
+                out[b].append(cells)
+        return out, None
+
+    # greedy in bank order; if that fragments the rows (a later bank finds no free window) retry with other bank orders (fallback)
+    order = list(range(len(opt)))
+    rnd = random.Random(0)
+    tries = [order] + [order[i:] + order[:i] for i in range(1, len(order))] + [order[::-1]]
+    out, bad = None, None
+    for k in range(400):
+        out, bad = greedy(tries[k] if k < len(tries) else rnd.sample(order, len(order)))
+        if out is not None:
+            return out
+    assert False, f"group placement: no free window of {group} cores for bank {bad} (greedy + {k + 1} bank orders)"
 
 
 class _BankStreamOp:
@@ -260,7 +276,7 @@ class _BankStreamOp:
                     cc = ttnn.CoreCoord(*c)
                     self.assignments.append((cc, b, r, vcs[s]))
                     self.blk[c] = m
-                    self.rg_args[c] = [0 if m == 0 else 1, group - 1, *rect, sx, sy]
+                    self.rg_args[c] = [m, group - 1, *rect, sx, sy]
         self._merge_cores()
 
     def _cb(self, index, dtype, page, pages, tile=None):

@@ -4,6 +4,7 @@
 
   python km_model.py table            # stock vs row-group kernel per (B, W) at the proxy A (corr / indep, x1.12), saving per round
   python km_model.py design           # per-expert compute vs DRAM time of every (group, blocks-per-core) layout at 32 / 64 rows, cores used
+  python km_model.py handshake        # modelled us / expert of the credit / valid hand-shake: serial credit vs pre-granted (audit D-790)
   python km_model.py sens             # saving at 32 rows vs the two unmeasured kernel parameters (fixed us, slope us)
   python km_model.py readout --jsonl F [--stock-jsonl G]   # the KM chip window: fit RG us = F + s A, saving vs the stock curve, verdict (exit 0 PASS / 10 CONDITIONAL / 12 STOP / 3 no data)
 
@@ -92,6 +93,63 @@ def stock_us(a: float, rows: int) -> float:
     return (
         STOCK(a) if rows <= 32 else STOCK(a) + 48.8 * (rows / 32 - 1)
     )  # second call pays its own fixed part (A is the union: weights read once only if fused: it is not)
+
+
+# Hand-shake timing model of rg_mc.h (event recurrence, [E]: NoC latencies are assumptions, not measurements).  One reader's chunk stream of one program:
+# xg = 2 chunks / expert of 36.9 KB, xd = 4 chunks / expert of 9.2 KB (110.6 KB per reader per expert = 3.99 us at 27.7 GB/s).
+RG_LAT = dict(
+    credit=0.45, mcast=0.45, bw=43.0
+)  # us one way of a semaphore inc, us fixed mcast / valid latency, GB/s of one mcast link
+
+
+def handshake_us(chunks_per_expert, chunk_bytes, ring, pregrant, n_exp=40, lat=None):
+    """us per expert (slope between 10 and n_exp experts) of one program (gate|up or down) of a row group under the credit / valid protocol.
+    Sender thread as in xg_reader.cpp: iteration c issues the DRAM read of chunk c, then waits read c - 1, sends it (credit wait, mcast, valid word,
+    writes_flushed = the data departed, no round trip), pushes, and reserves 2 chunks of its own CB.  Receiver: serial = grant chunk q after reserve (iteration q);
+    pregrant = credit window ring - 1 chunks (xg 2, xd 3): iteration q grants chunk q + ring - 2."""
+    lat = lat or RG_LAT
+    n = chunks_per_expert * n_exp
+    td = chunk_bytes / 27.7e3  # DRAM us / chunk: 27.7 GB/s per reader
+    tc = td * BLOCK_US / K2A_SLOPE_DRAM  # compute us / chunk (rate-matched to the 8-row block)
+    tm = chunk_bytes / (lat["bw"] * 1e3)
+    dep = (
+        tm + 0.05
+    )  # noc_async_writes_flushed = the request has DEPARTED the NIU (no round trip): the slot is reusable after the data left L1
+    inf = float("inf")
+    rd, land, push, pop, sp, grant, spush = ([inf] * n for _ in range(7))
+    r_free = lambda k: pop[k - ring] if k >= ring else 0.0  # noqa: E731
+    t, last_ack, t_rd = 0.0, 0.0, 0.0
+    t_rd = rd[0] = td  # read 0 issued at 0
+    for c in range(1, n + 1):
+        if c < n:  # issue the read of chunk c (DRAM bandwidth is shared by the reads in flight)
+            rd[c] = max(rd[c - 1], t) + td
+        q = c - 1  # wait read q, send it
+        t = max(t, rd[q])
+        it_start = push[q - 1] if q else 0.0
+        win = ring - 1 if pregrant else 1  # credit window (chunks); serial = grant q at iteration q
+        if q == 0:
+            for k in range(min(win, n)):
+                grant[k] = lat["credit"]
+        k = q + win - 1  # iteration q: reserve `win` chunks, grant chunk q + win - 1 (the others were granted before)
+        if k < n and (q > 0 or win == 1):
+            grant[k] = max(it_start, r_free(k)) + lat["credit"]
+        t = max(t, grant[q])
+        land[q] = t + tm + lat["mcast"]  # data + valid word arrive at the receivers
+        last_ack = t + dep
+        t = last_ack
+        push[q] = max(it_start, land[q])  # receiver
+        pop[q] = max(pop[q - 1] if q else 0.0, push[q]) + tc
+        spush[q] = t  # sender's own push (it computes block 0)
+        sp[q] = max(sp[q - 1] if q else 0.0, spush[q]) + tc
+        if q + 2 - ring >= 0 and c < n:  # cb_reserve_back(2 chunks): its own pops of chunk q + 2 - ring
+            t = max(t, sp[q + 2 - ring])
+    k0 = 10 * chunks_per_expert
+    return (pop[n - 1] - pop[k0 - 1]) / (n_exp - 10)
+
+
+def handshake_slope(pregrant, lat=None):
+    """us / expert of the whole row-group kernel (gate|up program + down program, run one after the other as in K2a)."""
+    return handshake_us(2, 36864, 3, pregrant, lat=lat) + handshake_us(4, 9216, 4, pregrant, lat=lat)
 
 
 CONFIGS = [  # (label, B, W, rows, A series)
@@ -201,11 +259,22 @@ def readout(path: str, stock_path: str | None = None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["table", "design", "sens", "readout"])
+    ap.add_argument("cmd", choices=["table", "design", "sens", "readout", "handshake"])
     ap.add_argument("--jsonl")
     ap.add_argument("--stock-jsonl")
     a = ap.parse_args()
     if a.cmd == "readout":
         readout(a.jsonl, a.stock_jsonl)
+    elif a.cmd == "handshake":
+        for cr in (
+            0.2,
+            0.3,
+            0.45,
+            0.7,
+        ):  # one-way semaphore / mcast latency, us (assumed: 0.45 = pessimistic, ~600 cycles)
+            lat = dict(credit=cr, mcast=cr, bw=43.0)
+            print(
+                f"latency {cr}: serial {handshake_slope(False, lat):.2f}  pregrant {handshake_slope(True, lat):.2f} us/expert (DRAM bound 3.99, gate 4.4)"
+            )
     else:
         {"table": table, "design": design, "sens": sens}[a.cmd]()

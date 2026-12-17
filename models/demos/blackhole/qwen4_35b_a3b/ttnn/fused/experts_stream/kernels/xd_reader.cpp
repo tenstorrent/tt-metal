@@ -90,14 +90,7 @@ void kernel_main() {
         ;
     rg_mc::Group grp = rg_mc::make(rg_base);
     if (!grp.sender) {  // receiver: no DRAM read, every chunk of the sender lands in the same slot of this core's cb_w
-        const uint32_t total = num_sel * cols;
-        for (uint32_t q = 0; q < total; ++q) {
-            cb_reserve_back(cb_w, kt);
-            rg_mc::grant(grp);
-            rg_mc::wait_chunk(grp);
-            cb_push_back(cb_w, kt);
-        }
-        noc_async_atomic_barrier();
+        rg_mc::receive<num_buffers>(grp, cb_w, kt, num_sel * cols);
         return;
     }
 #endif

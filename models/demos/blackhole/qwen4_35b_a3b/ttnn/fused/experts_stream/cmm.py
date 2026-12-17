@@ -319,8 +319,10 @@ def _group_of(rows: int) -> int:
 
 
 def _rg_semaphores(op):
-    """rg_mc.h: id 0 = credits (on the sender), id 1 = the chunk counter word (on the receivers), both start at 0 on every launch."""
-    return [ttnn.SemaphoreDescriptor(id=i, core_ranges=op.cores, initial_value=0) for i in (0, 1)]
+    """rg_mc.h: ids 0..2 = credits of receiver 1..3 (on the sender), id 3 = the chunk counter word (on the receivers), both start at 0 on every launch."""
+    return [
+        ttnn.SemaphoreDescriptor(id=i, core_ranges=op.cores, initial_value=0) for i in range(4)
+    ]  # rg_mc.h: ready[0..2] (one credit counter per receiver, on the sender), valid[3]
 
 
 class GateUpStreamCmm(_BankStreamOp):
