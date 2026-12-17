@@ -90,7 +90,7 @@ class StreamConfig:
     """The expert stream (stream.py): lanes, weight slots, the groups' rings and the core layout."""
 
     CHT: int = 20  # tiles a packet (20 x 576 B bfp4 = 11.5 KB): an owner's slice 10 gate/up + 4 down, row 4's 8 + 8
-    NL: int = 2  # links a cycle edge (lanes = cycles x links, x 2 with one-way lanes)
+    NL: int = 2  # Logical lanes per cycle edge and direction. A striped lane uses both physical links.
     cycles: tuple = None  # Hamiltonian cycles (mesh coordinates in order)
     subcycles: bool = False
     oside: int = 0
@@ -121,6 +121,12 @@ class StreamConfig:
     hub_x: bool = False
     fk_fixed_reads: bool = False
 
+    striped: bool = False  # Two parallel links carry disjoint worker slices of one lane.
+
+    @property
+    def mux_count(self):
+        return 2 if self.striped or not self.oneway else 1
+
     def fixed_gather_depth(self):
         """Depth shared by all full-K writers, or None for the per-core runtime ABI."""
         if not self.fk_fixed_reads:
@@ -133,9 +139,14 @@ class StreamConfig:
 
 
 def torus_stream(shape, oneway=False, **kw):
-    """The Galaxy (an R x C torus, both >= 3): two edge-disjoint Hamiltonian cycles x 2 links = 4 lanes. oneway (bfp8
-    weights, bfp8_stream): the first cycle only, each (cycle, link) one lane a direction - still 4 lanes, but each
-    enters a chip on one link direction, so half the two-way lanes' link bandwidth into a chip."""
+    """Build four WS lanes. Bidirectional uses both cycles with one lane per link.
+    Plain one-way uses both links of cycle A with separate lanes per direction.
+    Striped one-way uses both cycles, one lane per direction across both links.
+    """
+    if kw.get("striped"):
+        # One logical link per edge. Each cycle and its reverse serve a pair of groups.
+        kw.setdefault("slots", "d0,d0,any,any")
+        return StreamConfig(cycles=torus_cycles(*shape), NL=1, oneway=True, **kw)
     if oneway:
         kw.setdefault("slots", "d0,d0,any,any")
         return StreamConfig(cycles=torus_cycles(*shape)[:1], oneway=True, **kw)

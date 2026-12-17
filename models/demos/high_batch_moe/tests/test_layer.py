@@ -109,11 +109,11 @@ def reference(plan, x, pools, shared, logits=None):
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [device_params()], indirect=True)
-@pytest.mark.parametrize("method", ["WS", "EP4WS8", "EP8WS4", "EP32"])
+@pytest.mark.parametrize("method", ["WS", "WS-striped", "EP4WS8", "EP8WS4", "EP32"])
 @pytest.mark.parametrize("bits", [4, 8])
 def test_layer(mesh_device, method, bits, expect_error):
     torch.set_num_threads(4)
-    plan = MoE(mesh_device, 728, method, bits)
+    plan = MoE(mesh_device, 728, method.removesuffix("-striped"), bits, striped=method.endswith("-striped"))
     pools, shared = make_case(plan, bits)
     assert plan.w13.dtype == plan.w2.dtype == plan.cfg.w_dt
     assert plan.scfg.fidelity == plan.cfg.math_fidelity

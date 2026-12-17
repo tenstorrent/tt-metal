@@ -301,6 +301,12 @@ def schedule(N, E, cfg: GroupConfig, sc: StreamConfig):
     kw = dict(P=P, GU=GU, C=sc.sched_c, keep=sc.keep, types=slot_types(sc.slots), oneway=sc.oneway)
     sch = lane_sched(N, E, **kw)
     sch["ovl"] = overlap_plan(N, E, sch, **kw)
+    if sc.striped and sc.oneway and N == 32 and len(kw["types"]) == 4:
+        # Use all four weight slots for incoming experts. Keep the original
+        # expert order, ownership and cross-expert overlap decisions.
+        sch["held"] = {(x, j): order[j::4] for x, order in sch["order"].items() for j in range(4)}
+        if not replay(N, E, sch, **kw)[0]:
+            raise RuntimeError("Striped slot rotation blocked in schedule replay")
     return sch
 
 

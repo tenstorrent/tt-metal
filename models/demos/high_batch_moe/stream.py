@@ -108,7 +108,7 @@ def fit_mux_rows(mesh, sc: StreamConfig):
     if sc.mux_rows_fit == "off" or R * Cn == 1:  # (one chip: no muxes)
         return sc
     bad = dram_noc1_rows(mesh)
-    nmux = 1 if sc.oneway else 2
+    nmux = sc.mux_count
     rows = [list(r) for r in sc.mux_rows]
     used = [(q, d) for q in range(len(rows)) for d in range(nmux)]
     hits = [(q, d) for q, d in used if rows[q][d] in bad]
@@ -155,11 +155,16 @@ def lane_neighbours(ln, g, rc):
     return cyc[(i + 1) % len(cyc)], cyc[(i - 1) % len(cyc)]
 
 
+def mux_route(sc, neighbours, link, port):
+    """Use the same destination and link for port placement and program creation."""
+    return (neighbours[0], port) if sc.striped else (neighbours[port], link)
+
+
 def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
     """Chip rc -> perm: lane g's cores on rc are rectangle perm[g] (group_cores(sc, perm[g])); place_lanes, or the
     identity without sc.place. The head (head.py) places result rows by it too."""
     R, Cn = tuple(mesh.shape)
-    G, nmux = cfg.G, 1 if sc.oneway else 2
+    G, nmux = cfg.G, sc.mux_count
     ln = lanes((R, Cn), sc)
     chips = [(r, c) for r in range(R) for c in range(Cn)]
     perm = {rc: tuple(range(G)) for rc in chips}
@@ -176,7 +181,11 @@ def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
         mx = [[noc(mesh, sc.mux_cols[q], sc.mux_rows[q][d])[0] for d in range(nmux)] for q in range(G)]
         for rc in chips:
             ex = [
-                [eth_x(mesh, mcfg, rc, lane_neighbours(ln, g, rc)[d], ln[g][1]) for d in range(nmux)] for g in range(G)
+                [
+                    eth_x(mesh, mcfg, rc, *mux_route(sc, lane_neighbours(ln, g, rc), ln[g][1], port))
+                    for port in range(nmux)
+                ]
+                for g in range(G)
             ]
             perm[rc] = place_lanes(mx, ex)
     return perm
@@ -208,7 +217,7 @@ def build_stream_fk(
     ln = lanes((R, Cn), sc)
     nofab = local_weights(ln)
     oneway = sc.oneway
-    nmux = 1 if oneway else 2
+    nmux = sc.mux_count
     rects = [group_cores(sc, q) for q in range(G)]
     C = [c for gr in rects for c in gr]
     muxes = [(sc.mux_cols[q], sc.mux_rows[q][d]) for q in range(G) for d in range(nmux)]
@@ -490,38 +499,49 @@ def build_stream_fk(
         sems = [ttnn.SemaphoreDescriptor(id=s_, core_ranges=cset, initial_value=0) for s_ in range(4)]
         p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         if not nofab:
-            mc2 = mux2.Config(
-                mesh_device=mesh,
-                num_channels=GC,
-                num_buffers_per_channel=sc.nbuf,
-                channel_buffer_size_bytes=mux_buf,
-                base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
-                num_header_only_channels=GC if oneway else 0,
-            )
+            # The two one-way lanes of a pair run in opposite directions. Worker j
+            # sends weights through its own mux and credits through its partner.
+            # The hub (j=24) connects and closes like the workers but sends no weights.
+            if sc.striped:
+                assert oneway and GC == 25 and sc.NL == 1
+            widths = ((GC + 1) // 2, GC // 2) if sc.striped else (GC,)
+            configs = [
+                mux2.Config(
+                    mesh_device=mesh,
+                    num_channels=count,
+                    num_buffers_per_channel=sc.nbuf,
+                    channel_buffer_size_bytes=mux_buf,
+                    base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
+                    num_header_only_channels=count if oneway else 0,
+                )
+                for count in widths
+            ]
             for g in range(G):
-                for d in range(nmux):
+                if oneway:
+                    assert ln[g ^ 1][1] == ln[g][1] and nxt[g ^ 1][0] == nxt[g][1]
+                for port in range(nmux):
+                    dst, link = mux_route(sc, nxt[g], ln[g][1], port)
                     mux2.add_to_program(
                         mesh_device=mesh,
                         program_descriptor=p,
-                        config=mc2,
-                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
+                        config=configs[port if sc.striped else 0],
+                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, port)),
                         source_node_id=node(mesh, me_rc),
-                        destination_node_id=node(mesh, nxt[g][d]),
-                        link_index=ln[g][1],
+                        destination_node_id=node(mesh, dst),
+                        link_index=link,
                         forwarder_noc=ttnn.NOC.RISCV_0_default,
                     )
             for g in range(G):
-                if oneway:
-                    assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
-                conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
                 for j, (x, y) in enumerate(gl[g]):
+                    channel, port = divmod(j, len(widths))
+                    conns = [mux_at(g, port), mux_at(g ^ 1, port) if oneway else mux_at(g, 1)]
                     rt = p.kernels[rd_idx[(g, role(j))]].runtime_args[x][y]
-                    for d, (m, ch0_) in enumerate(conns):
+                    for d, m in enumerate(conns):
                         rt.extend(
                             mux2.client_runtime_args(
-                                config=mc2,
+                                config=configs[port],
                                 mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
-                                logical_channel_id=ch0_ + j,
+                                logical_channel_id=channel + (widths[port] if oneway and d else 0),
                                 flow_control_semaphore_id=2 * d,
                                 teardown_semaphore_id=2 * d + 1,
                             )

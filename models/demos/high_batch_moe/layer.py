@@ -24,7 +24,9 @@ def empty(mesh, shape, dtype=ttnn.bfloat16):
 
 
 class MoE:
-    def __init__(self, mesh, tokens_per_chip, method="WS", bits=4):
+    def __init__(self, mesh, tokens_per_chip, method="WS", bits=4, *, striped=False):
+        if striped and method != "WS":
+            raise ValueError("Only WS has both torus cycles available")
         n = tokens_per_chip
         c = {"WS": 1, "EP4WS8": 4, "EP8WS4": 8, "EP32": 32}[method]
         if tuple(mesh.shape) != (8, 4) or bits not in (4, 8) or not 160 <= n <= 31250:
@@ -70,7 +72,9 @@ class MoE:
                     **kw,
                 )
             else:
-                sc = config.torus_stream((8, 4), oneway=eight, nbuf=3, mux_rows=((1, 3), (6, 7), (1, 3), (6, 7)), **kw)
+                sc = config.torus_stream(
+                    (8, 4), oneway=eight, striped=striped, nbuf=3, mux_rows=((1, 3), (6, 7), (1, 3), (6, 7)), **kw
+                )
             if eight:
                 sc = config.bfp8_stream(sc)
             if not hybrid:

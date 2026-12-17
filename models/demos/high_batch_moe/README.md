@@ -47,6 +47,15 @@ plan because the mapping to devices and the packet layout depend on the method a
 The two hybrid methods overlap dispatch with the shared expert and list building. A sub-device
 manager switch separates that work from the preceding router and following expert/combine
 trace. All methods use the same four 25-core groups for routed experts.
+
+`MoE(mesh, T, "WS", bits, striped=True)` selects one-way weight streaming over both links of each
+torus edge. Each of the two edge-disjoint cycles carries two compute groups, one per direction, and
+even and odd workers of a group receive their slices over different physical links. BFP4 also rotates
+incoming experts over all four weight slots. The expert-to-chip mapping differs from plain WS, so pack
+weights with the striped plan. On one 160 W Galaxy with uniform top-12 routing, striped BFP8 took
+46.4 ms per layer at 1M tokens against 54.3 ms for EP4WS8 and 70.6 ms for plain WS, and striped BFP4
+took 31.0 ms against 31.5 ms for plain WS. EP4WS8 remains faster with BFP8 at 588K tokens and below,
+and when each chip favours a different set of experts.
 Routed and shared experts use the same precision. BFP4 uses LoFi with BFP8 X/H multicast.
 BFP8 uses HiFi2 with BF16 X/H multicast. Partial return rows are BF16. The final sum accumulates in
 FP32 before packing to BF16.
