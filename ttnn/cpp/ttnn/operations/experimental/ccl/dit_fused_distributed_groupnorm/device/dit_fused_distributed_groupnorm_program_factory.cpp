@@ -265,14 +265,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t per_core_N_bytes_padded =
         tt::round_up(per_core_N * datum_size_bytes, output_tensor.mesh_buffer().alignment());
 
-    // The kernels take the per-core height at run time and process it in one
-    // out block, streaming the height-scaled CBs one tile at a time; the named
-    // args they replace are zeroed below.
-    constexpr uint32_t num_out_blocks = 1;
-    constexpr uint32_t per_core_Mt = 0;
-    constexpr uint32_t block_ht = 0;
-    constexpr uint32_t num_rows_per_group = 0;
-
     TT_FATAL(num_groups_per_core <= 16, "num_groups_per_core ({}) must be <= 16 for welford", num_groups_per_core);
     TT_FATAL(
         input_mask->padded_shape()[3] == block_wt * tile_w,
@@ -620,29 +612,22 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     std::unordered_map<std::string, uint32_t> reader_named_ct = {
         {"reduce_receiver_semaphore_id", reduce_receiver_semaphore_id},
         {"reduce_sender_semaphore_id", reduce_sender_semaphore_id},
-        {"num_cores_per_mcast_group", num_cores_per_mcast_group},
         {"num_batch_group", num_groups_per_core * num_batches_per_core},
         {"num_batches", num_batches_per_core},
         {"per_core_N", per_core_Nt},
         {"per_core_N_bytes", per_core_N_bytes_padded},
         {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
         {"datum_size_bytes", datum_size_bytes},
-        {"per_core_M", per_core_Mt},
         {"TILE_HEIGHT", tile_h},
         {"TILE_WIDTH", tile_w},
-        {"block_h", block_ht},
         {"block_w", block_wt},
-        {"block_hw", block_ht * block_wt},
         {"num_cols_per_group", num_channels_per_group_mod_tile_w},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
         {"block_w_last", block_wt_last},
         {"GROUP_SIZE_IS_POWER_OF_2",
          static_cast<uint32_t>((num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
         {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
         {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
-        {"num_out_blocks", num_out_blocks},
         {"num_channels_per_group", num_channels_per_group},
-        {"num_rows_per_group", num_rows_per_group},
         {"welford_fp32_alias", static_cast<uint32_t>(welford_fp32_alias)},
         {"cb_in0_welford", cb_in0_welford_index},
         {"stats_is_fp32", static_cast<uint32_t>(stats_is_fp32)},
@@ -666,30 +651,12 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // runtime args (gn_runtime_size_args.h) instead of compile-time args, so a
     // new input size reuses the program. write_size_runtime_args writes them,
     // here and on every program cache hit. The kernels support this with bf16
-    // stats only, which cb_data_format pins.
+    // stats only, which cb_data_format pins. The kernels then take the
+    // per-core height at run time and process it in one out block, so the
+    // stock path's height args (block_h, per_core_M, num_out_blocks, ...) are
+    // not passed.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
-    constexpr uint32_t two_pass_reciprocal = 0;
-    // Zero these so they don't enter the kernel hash. The kernels read most of
-    // them from runtime args instead; block_hw, per_core_M and
-    // num_cores_per_mcast_group are dead compile-time locals.
-    const auto zero_size_args = [](std::unordered_map<std::string, uint32_t>& named_ct) {
-        for (const char* name :
-             {"per_core_M",
-              "block_h",
-              "block_hw",
-              "num_out_blocks",
-              "num_tiles_per_batch",
-              "num_cores_per_mcast_group",
-              "num_rows_per_group",
-              "per_core_MN",
-              "sfpu_two_pass_reciprocal"}) {
-            if (auto it = named_ct.find(name); it != named_ct.end()) {
-                it->second = 0;
-            }
-        }
-    };
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    zero_size_args(reader_named_ct);
 
     // Master / sender reader (fabric AG when distributed).
     std::unordered_map<std::string, uint32_t> sender_reader_named_ct = reader_named_ct;
@@ -743,23 +710,18 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         {"fuse_gamma", static_cast<uint32_t>(has_gamma)},
         {"fuse_beta", static_cast<uint32_t>(has_beta)},
         {"num_cols_tile_gamma_beta", per_core_Nt},
-        {"per_core_M", per_core_Mt},
         {"per_core_N", per_core_Nt},
         {"per_core_N_bytes", per_core_N * datum_size_bytes},
         {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
         {"num_groups_per_core", num_groups_per_core},
         {"num_batches_per_core", num_batches_per_core},
         {"num_cols_per_group", num_channels_per_group_mod_tile_w},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
         {"block_w_last", block_wt_last},
         {"GROUP_SIZE_IS_POWER_OF_2",
          static_cast<uint32_t>((num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
         {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
         {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
-        {"num_out_blocks", num_out_blocks},
-        {"block_h", block_ht},
         {"block_w", block_wt},
-        {"block_hw", block_ht * block_wt},
         {"groupnorm_mode", groupnorm_mode},
         {"TILE_WIDTH", tile_w},
     };
@@ -770,7 +732,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     TensorAccessorArgs(input_mask->buffer()).append_to(writer_ct);
 
     const std::map<std::string, std::string> writer_defines = {{"GN_RUNTIME_SIZE_ARGS", "1"}};
-    zero_size_args(writer_named_ct);
     KernelHandle writer_kernel_id = CreateKernel(
         program,
         gn_kernel_base + "dataflow/welford_writer_unary_gn_rm_gb.cpp",
@@ -832,17 +793,12 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     std::unordered_map<std::string, uint32_t> compute_named_ct = {
         {"do_gamma", static_cast<uint32_t>(has_gamma)},
         {"do_beta", static_cast<uint32_t>(has_beta)},
-        {"num_cores_per_mcast_group", num_cores_per_mcast_group},
         {"batch", num_batches_per_core},
         {"group", num_groups_per_core},
-        {"block_h", block_ht},
         {"block_w", block_wt},
-        {"per_core_M", per_core_Mt},
         {"per_core_N", per_core_Nt},
-        {"per_core_MN", per_core_Mt * per_core_Nt},
         {"single_tile_size_bytes", single_tile_size},
         {"num_tiles_input_mask", num_groups_per_core * block_wt},
-        {"num_out_blocks", num_out_blocks},
         {"num_channels_per_group", num_channels_per_group},
         {"TILE_WIDTH", tile_w},
         {"cb_in0_welford", cb_in0_welford_index},
@@ -854,7 +810,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         {"cb_ex_global_fp32", cb_ex_global_index},
         {"cb_ex2pe_fp32", cb_ex2pe_index},
         {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
-        {"sfpu_two_pass_reciprocal", two_pass_reciprocal},
     };
     // Optional fused unary activation. "dst0" is the DEST index the final output tile lives in
     // when the compute kernel applies the activation (see welford_groupnorm.cpp).
@@ -867,7 +822,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         }
     }
     compute_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    zero_size_args(compute_named_ct);
 
     ComputeConfig compute_config{
         .math_fidelity = math_fidelity,
