@@ -24,3 +24,9 @@ on both axes and on the patch grid; learned upscaler needs chip_shapes(frames, l
 with a log line). Coordinator update 20:14 PST: reply goes on note 780c68b11037966f, K1 a row only.
 Next: (1) write tt-project/t2046/FLASH-GAP.md, commit; (2) `ttp note --reply 780c68b11037966f` (<4,000 chars,
 `status: done`, ends [Authored by AI]); (3) result.json in $TTP_RUN_DIR with `message`, no_push.
+
+## State 20:40 PST 12-16
+- Done: tt-project/t2046/FLASH-GAP.md (commit 7aaae15153b5). Reply to ltx-rt-mac sent as note ca19448be2f12bd7
+  (reply to 780c68b11037966f, 3,947 characters stored, queued for its daemon); its text is in the run folder (reply.txt).
+- Small first forward estimate settled at 1.0-1.4 s a clip (ceiling 2.370 s), voice clip about 14.0-14.4 s.
+- Next: only result.json in $TTP_RUN_DIR (message, no_push, one code follow-up for the opt-in Flash switch).
