@@ -59,7 +59,11 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
   rank_cmd() {  # the ranks' command: every GLM53_* / GLM_* variable set here, then this script
     local v cmd=(env)
     for v in $(compgen -e | grep -E '^GLM(53)?_'); do cmd+=("$v=${!v}"); done
-    printf '%q ' "${cmd[@]}" bash "$PWD/$SCRIPT"
+    cmd+=(bash "$PWD/$SCRIPT")
+    local a
+    for a in "${cmd[@]}"; do  # plain words as they are: %q escapes commas ("0\,14"), and the backslash reaches the ranks
+      if [[ $a =~ ^[A-Za-z0-9_.,:/=+-]*$ ]]; then printf '%s ' "$a"; else printf '%q ' "$a"; fi
+    done
   }
   if [ $split = 1 ]; then
     export GLM53_MESH_SHAPE=8x2 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-64}

@@ -42,15 +42,19 @@ def main():
     from models.experimental.glm53.tt.weights import LayerSource
 
     cfg = Glm53Config.from_json(SNAPSHOT)
-    for i in LAYER_IDS:
-        assert cfg.owns_indexer(i), f"layer {i} reuses another layer's selection: profile it with its source"
+    for k, i in enumerate(LAYER_IDS):  # a shared layer runs with its indexer source, listed before it
+        src = cfg.indexer_source(i)
+        assert (
+            cfg.owns_indexer(i) or src in LAYER_IDS[:k]
+        ), f"layer {i} reuses layer {src}'s selection: list {src} first"
     headers = shard_headers(SNAPSHOT)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
     dev = mesh.create_submesh(ttnn.MeshShape(1, 4) if TP == 4 else ttnn.MeshShape(8, 1), ttnn.MeshCoordinate(0, 0))
     ctx = TPContext(dev)
-    layers = [
-        GLM53DecoderLayer(
+    built = {}
+    for i in LAYER_IDS:
+        built[i] = GLM53DecoderLayer(
             ctx,
             cfg,
             i,
@@ -58,9 +62,9 @@ def main():
             WeightLoader(ctx, PP_CACHE, f"L{i}"),
             max_seq=MAX_SEQ,
             verify=VERIFY,
+            indexer_source=None if cfg.owns_indexer(i) else built[cfg.indexer_source(i)],
         )
-        for i in LAYER_IDS
-    ]
+    layers = [built[i] for i in LAYER_IDS]
     print(f"built layers {LAYER_IDS} ({', '.join('MoE' if l.is_moe else 'dense' for l in layers)}) on TP{TP}")
     d = cfg.hidden_size
     if VERIFY:  # rows POS - 1, POS: the same keys as the one-token step at POS
