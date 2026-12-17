@@ -136,6 +136,32 @@ if(NOT ${GPP_VERSION} STREQUAL "${SFPI_version}")
     endif()
 endif()
 
+execute_process(
+    COMMAND
+        ${GPP_CMD} -dumpfullversion
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    OUTPUT_VARIABLE _SFPI_GCC_VERSION
+    COMMAND_ERROR_IS_FATAL ANY
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_DIR
+            "${SFPI_BASE}/sfpi"
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_GPP
+            "${GPP_CMD}"
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_GCC_VERSION
+            "${_SFPI_GCC_VERSION}"
+)
+
 if(NOT TT_USE_SYSTEM_SFPI)
     # Check each executable is loadable, as the user might not have installed the dependencies
     # \tlibcsfml-window.so.2.2 => not found
