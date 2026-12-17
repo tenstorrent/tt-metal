@@ -20,6 +20,13 @@ public:
         uint32_t alloc_bytes;  // ring bytes charged: the alignment round-up plus any skipped tail
     };
 
+    // Returns true if `bytes` would fit right now without mutating the ring.
+    bool can_fit(uint32_t bytes) const {
+        const uint32_t aligned = align_power_of_2(bytes, DRAM_ALIGNMENT);
+        const uint32_t pad = (tail_ + aligned > size_) ? (size_ - tail_) : 0;
+        return used_ + pad + aligned <= size_;
+    }
+
     // Returns false, changing nothing, when the ring cannot fit `bytes` now.
     bool try_alloc(uint32_t bytes, Allocation& out) {
         const uint32_t aligned = align_power_of_2(bytes, DRAM_ALIGNMENT);
