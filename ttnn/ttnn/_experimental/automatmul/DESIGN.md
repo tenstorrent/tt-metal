@@ -9142,6 +9142,17 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   | trb_n2k_m32 | **pcn 3 ibw 16: 37.212 / 37.219** | pcn 3 ibw 8: 39.919 / 39.899 | 42.135 / 42.139 | **0.883** | 38.57 (+3.6 %) |
 
   trb_n2k's new pick is 6.8 % faster than the old pick (0.948 -> 0.883 of tt); trb_m32 unchanged.
+- **Galaxy device check (exabox 288196, bh_110a_sc16 bh-glx-110-a09u14, die 0 = a 0x3ffb chip; the same tree
+  w3_f4367922492; template v2 blk_ibw15w.sbatch, reset first, end reset served, host reset on exit rc 0).** io: 11
+  passed. Race (trbn = the new pick pcn 3 ibw 16): 100 k producer calls, both consumer NoCs, comparator check 1, 0 bad
+  words. PCC 0.999969 on every amm arm. Sustained us (cmp4r, ABBA a / b; AICLK 1.34-1.35, the 75 W site TDP):
+
+  | cell | new pick (il_starve) | old pick (1D_ILSTV=0) | tt (ds, fix_glx_blk) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | pcn 1 ibw 16 amm: 27.898 / 27.892 | the same config: 27.886 / 27.898 | 31.796 / 31.809 | 0.877 | 26.78 (-4.0 %) |
+  | trb_n2k_m32 | **pcn 3 ibw 16: 37.514 / 37.501** | pcn 3 ibw 8: 39.635 / 39.659 | 44.081 / 44.115 | **0.851** | 38.74 (+3.3 %) |
+
+  The new trb_n2k pick is under tt and 5.4 % under the old pick on Galaxy too (0.900 -> 0.851 of tt). Pass.
 - Still open: sub84 (the sub-device stays on CH_MED; its per-core chain, §2.46 zones) and the tile-read trb configs
   (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
