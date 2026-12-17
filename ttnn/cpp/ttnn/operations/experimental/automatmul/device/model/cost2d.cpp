@@ -3831,10 +3831,12 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
 }
 
 // The tie-break inside the TIE band (DESIGN §2.0 Ties): the measured-better in0 sender (amm below HiFi4 at pcm <= 8,
-// tt at HiFi4: mtp_fc M=512 25.4 -> 21.1 us, router M=2048 85.9 vs 93.2; DESIGN §2.4 amm in0 sender), then fewer cores
-std::tuple<bool, int64_t> pref(const Cfg& c, const std::string& fid) {
+// tt at HiFi4: mtp_fc M=512 25.4 -> 21.1 us, router M=2048 85.9 vs 93.2; DESIGN §2.4 amm in0 sender), then the stock in1
+// sender over the read-ahead one (W32, DESIGN §2.46: a tie flip to it measured +0.5 / +1.3 % on Galaxy l8_qkv_p1k, exabox
+// 288858; the read-ahead holds block k's multicast for block k + 1's issue), then fewer cores
+std::tuple<bool, bool, int64_t> pref(const Cfg& c, const std::string& fid) {
     const bool measured_amm = c.pcm <= 8 && fid != "HiFi4";
-    return {c.in0_amm == measured_amm, -int64_t(c.cores)};
+    return {c.in0_amm == measured_amm, !c.read_ahead, -int64_t(c.cores)};
 }
 
 // The grid bound: lower bounds of lower_bound(..) for every configuration of the grid, from the terms of span_at that
