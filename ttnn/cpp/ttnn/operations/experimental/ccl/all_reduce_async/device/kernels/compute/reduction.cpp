@@ -3,39 +3,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <optional>
 #include "api/compute/eltwise_binary.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out0 = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_in0 = dfb::reduction;
+    constexpr uint32_t cb_out0 = dfb::out;
     constexpr uint32_t cb_in1 = cb_in0;
     // Fused residual: out = residual + sum. The residual CB holds this core's residual shard (same tile order as
     // the output shard) and is added onto the reduced tile in DST before packing. With a bf16 DST the sum in DST is
     // already bf16, so this is the same FPU add a separate eltwise add of the packed sum performs, and the result is
     // bit-identical to it. With fp32_dest_acc the sum is not rounded to bf16 before the add, so the result can differ.
-    constexpr bool fuse_residual = get_compile_time_arg_val(2) != 0;
-    constexpr uint32_t cb_residual = get_compile_time_arg_val(3);
+    constexpr bool fuse_residual = get_arg(args::fuse_residual) != 0;
+    constexpr uint32_t cb_residual = fuse_residual ? uint32_t{*dfb::get_token_if_present<"residual">()} : 0u;
 
-    uint32_t rt_args_idx = 0;
-    const uint32_t has_work = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t has_work = get_arg(args::has_work);
     if (has_work == 0) {
         return;
     }
 
-    const uint32_t num_blocks = get_arg_val<uint32_t>(rt_args_idx++);
-    const uint32_t block_num_tiles = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t block_num_tiles = get_arg(args::block_num_tiles);
     const uint32_t copy_first_block = num_blocks % 2 != 0;
 
     constexpr uint32_t max_dst_tiles = 8;  // TODO: Make general
 
-    CircularBuffer cb_in(cb_in0);
-    CircularBuffer cb_out(cb_out0);
+    DataflowBuffer cb_in(dfb::reduction);
+    DataflowBuffer cb_out(dfb::out);
+    std::optional<DataflowBufferAnyPattern> cb_res;
 
     cb_in.wait_front(num_blocks * block_num_tiles);
     if constexpr (fuse_residual) {
-        CircularBuffer cb_res(cb_residual);
-        cb_res.wait_front(block_num_tiles);
+        cb_res.emplace(*dfb::get_token_if_present<"residual">());
+        cb_res->wait_front(block_num_tiles);
     }
     cb_out.reserve_back(block_num_tiles);
 
