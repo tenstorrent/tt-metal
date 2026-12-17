@@ -11370,6 +11370,30 @@ il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Gala
   sub-device, but the planner priced rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
   Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause open, §4 FIT2-5.
 
+**FIT2 piece 13 (2026-12-18): the 1-tile FASTBLK block at its stamped 95 cycles by default; the Galaxy piece 7 ABBA.**
+Exabox 290811 (bh-glx-110 chip 10, 0x3ffb, tree 0fbc1c2aa6a; piece 7 default vs 2D_CBLK=0, sustained us, new / old):
+bs_cm_m1024 in place 0.929 / prep 0.963, dt_dn_bf16_bf8 0.950 / 0.966, dt_dn_bf8_bf8 0.948 / 0.970, dt_up_bf16_bf4
+0.976 / 0.997, q27_gateup_p4k prep 0.980, q27_down_p4k 0.984 / 0.983, l70_ff1 0.986 / 0.987, tra_m128_k4096 prep 0.996
+(1 x 3 pad 25.766 vs 1 x 1 25.881), bias_m1024 0.997, ttt8 0.996 / 0.997; slower bs_rm_m1024 prep 1.005, g31_up_p1k
+1.004; q27_qkvg equal. The rows arms (sub86o prep, forced) hung here too (FIT2-5). So piece 7's constants help the 75 W
+Galaxy and hurt QB2 (290810). One constant at a time on the 830 (FIT2 harness, against piece 12): C_REM_SWITCH 0 alone
+moves 45 + 66 picks, the m1024 / p2k-p4k 2D cells on both platforms (the split); C_BLK_FB_2 97 moves 4 + 6 (QB2 ws_p512
+mixed in 290810, Galaxy notra), C_BLK_FB_3 79 moves 13 + 6 (unmeasured), C_BLK_FB_4 80 none; C_BLK_FB_1 95 moves 2 + 3,
+both measured faster: Galaxy tra_m128_k4096 prep 2D 1 x 1 -> 1 x 3 pad (290811: -0.45 %, which also undoes piece 11's
+move there) and QB2 trb_m1024 in place 1 x 1 pcn 5 tt -> 1 x 3 pcn 6 amm on every die (290810 d0: 155.23 -> 154.57,
+-0.4 %; d1-d3 the same config, not run). Landed: C_BLK_FB_1 = 95 (K, stamped) as the default; 2D_CBLK=1 prices all of
+piece 7's constants, 2D_CBLK=old none (MEAS_cp s10's 60 too). 551 accuracy unchanged (stamped -0.0100 / 0.0660, solved
++0.0034 / 0.0563; 2 samples move by 0.003); krn audit 830 / 858 clean (fabric off / on); deterministic; planning
+unchanged (the slowest case 48 ms cold serially).
+- **The clock-split hypothesis (coordinator): the stamped block constants as AICLK cycles + a fixed time, as PIN-1.**
+  FIT2c's stamps (289682) are device-profiler cycles on one die at one clock (QB2 p03t06 d0; the clock was not
+  recorded: one-call profiled runs on 32 cores, far below the 125 W limit, so presumably at F_MAX); no Galaxy stamp of the block boundary exists, so an a + b / f split cannot be fitted from them. The term
+  that carries the split is C_REM_SWITCH, and it was stamped ~0 on the QB2 itself: QB2's slower picks with 0 are not a
+  cycles-vs-ns conversion error at QB2's clock (a fixed-time part would also give fewer cycles at the Galaxy's lower
+  clock, not more on QB2). The QB2 misorder (1 x 3 pcm 4 -> 1 x 4 trpcm 3 moves, 290810) is elsewhere in the 2D model
+  of those cells; open with FIT2-2 (next: zones of the dt_dn m1024 pair on QB2 d0 and the Galaxy, the remainder row's
+  boundary and the trpcm 3 layout's in1 path).
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
