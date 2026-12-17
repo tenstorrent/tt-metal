@@ -169,6 +169,7 @@ ttnn::operations::moreh::moreh_group_norm::MorehGroupNormOperation::tensor_retur
     const std::optional<MemoryConfig>& rstd_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_group_norm::MorehGroupNormOperation;
+    operations::check_tensor_on_device(input, "moreh_group_norm", "input");
     auto operation_attributes = OperationType::operation_attributes_t{
         num_groups,
         eps,

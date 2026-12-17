@@ -174,8 +174,8 @@ Every compile-time value is a named compile-time arg (`kernels/head_named_args.h
 which the program hash includes. A feature that is off still has its names (0, or 1 chunk, 1 iteration), so the
 `if constexpr` branch not taken compiles. What stays positional: the `TensorAccessorArgs` chains (the offsets they start
 at are named args) and the kernel_lib multicast families' args. What stays a define: the list defines
-(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` (they select the SFPU headers
-included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
+(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` and `ROUTER_SOFTMAX` (they
+select the SFPU headers included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
 hash may include them: addresses are common runtime args, read into the kernels' args structs. A
 value that differs by chip (`ROUTING_EXCHANGE_MY_CHIP`, `ROUTING_PLANNER_MY_CHIP`, `ROUTING_PLANNER_PORTS`,
 `ROUTING_PLANNER_NUM_PORTS`, `ROUTER_MY_CHIP`, `ROUTER_TP_POSITION`, `WATCHER_ROUTING_ARGS_OFFSET`) becomes a common
