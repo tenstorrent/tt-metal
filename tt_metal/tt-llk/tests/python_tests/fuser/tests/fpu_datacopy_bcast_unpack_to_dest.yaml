@@ -1,5 +1,6 @@
 # Broadcast datacopy of a 16-bit operand with unpack_to_dest set. Only a 32-bit operand unpacks to Dst,
 # so this one takes the SrcB broadcast path and _llk_unpack_A_ must give its L1 address to unpacker B.
+supported_archs: ["wormhole", "blackhole"]
 dest_acc: false
 
 operands:
