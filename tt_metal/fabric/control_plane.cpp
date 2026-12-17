@@ -799,10 +799,12 @@ void ControlPlane::validate_fabric_config_compatibility() {
         }
     }
 
-    // vc2 / mesh pass-through come from rtoptions, not FabricSettings; bit 0 = vc2, bit 1 = pass-through.
+    // vc2 / mesh pass-through / the Ethernet FEC decoder bypass come from rtoptions, not FabricSettings; bit 0 = vc2,
+    // bit 1 = pass-through, bit 2 = FEC decoder bypass (the two ends of a link must agree on the resend policy).
     const auto& rtoptions = this->rtoptions_.get();
-    uint8_t local_channel_flags =
-        (rtoptions.get_enable_fabric_vc2() ? 1u : 0u) | (rtoptions.get_enable_fabric_mesh_pass_through() ? 2u : 0u);
+    uint8_t local_channel_flags = (rtoptions.get_enable_fabric_vc2() ? 1u : 0u) |
+                                  (rtoptions.get_enable_fabric_mesh_pass_through() ? 2u : 0u) |
+                                  (rtoptions.get_fabric_eth_fec_decoder_bypass() ? 4u : 0u);
     std::vector<uint8_t> channel_flags(world_size);
     distributed_context.all_gather(
         ttsl::as_writable_bytes(ttsl::Span<uint8_t>{&local_channel_flags, 1}),
@@ -921,6 +923,11 @@ void ControlPlane::validate_fabric_config_compatibility() {
             (flags & 2u) == (ref_flags & 2u),
             flag_str(flags, 2u),
             flag_str(ref_flags, 2u));
+        check(
+            "fabric_eth_fec_decoder_bypass",
+            (flags & 4u) == (ref_flags & 4u),
+            flag_str(flags, 4u),
+            flag_str(ref_flags, 4u));
         TT_FATAL(
             mismatches.empty(),
             "Fabric settings other than fabric_config, mesh_id and host_rank must be identical on every rank, but "
@@ -1625,6 +1632,43 @@ size_t ControlPlane::get_num_live_routing_planes(
     return this->router_port_directions_to_num_routing_planes_map_.at(fabric_node_id).at(routing_direction);
 }
 
+void ControlPlane::compute_domain_routing_plane_count() {
+    // the directions the plane trim covers: Z channels aren't trimmed, so they don't set the count
+    size_t local_min = std::numeric_limits<size_t>::max();
+    for (const auto& [fabric_node_id, directions] : this->router_port_directions_to_num_routing_planes_map_) {
+        for (const auto& [direction, count] : directions) {
+            if (direction == RoutingDirection::N || direction == RoutingDirection::S ||
+                direction == RoutingDirection::E || direction == RoutingDirection::W) {
+                local_min = std::min(local_min, count);
+            }
+        }
+    }
+    const auto& distributed_context = this->distributed_context_.get();
+    std::vector<size_t> mins(*distributed_context.size());
+    distributed_context.all_gather(
+        ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&local_min), sizeof(size_t)),
+        ttsl::as_writable_bytes(ttsl::Span<size_t>{mins.data(), mins.size()}));
+    distributed_context.barrier();
+    const size_t global_min = *std::min_element(mins.begin(), mins.end());
+    this->domain_routing_plane_count_ = global_min;
+    if (global_min == std::numeric_limits<size_t>::max()) {
+        log_info(tt::LogFabric, "routing planes: no router has an N/S/E/W port, so none is shared over the fabric");
+    } else {
+        log_info(tt::LogFabric, "routing planes: {} over the fabric", global_min);
+    }
+}
+
+std::optional<size_t> ControlPlane::get_domain_routing_plane_count() const {
+    TT_FATAL(
+        this->domain_routing_plane_count_ != 0,
+        "ControlPlane: no routing planes shared by every router (the fabric's live plane counts aren't set, or a "
+        "direction has none)");
+    if (this->domain_routing_plane_count_ == std::numeric_limits<size_t>::max()) {
+        return std::nullopt;
+    }
+    return this->domain_routing_plane_count_;
+}
+
 bool ControlPlane::fabric_uses_flat_addressing() const {
     if (this->logical_mesh_chip_id_to_physical_chip_id_mapping_.empty()) {
         return false;
@@ -1845,6 +1889,10 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
 
     // Live plane counts are final here, and identical on every rank, so the split is too.
     this->classify_unused_downed_after_plane_trim();
+    this->compute_domain_routing_plane_count();
+    if (this->fabric_context_) {
+        this->fabric_context_->keep_vc2_links_on_planes();
+    }
 
     this->convert_fabric_routing_table_to_chip_routing_table();
     // After this, router_port_directions_to_physical_eth_chan_map_, intra_mesh_routing_tables_,
@@ -3569,8 +3617,12 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         builder_context.requires_host_rdma(),
         "The fabric was built without host_rdma channels: set TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before fabric init");
     const auto& layout = builder_context.get_router_channel_layout(fabric_node_id, eth_chan);
-    TT_FATAL(!layout.senders[0].empty(), "Router {} eth chan {} has no VC0 senders", fabric_node_id, eth_chan);
-    const auto sender_channel = static_cast<uint32_t>(layout.senders[0].size() - 1);
+    TT_FATAL(
+        layout.host_rdma_sender.has_value(),
+        "Router {} eth chan {} has no host_rdma channel",
+        fabric_node_id,
+        eth_chan);
+    const uint32_t sender_channel = *layout.host_rdma_sender;
     TT_FATAL(
         sender_channel != get_worker_connected_sender_channel(),
         "Router {} eth chan {}: the host_rdma channel must not be the worker channel ({})",

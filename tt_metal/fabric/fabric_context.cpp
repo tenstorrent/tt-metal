@@ -158,11 +158,15 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
     return tt::tt_fabric::Topology::Linear;
 }
 
-size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
-    const PacketHeaderConfig config{
+PacketHeaderConfig FabricContext::get_packet_header_config() const {
+    return {
         .is_2d = is_2D_routing_enabled_,
         .extension_words = routing_1d_extension_words_,
         .route_buffer_size = routing_2d_buffer_size_};
+}
+
+size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
+    const PacketHeaderConfig config = get_packet_header_config();
     const size_t header_size =
         visit_packet_header_type(config, []<typename Header>(std::type_identity<Header>) { return sizeof(Header); });
 
@@ -265,6 +269,27 @@ bool FabricContext::is_wrap_around_mesh(MeshId mesh_id) const {
     auto it = this->wrap_around_mesh_.find(mesh_id);
     TT_FATAL(it != this->wrap_around_mesh_.end(), "Querying wrap around mesh for an unknown mesh id");
     return it->second;
+}
+
+void FabricContext::keep_vc2_links_on_planes() {
+    if (!this->inter_domain_mesh_) {
+        return;
+    }
+    const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    if (!planes) {
+        return;
+    }
+    auto& vc2_links = this->inter_domain_mesh_->vc2_links;
+    const auto all = vc2_links.size();
+    vc2_links = links_on_planes(vc2_links, *planes);
+    if (vc2_links.size() < all) {
+        log_info(
+            tt::LogFabric,
+            "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
+            *planes,
+            all - vc2_links.size(),
+            all);
+    }
 }
 
 bool FabricContext::is_switch_mesh(MeshId mesh_id) const {

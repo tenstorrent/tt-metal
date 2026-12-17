@@ -129,16 +129,6 @@ def test_quasar_upsample_nearest(device, layout, batch_size, channels, height, w
     assert_with_pcc(expected, actual, 0.9999)
 
 
-# 17x17 -> 4x3 becomes a 5x7 avg pool with stride (4, 6). On Wormhole the existing Quasar avg_pool2d (pool_generic)
-# returns garbage for any window of more than 16 elements with stride > 1, because it sums device memory that was
-# never cleared (the original ttnn.avg_pool2d does not). On a freshly opened device that memory happens to be zero,
-# so the case passes; after earlier tests it fails. Not strict for that reason.
-# Tracked in https://github.com/tenstorrent/tt-metal/issues/66262 (remove this xfail once it is fixed).
-_LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
-    reason="Quasar avg_pool2d reads uncleared memory for >16-element windows with stride > 1 (#66262)", strict=False
-)
-
-
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
     "pool_type, batch_size, channels, in_h, in_w, out_h, out_w",
@@ -147,7 +137,7 @@ _LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
         ("max", 1, 64, 14, 14, 7, 7),
         ("avg", 1, 128, 16, 16, 1, 1),
         ("max", 1, 128, 16, 16, 1, 1),
-        pytest.param("avg", 1, 32, 17, 17, 4, 3, marks=_LARGE_WINDOW_AVG_POOL_XFAIL),
+        ("avg", 1, 32, 17, 17, 4, 3),
         ("max", 1, 32, 17, 17, 4, 3),
     ],
 )

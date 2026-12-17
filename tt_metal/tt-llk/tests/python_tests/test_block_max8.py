@@ -136,7 +136,6 @@ def _run_block_max8(
             int(pattern == "denormal"),
             int(out_of_place),
         ),
-        params.LOOP_FACTOR(loop_factor),
     ]
     config = create_test_or_perf_config(
         is_perf=is_perf,
@@ -144,7 +143,7 @@ def _run_block_max8(
         test_config_kwargs=dict(
             test_name=source,
             formats=formats,
-            templates=[params.DEST_SYNC(dest_sync)],
+            templates=[params.DEST_SYNC(dest_sync), params.LOOP_FACTOR(loop_factor)],
             runtimes=runtimes,
             variant_stimuli=StimuliConfig(
                 src,
