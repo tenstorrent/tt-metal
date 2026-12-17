@@ -495,7 +495,7 @@ inline std::vector<Mcast> program_mcasts(const tt::tt_metal::ProgramDescriptor& 
     return out;
 }
 
-// K8 (HANG1, 2026-12-17, DESIGN.md §1.2 K8): the in0 credit handshake must balance. Each in0 multicast sender (one per
+// K18 (HANG1, 2026-12-17, DESIGN.md §1.2 K18): the in0 credit handshake must balance. Each in0 multicast sender (one per
 // core of an in0 sender kernel that multicasts) waits every block for ndests receiver credits (compile-time arg 17 of
 // every in0 sender: tt_mm2d_in0_sender / in0s_tt_wr / mm2d_in0_sender / in0s_wr / xfu_in0_sender / in0d_mc); each
 // in0 receiver core (tt_mm2d_in0_receiver / in0r_wr / in0r_il / xrs_in0_receiver) sends its credit to the sender named
@@ -561,17 +561,17 @@ inline std::optional<Violation> handshake_violation(const tt::tt_metal::ProgramD
         }
         return "[" + s + "]";
     };
-    return Violation{"K8", "in0 senders wait for " + list(want) + " credits, receivers per sender " + list(have) +
+    return Violation{"K18", "in0 senders wait for " + list(want) + " credits, receivers per sender " + list(have) +
                                (all.size() == ncores ? "" : " (a core receives from two senders)")};
 }
 inline void check_handshake(const tt::tt_metal::ProgramDescriptor& pd, const std::string& what = "program") {
     if (const auto v = handshake_violation(pd)) {
-        throw std::runtime_error("automatmul " + what + ": " + v->rule + " violation: " + v->text + " (DESIGN.md §1.2 K8)");
+        throw std::runtime_error("automatmul " + what + ": " + v->rule + " violation: " + v->text + " (DESIGN.md §1.2 K18)");
     }
 }
 
 // K5 / K6 / K7 on a built program (per-core runtime args, before the arg-table conversion); throws on a violation.
-// K8 (the in0 credit balance) runs first, whatever hook K6 says
+// K18 (the in0 credit balance) runs first, whatever hook K6 says
 inline void check_program(
     const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what = "program");
 // HRV2: a built program checked on every geometry of cost::guard_geometries(w) (the column model's and each probed die's)
