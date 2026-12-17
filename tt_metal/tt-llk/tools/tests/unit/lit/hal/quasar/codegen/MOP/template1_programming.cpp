@@ -13,13 +13,14 @@
 
 #include <cstdint>
 
-#include "hal/math/mvmul.h"
+#include "hal/fpu.h"
 #include "hal/mop.h"
 #include "hal/replay.h"
+#include "hal/rwc/addr_mod.h"
 
+namespace fpu = hal::fpu;
 namespace mop = hal::mop;
 namespace rwc = hal::rwc;
-using hal::math::operation::mvmul;
 
 // Template 1 bank words: 0 = outer count, 1 = inner count, 2 = StartOp,
 // 3 = EndOp0, 4 = EndOp1, 5 = LoopOp, 6 = LoopOp1, 7 = Loop0Last, 8 = Loop1Last.
@@ -29,13 +30,13 @@ inline volatile mop_config_regs_t *reference_mop_regs()
     return reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 }
 
-inline constexpr auto OP_START      = mvmul<rwc::addr_mod<0>>();
-inline constexpr auto OP_END        = mvmul<rwc::addr_mod<1>>();
-inline constexpr auto OP_SECOND_END = mvmul<rwc::addr_mod<2>>();
+inline constexpr auto OP_START      = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<0>}>();
+inline constexpr auto OP_END        = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<1>}>();
+inline constexpr auto OP_SECOND_END = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<2>}>();
 inline constexpr auto OP_BODY       = hal::replay::Range<0, 15> {}.operation();
-inline constexpr auto OP_ALTERNATE  = mvmul<rwc::addr_mod<4>>();
-inline constexpr auto OP_LAST_OUTER = mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcA>();
-inline constexpr auto OP_LAST_INNER = mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcB>();
+inline constexpr auto OP_ALTERNATE  = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>();
+inline constexpr auto OP_LAST_OUTER = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>();
+inline constexpr auto OP_LAST_INNER = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcB}>();
 
 static_assert(OP_ALTERNATE == TT_OP_MVMUL(0, 0, 4, 0));
 static_assert(OP_LAST_OUTER == TT_OP_MVMUL(1, 0, 5, 0));
@@ -311,8 +312,8 @@ extern "C" __attribute__((noinline, used)) void reference_program_runtime_operat
 extern "C" __attribute__((noinline, used)) void program_matmul()
 {
     constexpr auto image = hal::replay::Range<0, 15> {};
-    constexpr auto body =
-        mop::loop<1>(mop::loop<2>(image.operation(), mvmul<rwc::addr_mod<4>>())).last_outer(mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcA>());
+    constexpr auto body  = mop::loop<1>(mop::loop<2>(image.operation(), fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>()))
+                              .last_outer(fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>());
     mop::program(body);
 }
 
