@@ -25,13 +25,20 @@ Rows only: no verdict of ours, no arm ended, no render, no speed measurement, no
 - `tt-project/t2063/rows.py` prints the rows text (per recipe and seed, five dimensions, difference to 8 + 3).
 - Second ssh test to yyz2-c31u02 at 05:37 PST: rc 255 again (loopback forward refused).
 
-## Next step (the wake after the scoring)
-1. `tt-project/t2063/probe.sh`; `cat /home/smarton/fasth3/data/t2063/score/times.txt`; the three logs in
-   tt-project/state/runs/8391/t2063-vb*.log (a FAILED row: quote its log's last 20 lines).
-2. Rows: `D=/home/smarton/fasth3/data/t2062; for a in fast31a e41 e51; do python3 tt-project/t2062/judge2062.py $a
-   --forwards --vb-left "$D/score/j1-srv-s%s.log" --vb-right "$D/score/j1-$a-s%s.log"; done` (its rule lines are
-   not sent as a verdict: rows only), plus the five dimensions per recipe and seed from the VB lines.
-3. Words: one ssh test to yyz2-c31u02 (outside 07:30-08:15 PST); passes: `ttp detach t2063-words -- bash
-   tt-project/t2062/words2062.sh`, rows in /home/smarton/fasth3/data/t2062/read/words-j1.jsonl; else say they wait.
-4. Send: `ttp note --reply 66b2e2f9d47efc9b "<rows> [Authored by AI]"` (under 4,000 characters) to ltx-rt-mac,
-   `ttp note "ROWS ..."` for chat c3897f6, result.json with the rows as `message`, cells vbench-j1 and words-j1.
+## Done (run 8423, 12-17): both cells read, rows sent
+- VBench (CPU scoring, project host): the 12 rows have their VB line. Scoring 05:38:37 PST to 09:45:38, 09:46:56
+  and 09:53:30 PST (3 calls, all rc 0; host load 34.9 at the start, 40.4 / 32.0 / 27.9 at the ends; a clip took
+  3008-4516 s for the five dimensions). Times: /home/smarton/fasth3/data/t2063/score/times.txt.
+- judge2062.py's output with these rows: /home/smarton/fasth3/data/t2063/judge-{fast31a,e41,e51}.txt (sent as
+  rows and distances to the bar, never as a verdict of ours).
+- Words: ssh test to yyz2-c31u02 passed 09:57 PST; `ttp detach t2063-words -- bash tt-project/t2063/words.sh
+  <end epoch>` (12 tracks; e31cs's sound is byte-equal to fast31a's) ran 09:58-10:00 PST, rc 0; rows in
+  /home/smarton/fasth3/data/t2062/read/words-j1.jsonl, text by `python3 tt-project/t2063/words_rows.py`.
+  All 12 clips: 10 of 10 words of the line, WER 0.00, 0 words outside the line.
+- Sent: reply note dda5999eb3d6adb4 to ltx-rt-mac (answer to 66b2e2f9d47efc9b) and the ROWS note for the chat;
+  texts in /home/smarton/fasth3/data/t2063/send/ (reply-note.txt, rows-note.txt, message.txt).
+- Coordinator's update 10:03 PST: /mnt/raid/smarton/fasth3-t1735/t2062 on yyz2-c31u02 removed by the removal rule
+  at 10:06 PST (checks: same sha256 as the project host's words-j1.jsonl, only our 14 files, no symlink, one
+  device, no mount, no open file of account smarton's processes), ledger entry 11448 closed; sizes of FastH3's
+  folders there are in the hand-off (script and output: /home/smarton/fasth3/data/t2063/disk/).
+- Not read: device-backend VBench rows (CPU scoring replaced them, route change 05:27 PST). Nothing else is left.
