@@ -10178,6 +10178,9 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   0c6052e7798, stamped -0.0065 / rms 0.0668, solved +0.0056 / 0.0571, 0 samples moved; priced on the column model
   -0.0078 / 0.0669 and +0.0046 / 0.0568 (81 samples move, largest tra_m32 prep +0.099, sub84_m32 prep -0.077,
   l8_qkv_p1k -0.069: the harvest error).
+- **Build.** Fresh clone, clang-20 Release, -Werror (the tree's 769 Werror flags), through the sandbox build gate:
+  e21af0b0a39 (code-identical to this commit) 1700 / 1700 steps, 0 warnings in automatmul (3 third-party); the device
+  checks ran on b335121a095 (check 1) and 20c473f8887 (check 2), both fresh-clone -Werror builds, 0 automatmul warnings.
 
 ## 3. Rejected or removed: do not retry
 
