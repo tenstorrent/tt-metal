@@ -1,0 +1,15 @@
+# Task 2028: the mallow clips on Harry's clip (5 s, first + last picture, seed 42), one line per arm, TAB separated. Read by tt-project/t2028/deliver2028.py.
+# name: file name in /home/smarton/relayer-momo/mallow/harry/. arm, dir: the clip is /home/smarton/fasth3/data/t2028/out/<dir>/clip-<arm>-s42.mp4.
+# sound: npy = raw vocoder output audio-<arm>-s42.npy beside the clip (with done-<arm>-s42.json); mp4 = the clip's own sound track, decoded to wav.
+# box, job: "-" = from the files in out/<dir>/ (file `box` or box-<arm>.txt, `job` or job-<arm>.txt, then tree-*.txt = "<tree commit> <label or tag> <broker job id>"); any other text here wins.
+# commit: the commit the arm is meant to run on ("none": no tree). INDEX.txt prints the one in tree-*.txt and flags a difference.
+# The reference (Harry's Fal H3 render) is not an arm and has no line here: it is REF_WAV in deliver2028.py.
+#name	arm	dir	sound	box	job	commit	model	forwards	note
+a-erosmax-fast-bad	bad	v1t	npy	yyz2-c21u08	-	4f60c90b109a	ErosMax (v1t.safetensors)	fast recipe: 3 forwards at 2/3 size + learned upscaler + 1 full-size forward, Euler	with MINIMAX_H3_REFINE_SOUND=off = the first pass's sound, as served until the fix
+b-erosmax-fast-fixed	fixed	v1t	npy	yyz2-c21u08	-	4f60c90b109a	ErosMax (v1t.safetensors)	fast recipe: 3 forwards at 2/3 size + learned upscaler + 1 full-size forward, Euler	same recipe, default keys on 4f60c90b109a (the ltx-rt head that holds the second-pass sound fix d9b4f57fe8db) = the second pass's sound
+c-old10eros-4	q4	q7a	npy	blx04	-	c3aa12b56948	old 10Eros (q7a.safetensors)	4 Euler forwards, one pass	as it was served; Harry's own clip is a render of Fal's H3, not of this model
+d-lightx2v-4	lx4	lx	npy	blx04	-	c3aa12b56948	base H3 + LightX2V first+last adapter	4 forwards	-
+e-hyperflow-8	hf8	hf	npy	blx04	-	c3aa12b56948	base H3 + HyperFlow adapter	8 forwards	-
+f-h3-full-50	full50	base	npy	blx04	-	c3aa12b56948	base H3	50 steps (49 forwards)	no step cache
+g-console-lightx2v	console	console	mp4	TT Console	d104ea9e-2ece-41ef-ba97-6dd46591ac7b	none	TT Console model tenstorrent/minimax-h3-fl2va-lightx2v	Console's own (not set by the request)	one request, same prompt, first + last pictures, seed 42, duration 5; the file is what Console returned
+h-flash-6	fl6	fl	npy	blx04	-	c3aa12b56948	HyperFlow Flash	6 Euler forwards, one pass, full size	as served (mode h3-hyperflow-flash, web default quality "high")
