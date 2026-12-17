@@ -87,7 +87,7 @@ ttnn:
     wh_llmbox_civ2: 40
     sim_wh_n150: 755
     sim_bh_p150: 740
-    sim_quasar: 75
+    sim_quasar: 123
   unit:
     wh_llmbox: 50
     wh_galaxy: 125
@@ -204,15 +204,15 @@ shield:
     bh_sc4: 380
     bh_sc1: 120
     # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70)
-    # + GLM-5.4 SC1 1M@5k (62) = 292.
-    bh_sc1_high_power: 292
+    # + GLM-5.4 SC1 1M@5k (62) + GLM-5.4 two-bank perf (20) = 312.
+    bh_sc1_high_power: 312
 
 scaleout:
   merge_gate:
     cpu_medium: 10
     wh_n300_civ2: 10
   unit:
-    cpu_medium: 335
+    cpu_medium: 354
     wh_llmbox: 60
     wh_galaxy: 75
     wh_n300_civ2: 15
@@ -229,14 +229,14 @@ scaleout:
     bh_galaxy: 10
   sanity:
     wh_galaxy: 20
-    wh_llmbox_civ2: 30
+    wh_llmbox_civ2: 18
     bh_quietbox_2: 15
     bh_p300: 15
     wh_n300_perf: 5
     bh_p150_perf: 5
   perf:
-    wh_llmbox_perf: 185
-    bh_quietbox_2: 45
+    wh_llmbox_perf: 40
+    bh_quietbox_2: 20
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100
@@ -356,7 +356,7 @@ llk:
     bh_p150b_civ2: 21600
   merge_gate:
     wh_n150_civ2: 300
-    bh_p150b_civ2_viommu: 100
+    bh_p150b_civ2_viommu: 115  # +15: LLK FD blackhole re-sharded 2 -> 3 (slow-runner timeouts at the 15 min ceiling)
   weekly:
     sim_wh_n150_xl: 75
     sim_bh_p150_xl: 240

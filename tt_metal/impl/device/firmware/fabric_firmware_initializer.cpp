@@ -34,6 +34,7 @@
 #include "fabric/fabric_builder_context.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <llrt/llrt.hpp>
+#include "fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 
 namespace tt::tt_metal {
 
@@ -317,9 +318,20 @@ void FabricFirmwareInitializer::init(
     // I/O that MockChip discards.
     if (descriptor_->is_mock_device()) {
         const auto fabric_manager = descriptor_->fabric_manager();
-        if (has_flag(fabric_manager, tt_fabric::FabricManagerMode::INIT_FABRIC) ||
-            has_flag(fabric_manager, tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
-            compile_fabric_only();
+        const bool init_fabric = has_flag(fabric_manager, tt_fabric::FabricManagerMode::INIT_FABRIC);
+        const bool terminate_fabric = has_flag(fabric_manager, tt_fabric::FabricManagerMode::TERMINATE_FABRIC);
+        if (init_fabric || terminate_fabric) {
+            const bool compiled = compile_fabric_only();
+            if (init_fabric && rtoptions_.get_generate_fabric_manifest()) {
+                if (compiled) {
+                    tt_fabric::write_fabric_manifest(control_plane_, rtoptions_);
+                } else {
+                    log_warning(
+                        tt::LogFabric,
+                        "Skipping fabric manifest on mock devices: router compilation was skipped because debug "
+                        "tooling disabled erisc IRAM");
+                }
+            }
         } else {
             build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
         }
@@ -343,24 +355,11 @@ void FabricFirmwareInitializer::init(
             devices_.size());
 
         log_info(tt::LogMetal, "Initializing Fabric");
-#if defined(TT_UMD_BUILD_SIMULATION)
-        if (rtoptions_.get_simulator_enabled()) {
-            if (!control_plane_.fabric_uses_flat_addressing()) {
-                for (auto* dev : devices_) {
-                    const auto fabric_node_id = control_plane_.get_fabric_node_id_from_physical_chip_id(dev->id());
-                    cluster_.get_driver()->register_sim_fabric_node_id(
-                        dev->id(), uint32_t(fabric_node_id.mesh_id.get()), uint32_t(fabric_node_id.chip_id));
-                    for (const auto& [eth_chan, direction] :
-                         control_plane_.get_active_fabric_eth_channels(fabric_node_id)) {
-                        cluster_.get_driver()->register_sim_fabric_endpoint_direction(
-                            dev->id(), uint32_t(eth_chan), uint32_t(direction));
-                    }
-                }
-            }
-        }
-#endif
         control_plane_.write_routing_tables_to_all_chips();
         compile_and_configure_fabric();
+        if (rtoptions_.get_generate_fabric_manifest()) {
+            tt_fabric::write_fabric_manifest(control_plane_, rtoptions_);
+        }
         log_info(tt::LogMetal, "Fabric Initialized with config {}", fabric_config);
     } else if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
         log_info(tt::LogMetal, "Compiling fabric to setup fabric context for fabric termination");
@@ -615,7 +614,7 @@ void FabricFirmwareInitializer::compile_and_configure_fabric() {
     }
 }
 
-void FabricFirmwareInitializer::compile_fabric_only() {
+bool FabricFirmwareInitializer::compile_fabric_only() {
     // ERISC debug builds run from L1 and may exceed the fabric router's L1 budget.
     // Skipping only leaves the cache cold. The routers are still built, so this rank reaches the layout exchange.
     const bool compile = rtoptions_.get_erisc_iram_enabled();
@@ -628,6 +627,7 @@ void FabricFirmwareInitializer::compile_fabric_only() {
     // Serial on purpose: the shared tensix mux config mutates state from a const getter, which
     // races when devices compile in parallel.
     build_fabric_programs(/*parallel=*/false, {}, compile);
+    return compile;
 }
 
 void FabricFirmwareInitializer::wait_for_fabric_router_sync(uint32_t timeout_ms) const {

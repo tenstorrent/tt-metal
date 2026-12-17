@@ -1264,7 +1264,7 @@ fi # teardown-sanity-ttmetal
 ######################################
 if run_group "fabric-builder"; then
 
-run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterLayoutMockTest.*:*GraphFabricMock*"
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterLayoutMockTest.*:*GraphFabricMock*:*GraphFabricHostRdma*"
 
 fi # fabric-builder
 

@@ -98,6 +98,8 @@ class PrefillRunParams:
     loop_passes: Optional[tuple] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
+    # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
+    indexer_cache_dtype: Optional[ttnn.DataType] = None
 
     @property
     def sp_factor(self) -> int:
@@ -196,9 +198,10 @@ class PrefillModelAdapter(ABC):
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """A MoE layer's non-routed weights for the MoE block, from the model's checkpoint, in the checkpoint's expert
-        order: float32 torch tensors router_weight [E, H], router_bias [E], the shared expert's gate / up [I, H] and
-        down [H, I]; a latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its
-        checkpoint implements it."""
+        order: float32 torch tensors router_weight [E, H], router_bias [E] (left out by a model whose router has no
+        score correction bias; a softmax router takes none), the shared expert's gate / up [I, H] and down [H, I]; a
+        latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its checkpoint implements
+        it."""
         raise NotImplementedError(f"{type(self).__name__}: the MoE block's non-routed weights")
 
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
@@ -256,6 +259,11 @@ class PrefillModelAdapter(ABC):
         """The checkpoint this model serves from: PREFILL_HF_MODEL, else ``hf_model_default``. An adapter that
         resolves its checkpoint another way overrides this with that precedence."""
         return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
+
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        """Supported PREFILL_INDEXER_CACHE_DTYPE overrides. Empty for a fixed or absent index cache."""
+        return {}
 
     @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
@@ -422,9 +430,10 @@ ADAPTER_PATHS = {
     # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; selected through K3's stack (adapters/kimi_k3_1.py).
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
+    # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
+    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
     # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
     "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
-    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4PrefillAdapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}

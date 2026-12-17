@@ -100,6 +100,7 @@ enum class EnvVarID {
     TT_METAL_KERNEL_MAP,                // Enable kernel build mapping
     TT_METAL_DISPATCH_DATA_COLLECTION,  // Enable dispatch debug data collection
     TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
+    TT_METAL_FABRIC_GENERATE_MANIFEST,  // Generate the fabric manifest
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
     TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
@@ -194,6 +195,7 @@ enum class EnvVarID {
     TT_METAL_NOC_DEBUG_WATERMARK_MARGIN_MS,        // NOC debug dump: mid-run watermark margin (ms)
     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
+    TT_METAL_WORKLOAD_FAN_OUT,                     // Write devices in parallel (workloads, trace replay, event waits)
 
     // ========================================
     // WATCHER SYSTEM
@@ -862,6 +864,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (not recorded). Set to '0' to disable, any other value enables it.
         // Usage: export TT_METAL_HOST_TRANSFER_STATS=1
         case EnvVarID::TT_METAL_HOST_TRANSFER_STATS: this->enable_host_transfer_stats = strcmp(value, "0") != 0; break;
+
+        // TT_METAL_FABRIC_GENERATE_MANIFEST
+        // Collects fabric router facts during the fabric build process and writes the fabric manifest.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_GENERATE_MANIFEST=1
+        case EnvVarID::TT_METAL_FABRIC_GENERATE_MANIFEST: this->generate_fabric_manifest = is_env_enabled(value); break;
 
         // TT_METAL_GTEST_ETH_DISPATCH
         // Use Ethernet cores for dispatch in tests.
@@ -1863,6 +1871,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_DISPATCH_TELEMETRY_DISABLE:
             this->dispatch_telemetry_disabled = is_env_enabled(value);
             break;
+
+        // TT_METAL_WORKLOAD_FAN_OUT
+        // EnqueueMeshWorkload, trace replay and event waits write all devices in one parallel_for on the dispatch pool.
+        // Costs CPU: the workers poll between back-to-back enqueues.
+        // Accepts exactly 0 or 1.
+        // Default: false (the caller writes each device in turn)
+        // Usage: export TT_METAL_WORKLOAD_FAN_OUT=1
+        case EnvVarID::TT_METAL_WORKLOAD_FAN_OUT: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_WORKLOAD_FAN_OUT must be 0 or 1, got '{}'.", flag);
+            this->workload_fan_out = flag == "1";
+            break;
+        }
 
         // ========================================
         // WATCHER SYSTEM

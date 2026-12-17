@@ -54,6 +54,16 @@ set(FABRIC_SOURCES
     graph/physical_graph_lowering.cpp
     graph/graph_fabric_build_session.cpp
     graph/graph_fabric_builder.cpp
+    debug/visualizer/manifest/fabric_manifest.cpp
+    debug/visualizer/manifest/fabric_manifest_describe.cpp
+    debug/visualizer/manifest/fabric_manifest_kernel_inputs.cpp
+    debug/visualizer/manifest/fabric_manifest_runtime_args.cpp
+    debug/visualizer/manifest/fabric_manifest_paths.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_chip.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_router.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_topology.cpp
+    debug/visualizer/manifest/fabric_manifest_padding.cpp
+    debug/visualizer/manifest/fabric_manifest_validate.cpp
     channel_trimming_export.cpp
     channel_trimming_import.cpp
     channel_trimming_io.cpp

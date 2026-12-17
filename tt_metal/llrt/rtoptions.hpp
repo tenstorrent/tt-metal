@@ -317,6 +317,9 @@ class RunTimeOptions {
 
     bool enable_host_transfer_stats = false;
 
+    // Generate the fabric manifest
+    bool generate_fabric_manifest = false;
+
     // HW can clear Blackhole's L1 data cache psuedo-randomly once every 128 transactions
     // This option will enable this feature to help flush out whether there is a missing cache invalidation
     bool enable_hw_cache_invalidation = false;
@@ -454,6 +457,9 @@ class RunTimeOptions {
 
     // Disable dispatch telemetry
     bool dispatch_telemetry_disabled = false;
+
+    // TT_METAL_WORKLOAD_FAN_OUT: write all devices in one parallel_for on the dispatch pool
+    bool workload_fan_out = false;
 
     // Using MGD 2.0 syntax for mesh graph descriptor
     bool use_mesh_graph_descriptor_2_0 = false;
@@ -935,6 +941,9 @@ public:
     bool get_host_transfer_stats_enabled() const { return enable_host_transfer_stats; }
     void set_host_transfer_stats_enabled(bool enable) { enable_host_transfer_stats = enable; }
 
+    bool get_generate_fabric_manifest() const { return generate_fabric_manifest; }
+    void set_generate_fabric_manifest(bool enable) { generate_fabric_manifest = enable; }
+
     bool get_hw_cache_invalidation_enabled() const { return this->enable_hw_cache_invalidation; }
 
     bool get_relaxed_memory_ordering_disabled() const { return this->disable_relaxed_memory_ordering; }
@@ -1183,6 +1192,7 @@ public:
     uint32_t get_dispatch_progress_update_ms() const { return dispatch_progress_update_ms; }
 
     bool get_dispatch_telemetry_disabled() const { return dispatch_telemetry_disabled; }
+    bool get_workload_fan_out() const { return workload_fan_out; }
 
     // Mesh graph descriptor version accessor
     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }
