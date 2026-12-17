@@ -14,6 +14,7 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from ....parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....utils.test import REQ_EXACT
 from ...dataset_eval.clip_encoder import CLIPEncoder
 
 # Test prompts - diverse set for comprehensive performance testing
@@ -38,14 +39,7 @@ PERF_TEST_MESH_PARAMS = [
     pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 2, id="bh_4x8sp0tp1"),
 ]
 
-PERF_TEST_DEVICE_PARAMS = [
-    {
-        "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-        "l1_small_size": 32768,
-        "trace_region_size": 51000000,
-        "require_exact_physical_num_devices": True,
-    }
-]
+PERF_TEST_DEVICE_PARAMS = [{**Flux1Pipeline.get_device_params(), **REQ_EXACT, "trace_region_size": 51000000}]
 
 PERF_TEST_MODEL_VARIANTS = [
     pytest.param("schnell", id="flux_schnell"),

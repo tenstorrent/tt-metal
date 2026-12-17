@@ -116,6 +116,10 @@ class Flux1PipelineConfig:
 
 class Flux1Pipeline(PipelineAPIMixin):
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...] | None = None, **variant) -> dict:
+        return {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768, "trace_region_size": 50_000_000}
+
+    @classmethod
     def create_pipeline(
         cls,
         *,

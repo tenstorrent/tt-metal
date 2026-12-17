@@ -15,6 +15,7 @@ from ....models.transformers.transformer_flux1 import Flux1Checkpoint
 from ....parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....utils.test import REQ_EXACT
 
 
 @pytest.mark.parametrize(
@@ -23,14 +24,7 @@ from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfi
 )
 @pytest.mark.parametrize(
     "device_params",
-    [
-        {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-            "require_exact_physical_num_devices": True,
-        }
-    ],
+    [{**Flux1Pipeline.get_device_params(), **REQ_EXACT}],
     indirect=True,
 )
 @pytest.mark.parametrize(
