@@ -487,7 +487,8 @@ LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: first+last job is off: its still-quarter flicker, on minus off, was +0.0068 on seeds 45-50 against a bar of +0.004.
 #: And its 6 s 8 + 3 start-frame job: 0.78 s shorter in both job orders, the same lines. And its 15 s 8 + 3 job with
 #: a start and a last frame: 0.79 s and 0.84 s shorter in the two job orders, VBench, the background ratio and the
-#: look as with the host step.
+#: look as with the host step; one row missed its bar, the head shift in frames 1-8 at seed 42 (+0.10 against 0.09),
+#: landed with the numbers told.
 LCM_DEVICE_STEP_ON: Mapping[
     str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
 ] = {
