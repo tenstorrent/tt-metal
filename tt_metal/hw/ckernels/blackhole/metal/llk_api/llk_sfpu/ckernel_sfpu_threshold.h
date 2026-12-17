@@ -35,7 +35,8 @@ inline void _calculate_threshold_(T threshold, T value) {
     static_assert(is_supported_threshold_type_v<T>, "Type T must be either float or uint32_t");
     static_assert(ITERATIONS % 2 == 0, "_calculate_threshold_ processes dest rows in pairs.");
     // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+    // Writes only the dest word; the src/bias words of ADDR_MOD_6 stay 0 as programmed by hw_configure.
+    TTI_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], 4);
 
     sfpi::vFloat v_threshold;
     sfpi::vFloat v_value;
@@ -58,7 +59,7 @@ inline void _calculate_threshold_(T threshold, T value) {
     }
 
     // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+    TTI_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], 2);
 }
 
 }  // namespace ckernel::sfpu

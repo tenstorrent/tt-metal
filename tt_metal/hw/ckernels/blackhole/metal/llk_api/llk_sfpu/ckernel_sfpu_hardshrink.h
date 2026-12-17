@@ -42,7 +42,8 @@ inline void calculate_hardshrink(uint32_t param0) {
         }
     }
     // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+    // Writes only the dest word; the src/bias words of ADDR_MOD_6 stay 0 as programmed by hw_configure.
+    TTI_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], 4);
     // Hardshrink(x, λ) = x if |x| > λ, else 0
     // Single comparison using abs: setsgn(v, 0) clears sign bit
     // param0 contains lambda as FP32 bits. For BF16 inputs, the host pre-rounds
@@ -65,7 +66,7 @@ inline void calculate_hardshrink(uint32_t param0) {
     }
 
     // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+    TTI_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], 2);
 }
 
 }  // namespace ckernel::sfpu
