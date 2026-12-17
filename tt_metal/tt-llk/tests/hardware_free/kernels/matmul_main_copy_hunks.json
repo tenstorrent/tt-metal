@@ -1,0 +1,113 @@
+{
+ "comment": "Difference between each namespace copy of main's matmul unpack LLK and its original, one entry per line-diff hunk (see matmul_copy_drift.py).",
+ "pairs": {
+  "unpack_lib": {
+   "original": "tt-llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h",
+   "copy": "tt-llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul_main_lib.h",
+   "hunks": [
+    {
+     "original_first_line": "",
+     "copy_first_line": "// main's matmul unpack LLK (llk_unpack_AB_matmul.h at 12b92d233e), verbatim in its own namespace less the hal_lib unpack helpers, which it",
+     "original_lines": 0,
+     "copy_lines": 9,
+     "sha256": "5546403f7784231d",
+     "reason": "header comment of the copy: main's matmul unpack LLK at 12b92d233e, verbatim in its own namespace less the hal_lib unpack helpers it shares with the original, and the deletion condition of the copy"
+    },
+    {
+     "original_first_line": "#include \"ckernel.h\"",
+     "copy_first_line": "#include \"llk_unpack_AB_matmul.h\"",
+     "original_lines": 17,
+     "copy_lines": 1,
+     "sha256": "fb887daaa92447ce",
+     "reason": "includes: the copy includes llk_unpack_AB_matmul.h (which carries the original's includes and the hal_lib unpack helpers) instead of repeating its own includes"
+    },
+    {
+     "original_first_line": "using namespace ckernel;",
+     "copy_first_line": "namespace mm_main",
+     "original_lines": 4,
+     "copy_lines": 1,
+     "sha256": "d3811337e077dd2d",
+     "reason": "the original's using namespace directives are not repeated; the copy opens namespace mm_main"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 83,
+     "copy_lines": 0,
+     "sha256": "91205afe7d0e483d",
+     "reason": "the original's hal_lib unpack helpers are not repeated: the copy uses the original's"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "b8a6f0ce00633d6b",
+     "reason": "closing of namespace mm_main"
+    }
+   ]
+  },
+  "unpack_api": {
+   "original": "hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_matmul_api.h",
+   "copy": "hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_matmul_main.h",
+   "hunks": [
+    {
+     "original_first_line": "// SPDX-FileCopyrightText: \u00a9 2023 Tenstorrent USA, Inc.",
+     "copy_first_line": "// SPDX-FileCopyrightText: \u00a9 2026 Tenstorrent USA, Inc.",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c099fcd35979d29d",
+     "reason": "the copy is a new file: its copyright line is of 2026"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 3,
+     "sha256": "873c4b531ad6eb4a",
+     "reason": "header comment of the copy: main's matmul unpack API at 12b92d233e, verbatim in its own namespace, over main's LLK copy"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "#include \"llk_unpack_AB_matmul_main_lib.h\"",
+     "original_lines": 0,
+     "copy_lines": 1,
+     "sha256": "aca44024511415c3",
+     "reason": "the copy includes the LLK copy llk_unpack_AB_matmul_main_lib.h"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "namespace mm_main {",
+     "original_lines": 0,
+     "copy_lines": 1,
+     "sha256": "547d0dbb9b275824",
+     "reason": "the copy opens namespace mm_main"
+    },
+    {
+     "original_first_line": "// Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is",
+     "copy_first_line": "// Unified cores of the CB-id API below. The LLKOperand API (experimental/2_0/) calls the global versions in",
+     "original_lines": 4,
+     "copy_lines": 4,
+     "sha256": "1c5bf79b2a394134",
+     "reason": "comment on the unified cores: the copy's cores serve the CB-id API only, the LLKOperand API (experimental/2_0/) calls the global versions in llk_unpack_AB_matmul_api.h"
+    },
+    {
+     "original_first_line": "}",
+     "copy_first_line": "",
+     "original_lines": 64,
+     "copy_lines": 0,
+     "sha256": "675591720215993b",
+     "reason": "the init and execute overloads kept for the experimental/2_0 callers are not copied: the LLKOperand API calls the global versions, not these"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "950fbc087b266b8c",
+     "reason": "closing of namespace mm_main"
+    }
+   ]
+  }
+ }
+}
