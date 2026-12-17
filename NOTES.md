@@ -203,3 +203,25 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   overhead; late forwards 4-6; sum to the 2.013 s unprofiled late forward).
 - Then: `fasth3-reconcile bucket` per bucket against t840/t890/t847/t879, ranked cuts toward 8.0 s, second ROWS
   note. Then step 3 (10 at once), step 4 (ponytail lane, plain `ttp checks`, land branch, `ttp push --detach`).
+
+## 13:38 PST 12-17: step 2b kit committed, chain2069p running (job 446 = profprime)
+
+- Kit commit ef3c8fee06cd (branch only): `prof2069.py` (op id recorder), driver arm `fullprof` (warm clip seed 41, prof
+  clip seed 42, each stopped at SectionStart `audio`; rows `prof` in results.jsonl; `prof.<job>.<label>.json`),
+  job phases `profprime` (FIFO 1 MiB, no CSV, fills `/home/smarton/fasth3/data/t2069/jit_prof`) and `prof1`
+  (FIFO 32 MiB, CSV `$O/ops.<job>.csv`). drive2069.py sha256 is now 9dbac016... (the pair rows were made with 48590848...).
+- Chain: `ttp detach chain2069p ... T2069_CONFIGS="profprime prof1"`; log `$TTP_RUN_DIR/chain2069p.log` (run 8451),
+  rc `.../state/runs/8451/chain2069p.rc`. Job 446 submitted 13:31:09 PST. Outputs in
+  `/home/smarton/fasth3/data/t2069/out/{profprime,prof1}/`; done marker `out/prof1/complete-prof1`.
+- `tt-project/t2069/split2069.py <prof.json> <ops.csv> --unprofiled-ms 2013` prints the bucket table and a `SPLIT {json}`
+  line (run through `tt-project/harness/bin/fasth3-cpu .../python_env/bin/python`). The reference for the profiler's
+  overhead is job 442's unprofiled late forward (2.013 s, same tree, box and noise): the profile job has no
+  unprofiled process. Say so in the note.
+- Next: when complete-prof1 exists: split, `fasth3-reconcile bucket ...` against t840/t890/t773/t847/t1675 numbers,
+  ranked cuts toward 8.0 s, second ROWS note (`ttp note`) + thread note (`ttp note --reply d78e3f3d5f85a3c6`),
+  `bin/fasth3-box-hours add blx04 2069 <s> <what>` for jobs 446 and prof1's.
+- Step 3 (10 at once, not written yet): pattern in `tt-project/t2058/drive2058.py` `_ready`/`_run_batch` (lines 575-717):
+  per arm one untimed clip (seed 41), n requests back to back, one host thread for hash + export, rows clip/ready/batch;
+  add phase `batch1` (ARMS control,full) to job2069.sh; est. control 17.2 s, full 13.0 s a clip: n may drop to 9.
+- Step 4 (land): ponytail lane on the land head, `ttp checks`, land branch from origin/ltx-rt with 2e7c94ca15d4,
+  54e9f3946c12, 1af2b96a1d4f, 237ff7bee8f8, 2f10532ba3e1; `ttp push --detach`; obligation o1132 receipt.
