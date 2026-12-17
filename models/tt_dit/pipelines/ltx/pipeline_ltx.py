@@ -45,9 +45,67 @@ from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from ...utils.tracing import StateTensor
 from ...utils.video import Audio
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, base_device_params, finish_device_params, lookup_preset
 
 LTX_UPSAMPLER_HF_REF = "Lightricks/LTX-2.3:ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+
+# Each architecture's served meshes: parallel layout and CCL topology. create_pipeline falls back to the
+# (2, 4) entry for other shapes.
+_MESH_PRESETS_BH: dict[tuple[int, int], dict] = {
+    (2, 4): {
+        "sp_axis": 1,
+        "tp_axis": 0,
+        "num_links": 2,
+        "dynamic_load": True,
+        "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+    },
+    (4, 8): {
+        "sp_axis": 1,
+        "tp_axis": 0,
+        "num_links": 2,
+        "dynamic_load": False,
+        "topology": ttnn.Topology.Ring,
+        "is_fsdp": False,
+    },
+}
+_MESH_PRESETS_WH: dict[tuple[int, int], dict] = {
+    (1, 8): {
+        "sp_axis": 1,
+        "tp_axis": 0,
+        "num_links": 1,
+        "dynamic_load": False,
+        "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+    },
+    (2, 4): {
+        "sp_axis": 0,
+        "tp_axis": 1,
+        "num_links": 2,
+        "dynamic_load": False,
+        "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+    },
+    (4, 8): {
+        "sp_axis": 1,
+        "tp_axis": 0,
+        "num_links": 4,
+        "dynamic_load": False,
+        "topology": ttnn.Topology.Ring,
+        "is_fsdp": False,
+    },
+}
+# Meshes without a preset (2x2, 4x32 quad): the base fabric only.
+_NO_PRESET_FABRIC = {(2, 2): ttnn.FabricConfig.FABRIC_1D, (4, 32): ttnn.FabricConfig.FABRIC_1D_RING}
+# L1_SMALL for the audio vocoder's conv taps (UntilizeWithHalo), which OOM at 0 B.
+_L1_SMALL_SIZE = 32768
+# Wormhole's RingAttention hits a kernel code-size error with the default worker L1.
+_WH_RING_WORKER_L1_SIZE = 1344544
+
+
+def _mesh_presets() -> dict[tuple[int, int], dict]:
+    return _MESH_PRESETS_BH if ttnn.device.is_blackhole() else _MESH_PRESETS_WH
+
 
 # Default DiT-linear quant preset. Empty selects the bf16 baseline (the default); set
 # LTX_QUANT=all_bf8_lofi to opt into the shipped bf8 1080p tier (its perf/VBench floors are calibrated
@@ -210,6 +268,21 @@ class LTXPipeline(PipelineAPIMixin):
     # be the last one taken, or a later capture reclaims its activation region. See
     # ``GemmaTokenizerEncoderPair.defer_trace_capture``.
     DEFERS_ENCODE_TRACE: bool = False
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        params = base_device_params()
+        shape = tuple(mesh_shape)
+        if shape in _NO_PRESET_FABRIC:
+            params["fabric_config"] = _NO_PRESET_FABRIC[shape]
+        else:
+            preset = lookup_preset(shape, wh=_MESH_PRESETS_WH, bh=_MESH_PRESETS_BH, pipeline="LTX")
+            ring = preset["topology"] == ttnn.Topology.Ring
+            params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+            params["l1_small_size"] = _L1_SMALL_SIZE
+            if ring and not ttnn.device.is_blackhole():
+                params["worker_l1_size"] = _WH_RING_WORKER_L1_SIZE
+        return finish_device_params(params, overrides)
 
     def __init__(
         self,
@@ -420,51 +493,8 @@ class LTXPipeline(PipelineAPIMixin):
         (e.g. ``distilled_lora_path``) flow through ``extra_pipeline_kwargs``.
         """
         mesh_shape = tuple(mesh_device.shape)
-        device_configs: dict[tuple[int, int], dict] = {}
-        if ttnn.device.is_blackhole():
-            device_configs[(2, 4)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": True,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
-        else:
-            device_configs[(1, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 1,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(2, 4)] = {
-                "sp_axis": 0,
-                "tp_axis": 1,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 4,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
+        presets = _mesh_presets()
+        defaults = presets.get(mesh_shape, presets[(2, 4)])
         sp_axis = sp_axis if sp_axis is not None else defaults["sp_axis"]
         tp_axis = tp_axis if tp_axis is not None else defaults["tp_axis"]
         num_links = num_links if num_links is not None else defaults["num_links"]

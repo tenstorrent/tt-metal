@@ -7,11 +7,9 @@ import os
 import pytest
 
 import ttnn
-from models.tt_dit.utils.test import (
-    line_params_req_exact_devices,
-    ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
-)
+from models.tt_dit.pipelines.ltx.pipeline_ltx_distilled import LTXDistilledPipeline
+from models.tt_dit.pipelines.ltx.pipeline_ltx_one_stage import LTXOneStagePipeline
+from models.tt_dit.utils.test import REQ_EXACT, line_params_req_exact_devices, ring_params_req_exact_devices
 
 _line = line_params_req_exact_devices
 _ring = ring_params_req_exact_devices
@@ -47,106 +45,82 @@ _4x32sp1tp0nl2_ring_is_fsdp0 = pytest.param(
     (4, 32), 1, 0, 2, _ring, ttnn.Topology.Ring, False, id="4x32sp1tp0nl2_ring_is_fsdp0"
 )
 
-LTX_PIPELINE_MESH_PARAMS = [
-    _2x2sp0tp1nl2_line_is_fsdp1,
-    _2x4sp0tp1nl1_line_is_fsdp1,
-    _2x4sp1tp0nl2_line_is_fsdp0,
-    _4x8sp1tp0nl4_ring_is_fsdp1,
-    _4x8sp1tp0nl2_line_is_fsdp0,
-    _4x8sp1tp0nl2_ring_is_fsdp0,
-    _4x32sp1tp0nl2_ring_is_fsdp0,
-]
 
-
-def _with_dynamic_load(param, dynamic_load):
-    """Append dynamic_node arg to a 7-field mesh param, yielding the pipeline signature
-    (mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load).
-    Some tests use 7-field mesh_device params, some need an 8th dynamic_load. This function
-    allows us concatenate them together"""
+def _pipeline_param(param, dynamic_load, device_params, *, id=None, marks=()):
+    """A pipeline row from a 7-field mesh param, yielding the pipeline signature
+    (mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load): its geometry with
+    device_params replaced and dynamic_load appended. Optional id override for variants that need a distinct test id
+    (e.g. the i2v prefix)."""
     v = param.values  # (mesh_shape, sp, tp, num_links, device_params, topology, is_fsdp)
     assert len(v) == 7, f"expected a 7-field mesh param, got {len(v)}: {param.id}"
-    return pytest.param(*v, dynamic_load, marks=param.marks, id=param.id)
+    return pytest.param(*v[:4], device_params, *v[5:], dynamic_load, marks=[*param.marks, *marks], id=id or param.id)
 
 
-# dynamic_load=True only for the 2x4 (BH-like) configs — mirrors production, where 2x4 pages
-# weights in/out (dynamic_load path) to avoid init-time DRAM OOM rather than per-layer FSDP gathers.
-_PIPELINE_DL_TRUE = {"2x4sp0tp1nl1_line_is_fsdp1", "2x4sp1tp0nl2_line_is_fsdp0"}
+# Pipeline rows take their pipeline's device params. Traced rows reserve a trace region for both stage traces'
+# command streams (~236 MB at 1080p, get_trace_buffers_size).
+_1d = ttnn.FabricConfig.FABRIC_1D
+_trace = 500_000_000
 
-LTX_PIPELINE_MESH_PARAMS_DL = [_with_dynamic_load(p, p.id in _PIPELINE_DL_TRUE) for p in LTX_PIPELINE_MESH_PARAMS]
+_one_stage_2x2 = LTXOneStagePipeline.get_device_params((2, 2), **REQ_EXACT)
+_one_stage_2x4 = LTXOneStagePipeline.get_device_params((2, 4), **REQ_EXACT)
+_one_stage_4x8 = LTXOneStagePipeline.get_device_params((4, 8), **REQ_EXACT)
+# experiment: line vs ring
+_one_stage_4x8_line = LTXOneStagePipeline.get_device_params((4, 8), fabric_config=_1d, **REQ_EXACT)
+_one_stage_4x32 = LTXOneStagePipeline.get_device_params((4, 32), **REQ_EXACT)
 
-
-def _override_base_device_params(base, device_params, *, id=None):
-    """Swap the device_params (element 4) of a shared building block, keeping its geometry.
-    Optional id override for variants that need a distinct test id (e.g. the i2v prefix)."""
-    v = base.values  # (mesh_shape, sp, tp, num_links, device_params, topology, is_fsdp)
-    return pytest.param(*v[:4], device_params, *v[5:], marks=base.marks, id=id or base.id)
-
-
-# One-stage (Pro) AV needs the L1_SMALL pool for the audio-vocoder conv1d taps. The base pipeline
-# params leave l1_small_size=0, which OOMs the vocoder on the 4x8 galaxy ("L1_SMALL ... bank size is
-# 0 B" in bank_manager). Reserve 32 KB L1_SMALL on the BH 4x8 configs (untraced -> no trace region),
-# matching the distilled AV configs. Other geometries (deselected by the CI -k) pass through unchanged.
-_LTX_ONE_STAGE_L1SMALL_IDS = {"4x8sp1tp0nl2_ring_is_fsdp0", "4x8sp1tp0nl2_line_is_fsdp0"}
-LTX_ONE_STAGE_MESH_PARAMS_DL = [
-    _override_base_device_params(p, {**p.values[4], "l1_small_size": 32768}, id=p.id)
-    if p.id in _LTX_ONE_STAGE_L1SMALL_IDS
-    else p
-    for p in LTX_PIPELINE_MESH_PARAMS_DL
+_distilled_2x2 = LTXDistilledPipeline.get_device_params((2, 2), **REQ_EXACT)
+_distilled_2x4 = LTXDistilledPipeline.get_device_params((2, 4), **REQ_EXACT)
+_distilled_2x4_traced = LTXDistilledPipeline.get_device_params((2, 4), trace_region_size=_trace, **REQ_EXACT)
+_distilled_4x8 = LTXDistilledPipeline.get_device_params((4, 8), **REQ_EXACT)
+_distilled_4x8_traced = LTXDistilledPipeline.get_device_params((4, 8), trace_region_size=_trace, **REQ_EXACT)
+# experiment: line vs ring
+_distilled_4x8_line_traced = LTXDistilledPipeline.get_device_params(
+    (4, 8), fabric_config=_1d, trace_region_size=_trace, **REQ_EXACT
+)
+_distilled_4x32 = LTXDistilledPipeline.get_device_params((4, 32), **REQ_EXACT)
+_bh_only = [
+    pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="traced 4x8 ring decode is a Blackhole configuration")
 ]
 
-# Two-stages (Pro) drives the same audio vocoder, so it needs the same pool for the same reason.
+
+def _distilled_param(param, dynamic_load, device_params, traced_by_default, **kwargs):
+    """A distilled e2e row: a pipeline row plus whether it runs traced when LTX_TRACED is unset."""
+    row = _pipeline_param(param, dynamic_load, device_params, **kwargs)
+    return pytest.param(*row.values, traced_by_default, marks=row.marks, id=row.id)
+
+
+# dynamic_load=True only for the 2x4 (BH-like) configs — mirrors production, where 2x4 pages weights in/out
+# (dynamic_load path) to avoid init-time DRAM OOM rather than per-layer FSDP gathers.
+LTX_ONE_STAGE_MESH_PARAMS_DL = [
+    _pipeline_param(_2x2sp0tp1nl2_line_is_fsdp1, False, _one_stage_2x2),
+    _pipeline_param(_2x4sp0tp1nl1_line_is_fsdp1, True, _one_stage_2x4),
+    _pipeline_param(_2x4sp1tp0nl2_line_is_fsdp0, True, _one_stage_2x4),
+    _pipeline_param(_4x8sp1tp0nl4_ring_is_fsdp1, False, _one_stage_4x8),
+    _pipeline_param(_4x8sp1tp0nl2_line_is_fsdp0, False, _one_stage_4x8_line),
+    _pipeline_param(_4x8sp1tp0nl2_ring_is_fsdp0, False, _one_stage_4x8),
+    _pipeline_param(_4x32sp1tp0nl2_ring_is_fsdp0, False, _one_stage_4x32),
+]
 LTX_TWO_STAGES_MESH_PARAMS_DL = LTX_ONE_STAGE_MESH_PARAMS_DL
 
-
-# ---------------------------------------------------------------------------
-# Distilled AV pipeline mesh params. Same geometry as the pipeline configs, but the audio
-# decode chain needs bigger device pools on a few configs, and the WH 4x8 ring config runs
-# dynamic_load. Reuse the shared building blocks for geometry (single-sourced); override
-# device_params only where audio decode diverges, then append the distilled dynamic_load.
-# ---------------------------------------------------------------------------
-# Override device_params for the audio decode chain. Each dict augments the base line/ring
-# params only with the pool(s) that config actually needs:
-#   l1_small_size: the audio vocoder's native conv1d/conv2d taps (depthwise audio filters) run an
-#     UntilizeWithHalo gather whose sharding/config tensors allocate from the dedicated L1_SMALL
-#     pool. It defaults to 0, which OOMs the vocoder in decode; 32 KB matches the audio component
-#     tests.
-#   worker_l1_size: the WH 4x8 ring config's RingAttention otherwise hits a kernel code-size error;
-#     the larger worker L1 gives its command stream room.
-#   trace_region_size: under LTX_TRACED=1 both stage traces' command streams (stage-1 + the
-#     larger-sequence stage-2) live here; measured need is ~236 MB at 1080p (get_trace_buffers_size),
-#     so 500 MB leaves headroom.
-_ring_worker_l1 = {"worker_l1_size": 1344544, **_ring}
-_line_trace = {**_line, "trace_region_size": 500_000_000, "l1_small_size": 32768}
-# fabric_router_config (8 KB payload): the strided all-gather packs up to 4 bf16 tiles per fabric packet
-_ring_trace = {**ring_params_8k_req_exact_devices, "trace_region_size": 500_000_000, "l1_small_size": 32768}
-
+# Traced on the served shapes (2x4 loudbox, BH 4x8). The WH 4x8 ring config runs dynamic_load.
 LTX_DISTILLED_MESH_PARAMS_DL = [
-    _with_dynamic_load(_2x2sp0tp1nl2_line_is_fsdp1, False),
-    _with_dynamic_load(_2x4sp0tp1nl1_line_is_fsdp1, True),
-    # BH on 2x4 (production loudbox): L1_SMALL scratch for the vocoder conv taps + trace region for the traced
-    # decode -- the same device params the I2V and audio lists already give this id, so the distilled e2e runs
-    # the served (traced) path here too.
-    _with_dynamic_load(_override_base_device_params(_2x4sp1tp0nl2_line_is_fsdp0, _line_trace), True),
-    # WH (ring) on 4x8: bigger worker L1 for RingAttention.
-    _with_dynamic_load(_override_base_device_params(_4x8sp1tp0nl4_ring_is_fsdp1, _ring_worker_l1), True),
-    # BH (linear) on 4x8: L1_SMALL for the vocoder conv taps (without it every tap filter OOMs on the
-    # L1_SMALL pool and falls through to the MAC path, ~13x slower audio) + trace region for the traced
-    # decode -- the same device params the ring row and the I2V/Pro lists already give this id.
-    _with_dynamic_load(_override_base_device_params(_4x8sp1tp0nl2_line_is_fsdp0, _line_trace), False),
-    # BH (ring) on 4x8: trace region + L1_SMALL for the traced decode.
-    _with_dynamic_load(_override_base_device_params(_4x8sp1tp0nl2_ring_is_fsdp0, _ring_trace), False),
-    _with_dynamic_load(_4x32sp1tp0nl2_ring_is_fsdp0, False),
+    _distilled_param(_2x2sp0tp1nl2_line_is_fsdp1, False, _distilled_2x2, False),
+    _distilled_param(_2x4sp0tp1nl1_line_is_fsdp1, True, _distilled_2x4, False),
+    _distilled_param(_2x4sp1tp0nl2_line_is_fsdp0, True, _distilled_2x4_traced, True),
+    _distilled_param(_4x8sp1tp0nl4_ring_is_fsdp1, True, _distilled_4x8, False),
+    _distilled_param(_4x8sp1tp0nl2_line_is_fsdp0, False, _distilled_4x8_line_traced, True),
+    _distilled_param(_4x8sp1tp0nl2_ring_is_fsdp0, False, _distilled_4x8_traced, True, marks=_bh_only),
+    _distilled_param(_4x32sp1tp0nl2_ring_is_fsdp0, False, _distilled_4x32, False),
 ]
 
-# I2V chained t2v->i2v; both configs are traced (trace region + L1_SMALL). 4x8 Galaxy (ring):
+# I2V chained t2v->i2v; both configs are traced. 4x8 Galaxy (ring):
 # full-res 1088x1920 latent shards unevenly on the 4x8 mesh (s1 cond latent 17x30, full 34x60),
 # so the VAE encoder fold + even-shard padding must handle non-mesh-aligned dims here — the 2x4
 # loudbox shards evenly and never hits this, so it's kept as a distinct id.
 LTX_DISTILLED_I2V_MESH_PARAMS_DL = [
-    _with_dynamic_load(_override_base_device_params(_2x4sp1tp0nl2_line_is_fsdp0, _line_trace), True),
-    _with_dynamic_load(
-        _override_base_device_params(_4x8sp1tp0nl2_ring_is_fsdp0, _ring_trace, id="i2v_4x8sp1tp0nl2_ring_is_fsdp0"),
-        False,
+    _pipeline_param(_2x4sp1tp0nl2_line_is_fsdp0, True, _distilled_2x4_traced),
+    _pipeline_param(
+        _4x8sp1tp0nl2_ring_is_fsdp0, False, _distilled_4x8_traced, id="i2v_4x8sp1tp0nl2_ring_is_fsdp0", marks=_bh_only
     ),
 ]
 
@@ -155,11 +129,10 @@ LTX_DISTILLED_I2V_MESH_PARAMS_DL = [
 # the single 4x8 galaxy in addition to the 2x4 loudbox.
 LTX_TWO_STAGES_I2V_MESH_PARAMS_DL = LTX_DISTILLED_I2V_MESH_PARAMS_DL
 
-# Audio-decode-only profiling: both configs use the traced line params (trace region + L1_SMALL)
-# so LTX_TRACED=1 can capture the vocoder.
+# Audio-decode-only profiling: both configs are traced so LTX_TRACED=1 can capture the vocoder.
 LTX_DISTILLED_AUDIO_MESH_PARAMS_DL = [
-    _with_dynamic_load(_override_base_device_params(_2x4sp1tp0nl2_line_is_fsdp0, _line_trace), True),
-    _with_dynamic_load(_override_base_device_params(_4x8sp1tp0nl2_line_is_fsdp0, _line_trace), False),
+    _pipeline_param(_2x4sp1tp0nl2_line_is_fsdp0, True, _distilled_2x4_traced),
+    _pipeline_param(_4x8sp1tp0nl2_line_is_fsdp0, False, _distilled_4x8_line_traced),
 ]
 
 # No 1x1 config: real-grid shapes require SP padding, and video self-attention only masks

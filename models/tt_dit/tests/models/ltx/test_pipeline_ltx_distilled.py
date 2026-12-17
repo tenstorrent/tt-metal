@@ -90,7 +90,7 @@ FAST_T2V_TIMING_LIMITS = {
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), True)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load, traced_by_default",
     LTX_DISTILLED_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
@@ -103,6 +103,7 @@ def test_pipeline_distilled(
     dynamic_load,
     topology,
     is_fsdp,
+    traced_by_default,
     no_prompt,
 ):
     """LTX-2.3 distilled 2-stage AV pipeline."""
@@ -131,9 +132,9 @@ def test_pipeline_distilled(
     fps = float(os.environ.get("FPS", "24"))
 
     run_warmup = os.environ.get("RUN_WARMUP", "0") in ("1", "true", "True")
-    # Traced by default wherever the mesh param reserves a trace region; LTX_TRACED=0/1 overrides
+    # Traced by default on the rows that say so; LTX_TRACED=0/1 overrides
     # (rule + rationale: utils.ltx.traced_default, unit-tested in tests/unit/test_ltx_traced_default.py).
-    traced = traced_default(device_params, os.environ.get("LTX_TRACED"))
+    traced = traced_default(traced_by_default, os.environ.get("LTX_TRACED"))
 
     # Conditioning image (I2V). Its mere presence drives image_conditioning: with a path the
     # transformer builds the per-token video-timestep (I2V) modulation; without one pure T2V keeps
