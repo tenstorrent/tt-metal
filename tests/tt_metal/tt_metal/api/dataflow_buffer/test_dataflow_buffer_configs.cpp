@@ -1761,9 +1761,10 @@ TEST_F(UnitMeshFixture, DfbTrisc3RoleMask) {
         // its own slot. A trisc3-produced DFB flags the hart PRODUCER_T3 and its consumers wait on
         // that slot; otherwise the producing hart's own slot (DM2, or Neo0 for the pack TRISC).
         const bool t3_produces = neo_produces && (c.expected_mask & DFB_TRISC_ROLE_PRODUCER_T3) != 0;
-        const uint8_t expected_hart_flags = !neo_produces ? 0u
-                                            : t3_produces ? DFB_HART_DESC_FLAG_PRODUCER_T3
-                                                          : DFB_HART_DESC_FLAG_PRODUCER;
+        uint8_t expected_hart_flags = 0;
+        if (neo_produces) {
+            expected_hart_flags = t3_produces ? DFB_HART_DESC_FLAG_PRODUCER_T3 : DFB_HART_DESC_FLAG_PRODUCER;
+        }
         EXPECT_EQ(ghdr->hart_desc[neo0_hart].flags, expected_hart_flags);
         constexpr uint32_t dm2_hart = 2;
         const uint32_t producer_slot =
