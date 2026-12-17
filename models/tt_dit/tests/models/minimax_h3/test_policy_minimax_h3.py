@@ -916,9 +916,8 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
     start-frame job and its 15 s 8 + 3 first+last-frame job, from 2/3 size steps, run on the device. `=0` turns it off
     there too, `=1` on for any job; any other value raises."""
     env = {policy.SAMPLER_ENV: "lcm", policy.LOWRES_SCALE_ENV: "2/3", policy.LOWRES_UPSCALE_ENV: "learned"}
-    five, ten, six, fifteen = (
-        p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 6, 15)
-    )
+    five, ten, six, fifteen = (p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 6, 15))
+    four, eight = (p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (4, 8))
     both, eros, size = ("first", "last"), policy.EROS_MAX_V1_TURBO, (1344, 768)
     for frames, anchors, recipe in (
         (ten, both, (3, 3, 2)),
@@ -946,6 +945,8 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
         (env, eros, ("first",), (3, 3, 2), size, ten),
         (env, eros, (), (3, 3, 2), size, ten),
         (env, eros, both, (8, 8, 3), size, five),
+        # The 8 + 3 start-frame job is listed at 5, 6 and 10 s only.
+        *((env, eros, ("first",), (8, 8, 3), size, frames) for frames in (four, eight, fifteen)),
     ):
         assert not policy.lcm_device_step(other_env, *other), other
         assert policy.lcm_device_step({**other_env, policy.LCM_DEVICE_STEP_ENV: "1"}, *other), other
