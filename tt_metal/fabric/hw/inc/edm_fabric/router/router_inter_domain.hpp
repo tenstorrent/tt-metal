@@ -119,7 +119,7 @@ __attribute__((noinline, cold)) uint32_t drop_held_packets(
 // restarted: only the packets its free-slots register counts, as the service loop counts them, are consumed.
 template <size_t CH>
 __attribute__((noinline, cold)) void drop_worker_packets() {
-    auto& state = carried_workers.template get<CH>();
+    auto& state = persistent_worker_states.template get<CH>();
     const uint32_t n = drop_held_packets(
         SenderChannel<CH>::free_slots_stream,
         SenderChannel<CH>::num_slots,
@@ -149,7 +149,7 @@ FORCE_INLINE void drop_sender_packets() {
                 SenderChannel<CH>::num_slots,
                 SenderChannel<CH>::first_slot_addr,
                 SenderChannel<CH>::last_slot_addr,
-                carried_forwarding.template get<CH>().progress,
+                persistent_forwarding_states.template get<CH>().progress,
                 ForwardingChannel<CH>::upstream_free_slots_addr());
         } else if constexpr (is_inter_domain_router && ((SenderChannels::worker_channels >> CH) & 1u) != 0) {
             drop_worker_packets<CH>();
@@ -369,7 +369,7 @@ __attribute__((noinline, cold)) void return_forwarding_slots(
 // free-slots register and its next slot are left as they are, so a worker connected across the reset keeps sending.
 template <size_t CH>
 __attribute__((noinline, cold)) void return_worker_slots() {
-    auto& state = carried_workers.template get<CH>();
+    auto& state = persistent_worker_states.template get<CH>();
     auto& progress = state.progress;
     const uint32_t returned = SenderChannel<CH>::first_level_ack ? progress.first_level_acked : progress.completed;
     state.credit_offset += progress.sent;
@@ -391,7 +391,7 @@ __attribute__((noinline, cold)) void reset_link() {
     for_each_index<NUM_SENDER_CHANNELS>([](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
-            auto& state = carried_forwarding.template get<CH>();
+            auto& state = persistent_forwarding_states.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
         } else if constexpr (is_inter_domain_router && ((SenderChannels::worker_channels >> CH) & 1u) != 0) {
             return_worker_slots<CH>();

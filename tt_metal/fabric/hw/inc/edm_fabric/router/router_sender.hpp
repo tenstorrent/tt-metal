@@ -843,23 +843,23 @@ FORCE_INLINE void visit_channel_with_work(
 using ForwardingChannelStates = Each<SenderChannels::forwarding_channels, SenderChannelState>;
 
 // An inter-domain router's forwarding channels' states, carried across its sessions in place: SenderChannelStates
-// names them through CarriedForwarding (a copy in and out was a memcpy). Constant-initialized: a kernel runs no
-// constructors.
-ForwardingChannelStates carried_forwarding;
-struct CarriedForwarding {
+// names them through PersistentForwardingStates (a copy in and out was a memcpy). Constant-initialized: a kernel runs
+// no constructors.
+ForwardingChannelStates persistent_forwarding_states;
+struct PersistentForwardingStates {
     template <size_t CH>
     FORCE_INLINE auto& get() {
-        return carried_forwarding.template get<CH>();
+        return persistent_forwarding_states.template get<CH>();
     }
 };
 // An inter-domain router's worker channels' states between its sessions: DRAIN serves them, each session starts from
-// them and leaves its own in them (carry_worker_channels), and the link reset restarts their session counts.
-Each<SenderChannels::worker_channels, SenderChannelState> carried_workers;
+// them and leaves its own in them (copy_worker_channel_states), and the link reset restarts their session counts.
+Each<SenderChannels::worker_channels, SenderChannelState> persistent_worker_states;
 
 struct SenderChannelStates {
     Each<SenderChannels::serviced_vcs, SenderVcState> vcs;
-    [[no_unique_address]] std::conditional_t<is_inter_domain_router, CarriedForwarding, ForwardingChannelStates>
-        forwarding;
+    [[no_unique_address]] std::conditional_t<
+        is_inter_domain_router, PersistentForwardingStates, ForwardingChannelStates> forwarding;
     [[no_unique_address]] Each<SenderChannels::other_worker_channels, SenderChannelState> other_workers;
 
     // The VC whose send state run() carries as a loop local: the lowest VC this router sends on (channel trimming can
@@ -1207,14 +1207,14 @@ FORCE_INLINE void start_forwarding_channels(SenderChannelStates& states) {
     }
 }
 
-// An inter-domain router's worker channel states between carried_workers and the session's: at a session's start
-// (TO_SESSION) each as DRAIN left it, and back when run() returns. (MASK: the worker channels left to copy.)
+// An inter-domain router's worker channel states between persistent_worker_states and the session's: at a session's
+// start (TO_SESSION) each as DRAIN left it, and back when run() returns. (MASK: the worker channels left to copy.)
 template <bool TO_SESSION, uint32_t MASK = SenderChannels::worker_channels, typename LoopCopy>
-FORCE_INLINE void carry_worker_channels(LoopCopy& loop_copy, SenderChannelStates& states) {
+FORCE_INLINE void copy_worker_channel_states(LoopCopy& loop_copy, SenderChannelStates& states) {
     if constexpr (MASK != 0) {
         constexpr size_t CH = lowest_bit(MASK);
         constexpr size_t VC = SenderChannel<CH>::vc;
-        auto& carried = carried_workers.template get<CH>();
+        auto& carried = persistent_worker_states.template get<CH>();
         if constexpr (CH == SenderVc<VC>::worker_channel) {
             auto& session = states.template progress_for<VC>(loop_copy).worker;
             if constexpr (TO_SESSION) {
@@ -1230,7 +1230,7 @@ FORCE_INLINE void carry_worker_channels(LoopCopy& loop_copy, SenderChannelStates
                 carried = session;
             }
         }
-        carry_worker_channels<TO_SESSION, without_lowest_bit(MASK)>(loop_copy, states);
+        copy_worker_channel_states<TO_SESSION, without_lowest_bit(MASK)>(loop_copy, states);
     }
 }
 
@@ -1250,7 +1250,7 @@ __attribute__((noinline)) void run() {
         }
     }();
     if constexpr (is_inter_domain_router) {
-        carry_worker_channels</*TO_SESSION=*/true>(loop_copy, states);
+        copy_worker_channel_states</*TO_SESSION=*/true>(loop_copy, states);
     }
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
 
@@ -1269,7 +1269,7 @@ __attribute__((noinline)) void run() {
         }
     }
     if constexpr (is_inter_domain_router) {
-        carry_worker_channels</*TO_SESSION=*/false>(loop_copy, states);
+        copy_worker_channel_states</*TO_SESSION=*/false>(loop_copy, states);
     }
 }
 
