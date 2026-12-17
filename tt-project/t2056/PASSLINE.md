@@ -147,3 +147,15 @@ The coordinator's three conditions for going ahead under the rule of message id 
   that leaves the moving subject out (camera 0.008 and 0.006 px a frame pair); on Flash the camera moves (1.201 px a
   frame pair), so its line 6 and line 5 rows hold camera motion. Line 5 (still pixels by the clip's own mask) may
   hold slow subject motion on every model. No stop rests on these rows alone.
+
+## 02:05 PST 12-17, outcomes read against the lines above (appended; nothing above is rewritten)
+
+- HyperFlow back to back (blx04 broker job 352, 01:55:32-02:04:09 PST, exit 0): 8 timed clips an arm after one untimed, both arms
+  in one 600 s job ("8 at once": the word to keep 10 an arm came after the job was sent, so it ran to its end and no second job
+  followed). Decode 1.440 s at 64 (1.426-1.448), 1.241 s at 32 (1.238-1.246): 0.198 s less. Device seconds a clip 20.826 at 64,
+  20.791 at 32 (0.035 s less: the 32 arm's encoder read 0.128 s and its denoise 0.041 s slower in this job, which is not the
+  change). 1-minute host load 37.1-51.8 at 64, 29.8-39.1 at 32. 0 program cache misses on timed clips, AICLK 1350.
+- Flash: the line-4 miss on seed 42 stands as a miss. ltx-rt-mac's look is clean on seeds 42-44; on the coordinator's 01:53 PST word
+  the Flash note went to sulphur at 01:54 PST, note id d17e77e39ec8e072, with the miss stated first.
+- HyperFlow and LightX2V hold every line; their notes are ready (/home/smarton/fasth3/data/t2056/result/note-hf.txt, note-lx.txt)
+  and NOT sent: each waits for the coordinator's word on ltx-rt-mac's look.

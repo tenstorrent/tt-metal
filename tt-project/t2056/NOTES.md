@@ -257,3 +257,11 @@ tt-project/t2055 (10 at once).
   and each model's rows and lines.
 - Next: read job 352's rows (`python3 /home/smarton/fasth3/data/t2056/result/mkrows.py hf`), fill HF_STATUS in HANDOVER.md, append the
   hf outcome to PASSLINE.md, commit with tp-commit, `tp-commit --check`, write result.json (`done`).
+
+## State at 02:06 PST 12-17: all six cells have rows
+
+- hf-b10: blx04 broker job 352 exit 0, 8 and 8 timed clips ("8 at once"), decode 1.440 -> 1.241 s (0.198 s less), 0 cache misses.
+- HANDOVER.md has all three models; note texts for HyperFlow and LightX2V are in /home/smarton/fasth3/data/t2056/result/
+  (note-hf.txt, note-lx.txt, each with a LOOK_LINE place); NOT sent. Flash note sent (id d17e77e39ec8e072, 01:54 PST).
+- result.json is written by `python3 /home/smarton/fasth3/data/t2056/result/mkresult.py <run dir> <head commit>`.
+- Left for a follow-up: send the two notes once ltx-rt-mac's look is passed; undo machine ledger entry 11409 once yyz2-c21u08 is back.

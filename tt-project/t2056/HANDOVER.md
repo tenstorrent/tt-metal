@@ -44,10 +44,14 @@ sampled motion; no seam on any seed); seed 42's measured miss stands and the loo
 - against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058
 - Worker types: the Flash voice + picture form (references; today 64 because jobs with references pass no weights).
 
-## HyperFlow `h3-hyperflow` (8 forwards, start picture, 10 s 1344x768; yyz2-c21u08 lane)
+## HyperFlow `h3-hyperflow` (8 forwards, start picture, 10 s 1344x768; pair on the yyz2-c21u08 lane, 8 at once on blx04)
 
 - against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058
-HF_STATUS
+- Lines: every written line holds on seeds 42-44, no missed line. Luma PSNR of 32 against 64: 44.43 / 44.22 / 44.15 dB. Seam, own luma, widest step at 32's column borders 1.007 / 1.009 / 1.021 x 64 (bar 1.10); seam on the difference 1.224 / 1.339 / 1.481 at the column borders and 1.633 / 1.730 / 1.500 at the row borders (bar 2.48); detail and hair band against the start picture at frames 0, 8, 24, 120: 32 is not below 64 on any seed; background 1.000 / 0.972 / 0.972 x 64 (the window leaves the moving subject out; camera 0.006 px a frame pair); VBench on the CPU scorer: subject 0.96939 against bar 0.96588, background 0.95477 against 0.95068, motion smoothness 0.99220 against 0.99204; sound equal. Looks: no seam at 32 that 64 lacks, hair crops alike. Luma within 0.093 grey level.
+- Single clip (yyz2-c21u08, seeds 42-44, 1-minute host load 6-9): decode 1.394 s at 64, 1.201 s at 32: 0.193 s less a clip (per seed 0.206 / 0.181 / 0.192). Whole clip 20.314 against 20.138 s.
+- 8 at once (blx04 broker job 352, 8 timed clips an arm after one untimed (not 10: both arms were kept in one 600 s job, which fits 8 timed clips an arm at 8 forwards); host load 37-52 at 64, 30-39 at 32): decode 1.440 s at 64 (1.426-1.448), 1.241 s at 32 (1.238-1.246): 0.198 s less. Device seconds a clip 20.826 at 64, 20.791 at 32 (0.035 s less; denoise 18.536 / 18.577 s and encoder 0.430 / 0.558 s are not the change). 8 forwards, 0 program cache misses on timed clips, AICLK 1350.
+- Pictures and both arms' clips: /home/smarton/fasth3/private/t2056/hf/
+- Worker type: `h3-hyperflow`.
 
 ## LightX2V `h3-fast` (4 forwards, start picture, 10 s 1344x768; pair on the yyz2-c21u08 lane, 10 at once on blx04)
 
