@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "cfg_defines.h"
 #include "hal/cfg.h"
@@ -24,40 +25,55 @@ namespace cfg = hal::cfg;
 #include "common.h"
 
 // CHECK-LABEL: <rv_wrcfg_field_and_masked32>:
-// CHECK: ttrv_wrcfg {{.*}},1,0
 // CHECK: ttrv_wrcfg {{.*}},3,0
-extern "C" __attribute__((noinline, used)) void rv_wrcfg_field_and_masked32(const std::uint32_t fmt, const std::uint32_t bd_idx, const std::uint32_t word)
+// CHECK: ttrv_wrcfg {{.*}},3,0
+extern "C" __attribute__((noinline, used)) void rv_wrcfg_field_and_masked32(const std::uint32_t offset, const std::uint32_t word)
 {
-    cfg::write<cfg::Access::RvWrcfg, cfg::AluFormatSpecReg::SrcA_val>(fmt);
-    cfg::rv_write32<0x3u /*ByteMask*/>(cfg::BufferDescriptorTable[bd_idx], word);
+    cfg::write<cfg::Access::RvWrcfg, cfg::DestTargetRegCfgMath[0].Offset>(offset);
+    cfg::rv_write32<cfg::BufferDescriptorTable[0], 0x3u /*ByteMask*/>(word);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_field_and_masked32(
-    const std::uint32_t fmt, const std::uint32_t bd_idx, const std::uint32_t word)
+extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_field_and_masked32(const std::uint32_t offset, const std::uint32_t word)
 {
-    const std::uint32_t addr0 = ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32;
-    asm volatile("ttrv_wrcfg %0, %1, %2, 1, 0" : : "r"(fmt), "r"(fmt), "r"(addr0));
-    const std::uint32_t addr1 = BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32 + bd_idx * 4u;
+    const std::uint32_t addr0 = DEST_TARGET_REG_CFG_MATH_SEC0_Offset_ADDR32;
+    asm volatile("ttrv_wrcfg %0, %1, %2, 3, 0" : : "r"(offset), "r"(offset), "r"(addr0));
+    const std::uint32_t addr1 = BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32;
     asm volatile("ttrv_wrcfg %0, %1, %2, 3, 0" : : "r"(word), "r"(word), "r"(addr1));
 }
 
 // CHECK-LABEL: <rv_wrcfg_masked64>:
 // CHECK: ttrv_wrcfg {{.*}},63,1
 // CHECK: ttrv_wrcfg {{.*}},15,1
-extern "C" __attribute__((noinline, used)) void rv_wrcfg_masked64(
-    const std::uint32_t bd_idx, const std::uint32_t lo, const std::uint32_t hi, const std::uint32_t w2)
+extern "C" __attribute__((noinline, used)) void rv_wrcfg_masked64(const std::uint32_t lo, const std::uint32_t hi, const std::uint32_t w2)
 {
     cfg::rv_write64<cfg::BufferDescriptorTable[2], 0x3fu /*ByteMask*/>(lo, hi);
-    cfg::rv_write64<0x0fu /*ByteMask*/, 2u /*WordOffset*/>(cfg::BufferDescriptorTable[bd_idx], w2, 0u);
+    cfg::rv_write64<cfg::BufferDescriptorTable[2], 0x0fu /*ByteMask*/, 2u /*WordOffset*/>(w2, 0u);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_masked64(
-    const std::uint32_t bd_idx, const std::uint32_t lo, const std::uint32_t hi, const std::uint32_t w2)
+extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_masked64(const std::uint32_t lo, const std::uint32_t hi, const std::uint32_t w2)
 {
     const std::uint32_t addr0 = BUFFER_DESCRIPTOR_TABLE_REG2_L1_BASE_ADDR_ADDR32;
     asm volatile("ttrv_wrcfg %0, %1, %2, 63, 1" : : "r"(lo), "r"(hi), "r"(addr0));
-    const std::uint32_t addr1 = BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32 + bd_idx * 4u + 2u;
+    const std::uint32_t addr1 = BUFFER_DESCRIPTOR_TABLE_REG2_L1_BASE_ADDR_ADDR32 + 2u;
     asm volatile("ttrv_wrcfg %0, %1, %2, 15, 1" : : "r"(w2), "r"(0u), "r"(addr1));
+}
+
+// CHECK-LABEL: <rv_wrcfg_mixed_descriptor>:
+// CHECK: ttrv_wrcfg {{.*}},255,1
+extern "C" __attribute__((noinline, used)) void rv_wrcfg_mixed_descriptor(const std::uint32_t base, const std::uint32_t limit)
+{
+    constexpr auto bd = cfg::BufferDescriptorTable[0];
+    static_assert(std::is_empty_v<decltype(cfg::set<bd.TileFormat, 1u>())>);
+    cfg::write<cfg::Access::RvWrcfg>(
+        cfg::set<bd.L1BaseAddr>(base), cfg::set<bd.TileFormat, 1u>(), cfg::set<bd.L1LimitAddr>(limit), cfg::set<bd.TileXDim, 32u>());
+}
+
+extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_mixed_descriptor(const std::uint32_t base, const std::uint32_t limit)
+{
+    const std::uint32_t lo   = (base & BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_MASK) | (1u << BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
+    const std::uint32_t hi   = (limit & BUFFER_DESCRIPTOR_TABLE_REG0_L1_LIMIT_ADDR_MASK) | (32u << BUFFER_DESCRIPTOR_TABLE_REG0_TILE_X_DIM_SHAMT);
+    const std::uint32_t addr = BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32;
+    asm volatile("ttrv_wrcfg %0, %1, %2, 255, 1" : : "r"(lo), "r"(hi), "r"(addr));
 }
 
 // CHECK-LABEL: <rv_wrcfg_grouped_32b_and_coalesced_64b>:
@@ -110,18 +126,11 @@ extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_defined_bits_
 //--- asserts.cpp
 #include "common.h"
 
-extern "C" void reject_rv_write32_bad_field(const cfg::Field field, const std::uint32_t word)
+extern "C" void reject_rv_mixed_base_width(const std::uint32_t base)
 {
-    cfg::rv_write32<0xfu>(field, word);
+    constexpr auto bd = cfg::BufferDescriptorTable[0];
+    cfg::write<cfg::Access::RvWrcfg>(cfg::set<bd.L1BaseAddr>(base), cfg::set<bd.TileFormat, 1u>());
 }
 
-// ASSERT-LABEL: <reject_rv_write32_bad_field>:
-// ASSERT: ebreak
-
-extern "C" void reject_rv_write64_bad_field(const cfg::Field field, const std::uint32_t lo, const std::uint32_t hi)
-{
-    cfg::rv_write64<0xffu>(field, lo, hi);
-}
-
-// ASSERT-LABEL: <reject_rv_write64_bad_field>:
+// ASSERT-LABEL: <reject_rv_mixed_base_width>:
 // ASSERT: ebreak

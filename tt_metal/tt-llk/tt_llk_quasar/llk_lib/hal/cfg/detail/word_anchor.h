@@ -25,27 +25,21 @@ template <typename T>
 inline constexpr bool has_raw_anchor_v<T, std::void_t<decltype(std::declval<const T&>().Raw)>> =
     std::is_same_v<std::remove_cv_t<std::remove_reference_t<decltype(std::declval<const T&>().Raw)>>, Field>;
 
-/**
- * @brief Resolve a Field or field-group object with a Raw member to its starting Field descriptor.
- */
-template <typename AnchorType>
-inline constexpr Field resolve_runtime_word_anchor(const AnchorType& anchor)
+/** @brief Resolved starting Field descriptor for a compile-time whole-word CFG access. */
+template <auto Anchor>
+inline constexpr Field word_anchor = []
 {
-    using CleanType = std::remove_cv_t<std::remove_reference_t<AnchorType>>;
+    using CleanType = std::remove_cv_t<decltype(Anchor)>;
     if constexpr (std::is_same_v<CleanType, Field>)
     {
-        return anchor;
+        return Anchor;
     }
     else
     {
         static_assert(has_raw_anchor_v<CleanType>, "whole-word CFG access requires a Field or a field group with a Raw anchor");
-        return anchor.Raw;
+        return Anchor.Raw;
     }
-}
-
-/** @brief Resolved starting Field descriptor for a compile-time whole-word CFG access. */
-template <auto Anchor>
-inline constexpr Field word_anchor = resolve_runtime_word_anchor(Anchor);
+}();
 
 /**
  * @brief Determine how many consecutive 32-bit CFG words an anchor occupies.

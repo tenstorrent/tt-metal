@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // clang-format off
-// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread}
+// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT
 // RUN: %split-file %s %t
 // RUN: not %{diagnose} %t/overlapping-fields.cpp 2>&1 | FileCheck %s --check-prefix=OVERLAP_FIELDS
 // RUN: not %{diagnose} %t/overlapping-gpr.cpp 2>&1 | FileCheck %s --check-prefix=OVERLAP_GPR
+// RUN: not %{diagnose} %t/fixed-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=FIXED_WIDTH
+// RUN: not %{diagnose} %t/rv-runtime-anchors.cpp 2>&1 | FileCheck %s --check-prefix=RV_RUNTIME
 // RUN: not %{diagnose} %t/rv-subbyte.cpp 2>&1 | FileCheck %s --check-prefix=RV_SUBBYTE
+// RUN: not %{diagnose} %t/rv-mixed-shared-byte.cpp 2>&1 | FileCheck %s --check-prefix=RV_SUBBYTE
 // RUN: not %{diagnose} %t/rv-zero-mask.cpp 2>&1 | FileCheck %s --check-prefix=RV_ZERO_MASK
 // RUN: not %{diagnose} %t/rv-odd-64b.cpp 2>&1 | FileCheck %s --check-prefix=RV_ODD_64B
 // RUN: not %{diagnose} %t/rv-32b-nonzero-shamt.cpp 2>&1 | FileCheck %s --check-prefix=RV_ANCHOR
@@ -31,6 +34,9 @@
 
 // OVERLAP_FIELDS: error: static assertion failed: overlapping CFG field assignments in one physical word
 // OVERLAP_GPR: error: static assertion failed: overlapping field assignments or GPR destination spans in cfg::write
+// FIXED_WIDTH: error: static assertion failed: value exceeds field width
+// RV_RUNTIME: error: no matching function for call to 'rv_write32
+// RV_RUNTIME: error: no matching function for call to 'rv_write64
 // RV_SUBBYTE: error: static assertion failed: Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32
 // RV_ZERO_MASK: error: static assertion failed: 32-bit RV_WRCFG byte_mask must be in [0x1, 0xf]
 // RV_ODD_64B: error: static assertion failed: 64-bit RV_WRCFG destination word must be even-aligned
@@ -79,12 +85,40 @@ void test()
         cfg::set<cfg::BufferDescriptorTable[0].TileXDim, 16u>(), cfg::from_gpr<cfg::BufferDescriptorTable[0], cfg::GprTransferSize::Bits128>(hal::gpr<0>()));
 }
 
+//--- fixed-too-wide.cpp
+#include "common.h"
+
+void test(std::uint32_t base)
+{
+    constexpr auto bd = cfg::BufferDescriptorTable[0];
+    cfg::write<cfg::Access::MMIO>(cfg::set<bd.L1BaseAddr>(base), cfg::set<bd.TileFormat, 256u>());
+}
+
+//--- rv-runtime-anchors.cpp
+#include "common.h"
+
+void test(cfg::Field field, std::uint32_t index, std::uint32_t lo, std::uint32_t hi)
+{
+    cfg::rv_write32<0xfu>(field, lo);
+    cfg::rv_write64<0xffu>(cfg::BufferDescriptorTable[index], lo, hi);
+}
+
 //--- rv-subbyte.cpp
 #include "common.h"
 
 void test(std::uint32_t v)
 {
     cfg::write<cfg::Access::RvWrcfg, cfg::AluAccCtrl::Fp32_enabled>(v);
+}
+
+//--- rv-mixed-shared-byte.cpp
+#include "common.h"
+
+void test(std::uint32_t base, std::uint32_t limit)
+{
+    constexpr auto bd = cfg::BufferDescriptorTable[0];
+    // The low word still needs TileFormat, which shares a byte with L1BaseAddr.
+    cfg::write<cfg::Access::RvWrcfg>(cfg::set<bd.L1BaseAddr>(base), cfg::set<bd.L1LimitAddr>(limit), cfg::set<bd.TileXDim, 32u>());
 }
 
 //--- rv-zero-mask.cpp

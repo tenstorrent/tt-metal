@@ -96,24 +96,24 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
  * Operand order matches Quasar's assembler encoding:
  * ttrv_wrcfg wrdata_lsbs, wrdata_msbs, cfg_index, byte_mask, write_64b.
  */
-template <std::uint32_t ByteMask>
-inline __attribute__((always_inline)) void emit_rv_wrcfg32(const std::uint32_t cfg_addr, const std::uint32_t word)
+template <std::uint64_t Addr, std::uint32_t ByteMask>
+inline __attribute__((always_inline)) void emit_rv_wrcfg32(const std::uint32_t word)
 {
     static_assert(ByteMask != 0u && ByteMask <= 0xfu, "32-bit RV_WRCFG byte_mask must be in [0x1, 0xf]");
-    LLK_ASSERT(cfg_addr < CfgWordCount, "RV_WRCFG destination lies outside Quasar CFG space");
+    static_assert(Addr < CfgWordCount, "RV_WRCFG destination lies outside Quasar CFG space");
 
-    asm volatile("ttrv_wrcfg %0, %1, %2, %3, 0" : : "r"(word), "r"(word), "r"(cfg_addr), "i"(ByteMask));
+    asm volatile("ttrv_wrcfg %0, %1, %2, %3, 0" : : "r"(word), "r"(word), "r"(static_cast<std::uint32_t>(Addr)), "i"(ByteMask));
 }
 
 /** @brief Emit a 64-bit (2-word, even-aligned) byte-masked RV_WRCFG instruction from RISC-V registers. */
-template <std::uint32_t ByteMask>
-inline __attribute__((always_inline)) void emit_rv_wrcfg64(const std::uint32_t cfg_addr, const std::uint32_t lo, const std::uint32_t hi)
+template <std::uint64_t Addr, std::uint32_t ByteMask>
+inline __attribute__((always_inline)) void emit_rv_wrcfg64(const std::uint32_t lo, const std::uint32_t hi)
 {
     static_assert(ByteMask != 0u && ByteMask <= 0xffu, "64-bit RV_WRCFG byte_mask must be in [0x1, 0xff]");
-    LLK_ASSERT((cfg_addr & 1u) == 0u, "64-bit RV_WRCFG destination word must be even-aligned");
-    LLK_ASSERT(cfg_addr + 1u < CfgWordCount, "64-bit RV_WRCFG destination crosses end of Quasar CFG space");
+    static_assert((Addr & 1u) == 0u, "64-bit RV_WRCFG destination word must be even-aligned");
+    static_assert(Addr < CfgWordCount - 1u, "64-bit RV_WRCFG destination crosses end of Quasar CFG space");
 
-    asm volatile("ttrv_wrcfg %0, %1, %2, %3, 1" : : "r"(lo), "r"(hi), "r"(cfg_addr), "i"(ByteMask));
+    asm volatile("ttrv_wrcfg %0, %1, %2, %3, 1" : : "r"(lo), "r"(hi), "r"(static_cast<std::uint32_t>(Addr)), "i"(ByteMask));
 }
 
 /** @brief Write one CFG word through MMIO, RMWCIB, or whole-byte RV_WRCFG. */
@@ -142,7 +142,7 @@ inline __attribute__((always_inline)) void write_word(const std::uint32_t value,
     else if constexpr (A == Access::RvWrcfg)
     {
         static_assert(is_whole_defined_byte_mask(Addr, Mask), "Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32");
-        emit_rv_wrcfg32<to_byte_mask4(Mask)>(Addr, value << Shamt);
+        emit_rv_wrcfg32<Addr, to_byte_mask4(Mask)>(value << Shamt);
     }
     else
     {
@@ -196,7 +196,10 @@ inline __attribute__((always_inline)) void accumulate_write_data(std::array<std:
 {
     if constexpr (is_field_assignment_v<Operation>)
     {
-        LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
+        if constexpr (!Operation::is_fixed)
+        {
+            LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
+        }
         if constexpr (AlwaysAccumulate || Plan.groups[Plan.group_of[Index]].count > 1)
         {
             data[Plan.group_of[Index]] |= encode<Plan.groups[Plan.group_of[Index]].mask>(operation);
@@ -238,7 +241,7 @@ inline __attribute__((always_inline)) void emit_rv_planned_group(const std::arra
                 "Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32");
 
             constexpr std::uint32_t byte_mask8 = to_byte_mask4(lo_group.mask) | (to_byte_mask4(hi_group.mask) << 4u);
-            emit_rv_wrcfg64<byte_mask8>(lo_group.addr, data[lo_idx], data[hi_idx]);
+            emit_rv_wrcfg64<lo_group.addr, byte_mask8>(data[lo_idx], data[hi_idx]);
         }
     }
     else
@@ -247,7 +250,7 @@ inline __attribute__((always_inline)) void emit_rv_planned_group(const std::arra
         static_assert(
             is_whole_defined_byte_mask(group.addr, group.mask),
             "Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32");
-        emit_rv_wrcfg32<to_byte_mask4(group.mask)>(group.addr, data[GroupIndex]);
+        emit_rv_wrcfg32<group.addr, to_byte_mask4(group.mask)>(data[GroupIndex]);
     }
 }
 

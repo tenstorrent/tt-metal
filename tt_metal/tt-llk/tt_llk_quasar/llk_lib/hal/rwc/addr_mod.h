@@ -8,115 +8,123 @@
 
 #include "../cfg.h"
 #include "../trisc.h"
-#include "../utils/helpers.h"
-#include "../utils/validate.h"
 #include "types.h"
 
 namespace hal::rwc
 {
 
-template <std::uint32_t SlotId>
-class AddrModSlot;
+namespace detail
+{
+
+// Store the requested transition, not the register bits. In particular, preserve the
+// full StepBack amount until validation, before reducing it modulo 1024.
+enum class ModOp : std::uint8_t
+{
+    Step,
+    AdvanceCr,
+    Clear,
+    Save,
+    StepBack,
+};
+
+} // namespace detail
 
 /** @brief SrcA or SrcB modifier entry (`Step`, `AdvanceCr`, `Rewind`, or `Clear`; 7-bit increment `0..127`). */
-class SrcMod
+struct SrcMod
 {
-public:
+    detail::ModOp op    = detail::ModOp::Step;
+    std::uint32_t value = 0u;
+
     constexpr SrcMod() = default;
 
-    constexpr __attribute__((always_inline)) SrcMod(const Step s) : incr_(s.value)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_SRC_INCR_MAX, "AddrMod Src increment must fit in 7 bits (<= 127)");
-    }
-
-    constexpr __attribute__((always_inline)) SrcMod(const AdvanceCr s) : incr_(s.value), cr_(1u)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_SRC_INCR_MAX, "AddrMod Src increment must fit in 7 bits (<= 127)");
-    }
-
-    constexpr __attribute__((always_inline)) SrcMod(Rewind) : cr_(1u)
+    constexpr SrcMod(const Step s) : value(s.value)
     {
     }
 
-    constexpr __attribute__((always_inline)) SrcMod(Clear) : clear_(1u)
+    constexpr SrcMod(const AdvanceCr s) : op(detail::ModOp::AdvanceCr), value(s.value)
     {
     }
 
-private:
-    std::uint32_t incr_  = 0u;
-    std::uint32_t cr_    = 0u;
-    std::uint32_t clear_ = 0u;
+    constexpr SrcMod(Rewind) : SrcMod(AdvanceCr {})
+    {
+    }
 
-    template <std::uint32_t>
-    friend class AddrModSlot;
+    constexpr SrcMod(Clear) : op(detail::ModOp::Clear)
+    {
+    }
 };
 
 /** @brief Dest modifier entry (`Step`, `StepBack`, `AdvanceCr`, `Rewind`, `Save`, or `Clear`; 10-bit increment `0..1023`). */
-class DestMod
+struct DestMod
 {
-public:
+    detail::ModOp op    = detail::ModOp::Step;
+    std::uint32_t value = 0u;
+
     constexpr DestMod() = default;
 
-    constexpr __attribute__((always_inline)) DestMod(const Step s) : incr_(s.value)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_DEST_INCR_MAX, "AddrMod Dest increment must fit in 10 bits (<= 1023)");
-    }
-
-    constexpr __attribute__((always_inline)) DestMod(const StepBack s) : incr_((0u - s.amount) & ADDR_MOD_DEST_INCR_MAX)
-    {
-        hal::detail::require(s.amount <= ADDR_MOD_DEST_INCR_MAX, "AddrMod Dest step-back must fit in 10 bits (<= 1023)");
-    }
-
-    constexpr __attribute__((always_inline)) DestMod(const AdvanceCr s) : incr_(s.value), cr_(1u)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_DEST_INCR_MAX, "AddrMod Dest increment must fit in 10 bits (<= 1023)");
-    }
-
-    constexpr __attribute__((always_inline)) DestMod(Rewind) : cr_(1u)
+    constexpr DestMod(const Step s) : value(s.value)
     {
     }
 
-    constexpr __attribute__((always_inline)) DestMod(const Save s) : incr_(s.value), c_to_cr_(1u)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_DEST_INCR_MAX, "AddrMod Dest increment must fit in 10 bits (<= 1023)");
-    }
-
-    constexpr __attribute__((always_inline)) DestMod(Clear) : clear_(1u)
+    constexpr DestMod(const StepBack s) : op(detail::ModOp::StepBack), value(s.amount)
     {
     }
 
-private:
-    std::uint32_t incr_    = 0u;
-    std::uint32_t cr_      = 0u;
-    std::uint32_t clear_   = 0u;
-    std::uint32_t c_to_cr_ = 0u;
+    constexpr DestMod(const AdvanceCr s) : op(detail::ModOp::AdvanceCr), value(s.value)
+    {
+    }
 
-    template <std::uint32_t>
-    friend class AddrModSlot;
+    constexpr DestMod(Rewind) : DestMod(AdvanceCr {})
+    {
+    }
+
+    constexpr DestMod(const Save s) : op(detail::ModOp::Save), value(s.value)
+    {
+    }
+
+    constexpr DestMod(Clear) : op(detail::ModOp::Clear)
+    {
+    }
 };
 
 /** @brief Fidelity phase modifier entry (`Step` or `Clear`; 2-bit increment `0..3`). */
-class FidelityMod
+struct FidelityMod
 {
-public:
+    detail::ModOp op    = detail::ModOp::Step;
+    std::uint32_t value = 0u;
+
     constexpr FidelityMod() = default;
 
-    constexpr __attribute__((always_inline)) FidelityMod(const Step s) : incr_(s.value)
-    {
-        hal::detail::require(s.value <= ADDR_MOD_FIDELITY_INCR_MAX, "AddrMod fidelity increment must fit in 2 bits (<= 3)");
-    }
-
-    constexpr __attribute__((always_inline)) FidelityMod(Clear) : clear_(1u)
+    constexpr FidelityMod(const Step s) : value(s.value)
     {
     }
 
-private:
-    std::uint32_t incr_  = 0u;
-    std::uint32_t clear_ = 0u;
-
-    template <std::uint32_t>
-    friend class AddrModSlot;
+    constexpr FidelityMod(Clear) : op(detail::ModOp::Clear)
+    {
+    }
 };
+
+namespace detail
+{
+
+constexpr bool is_valid(const SrcMod mod)
+{
+    return mod.op == ModOp::Clear ? mod.value == 0u : (mod.op == ModOp::Step || mod.op == ModOp::AdvanceCr) && mod.value <= ADDR_MOD_SRC_INCR_MAX;
+}
+
+constexpr bool is_valid(const DestMod mod)
+{
+    return mod.op == ModOp::Clear ? mod.value == 0u
+                                  : (mod.op == ModOp::Step || mod.op == ModOp::AdvanceCr || mod.op == ModOp::Save || mod.op == ModOp::StepBack) &&
+                                        mod.value <= ADDR_MOD_DEST_INCR_MAX;
+}
+
+constexpr bool is_valid(const FidelityMod mod)
+{
+    return mod.op == ModOp::Clear ? mod.value == 0u : mod.op == ModOp::Step && mod.value <= ADDR_MOD_FIDELITY_INCR_MAX;
+}
+
+} // namespace detail
 
 /** @brief Complete configuration for one math address modifier slot (`addr_mod<0..7>`). */
 struct AddrMod
@@ -151,36 +159,43 @@ public:
         return id();
     }
 
-    /** @brief Program this slot via @p A. */
-    template <hal::cfg::Access A = hal::cfg::Access::MMIO>
-    inline __attribute__((always_inline)) void write(const AddrMod& config) const
+    /** @brief Program this slot via @p A, e.g. `addr_mod<0>.write<AddrMod {.dest = Step(8)}>()`. */
+    template <AddrMod Config, hal::cfg::Access A = hal::cfg::Access::MMIO>
+    inline __attribute__((always_inline)) void write() const
     {
+        using detail::ModOp;
+        static_assert(detail::is_valid(Config.src_a), "AddrMod src_a operation or increment is invalid (<= 127)");
+        static_assert(detail::is_valid(Config.src_b), "AddrMod src_b operation or increment is invalid (<= 127)");
+        static_assert(detail::is_valid(Config.dest), "AddrMod dest operation or increment is invalid (<= 1023)");
+        static_assert(detail::is_valid(Config.fidelity), "AddrMod fidelity operation or increment is invalid (<= 3)");
+
+        constexpr auto dest_incr = Config.dest.op == ModOp::StepBack ? (0u - Config.dest.value) & ADDR_MOD_DEST_INCR_MAX : Config.dest.value;
         constexpr auto ab_entry  = hal::cfg::AddrModAb[hal::CurrentThread][SlotId];
         constexpr auto ab2_entry = hal::cfg::AddrModAb2[hal::CurrentThread][SlotId];
         constexpr auto dst_entry = hal::cfg::AddrModDst[hal::CurrentThread][SlotId];
 
         hal::cfg::write<A>(
-            hal::cfg::set<ab_entry.SrcAIncr>(config.src_a.incr_ & 0x3fu),
-            hal::cfg::set<ab_entry.SrcACR>(config.src_a.cr_),
-            hal::cfg::set<ab_entry.SrcAClear>(config.src_a.clear_),
-            hal::cfg::set<ab_entry.SrcBIncr>(config.src_b.incr_ & 0x3fu),
-            hal::cfg::set<ab_entry.SrcBCR>(config.src_b.cr_),
-            hal::cfg::set<ab_entry.SrcBClear>(config.src_b.clear_),
-            hal::cfg::set<ab2_entry.SrcAIncr>((config.src_a.incr_ >> 6u) & 1u),
-            hal::cfg::set<ab2_entry.SrcBIncr>((config.src_b.incr_ >> 6u) & 1u),
-            hal::cfg::set<dst_entry.DestIncr>(config.dest.incr_),
-            hal::cfg::set<dst_entry.DestCR>(config.dest.cr_),
-            hal::cfg::set<dst_entry.DestClear>(config.dest.clear_),
-            hal::cfg::set<dst_entry.DestCToCR>(config.dest.c_to_cr_),
-            hal::cfg::set<dst_entry.FidelityIncr>(config.fidelity.incr_),
-            hal::cfg::set<dst_entry.FidelityClear>(config.fidelity.clear_));
+            hal::cfg::set<ab_entry.SrcAIncr, Config.src_a.value & 0x3fu>(),
+            hal::cfg::set<ab_entry.SrcACR, Config.src_a.op == ModOp::AdvanceCr>(),
+            hal::cfg::set<ab_entry.SrcAClear, Config.src_a.op == ModOp::Clear>(),
+            hal::cfg::set<ab_entry.SrcBIncr, Config.src_b.value & 0x3fu>(),
+            hal::cfg::set<ab_entry.SrcBCR, Config.src_b.op == ModOp::AdvanceCr>(),
+            hal::cfg::set<ab_entry.SrcBClear, Config.src_b.op == ModOp::Clear>(),
+            hal::cfg::set<ab2_entry.SrcAIncr, (Config.src_a.value >> 6u)>(),
+            hal::cfg::set<ab2_entry.SrcBIncr, (Config.src_b.value >> 6u)>(),
+            hal::cfg::set<dst_entry.DestIncr, dest_incr>(),
+            hal::cfg::set<dst_entry.DestCR, Config.dest.op == ModOp::AdvanceCr>(),
+            hal::cfg::set<dst_entry.DestClear, Config.dest.op == ModOp::Clear>(),
+            hal::cfg::set<dst_entry.DestCToCR, Config.dest.op == ModOp::Save>(),
+            hal::cfg::set<dst_entry.FidelityIncr, Config.fidelity.value>(),
+            hal::cfg::set<dst_entry.FidelityClear, Config.fidelity.op == ModOp::Clear>());
     }
 
     /** @brief Zero all fields of this slot. */
     template <hal::cfg::Access A = hal::cfg::Access::MMIO>
     inline __attribute__((always_inline)) void reset() const
     {
-        write<A>({});
+        write<AddrMod {}, A>();
     }
 };
 
