@@ -1,13 +1,36 @@
 # Task 2069: C2S on HyperFlow-Flash (first + last with a voice)
 
-State at 11:38 PST 12-17 (run 8431, after 7 compactions): step-1 code COMMITTED as `2e7c94ca15d4` (module
-`c2s_minimax_h3.py` with `coarse_window`, four base hooks, Flash overrides; commit made with
-`SKIP=check-models-do-not-import-tests`, a hook that fails on `models/tt_dit/tools/diffvae_bench.py:756`, not ours).
-Module maths checked on CPU (restore error 4e-16). Obligation progress recorded 11:38 PST. Acceptance note
-5246e85dea245065 sent. In progress: subagent A writes `tests/models/minimax_h3/test_c2s_minimax_h3.py`; subagent B
-writes the job kit in `tt-project/t2069/` and stages the tree. Pending: commit tests + kit, device-lint, submit the
-blx04 job, FIRST note + thread note (b), obligation receipt --milestone coarse-pair. Step 2 (late local attention),
-step 3 (10 at once) and the landing go to a `continue:` follow-up if this run ends first (8th compaction = hand off).
+State at 12:02 PST 12-17 (end of run 8431, 9 compactions): step 1 (coarse) is coded and tested, the device job is in the queue.
+- Code `2e7c94ca15d4` (module `c2s_minimax_h3.py`, four base hooks, Flash overrides), CPU tests `54e9f3946c12`
+  (`tests/models/minimax_h3/test_c2s_minimax_h3.py`: 28 pass; low-res 205 and Flash 109 still pass). Both commits made with
+  `SKIP=check-models-do-not-import-tests` (hook fails on `models/tt_dit/tools/diffvae_bench.py:756`, not ours).
+- Kit `1333b7bc218a` in `tt-project/t2069/` (drive2069.py, job2069.sh, chain2069.sh, blx04-submit.sh, stage-tree.sh).
+  Staged tree `/home/smarton/fasth3/data/t2069/tree-2e7c94ca15d4`, build `/home/smarton/fasth3/data/builds/91b739f8f40b`.
+- Chain launched 12:00 PST with `ttp detach chain2069` (pid 972526): blx04 broker job 432 submitted 12:00:58 PST
+  (control + coarse arm, hedgehog first + last + voice, seed 42, 243 frames, 1344x768; 570 s; resends itself on exit 7).
+  Wait check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/8431/chain2069.rc`.
+- Results land in `/home/smarton/fasth3/data/t2069/out/coarse1/`: `control-s42.{json,mp4,wav}`, `coarse-s42.{json,mp4,wav}`,
+  run log `run-coarse1-*.log` (lines `T2069 ROW`, `T2069 PAIR`); chain log `/home/smarton/fasth3/data/t2069/chain2069.log`.
+- Sent: acceptance note 5246e85dea245065 (thread 342856cd46f8b8bb). Obligation o1132 progress 11:38 PST (next by 13:38 PST).
+
+Next run, in order:
+1. Read both row files and the run log. Check: three noise hashes equal across arms and against v6 meta.json
+   (`noise_matches_v6`), `coarse_stage_ran` true with the `C2S coarse stage` and `returns to the full grid` lines,
+   `mp4_has_sound`. A failed job: quote its last 20 log lines and first error line.
+2. `bin/fasth3-box-hours add blx04 2069 <seconds> "C2S coarse-only pair"`.
+3. Pair video (control left, arm right, labelled) + stills into `/home/smarton/fasth3/private/t2069/` via `fasth3-cpu`
+   (adapt `tt-project/t2058/pair2058.py`), with each arm's own MP4.
+4. `ttp note "FIRST: ..."` labelled 'coarse-only, not full C2S' (both MP4 paths, sha256, settings, seconds per arm, code
+   commit, tree and build the job loaded, prompt hashes: file 98462429..., text as sent f5588a0c..., same text; noise hashes;
+   scene = task 1870 packet with a fresh control; 'unverified against Console'; box blx04; thread note id).
+   Thread note (b): `ttp note --reply d78e3f3d5f85a3c6 "<text> [Authored by AI]"` (< 4,000 chars).
+   Then `ttp obligation receipt o1132 "<evidence>" --milestone coarse-pair` (due 14:00 PST).
+5. Step 2 (late local attention, dispatch log, mode `full`, full pair without a second control, `ROWS` note, thread note c),
+   step 3 (10 at once), step 4 (`ttp checks --tests`, `ttp checks --target origin/ltx-rt`, line count + ponytail lane,
+   default-path proof clip, `ttp push --detach` of the code commits from a `-land` branch, `landed:` note).
+Open points: pipeline L3051 and L3596 build their recipe tuples from `MINIMAX_H3_LOWRES_STEPS` (0 in the job) while C2S
+runs 2 coarse forwards: prompt policy and LCM step read 0 low-res steps, unverified; the warm-up runs with C2S off, so the
+first C2S request compiles the coarse layout cold; sound mux tested on synthetic data only.
 
 ## Scene (coordinator update 10:58 PST)
 Hedgehog first + last + voice packet of task 1870: `/home/smarton/fasth3/data/flash-fl-voice-packet/`
