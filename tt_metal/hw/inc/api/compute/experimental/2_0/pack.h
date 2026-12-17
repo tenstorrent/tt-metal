@@ -24,15 +24,11 @@ namespace detail {
 // Output operand checks shared by pack_init / pack_tile / pack_block.
 template <bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
 constexpr void pack_check() {
-    static_assert(
-        llk_pack_format<Format, is_fp32_dest_acc_en>(),
-        "pack: unsupported output format (Quasar: Float16_b, or Float32 at a 32-bit Dest).");
     static_assert(is_legal_tile_shape(Shape), "pack: illegal output tile shape.");
     static_assert(
         llk_tile_supported<Format, Shape>(),
         "pack: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath; "
         "use a full 32-row tile.");
-    static_assert(llk_dest_mode_supported<is_fp32_dest_acc_en>(), "pack: Dest mode is kernel-wide (DST_ACCUM_MODE)");
 }
 }  // namespace detail
 

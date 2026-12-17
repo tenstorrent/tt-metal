@@ -100,6 +100,14 @@ template <
     ckernel::experimental::LLKMemDescriptor DESC_A,
     ckernel::experimental::LLKMemDescriptor DESC_B>
 inline void llk_unpack_hw_configure() {
+    static_assert(
+        ckernel::experimental::llk_input_format<DESC_A.format, is_fp32_dest_acc_en>() &&
+            ckernel::experimental::llk_input_format<DESC_B.format, is_fp32_dest_acc_en>(),
+        "compute_kernel_hw_startup (Quasar): unsupported input format; see llk_input_format in "
+        "experimental/2_0/llk_formats.h.");
+    static_assert(
+        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
+        "compute_kernel_hw_startup (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(DESC_A.format, DESC_B.format);
     _llk_unpack_dest_init_();
 }
@@ -133,6 +141,9 @@ inline void llk_math_hw_configure() {
  */
 template <bool is_fp32_dest_acc_en, ckernel::experimental::LLKMemDescriptor OUT_DESC>
 inline void llk_pack_hw_configure() {
+    static_assert(
+        ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
+        "compute_kernel_hw_startup (Quasar): unsupported output format (Float16_b, or Float32 at a 32-bit Dest).");
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         ckernel::experimental::llk_detail::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),
         ckernel::ReluConfig::none());

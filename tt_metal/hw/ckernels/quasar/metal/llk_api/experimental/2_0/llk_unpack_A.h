@@ -34,6 +34,9 @@ __attribute__((noinline)) void llk_unpack_A_init(
     static_assert(
         BType == BroadcastType::NONE && !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
         "Quasar 2.0 llk_unpack_A_init: no broadcast, Dest accumulation or Dest reuse.");
+    static_assert(
+        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
+        "copy (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     LLK_ASSERT(
         transpose_of_faces == 0 && within_face_16x16_transpose == 0, "Quasar 2.0 llk_unpack_A_init: no transpose");
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
@@ -75,6 +78,9 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest = false>
 inline void llk_unpack_A(const std::uint32_t l1_tile, [[maybe_unused]] const std::uint32_t dst_index = 0) {
+    static_assert(
+        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
+        "copy (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     ckernel::experimental::llk_detail::tdma_guard_note<ckernel::experimental::llk_detail::UNP0>();
     if constexpr (unpack_to_dest) {
         LLK_ASSERT(

@@ -4,9 +4,10 @@
 
 #pragma once
 
-// Quasar 2.0 operand legality and register-format derivation. Blackhole has the same predicates (same names) in its
-// own llk_formats.h, so the arch-agnostic compute headers (api/compute/experimental/2_0/*.h) check one predicate per
-// rule. Constexpr only: included on every TRISC.
+// Quasar 2.0 operand legality and register-format derivation. The predicates Blackhole shares (same names, its own
+// llk_formats.h) are checked by the arch-agnostic compute headers (api/compute/experimental/2_0/*.h); the
+// Quasar-only ones (input / pack / FPU operand formats, Dest mode, matmul shapes) are static_asserts in the Quasar
+// per-op LLK files. Constexpr only: included on every TRISC.
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so 2.0 operands are
 // Float16_b, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and pack, at a 32-bit Dest. With a

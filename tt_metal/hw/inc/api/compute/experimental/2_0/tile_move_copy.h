@@ -36,7 +36,6 @@ constexpr void copy_check() {
         llk_tile_supported<Format, Shape>(),
         "copy: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath "
         "(they produce garbage even at tile 0); use a full 32-row tile.");
-    static_assert(llk_dest_mode_supported<is_fp32_dest_acc_en>(), "copy: Dest mode is kernel-wide (DST_ACCUM_MODE)");
     static_assert(
         direct || llk_src_path_format<Format, is_fp32_dest_acc_en>(),
         "copy_src_to_dest: this format cannot take the Src path (Blackhole: a 32-bit register format does not fit "

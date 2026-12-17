@@ -72,17 +72,9 @@ ALWI void compute_kernel_hw_startup(
     experimental::LLKOperand<FA, SA> /*in0*/,
     experimental::LLKOperand<FB, SB> /*in1*/,
     experimental::LLKOperand<FO, SO> /*out*/) {
-    static_assert(
-        experimental::llk_input_format<FA, is_fp32_dest_acc_en>() &&
-            experimental::llk_input_format<FB, is_fp32_dest_acc_en>() &&
-            experimental::llk_pack_format<FO, is_fp32_dest_acc_en>(),
-        "compute_kernel_hw_startup: unsupported operand format (Quasar: Float16_b, or Float32 at a 32-bit Dest).");
     static_assert(experimental::is_legal_tile_shape(SA), "compute_kernel_hw_startup: illegal in0 tile shape.");
     static_assert(experimental::is_legal_tile_shape(SB), "compute_kernel_hw_startup: illegal in1 tile shape.");
     static_assert(experimental::is_legal_tile_shape(SO), "compute_kernel_hw_startup: illegal out tile shape.");
-    static_assert(
-        experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
-        "compute_kernel_hw_startup: Dest mode is DST_ACCUM_MODE");
     // Map the operands onto the physical source registers. For SrcOrder::Reverse (matmul), in0 -> SrcB and
     // in1 -> SrcA (resolved at compile time). Each descriptor is referenced only inside its own thread's
     // macro (UNPACK/MATH/PACK). The other threads see a set-but-unused variable (-Wunused-but-set-variable),
