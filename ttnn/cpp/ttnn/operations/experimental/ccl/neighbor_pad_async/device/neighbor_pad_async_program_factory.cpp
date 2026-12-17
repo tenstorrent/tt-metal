@@ -5,183 +5,52 @@
 #include "neighbor_pad_async_program_factory.hpp"
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
-#include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
-#include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
-#include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <optional>
-#include <ranges>
-#include <sstream>
-#include <type_traits>
+#include <set>
 
 using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
 namespace {
+// ccl/ is a unity build, so this file's helpers live in a per-source namespace.
+namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Unconditional kernel push indices. Local-copy and W-fabric kernels follow these when present.
-constexpr uint32_t k_h_reader_kernel_id = 0;
-constexpr uint32_t k_h_writer_kernel_id = 1;
+constexpr const char* INPUT = "input";
+constexpr const char* OUTPUT = "output";
+constexpr const char* H_NEIGHBOR_SEM = "h_neighbor";
+constexpr const char* W_NEIGHBOR_SEM = "w_neighbor";
+constexpr const char* BARRIER_SEM = "barrier";
 
-void emplace_u32_runtime_args(KernelDescriptor& kernel, const CoreCoord& core, const std::vector<uint32_t>& args) {
-    KernelDescriptor::RTArgList list;
-    list.append(args);
-    kernel.emplace_runtime_args(core, list);
-}
-
-struct NeighborPadKernelPresence {
-    bool has_local_copy = false;
-    bool has_w_fabric = false;
-};
-
-// Same link-cap and residual-core predicate as build_program_descriptor_at; independent of mesh coordinate.
-NeighborPadKernelPresence neighbor_pad_kernel_presence(
-    const NeighborPadAsyncParams& operation_attributes, const Tensor& input_tensor) {
-    auto* mesh_device = input_tensor.device();
-    const auto& input_tensor_shape = input_tensor.padded_shape();
-
-    uint32_t num_sticks_per_halo_dim = 1;
-    for (size_t d = operation_attributes.dim + 1; d < input_tensor_shape.size() - 1; d++) {
-        num_sticks_per_halo_dim *= input_tensor_shape[d];
+// The fabric target toward `peer`. Same resolution as legacy append_fabric_connection_rt_args: on a 2D fabric the
+// peer itself; on a 1D fabric the first direction, in the order N, S, E, W, Z, in which it is a neighbour.
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const distributed::MeshDevice& mesh_device, tt::tt_fabric::FabricNodeId self, tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets{peer};
     }
-    uint32_t outer_dim_size = 1;
-    for (size_t d = 0; d < operation_attributes.dim; d++) {
-        outer_dim_size *= input_tensor_shape[d];
-    }
-
-    const bool is_2d = operation_attributes.pad_dim2.has_value();
-    auto compute_grid_size = mesh_device->compute_with_storage_grid_size();
-    uint32_t num_links = operation_attributes.num_links;
-    uint32_t pad2_num_links = operation_attributes.pad2_num_links;
-    uint32_t total_fabric_cores = (num_links * 2) + (is_2d ? pad2_num_links * 2 : 0);
-    if (total_fabric_cores > compute_grid_size.x) {
-        uint32_t max_total = compute_grid_size.x;
-        uint32_t h_cores = num_links * 2;
-        if (is_2d) {
-            uint32_t available_for_w = (max_total > h_cores) ? (max_total - h_cores) : 0;
-            pad2_num_links = available_for_w / 2;
-            if (pad2_num_links == 0) {
-                pad2_num_links = 1;
-                num_links = (max_total - 2) / 2;
-            }
-        } else {
-            num_links = max_total / 2;
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return tt::tt_metal::experimental::Fabric1DTargets{direction};
         }
     }
-
-    const uint32_t num_h_fabric_cores = num_links * 2;
-    const uint32_t num_w_fabric_cores = is_2d ? (pad2_num_links * 2) : 0;
-    CoreCoord core_grid(num_h_fabric_cores, 1);
-    const CoreRangeSet worker_core_ranges = std::get<1>(
-        (operation_attributes.dim > 0) ? split_work_to_cores(core_grid, outer_dim_size * 2)
-                                       : split_work_to_cores(core_grid, num_sticks_per_halo_dim * 2));
-
-    CoreRangeSet fabric_cores = worker_core_ranges;
-    if (is_2d) {
-        CoreRangeSet w_fabric_core_range(
-            CoreRange({num_h_fabric_cores, 0}, {num_h_fabric_cores + num_w_fabric_cores - 1, 0}));
-        fabric_cores = fabric_cores.merge(w_fabric_core_range);
-    }
-    CoreRangeSet all_cores(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}));
-    const bool has_local_copy = !all_cores.subtract(fabric_cores).empty();
-    return NeighborPadKernelPresence{.has_local_copy = has_local_copy, .has_w_fabric = is_2d};
-}
-
-ProgramDescriptor build_program_descriptor_at(
-    const NeighborPadAsyncParams& operation_attributes,
-    const ttnn::MeshCoordinate& mesh_coordinate,
-    const NeighborPadAsyncInputs& tensor_args,
-    Tensor& tensor_return_value);
-
-}  // namespace
-
-tt::tt_metal::WorkloadDescriptor NeighborPadAsyncMeshWorkloadFactory::create_workload_descriptor(
-    const NeighborPadAsyncParams& operation_attributes,
-    const NeighborPadAsyncInputs& tensor_args,
-    Tensor& tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
-
-    // Synchronize all devices before dispatching neighbor_pad programs.
-    // This ensures all previous fabric-initiated writes (from prior ops) have completed.
-    auto* mesh_device = tensor_args.input_tensor.device();
-    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
-
-    // Create programs for each coordinate in tensor_coords
-    for (const auto& mesh_coord_range : tensor_coords.ranges()) {
-        for (const auto& mesh_coord : mesh_coord_range) {
-            workload_descriptor.programs.push_back(
-                {ttnn::MeshCoordinateRange(mesh_coord),
-                 build_program_descriptor_at(operation_attributes, mesh_coord, tensor_args, tensor_return_value)});
-        }
-    }
-
-    return workload_descriptor;
-}
-
-void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const NeighborPadAsyncParams& operation_attributes,
-    const NeighborPadAsyncInputs& tensor_args,
-    Tensor& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& /*coord*/) {
-    const uint32_t h_sem_addr = static_cast<uint32_t>(operation_attributes.h_neighbor_semaphore.address());
-    const uint32_t barrier_sem_addr = static_cast<uint32_t>(operation_attributes.barrier_semaphore.address());
-
-    // All addresses are uniform across cores → use Common Runtime Args (multicast, no per-core loops).
-    // Buffer slots are CommonBufferBindings. Only caller semaphore addresses are rewritten here.
-    auto& hr = GetCommonRuntimeArgs(program, k_h_reader_kernel_id);
-    hr[2] = h_sem_addr;
-
-    auto& hw = GetCommonRuntimeArgs(program, k_h_writer_kernel_id);
-    hw[2] = h_sem_addr;
-    hw[3] = barrier_sem_addr;
-
-    // 1D padding has only the H kernels, so their semaphore slots are the whole refresh.
-    if (!operation_attributes.pad_dim2.has_value()) {
-        return;
-    }
-
-    const uint32_t w_sem_addr = static_cast<uint32_t>(operation_attributes.w_neighbor_semaphore.address());
-    const NeighborPadKernelPresence presence =
-        neighbor_pad_kernel_presence(operation_attributes, tensor_args.input_tensor);
-
-    // Local reader/writer, when present, sit at indices 2 and 3. They have no semaphore CRTAs.
-    uint32_t kernel_index = k_h_writer_kernel_id + 1;
-    if (presence.has_local_copy) {
-        // lw[2..] are static shape params — no changing addresses in local writer CRTAs
-        kernel_index += 2;
-    }
-
-    if (presence.has_w_fabric) {
-        const uint32_t w_reader_kernel_id = kernel_index++;
-        const uint32_t w_writer_kernel_id = kernel_index++;
-
-        auto& wr = GetCommonRuntimeArgs(program, w_reader_kernel_id);
-        wr[1] = barrier_sem_addr;
-        wr[2] = w_sem_addr;
-
-        auto& ww = GetCommonRuntimeArgs(program, w_writer_kernel_id);
-        ww[2] = w_sem_addr;
-        // Use h_neighbor_semaphore (not barrier_semaphore) — W reader on same core uses
-        // barrier_semaphore for H-halo barrier, so they must use different addresses.
-        ww[3] = h_sem_addr;
-    }
+    TT_THROW("neighbor_pad_async: no fabric direction from {} to {}", self, peer);
 }
 
 // Fused 2D NeighborPad Algorithm (single op, two phases):
@@ -209,14 +78,20 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
 //     Sends to neighbor via fabric or self-pads. Receives from neighbor → L1 → CB.
 //   W writer: pops from CB, writes self-pad and incoming W padding to output DRAM,
 //     sends W boundary data to neighbor via fabric.
-namespace {
-
-ProgramDescriptor build_program_descriptor_at(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     const NeighborPadAsyncParams& operation_attributes,
     const ttnn::MeshCoordinate& mesh_coordinate,
     const NeighborPadAsyncInputs& tensor_args,
     Tensor& tensor_return_value) {
-    ProgramDescriptor desc;
+    const DFBSpecName OUT{"out"};
+    const ScratchpadSpecName RECV{"recv"};
+    const ScratchpadSpecName ZERO_STICK{"zero_stick"};
+    const TensorParamName INPUT_TENSOR{INPUT};
+    const TensorParamName OUTPUT_TENSOR{OUTPUT};
+    const GlobalSemaphoreParamName H_NEIGHBOR{H_NEIGHBOR_SEM};
+    const GlobalSemaphoreParamName W_NEIGHBOR{W_NEIGHBOR_SEM};
+    const GlobalSemaphoreParamName BARRIER{BARRIER_SEM};
+
     auto* mesh_device = tensor_args.input_tensor.device();
 
     // Use MeshCoordinates to find forward and backward devices
@@ -252,50 +127,21 @@ ProgramDescriptor build_program_descriptor_at(
         outer_dim_size *= input_tensor_shape[d];
     }
 
-    bool is_first_device = true;
-    bool is_last_device = true;
-    uint32_t forward_device_offset = 0;
-    uint32_t backward_device_offset = 0;
-
     // Determine first/last device from physical neighbor availability along the primary axis.
-    is_first_device = !backward_coord.has_value();
-    is_last_device = !forward_coord.has_value();
-    if (!is_first_device) {
-        backward_device_offset = 1;
-    }
-    if (!is_last_device) {
-        forward_device_offset = 1;
-    }
+    const bool is_first_device = !backward_coord.has_value();
+    const bool is_last_device = !forward_coord.has_value();
 
     log_trace(
         tt::LogOp,
-        "NeighborPad H-fabric: mesh_coord=({},{}), device_index={}, src_node_id={}, "
-        "fwd_offset={}, bwd_offset={}, is_first={}, is_last={}, cluster_axis={}",
+        "NeighborPad H-fabric: mesh_coord=({},{}), device_index={}, src_node_id={}, is_first={}, is_last={}, "
+        "cluster_axis={}",
         mesh_coordinate[0],
         mesh_coordinate[1],
         device_index,
         mesh_device->get_fabric_node_id(mesh_coordinate),
-        forward_device_offset,
-        backward_device_offset,
         is_first_device,
         is_last_device,
         operation_attributes.cluster_axis);
-    if (forward_coord.has_value()) {
-        log_trace(
-            tt::LogOp,
-            "  forward_coord=({},{}), fwd_node_id={}",
-            (*forward_coord)[0],
-            (*forward_coord)[1],
-            mesh_device->get_fabric_node_id(forward_coord.value()));
-    }
-    if (backward_coord.has_value()) {
-        log_trace(
-            tt::LogOp,
-            "  backward_coord=({},{}), bwd_node_id={}",
-            (*backward_coord)[0],
-            (*backward_coord)[1],
-            mesh_device->get_fabric_node_id(backward_coord.value()));
-    }
 
     bool is_padding_zeros = operation_attributes.padding_mode == "zeros";
     const bool is_2d = operation_attributes.pad_dim2.has_value();
@@ -363,24 +209,10 @@ ProgramDescriptor build_program_descriptor_at(
         (operation_attributes.dim > 0) ? split_work_to_cores(core_grid, outer_dim_size * 2)
                                        : split_work_to_cores(core_grid, num_sticks_per_halo_dim * 2);
 
-    // L1 Scratch CB Creation
-    uint32_t l1_scratch_cb_page_size_bytes = page_size;
-
+    // Reader -> writer DFB on every core, double buffered
     uint32_t num_sticks_to_write_per_packet = 1;
-    uint32_t cb_num_pages = 2 * num_sticks_to_write_per_packet;  // double buffering
+    uint32_t dfb_num_entries = 2 * num_sticks_to_write_per_packet;  // double buffering
     tt::DataFormat df = datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-
-    // CBs for transferring data between reader and writer
-    uint32_t sender_cb_index = tt::CB::c_in0;
-    CBDescriptor sender_cb{
-        .total_size = cb_num_pages * l1_scratch_cb_page_size_bytes,
-        .core_ranges = worker_core_ranges,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(sender_cb_index),
-            .data_format = df,
-            .page_size = l1_scratch_cb_page_size_bytes}}},
-    };
-    desc.cbs.push_back(sender_cb);
 
     // L1 receive buffer for 2D padding: fabric-delivered H halo corner sticks arrive here.
     // Corners-only optimization: only W-boundary sticks (pad2_left + pad2_right per row) go
@@ -388,28 +220,20 @@ ProgramDescriptor build_program_descriptor_at(
     // Buffer must hold ALL outer_dims' corner sticks (no per-outer_dim reuse) because the
     // fabric pipeline can deliver data for outer_dim N+1 before the reader finishes
     // copying outer_dim N.
-    uint32_t recv_cb_index = tt::CB::c_in1;
     uint32_t corner_sticks_per_row =
         is_2d ? std::min(operation_attributes.pad2_left + operation_attributes.pad2_right, num_sticks_per_halo_dim) : 0;
+    uint32_t recv_buf_size = 0;
     if (is_2d) {
         uint32_t max_padding = std::max(operation_attributes.padding_left, operation_attributes.padding_right);
         uint32_t max_outer_dims_per_core = dims_per_core_group_1;
         uint32_t recv_total_sticks = max_outer_dims_per_core * max_padding * corner_sticks_per_row;
-        uint32_t recv_buf_size = recv_total_sticks * page_size;
-        if (recv_buf_size > 0) {
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = recv_buf_size,
-                .core_ranges = worker_core_ranges,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(recv_cb_index), .data_format = df, .page_size = page_size}}},
-            });
-        }
+        // At least one stick: both H kernels bind it in 2D, and the writer sends its address to the neighbour.
+        recv_buf_size = std::max(recv_total_sticks, 1u) * page_size;
     }
 
     // Phase 2 W-axis setup (for 2D padding)
     std::vector<CoreCoord> w_fabric_logical_cores;
     std::vector<CoreCoord> w_fabric_virtual_cores;
-    CoreRangeSet w_fabric_core_range;
     bool is_first_w_device = true;
     bool is_last_w_device = true;
     std::optional<MeshCoordinate> w_forward_coord;
@@ -436,14 +260,6 @@ ProgramDescriptor build_program_descriptor_at(
         is_first_w_device = !w_backward_coord.has_value();
         is_last_w_device = !w_forward_coord.has_value();
 
-        log_trace(
-            tt::LogOp,
-            "NeighborPad W-fabric: mesh_coord=({},{}), is_first_w={}, is_last_w={}",
-            mesh_coordinate[0],
-            mesh_coordinate[1],
-            is_first_w_device,
-            is_last_w_device);
-
         // W fabric core coordinates (placed after H fabric cores in first row)
         w_fabric_logical_cores.reserve(num_w_fabric_cores);
         w_fabric_virtual_cores.reserve(num_w_fabric_cores);
@@ -452,26 +268,17 @@ ProgramDescriptor build_program_descriptor_at(
             w_fabric_logical_cores.push_back(wc);
             w_fabric_virtual_cores.push_back(mesh_device->worker_core_from_logical_core(wc));
         }
-        w_fabric_core_range =
-            CoreRangeSet(CoreRange({num_h_fabric_cores, 0}, {num_h_fabric_cores + num_w_fabric_cores - 1, 0}));
 
         // W link distribution: T-batch-aligned (each link handles complete T batches).
         // This simplifies per-row type detection in kernels (no partial-T-batch edge cases).
-
-        // CB and recv buffer on W fabric cores
-        sender_cb.core_ranges = w_fabric_core_range;
-        desc.cbs.push_back(sender_cb);
-
-        // W recv: no L1 recv buffer needed. The W writer sends padding sticks directly to
-        // the neighbor's output DRAM (same pattern as 1D H). The W reader just waits for
-        // the completion semaphore. DRAM write ordering is guaranteed by synchronize_device()
-        // before the next op dispatch.
+        // W recv: the W writer sends padding sticks directly to the neighbor's output DRAM (same pattern as 1D H);
+        // the W reader just waits for the completion semaphore.
         w_t_total = outer_dim_size + t_front_pad;
         w_rows_per_link = w_t_total / pad2_num_links;  // reused as t_per_link
         w_extra_rows = w_t_total % pad2_num_links;     // reused as t_extra
     }
 
-    // Compute H fabric unicast route configuration (for compile-time args)
+    // Compute H fabric unicast route configuration
     auto [h_unicast_forward_args, h_unicast_backward_args] =
         ::ttnn::ccl::get_forward_backward_line_unicast_configuration(
             mesh_coordinate, forward_coord, backward_coord, mesh_device);
@@ -482,63 +289,213 @@ ProgramDescriptor build_program_descriptor_at(
     auto [h_mcast_forward_args, h_mcast_backward_args] = ::ttnn::ccl::get_forward_backward_line_mcast_configuration(
         mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
 
-    // KERNEL CREATION — Consolidated: 6 kernels per device
-    // Each logical role (H reader, H writer, local reader, local writer, W reader, W writer)
-    // uses a single kernel on a CoreRangeSet. Per-core variation (direction, routing) is
-    // handled via runtime args instead of separate compile-time-arg kernels.
-    uint32_t num_directions = 2;
-
-    // Create consolidated H fabric reader kernel (uniform compile args across all H cores)
-    std::vector<uint32_t> h_reader_compile_args = {
-        sender_cb_index,   // cb_output_id
-        is_padding_zeros,  // is_padding_zeros
-        page_size};        // stick_size
-    TensorAccessorArgs(input_tensor).append_to(h_reader_compile_args);
-    h_reader_compile_args.push_back(is_2d ? 1 : 0);              // use_l1_intermediate
-    h_reader_compile_args.push_back(is_2d ? recv_cb_index : 0);  // recv_cb_id
-    KernelDescriptor h_reader_kernel;
-    h_reader_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/"
-        "minimal_default_reader.cpp";
-    h_reader_kernel.core_ranges = worker_core_ranges;
-    h_reader_kernel.compile_time_args = std::move(h_reader_compile_args);
-    h_reader_kernel.config = ReaderConfigDescriptor{};
-    {
-        KernelDescriptor::RTArgList h_reader_crta;
-        h_reader_crta.push_back(input_tensor);
-        h_reader_crta.push_back(output_tensor);
-        h_reader_crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-            static_cast<uint32_t>(operation_attributes.h_neighbor_semaphore.address()));
-        h_reader_kernel.emplace_common_runtime_args(h_reader_crta);
+    // Phase 2 signal targets of the H writers: the W fabric reader cores (2D only)
+    constexpr uint32_t MAX_PHASE2_SIGNAL_TARGETS = 8;
+    std::vector<uint32_t> phase2_signal_noc_x(MAX_PHASE2_SIGNAL_TARGETS, 0);
+    std::vector<uint32_t> phase2_signal_noc_y(MAX_PHASE2_SIGNAL_TARGETS, 0);
+    for (uint32_t s = 0; s < num_w_fabric_cores; s++) {
+        phase2_signal_noc_x[s] = w_fabric_virtual_cores[s].x;
+        phase2_signal_noc_y[s] = w_fabric_virtual_cores[s].y;
     }
 
-    // Create consolidated H fabric writer kernel (uniform compile args across all H cores)
-    std::vector<uint32_t> h_writer_compile_args = {
-        sender_cb_index,   // cb_output_id
-        is_padding_zeros,  // is_padding_zeros
-        page_size};        // stick_size
-    TensorAccessorArgs(output_tensor).append_to(h_writer_compile_args);
-    h_writer_compile_args.push_back(is_2d ? 1 : 0);                   // use_l1_intermediate
-    h_writer_compile_args.push_back(is_2d ? recv_cb_index : 0);       // recv_cb_id
-    h_writer_compile_args.push_back(is_2d ? 1 : 0);                   // handle_incoming_writes
-    h_writer_compile_args.push_back(0);                               // is_w_fabric_writer (false for H)
-    h_writer_compile_args.push_back(operation_attributes.ring_size);  // ring_size
-    KernelDescriptor h_writer_kernel;
-    h_writer_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/"
-        "minimal_default_writer.cpp";
-    h_writer_kernel.core_ranges = worker_core_ranges;
-    h_writer_kernel.compile_time_args = std::move(h_writer_compile_args);
-    h_writer_kernel.config = WriterConfigDescriptor{};
-    {
-        KernelDescriptor::RTArgList h_writer_crta;
-        h_writer_crta.push_back(input_tensor);
-        h_writer_crta.push_back(output_tensor);
-        h_writer_crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-            static_cast<uint32_t>(operation_attributes.h_neighbor_semaphore.address()));
-        h_writer_crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-            static_cast<uint32_t>(operation_attributes.barrier_semaphore.address()));
-        h_writer_kernel.emplace_common_runtime_args(h_writer_crta);
+    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
+    ProgramSpec spec{.name = "neighbor_pad_async"};
+    ProgramRunArgs run_args;
+
+    // A writer sends toward one neighbour: direction 0 forward, direction 1 backward. It binds the fabric connection
+    // to that neighbour when the neighbour exists; the source is shared by the H and W writers.
+    auto add_writer = [&](const KernelSpecName& name,
+                          bool is_w_fabric_writer,
+                          uint32_t ring_size,
+                          const GlobalSemaphoreParamName& neighbor_sem,
+                          const GlobalSemaphoreParamName& barrier_sem,
+                          const char* side,
+                          Table<NodeCoord, uint32_t> fabric_links,
+                          const std::optional<MeshCoordinate>& peer,
+                          KernelSpec::RuntimeArgSchema runtime_arg_schema) {
+        KernelSpec writer{
+            .unique_id = name,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/"
+                "minimal_default_writer.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}},
+            .global_semaphore_bindings =
+                {
+                    GlobalSemaphoreBinding{
+                        .global_semaphore_parameter_name = neighbor_sem, .accessor_name = "neighbor_sem"},
+                    GlobalSemaphoreBinding{
+                        .global_semaphore_parameter_name = barrier_sem, .accessor_name = "barrier_sem"},
+                },
+            .compile_time_args =
+                {
+                    {"is_padding_zeros", static_cast<uint32_t>(is_padding_zeros)},
+                    {"stick_size", page_size},
+                    {"use_l1_intermediate", static_cast<uint32_t>(is_2d && !is_w_fabric_writer)},
+                    {"handle_incoming_writes", static_cast<uint32_t>(is_2d && !is_w_fabric_writer)},
+                    {"is_w_fabric_writer", static_cast<uint32_t>(is_w_fabric_writer)},
+                    {"ring_size", ring_size},
+                },
+            .runtime_arg_schema = std::move(runtime_arg_schema),
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        };
+        if (is_2d && !is_w_fabric_writer) {
+            writer.scratchpad_bindings.push_back(
+                ScratchpadBinding{.scratchpad_spec_name = RECV, .accessor_name = "recv"});
+        }
+        if (peer.has_value()) {
+            const tt::tt_metal::experimental::FabricConnectionsSpecName routes{std::string(name.get()) + "_routes"};
+            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                .unique_id = routes,
+                .targets = fabric_target(*mesh_device, src_fabric_node_id, mesh_device->get_fabric_node_id(*peer)),
+                .links = std::move(fabric_links),
+            });
+            writer.advanced_options.fabric_connection_bindings.push_back(
+                tt::tt_metal::experimental::FabricConnectionBinding{
+                    .fabric_connections_spec_name = routes, .accessor_name = side});
+        }
+        spec.kernels.push_back(std::move(writer));
+    };
+
+    // The writer's args. Values the same on every core of a kernel are common args; per core only the core's share
+    // of the work, its direction and its routes.
+    const KernelSpec::RuntimeArgSchema writer_args{
+        .runtime_arg_names =
+            {"outer_dim_offset_start_id",
+             "stick_start_id",
+             "outer_dim_size",
+             "padding",
+             "num_sticks_to_read",
+             "neighbor_sem_noc0_x",
+             "neighbor_sem_noc0_y",
+             "barrier_sem_noc0_x",
+             "barrier_sem_noc0_y",
+             "is_first_chip",
+             "is_last_chip",
+             "direction"},
+        .common_runtime_arg_names =
+            {"input_halo_dim_size",
+             "output_halo_dim_size",
+             "padding_left",
+             "num_sticks_per_halo_dim",
+             "use_barrier_sem",
+             "num_phase2_signal_targets",
+             "w2_h_pad_top",
+             "w2_h_in",
+             "w2_h_pad_bot",
+             "w2_h_out"},
+        .runtime_array_args = {{.name = "unicast_route", .size = 2}, {.name = "barrier_mcast_route", .size = 6}},
+        .common_runtime_array_args =
+            {{.name = "phase2_signal_noc_x", .size = MAX_PHASE2_SIGNAL_TARGETS},
+             {.name = "phase2_signal_noc_y", .size = MAX_PHASE2_SIGNAL_TARGETS}},
+    };
+    // H writers: w2_t_start and w2_t_count are the W writers' per-core work split, unused here.
+    KernelSpec::RuntimeArgSchema h_writer_args = writer_args;
+    h_writer_args.common_runtime_arg_names.push_back("w2_t_start");
+    h_writer_args.common_runtime_arg_names.push_back("w2_t_count");
+    KernelSpec::RuntimeArgSchema w_writer_args = writer_args;
+    w_writer_args.runtime_arg_names.push_back("w2_t_start");
+    w_writer_args.runtime_arg_names.push_back("w2_t_count");
+
+    // H fabric cores: core {link * 2 + direction, 0}; direction 0 pads left (top) and sends forward, direction 1
+    // pads right (bottom) and sends backward.
+    const KernelSpecName H_READER{"h_reader"};
+    const KernelSpecName H_WRITER_FWD{"h_writer_fwd"};
+    const KernelSpecName H_WRITER_BWD{"h_writer_bwd"};
+    std::set<CoreRange> h_fwd_cores;
+    std::set<CoreRange> h_bwd_cores;
+    Table<NodeCoord, uint32_t> h_fwd_links;
+    Table<NodeCoord, uint32_t> h_bwd_links;
+    for (uint32_t link = 0; link < num_links; link++) {
+        h_fwd_cores.insert(CoreRange(CoreCoord{link * 2, 0}));
+        h_bwd_cores.insert(CoreRange(CoreCoord{(link * 2) + 1, 0}));
+        h_fwd_links.emplace(CoreCoord{link * 2, 0}, link);
+        h_bwd_links.emplace(CoreCoord{(link * 2) + 1, 0}, link);
+    }
+
+    KernelSpec h_reader{
+        .unique_id = H_READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/minimal_default_reader.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"}},
+        .global_semaphore_bindings = {GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = H_NEIGHBOR, .accessor_name = "neighbor_sem"}},
+        .compile_time_args =
+            {
+                {"is_padding_zeros", static_cast<uint32_t>(is_padding_zeros)},
+                {"stick_size", page_size},
+                {"use_l1_intermediate", static_cast<uint32_t>(is_2d)},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"outer_dim_offset_start_id",
+                  "stick_start_id",
+                  "outer_dim_size",
+                  "padding",
+                  "num_sticks_to_read",
+                  "is_first_chip",
+                  "is_last_chip",
+                  "direction"},
+             .common_runtime_arg_names =
+                 {"input_halo_dim_size", "num_sticks_per_halo_dim", "num_l1_recv_sticks_per_row"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    if (is_2d) {
+        h_reader.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = RECV, .accessor_name = "recv"});
+    }
+    spec.kernels.push_back(std::move(h_reader));
+    add_writer(
+        H_WRITER_FWD,
+        false,
+        operation_attributes.ring_size,
+        H_NEIGHBOR,
+        BARRIER,
+        "fwd",
+        std::move(h_fwd_links),
+        forward_coord,
+        h_writer_args);
+    add_writer(
+        H_WRITER_BWD,
+        false,
+        operation_attributes.ring_size,
+        H_NEIGHBOR,
+        BARRIER,
+        "bwd",
+        std::move(h_bwd_links),
+        backward_coord,
+        h_writer_args);
+
+    KernelRunArgs h_reader_run_args{.kernel = H_READER};
+    h_reader_run_args.common_runtime_arg_values = {
+        {"input_halo_dim_size", input_halo_dim_size},
+        {"num_sticks_per_halo_dim", num_sticks_per_halo_dim},
+        {"num_l1_recv_sticks_per_row", corner_sticks_per_row},
+    };
+    // For 2D case, H fabric writer uses output row width and W offset
+    const uint32_t h_writer_num_sticks_per_halo_dim = is_2d ? output_num_sticks_per_halo_dim : num_sticks_per_halo_dim;
+    KernelRunArgs::CommonRuntimeArgValues h_writer_common_args = {
+        {"input_halo_dim_size", input_halo_dim_size},
+        {"output_halo_dim_size", output_halo_dim_size},
+        {"padding_left", operation_attributes.padding_left},
+        {"num_sticks_per_halo_dim", h_writer_num_sticks_per_halo_dim},
+        {"use_barrier_sem", 1u},
+        {"num_phase2_signal_targets", num_w_fabric_cores},
+        {"w2_t_start", 0u},
+        {"w2_t_count", 0u},
+        {"w2_h_pad_top", 0u},
+        {"w2_h_in", 0u},
+        {"w2_h_pad_bot", 0u},
+        {"w2_h_out", 0u},
+    };
+    KernelRunArgs h_writer_run_args[2] = {{.kernel = H_WRITER_FWD}, {.kernel = H_WRITER_BWD}};
+    for (auto& args : h_writer_run_args) {
+        args.common_runtime_arg_values = h_writer_common_args;
+        args.common_runtime_array_arg_values = {
+            {"phase2_signal_noc_x", phase2_signal_noc_x}, {"phase2_signal_noc_y", phase2_signal_noc_y}};
     }
 
     // Set per-core runtime args for H fabric cores
@@ -548,9 +505,9 @@ ProgramDescriptor build_program_descriptor_at(
         uint32_t link_dims_to_read = 0;
 
         // direction 0 means pad left (top), 1 means pad right (bottom)
-        for (uint32_t direction = 0; direction < num_directions; direction++) {
-            CoreCoord core = {link * num_directions + direction, 0};
-            CoreCoord opposite_core = {(link * num_directions) + (1 - direction), 0};
+        for (uint32_t direction = 0; direction < 2; direction++) {
+            CoreCoord core = {(link * 2) + direction, 0};
+            CoreCoord opposite_core = {(link * 2) + (1 - direction), 0};
             CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
             CoreCoord virtual_opposite_core = mesh_device->worker_core_from_logical_core(opposite_core);
             if (core_group_1.contains(core)) {
@@ -558,96 +515,54 @@ ProgramDescriptor build_program_descriptor_at(
             } else {
                 link_dims_to_read = dims_per_core_group_2;
             }
+            const uint32_t padding = direction ? operation_attributes.padding_right : operation_attributes.padding_left;
+            const uint32_t is_first_chip = direction ? is_last_device : is_first_device;
+            const uint32_t is_last_chip = direction ? is_first_device : is_last_device;
 
-            // Reader runtime args (addresses in CRTAs, not here)
-            std::vector<uint32_t> reader_rt_args = {
-                (operation_attributes.dim > 0) ? link_offset_start_id * input_halo_dim_size
-                                               : outer_dim_size - 1,                  // outer_dim_offset_start_id
-                (operation_attributes.dim == 0) ? link_offset_start_id : 0,           // stick_start_id
-                input_halo_dim_size,                                                  // input_halo_dim_size
-                (operation_attributes.dim > 0) ? link_dims_to_read : outer_dim_size,  // outer_dim_size
-                direction ? operation_attributes.padding_right : operation_attributes.padding_left,  // padding
-                (operation_attributes.dim == 0) ? link_dims_to_read : num_sticks_per_halo_dim,  // num_sticks_to_read
-                num_sticks_per_halo_dim,  // num_sticks_per_halo_dim
-                corner_sticks_per_row};   // num_l1_recv_sticks_per_row (corners-only for 2D)
-            // Per-core direction args (moved from compile-time for kernel consolidation)
-            reader_rt_args.push_back(direction ? is_last_device : is_first_device);  // is_first_chip
-            reader_rt_args.push_back(direction ? is_first_device : is_last_device);  // is_last_chip
-            reader_rt_args.push_back(direction);                                     // direction
-            emplace_u32_runtime_args(h_reader_kernel, core, reader_rt_args);
+            AddRuntimeArgsForNode(
+                h_reader_run_args.runtime_arg_values,
+                core,
+                {
+                    {"outer_dim_offset_start_id",
+                     (operation_attributes.dim > 0) ? link_offset_start_id * input_halo_dim_size : outer_dim_size - 1},
+                    {"stick_start_id", (operation_attributes.dim == 0) ? link_offset_start_id : 0},
+                    {"outer_dim_size", (operation_attributes.dim > 0) ? link_dims_to_read : outer_dim_size},
+                    {"padding", padding},
+                    {"num_sticks_to_read",
+                     (operation_attributes.dim == 0) ? link_dims_to_read : num_sticks_per_halo_dim},
+                    {"is_first_chip", is_first_chip},
+                    {"is_last_chip", is_last_chip},
+                    {"direction", direction},
+                });
 
-            // For 2D case, H fabric writer uses output row width and W offset
-            uint32_t h_writer_num_sticks_per_halo_dim =
-                is_2d ? output_num_sticks_per_halo_dim : num_sticks_per_halo_dim;
-            uint32_t h_writer_stick_start =
-                (operation_attributes.dim == 0) ? link_offset_start_id : writer_stick_start_id;
-            uint32_t h_writer_num_sticks_to_read =
-                (operation_attributes.dim == 0) ? link_dims_to_read : writer_num_sticks_to_read;
-
-            // Writer runtime args (addresses in CRTAs, not here)
-            std::vector<uint32_t> writer_rt_args = {
-                (operation_attributes.dim > 0)
-                    ? writer_link_offset_start_id * output_halo_dim_size + t_front_pad_stick_offset
-                    : outer_dim_size - 1,                                             // outer_dim_offset_start_id
-                h_writer_stick_start,                                                 // stick_start_id
-                input_halo_dim_size,                                                  // input_halo_dim_size
-                output_halo_dim_size,                                                 // output_halo_dim_size
-                (operation_attributes.dim > 0) ? link_dims_to_read : outer_dim_size,  // outer_dim_size
-                direction ? operation_attributes.padding_right : operation_attributes.padding_left,  // padding
-                operation_attributes.padding_left,                                                   // padding left
-                h_writer_num_sticks_to_read,       // num_sticks_to_read
-                h_writer_num_sticks_per_halo_dim,  // num_sticks_per_halo_dim
-                virtual_core.x,                    // neighbor_sem_noc0_x
-                virtual_core.y,                    // neighbor_sem_noc0_y
-                true,                              // use_barrier_semaphore
-                virtual_opposite_core.x,           // barrier_sem_noc0_x
-                virtual_opposite_core.y};          // barrier_sem_noc0_y
-            // Phase 2 signal targets (W fabric reader cores for 2D padding)
-            // Max targets = pad2_num_links * 2 directions (up to 8 W fabric cores)
-            // sem_addr omitted — kernel reads barrier_sem from CRTA[3]
-            constexpr uint32_t MAX_PHASE2_SIGNAL_TARGETS = 8;
-            writer_rt_args.push_back(is_2d ? num_w_fabric_cores : 0);
-            for (uint32_t s = 0; s < MAX_PHASE2_SIGNAL_TARGETS; s++) {
-                if (is_2d && s < num_w_fabric_cores) {
-                    writer_rt_args.push_back(w_fabric_virtual_cores[s].x);
-                    writer_rt_args.push_back(w_fabric_virtual_cores[s].y);
-                } else {
-                    writer_rt_args.push_back(0);
-                    writer_rt_args.push_back(0);
-                }
-            }
-            // Per-core direction and routing args (moved from compile-time for kernel consolidation)
-            writer_rt_args.push_back(direction ? is_last_device : is_first_device);  // is_first_chip
-            writer_rt_args.push_back(direction ? is_first_device : is_last_device);  // is_last_chip
-            writer_rt_args.push_back(direction);                                     // direction
-            // Unicast route args: select forward or backward based on direction
+            auto& writer_run_args = h_writer_run_args[direction];
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {
+                    {"outer_dim_offset_start_id",
+                     (operation_attributes.dim > 0)
+                         ? writer_link_offset_start_id * output_halo_dim_size + t_front_pad_stick_offset
+                         : outer_dim_size - 1},
+                    {"stick_start_id", (operation_attributes.dim == 0) ? link_offset_start_id : writer_stick_start_id},
+                    {"outer_dim_size", (operation_attributes.dim > 0) ? link_dims_to_read : outer_dim_size},
+                    {"padding", padding},
+                    {"num_sticks_to_read",
+                     (operation_attributes.dim == 0) ? link_dims_to_read : writer_num_sticks_to_read},
+                    {"neighbor_sem_noc0_x", virtual_core.x},
+                    {"neighbor_sem_noc0_y", virtual_core.y},
+                    {"barrier_sem_noc0_x", virtual_opposite_core.x},
+                    {"barrier_sem_noc0_y", virtual_opposite_core.y},
+                    {"is_first_chip", is_first_chip},
+                    {"is_last_chip", is_last_chip},
+                    {"direction", direction},
+                });
             const auto& h_unicast_args = direction ? h_unicast_backward_args : h_unicast_forward_args;
-            writer_rt_args.insert(writer_rt_args.end(), h_unicast_args.begin(), h_unicast_args.end());
-            // Barrier multicast route info (6 args) for full-mesh startup barrier
             const auto& h_mcast_args = direction ? h_mcast_backward_args : h_mcast_forward_args;
-            writer_rt_args.insert(writer_rt_args.end(), h_mcast_args.begin(), h_mcast_args.end());
-            // Fabric connection args
-            if (direction) {
-                writer_rt_args.push_back(false);
-                writer_rt_args.push_back(backward_coord.has_value());
-                if (backward_coord.has_value()) {
-                    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-                    const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
-                    tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                        *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
-                }
-            } else {
-                writer_rt_args.push_back(forward_coord.has_value());
-
-                if (forward_coord.has_value()) {
-                    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-                    const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
-                    tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                        *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
-                }
-                writer_rt_args.push_back(false);
-            }
-            emplace_u32_runtime_args(h_writer_kernel, core, writer_rt_args);
+            writer_run_args.runtime_array_arg_values["unicast_route"][core] =
+                std::vector<uint32_t>(h_unicast_args.begin(), h_unicast_args.end());
+            writer_run_args.runtime_array_arg_values["barrier_mcast_route"][core] =
+                std::vector<uint32_t>(h_mcast_args.begin(), h_mcast_args.end());
         }
         if (operation_attributes.dim > 0) {
             link_offset_start_id += (link_dims_to_read * num_sticks_per_halo_dim);
@@ -658,148 +573,135 @@ ProgramDescriptor build_program_descriptor_at(
             writer_link_offset_start_id += link_dims_to_read;
         }
     }
-
-    // Push order: H reader (0), H writer (1), then optional local pair, then optional W pair.
-    desc.kernels.push_back(std::move(h_reader_kernel));
-    desc.kernels.push_back(std::move(h_writer_kernel));
-    uint32_t kernel_index = k_h_writer_kernel_id + 1;
+    run_args.kernel_run_args.push_back(std::move(h_reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(h_writer_run_args[0]));
+    run_args.kernel_run_args.push_back(std::move(h_writer_run_args[1]));
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "h_fwd", .kernels = {H_READER, H_WRITER_FWD}, .target_nodes = CoreRangeSet(h_fwd_cores)});
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "h_bwd", .kernels = {H_READER, H_WRITER_BWD}, .target_nodes = CoreRangeSet(h_bwd_cores)});
 
     // Local copy workers on cores not used by fabric: AllCores - FabricCores
-    std::vector<CoreCoord> local_copy_core_coords;
-    bool has_local_copy = false;
-    {
-        CoreRangeSet all_cores(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}));
-        CoreRangeSet fabric_cores = worker_core_ranges;
-        if (is_2d) {
-            fabric_cores = fabric_cores.merge(w_fabric_core_range);
+    CoreRangeSet all_cores(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}));
+    CoreRangeSet fabric_cores = worker_core_ranges;
+    CoreRangeSet w_fabric_core_range;
+    if (is_2d) {
+        w_fabric_core_range =
+            CoreRangeSet(CoreRange({num_h_fabric_cores, 0}, {num_h_fabric_cores + num_w_fabric_cores - 1, 0}));
+        fabric_cores = fabric_cores.merge(w_fabric_core_range);
+    }
+    CoreRangeSet local_copy_cores = all_cores.subtract(fabric_cores);
+    if (!local_copy_cores.empty()) {
+        const KernelSpecName LOCAL_READER{"local_reader"};
+        const KernelSpecName LOCAL_WRITER{"local_writer"};
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = LOCAL_READER,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/local_copy_reader.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"}},
+            .compile_time_args = {{"stick_size", page_size}},
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"total_rows_start", "rows_count"},
+                 .common_runtime_arg_names =
+                     {"stick_start_id", "input_halo_dim_size", "num_sticks_to_read", "num_sticks_per_halo_dim"}},
+            .hw_config = ttnn::create_reader_datamovement_config(),
+        });
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = LOCAL_WRITER,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/local_copy_writer.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+            .scratchpad_bindings = {ScratchpadBinding{
+                .scratchpad_spec_name = ZERO_STICK, .accessor_name = "zero_stick"}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}},
+            .compile_time_args = {{"stick_size", page_size}},
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"total_rows_start", "rows_count", "zero_fill_start", "zero_fill_count"},
+                 .common_runtime_arg_names =
+                     {"stick_start_id",
+                      "input_halo_dim_size",
+                      "output_halo_dim_size",
+                      "padding_left",
+                      "num_sticks_to_read",
+                      "num_sticks_per_halo_dim",
+                      "logical_h",
+                      "device_h_offset",
+                      "t_front_pad_stick_offset"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        });
+        spec.scratchpads.push_back(ScratchpadSpec{.unique_id = ZERO_STICK, .size_per_node = page_size});
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "local", .kernels = {LOCAL_READER, LOCAL_WRITER}, .target_nodes = local_copy_cores});
+
+        KernelRunArgs local_reader_run_args{.kernel = LOCAL_READER};
+        local_reader_run_args.common_runtime_arg_values = {
+            {"stick_start_id", 0u},
+            {"input_halo_dim_size", input_halo_dim_size},
+            {"num_sticks_to_read", num_sticks_per_halo_dim},
+            {"num_sticks_per_halo_dim", num_sticks_per_halo_dim},
+        };
+        // device_h_offset = device_index * input_halo_dim_size (starting global index for this device's shard)
+        uint32_t mask_device_h_offset =
+            (operation_attributes.logical_h > 0) ? (device_index * input_halo_dim_size) : 0u;
+        KernelRunArgs local_writer_run_args{.kernel = LOCAL_WRITER};
+        local_writer_run_args.common_runtime_arg_values = {
+            {"stick_start_id", writer_stick_start_id},
+            {"input_halo_dim_size", input_halo_dim_size},
+            {"output_halo_dim_size", output_halo_dim_size},
+            {"padding_left", operation_attributes.padding_left},
+            {"num_sticks_to_read", writer_num_sticks_to_read},
+            {"num_sticks_per_halo_dim", output_num_sticks_per_halo_dim},
+            {"logical_h", operation_attributes.logical_h},
+            {"device_h_offset", mask_device_h_offset},
+            {"t_front_pad_stick_offset", t_front_pad_stick_offset},
+        };
+
+        // Distribute work evenly across local-copy cores and set per-core runtime args
+        std::vector<CoreCoord> local_cores = corerange_to_cores(local_copy_cores, std::nullopt, /*row_wise=*/true);
+        const uint32_t num_local_cores = local_cores.size();
+        const uint32_t total_units =
+            (operation_attributes.dim > 0) ? (outer_dim_size * input_halo_dim_size) : input_halo_dim_size;
+        const uint32_t base = total_units / num_local_cores;
+        const uint32_t rem = total_units % num_local_cores;
+
+        // Phase A: distribute T-front zero-fill sticks across local cores
+        const uint32_t a_base = t_front_pad_stick_offset / num_local_cores;
+        const uint32_t a_rem = t_front_pad_stick_offset % num_local_cores;
+        uint32_t a_offset = 0;
+
+        uint32_t unit_offset = 0;
+        for (uint32_t i = 0; i < num_local_cores; ++i) {
+            const uint32_t units_for_core = base + (i < rem ? 1u : 0u);
+            const uint32_t a_count = a_base + (i < a_rem ? 1u : 0u);
+
+            // Every core the kernels run on gets its work split, including cores with no work.
+            AddRuntimeArgsForNode(
+                local_reader_run_args.runtime_arg_values,
+                local_cores[i],
+                {{"total_rows_start", unit_offset}, {"rows_count", units_for_core}});
+            AddRuntimeArgsForNode(
+                local_writer_run_args.runtime_arg_values,
+                local_cores[i],
+                {{"total_rows_start", unit_offset},
+                 {"rows_count", units_for_core},
+                 {"zero_fill_start", a_offset},
+                 {"zero_fill_count", a_count}});
+
+            unit_offset += units_for_core;
+            a_offset += a_count;
         }
-        CoreRangeSet local_copy_cores = all_cores.subtract(fabric_cores);
-
-        if (!local_copy_cores.empty()) {
-            has_local_copy = true;
-            // CB on all local-copy cores
-            sender_cb.core_ranges = local_copy_cores;
-            desc.cbs.push_back(sender_cb);
-            // One zeroed stick: the source of the zero sticks the local writer writes (T-front fill, masked rows).
-            constexpr uint32_t zero_cb_index = tt::CB::c_in2;
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = page_size,
-                .core_ranges = local_copy_cores,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(zero_cb_index), .data_format = df, .page_size = page_size}}},
-            });
-
-            // Create consolidated local copy reader kernel (uniform compile args)
-            std::vector<uint32_t> local_reader_compile_args = {sender_cb_index, page_size};
-            TensorAccessorArgs(input_tensor).append_to(local_reader_compile_args);
-            KernelDescriptor local_reader_kernel;
-            local_reader_kernel.kernel_source =
-                "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/local_copy_reader.cpp";
-            local_reader_kernel.core_ranges = local_copy_cores;
-            local_reader_kernel.compile_time_args = std::move(local_reader_compile_args);
-            local_reader_kernel.config = ReaderConfigDescriptor{};
-            {
-                KernelDescriptor::RTArgList local_reader_crta;
-                local_reader_crta.push_back(input_tensor);   // CRTA[0]
-                local_reader_crta.push_back(output_tensor);  // CRTA[1] (unused by reader, reserved for consistency)
-                local_reader_crta.push_back(0u);             // CRTA[2]: stick_start_id (always 0)
-                local_reader_crta.push_back(input_halo_dim_size);      // CRTA[3]
-                local_reader_crta.push_back(num_sticks_per_halo_dim);  // CRTA[4]: num_sticks_to_read
-                local_reader_crta.push_back(num_sticks_per_halo_dim);  // CRTA[5]: num_sticks_per_halo_dim
-                local_reader_kernel.emplace_common_runtime_args(local_reader_crta);
-            }
-
-            // Create consolidated local copy writer kernel (uniform compile args)
-            std::vector<uint32_t> local_writer_compile_args = {sender_cb_index, page_size};
-            TensorAccessorArgs(output_tensor).append_to(local_writer_compile_args);
-            local_writer_compile_args.push_back(zero_cb_index);
-            KernelDescriptor local_writer_kernel;
-            local_writer_kernel.kernel_source =
-                "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/local_copy_writer.cpp";
-            local_writer_kernel.core_ranges = local_copy_cores;
-            local_writer_kernel.compile_time_args = std::move(local_writer_compile_args);
-            local_writer_kernel.config = WriterConfigDescriptor{};
-            // Local writer CRTAs: addresses + shape/config params (no Phase 2 signal targets).
-            // device_h_offset = device_index * input_halo_dim_size (starting global index for this device's shard)
-            uint32_t mask_device_h_offset =
-                (operation_attributes.logical_h > 0) ? (device_index * input_halo_dim_size) : 0u;
-            {
-                KernelDescriptor::RTArgList local_writer_crta;
-                local_writer_crta.push_back(input_tensor);                       // CRTA[0] (unused by writer, reserved)
-                local_writer_crta.push_back(output_tensor);                      // CRTA[1]
-                local_writer_crta.push_back(writer_stick_start_id);              // CRTA[2]
-                local_writer_crta.push_back(input_halo_dim_size);                // CRTA[3]
-                local_writer_crta.push_back(output_halo_dim_size);               // CRTA[4]
-                local_writer_crta.push_back(operation_attributes.padding_left);  // CRTA[5]
-                local_writer_crta.push_back(writer_num_sticks_to_read);          // CRTA[6]
-                local_writer_crta.push_back(output_num_sticks_per_halo_dim);     // CRTA[7]
-                local_writer_crta.push_back(operation_attributes.logical_h);     // CRTA[8]
-                local_writer_crta.push_back(mask_device_h_offset);               // CRTA[9]
-                local_writer_crta.push_back(t_front_pad_stick_offset);           // CRTA[10]
-                local_writer_kernel.emplace_common_runtime_args(local_writer_crta);
-            }
-
-            // Distribute work evenly across local-copy cores and set per-core runtime args
-            std::vector<CoreCoord> local_cores = corerange_to_cores(local_copy_cores, std::nullopt, /*row_wise=*/true);
-            const uint32_t num_local_cores = local_cores.size();
-            const uint32_t total_units =
-                (operation_attributes.dim > 0) ? (outer_dim_size * input_halo_dim_size) : input_halo_dim_size;
-            const uint32_t base = (num_local_cores == 0) ? 0 : (total_units / num_local_cores);
-            const uint32_t rem = (num_local_cores == 0) ? 0 : (total_units % num_local_cores);
-
-            // Phase A: distribute T-front zero-fill sticks across local cores
-            const uint32_t a_base = (num_local_cores > 0) ? (t_front_pad_stick_offset / num_local_cores) : 0;
-            const uint32_t a_rem = (num_local_cores > 0) ? (t_front_pad_stick_offset % num_local_cores) : 0;
-            uint32_t a_offset = 0;
-
-            uint32_t unit_offset = 0;
-            local_copy_core_coords.reserve(num_local_cores);
-            for (uint32_t i = 0; i < num_local_cores; ++i) {
-                const uint32_t units_for_core = base + (i < rem ? 1u : 0u);
-                const uint32_t a_count = a_base + (i < a_rem ? 1u : 0u);
-
-                const CoreCoord& logical_core = local_cores[i];
-
-                // Per-core unique args: work distribution for Phase B (copy) and Phase A (zero-fill).
-                // These MUST be set for every core the kernels are placed on -- including cores with no
-                // work -- otherwise a no-work core reuses stale runtime args from a prior program and
-                // reads/writes garbage. Set args first, then skip bookkeeping for no-work cores.
-                local_reader_kernel.emplace_runtime_args(logical_core, {unit_offset, units_for_core});
-                local_writer_kernel.emplace_runtime_args(
-                    logical_core, {unit_offset, units_for_core, a_offset, a_count});
-
-                if (units_for_core == 0 && a_count == 0) {
-                    continue;
-                }
-                local_copy_core_coords.push_back(logical_core);
-
-                unit_offset += units_for_core;
-                a_offset += a_count;
-            }
-            desc.kernels.push_back(std::move(local_reader_kernel));
-            desc.kernels.push_back(std::move(local_writer_kernel));
-            kernel_index += 2;
-        }
+        run_args.kernel_run_args.push_back(std::move(local_reader_run_args));
+        run_args.kernel_run_args.push_back(std::move(local_writer_run_args));
     }
 
-    // Phase 2: W fabric kernel creation (for 2D padding)
+    // Phase 2: W fabric kernels (for 2D padding)
     if (is_2d) {
         // H fabric writers signal the barrier after writing H halo to output DRAM.
         // Local copy writers no longer signal (W reader reads interior rows from INPUT, not OUTPUT).
         uint32_t barrier_count = num_h_fabric_cores;
-        log_trace(
-            tt::LogOp,
-            "NeighborPad3Phase: barrier_count={} (h_writers only), "
-            "is_first_h={}, is_last_h={}, is_first_w={}, is_last_w={}, "
-            "output_row_width={}, num_interior_sticks={}, pad2_left={}",
-            barrier_count,
-            is_first_device,
-            is_last_device,
-            is_first_w_device,
-            is_last_w_device,
-            output_num_sticks_per_halo_dim,
-            num_sticks_per_halo_dim,
-            operation_attributes.pad2_left);
 
         // W-axis startup barrier: compute ring size, device index, and multicast routes.
         // W writers use this barrier to synchronize with all W-axis devices (same row),
@@ -822,195 +724,257 @@ ProgramDescriptor build_program_descriptor_at(
             ::ttnn::ccl::get_forward_backward_line_unicast_configuration(
                 mesh_coordinate, w_forward_coord, w_backward_coord, mesh_device);
 
-        // Create consolidated W fabric reader kernel (uniform compile args across all W cores)
-        std::vector<uint32_t> w_reader_compile_args = {
-            sender_cb_index,   // cb_output_id
-            is_padding_zeros,  // is_padding_zeros
-            page_size};        // stick_size
-        TensorAccessorArgs(output_tensor).append_to(w_reader_compile_args);
-        TensorAccessorArgs(input_tensor).append_to(w_reader_compile_args);
-        KernelDescriptor w_reader_kernel;
-        w_reader_kernel.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/"
-            "phase2_w_reader.cpp";
-        w_reader_kernel.core_ranges = w_fabric_core_range;
-        w_reader_kernel.compile_time_args = std::move(w_reader_compile_args);
-        w_reader_kernel.config = ReaderConfigDescriptor{};
-        {
-            KernelDescriptor::RTArgList crta;
-            crta.push_back(output_tensor);
-            crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-                static_cast<uint32_t>(operation_attributes.barrier_semaphore.address()));
-            crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-                static_cast<uint32_t>(operation_attributes.w_neighbor_semaphore.address()));
-            crta.push_back(input_tensor);
-            w_reader_kernel.emplace_common_runtime_args(crta);
+        const KernelSpecName W_READER{"w_reader"};
+        const KernelSpecName W_WRITER_FWD{"w_writer_fwd"};
+        const KernelSpecName W_WRITER_BWD{"w_writer_bwd"};
+        std::set<CoreRange> w_fwd_cores;
+        std::set<CoreRange> w_bwd_cores;
+        Table<NodeCoord, uint32_t> w_fwd_links;
+        Table<NodeCoord, uint32_t> w_bwd_links;
+        for (uint32_t w_link = 0; w_link < pad2_num_links; w_link++) {
+            w_fwd_cores.insert(CoreRange(w_fabric_logical_cores[w_link * 2]));
+            w_bwd_cores.insert(CoreRange(w_fabric_logical_cores[(w_link * 2) + 1]));
+            w_fwd_links.emplace(w_fabric_logical_cores[w_link * 2], w_link);
+            w_bwd_links.emplace(w_fabric_logical_cores[(w_link * 2) + 1], w_link);
         }
 
-        // Create consolidated W fabric writer kernel (uniform compile args across all W cores)
-        std::vector<uint32_t> w_writer_compile_args = {
-            sender_cb_index,   // cb_output_id
-            is_padding_zeros,  // is_padding_zeros
-            page_size};        // stick_size
-        TensorAccessorArgs(output_tensor).append_to(w_writer_compile_args);
-        w_writer_compile_args.push_back(0);            // use_l1_intermediate (direct-to-DRAM for W)
-        w_writer_compile_args.push_back(0);            // recv_cb_id (unused)
-        w_writer_compile_args.push_back(0);            // handle_incoming_writes (data goes direct to DRAM)
-        w_writer_compile_args.push_back(1);            // is_w_fabric_writer (W writer: true)
-        w_writer_compile_args.push_back(w_ring_size);  // ring_size
-        KernelDescriptor w_writer_kernel;
-        w_writer_kernel.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/"
-            "minimal_default_writer.cpp";
-        w_writer_kernel.core_ranges = w_fabric_core_range;
-        w_writer_kernel.compile_time_args = std::move(w_writer_compile_args);
-        w_writer_kernel.config = WriterConfigDescriptor{};
-        {
-            KernelDescriptor::RTArgList crta;
-            crta.push_back(output_tensor);
-            crta.push_back(output_tensor);
-            crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-                static_cast<uint32_t>(operation_attributes.w_neighbor_semaphore.address()));
-            // Use h_neighbor_semaphore (not barrier_semaphore) for W startup barrier:
-            // W reader (NCRISC) on the same core uses barrier_semaphore for Phase 2 barrier.
-            crta.push_back(  // smuggled-rta-ok: caller GlobalSemaphore, re-applied in override_runtime_arguments
-                static_cast<uint32_t>(operation_attributes.h_neighbor_semaphore.address()));
-            w_writer_kernel.emplace_common_runtime_args(crta);
+        // Phase 1: reads interior rows from INPUT; Phase 2: reads H-pad rows from OUTPUT.
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = W_READER,
+            .source = "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/phase2_w_reader.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .tensor_bindings =
+                {
+                    TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"},
+                    TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"},
+                },
+            .global_semaphore_bindings =
+                {
+                    GlobalSemaphoreBinding{.global_semaphore_parameter_name = BARRIER, .accessor_name = "barrier_sem"},
+                    GlobalSemaphoreBinding{
+                        .global_semaphore_parameter_name = W_NEIGHBOR, .accessor_name = "neighbor_sem"},
+                },
+            .compile_time_args =
+                {
+                    {"is_padding_zeros", static_cast<uint32_t>(is_padding_zeros)},
+                    {"stick_size", page_size},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"t_count", "t_start", "padding", "is_first_chip", "is_last_chip", "direction"},
+                 .common_runtime_arg_names =
+                     {"barrier_count",
+                      "output_row_width",
+                      "pad2_left",
+                      "num_interior_sticks",
+                      "h_pad_top",
+                      "h_in",
+                      "h_pad_bot",
+                      "t_front_pad",
+                      "logical_h",
+                      "device_h_offset"}},
+            .hw_config = ttnn::create_reader_datamovement_config(),
+        });
+        // W writers: Use h_neighbor_semaphore (not barrier_semaphore) for the W startup barrier: the W reader
+        // (NCRISC) on the same core uses barrier_semaphore for the Phase 2 barrier.
+        add_writer(
+            W_WRITER_FWD,
+            true,
+            w_ring_size,
+            W_NEIGHBOR,
+            H_NEIGHBOR,
+            "fwd",
+            std::move(w_fwd_links),
+            w_forward_coord,
+            w_writer_args);
+        add_writer(
+            W_WRITER_BWD,
+            true,
+            w_ring_size,
+            W_NEIGHBOR,
+            H_NEIGHBOR,
+            "bwd",
+            std::move(w_bwd_links),
+            w_backward_coord,
+            w_writer_args);
+
+        // logical_h/device_h_offset mirror the same masking applied in local_copy_writer:
+        // rows at global H index >= logical_h must be zeroed in the W exchange too.
+        uint32_t w_reader_device_h_offset =
+            (operation_attributes.logical_h > 0) ? (device_index * input_halo_dim_size) : 0u;
+        KernelRunArgs w_reader_run_args{.kernel = W_READER};
+        w_reader_run_args.common_runtime_arg_values = {
+            {"barrier_count", barrier_count},
+            {"output_row_width", output_num_sticks_per_halo_dim},
+            {"pad2_left", operation_attributes.pad2_left},
+            {"num_interior_sticks", num_sticks_per_halo_dim},
+            {"h_pad_top", operation_attributes.padding_left},
+            {"h_in", input_halo_dim_size},
+            {"h_pad_bot", operation_attributes.padding_right},
+            {"t_front_pad", t_front_pad},
+            {"logical_h", operation_attributes.logical_h},
+            {"device_h_offset", w_reader_device_h_offset},
+        };
+        // outer_dim_offset_start_id, stick_start_id and num_sticks_to_read are unused by the W writer's two-pass path.
+        KernelRunArgs::CommonRuntimeArgValues w_writer_common_args = {
+            {"outer_dim_offset_start_id", 0u},
+            {"stick_start_id", 0u},
+            {"num_sticks_to_read", 1u},
+            {"input_halo_dim_size", input_halo_dim_size},
+            {"output_halo_dim_size", output_num_sticks_per_halo_dim},
+            {"padding_left", operation_attributes.pad2_left},
+            {"num_sticks_per_halo_dim", 1u},
+            {"use_barrier_sem", 1u},
+            {"num_phase2_signal_targets", 0u},
+            {"w2_h_pad_top", operation_attributes.padding_left},
+            {"w2_h_in", input_halo_dim_size},
+            {"w2_h_pad_bot", operation_attributes.padding_right},
+            {"w2_h_out", output_halo_dim_size},
+        };
+        const std::vector<uint32_t> no_signal_targets(MAX_PHASE2_SIGNAL_TARGETS, 0);
+        KernelRunArgs w_writer_run_args[2] = {{.kernel = W_WRITER_FWD}, {.kernel = W_WRITER_BWD}};
+        for (auto& args : w_writer_run_args) {
+            args.common_runtime_arg_values = w_writer_common_args;
+            args.common_runtime_array_arg_values = {
+                {"phase2_signal_noc_x", no_signal_targets}, {"phase2_signal_noc_y", no_signal_targets}};
         }
 
-        // Set per-core runtime args for W fabric cores
-        // w_rows_per_link/w_extra_rows now hold T batches per link (T-batch-aligned distribution).
+        // w_rows_per_link/w_extra_rows hold T batches per link (T-batch-aligned distribution).
         for (uint32_t w_link = 0; w_link < pad2_num_links; w_link++) {
             uint32_t w_t_start = (w_link * w_rows_per_link) + std::min(w_link, w_extra_rows);
             uint32_t w_t_count = w_rows_per_link + (w_link < w_extra_rows ? 1 : 0);
-            log_trace(
-                tt::LogOp,
-                "NeighborPad3Phase W-link {}: t_start={}, t_count={} (of {} T batches)",
-                w_link,
-                w_t_start,
-                w_t_count,
-                w_t_total);
 
             for (uint32_t w_direction = 0; w_direction < 2; w_direction++) {
                 uint32_t w_core_idx = (w_link * 2) + w_direction;
                 CoreCoord w_core = w_fabric_logical_cores[w_core_idx];
                 CoreCoord w_virtual_core = w_fabric_virtual_cores[w_core_idx];
+                const uint32_t padding = w_direction ? operation_attributes.pad2_right : operation_attributes.pad2_left;
+                const uint32_t is_first_chip = w_direction ? is_last_w_device : is_first_w_device;
+                const uint32_t is_last_chip = w_direction ? is_first_w_device : is_last_w_device;
 
-                // W reader runtime args (addresses in CRTAs, not here)
-                // Phase 1: reads interior rows from INPUT; Phase 2: reads H-pad rows from OUTPUT.
-                // logical_h/device_h_offset mirror the same masking applied in local_copy_writer:
-                // rows at global H index >= logical_h must be zeroed in the W exchange too.
-                uint32_t w_reader_device_h_offset =
-                    (operation_attributes.logical_h > 0) ? (device_index * input_halo_dim_size) : 0u;
-                std::vector<uint32_t> w_reader_rt_args = {
-                    w_t_count,  // t_count: T batches for this link
-                    w_t_start,  // t_start: starting T batch (includes t_front_pad offset)
-                    w_direction ? operation_attributes.pad2_right : operation_attributes.pad2_left,  // padding
-                    barrier_count,
-                    output_num_sticks_per_halo_dim,                      // output_row_width (W')
-                    operation_attributes.pad2_left,                      // pad2_left
-                    num_sticks_per_halo_dim,                             // num_interior_sticks (W_in)
-                    w_direction ? is_last_w_device : is_first_w_device,  // is_first_chip
-                    w_direction ? is_first_w_device : is_last_w_device,  // is_last_chip
-                    w_direction,                                         // direction
-                    operation_attributes.padding_left,                   // h_pad_top
-                    input_halo_dim_size,                                 // h_in
-                    operation_attributes.padding_right,                  // h_pad_bot
-                    t_front_pad,                                         // t_front_pad
-                    operation_attributes.logical_h,                      // logical_h (0 = no masking)
-                    w_reader_device_h_offset};                           // device_h_offset = device_index * h_in
-                emplace_u32_runtime_args(w_reader_kernel, w_core, w_reader_rt_args);
+                AddRuntimeArgsForNode(
+                    w_reader_run_args.runtime_arg_values,
+                    w_core,
+                    {
+                        {"t_count", w_t_count},
+                        {"t_start", w_t_start},
+                        {"padding", padding},
+                        {"is_first_chip", is_first_chip},
+                        {"is_last_chip", is_last_chip},
+                        {"direction", w_direction},
+                    });
 
-                // W writer runtime args (addresses in CRTAs, not here)
-                // outer_dim_offset_start_id is unused for W writer two-pass path but kept for
-                // arg index compatibility with the H writer path in the same kernel binary.
-                std::vector<uint32_t> w_writer_rt_args = {
-                    0,                                 // outer_dim_offset_start_id (unused by W two-pass)
-                    0,                                 // stick_start_id
-                    input_halo_dim_size,               // input_halo_dim_size (unused by W writer)
-                    output_num_sticks_per_halo_dim,    // output_halo_dim_size = W'
-                    w_t_count * output_halo_dim_size,  // outer_dim_size (unused by W two-pass, kept for compat)
-                    w_direction ? operation_attributes.pad2_right : operation_attributes.pad2_left,  // padding
-                    operation_attributes.pad2_left,                                                  // padding_left
-                    1,                 // num_sticks_to_read
-                    1,                 // num_sticks_per_halo_dim
-                    w_virtual_core.x,  // neighbor_sem_noc0_x
-                    w_virtual_core.y,  // neighbor_sem_noc0_y
-                    true,              // use_barrier_semaphore (W-axis startup barrier)
-                    w_fabric_virtual_cores[(w_link * 2) + (1 - w_direction)].x,   // barrier_sem_noc0_x (opp dir)
-                    w_fabric_virtual_cores[(w_link * 2) + (1 - w_direction)].y};  // barrier_sem_noc0_y
-                // No Phase 2 signal targets (W writers don't signal further)
-                constexpr uint32_t MAX_PHASE2_SIGNAL_TARGETS = 8;
-                w_writer_rt_args.push_back(0);
-                for (uint32_t s = 0; s < MAX_PHASE2_SIGNAL_TARGETS * 2; s++) {
-                    w_writer_rt_args.push_back(0);
-                }
-                // Per-core direction and routing args
-                w_writer_rt_args.push_back(w_direction ? is_last_w_device : is_first_w_device);  // is_first_chip
-                w_writer_rt_args.push_back(w_direction ? is_first_w_device : is_last_w_device);  // is_last_chip
-                w_writer_rt_args.push_back(w_direction);                                         // direction
+                auto& writer_run_args = w_writer_run_args[w_direction];
+                const CoreCoord& w_opposite_virtual_core = w_fabric_virtual_cores[(w_link * 2) + (1 - w_direction)];
+                AddRuntimeArgsForNode(
+                    writer_run_args.runtime_arg_values,
+                    w_core,
+                    {
+                        {"outer_dim_size", w_t_count * output_halo_dim_size},
+                        {"padding", padding},
+                        {"neighbor_sem_noc0_x", w_virtual_core.x},
+                        {"neighbor_sem_noc0_y", w_virtual_core.y},
+                        {"barrier_sem_noc0_x", w_opposite_virtual_core.x},
+                        {"barrier_sem_noc0_y", w_opposite_virtual_core.y},
+                        {"is_first_chip", is_first_chip},
+                        {"is_last_chip", is_last_chip},
+                        {"direction", w_direction},
+                        {"w2_t_start", w_t_start},
+                        {"w2_t_count", w_t_count},
+                    });
                 // W unicast route args: 1 hop to the W neighbour on 1D, its fabric node on 2D
                 const auto& w_unicast_args = w_direction ? w_unicast_backward_args : w_unicast_forward_args;
-                w_writer_rt_args.insert(w_writer_rt_args.end(), w_unicast_args.begin(), w_unicast_args.end());
-                // W barrier multicast route info (6 args)
                 const auto& w_mcast_args = w_direction ? w_mcast_backward_args : w_mcast_forward_args;
-                w_writer_rt_args.insert(w_writer_rt_args.end(), w_mcast_args.begin(), w_mcast_args.end());
-                // Fabric connection args
-                if (w_direction) {
-                    w_writer_rt_args.push_back(false);
-                    w_writer_rt_args.push_back(w_backward_coord.has_value());
-                    if (w_backward_coord.has_value()) {
-                        const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-                        const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(w_backward_coord.value());
-                        tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                            *mesh_device,
-                            src_fabric_node_id,
-                            dst_fabric_node_id,
-                            w_link,
-                            desc,
-                            w_core,
-                            w_writer_rt_args);
-                    }
-                } else {
-                    w_writer_rt_args.push_back(w_forward_coord.has_value());
-                    if (w_forward_coord.has_value()) {
-                        const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-                        const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(w_forward_coord.value());
-                        tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                            *mesh_device,
-                            src_fabric_node_id,
-                            dst_fabric_node_id,
-                            w_link,
-                            desc,
-                            w_core,
-                            w_writer_rt_args);
-                    }
-                    w_writer_rt_args.push_back(false);
-                }
-                // W writer two-pass args (appended after fabric connection args, read by kernel)
-                w_writer_rt_args.push_back(w_t_start);                           // w2_t_start
-                w_writer_rt_args.push_back(w_t_count);                           // w2_t_count
-                w_writer_rt_args.push_back(operation_attributes.padding_left);   // w2_h_pad_top
-                w_writer_rt_args.push_back(input_halo_dim_size);                 // w2_h_in
-                w_writer_rt_args.push_back(operation_attributes.padding_right);  // w2_h_pad_bot
-                w_writer_rt_args.push_back(output_halo_dim_size);                // w2_h_out
-                emplace_u32_runtime_args(w_writer_kernel, w_core, w_writer_rt_args);
+                writer_run_args.runtime_array_arg_values["unicast_route"][w_core] =
+                    std::vector<uint32_t>(w_unicast_args.begin(), w_unicast_args.end());
+                writer_run_args.runtime_array_arg_values["barrier_mcast_route"][w_core] =
+                    std::vector<uint32_t>(w_mcast_args.begin(), w_mcast_args.end());
             }
         }
-        desc.kernels.push_back(std::move(w_reader_kernel));
-        desc.kernels.push_back(std::move(w_writer_kernel));
-        kernel_index += 2;
+        run_args.kernel_run_args.push_back(std::move(w_reader_run_args));
+        run_args.kernel_run_args.push_back(std::move(w_writer_run_args[0]));
+        run_args.kernel_run_args.push_back(std::move(w_writer_run_args[1]));
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "w_fwd", .kernels = {W_READER, W_WRITER_FWD}, .target_nodes = CoreRangeSet(w_fwd_cores)});
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "w_bwd", .kernels = {W_READER, W_WRITER_BWD}, .target_nodes = CoreRangeSet(w_bwd_cores)});
     }
 
-    const NeighborPadKernelPresence presence =
-        neighbor_pad_kernel_presence(operation_attributes, tensor_args.input_tensor);
-    TT_FATAL(
-        presence.has_local_copy == has_local_copy && presence.has_w_fabric == is_2d &&
-            desc.kernels.size() == kernel_index,
-        "neighbor_pad kernel presence diverged from the program descriptor");
-    return desc;
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT, .entry_size = page_size, .num_entries = dfb_num_entries, .data_format_metadata = df});
+    if (is_2d) {
+        ScratchpadSpec recv{.unique_id = RECV, .size_per_node = recv_buf_size};
+        // The H reader reads the corner sticks the neighbour's H writer sent; the H writer only takes its address.
+        recv.advanced_options.allow_instance_multi_binding = true;
+        spec.scratchpads.push_back(std::move(recv));
+    }
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_TENSOR, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT_TENSOR, .spec = output_tensor.tensor_spec()},
+    };
+    spec.global_semaphore_parameters = {
+        GlobalSemaphoreParameter{.unique_id = H_NEIGHBOR}, GlobalSemaphoreParameter{.unique_id = BARRIER}};
+    if (is_2d) {
+        spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = W_NEIGHBOR});
+    }
+
+    run_args.tensor_args.emplace(INPUT_TENSOR, input_tensor);
+    run_args.tensor_args.emplace(OUTPUT_TENSOR, output_tensor);
+    run_args.global_semaphore_args.emplace(H_NEIGHBOR, std::cref(operation_attributes.h_neighbor_semaphore));
+    run_args.global_semaphore_args.emplace(BARRIER, std::cref(operation_attributes.barrier_semaphore));
+    if (is_2d) {
+        run_args.global_semaphore_args.emplace(W_NEIGHBOR, std::cref(operation_attributes.w_neighbor_semaphore));
+    }
+
+    return {
+        .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts NeighborPadAsyncMeshWorkloadFactory::create_mesh_workload_artifacts(
+    const NeighborPadAsyncParams& operation_attributes,
+    const NeighborPadAsyncInputs& tensor_args,
+    Tensor& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+
+    // Synchronize all devices before dispatching neighbor_pad programs.
+    // This ensures all previous fabric-initiated writes (from prior ops) have completed.
+    auto* mesh_device = tensor_args.input_tensor.device();
+    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
+
+    const auto coords = tensor_coords.coords();
+    artifacts.programs.reserve(coords.size());
+    for (const auto& coord : coords) {
+        artifacts.programs.push_back(
+            CMAKE_UNIQUE_NAMESPACE::build_program_at(operation_attributes, coord, tensor_args, tensor_return_value));
+    }
+    return artifacts;
+}
+
+ProgramRunArgs NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
+    const NeighborPadAsyncParams& operation_attributes,
+    const NeighborPadAsyncInputs& tensor_args,
+    Tensor& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(TensorParamName{INPUT}, tensor_args.input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName{OUTPUT}, tensor_return_value.mesh_tensor());
+    run_args.global_semaphore_args.emplace(
+        GlobalSemaphoreParamName{H_NEIGHBOR_SEM}, std::cref(operation_attributes.h_neighbor_semaphore));
+    run_args.global_semaphore_args.emplace(
+        GlobalSemaphoreParamName{BARRIER_SEM}, std::cref(operation_attributes.barrier_semaphore));
+    if (operation_attributes.pad_dim2.has_value()) {
+        run_args.global_semaphore_args.emplace(
+            GlobalSemaphoreParamName{W_NEIGHBOR_SEM}, std::cref(operation_attributes.w_neighbor_semaphore));
+    }
+    return run_args;
+}
 
 }  // namespace ttnn::experimental::prim

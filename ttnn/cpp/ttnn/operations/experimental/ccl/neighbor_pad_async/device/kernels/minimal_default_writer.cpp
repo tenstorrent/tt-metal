@@ -4,16 +4,16 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
-#include "api/buffer_types.hpp"
+#include "api/scratchpad.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
-#include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
@@ -21,110 +21,83 @@
 #include <cstdint>
 #include <utility>
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-using address_t = uint32_t;
 using namespace tt::tt_fabric::linear::experimental;
 
-// Runtime-arg versions of route info readers, local to this kernel.
-// Used because consolidated kernels have per-core routing via runtime args.
-inline ccl_routing_utils::line_unicast_route_info_t get_line_unicast_route_info_from_rt_args(uint32_t& arg_idx) {
-    return {
-        .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++))};
-}
-
-inline ccl_routing_utils::line_multicast_route_info_t get_line_multicast_route_info_from_rt_args(uint32_t& arg_idx) {
-    return {
-        .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .e_num_hops = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .w_num_hops = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .n_num_hops = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
-        .s_num_hops = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++))};
-}
-
 // Compile-time args (uniform across all cores sharing this kernel)
-constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
-constexpr bool is_padding_zeros = get_compile_time_arg_val(1);
-constexpr uint32_t stick_size = get_compile_time_arg_val(2);
-// Output TensorAccessorArgs start at index 3 (variable length)
-constexpr auto dst_ct_args = TensorAccessorArgs<3>();
-constexpr uint32_t ct_after_dst = dst_ct_args.next_compile_time_args_offset();
-constexpr bool use_l1_intermediate = get_compile_time_arg_val(ct_after_dst);
-constexpr uint32_t recv_cb_id = get_compile_time_arg_val(ct_after_dst + 1);
-constexpr bool handle_incoming_writes = get_compile_time_arg_val(ct_after_dst + 2);
-constexpr bool is_w_fabric_writer = get_compile_time_arg_val(ct_after_dst + 3);
-constexpr uint32_t ring_size = get_compile_time_arg_val(ct_after_dst + 4);
+constexpr bool is_padding_zeros = get_arg(args::is_padding_zeros);
+constexpr uint32_t stick_size = get_arg(args::stick_size);
+constexpr bool use_l1_intermediate = get_arg(args::use_l1_intermediate);
+constexpr bool handle_incoming_writes = get_arg(args::handle_incoming_writes);
+constexpr bool is_w_fabric_writer = get_arg(args::is_w_fabric_writer);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
-    // Common runtime args (uniform across all cores, updated between dispatches)
-    const address_t input_tensor_address = get_common_arg_val<address_t>(0);
-    const address_t output_tensor_address = get_common_arg_val<address_t>(1);
-    const size_t neighbor_sem = get_common_arg_val<uint32_t>(2);
-    const size_t barrier_sem = get_common_arg_val<uint32_t>(3);
+    const size_t neighbor_sem = GlobalSemaphore(global_sem::neighbor_sem).address();
+    const size_t barrier_sem = GlobalSemaphore(global_sem::barrier_sem).address();
 
-    // Per-core runtime args
-    uint32_t arg_idx = 0;
-    const uint32_t outer_dim_offset_start_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stick_start_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t input_halo_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_halo_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t padding = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t padding_left = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_per_halo_dim = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t neighbor_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t neighbor_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
+    // Common runtime args
+    const uint32_t input_halo_dim_size = get_arg(args::input_halo_dim_size);
+    const uint32_t output_halo_dim_size = get_arg(args::output_halo_dim_size);
+    const uint32_t padding_left = get_arg(args::padding_left);
+    const uint32_t num_sticks_per_halo_dim = get_arg(args::num_sticks_per_halo_dim);
+    bool use_barrier_sem = get_arg(args::use_barrier_sem);
+    // Phase 2 barrier signal targets (0 for 1D, >0 for 2D): up to 8 W fabric cores
+    const uint32_t num_phase2_signal_targets = get_arg(args::num_phase2_signal_targets);
+    const auto signal_noc_x = get_arg(args::phase2_signal_noc_x);
+    const auto signal_noc_y = get_arg(args::phase2_signal_noc_y);
 
-    // Phase 2 barrier signal targets (0 for 1D, >0 for 2D)
-    // Max targets = pad2_num_links * 2 directions (up to 8 W fabric cores)
-    constexpr uint32_t MAX_PHASE2_SIGNAL_TARGETS = 8;
-    const uint32_t num_phase2_signal_targets = get_arg_val<uint32_t>(arg_idx++);
-    uint8_t signal_noc_x[MAX_PHASE2_SIGNAL_TARGETS];
-    uint8_t signal_noc_y[MAX_PHASE2_SIGNAL_TARGETS];
-    for (uint32_t st = 0; st < MAX_PHASE2_SIGNAL_TARGETS; st++) {
-        signal_noc_x[st] = get_arg_val<uint32_t>(arg_idx++);
-        signal_noc_y[st] = get_arg_val<uint32_t>(arg_idx++);
-    }
+    // Per-core runtime args: work split, direction and routes
+    const uint32_t outer_dim_offset_start_id = get_arg(args::outer_dim_offset_start_id);
+    const uint32_t stick_start_id = get_arg(args::stick_start_id);
+    const uint32_t outer_dim_size = get_arg(args::outer_dim_size);
+    const uint32_t padding = get_arg(args::padding);
+    const uint32_t num_sticks_to_read = get_arg(args::num_sticks_to_read);
+    const uint8_t neighbor_sem_noc0_x = get_arg(args::neighbor_sem_noc0_x);
+    const uint8_t neighbor_sem_noc0_y = get_arg(args::neighbor_sem_noc0_y);
+    const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
+    const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
+    const bool is_first_chip = get_arg(args::is_first_chip);
+    const bool is_last_chip = get_arg(args::is_last_chip);
+    const bool direction = get_arg(args::direction);
+    const auto unicast_route = get_arg(args::unicast_route);
+    const auto barrier_mcast_route = get_arg(args::barrier_mcast_route);
+    const ccl_routing_utils::line_unicast_route_info_t unicast_route_info = {
+        .dst_mesh_id = static_cast<uint16_t>(unicast_route[0]), .dst_chip_id = static_cast<uint16_t>(unicast_route[1])};
+    const ccl_routing_utils::line_multicast_route_info_t barrier_multicast_route_info = {
+        .dst_mesh_id = static_cast<uint16_t>(barrier_mcast_route[0]),
+        .dst_chip_id = static_cast<uint16_t>(barrier_mcast_route[1]),
+        .e_num_hops = static_cast<uint16_t>(barrier_mcast_route[2]),
+        .w_num_hops = static_cast<uint16_t>(barrier_mcast_route[3]),
+        .n_num_hops = static_cast<uint16_t>(barrier_mcast_route[4]),
+        .s_num_hops = static_cast<uint16_t>(barrier_mcast_route[5])};
 
-    // Per-core direction and routing args (moved from compile-time for kernel consolidation)
-    const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    auto unicast_route_info = get_line_unicast_route_info_from_rt_args(arg_idx);
-    auto barrier_multicast_route_info = get_line_multicast_route_info_from_rt_args(arg_idx);
+    // Each writer binds the fabric connection toward the neighbour it sends to, when that neighbour exists.
+    auto fabric_connection = FabricConnectionManager::build_from_optional_bindings(
+        fabric::get_token_if_present<"fwd">(), fabric::get_token_if_present<"bwd">());
 
-    size_t arg_for_fab = arg_idx;
-    auto fabric_connection = FabricConnectionManager::build_from_args(arg_for_fab);
+    // W writer two-pass args (W writers only)
+    const uint32_t w2_t_start = get_arg(args::w2_t_start);
+    const uint32_t w2_t_count = get_arg(args::w2_t_count);
+    const uint32_t w2_h_pad_top = get_arg(args::w2_h_pad_top);
+    const uint32_t w2_h_in = get_arg(args::w2_h_in);
+    const uint32_t w2_h_pad_bot = get_arg(args::w2_h_pad_bot);
+    const uint32_t w2_h_out = get_arg(args::w2_h_out);
 
-    // W writer two-pass args: appended after fabric connection args (compile-time guarded).
-    uint32_t w2_t_start = 0, w2_t_count = 0, w2_h_pad_top = 0, w2_h_in = 0, w2_h_pad_bot = 0, w2_h_out = 0;
-    if constexpr (is_w_fabric_writer) {
-        w2_t_start = get_arg_val<uint32_t>(arg_for_fab++);
-        w2_t_count = get_arg_val<uint32_t>(arg_for_fab++);
-        w2_h_pad_top = get_arg_val<uint32_t>(arg_for_fab++);
-        w2_h_in = get_arg_val<uint32_t>(arg_for_fab++);
-        w2_h_pad_bot = get_arg_val<uint32_t>(arg_for_fab++);
-        w2_h_out = get_arg_val<uint32_t>(arg_for_fab++);
-    }
-
-    const auto dst_accessor = TensorAccessor(dst_ct_args, output_tensor_address);
+    const auto dst_accessor = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb_output(cb_output_id);
-    CircularBuffer cb_recv(recv_cb_id);
+    DataflowBuffer cb_output(dfb::out);
 
-    // L1 intermediate: discover the recv CB base address (same on neighbor device due to identical program)
+    // L1 intermediate: the recv scratchpad base address (same on the neighbor device: same L1 layout)
     uint32_t recv_buf_base = 0;
     if constexpr (use_l1_intermediate) {
-        recv_buf_base = cb_recv.get_write_ptr();
+        Scratchpad<uint8_t> recv(*scratch::get_token_if_present<"recv">());
+        recv_buf_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(recv.local_mem()));
     }
 
     // pre-populate packet headers with proper routing
