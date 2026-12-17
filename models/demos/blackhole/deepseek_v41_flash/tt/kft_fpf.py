@@ -56,10 +56,11 @@ def resident(md, S, NW):
     return t
 
 
-def target(mhc, T):
+def target(mhc, T, force=False):
     """(weights, S, NW, resident tensor) of the front program ``mhc.mixes_collapse`` runs at T token rows, or None when that front does not take
-    the resident path (switch off, not the fused front, a reader variant other than the stock-order FRONT_FAST one)."""
-    if not enabled() or mhc is None:
+    the resident path (switch off, not the fused front, a reader variant other than the stock-order FRONT_FAST one). ``force``: whatever the switch.
+    """
+    if not (enabled() or force) or mhc is None:
         return None
     from models.demos.blackhole.deepseek_v41_flash.tt import mhc_pre
     from models.demos.blackhole.deepseek_v41_flash.tt.mhc_mixes2 import proj_plan
@@ -107,8 +108,11 @@ def link(layers):
             a._kft_next_mhc = getattr(b, "mhc_attn", None) if b is not None else None
         except AttributeError:  # (objects that take no attributes: no prefetch)
             pass
-    if enabled() and seq and getattr(seq[0], "mhc_attn", None) is not None:
+    # DSV41_KF_TAIL_FPF_ALLOC=1 (boot time): the buffers exist with the switch off too, so a round A/B whose arms toggle the switch at capture
+    # time runs every arm on the same L1 layout
+    alloc = enabled() or os.environ.get("DSV41_KF_TAIL_FPF_ALLOC", "0") == "1"
+    if alloc and seq and getattr(seq[0], "mhc_attn", None) is not None:
         # the resident buffers now, before any forward: allocated inside a forward they could land under transient L1 tensors and
         # leave a hole above them that shortens every later program's static CB region
         for T in (4, 8, 12, 16):
-            target(seq[0].mhc_attn, T)
+            target(seq[0].mhc_attn, T, force=True)
