@@ -89,6 +89,21 @@ std::optional<int> eth_dir(const M& mesh, const F& src, const F& dst) {
     return out;
 }
 
+// GCL2 (DESIGN.md 2.47, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
+// (LowLatency 1D headers, 1-hop unicasts), so under a 2D config the collectives run the split paths with tt-metal's own
+// collectives (ttnn::all_gather, reduce_scatter_minimal_async: they take any fabric config) and automatmul's matmul
+template <typename M>
+bool fabric_2d_of(const M& mesh) {
+    tt::tt_fabric::FabricConfig c{};
+    if constexpr (requires { tt::tt_fabric::GetFabricConfig(mesh); }) {
+        c = tt::tt_fabric::GetFabricConfig(mesh);
+    } else {
+        c = tt::tt_fabric::GetFabricConfig();
+    }
+    return c == tt::tt_fabric::FabricConfig::FABRIC_2D || c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X ||
+           c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y || c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
+}
+
 // _ccl.Ring + eth_channels, GCL (2026-12-01): the groups of one mesh axis (axis 1: each mesh row, axis 0: each column),
 // n dies each, rank = the index along the axis. A group is a ring when the fabric connects its ends directly (the
 // direction from rank n - 1 to 0 differs from the one to n - 2, and from 0 to n - 1 from the one to 1: a wrap link,
@@ -183,6 +198,17 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     }
     r_->geo.n = n;
     r_->geo.ring = ring;
+    if (fabric_2d_of(*mesh)) {  // GCL2: no 1D fabric connections to probe; geo.L = 0 marks the tt-collective split paths
+        r_->geo.ring = false;
+        r_->geo.L = 0;
+        const auto g = mesh->compute_with_storage_grid_size();
+        r_->geo.fx = g.x;
+        r_->geo.fy = g.y;
+        r_->geo.groups = r_->groups;
+        r_->geo.galaxy = galaxy();
+        p = std::move(r_);
+        return *p;
+    }
     uint32_t L = 1000;
     for (uint32_t gi = 0; gi < r_->groups; ++gi) {
         std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> lk;
@@ -697,6 +723,9 @@ CollectiveWeightPtr prepare_rs_weight(
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
+    if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
+        return {{"split", 0.0}};
+    }
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
         auto& ring = ring_of(w.mesh, w.axis, w.force_line);
@@ -959,15 +988,18 @@ Tensor all_gather_matmul(
         }
         check_bias(*o.bias, L.N);
     }
-    // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets: the
-    // gather is tt-metal's all_gather (natural K order), then automatmul's matmul (DESIGN.md 2.47)
-    const bool x32 = idt == prim::Dt::FP32;
+    // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
+    // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
+    // then automatmul's matmul (DESIGN.md 2.47)
+    const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
     if (x32 && !w.natural) {
-        throw std::invalid_argument("automatmul: a float32 x is gathered in natural K order: pass the weight as a ttnn "
+        throw std::invalid_argument(std::string("automatmul: ") +
+                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x") +
+                                    " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
     if (x32 && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: a float32 x runs the split path only");
+        throw std::invalid_argument("automatmul: a float32 x or a 2D fabric config runs the split path only");
     }
     const uint32_t gw = ring.n * w.Ktl * 32;  // the gathered width
     if (o.gather_buffer) {
@@ -1119,7 +1151,7 @@ Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t
     st.i ^= 1;
     const tt::tt_metal::MemoryConfig dram{};
     return ttnn::experimental::reduce_scatter_minimal_async(
-        p, std::nullopt, 3, st.rs[i], st.bar[i], L, out_mc, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
+        p, std::nullopt, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1), out_mc, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
         std::nullopt, axis, 10, 8, 8);
 }
 }  // namespace
@@ -1151,7 +1183,7 @@ Tensor matmul_reduce_scatter(
     // GCL2 (DESIGN.md 2.47): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
     // weight, no bias); any other option runs the split path (automatmul's matmul with the option, tt-metal's RS)
     const bool plain = x.dtype() == DataType::BFLOAT16 && odt_t == DataType::BFLOAT16 && !o.bias && !w.natural &&
-                       !o.memory_config.has_value();
+                       !o.memory_config.has_value() && ring.geo.L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)
     if (!plain && path_in && *path_in != "split") {
         throw std::invalid_argument("automatmul matmul_reduce_scatter: the " + *path_in +
                                     " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
@@ -1313,6 +1345,9 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
+    if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
+        return "split";
+    }
     const auto geo = cost::geometry(L);
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
