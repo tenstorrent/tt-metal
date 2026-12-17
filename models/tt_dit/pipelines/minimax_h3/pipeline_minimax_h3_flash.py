@@ -18,6 +18,9 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ...models.transformers.minimax_h3 import attention_minimax_h3
+from ...utils.tensor import from_torch
+from ...utils.tracing import StateTensor
 from .c2s_minimax_h3 import (
     C2S_COARSE_FORWARDS,
     C2S_ENV,
@@ -27,6 +30,10 @@ from .c2s_minimax_h3 import (
     c2s_restore_rows,
     coarse_size,
     coarse_window,
+    local_block_mask,
+    local_device_tensors,
+    local_mask_stats,
+    local_radius,
 )
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
@@ -306,6 +313,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
     _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
+    _c2s_held = None  # mode full: geometry signature -> (host mask, host counts, their two device buffers)
+    _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
 
     # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
     # (the authors' encode, commit 0ef5cfaa8ead) made Flash's voice clips unintelligible from the same noise (task
@@ -559,6 +568,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         super()._before_denoise(rung, canvas, steps)
+        if (self._c2s == "full") != (attention_minimax_h3.dispatch_record is not None):
+            attention_minimax_h3.dispatch_record = [] if self._c2s == "full" else None
         self._lofi_steps = lofi_steps(
             os.environ.get(SDPA_LOFI_FORWARDS_FLAG),
             _own_rungs(self, FLASH_LOFI_RUNGS),
@@ -566,6 +577,44 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             canvas and self._pixels(canvas),
             steps,
             self._warming,
+        )
+
+    def _tile_layout(self) -> bool:
+        return self._c2s == "full"
+
+    def _tile_stage(self, transformer, geometry, traced: bool) -> None:
+        """Mode `full`: bind the late local attention's block mask for a full-grid stage, unbind it for any other.
+
+        The mask depends only on the geometry, so its host form is built once per geometry. It is written to the
+        device again at every stage: a buffer written once could have been overwritten by a trace replay (see
+        `StateTensor`).
+        """
+        if self._c2s != "full" or geometry is None:
+            if self._c2s_bound:  # a coarse stage, or a request with the mode off after one with it on
+                transformer.set_local_routing(None)
+                self._c2s_bound = False
+            return
+        radius = local_radius(geometry.video_grid)
+        signature = (geometry.padded_len, geometry.video_grid, geometry.seq_len, geometry.n_prefix_tiles, radius)
+        if self._c2s_held is None:
+            self._c2s_held = {}
+        if signature not in self._c2s_held:
+            mask = local_block_mask(geometry, radius)
+            heads = self.transformer_config["num_attention_heads"] // self.tp_factor
+            host = local_device_tensors(mask, geometry.valid_counts, self.sp_factor, heads)
+            self._c2s_held[signature] = (*host, StateTensor(), StateTensor())
+            stats = local_mask_stats(geometry, mask)
+            self._log(f"C2S local window: tile radius {radius} (rows, columns) in every frame: {stats}")
+        mask, counts, mask_state, counts_state = self._c2s_held[signature]
+        for state, host, axes in ((mask_state, mask, [self.sp_axis, None, None, None]), (counts_state, counts, None)):
+            on_device = from_torch(
+                host, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes
+            )
+            state.update(on_device, traced=traced)
+        transformer.set_local_routing({"block_mask": mask_state.value, "block_counts": counts_state.value}, signature)
+        self._c2s_bound = True
+        self._log(
+            f"C2S full-grid stage at rung {geometry.padded_len}: local attention bound ({'traced' if traced else 'untraced'})"
         )
 
     def _before_step(self, transformer, step: int) -> None:
