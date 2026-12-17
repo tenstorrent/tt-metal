@@ -84,7 +84,9 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
-    std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
+    // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
+    // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
+    const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
@@ -157,28 +159,23 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
     if constexpr (is_fp32_dest_acc_en)
     {
-        bool enable             = false;
-        std::uint32_t threshold = 0;
-
         // Workaround for HW bug: tenstorrent/budabackend#1394
-        if (IS_BFP_A_FORMAT(pack_dst_format))
-        {
-            // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
-            // Zero out values too small to represent in EXP_A.
-            //
-            // For a given EXP_B number to be representable in EXP_A, it must satisfy:
-            // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
-            //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
-            //   EXP_B - 127 >= -14
-            //   EXP_B >= 113
-            // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
-            enable    = true;
-            threshold = 113;
-        }
+        // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
+        // Zero out values too small to represent in EXP_A.
+        //
+        // For a given EXP_B number to be representable in EXP_A, it must satisfy:
+        // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
+        //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
+        //   EXP_B - 127 >= -14
+        //   EXP_B >= 113
+        // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
+        //
+        // IS_BFP_A_FORMAT (Bfp8, Bfp4, Bfp2) as a bit test: with a branch, GCC moves one of the two RMW encodings out of line.
+        const std::uint32_t enable    = (0x080Cu >> (pack_dst_format & 0xFu)) & 1u;
+        const std::uint32_t threshold = enable * 113u;
 
         // Exp_threshold_en and Exp_threshold share one CFG word: one grouped RMW.
-        cfg::write<cfg::Access::TensixCfgUnit>(
-            cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(enable ? 1 : 0), cfg::set<R1.Exp_threshold, cfg::Sec::S0>(threshold));
+        cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(enable), cfg::set<R1.Exp_threshold, cfg::Sec::S0>(threshold));
     }
     else
     {
