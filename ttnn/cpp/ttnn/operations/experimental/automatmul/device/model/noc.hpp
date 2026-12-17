@@ -11,7 +11,7 @@
 // What it prices: no whole program, only the data-movement pieces the cost models (cost1d, cost2d, cost_bands*,
 // ccl_model) assemble: the latency of one lone read or packet (lat_read, lat_oneway, mc_packet, credit_chain), the
 // time one DRAM door spends per read or write (door_read_cycles, wr_door_cyc), the share of a door or link a flow gets
-// when several contend (rr_shares, door_share, hol_waits, maxmin, maxmin_fill, rule_r, portfair), and routes / trees
+// when several contend (rr_shares, hol_waits, maxmin, maxmin_fill, rule_r, portfair), and routes / trees
 // (route, mc_tree) the callers feed to those solvers.
 // Structure: latencies are sums along the path (issue + NIU in / out + hops + service + flits: the pieces happen one
 // after the other). Rates are minima over the resources a flow crosses (a flow is no faster than its slowest link,
@@ -78,9 +78,9 @@ inline double wr_flits(double page_bytes) { return double(int64_t((page_bytes + 
 bool wr_door_legacy();
 // AICLK cycles a DRAM door takes to ingest one write packet of page_bytes (noc.cpp: the two forms and their sources).
 double wr_door_cyc(double page_bytes);
-// DRAM channel occupancy per request beyond its bytes, cycles. Measured: MEAS_dm s2 run A affine fit (4-10), s10.6
-// (1 KB at 0.93 of 16 KB). Used by door_share and cost1d. DESIGN §1.4.
-inline constexpr double REQ_A = 5.0;
+// (FIT2, DESIGN §2.48: REQ_A 5, the per-request channel occupancy of MEAS_dm s2 run A's affine fit (F), removed with
+// its only reader door_share (never called). A door's time per read beyond the request's bytes is door_read_floor's:
+// the measured per-read floor less the bytes at the channel rate, 0 from 576 B up.)
 // the DRAM door read model shared by the 1D il read and the 2D strip read (_noc.door_read_cycles; CMO round 4)
 // One door's floor per read request, cycles. Measured: IBW 269155, 576 B reads at 32.0-32.2 B/clk at 1.345 GHz
 // (1088 B and up are byte-bound). DESIGN §2.32 CMO round 4.
@@ -172,7 +172,7 @@ inline constexpr double ATOM_TGT = 10.3, C_ATOM_ISS = 25.0, SMALL_PKT = 104.0;
 // dragged to A's pace, run2_p01t01). DOOR_KRESP: K_RESP counted per door (bank, NoC), not per channel (Measured: N2
 // whole-program Sim of k16k vs W8). DESIGN §2.18 N1 "A DRAM door streams one response at a time", N2.
 inline constexpr int N_VC_RESP = 4, N_VC_REQ = 4, K_RESP = 1, DOOR_KRESP = 1;
-// Requests a DRAM door holds accepted before the rest queue in its input FIFOs (hol_waits, door_share). Measured: N9
+// Requests a DRAM door holds accepted before the rest queue in its input FIFOs (hol_waits). Measured: N9
 // probe P13 (exabox 234433, p01t01): a crossing reader waits (4 d - 6.5) door pieces at depth d. DESIGN §2.18 N9 / N10.
 inline constexpr double REQ_DOOR_ACC = 6.5;
 // N_REQ_VC: unicast request VC numbers a kernel can pin (classes 0b00 / 0b01 x buddy; Spec: ISA NoC/README.md).
@@ -274,16 +274,6 @@ std::map<int, double> hol_waits(
 // §2.33 round 18 (it orders the il readers' lags only partly: Spearman 0.66-0.70).
 std::vector<double> rr_shares(int noc, const std::vector<XY>& srcs, XY door);
 
-struct DoorFlow {
-    std::string input = "row";
-    double out = 0, nbytes = 0, hw = 0;
-    std::optional<double> cap;
-};
-// N10 (for X4-1): the steady rate of each flow at one DRAM door shared by reads and writes of different programs. The
-// door serves one request at a time (REQ_A + bytes / rate), its row / column inputs in turn (W9 BANK_PORT_RR), within
-// an input in arrival order; a flow's rate is out x nbytes / (input queue wait W + hw + service), W solved per input by
-// bisection so the input takes its share. `acc` is unused (the W term stands for it). DESIGN §2.17.X4, §2.18 N10.
-std::vector<double> door_share(double rate_bclk, const std::vector<DoorFlow>& flows, double acc = REQ_DOOR_ACC);
 
 // The input of dst's router a request arrives on: NoC0 travels x first, so only dst's own row arrives on the row
 // input; NoC1 travels y first, so only dst's own column arrives on the column input (MEAS_dm s17.3). DESIGN §2.18.

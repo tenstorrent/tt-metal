@@ -96,10 +96,11 @@ constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK =
 // cycles); register COMP. A time in us.
 // C_REQ1_ALONE 52.8 cycles / request: an in1 strip-row request with no in0 DRAM stream. Measured: W8 job 221532
 // ((I1_RD + I1_BAR - L) / 64), W8c 53.0, MEAS_dm s2B 50; DESIGN §2.4 (IN1_CH_SHARE).
-// CH0_GBPS 65.6 GB/s + REQ_A_NS 5.0 ns / request: busiest-bank occupancy per request (affine). Measured: MEAS_dm s2B
-// (CH0) and FITTED: MEAS_dm s2A affine fit (REQ_A_NS, 3-7 ns). Used by the il strip shape always, and by the strip
+// CH0_GBPS 65.6 GB/s: busiest-bank occupancy per request byte. Measured: MEAS_dm s2B (CH0). Each request holds its bank
+// for the larger of its bytes at CH0_GBPS and the door's measured per-read floor (door_req_ns; FIT2, DESIGN §2.48:
+// replaces REQ_A_NS 5 ns, MEAS_dm s2A's affine intercept, FITTED). Used by the il strip shape always, and by the strip
 // shape only under AMM_DEBUG=CMO=0 (else the door model, in1_door_us; DESIGN §2.32 CMO-3 round 4).
-constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6, REQ_A_NS = 5.0;
+constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6;
 // H_WRONG 27 hops: the path reservation of a multicast from the wrong corner of the 17 x 12 torus (16 + 11).
 // Measured: MEAS_dm s3 (705-714 cycles / 16 KB), N1 probe P6 (wrong corner 27 hops, priced within 1 %); DESIGN §2.4,
 // §2.18 (Multicast).
@@ -689,6 +690,13 @@ In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
     return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
 }
 
+// FIT2 (DESIGN §2.48): a request's bank occupancy, ns: its bytes at the channel (CH0_GBPS, scaled by the request-size
+// efficiency ratio eff) or the door's per-read floor (PRV-10, noc::door_read_floor, AICLK cycles taken at F_MAX: the
+// GDDR-side ns a cycle count gives at the clock it was measured at), the larger; 0 extra from 576 B up
+static double door_req_ns(double nbytes, double eff = 1.0) {
+    return std::max(nbytes / (C::CH0_GBPS * eff), noc::door_read_floor(nbytes) / C::F_MAX);
+}
+
 In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                       bool trb, int64_t Kt) {
     std::array<double, 8> occ{};
@@ -698,7 +706,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
         int64_t nreq = 0, b = 0;
         for (int64_t n = n0; n < n1; ++n) {
             for (int64_t k = 0; k < ibw; ++k) {
-                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
+                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += door_req_ns(double(w_tb)) * 1e-3;
                 nreq += 1;
                 b += w_tb;
             }
@@ -711,8 +719,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 }
 
 // One K block of in1 strip reads, per column reader: link = the widest reader's bytes (its own column link), nreq_max
-// its requests, tot = all readers' bytes, occ = the busiest bank's occupancy (ibw x (REQ_A_NS + bytes / CH0_GBPS) per
-// strip segment; MEAS_dm s2's affine form)
+// its requests, tot = all readers' bytes, occ = the busiest bank's occupancy (ibw x door_req_ns per strip segment)
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
                    uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
@@ -732,7 +739,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
             const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
             if (lo < hi) {
                 const int64_t sz = (hi - lo) * w_tb;
-                occ[bank] += double(ibw) * (C::REQ_A_NS + double(sz) / C::CH0_GBPS) * 1e-3;
+                occ[bank] += double(ibw) * door_req_ns(double(sz)) * 1e-3;
                 nreq += ibw;
                 b += ibw * sz;
             }
@@ -978,7 +985,7 @@ struct In1Pre {
                             double o = 0.0;
                             for (double left = double(w_tb); left > 0.0; left -= RD1_MAX) {
                                 const double pc = std::min<double>(left, RD1_MAX);
-                                o += C::REQ_A_NS + pc / (C::CH0_GBPS * req_eff(pc) / req_eff(double(w_tb)));
+                                o += door_req_ns(pc, req_eff(pc) / req_eff(double(w_tb)));
                             }
                             occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += o * 1e-3;
                         }

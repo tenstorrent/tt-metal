@@ -81,11 +81,11 @@ constexpr double F_MAX = 1.35;  // GHz: the AICLK cap (= clk::F_MAX). Spec: CAT 
 // median channel of placement-blind readers (COMP). DESIGN §2.0, §2.18 N14
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = 54.5;
 // L_RD_IN1: first response + barrier of a strip block, us (L1 below). FITTED: DM s2 run B intercept, 328-482 cycles
-// (COMP). C_REQ_IN1: a strip request under the in0 burst, cycles. FITTED: W4d in situ, job 219989, DM s15 (COMP); only
-// the fallback here (NOC1D and IN1_CH_SHARE are on, so cost2d's in1_req_us is always passed). C_REQ1_ALONE: a strip
+// (COMP). (FIT2, DESIGN §2.48: C_REQ_IN1 66, a strip request under the in0 burst, FITTED in situ, removed: it was only
+// the fallback when no request time is passed, and NOC1D / IN1_CH_SHARE always pass cost2d's in1_req_us.) C_REQ1_ALONE: a strip
 // request with no in0 DRAM stream, cycles (lower_bound's request time). FITTED: W8 job 221532 (COMP). RD1_GBPS: the
 // per-reader strip cap (a core's block bytes / 30 GB/s). FITTED: DM s2B / s10C in situ, 20-24 B/clk (COMP)
-constexpr double L_RD_IN1 = 0.32, C_REQ_IN1 = 66.0, C_REQ1_ALONE = 52.8, RD1_GBPS = 30.0;
+constexpr double L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, RD1_GBPS = 30.0;
 constexpr double LINK_B_CLK = noc::LINK_B;  // B per AICLK cycle on one NoC link (64: one flit per cycle). Spec: NOC-1
 // H_WRONG: hops a multicast reserves from the wrong corner: the whole 17 x 12 ring, 16 + 11. Derived: NoC geometry;
 // measured DM s3 (705-714 cycles per 16 KB). Used when the sender is not at the box's SE corner
@@ -707,14 +707,14 @@ std::tuple<double, double, int64_t> in1_block_us(
     const double fk = f * 1e3;
     const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved, &cfg);
     if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
-        const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
+        const double req = req_us.value();  // (every caller passes the request time: cost2d in1_req_us or the bound's)
         const double core = std::max(double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req);
         const double ch = std::max({act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
                                     l1_serve_us(cfg, Nt, ibw, w_tb, f), l1_resp_link_us(cfg, Nt, ibw, w_tb, f)});
         return {core, ch, s.nreq_max};
     }
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
-    const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
+    const double req = req_us.value();
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
     const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb);
     // (NAT-4: on a sub-device the doors' responses converge on its rectangle: their busiest link bounds the block)
@@ -723,7 +723,7 @@ std::tuple<double, double, int64_t> in1_block_us(
 
 // The strip read's finish time in a port-fair fluid (noc::portfair_finish) with each channel a pseudo-link of its
 // bytes over (bytes / chb + requests x ra). Not in the price since N14: only _pref's placement tie-break reads it, at
-// DOOR_REF_BCLK and noc::REQ_A (DESIGN §2.18 N14 "Landed together", §2.39 step a1)
+// DOOR_REF_BCLK and the door's per-read floor beyond the bytes (DESIGN §2.18 N14 "Landed together", §2.39 step a1)
 double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                   double chb, double ra, double act_row) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
@@ -2831,7 +2831,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // L1W: contended L1-weight responses slow the box's NoC1 landings (l1_land_contended); the slices' in1 block windows
     // are computed ahead (block j needs C_end[j - nslot1] only; an interleaved read has nslot1 <= 2: block k + 1's
     // window is known at block k)
-    const bool l1_cont = l1_land_contended(cfg, Nt, ibw, w_tb, nreq1, req1 ? *req1 : C::C_REQ_IN1 / fk, f);
+    const bool l1_cont = l1_land_contended(cfg, Nt, ibw, w_tb, nreq1, req1.value(), f);
     std::vector<std::pair<double, double>> w1;
     double r1_ahead = 0.0;
     const double rd1c_w = rd1c, rd1ch_w = rd1ch;  // (no structured bindings in the lambda's captures)
@@ -3564,8 +3564,10 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
 std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const Segs* segs) {
     double door = 0.0;
     if (w_tb && segs && !segs->empty() && c.geo && !c.w_interleaved) {
-        door = door_fluid(*c.geo, c.Nt, c.pcn, w_tb, *segs, c.place, c.corner, DOOR_REF_BCLK,
-                          cost::py_round(noc::REQ_A, 2), 0);
+        // FIT2: each request's channel time beyond its bytes is the door's measured per-read floor less those bytes at
+        // the channel rate (PRV-10, noc::door_read_floor; 0 from 576 B up), at the smallest piece (one tile)
+        const double ra = std::max(0.0, noc::door_read_floor(double(w_tb)) - double(w_tb) / DOOR_REF_BCLK);
+        door = door_fluid(*c.geo, c.Nt, c.pcn, w_tb, *segs, c.place, c.corner, DOOR_REF_BCLK, cost::py_round(ra, 2), 0);
     }
     return {!c.in0_amm, c.nslot1 == 2, -int64_t(std::nearbyint(door)), -int64_t(c.n)};
 }

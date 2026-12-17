@@ -34,7 +34,7 @@ inline constexpr double F_MAX = 1.35;
 // GDDR6 channel rate for NoC0 weight readers, GB/s per channel: 8 x 63.4 = 507 GB/s with 4 readers per channel and 16
 // KB requests. Measured: CATALOG DRM-2/3 (GB/s computed from cycles at 1.35 GHz). Capped at EP_B_PER_CLK x f in
 // channel_rates. DESIGN §1.4, §2.3.
-inline constexpr double CH_GBPS = 63.4;
+inline constexpr double CH_GBPS = noc::CH_GBPS;  // FIT2 (DESIGN §2.48): one copy of the measured channel rate
 // Channel rate for endpoint-row weight readers on NoC1, GB/s per channel. Measured: CATALOG DRM-7 (one run, 6 channels,
 // 350.7 GB/s). DESIGN §2.3 (NoC assignment).
 inline constexpr double CH_GBPS_NOC1 = 58.5;
