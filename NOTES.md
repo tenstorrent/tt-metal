@@ -24,3 +24,28 @@ State 12:57 PST 12-17 (run 8445).
 1. Copy rows.jsonl, write FIRST note (baseline block + rows a-f), due 13:45 PST; `ttp obligation receipt o1133 "<evidence>" --milestone sound-first-rows`.
 2. Excerpts 4.20-8.65 s raw into the private folder with hashes; word-window spectrograms ("instantly", "carrots") looked at.
 3. Rank causes; device job on blx04 broker (control, own-length arm, candidate), ROWS note; fix behind off key + CPU test; review; land.
+
+## State 13:12 PST 12-17 (after the baseline reads)
+
+Done (files only, no render): signal rows of 13 clips (`rows-signal.json`), word / pitch / likeness rows
+(`rows-words.jsonl`, `rows-words-baselines.jsonl`), spectrograms `spec-*.png`, listening excerpts `listen/*.wav`,
+all in /home/smarton/fasth3/private/t2073-flash-sound/. Scripts: `tt-project/t2073/{sig2073,read2073,words2073,win2073}.py`.
+
+Findings:
+- No earlier sound fix was missed in job 432: limiter on (default `scale`, 1 sample at full scale; the 12-14 clip of
+  the same waveform had 110), voice padded (task 2003's fix, default), export step is serving's (did not run; raw
+  pipeline job), second-pass fix does not apply (one pass). Weights ref2va_bf16, dropped block [9] = the authors'
+  voice record.
+- Level: job 432 -9.2 LUFS; its no-voice twin -15.7; Console -17.1; authors' CPU fl2va -17.4; HyperFlow 8 -14.2;
+  full H3 -14.4; authors' CPU voice clip (other scene) -12.8. AAC export does not change it.
+- Voice not followed in first + last + voice: likeness 0.02, pitch 281 Hz (reference 125 Hz; no-voice twin 281 Hz).
+  Plain ref2va (one picture + voice): authors 0.59 / 109 Hz, ours 0.53 / 105 Hz. So encode and packing work in the
+  form the authors trained; the form with two anchored pictures ignores the voice.
+- Words: Console, served HyperFlow 8 and full H3 read "carrots grow instantly" by both recognizers; job 432, its
+  no-voice twin and the authors' own CPU Flash fl2va clip (4.46 s) read "cards/carts ... instinctly" by the
+  recognizer without a language model. So the wrong word endings come with the Flash weights (authors' code shows
+  them too), not with our voice route. Recognizer reads are no listen.
+
+Next: word-window panels (win2073.py) opened with Read; FIRST note (due 13:45 PST) + `ttp obligation receipt o1133
+... --milestone sound-first-rows`; then cause ranking, one blx04 job (control, own-length voice, limiter off, the
+candidate: a level step behind an off key), the fix + CPU test, ROWS note, review, landing.
