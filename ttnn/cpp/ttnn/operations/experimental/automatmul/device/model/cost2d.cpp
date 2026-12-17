@@ -5379,7 +5379,6 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     const int64_t ncores = int64_t(grid.first) * grid.second;
     const double atb = double(kw.atb), ocb = double(kw.ocb);
     const int64_t T = sp.items, A = std::max<int64_t>(1, std::min<int64_t>(sp.nnz ? sp.nnz : sp.items, T));
-    const int64_t Z = sp.zero_fill ? T - A : 0;
     if (T <= 0) {
         return std::nullopt;
     }
@@ -5400,13 +5399,27 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // block) and the next item of the same row replays the slots (no read). A core's items span at most
     // min(q, in0_rows) rows.
     const int res_max = sp.in0_rows ? 1 : 0;
+    // nnz unknown (ttnn's nnz=None): the mask is runtime data, so the pick minimises the worst ratio to the best plan
+    // over active counts from one per mask row (A_lo) to every item (T): each candidate is priced at A_lo, their
+    // geometric mean and T, and the one whose largest price / best-price-at-that-count is smallest wins (a minimax-regret
+    // decision rule, no constant); the price reported is the upper bound (every item active). nnz known: its price.
+    const int64_t A_lo = std::min<int64_t>(T, std::max<int64_t>(1, int64_t(pages)));
+    std::vector<int64_t> Avs{A};
+    if (!sp.nnz && A_lo < A) {
+        Avs = {A_lo, std::max<int64_t>(A_lo, std::min<int64_t>(A, int64_t(std::llround(std::sqrt(double(A_lo) * A))))), A};
+    }
+    struct Cand {
+        Chunk ch;
+        std::vector<double> p;
+    };
+    std::vector<Cand> cands;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         if (Nt % pcn) {  // (SPM: any divisor: a prime Nt (gpt-oss 23) keeps pcn = Nt; the CB budget bounds it)
             continue;
         }
         const int64_t s = Nt / pcn;
         for (int64_t G = 1; G <= std::min<int64_t>(T, ncores / s); ++G) {
-            const int64_t q = (A + G - 1) / G, zq = (Z + G - 1) / G, cores = s * G;
+            const int64_t q = (A + G - 1) / G, cores = s * G;
             for (int64_t ibw = 1; ibw <= int64_t(Kt); ++ibw) {
                 if (Kt % ibw || ibw > 16) {
                     continue;
@@ -5415,7 +5428,6 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 const int64_t s1 = nb * q > 1 ? 3 : 1;
                 for (int res = 0; res <= res_max; ++res) {
                 const int64_t s0 = res ? nb : s1;
-                const int64_t r = res ? std::min<int64_t>(q, sp.in0_rows) : q;  // items that read their activation
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
                         continue;
@@ -5458,32 +5470,43 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
                     // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
                     // read per bank written
-                    const double wtiles = double((q + zq) * Mt * pcn);
-                    const double fen = posted_out(io, io.dout) && wtiles > 0
-                                           ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
-                                           : 0.0;
-                    const double core =
-                        std::max(lat0 + double(nb) * (double(r) * blk + double(q - r) * blk_rep) + double(q) * tail,
-                                 lat0 + double(q + zq) * out_us + double(q * nb) * in1_iss_us) +
-                        fen;
-                    // the activation rows read: every item's on each of the s column parts, or (resident) each group's
-                    // rows once (the groups that get an item, at most min(q, in0_rows) rows each)
-                    const double in0_reads = res ? double(std::min<int64_t>(G, A)) * double(r) : double(A);
-                    const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * s : 0.0) +
-                                          (io.dout ? double(A + Z) * Mt * Nt * ocb : 0.0);
-                    // the busiest bank's weight pages (see above), then the spread activation / output bytes
-                    const double wbank = kw.l1b  ? 0.0
-                                         : kw.bpb ? double(std::min<int64_t>(A, kw.bpb)) * double(KtNt)
-                                                  : double(A) * double((KtNt + 7) / 8);
-                    const double dram_us = (wbank * w_tb + dram_b / 8.0) / (C::CH_PG_GBPS * 1e3);
-                    // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us)
-                    const double serve_w_us =
-                        kw.l1b ? double(A) * double(KtNt) / double(kw.l1b) *
-                                     (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk
-                               : 0.0;
-                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
-                                            uint32_t(cores));
-                    if (!best || t < best->first * (1 - TIE)) {
+                    // the price at Av active items (the rest zero-filled when the output is expanded)
+                    auto price = [&](int64_t Av) {
+                        const int64_t Zv = sp.zero_fill ? T - Av : 0;
+                        const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
+                        const int64_t rv = res ? std::min<int64_t>(qv, sp.in0_rows) : qv;
+                        const double wtiles = double((qv + zqv) * Mt * pcn);
+                        const double fen = posted_out(io, io.dout) && wtiles > 0
+                                               ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
+                                               : 0.0;
+                        const double core = std::max(lat0 + double(nb) * (double(rv) * blk + double(qv - rv) * blk_rep) +
+                                                         double(qv) * tail,
+                                                     lat0 + double(qv + zqv) * out_us + double(qv * nb) * in1_iss_us) +
+                                            fen;
+                        // the activation rows read: every item's on each of the s column parts, or (resident) each
+                        // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
+                        const double in0_reads = res ? double(std::min<int64_t>(G, Av)) * double(rv) : double(Av);
+                        const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * s : 0.0) +
+                                              (io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0);
+                        // the busiest bank's weight pages (see above), then the spread activation / output bytes
+                        const double wbank = kw.l1b  ? 0.0
+                                             : kw.bpb ? double(std::min<int64_t>(Av, kw.bpb)) * double(KtNt)
+                                                      : double(Av) * double((KtNt + 7) / 8);
+                        const double dram_us = (wbank * w_tb + dram_b / 8.0) / (C::CH_PG_GBPS * 1e3);
+                        // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us)
+                        const double serve_w_us =
+                            kw.l1b ? double(Av) * double(KtNt) / double(kw.l1b) *
+                                         (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk
+                                   : 0.0;
+                        return period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
+                                      uint32_t(cores));
+                    };
+                    std::vector<double> pv;
+                    for (const int64_t Av : Avs) {
+                        pv.push_back(price(Av));
+                    }
+                    const double t = pv.back();  // the price at A (every item when nnz is unknown)
+                    {
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);
                         ch.cfg.grid_y = uint32_t(G);
@@ -5497,17 +5520,38 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.Mt = Mt;
                         ch.cfg.Nt = Nt;
                         ch.cfg.budget = budget;
-                        ch.cfg.bq = uint32_t(q);  // the most active items a group can get
+                        ch.cfg.bq = uint32_t(q);  // the most active items a group can get (the upper bound's)
                         ch.cfg.bg = uint32_t(G);
                         ch.cfg.sp_res = res != 0;
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
-                        best = std::make_pair(t, ch);
+                        cands.push_back(Cand{ch, std::move(pv)});
                     }
                 }
                 }  // res
             }
+        }
+    }
+    if (cands.empty()) {
+        return best;
+    }
+    std::vector<double> lo(Avs.size(), 0.0);
+    for (size_t i = 0; i < Avs.size(); ++i) {
+        lo[i] = cands[0].p[i];
+        for (const auto& c : cands) {
+            lo[i] = std::min(lo[i], c.p[i]);
+        }
+    }
+    double best_r = 0.0;
+    for (const auto& c : cands) {  // (in generation order: ties keep the first, as the other planners)
+        double r = 0.0;
+        for (size_t i = 0; i < Avs.size(); ++i) {
+            r = std::max(r, c.p[i] / lo[i]);
+        }
+        if (!best || r < best_r * (1 - TIE) || (r <= best_r * (1 + TIE) && c.p.back() < best->first * (1 - TIE))) {
+            best_r = r;
+            best = std::make_pair(c.p.back(), c.ch);
         }
     }
     return best;

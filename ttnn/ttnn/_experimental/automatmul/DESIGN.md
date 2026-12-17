@@ -7807,7 +7807,7 @@ reader-writer, to be listed when it is written.
   M 128 the untransposed weight's own pick (1D ibw 15) ran 52.16 us while the transposed one's pick (1D ibw 6, amm
   in0 sender) ran 46.91 on matmul_block: the plain il pick at M 128 is ~11 % off on this die (il pricing, PRV).
 
-#### R1: sparse_matmul (design; planner and reader header landed offline)
+#### R1: sparse_matmul (SPM, 2026-12-17: built; device results below)
 
 **tt-metal's semantics, to match** (`sparse/sparse_matmul_device_operation.cpp`, main 2e81da46e58 / 21a3626):
 - `ttnn.sparse_matmul(a, b, *, sparsity, program_config, nnz, is_input_a_sparse, is_input_b_sparse, memory_config,
@@ -7858,8 +7858,70 @@ AMM_SPARSE path (the item list, per-item row origin, runtime block count) and mm
 from the BRISC mailbox. The count is sent by the in1 reader-writer on RISCV_0: the compute threads read
 `mailbox_read(BriscThreadId)`, and tt-metal's sparse factory puts its mailbox writer on RISCV_0 for that reason.
 
-**Open / not done:** the new in1 reader-writer (after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
-the planner's call (`Planner` on a sparse signature), the tests, the device job.
+**SPM (2026-12-17): built.** Branch tcheda/automatmul-spm = R1 (b76bd86ea6d) merged onto 491ebfadc3f (conflicts: the
+program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes HEAD's candidate filters).
+
+*What tt-metal accepts (inventory, our tree's `sparse_matmul_device_operation.cpp` + factory) and what automatmul does:*
+
+| input | tt-metal | automatmul |
+|---|---|---|
+| modes | b-sparse, a-sparse, a and b sparse, indexed (`indices`, b sparse; a-sparse indexed = one a batch per slot); batch_length = A x B / A / B | native, every mode; indexed over a's outer batches too (T = A k: expert ids[t mod k], a batch t / k) |
+| sparsity | ROW_MAJOR, one page of E 16-bit entries per outer batch (any non-zero pattern active, -0.0 too); volume = batch_length; in indexed mode checked, not read | the same checks; bf16 or uint16 entries; any memory config (read by page id through its TensorAccessor) |
+| nnz | optional; must equal the mask's count (else tt hangs, #45943); `nnz` + an optional output [1, nnz, M, N] = the compact output (no zero fill) | optional, priced exactly when given (None: priced at every item, an upper bound); a wrong nnz cannot hang (the item count comes from the mask); compact output native (item of rank r at slot r) |
+| expanded output's inactive slots | zeros: a separate `ttnn.fill` / `zeros_like` op before the matmul | zeros written by the same program (the in1 reader-writer's zero tiles, inside its waits) |
+| a | TILE (any tile height dividing), any float dtype, any memory config (TensorAccessor) | TILE 32x32, bf16 / bf8 / bf4 / fp32, interleaved or sharded (AMM_IN0_ACC). Tiles other than 32x32: refused (fallback) |
+| b | TILE, any float dtype, [.., E, K, N] (B's batch dims), any memory config (TensorAccessor) | [1, E, K, N] read in place: DRAM interleaved, DRAM HEIGHT_SHARDED by expert, L1 interleaved; bf16 / bf8 / bf4 / fp32. L1-sharded by expert (wrap's NWT-3 refusal), transposed tiles: refused (fallback) |
+| output | memory_config (default DRAM interleaved), dtype (default a's), output_tile {a's tile h, 32} | DRAM interleaved (posted + fence), L1 interleaved or L1 sharded (accessor). DRAM-sharded output: refused (fallback: the posted fence needs the interleaved bank map) |
+| program_config | required, MultiCast1D mcast_in0 (validated) | a tuning field: planned on the whole grid / the sub-device's rectangle (coordinator 2026-12-17, below) |
+| compute_kernel_config | fidelity (default with a program config: LoFi; fp32 a and b: HiFi4), fp32 acc, packer l1 acc | fidelity honoured (same default); fp32 Dst always (accuracy, as or more accurate); packer / approx ignored |
+| sub_device_id | the program on the sub-device's cores | planned and run on its worker rectangle (NAT-4's sub_view) |
+| core_grid, global_cb, prefetcher_pipes, indexed per-group bias | accepted | refused (ValueError); `fallback=True` runs ttnn.sparse_matmul. No model call on main passes any of them (survey) |
+
+*Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill
+grouped [1, G, 32, H] and down M <= 1024, bf4), Quasar gpt-oss (prefetcher_pipes: fallback), qwen36 (BH P150x4: gate|up
+b-sparse bf4 E 64 k 8, down a-sparse bf8; prefill grouped tile masks), gemma4-26B (BH full grid 11x4 / 11x8, bf8; dense
+prefill chunk all-ones nnz = E), gemma4 QB2 (indexed decode, gate bf8 / down bf4 a and b sparse indexed), kolibri
+(indexed, all-zero sparsity, bf4, E 384 k 6), glm 5.3 flash autoport (E 288 bf4) and glm53_flash Galaxy (E 72 bf8, down a
+and b sparse, fuse_batch; relies on zeroed inactive slots), diffusion_gemma (a one-hot b-sparse prefill, a 4-D optional
+output). None passes core_grid, global_cb, a bias, a sharded weight or non-32x32 tiles; the only sub-devices in those
+files are one full-grid sub-device 0 for the collectives (kolibri / gemma4 QB2 multichip), so no sparse_matmul runs
+concurrently with other ops on the cores a small config grid leaves free (coordinator's condition, 2026-12-17).
+
+*program_config's grid (coordinator, 2026-12-17; user to review):* ttnn.sparse_matmul requires a config and every model
+passes a small grid (3x4 .. 11x8); amm.matmul's USE rule would refuse them all. For amm.sparse_matmul the grid is a
+tuning field: planned on the whole grid, or on the sub-device's rectangle with `sub_device_id`; the first override of
+a smaller grid is logged once (log_info, per grid).
+
+*Kernels.* `amm_sparse.h build_list`: both readers read the mask rows (or the index row) and scan them into the core's
+list: per item its out slot t and one operand index (`aux`: the expert for the in1 reader-writer, the in0 batch for the
+in0 sender), so no per-block division (R1's `item_of` divide loop is gone); a zero word (two inactive entries) costs one
+load and a branch without zero fill. `amm_sp_in1rw.cpp` (RISCV_0 / NoC0): the list, the count to the compute threads'
+BRISC mailboxes, each item's expert weight tiles one block ahead (3 slots, transaction ids), the output after the next
+item's first block, the zero tiles inside its waits, posted DRAM writes + the fence (an L1 output acked, no DRAM door).
+`mm2d_in0_sender` AMM_SPARSE (NoC1, reads under AMM_RD1 split to 1 KiB) and **AMM_SP_RES** (new): the resident
+activation, the in0 CB one slot per K block, so an item whose in0 batch is the previous item's replays the slots (reserve
++ push, no read; tt-metal's `in0_replay_in_buffer`). The non-sparse in0 sender preprocesses to the same tokens
+(`AMM_SP_PF_OK` expands to nothing). DRAM audit (`amm_dram_audit.hpp` k_sp_in1rw / AMM_SPARSE rows; the offline harness
+`krn_audit sp=`, scratchpad/spm/tools): 19 model-shape programs (QB2 / Galaxy geometry, every mode, L1 weight, compact,
+indexed, L1 mask) doors OK under both door tables, response-VC lock SAFE, fence OK, fabric off and FABRIC_BIT=1; the 830
+regular cases still audit clean (0 / 830 exposed, 858 programs).
+
+*Price (`plan_sparse`), first principles, closed form.* Per core: lat0 (mask pages, the scan: SP_SCAN 8 cycles per
+visited entry, SP_ZW 5 per zero word without zero fill, [NM] derived from the loop's instructions) + nb (r max(in1, in0,
+compute) + (q - r) max(in1, compute)) + q tail, with r = q, or r = min(q, the activation's row blocks) when resident;
+the writer bound (outputs, zero tiles, weight issue) and the fence as R1. DRAM (SPM): the mask is runtime data, so the
+busiest bank is bounded per active expert: an interleaved expert's Kt Nt pages rotate over the 8 banks (at most
+ceil(Kt Nt / 8) on one bank), a weight height-sharded by expert (bpb experts per bank) can put min(A, bpb) active
+experts on one bank; an L1 weight is no DRAM read but its banks' serving (plan_batched's term); the activation reads (per
+column part per item, or per core once when resident) and every output slot spread over the 8 channels. pcn any divisor
+of Nt (gpt-oss's prime Nt 23). 830 regular picks unchanged (bit-identical prices).
+
+*Tests* (`test_automatmul_sparse.py`): b-sparse every mask (top-k, all-zero, all-active, one, -0.0) with and without
+nnz; decode bf16 / bf8 / bf4 weights, DRAM / L1 output; a-sparse [1, 8] / [2, 8] batches; a and b sparse; indexed (b, b
+over 2 outer batches, a and b); compact output; dtypes (bf8 / fp32 / bf4 activation, bf8 / fp32 output); L1 activation,
+mask, output and weight; 1024 items; a dense 512-row chunk; the fallback (a per-group bias: ValueError, and with
+fallback=True ttnn.sparse_matmul's result). Each against torch on the quantized operands (PCC) and against
+ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
 
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address
 
