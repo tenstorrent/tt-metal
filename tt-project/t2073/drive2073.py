@@ -71,7 +71,12 @@ ARM_KEYS = {
     "first": {},
     "last": {},
     "plainboth": {},
-    "nokf": {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"},  # both anchors + voice, the anchors left out of the prompt encode
+    "nokf": {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"},
+    # phase f8 (step 4): job 432's request at the card's 8 forwards (ARM_FORWARDS), seeds 42-44, and its no-voice twin
+    "f8": {},
+    "f8nv": {},
+    "f8b": {},
+    "f8c": {},  # both anchors + voice, the anchors left out of the prompt encode
 }  # the sound keys in os.environ for the arm's requests (every other sound key is out of it)
 # The card's line that ties a voice to a speaker, added after the served prompt for the arm `bind`.
 # The reference list of an arm, in request order: "first" / "last" are anchored pictures (job 432's form), "plain" is
@@ -81,7 +86,10 @@ ARM_REFS = {
     "first": ("first", "voice"),
     "last": ("last", "voice"),
     "plainboth": ("plain", "first", "last", "voice"),
+    "f8nv": ("first", "last"),
 }
+ARM_FORWARDS = {"f8": 8, "f8nv": 8, "f8b": 8, "f8c": 8}  # every other arm: FORWARDS
+ARM_SEED = {"f8b": 43, "f8c": 44}  # every other arm: SEED
 REFS_432 = ("first", "last", "voice")  # every other arm: job 432's request
 ARM_KIND = {
     "plain": "plain picture (the first picture) with a voice: the authors' supported voice form on this scene",
@@ -359,7 +367,8 @@ def _build(mesh_device):
     return pipeline, pins, _serve_ladder(pipeline)
 
 
-def _render(pipeline, prompt, refs, frames, seed):
+def _render(pipeline, prompt, refs, frames, seed, forwards=None):
+    forwards = forwards or FORWARDS
     marks, steps, lines = {}, [], []
 
     def on_event(ev):
@@ -388,7 +397,7 @@ def _render(pipeline, prompt, refs, frames, seed):
             num_frames=frames,
             height=HEIGHT,
             width=WIDTH,
-            num_inference_steps=FORWARDS + 1,
+            num_inference_steps=forwards + 1,
             seed=seed,
         )
         video = out.video
@@ -618,11 +627,12 @@ def _save(name, video, out):
 
 
 def _row_path(arm):
-    return OUT / f"{arm}-s{SEED}.json"
+    return OUT / f"{arm}-s{ARM_SEED.get(arm, SEED)}.json"
 
 
 def _arm(pipeline, arm, prompt, refs, ctx, state):
-    name = f"{arm}-s{SEED}"
+    seed, fw = ARM_SEED.get(arm, SEED), ARM_FORWARDS.get(arm, FORWARDS)
+    name = f"{arm}-s{seed}"
     if _row_path(arm).exists():
         _say(f"clip {name}: on disk, skipped (no warm clip for this arm)")
         return
@@ -637,7 +647,7 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
     with _arm_env(arm if not first_clip else "control"):
         if first_clip:
             # the arm's warm clip: unsaved, no seconds row (its seconds go to results.jsonl as what the first clip costs)
-            w = _render(pipeline, prompt, refs, FRAMES, WARM_SEED)
+            w = _render(pipeline, prompt, refs, FRAMES, WARM_SEED, fw)
             del w["out"], w["video"]
             state["calls"] += 1
             warm = {
@@ -659,7 +669,7 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
             if _left() < w["call_s"] + 40.0:
                 raise OutOfTime(f"{_left():.0f} s left after the warm clip of {arm}")
     with _arm_env(arm):
-        r = _render(pipeline, prompt, refs, FRAMES, SEED)
+        r = _render(pipeline, prompt, refs, FRAMES, seed, fw)
         state["calls"] += 1
     key_after = {k: os.environ.get(k) for k in SOUND_KEYS}
     video, out = r.pop("video"), r.pop("out")
@@ -679,19 +689,19 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
             "model": "HyperFlow-Flash",
             "kind": ARM_KIND.get(arm, "first + last picture with a voice"),
             "references": list(ARM_REFS.get(arm, REFS_432)),
-            "seed": SEED,
+            "seed": seed,
             "frames": FRAMES,
             "size": [WIDTH, HEIGHT],
             "fps": FPS,
-            "forwards": FORWARDS,
-            "num_inference_steps": FORWARDS + 1,
+            "forwards": fw,
+            "num_inference_steps": fw + 1,
             "job": JOB,
             "box": "blx04",
             "calls_before": state["calls"] - 1,
             "warm": warm,
             **r,
             "sound_keys_after_the_arm": key_after,
-            "coarse_stage_ran": any(f"low-res first stage: 2 of {FORWARDS}" in line for line in lines),
+            "coarse_stage_ran": any(f"low-res first stage: 2 of {fw}" in line for line in lines),
             "noise_expected": expected,
             "noise_expected_from": expected_from,
             "noise_matches_v6": bool(r["noise"]) and all(r["noise"].get(k) == expected[k] for k in expected),
@@ -805,7 +815,7 @@ def _run(mesh_device):
         try:
             _arm(pipeline, arm, prompt, _refs(first, last, arm), ctx, state)
         except ValueError as e:  # a request the tree refuses (its message is the row): the other arms still run
-            (OUT / f"{arm}-s{SEED}.refused.txt").write_text(f"{JOB} {type(e).__name__}: {e}\n")
+            (OUT / f"{arm}-s{ARM_SEED.get(arm, SEED)}.refused.txt").write_text(f"{JOB} {type(e).__name__}: {e}\n")
             print("T2073 REFUSED " + json.dumps({"arm": arm, "error": str(e)[:600]}), flush=True)
     rows = {a: json.loads(_row_path(a).read_text()) for a in ARMS if _row_path(a).exists()}
     if len(rows) == len(ARMS):

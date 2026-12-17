@@ -12,6 +12,7 @@ PHASE=${1:?phase}; BUDGET=${2:?budget}
 case $PHASE in
   sound1) ARMS=control,level,ownlen,clamp,bind;;   # the pair first (keys unset, then the level key), the cold-prone arm last
   voice1) ARMS=both,plain,first,last,nokf,plainboth; export T2073_RAW=0;;   # where the voice is lost: job 432's form first (sha check), then the supported form, one input at a time; no raw frames
+  f8) ARMS=f8,f8nv,f8b,f8c; export T2073_RAW=0;;   # step 4: job 432's request at the card's 8 forwards, seed 42, its no-voice twin, seeds 43-44; no raw frames
   default1) ARMS=control;;   # the default path on a later head: keys unset, against job 432's control
   *) echo "job2073: unknown phase $PHASE"; exit 2;;
 esac
@@ -78,7 +79,7 @@ grep -n -m 3 -E "Traceback|Error|FAILED|refus" $RUNLOG | cut -c1-300
 grep -E "^T2073 " $RUNLOG | cut -c1-900 | tail -n 40
 if [ -e $O/done ] && [ $rc = 0 ]; then
   n=0; want=0
-  for a in ${ARMS//,/ }; do want=$((want + 1)); [ -e $O/$a-s42.json ] && [ -s $O/$a-s42.mp4 ] && n=$((n + 1)); done
+  for a in ${ARMS//,/ }; do want=$((want + 1)); ls $O/$a-s4[234].json >/dev/null 2>&1 && ls $O/$a-s4[234].mp4 >/dev/null 2>&1 && n=$((n + 1)); done
   [ $n = $want ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2073: $PHASE complete, $n clips"; exit 0; }
 fi
 echo "---- last 20 lines of $RUNLOG"; tail -n 20 $RUNLOG | cut -c1-400
