@@ -8,8 +8,14 @@
   onto ``ttnn.experimental.disaggregation.KvChunkAddressTable`` protobufs so
   unmodified ``tt-d-gen`` ``kv_manager`` transfers model weights directly chip-to-chip
   via DRISC ``DmkDeviceIO`` + Mooncake ``TransferEngine``.
+- :mod:`.kvm_weight_bridge`: sender/receiver weight bridge using ``kv_manager``
+  ``POST /migrate`` with double-buffered receiver slots (``num_slots = 2``).
+- :mod:`.dgen_rollout_batch_source`: ``RolloutBatchSource`` talking to an
+  SGLang-compatible HTTP rollout worker (Python Cut 0 or C++ ``sglang_worker``)
+  for token IDs + scalar behavior logprobs and ``KvmWeightSender`` for weights.
 """
 
+from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -21,7 +27,10 @@ from .weight_table import (
 
 __all__ = [
     "DEFAULT_MAX_CHUNK_BYTES",
+    "KvmWeightReceiver",
+    "KvmWeightSender",
     "WeightTableSummary",
+    "WeightTransferStats",
     "allocate_weight_pads",
     "build_weight_kv_chunk_table",
     "extract_weight_manifest",

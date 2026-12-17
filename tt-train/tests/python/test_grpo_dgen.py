@@ -12,10 +12,13 @@ without compiled C++ extensions.
 from __future__ import annotations
 
 import contextlib
+import io
+import json
 import math
 import re
 import sys
 import types
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -80,7 +83,7 @@ def _ensure_host_stubs() -> None:
 _ensure_host_stubs()
 
 import ttml.trainers.grpo_trainer.dgen as dgen_pkg  # noqa: E402
-from ttml.trainers.grpo_trainer.dgen import weight_table  # noqa: E402
+from ttml.trainers.grpo_trainer.dgen import kvm_weight_bridge, weight_table  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +209,7 @@ class _FakeKvChunkAddressTable:
 
 def _make_fake_ttnn(next_addr_start: int = 0x100000, addr_stride: int = 0x40000):
     state = {
-        "next_addr": next_addr_start,
+        "next_addr_by_dev": {},
         "synced_devices": [],
         "exported_pb": [],
         "copies": [],
@@ -224,8 +227,9 @@ def _make_fake_ttnn(next_addr_start: int = 0x100000, addr_stride: int = 0x40000)
     fake.FabricNodeId = _FakeFabricNodeId
 
     def _zeros(shape, *, dtype, layout, device, memory_config):
-        addr = state["next_addr"]
-        state["next_addr"] += addr_stride
+        dev_key = id(device)
+        addr = state["next_addr_by_dev"].get(dev_key, next_addr_start)
+        state["next_addr_by_dev"][dev_key] = addr + addr_stride
         n_chips = device.shape[0] * device.shape[1]
         per_chip = [
             _FakeTensor(shape, dtype=dtype, layout=layout, memory_config=memory_config, buffer_address=addr)
@@ -502,3 +506,235 @@ def test_build_weight_kv_chunk_table_rejects_bad_inputs(monkeypatch, expect_erro
     )
     with expect_error(ValueError, "slot 1 keys differ"):
         weight_table.build_weight_kv_chunk_table([{"w0": t_ok}, {"w1": t_ok}], devices=dev, host_name="prefill-0")
+
+
+# ---------------------------------------------------------------------------
+# Commit 2 tests: kvm_weight_bridge.py
+# ---------------------------------------------------------------------------
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, body: str) -> None:
+        self.status = status
+        self._body = body.encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+def test_dgen_exports_kvm_bridge_symbols():
+    for sym in ("KvmWeightReceiver", "KvmWeightSender", "WeightTransferStats"):
+        assert hasattr(dgen_pkg, sym)
+
+
+def test_wait_for_kvm_ready_retries_and_parses_health(monkeypatch, expect_error):
+    attempts = {"n": 0}
+
+    def _fake_urlopen(url, timeout=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ConnectionRefusedError("starting")
+        if attempts["n"] == 2:
+            return _FakeHttpResponse(503, "not ready")
+        return _FakeHttpResponse(200, json.dumps({"status": "healthy", "peers": 1}))
+
+    monkeypatch.setattr(kvm_weight_bridge.urllib.request, "urlopen", _fake_urlopen)
+    res = kvm_weight_bridge.wait_for_kvm_ready("http://127.0.0.1:8080/", timeout_s=5.0, poll_interval_s=0.001)
+    assert res == {"status": "healthy", "peers": 1}
+    assert attempts["n"] == 3
+
+    monkeypatch.setattr(
+        kvm_weight_bridge.urllib.request,
+        "urlopen",
+        lambda url, timeout=None: (_ for _ in ()).throw(ConnectionRefusedError("down")),
+    )
+    with expect_error(TimeoutError, "did not become healthy"):
+        kvm_weight_bridge.wait_for_kvm_ready("http://127.0.0.1:8080", timeout_s=0.01, poll_interval_s=0.002)
+
+
+def test_kvm_weight_sender_migrate_request_and_stats(monkeypatch, tmp_path):
+    fake_ttnn = _make_fake_ttnn()
+    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+    monkeypatch.setattr(kvm_weight_bridge, "ttnn", fake_ttnn)
+
+    mesh = _FakeMeshDevice(shape=(1, 1), num_banks=8, chip_ids=[0])
+    template_weights = {
+        "layer0.w": _FakeTensor(
+            (1, 1, 64, 128),
+            dtype=fake_ttnn.bfloat16,
+            layout=fake_ttnn.TILE_LAYOUT,
+            memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
+        ),
+        "layer1.w": _FakeTensor(
+            (1, 1, 32, 64),
+            dtype=fake_ttnn.bfloat16,
+            layout=fake_ttnn.TILE_LAYOUT,
+            memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
+        ),
+    }
+
+    pb_path = str(tmp_path / "train_weights.pb")
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=mesh,
+        template_weights=template_weights,
+        kvm_url="http://127.0.0.1:8080/",
+        host_name="prefill-0",
+        receiver_kvm_id="decode-0",
+        mesh_id_override=0,
+        pb_path=pb_path,
+    )
+    assert sender.summary.num_tensors == 2
+    assert sender.summary.total_bytes == (8 + 2) * weight_table.BF16_TILE_BYTES
+
+    captured: List[Dict[str, Any]] = []
+
+    def _fake_urlopen(req, timeout=None):
+        captured.append(
+            {
+                "url": req.full_url,
+                "method": req.get_method(),
+                "timeout": timeout,
+                "payload": json.loads(req.data.decode("utf-8")),
+            }
+        )
+        return _FakeHttpResponse(200, json.dumps({"status": "SUCCESSFUL", "duration_ms": 1.25}))
+
+    monkeypatch.setattr(kvm_weight_bridge.urllib.request, "urlopen", _fake_urlopen)
+
+    stats = sender.send_weights(template_weights, dst_slot=1, report_timings=True)
+    assert isinstance(stats, kvm_weight_bridge.WeightTransferStats)
+    assert stats.dst_slot == 1
+    assert stats.total_bytes == sender.summary.total_bytes
+    assert stats.num_chunks == sender.summary.num_chunks
+    assert stats.pad_copy_s >= 0.0
+    assert stats.migrate_rpc_s >= 0.0
+    assert stats.total_s >= 0.0
+    assert stats.wire_gbps > 0.0
+    assert stats.effective_gbps > 0.0
+    assert stats.kvm_response == {"status": "SUCCESSFUL", "duration_ms": 1.25}
+
+    # On-device pad copy happened for every sorted weight key followed by synchronize_device.
+    assert len(fake_ttnn._state["copies"]) == 2
+    assert fake_ttnn._state["copies"][0] == (template_weights["layer0.w"], sender.send_pads["layer0.w"])
+    assert fake_ttnn._state["copies"][1] == (template_weights["layer1.w"], sender.send_pads["layer1.w"])
+    assert fake_ttnn._state["synced_devices"][-1] is mesh
+
+    # Exact POST /migrate request format for unmodified kv_manager Snapshot expansion.
+    assert len(captured) == 1
+    req_info = captured[0]
+    assert req_info["url"] == "http://127.0.0.1:8080/migrate"
+    assert req_info["method"] == "POST"
+    payload = req_info["payload"]
+    assert payload["v"] == 1
+    assert payload["src_slot"] == 0
+    assert payload["dst_slot"] == 1
+    assert payload["layer_begin"] == 0 and payload["layer_end"] == 1
+    assert payload["src_position_begin"] == 0 and payload["src_position_end"] == 1
+    assert payload["dst_position_begin"] == 0 and payload["dst_position_end"] == 1
+    assert payload["receiver"] == "decode-0"
+    assert payload["report_timings"] is True
+    assert payload["migration_id"] == stats.migration_id
+
+
+def test_kvm_weight_sender_raises_on_migration_error(monkeypatch, tmp_path, expect_error):
+    fake_ttnn = _make_fake_ttnn()
+    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+    monkeypatch.setattr(kvm_weight_bridge, "ttnn", fake_ttnn)
+
+    mesh = _FakeMeshDevice()
+    w = {
+        "w": _FakeTensor(
+            (1, 1, 32, 32),
+            dtype=fake_ttnn.bfloat16,
+            layout=fake_ttnn.TILE_LAYOUT,
+            memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
+        )
+    }
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=mesh,
+        template_weights=w,
+        kvm_url="http://127.0.0.1:8080",
+        pb_path=str(tmp_path / "train.pb"),
+    )
+
+    monkeypatch.setattr(
+        kvm_weight_bridge.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakeHttpResponse(200, json.dumps({"status": "FAILED", "reason": "peer down"})),
+    )
+    with expect_error(RuntimeError, "kv_manager migration failed"):
+        sender.send_weights(w, dst_slot=0)
+
+    def _raise_http_err(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", hdrs=None, fp=io.BytesIO(b"boom"))
+
+    monkeypatch.setattr(kvm_weight_bridge.urllib.request, "urlopen", _raise_http_err)
+    with expect_error(RuntimeError, "HTTP 500: boom"):
+        sender.send_weights(w, dst_slot=1)
+
+
+def test_kvm_weight_receiver_ping_pong_slot_alternation(monkeypatch, tmp_path, expect_error):
+    fake_ttnn = _make_fake_ttnn()
+    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+    monkeypatch.setattr(kvm_weight_bridge, "ttnn", fake_ttnn)
+
+    submeshes = [_FakeMeshDevice(chip_ids=[1]), _FakeMeshDevice(chip_ids=[2])]
+    manifest = [{"key": "model.w", "shape": [1, 1, 32, 64]}]
+
+    with expect_error(ValueError, "requires num_slots >= 2"):
+        kvm_weight_bridge.KvmWeightReceiver(
+            submeshes=submeshes, manifest=manifest, pb_path=str(tmp_path / "bad.pb"), num_slots=1
+        )
+
+    receiver = kvm_weight_bridge.KvmWeightReceiver(
+        submeshes=submeshes,
+        manifest=manifest,
+        host_name="decode-0",
+        mesh_id_override=1,
+        pb_path=str(tmp_path / "rollout.pb"),
+        num_slots=2,
+    )
+
+    class _FakeSampler:
+        def __init__(self) -> None:
+            self.calls: List[Tuple[Any, int]] = []
+
+        def update_weights(self, per_submesh: Any, version: int) -> None:
+            self.calls.append((per_submesh, version))
+
+    sampler = _FakeSampler()
+
+    # Initial active_slot == 0 -> next_landing_slot() alternates 1 -> 0 -> 1 across commits.
+    assert receiver.active_slot == 0
+    assert receiver.next_landing_slot() == 1
+
+    dt1 = receiver.commit_slot(1, sampler=sampler, version=0)
+    assert dt1 >= 0.0
+    assert receiver.active_slot == 1
+    assert receiver.next_landing_slot() == 0
+
+    dt2 = receiver.commit_slot(0, sampler=sampler, version=1)
+    assert dt2 >= 0.0
+    assert receiver.active_slot == 0
+    assert receiver.next_landing_slot() == 1
+
+    dt3 = receiver.commit_slot(1, sampler=sampler, version=2)
+    assert dt3 >= 0.0
+    assert receiver.active_slot == 1
+    assert receiver.next_landing_slot() == 0
+
+    assert [v for _, v in sampler.calls] == [0, 1, 2]
+    assert sampler.calls[0][0] == [
+        {"model.w": receiver.slot_pads[1]["model.w"][0]},
+        {"model.w": receiver.slot_pads[1]["model.w"][1]},
+    ]
+    assert sampler.calls[1][0] == [
+        {"model.w": receiver.slot_pads[0]["model.w"][0]},
+        {"model.w": receiver.slot_pads[0]["model.w"][1]},
+    ]
