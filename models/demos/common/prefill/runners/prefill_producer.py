@@ -886,9 +886,7 @@ def _read_slot_kv_and_check_pcc(
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
-    if ADAPTER.name == "gemma4_d_p":
-        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc as check
-    elif ADAPTER.name == "minimax_m3":
+    if ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
         check = _read_slot_kv_and_check_pcc_llama
