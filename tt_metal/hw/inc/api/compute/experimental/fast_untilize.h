@@ -47,8 +47,8 @@ namespace ckernel {
 // Tiles one Dest section holds for 32x32 tiles: 16 in full sync, 8 in half sync, halved for a 32-bit Dest.
 template <bool is_fp32_dest_acc_en>
 constexpr std::uint32_t fast_untilize_fallback_dest_limit() {
-    constexpr std::uint32_t full_sync_tiles = 16;
-    constexpr std::uint32_t sync_tiles = (DST_SYNC_MODE == DstSync::SyncFull) ? full_sync_tiles : full_sync_tiles / 2;
+    constexpr std::uint32_t sync_tiles =
+        (DST_SYNC_MODE == DstSync::SyncFull) ? DEST_NUM_TILES_FP16 : DEST_NUM_TILES_FP16_HALF;
     return is_fp32_dest_acc_en ? sync_tiles / 2 : sync_tiles;
 }
 
@@ -177,8 +177,10 @@ ALWI void fast_untilize_block(
             icb, first_unpack_unit_dim, prev_unpack_unit_dim)));
     }
 #else
+    LLK_SAN_FUNCTION();
+    // pack_untilize writes from the start of the reserved output row, so it cannot honour an output offset.
+    LLK_ASSERT(output_tile_index == 0, "fast_untilize_block: output_tile_index is not supported off Blackhole");
     // The caller holds the whole row in icb, so each block reads its tiles at an offset instead of popping them.
-    // output_tile_index is not used here: pack_untilize writes from the start of the reserved output row.
     constexpr std::uint32_t block_ct_dim = fast_untilize_fallback_block_ct_dim<full_ct_dim, is_fp32_dest_acc_en>();
     for (std::uint32_t block_c_index = 0; block_c_index < full_ct_dim / block_ct_dim; ++block_c_index) {
         pack_untilize_detail::pack_untilize_block_impl<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(
