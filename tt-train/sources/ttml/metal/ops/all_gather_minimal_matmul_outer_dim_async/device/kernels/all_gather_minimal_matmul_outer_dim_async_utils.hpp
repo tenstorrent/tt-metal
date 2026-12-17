@@ -18,7 +18,7 @@ constexpr uint32_t kRelayCountShift = 16;
 constexpr uint32_t kLandedCountMask = (1U << kRelayCountShift) - 1;
 
 // send_on_grid.cpp's compile-time args before the route and the tensor accessors.
-constexpr uint32_t kSendFixedCtArgs = 10;
+constexpr uint32_t kSendFixedCtArgs = 11;
 
 // Page of tile (outer, k) of a matmul operand, where outer is its row (in0) or its column (in1): the operand is stored
 // [outer, K] (outer_first) or [K, outer].
@@ -29,6 +29,17 @@ inline uint32_t operand_page(uint32_t outer, uint32_t k, uint32_t K_tiles, uint3
     } else {
         return (k * outer_tiles) + outer;
     }
+}
+
+// Every device holds a part of each batch entry of in0. The kernels count the rows device after device, while the
+// gather buffer and the output hold them batch entry after batch entry. Returns the tensors' row for the kernels'
+// row `row`.
+template <uint32_t stripe_tiles, uint32_t batch, uint32_t ring_size>
+constexpr uint32_t gathered_row(uint32_t row) {
+    constexpr uint32_t entry_stripe_tiles = stripe_tiles / batch;  // a device's rows of one entry
+    const uint32_t in_stripe = row % stripe_tiles;
+    return ((in_stripe / entry_stripe_tiles) * entry_stripe_tiles * ring_size) +
+           ((row / stripe_tiles) * entry_stripe_tiles) + (in_stripe % entry_stripe_tiles);
 }
 
 struct BlockSpan {
