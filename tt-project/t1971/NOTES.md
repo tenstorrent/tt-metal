@@ -1075,3 +1075,31 @@ one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 20
   within +-1 LU, at most 1 of the 6 seeds past 1 LU either way (with seed 44 that is the group's 2 of 9), no seed at
   1.5 LU or more either way, and no clipping in the on arm that the off arm does not have." All hold: the line passes.
   Any one fails: the line misses; I post the per-seed table with the track pairs and change no table entry.
+
+## State, run 8173 (16:38 PST 12-16, read from the clock: `TZ=America/Los_Angeles date`)
+
+- Time labels of this run before this block ran 14-18 min ahead of the clock (they were not read from it). By commit and
+  note times: the pass line for tx10 sound on seeds 45-50 above was committed 16:33:15 PST (3d4161358178; its heading
+  says 16:47), before job j21 was staged or sent, and its bar stands as written; the "State 16:30 PST" block is of
+  16:27:56 PST; the j17 rows note went out 16:31:46 PST (said 16:40 in places), the st6 CPU rescore row 16:34:10 PST,
+  the note on job j21 16:34:11 PST (its text says 16:52). The comment in drive1971.py ("16:40 PST") is of 16:32 PST;
+  the staged driver is left as it is (sha 7f3c6e211bb8).
+- Posted: 'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08)' for st10, tx10, st5, tx5 (j17; broker jobs 332, 335,
+  337): st10, st5, tx5 pass, tx10 miss on seed 44 (-1.90 LU). 'ROWS st6 dynamic_degree, CPU rescore': 1.0, inside its
+  bar. Both marked read (c21-j17.read, cpud.read).
+- `ttp obligation progress o1077` is refused for this task ("task #1971 is not a required owner of o1077"): the notes
+  are the delivery; record nothing there.
+- Running: broker job 340 = j19-c1 (picker cells sound) since 16:33:52 PST; behind it in the queue 341 (task 2022) and
+  339 (another project's bench). j19 needs 4 jobs (chain t1971-c21 of run 8152), then j20 (2 jobs, t1971-c21x), then
+  j21 (1 job, t1971-c21y: `next1971.sh <run 8173>/t1971-c21x.rc j21:4`).
+- Box room: 207134-207282 MiB free against the 206848 MiB start guard. Under it the chain sends nothing (rc 75): hand
+  off `waiting`, never a blx04 job for these.
+- Wake probe: `bash tt-project/t1971/probe-8173.sh` (exit 0: a job's rows are there and not yet posted, or t1971-c21y
+  has ended).
+- Next step, in this order as each is there: (1) j19: read /home/smarton/fasth3/data/t1971/c21-j19.sound.txt, post
+  'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08): ...' for fl5p4, st5p4, st10p4, tx10p4 with VERDICT lines
+  (tx10p4: 'proposal' or 'miss', never 'go'), touch c21-j19.read. (2) j20: read c21-j20.verdict.txt, post 'VERDICT
+  fl10p4 flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the per-seed tables (on a miss: the side-by-side
+  pairs, off left, on right; the coordinator takes the cell off), touch c21-j20.read. (3) j21: read c21-j21.sound.txt,
+  check lcm_on_device in out/c21-j21/clips.jsonl, post 'VERDICT tx10 sound 45-50: ...', touch c21-j21.read. (4) the
+  final table, a row a cell, and the hand-off.
