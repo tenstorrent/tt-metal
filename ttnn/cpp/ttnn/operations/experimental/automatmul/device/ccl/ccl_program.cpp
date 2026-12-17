@@ -422,8 +422,18 @@ Spec::Spec(
 
 void Spec::set_tb(uint32_t tb_, std::optional<uint32_t> tpp_) {
     tb = tb_;
+    // GCL3 debug hook CCL_DEPTH=n (A / B only, not priced): the gather readers' packets in flight (<= 15: one trid
+    // each), the ring nslot = max(12, n + 4)
+    if (const auto dh = debug::get("CCL_DEPTH"); dh && !(mode & (4 | 4096))) {
+        depth = std::clamp<uint32_t>(uint32_t(std::stoul(*dh)), 1, 15);
+        nslot = std::max<uint32_t>(12, depth + 4);
+    }
     tpp = (mode & (4 | 4096)) ? 2 : tpp_.value_or(gather_tpp(tb, Ktl, kbw, chunks, mc));
     segk = (ilv != 2 || uint64_t(chunks[0]) * kbw / (tpp * L) >= SEGK_MIN_PKTS) ? 0 : 1;
+    // GCL3 debug hook CCL_SEGK=0|1 (A / B only, not priced): forwarding per K block (0) or per chunk (1), ILV 2
+    if (const auto sh = debug::get("CCL_SEGK"); sh && ilv == 2 && !(mode & (4 | 4096))) {
+        segk = *sh == "1" ? 1 : 0;
+    }
 }
 
 void Spec::set_group(const RingGeo& g) {
