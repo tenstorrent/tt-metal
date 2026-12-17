@@ -38,15 +38,17 @@ def _run(monkeypatch, mesh_shape, seed):
     return completions, sent, held
 
 
-@pytest.mark.timeout(0)
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
 def test_seed_makes_sampling_repeatable(monkeypatch):
     _skip_unless_chips(1)
     assert _run(monkeypatch, (1, 1), seed=7) == _run(monkeypatch, (1, 1), seed=7)
 
 
 # One sampler for each mesh: a second open of a [1, 2] mesh in one process crashes.
-@pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_shape", [(1, 1), (1, 2)])
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("mesh_shape", [(1, 1), pytest.param((1, 2), marks=pytest.mark.multi_device)])
 def test_seed_gives_each_call_and_slot_its_own_seed(monkeypatch, mesh_shape):
     _skip_unless_chips(mesh_shape[0] * mesh_shape[1])
     _, sent, held = _run(monkeypatch, mesh_shape, seed=7)

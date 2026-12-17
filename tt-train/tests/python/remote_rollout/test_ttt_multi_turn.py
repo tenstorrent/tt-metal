@@ -345,7 +345,8 @@ def _record_prefill(monkeypatch, sampler):
     return calls
 
 
-@pytest.mark.timeout(0)
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
 def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
@@ -378,7 +379,8 @@ def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
         assert np.mean(np.abs(np.subtract(a_lp[:n], b_lp[:n]))) < 0.05
 
 
-@pytest.mark.timeout(0)
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
 def test_append_to_previous_rules(sampler, expect_error, monkeypatch):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
@@ -409,7 +411,8 @@ def test_append_to_previous_rules(sampler, expect_error, monkeypatch):
         sampler.generate_and_get_log_probs([[1], [1]], [4, 4], append_to_previous=True)
 
 
-@pytest.mark.timeout(0)
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
 def test_max_new_tokens_per_row(sampler):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
@@ -427,7 +430,8 @@ class _CallEachTurn(Qwen3ToolCallParser):
         return [ToolCall("calculator", {"expression": "17*23"})]
 
 
-@pytest.mark.timeout(0)
+@pytest.mark.requires_device
+@pytest.mark.timeout(600)
 def test_generate_masks_each_tool_response(sampler, monkeypatch):
     tok = sampler.tokenizer
     monkeypatch.setattr(sampler._worker, "_tool_call_parser", _CallEachTurn(tok))
