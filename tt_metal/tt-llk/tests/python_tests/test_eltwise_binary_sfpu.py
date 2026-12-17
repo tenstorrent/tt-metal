@@ -2943,6 +2943,7 @@ def _run_sfpu_add_top_row(
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
