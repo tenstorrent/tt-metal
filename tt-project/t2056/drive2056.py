@@ -1,5 +1,7 @@
 """Task 2056: decode tile overlap 64 (as served, arm `srv`) against 32 (`H3_VAE_TILE_OVERLAP=32`, arm `ov32`),
-same noise, one model load, arms alternated per seed. Lines: PASSLINE.md.
+same noise, one model load. Lines: PASSLINE.md.
+Plan: each arm a block of seeds 42-44 after one untimed clip of that arm (T2056_PLAN=alternate: per seed, as
+the Flash job ran).
 
 T2056_MODEL  flash (HyperFlow-Flash voice + picture, task ref2va, 6 forwards) | lx (LightX2V h3-fast, 4 forwards,
              start picture) | hf (HyperFlow h3-hyperflow, 8 forwards, start picture)
@@ -191,9 +193,15 @@ def _run(mesh_device):
     pipeline, prompt, kw, ladder = _build(mesh_device)
     _append({"row": "load", "load_s": round(time.perf_counter() - t0, 1), "ladder": ladder, "forwards": FORWARDS,
              "left_s": round(DEADLINE - time.time(), 1), **_host()})
-    todo = [s for s, arms in ORDER.items() if not all((ROOT / f"clip-{a}-s{s}.mp4").exists() for a in arms)]
-    plan = [("warm", a, WARM_SEED, r) for r in range(WARM_ROUNDS) for a in ARMS]
-    plan += [("timed", a, s, 0) for s in todo for a in ORDER[s]]
+    if os.environ.get("T2056_PLAN", "blocks") == "alternate":  # the Flash job of 12-16 (broker job 325) ran this
+        todo = [s for s, arms in ORDER.items() if not all((ROOT / f"clip-{a}-s{s}.mp4").exists() for a in arms)]
+        plan = [("warm", a, WARM_SEED, r) for r in range(WARM_ROUNDS) for a in ARMS]
+        plan += [("timed", a, s, 0) for s in todo for a in ORDER[s]]
+    else:  # coordinator 12-17 00:20 PST (rule of task 866): each arm a block, one untimed clip of that arm first
+        plan = [("warm", a, WARM_SEED, 0) for a in ARMS]  # the decode traced at each overlap
+        for a in ARMS:
+            left = [s for s in ORDER if not (ROOT / f"clip-{a}-s{s}.mp4").exists()]
+            plan += [("warm", a, WARM_SEED, 1)] + [("timed", a, s, 0) for s in left] if left else []
     need = 60.0
     for kind, arm, seed, rnd in plan:
         if (ROOT / "stop").exists() or time.time() + need > DEADLINE:

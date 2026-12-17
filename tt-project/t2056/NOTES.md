@@ -1,24 +1,62 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
-## State 2026-12-16 23:57 PST (run 8338)
-Done: PASSLINE.md (before any clip, commit a2e13c5176e7). Flash kit for blx04 written: drive2056.py (one process,
-both arms, key set in os.environ per clip, kept prompt and keyframe encodes forgotten before EVERY clip, seeds 42-44
-alternated, 2 warm rounds per overlap on seed 41, resumes per seed), job2056.sh (exit 0 done / 6 failed / 7 cut),
-chain2056.sh (chain_job on blx04, up to 3 sends), blx04-submit.sh (template, names only), env2056.yaml, fasth3_ab.py.
-Staged on blx04 (not in git): /home/smarton/fasth3/data/t2056/{tree-0f426385c2fe (git archive of the ltx-rt tip,
-COMMIT file), job, cwd, tmp, out/flash, in/flash (2052's voice inputs)}; build 91b739f8f40b.
-No job sent yet, no device seconds used.
+## State 2026-12-17 00:35 PST (end of run 8338; hand-off `waiting` on the cpu lock of yyz2-c21u08)
 
-Coordinator update 23:51 PST: forget the kept encodes before every timed clip in both arms (done in the driver);
-judge by decode-stage seconds, whole-clip saving only with each arm's encode rows; stop device scoring after a
-deciding miss; a reader that cannot read a clip is an error row; no CPU work on yyz2-c31u02 from 01:00 PST 12-17;
-yyz2-d26u08 cpu lock: wait at most 5 min, then nice 19 with a note.
+### Flash voice + picture (cell flash-voice-pair): DONE, verdict MISS on line 4, no 10 at once, no hand-over
+- blx04 broker job 325 (23:56:35-00:01:36 PST, exit 0, 301 s booked), one process, tree 0f426385c2fe (ltx-rt tip),
+  build 91b739f8f40b. Plan was alternated per seed (srv42 ov32-42 ov32-43 srv43 srv44 ov32-44) after 2 warm rounds
+  per overlap. Kept encodes forgotten before every clip. Every timed clip: 0 program cache misses, overlap seen
+  64 / 32, 6 forwards, 243 frames, sound bit-equal, no trace release line.
+- Arm switch check (coordinator 00:20 PST): first forward 2.549-2.561 s on every timed clip, after a switch or not
+  (the arms share the denoise), so no clip is left out of the steady rows.
+- Seconds (secs2056.py flash; host load 25-30): decode section srv 1.413 s, ov32 1.210 s, saving 0.203 s
+  (per seed 0.197 / 0.207 / 0.205); decode device part 0.67-0.69 s against 0.55-0.58 s; joining 0.01 s both.
+  Clip 16.308 against 16.095 s (encodes paid every clip: that is why it is above the 15.40 s on record);
+  per forward 2.37 s both arms. Gap to 8.0 s: 8.3 s at 64, 8.1 s at 32 with encodes paid.
+- Lines (judge2056.py flash, table in /home/smarton/fasth3/data/t2056/tmp/judge-flash.md; rerun to rebuild):
+  PSNR 43.72 / 43.46 / 43.78 dB; line 1 own-luma seam ratio at 32's column borders 1.087 / 1.014 / 1.018 (bar 1.10),
+  row borders 1.000 / 0.983 / 1.004; line 2 widest step of the difference 0.946 / 0.577 / 0.705 at 32's columns and
+  0.839 / 0.868 / 0.700 at rows (bar 2.48); line 6 background swim ratio 0.990 / 1.017 / 1.000 (bar 1.10);
+  motion row +0.73 / +0.35 / +0.23 %; loudness equal.
+  **MISS line 4**: hair band at frame 0 (share of the start picture) srv 0.9235 / 0.9208 / 0.9091, ov32 0.9125 /
+  0.9149 / 0.9019: seed 42 is 0.0110 lower, bar is 64's seed SD 0.0077; seeds 43 and 44 are lower too (0.0059,
+  0.0072) but inside. By PASSLINE a numeric miss with a clean look is still a miss.
+- NOT done for Flash: the looks of lines 3 and 10 (files under /home/smarton/fasth3/private/t2056/flash/, nobody has
+  looked yet), VBench (line 8 pending; list written by `vblist2056.sh flash` at
+  /home/smarton/fasth3/data/t2056/read/flash/vb.list, nothing scored; no CPU work on yyz2-c31u02 01:00-06:00 PST).
 
-Launch: `ttp detach flash2056 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2056/chain2056.sh`
-Result files: /home/smarton/fasth3/data/t2056/out/flash/{rows.jsonl, clip-<arm>-s<seed>.mp4, complete|failed},
-chain log /home/smarton/fasth3/data/t2056/chain-steps.log.
-Lane plan (lx, hf): tree-d6bd9cd803a3 on yyz2-c21u08 (2054's head; its diff to the tip touches no tile overlap code)
-with MINIMAX_H3_LOWRES_STEPS=0; files run2056-box.sh, stage2056-box.sh, chain2056-box.sh to write from 2054's.
+### LightX2V and HyperFlow on the lane: kit written, NOT staged, no job sent
+- run2056-box.sh <lx|hf> <budget>, stage2056-box.sh, chain2056-box.sh (written by a subagent from 2054's kit; bash -n
+  and killscan pass; I have not read them line by line: read run2056-box.sh's env block against the list in the
+  task summary before the first send). The stage run got exit 75: the box lock was held by Quad (task 16306).
+- drive2056.py now runs each arm as a block (warm srv, warm ov32, then per arm one untimed clip + seeds 42-44;
+  coordinator 00:20 PST, rule of task 866); `T2056_PLAN=alternate` gives the plan the Flash job ran.
+- Next: `tt-project/harness/bin/ttp lock --cpu yyz2-c21u08 -- bash tt-project/t2056/stage2056-box.sh`; then
+  `ttp machines change add yyz2-c21u08 "task 2056 data folder /mnt/raid/smarton/fasth3-c21u08/t2056 ..." --undo
+  "rm -rf /mnt/raid/smarton/fasth3-c21u08/t2056" --expires <t>`; a `scale: <t> vs <t> | ... | ...` note; then
+  `tt-project/harness/bin/ttp detach lane2056 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t2056/chain2056-box.sh`.
+- Coordinator 00:02 PST: chip 6 of yyz2-c21u08 showed a device failure signature at 23:57 PST; the broker's check
+  passed. A job of ours there that fails with a device error, or whose first clip does not match its twin, gives no
+  rows: write its true code and send that job to blx04's broker with a reason line. No reset by us.
+- After each model: `read2056.sh <model>` (115 s for Flash), `secs2056.py <model>`, `judge2056.py <model>`; the looks;
+  VBench through fasth3-score only when no deciding line missed; ROWS note per model; on a pass the 10 at once job
+  (tt-project/t2055's kit, both arms, encodes forgotten) and the hand-over file (key per worker type and the
+  hotswap path, lowest commit 86f0e94e2667, `git merge-base --is-ancestor` against the tree serving runs, what must
+  be warmed).
+
+### Readers (written by a subagent, run on all six Flash clips)
+lib2056.py, pic2056.py, seam2056.py, crop2056.py, read2056.sh, secs2056.py, judge2056.py, vblist2056.sh; all on blx04
+through fasth3-cpu. Results /home/smarton/fasth3/data/t2056/read/<model>/, pictures
+/home/smarton/fasth3/private/t2056/<model>/. Untested: lx and hf, `--vbench` with real fasth3-score logs.
+
+### Kept from before
+Coordinator 23:51 PST: forget the kept encodes before every timed clip (done); judge by decode-stage seconds,
+whole-clip saving only with each arm's encode rows; stop device scoring after a deciding miss; a reader that cannot
+read a clip is an error row; yyz2-d26u08 cpu lock: wait at most 5 min, then nice 19 with a note.
+Found while staging: the tree export needs `tt_py_test_utils_common` beside models, tests, conftest.py, pytest.ini;
+the driver must sit outside the project root for `-p conftest --rootdir` (else `--tt-arch already added`);
+`ttp detach` needs a note of the form `scale: 10m vs 60m | ... | ...` first.
+Links: commits as https://github.com/tenstorrent/tt-metal/commit/<sha>.
 
 Facts read (read only):
 - ltx-rt tip 0f426385c2fe: `policy.vae_tile_overlap` returns int(H3_VAE_TILE_OVERLAP) for every job when the key is
@@ -43,4 +81,3 @@ Kits to copy from (never edit there): tt-project/worktrees/t2054/tt-project/t205
 tt-project/worktrees/t2052/tt-project/t2052 (blx04 Flash voice job), tt-project/t2010 (HyperFlow on the lane),
 tt-project/t2055 (10 at once).
 
-Next step: post the `scale:` note, launch the Flash chain, then write and stage the lane kit and the readers.
