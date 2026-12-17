@@ -2680,8 +2680,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // PLN2 (DESIGN.md 2.51, PLN-2): the fused bias read. mm2d_in1_sender_writer (SKIP_MCAST) reads the core's pcn bias
     // tiles after its K loop, on the in1 RISC that then writes the output: pcn page issues (C_ISS1_REQ) and one lone
     // DRAM page's round trip (L_PAGE_DRAM, its fixed part at the clock as L0), from the core's last in1 landing. The
-    // compute's first bias pass (mm2d_compute: cb_wait_front(bias) at the last block's first subblock) waits for it, and
-    // the writer starts after it
+    // compute's first bias pass (mm2d_compute: cb_wait_front(bias) at the last block's first subblock) waits for it,
+    // and the writer starts after it
     const double bias_lat =
         cfg.bias ? double(pcn) * C::C_ISS1_REQ / fk + noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f) : 0.0;
     // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence in place of the last

@@ -1671,11 +1671,11 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         p.mc1c = mcast_col_us(B1, nby - 1, 1e-3);
         p.fl1c = 0.0;
     }
-    // PLN2 (DESIGN.md 2.51, PLN-2): the fused bias read itself. After its K loop the in1 sender reads its pcn bias tiles
-    // (pcn page issues, C_ISS1_REQ each, and one lone DRAM page's round trip), holds its RISC on their barrier, waits
-    // for the receivers' bias credits (sent when their last in1 block landed: one semaphore packet) and multicasts the
-    // pcn tiles with their flag (as an in1 block's mc1 / fl1); the receivers' compute waits for them at the last
-    // block's first bias pass, the writers (the in1 sender's RISC, the receivers' writer) start after them
+    // PLN2 (DESIGN.md 2.51, PLN-2): the fused bias read itself. After its K loop the in1 sender reads its pcn bias
+    // tiles (pcn page issues, C_ISS1_REQ each, and one lone DRAM page's round trip), holds its RISC on their barrier,
+    // waits for the receivers' bias credits (sent when their last in1 block landed: one semaphore packet) and
+    // multicasts the pcn tiles with their flag (as an in1 block's mc1 / fl1); the receivers' compute waits for them at
+    // the last block's first bias pass, the writers (the in1 sender's RISC, the receivers' writer) start after them
     if (cfg.bias) {
         const double bb = double(pcn) * double(cfg.bias_tb);
         p.bias_rdc = double(pcn) * C::C_ISS1_REQ;
@@ -1811,8 +1811,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     }
     b.mc1 = mc1;
     b.fl1 = p.fl1c / fk;
-    if (p.bias_rdc >= 0.0) {  // PLN2 (PLN-2): the bias read's chain on the in1 sender (blk_pre); every read but the last
-        // holds the in1 chain before the next output block's K loop (spread over the K blocks, as PLN's split)
+    // PLN2 (PLN-2): the bias read's chain on the in1 sender (blk_pre); every read but the last holds the in1 chain
+    // before the next output block's K loop (spread over the K blocks, as PLN's split)
+    if (p.bias_rdc >= 0.0) {
         b.bias_lat = std::max(p.bias_rdc / fk + noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f), b.sem) +
                      p.bias_mcc / fk + b.fl1;
         if (p.bias_nrd > 1.0) {

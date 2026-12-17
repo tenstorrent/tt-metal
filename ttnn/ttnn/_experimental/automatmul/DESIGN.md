@@ -9957,6 +9957,89 @@ Planning (one thread, cold) max 85.5 ms (glx q27_qkvg_p128 prep; 435b97704d4 102
 KRESP_PASSES removed; noc.cpp door_hol_frac(k) exact, portfair / portfair_finish removed; cost1d.cpp door_fluid;
 cost_bands_sim.cpp and cost2d.cpp the bias split; _debug.py hook KRESP removed. No kernel changed.
 
+### 2.51 The price in AICLK cycles non-increasing at every clock; the fused bias read priced; the tile-read trb at ibw < 8 (PLN2, 2026-12-17)
+
+Branch `tcheda/automatmul-pln2` (PLN's db3f2740460 merged with 435b97704d4, §2.50). Closes §4 PLN-2 and PLN-3;
+PLN-4 below. Offline harness `scratchpad/pln2/h` (pharn over the 332 / 498 suites, fabric off and on; acc1 = the 551
+accuracy set with FIT's AMM_FIXF pin and W32B's per-record in1-sender pin; monof2.py / dtest.py the clock scans).
+
+**PLN-3: trb_m32 in place rose in cycles as the clock fell. Two terms.** The scan (§2.50) found trb_m32's 1D price
++7.4 % in cycles from 0.9 to 0.8 GHz; at 25 MHz steps the forced pcn 1 ibw 32 tt config read 29265 / 31839 cycles at
+0.9 / 0.875 GHz. The term is il_starve (BLK-1b, §2.46): with the hook 1D_ILSTV=0 the rise is gone. Its trace (per block,
+F = the fast readers, S = the slowest, the busiest door's FIFO):
+- **a unit mismatch.** S enters the door column's queue when the backlog ahead of it falls to the queue's capacity, C
+  requests: Cw = C x door_cyc / 4. door_cyc is the channel's time per read (rd_b / (CH_GBPS / f): falls with the clock),
+  but the backlog is counted in DF, the busiest door's block at its served rate Rb / nb, and Rb is the busiest of three
+  bounds: here the response link (link x FL, cycles at any clock). So at a lower clock the same C requests were worth
+  fewer cycles of DF's reads and S was starved one block earlier (at 0.875 GHz S's block 4 waited behind F's blocks 5
+  and 6, +2.5 k cycles). Fixed: the queue drains at the served rate, rd_cyc = max(door_cyc, Rb / nbmax) per read (=
+  door_cyc where the channel binds, so the channel-bound trb prices do not move).
+- **a race in the admission test.** With Cw consistent the forced config still rose 0.85 -> 0.825 GHz (29079 -> 31703):
+  in0 block 4's delivery came 7 cycles earlier at 0.825 GHz (its door share D0w and L0 shrink with the clock) and so
+  F's block 5 reached the queue 27 cycles before S's admission instead of 7 after it, and S waited behind two F blocks.
+  The admission is strict priority for the near inputs (288011's zones: the far row lands block 3 after the fast rows'
+  blocks 3-5), so whether S waits behind a whole F block turns on a few cycles: a race, not monotone in the clock. Every
+  input of il_starve is non-increasing in cycles as the clock falls (the door, channel and in0 read terms are bytes at
+  CH_GBPS / f or a ns part; link, issue, round trip, credit, multicast and compute terms are cycles), so its schedule at
+  a clock g is feasible at every f < g (§2.50's argument). The price takes that bound: il_starve evaluated on a 25 MHz
+  grid (STV_F_STEP, a numerical resolution) from the grid point at or above f up to F_MAX, the least in cycles; between
+  grid points il_starve is its value at the grid point above (an upper bound: the door terms of at most one step more).
+  Note: the bound assumes the device could run the higher clock's schedule; strict-priority hardware can itself be
+  slower at a lower clock (a scheduling anomaly). Not measured (forcing AICLK needs the user's OK); the price stays the
+  feasibility bound, as door_kresp's (§2.50).
+- **the door factor between kresp_clock's grid points (found by the same scan at 25 MHz).** door_kresp's door time is
+  made non-increasing on its 0.1 GHz grid (§2.50), but ch_time_us applied the factor of the nearest grid point to the
+  channel time at f: just below a rounding boundary the factor of the grid point below (larger) met a channel time
+  computed above it, a saw of up to +7 % in cycles at each half step (sub84 prep forced pcn 3 ibw 8 near: 17102 ->
+  16741 -> 16381 -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz; every door-bound strip config
+  saws; test_automatmul_door_clock's configs rose up to 5.5 % between its 100 MHz points). Fixed (ch_time_us): the
+  door's time at f = min(s(g_dn) x its channel time at f, T(g_up)): the factor of the grid point at or below f on the
+  channel time at f (increasing in f within a cell), capped by the door time of the grid point at or above f (feasible
+  at f). At grid points it equals T(g), as before; between them it is non-decreasing in f, and at each grid point the
+  two sides meet (s(g_dn) t(g) = T(g) <= T(g_up)), so the door time in cycles is non-increasing as the clock falls at
+  every clock.
+- Scan after (monof2.py, 105 1D-picked cases forced 1D, 23 clocks 1.35 ... 0.8 GHz in 25 MHz steps): 0 rises (before:
+  36; the one listed at 1.25 GHz is the 3-decimal print). dtest.py (test_automatmul_door_clock's configs on QB2 and
+  Galaxy, 25 MHz steps): 18 / 18 non-increasing (before: 14 rising). Test: `test_automatmul_door_clock.py` now steps
+  25 MHz and adds `test_trb_inplace_cycles_nonincreasing` (trb_m32 in place: the planner's pick, pcn 1 ibw 32 tt, pcn 1
+  ibw 16 amm).
+- 830 / fabric on, against the merged base: PLN-3's two il_starve terms move no pick (trb prices +0.1-1.2 %: the grid
+  round-up). The door factor moves 5 picks (all 1D, door-bound sub-device / near cells) and 9 prices:
+
+  | cell | before (priced) | after (priced) | device record |
+  |---|---|---|---|
+  | qb2 sub86o_m32 prep d1 / d2 / d3 | 2/16 tt blind (12.383) | 2/8 tt near (12.347 / 12.379 / 12.379) | 289411: near 13.163 / 13.018 / 13.027 vs blind 13.225 / 13.250 / 13.242 us: **the move is 0.5-1.8 % faster** (PLN's PLN-5 cells) |
+  | qb2 sub86o_m32 prep, fabric on | 2/8 tt near (13.271) | 2/8 amm near (13.024) | DEVICE_FAB_QB2 |
+  | glx il_q27_inproj_m128 prep, fabric on | 2/32 amm near (72.267) | 2/16 amm near (72.502) | DEVICE_FAB_GLX |
+
+  Prices only: qb2 sub84 prep -2.9 % (d1-d3 -1.4 %), glx sub84 prep +1.1 %, qb2 sub86o prep -1.9 %, qb2 t5120 prep
+  +0.5 %, qb2 il_q27_inproj fabric +0.1 %. Accuracy (551): stamped -0.00922 / 0.06465 -> -0.00925 / 0.06460 (glx
+  il_q27_inproj +0.026 / +0.011 and glx sub84 -0.016 closer), solved +0.00450 / 0.05569 -> +0.00448 / 0.05580 (qb2
+  sub84 prep pcn 3 ibw 8 -0.076 -> -0.105 at its solved clock: the sub-device door model's known light side, PLN-5).
+
+**PLN-2: the fused bias read, priced from its data movement.**
+- 2D (mm2d_in1_sender_writer FUSE_BIAS; simple_span, and the simulate / project tails): after its K loop the in1
+  sender reads its pcn bias tiles (pcn page issues at C_ISS1_REQ and one lone DRAM page's round trip L_PAGE_DRAM),
+  holds its RISC on their barrier, waits for the receivers' bias credits (sent when their last in1 block landed: one
+  semaphore packet, b.sem) and multicasts the tiles with their flag (mcast_us / mcast_col_us of pcn bias tiles, fl1).
+  bias_lat = max(read, sem) + multicast + flag, from the in1 sender's last block: its delivery on the in1 chain (B0 +
+  (nbt - 2) x its period + its last interval) or, when slot-gated, at most last_start - (nslot1 - 1) t_blk + sem + the
+  read, multicast and flag (and never after last_start). The last block's first bias pass (mm2d_compute's
+  cb_wait_front(bias) at subblock 0) waits for it: avail(j) >= b_rdy + (j + 1) x the epilogue pass; the writers (the in1
+  sender's RISC; the receivers after their bias flag) start after it. With nobw > 1 every read but the last holds the
+  in1 chain before the next output block's K loop: bias_lat x (reads - 1) / (nob x nb) on iss1 (as PLN's split).
+- 1D (SKIP_MCAST: each core reads its own pcn tiles after its K loop, on the in1 RISC that then writes): bias_lat =
+  pcn x C_ISS1_REQ + L_PAGE_DRAM from the core's last in1 landing (span_of: the reader's last landing r1; span_closed:
+  block nb - 1's delivery on the strip chain, or after its slot frees, never after the last block's start).
+- GATHER (l1s_astream.cpp reads the output core's w bias pages before its stream, as astream_out): priced by PRV-5's
+  BANDS term, which skipped an L1 input because its page terms were the L1 activation's. Now page_terms_at gives the
+  DRAM page terms for a page of the bias tile's bytes (the same PAGE_NOC mechanism) and the L1-input program pays them.
+- No constant added (C_ISS1_REQ, L_PAGE_DRAM, mcast_us, fl1, sem, C_PG_ISSUE_DRAM: existing measured terms). 830 runs,
+  fabric on, 551: no price moves. On every suite cell the read is hidden behind the last block (2D bias_m32 forced: the
+  bias lands 0.72 us after the last in1 block, against 0.70 us of the first subblock's compute; the writers' tail binds).
+
+PLN-4 and DEVICE_CHECK below.
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
