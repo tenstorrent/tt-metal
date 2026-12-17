@@ -7,7 +7,7 @@
 # what is finished. Jobs of other FastH3 tasks that run or wait in the broker go first: this chain waits for them.
 # After each job the rows, logs and exported clips come back to blx04 and the exports leave the box.
 # Order: j1 (srv 8 + 3, fast31a, e41, e51, e31cs: single clips, seeds 42-44, kept) -> j2 (fast31x10, e41x10, e51x10:
-# 10 at once) -> j3 (fast31x10, e31csx10: 10 at once). T2062_ONLY=<job>: only that job.
+# 10 at once) -> j3 (fast31x10, e31csx10: 10 at once). T2062_ONLY="<job> ...": only those jobs.
 # Nothing is sent 12:50-21:00 PST 12-17 (Quad's fault rounds on the box).
 # The readers (pairs, rows, flicker, background, VBench, seconds) are not run here: they are run once the rows are in.
 # Exit: 0 the jobs ran, 6 a job failed, 7 a job not done in its tries,
@@ -82,7 +82,7 @@ W2="ErosMax fast recipes 10 s first + last, 10 requests at once: fast 3 + 1 as s
 W3="ErosMax fast recipes 10 s first + last, 10 requests at once: fast 3 + 1 as served and 3 + 1 with the colour step and second-pass sound by key"
 say "chain start (tries $J1 $J2 $J3, only '${T2062_ONLY:-all}')"
 for j in j1 j2 j3; do
-  [ -z "${T2062_ONLY:-}" ] || [ "$T2062_ONLY" = $j ] || continue
+  case " ${T2062_ONLY:-j1 j2 j3} " in *" $j "*) ;; *) continue ;; esac
   [ ! -e $D/out/$j/done ] || { say "$j: done already"; continue; }
   case $j in j1) n=$J1; w=$W1 ;; j2) n=$J2; w=$W2 ;; *) n=$J3; w=$W3 ;; esac
   runjob $j "$n" "$w"; c=$?

@@ -27,8 +27,8 @@ done
 echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') chain $NAME starts (waited $n min): sending $*" | tee -a $Q/chain-steps.log
 for step in "$@"; do
   IFS=: read -r L TRIES <<< "$step"
-  timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-c21u08 true > /dev/null 2>&1
-  echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') route test to yyz2-c21u08 before $L: rc $? (0 = up; the jobs stay on blx04)" | tee -a $Q/chain-steps.log
+  timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-c21u08 true > /dev/null 2>&1; RT=$?
+  echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') route test to yyz2-c21u08 before $L: rc $RT (0 = up; the jobs stay on blx04)" | tee -a $Q/chain-steps.log
   ok=6
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec

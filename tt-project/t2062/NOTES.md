@@ -42,17 +42,27 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
 (job files, inputs, tree-0f426385c2fe as hard links of the lane's tree-d6bd9cd803a3 + 4 files), chain2062-box.sh
 (j1 -> j2 -> j3, copy back to /home/smarton/fasth3/data/t2062/out/<job>, state file box-chain.state there).
 
-## State (03:20 PST 12-17)
-- Box: blx04, through its broker (coordinator update 03:10 PST: the route to yyz2-c21u08 is down, loopback forward
-  refused; tests 03:05, 03:10 and 03:14 PST). Nothing of this task was staged on the lane (stage job rc 7, no ledger
-  entry needed). yyz2-c31u02's route is down too.
+## State (03:25 PST 12-17)
+- Box: blx04, through its broker (coordinator update 03:11 PST: the route to yyz2-c21u08 is down, loopback forward
+  refused; tests 03:05, 03:10, 03:14 and 03:19 PST, rc 255). Nothing of this task is staged on the lane (two stage
+  tries failed at the first ssh, no ledger entry needed). yyz2-c31u02's route is down too.
 - blx04 kit (copies in /home/smarton/fasth3/data/t2062/job/): run2062.sh (the job body: `bash run2062.sh <budget s>
   <job>-<try> [check]`, exit 0 done, 7 cut: send again, 6 failed, 3 missing file), blx04-submit.sh (the template,
-  names changed), chain2062.sh (`bash chain2062.sh <name> j1:3 j2:3 j3:3`), env2062.yaml. Tree
+  names changed, mode +x), chain2062.sh (`bash chain2062.sh <name> j1:3 j2:3 j3:3`), env2062.yaml. Tree
   /home/smarton/fasth3/data/t2055/tree-0f426385c2fe, build 91b739f8f40b. Collect-only check of j1, j2, j3 passed there.
-- Chain: detach name `t2062-blx04` of run 8367 (`bash chain2062.sh c1 j1:3 j2:3 j3:3`), due 07:15, reason line as the
-  coordinator wrote it. State: /home/smarton/fasth3/data/t2062/{c1.state, chain.log, chain-steps.log, c1.done (the
-  chain's rc)}; rows and clips: /home/smarton/fasth3/data/t2062/out/<job>/.
+- Chain running: detach name `t2062-blx04c` of run 8367 (`bash chain2062.sh c3 j1:3 j2:3 j3:3`), due 07:15, reason
+  line as the coordinator wrote it. Log and rc: tt-project/state/runs/8367/t2062-blx04c.{log,rc}. State:
+  /home/smarton/fasth3/data/t2062/{c3.state, chain.log, chain-steps.log, c3.done (the chain's rc)}; rows and clips:
+  /home/smarton/fasth3/data/t2062/out/<job>/ (`done` when a job is whole).
+- No device job of this task has been sent yet (03:22 PST): each submit is refused while task 2058's chain has a job
+  running or waiting on blx04 ("1 other FastH3 job(s) already run or wait there"); the chain retries every 30 s, up
+  to 600 times. Equal promised times (07:15): the first to retry between the other chain's steps goes.
+- Earlier launches, all ended with nothing sent: `t2062-blx04` (c1: blx04-submit.sh was not executable),
+  `t2062-blx04b` (c2: j1 only, stopped by me), `t2062-lane` (lane staging, failed at ssh). Cause of c2 and the lane
+  try: the route test line printed the exit code of `date`, not of ssh, so the log said the route was up at 03:16
+  and 03:17 PST when it was down (fixed: `; RT=$?`; a correction line is in chain-steps.log).
+- First reply to note 66b2e2f9d47efc9b sent 03:21 PST (note id 8faeab0db2c47d56): box change, 3 jobs, about 19
+  box-minutes, first pairs between 03:45 and 06:15 PST by estimate, rows by 07:15 PST.
 - Read kit (copies of task 2055's, names changed): after2062.sh, gate2062.py, pairs2062.py, judge2062.py, secs2062.py,
   rows2062.py, pic2062.py, misses2062.py, crop2062.py, flk2062.py, flkframes2062.py, stage-pic2062.sh,
   stage-flk2062.sh, words2062.sh; PASS-LINES.md is task 2055's written lines, unchanged.
