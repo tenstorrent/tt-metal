@@ -883,3 +883,20 @@ def test_compare_fp32_with_bf16_is_exact(device, a_val):
             out = ttnn.to_torch(ttnn_function(tx, ty, dtype=ttnn.float32))
             ref = golden(x, y).float()
             assert torch.equal(out, ref), f"{ttnn_function.__name__}: got {out[0, 0, 0, 0].item()}"
+
+
+@pytest.mark.parametrize("other_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("fp32_first", [True, False])
+def test_squared_difference_fp32_with_narrow_float_is_exact(device, other_dtype, fp32_first):
+    # b = 2.25 is exact in every narrow format and a - b = 2^-11 is below their precision; the exact result is 2^-22.
+    a = torch.full((1, 1, 32, 32), 2.25 + 2.0**-11)
+    b = a.to(torch.bfloat16)
+    ta = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tb = ttnn.from_torch(b, dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.to_torch(tb).float()
+    x, y, tx, ty = (a, b, ta, tb) if fp32_first else (b, a, tb, ta)
+
+    out = ttnn.to_torch(ttnn.squared_difference(tx, ty, dtype=ttnn.float32))
+
+    ref = ttnn.get_golden_function(ttnn.squared_difference)(x, y)
+    assert torch.equal(out, ref), f"got {out[0, 0, 0, 0].item()}, expected {ref[0, 0, 0, 0].item()}"
