@@ -97,6 +97,6 @@ for ARM in "$@"; do
     || { say "judge failed for $ARM"; rc=2; }
 done
 python3 $T/secs1998.py $O/clips.jsonl > $D/read/secs-$JOB.txt 2>&1 || { say "secs failed"; rc=2; }
-[ $JOB != j5 ] || python3 $T/secs1998.py $O/clips.jsonl srv+srv2 sol12+sol12r > $D/read/secs-$JOB-joined.txt 2>&1
+case $JOB in j5|j6) python3 $T/secs1998.py $O/clips.jsonl srv+srv2 sol12+sol12r > $D/read/secs-$JOB-joined.txt 2>&1;; esac
 say "done rc=$rc: $D/read/{$(echo "$@" | tr ' ' ',')}/judge-*.txt $D/read/secs-$JOB.txt sheets $SHEETS"
 exit $rc

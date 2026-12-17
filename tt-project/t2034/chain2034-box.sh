@@ -71,8 +71,8 @@ runjob() { # $1 job, $2 tries, $3 what -> 0 done; 6, 7, 75 or 3 as in the head
 
 TRIES=${1:-3}; rc=0
 say "chain start (tries $TRIES), stamp '$T1998_STAMP'"
-runjob j5 "$TRIES" "ErosMax web default 10 s: as served against Sol on full forwards 1-2 (full 3 dense), same noise" || { c=$?; say "j5 ended with $c: stop"; exit $c; }
-python3 $H/gate1998.py $D/out/j5 sol12 srv srv2 >> $D/box-chain.state 2>&1 || { say "gate j5 missed"; rc=5; }
-bash $H/after1998.sh j5 sol12 >> $D/after-j5.log 2>&1; say "after1998 j5 rc=$?"
+runjob j6 "$TRIES" "ErosMax web default 10 s: as served against Sol on full forwards 1-2 (full 3 dense), same noise" || { c=$?; say "j6 ended with $c: stop"; exit $c; }
+python3 $H/gate1998.py $D/out/j6 sol12 srv srv2 >> $D/box-chain.state 2>&1 || { say "gate j6 missed"; rc=5; }
+bash $H/after1998.sh j6 sol12 >> $D/after-j6.log 2>&1; say "after1998 j6 rc=$?"
 say "chain done rc=$rc"
 exit $rc

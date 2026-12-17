@@ -194,7 +194,14 @@ JOBS = {
     "j1": _J1,
     "j4": _J1,
     # task 2034: as served, Sol on full forwards 1-2 (exported), then both again (seconds only)
+    # j5's sol12 clips were not exported (an arm named ...2 was skipped by the export test): j6 is the same job again
     "j5": [
+        _web("srv", DENSE),
+        _web("sol12", SOL12),
+        _web("srv2", DENSE, export=False),
+        _web("sol12r", SOL12, export=False),
+    ],
+    "j6": [
         _web("srv", DENSE),
         _web("sol12", SOL12),
         _web("srv2", DENSE, export=False),
@@ -289,7 +296,7 @@ def order(cell, first):
                 "side": clip["arm"].rsplit("-", 1)[1] if cell["pair"] else ("on" if cell["on"] else "one"),
                 "round": rnd,
                 "shift": 10 * rnd + clip["seed"] - 41 if timed else 100 + len(out),
-                "export": bool(timed and rnd == 1 and cell["export"] and EXPORT and not clip["arm"].endswith("2")),
+                "export": bool(timed and rnd == 1 and cell["export"] and EXPORT and clip["arm"] != "srv2"),
             }
         )
     return out
