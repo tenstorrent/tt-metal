@@ -26,7 +26,17 @@ Review only, no push. Tip of origin/ltx-rt at 16:51 PST: 525bece48c3f.
   and -12.4 LUFS are not from the fix (open with task 2003).
 - Left: checks record state/pushes/t2003-20261217-002856-3915854, cuts, verdict line.
 
+## State at 17:06 PST 12-16
+- Job 343 (yyz2-c21u08, tag q2, 259 s, ended 16:55 PST): the spec's proof passed (data/t2022/judge-lane.txt):
+  default path steps on the device in both stages, off key on the host, no failed row, timed misses 0.
+- Pair 2: checks record state/pushes/t2003-20261217-002856-3915854 (head 525bece48c3f, pushed); seeds 43/44: extra
+  words 29 and 26 with the fix against 40 and 27 without (task 2003, jobs 239/243): no seed worse. Verdict: pass.
+- Job 346 (tag p1, job r4: unset against =1, same bytes) sent 17:01 PST by chain t2022-lane3; result in
+  data/t2022/judge-lane-r4.txt, lane-r4.state, state/runs/8180/t2022-lane3.rc. judge2022b.py reads its rows.
+- Tip re-fetched 17:03 PST: 525bece48c3f, four commits after the serve line.
+
 ## Next
-1. Read judge-lane.txt; send r4; `ttp note` verdict 1 ('serve line may move to 02218692c3c6...: yes|no').
-2. Pair 2 checks + verdict note ('serve line may move to 525bece48c3f...').
-3. Re-fetch tip; remove t2022 + tree-02218692c3c6 from the box, close ledger 11226; result.json.
+1. Read job 346's result (above files); on a refusal or failure end with the verdict of job 343 and name it owed.
+2. `ttp note` the two lines: 'serve line may move to 02218692c3c6...: yes', '... 525bece48c3f...: yes'.
+3. Re-fetch tip; remove t2022 + tree-02218692c3c6 from the box, close ledger 11226; tp-commit --check; result.json
+   (message for chat c3897f6, no_push, metrics.reviewed_head 525bece48c3f).
