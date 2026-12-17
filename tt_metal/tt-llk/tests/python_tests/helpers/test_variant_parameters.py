@@ -161,6 +161,14 @@ class MATMUL_IN1_ALT(TemplateParameter):
 
 
 @dataclass
+class MATMUL_PROD_KEYS(TemplateParameter):
+    """The forms of a cell are the ones the ttnn kernels select (helpers/matmul_prod_keys.py): no fused post flip, which ttnn does not run."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_PROD_KEYS"
+
+
+@dataclass
 class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
     pack_untilize_benchmark: PackUntilizeBenchmark
 
