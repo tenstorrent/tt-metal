@@ -77,6 +77,10 @@ class MoE:
                 sc = stream.fit_mux_rows(mesh, sc)
         self.sc = sc
         self.placement = stream.lane_placement(mesh, cfg, sc)
+        precision = dict(w_dt=cfg.w_dt, x_dt=cfg.x_dt, h_dt=cfg.h_dt, fidelity=cfg.math_fidelity)
+        if eight:
+            # Resident BFP8 weights leave room for two BF16 H rows and four X blocks.
+            precision.update(NS=2, NX=4)
         self.y = empty(mesh, [n, lc.H])
         self.bar = ttnn.zeros([1, 1, 32, 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
         if c > 1:
@@ -87,11 +91,11 @@ class MoE:
             self.hout = head.head_outputs(mesh, lc)
         if hybrid:
             self.table, pos = ep.lane_tables(mesh, cfg, sc)
-            self.scfg = shared.SharedConfig(T=n, S=c + 1, KSH=c, avoid=tuple(ep.port_cores_xy(self.res)))
+            self.scfg = shared.SharedConfig(**precision, T=n, S=c + 1, KSH=c, avoid=tuple(ep.port_cores_xy(self.res)))
             self._init_hybrid(pos)
         else:
             self.table = schedule.make_tables((8, 4), cfg, sc)
-            self.scfg = shared.SharedConfig(T=n, S=lc.K, KSH=lc.K, row0=2)
+            self.scfg = shared.SharedConfig(**precision, T=n, S=lc.K, KSH=lc.K, row0=2)
             self.result = ttnn.zeros(
                 [n * lc.K + 16, lc.H],
                 dtype=ttnn.bfloat16,

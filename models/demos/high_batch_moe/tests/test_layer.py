@@ -71,7 +71,7 @@ def make_case(plan, bits):
     gen = torch.Generator().manual_seed(1234)
     lc = plan.lc
     router = torch.eye(lc.H, lc.nexp, dtype=torch.bfloat16)
-    shared = [exact_weights(*shape, gen=gen) / 2 for shape in [(lc.H, lc.IS), (lc.H, lc.IS), (lc.IS, lc.H)]]
+    shared = [exact_weights(*shape, gen=gen, bits=bits) / 2 for shape in [(lc.H, lc.IS), (lc.H, lc.IS), (lc.IS, lc.H)]]
     pools = exact_weights(32, POOL_TILES * 32, 32, gen=gen, bits=bits)
     packed = expert_slices(plan.mesh, pools, expert_pages(plan.cfg, plan.sc, 20), plan.cfg.w_dt)
     plan.bind(router, *shared, packed)
@@ -115,6 +115,9 @@ def test_layer(mesh_device, method, bits, expect_error):
     torch.set_num_threads(4)
     plan = MoE(mesh_device, 728, method, bits)
     pools, shared = make_case(plan, bits)
+    assert plan.w13.dtype == plan.w2.dtype == plan.cfg.w_dt
+    assert plan.scfg.fidelity == plan.cfg.math_fidelity
+    assert (plan.scfg.x_dt, plan.scfg.h_dt) == (plan.cfg.x_dt, plan.cfg.h_dt)
 
     def host(x):
         return ttnn.from_torch(

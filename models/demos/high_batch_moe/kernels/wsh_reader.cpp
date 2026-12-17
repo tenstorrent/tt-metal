@@ -11,7 +11,8 @@
 //      then, once acknowledged, + 1 on the slot's arrival count at the hub. No slot credits: a core's h row i needs
 //      all its x blocks of row i, and the hub multicast the last one once every cluster core had popped block
 //      NB (i + 1) - NX; with NX <= 2 NB - 1 that is in row i - 1, so every core is in the gate/up of row i - 1 or
-//      later and has finished the down of row i - 3 (NS = 3): the hub's multicast of row i - 3 has left;
+//      later and has finished the down of row i - 3 (NS = 3): the hub's multicast of row i - 3 has left.
+//      With NX < NB every core has entered row i and finished down i - 2, so two H slots suffice.
 //   QR h ring: push row q (CB 2, KTD tiles) once the hub's flag of slot q % NS reads q + 1;
 //   QY rows out: each row-major row tile of CB 17 (32 rows x DC * 32 columns) to the result rows t S + KSH at column
 //      tile C0, posted writes (no acks into the rectangle), tokens t < T only; fenced at the end by an acknowledged

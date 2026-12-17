@@ -18,7 +18,7 @@ class SharedConfig:
     GC: int = 46  # cores a cluster
     NCL: int = 2
     BK: int = 24  # x block (K-tiles): larger blocks, fewer multicasts
-    NX: int = 9  # x ring blocks (<= 2 KT / BK - 1: the h ring's no-credit bound)
+    NX: int = 9  # x ring blocks (< (NS - 1) * NB: the h ring's no-credit bound)
     NS: int = 3  # h ring rows
     NF: int = 1  # x feeders a cluster (the hub, then the rectangle's other cores without weights; more feeders put
     # more multicast sources into the rectangle: slower)
@@ -96,9 +96,10 @@ def build_shared(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t):
 def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     """The shared expert's kernels, CBs, semaphores, io tensors, stamps, active cores and clusters (a dict). fold (ws_fold):
     the cluster cores send their rows into the end cores' L1 rings instead of res_t (wsh_reader.cpp WSH_FOLD): a dict of
-    ends (per cluster its end cores, logical), ring, flags (end cores' L1 addresses), fcred, fscr (L1 tensors on the
+    ends (per cluster its end cores, logical), flags (end cores' L1 addresses), fcred, fscr (L1 tensors on the
     active cores)."""
-    assert cfg.PAIRS % cfg.GC == 0 and cfg.KT % cfg.BK == 0 and cfg.NX <= 2 * cfg.NB - 1 and cfg.NS == 3
+    assert cfg.PAIRS % cfg.GC == 0 and cfg.KT % cfg.BK == 0
+    assert cfg.NS in (2, 3) and 0 < cfg.NX < (cfg.NS - 1) * cfg.NB
     KT, KTD, HT, BK, NX, NS, GC, NPAIR = cfg.KT, cfg.KTD, cfg.HT, cfg.BK, cfg.NX, cfg.NS, cfg.GC, cfg.NPAIR
     GW = 2 * NPAIR
     cl = clusters(mesh, cfg)
@@ -108,7 +109,13 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
     xtile, htile = TILE_BYTES[cfg.x_dt], TILE_BYTES[cfg.h_dt]
     w16 = lambda n: sharded_l1(mesh, every, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     xring = sharded_l1(mesh, every, [NX * BK * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
-    hring = sharded_l1(mesh, every, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
+    # Fold receives two 16-row BF16 slots on disjoint end cores at the H ring address.
+    hcores = every
+    if fold:
+        ends = [core for group in fold["ends"] for core in group]
+        assert set(every).isdisjoint(ends) and NS * KTD * htile >= 32 * cfg.H * 2
+        hcores = every + ends
+    hring = sharded_l1(mesh, hcores, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
     xflags, xprog, hflags, hcnt = w16(NX), w16(GC), w16(NS), w16(NS)
     dcmax = -(-HT // GC)
     ysh = sharded_l1(mesh, every, [2 * dcmax * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)  # (row writes: 64 B aligned)
@@ -225,7 +232,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
                 + [cfg.S, cfg.KSH, cfg.H * 2, cfg.NCL, KT]
                 + list(ttnn.TensorAccessorArgs(res_t).get_compile_time_args())
                 + (
-                    [len(fold["ends"][0]), fold["ring"], fold["flags"], fold["fcred"].buffer_address()]
+                    [len(fold["ends"][0]), hring.buffer_address(), fold["flags"], fold["fcred"].buffer_address()]
                     + [fold["fscr"].buffer_address(), GC]
                     if fold
                     else []
@@ -268,6 +275,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold=None):
         sems=sems,
         io=io + [res_t],
         stamps=(st, hst),
+        hring=hring,
         active=active,
         feeders=feeders,
         clusters=cl,
@@ -297,7 +305,6 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
     ecores = [c for e in ends for c in e]
     NE, NCL, GC, T, H = len(ends[0]), cfg.NCL, cfg.GC, cfg.T, cfg.H
     R, S, rowb = cfg.R, K + 1, H * 2
-    ering = sharded_l1(mesh, ecores, [2 * 16, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)  # 2 slots of 16 rows
     eflags = sharded_l1(mesh, ecores, [2 * GC, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     fcred = sharded_l1(mesh, active, [NE, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     fscr = sharded_l1(mesh, active, [1, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
@@ -310,7 +317,6 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
         rows_t,
         fold=dict(
             ends=ends,
-            ring=ering.buffer_address(),
             flags=eflags.buffer_address(),
             fcred=fcred,
             fscr=fscr,
@@ -347,7 +353,7 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
         ttnn.KernelDescriptor(
             kernel_source=kernel("fold_reader.cpp"),
             core_ranges=eset,
-            compile_time_args=[K, rowb, w_l1, nbuf, 2 * S * 2048, NE, NCL, R, T, ering.buffer_address()]
+            compile_time_args=[K, rowb, w_l1, nbuf, 2 * S * 2048, NE, NCL, R, T, sh["hring"].buffer_address()]
             + [eflags.buffer_address(), GC, fcred.buffer_address(), CB_ROWS, CB_W]
             + ta(rows_t)
             + ta(w_t),
@@ -383,5 +389,5 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
     mpd = ttnn.MeshProgramDescriptor()
     mpd[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(Rm - 1, Cn - 1))] = p
     st, hst = sh["stamps"]
-    io = sh["io"][:-1] + [ering, eflags, w_scr, est, w_t, fence_t, rows_t, y_t]
+    io = sh["io"][:-1] + [eflags, w_scr, est, w_t, fence_t, rows_t, y_t]
     return mpd, io, (st, hst, est)

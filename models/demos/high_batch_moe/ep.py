@@ -169,9 +169,12 @@ def build_lists(mesh, lc: EPConfig, grp, pos_t, outs, cores=None, arena=None):
     U = ttnn.uint32
     w16 = lambda words: sharded_l1(mesh, cores, [-(-words // 16), 16], U, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     sort_words = 2 * (ntmax * lc.K + 2 * NOWN)
-    reuse_sort = arena is not None and ntmax > 512
+    # The BF16 X ring is too small for recbuf. Use H for records and sort data.
+    compact = arena is not None and arena[1] < 8 * CAP
+    reuse_sort = compact or (arena is not None and ntmax > 512)
+    reuse_tokens = compact or (reuse_sort and G > 100000)
     bufs = dict(
-        **({} if reuse_sort and G > 100000 else dict(tok=w16(ntmax * 32))),
+        **({} if reuse_tokens else dict(tok=w16(ntmax * 32))),
         **({} if reuse_sort else dict(srt=w16(sort_words))),
         cnt_in=w16(NC),
         off_in=w16(NOWN),
@@ -190,16 +193,22 @@ def build_lists(mesh, lc: EPConfig, grp, pos_t, outs, cores=None, arena=None):
     else:
         x, nx, h, nh = arena
         stride = words * 4
-        assert 8 * CAP <= nx and 2 * stride <= nh
-        borrowed = dict(recbuf=x, la=h, lb=h + stride, lc=h)
-        if reuse_sort:
-            # The phase B write barrier retires every use of srt before phase C writes la.
-            assert sort_words * 4 <= nh
-            borrowed["srt"] = h
-            if G > 100000:
-                assert 128 * ntmax + sort_words * 4 <= nh
-                borrowed["tok"] = h
-                borrowed["srt"] = h + ntmax * 128
+        if compact:
+            # Phase B retires tok and srt before phase C uses lb and la. Keep recbuf live.
+            assert max(128 * ntmax, stride) <= nx and 8 * CAP + max(sort_words * 4, stride) <= nh
+            scratch = h + 8 * CAP
+            borrowed = dict(recbuf=h, tok=x, srt=scratch, la=scratch, lb=x, lc=scratch)
+        else:
+            assert 8 * CAP <= nx and 2 * stride <= nh
+            borrowed = dict(recbuf=x, la=h, lb=h + stride, lc=h)
+            if reuse_sort:
+                # The phase B write barrier retires every use of srt before phase C writes la.
+                assert sort_words * 4 <= nh
+                borrowed["srt"] = h
+                if reuse_tokens:
+                    assert 128 * ntmax + sort_words * 4 <= nh
+                    borrowed["tok"] = h
+                    borrowed["srt"] = h + ntmax * 128
         assert all(addr % 64 == 0 for addr in borrowed.values())
     for t in bufs.values():
         assert t.buffer_address() % 64 == 0
