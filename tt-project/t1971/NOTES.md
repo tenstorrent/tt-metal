@@ -1118,3 +1118,28 @@ one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 20
 - The copy back from the lane box takes about 12 min a job now (about 250 MB a job through the shared queue), so j19's
   four jobs end about 18:45 PST, past the 17:55 PST due time of order o1077: each picker cell's sound row is posted
   as its job is back (`fasth3-cpu python sound1971.py c21-j19` prints done cells and marks the rest partial).
+
+## State, run 8173 (16:59 PST 12-16, read from the clock)
+
+- Posted about 16:55 PST: the sound re-read rows of fl5p4 and st5p4 on 4f60c90b109a (broker job 340 = j19-c1, 309 s,
+  both cells in one job), 'VERDICT fl5p4 sound: pass', 'VERDICT st5p4 sound: pass'. Text:
+  /home/smarton/fasth3/data/t1971/note-j19sound-1.txt. st5p4's picture-key check was not in then (key files were still
+  in the copy back): it comes with the full st5p4s line the poster sends.
+- j19 needs two more jobs (st10p4s, tx10p4s, about 470 s each, each followed by a copy back of about 12-15 min), behind
+  other tasks' jobs on the lane. Their rows will likely come after order o1077's 17:55 PST.
+- Poster running detached: `t1971-postj19` (tt-project/t1971/post-j19.sh; log and rc in tt-project/state/runs/8173/).
+  It posts each picker cell's full ROWS line by `ttp note` as its job is back and records it in
+  /home/smarton/fasth3/data/t1971/posted-8173.txt (cell, ttp note rc, time, text). It writes no VERDICT line.
+- Box hours: send.sh records each lane job itself (line 123); nothing to add by hand.
+- Orders o1095 (0.3 s overlap build) and o1097 (Flash voice sound): nothing changed here for either.
+- Next steps, in the order the jobs come back (probe: `bash tt-project/t1971/probe-8173.sh`):
+  1. j19 all done: read /home/smarton/fasth3/data/t1971/c21-j19.sound.txt and posted-8173.txt (post again a line with a
+     non-zero code), post the VERDICT lines of st10p4 and tx10p4 ('VERDICT tx10p4: proposal' or 'miss', never 'go') and
+     st5p4's picture-key result, then `touch /home/smarton/fasth3/data/t1971/c21-j19.read`.
+  2. j20: read c21-j20.verdict.txt, post 'VERDICT fl10p4 flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the
+     per-seed tables (a miss: side-by-side pairs, off left, on right; the coordinator takes the cell off), touch c21-j20.read.
+  3. j21: read c21-j21.sound.txt, check lcm_on_device in out/c21-j21/clips.jsonl, post 'VERDICT tx10 sound 45-50: ...'
+     by the line committed 16:33 PST, touch c21-j21.read.
+  4. The final table from TABLE-draft.md (settle its open points against the sources first) and the final hand-off.
+- A chain's exit: 7 = tries used up (start it again with more tries), 75 = nothing sent (room or a hold; start again
+  when the pre-check passes), 6 = a job failed (quote its first error line and last 20 log lines, fix, restage).
