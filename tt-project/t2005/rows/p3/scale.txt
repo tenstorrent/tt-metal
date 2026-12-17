@@ -1,0 +1,28 @@
+
+== es10 timed decode, 4934 ids, wall 1.210
+    0.5066 s full    0.3660 s seen  calls   814 seen   588 ( 72%)  decoder: minimal_matmul
+    0.1850 s full    0.1339 s seen  calls   792 seen   573 ( 72%)  decoder: dit_minimal_matmul_addcmul_fused
+    0.1431 s full    0.1034 s seen  calls   396 seen   286 ( 72%)  decoder: scaled_dot_product_attention
+    0.0695 s full    0.0506 s seen  calls    33 seen    24 ( 73%)  outside: all_gather
+    0.0660 s full    0.0477 s seen  calls   792 seen   572 ( 72%)  decoder: dit_fused_distributed_rmsnorm
+    0.0462 s full    0.0301 s seen  calls   792 seen   515 ( 65%)  decoder: dit_rms_norm_unary_fused
+    0.0437 s full    0.0316 s seen  calls   396 seen   286 ( 72%)  decoder: nlp_create_qkv_heads
+    0.0110 s full    0.0079 s seen  calls   224 seen   160 ( 71%)  small: stitch_row | slice
+    0.0086 s full    0.0061 s seen  calls    14 seen    10 ( 71%)  small: stitch_row | concat
+    0.0067 s full    0.0049 s seen  calls   154 seen   112 ( 73%)  small: stitch_column | slice
+    0.0058 s full    0.0042 s seen  calls    22 seen    16 ( 73%)  small: stitch_column | concat
+    0.0049 s full    0.0035 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | clip
+    0.0047 s full    0.0033 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | add
+    0.0047 s full    0.0033 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | subtract
+    0.0046 s full    0.0033 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | multiply
+    0.0039 s full    0.0028 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | permute
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | multiply
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | subtract
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | add
+    0.0015 s full    0.0011 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | mesh_partition
+    0.0013 s full    0.0010 s seen  calls    22 seen    16 ( 73%)  outside: mesh_partition
+    0.0012 s full    0.0009 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | clamp
+    0.0012 s full    0.0009 s seen  calls    11 seen     8 ( 73%)  small: unpatchify | generic_op
+    0.0010 s full    0.0008 s seen  calls    11 seen     8 ( 73%)  outside: typecast
+    0.0009 s full    0.0007 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | typecast
+  small ops at full count: 0.0650 s; all classes at full count 1.1334 s (seen 0.8153 s)

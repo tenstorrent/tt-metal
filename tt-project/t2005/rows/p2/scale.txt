@@ -1,0 +1,106 @@
+
+== es10 warm decode, 4934 ids, wall 2.452
+    0.4830 s full    0.0113 s seen  calls   814 seen    19 (  2%)  decoder: minimal_matmul
+    0.1825 s full    0.0037 s seen  calls   792 seen    16 (  2%)  decoder: dit_minimal_matmul_addcmul_fused
+    0.1364 s full    0.0034 s seen  calls   396 seen    10 (  3%)  decoder: scaled_dot_product_attention
+    0.0629 s full    0.0014 s seen  calls   792 seen    18 (  2%)  decoder: dit_fused_distributed_rmsnorm
+    0.0458 s full    0.0009 s seen  calls   792 seen    16 (  2%)  decoder: dit_rms_norm_unary_fused
+    0.0428 s full    0.0010 s seen  calls   396 seen     9 (  2%)  decoder: nlp_create_qkv_heads
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  outside: typecast
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  small: unpatchify | generic_op
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  outside: all_gather
+    0.0000 s full    0.0000 s seen  calls   154 seen     0 (  0%)  small: stitch_column | slice
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | subtract
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | multiply
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | add
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  small: stitch_column | concat
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  outside: mesh_partition
+    0.0000 s full    0.0000 s seen  calls   224 seen     0 (  0%)  small: stitch_row | slice
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | subtract
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | multiply
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | add
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: stitch_row | concat
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | mesh_partition
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clamp
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | typecast
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | permute
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clip
+  small ops at full count: 0.0000 s; all classes at full count 0.9542 s (seen 0.0218 s)
+
+== es10 timed decode, 4934 ids, wall 1.224
+    0.5291 s full    0.0033 s seen  calls   814 seen     5 (  1%)  decoder: minimal_matmul
+    0.1786 s full    0.0009 s seen  calls   792 seen     4 (  1%)  decoder: dit_minimal_matmul_addcmul_fused
+    0.1446 s full    0.0011 s seen  calls   396 seen     3 (  1%)  decoder: scaled_dot_product_attention
+    0.0656 s full    0.0002 s seen  calls   792 seen     3 (  0%)  decoder: dit_fused_distributed_rmsnorm
+    0.0455 s full    0.0001 s seen  calls   792 seen     2 (  0%)  decoder: dit_rms_norm_unary_fused
+    0.0400 s full    0.0002 s seen  calls   396 seen     2 (  1%)  decoder: nlp_create_qkv_heads
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  outside: typecast
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  small: unpatchify | generic_op
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  outside: all_gather
+    0.0000 s full    0.0000 s seen  calls   154 seen     0 (  0%)  small: stitch_column | slice
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | subtract
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | multiply
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | add
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  small: stitch_column | concat
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  outside: mesh_partition
+    0.0000 s full    0.0000 s seen  calls   224 seen     0 (  0%)  small: stitch_row | slice
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | subtract
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | multiply
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | add
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: stitch_row | concat
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | mesh_partition
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clamp
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | typecast
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | permute
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clip
+  small ops at full count: 0.0000 s; all classes at full count 1.0035 s (seen 0.0058 s)
+
+== fl10 warm decode, 4934 ids, wall 1.222
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  outside: typecast
+    0.0000 s full    0.0000 s seen  calls    11 seen     0 (  0%)  small: unpatchify | generic_op
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  outside: all_gather
+    0.0000 s full    0.0000 s seen  calls   154 seen     0 (  0%)  small: stitch_column | slice
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | subtract
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | multiply
+    0.0000 s full    0.0000 s seen  calls    33 seen     0 (  0%)  small: stitch_column | add
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  small: stitch_column | concat
+    0.0000 s full    0.0000 s seen  calls    22 seen     0 (  0%)  outside: mesh_partition
+    0.0000 s full    0.0000 s seen  calls   224 seen     0 (  0%)  small: stitch_row | slice
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | subtract
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | multiply
+    0.0000 s full    0.0000 s seen  calls    70 seen     0 (  0%)  small: stitch_row | add
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: stitch_row | concat
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | mesh_partition
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clamp
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | typecast
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | permute
+    0.0000 s full    0.0000 s seen  calls    14 seen     0 (  0%)  small: read_canvas | clip
+  small ops at full count: 0.0000 s; all classes at full count 0.0000 s (seen 0.0000 s)
+
+== fl10 timed decode, 4934 ids, wall 1.238
+    0.5073 s full    0.3665 s seen  calls   814 seen   588 ( 72%)  decoder: minimal_matmul
+    0.1851 s full    0.1342 s seen  calls   792 seen   574 ( 72%)  decoder: dit_minimal_matmul_addcmul_fused
+    0.1451 s full    0.1052 s seen  calls   396 seen   287 ( 72%)  decoder: scaled_dot_product_attention
+    0.0704 s full    0.0448 s seen  calls    33 seen    21 ( 64%)  outside: all_gather
+    0.0659 s full    0.0478 s seen  calls   792 seen   574 ( 72%)  decoder: dit_fused_distributed_rmsnorm
+    0.0463 s full    0.0288 s seen  calls   792 seen   493 ( 62%)  decoder: dit_rms_norm_unary_fused
+    0.0438 s full    0.0316 s seen  calls   396 seen   286 ( 72%)  decoder: nlp_create_qkv_heads
+    0.0108 s full    0.0077 s seen  calls   224 seen   160 ( 71%)  small: stitch_row | slice
+    0.0084 s full    0.0060 s seen  calls    14 seen    10 ( 71%)  small: stitch_row | concat
+    0.0066 s full    0.0048 s seen  calls   154 seen   112 ( 73%)  small: stitch_column | slice
+    0.0058 s full    0.0042 s seen  calls    22 seen    16 ( 73%)  small: stitch_column | concat
+    0.0049 s full    0.0035 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | clip
+    0.0045 s full    0.0032 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | add
+    0.0045 s full    0.0032 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | subtract
+    0.0044 s full    0.0032 s seen  calls    70 seen    50 ( 71%)  small: stitch_row | multiply
+    0.0038 s full    0.0027 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | permute
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | multiply
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | subtract
+    0.0018 s full    0.0013 s seen  calls    33 seen    24 ( 73%)  small: stitch_column | add
+    0.0015 s full    0.0011 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | mesh_partition
+    0.0013 s full    0.0010 s seen  calls    22 seen    16 ( 73%)  outside: mesh_partition
+    0.0012 s full    0.0009 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | clamp
+    0.0011 s full    0.0008 s seen  calls    11 seen     8 ( 73%)  small: unpatchify | generic_op
+    0.0010 s full    0.0008 s seen  calls    11 seen     8 ( 73%)  outside: typecast
+    0.0009 s full    0.0007 s seen  calls    14 seen    10 ( 71%)  small: read_canvas | typecast
+  small ops at full count: 0.0640 s; all classes at full count 1.1361 s (seen 0.8103 s)

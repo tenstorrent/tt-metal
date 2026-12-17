@@ -1,0 +1,70 @@
+csv rows 213736, devices 32, op ids 1..21453 (12269 distinct); decodes 4
+csv id = hook id + 0 (kernel time under the attention ops: 4656 ms summed over devices)
+
+== es10 decode 1: profiled wall 1.224 s, rows 2054/4934 ids, 19 on every device, chip time (sum of kernel durations, mean of devices) 0.0913 s
+   span 1.1117 s and busy 0.0880 s at 1350 MHz (cycles); gap 1.0236 s
+   small ops (fold candidates): 0.0065 s
+   0.0450 s  decoder: minimal_matmul
+   0.0159 s  decoder: dit_minimal_matmul_addcmul_fused
+   0.0119 s  decoder: scaled_dot_product_attention
+   0.0049 s  decoder: dit_fused_distributed_rmsnorm
+   0.0034 s  decoder: nlp_create_qkv_heads
+   0.0020 s  decoder: dit_rms_norm_unary_fused
+   0.0013 s  small: stitch_row | slice
+   0.0008 s  small: stitch_row | concat
+   0.0006 s  small: read_canvas | clip
+   0.0006 s  small: stitch_column | concat
+   0.0006 s  small: stitch_column | slice
+   0.0005 s  decoder: concat
+   0.0005 s  small: stitch_row | add
+   0.0005 s  small: stitch_row | subtract
+   0.0005 s  small: stitch_row | multiply
+   0.0003 s  outside the ranges: all_gather
+   0.0003 s  small: read_canvas | permute
+   0.0002 s  decoder: slice
+   0.0002 s  small: stitch_column | add
+   0.0002 s  small: stitch_column | multiply
+   0.0002 s  small: stitch_column | subtract
+   0.0002 s  small: read_canvas | mesh_partition
+   0.0001 s  small: read_canvas | clamp
+   0.0001 s  outside the ranges: mesh_partition
+   0.0001 s  small: read_canvas | typecast
+   0.0001 s  outside the ranges: typecast
+   0.0001 s  small: unpatchify | generic_op
+   0.0000 s  decoder: from_torch
+   0.0000 s  decoder: layer_norm
+   profiler overhead: wall 1.224 - span 1.112 = 0.112 s; profiled wall - unprofiled wall 1.205 = 0.019 s
+
+== fl10 decode 1: profiled wall 1.238 s, rows 4273/4934 ids, 3479 on every device, chip time (sum of kernel durations, mean of devices) 0.8472 s
+   span 1.1259 s and busy 0.8158 s at 1350 MHz (cycles); gap 0.3101 s
+   small ops (fold candidates): 0.0508 s
+   0.3817 s  decoder: minimal_matmul
+   0.1395 s  decoder: dit_minimal_matmul_addcmul_fused
+   0.1087 s  decoder: scaled_dot_product_attention
+   0.0493 s  decoder: dit_fused_distributed_rmsnorm
+   0.0448 s  outside the ranges: all_gather
+   0.0329 s  decoder: nlp_create_qkv_heads
+   0.0302 s  decoder: dit_rms_norm_unary_fused
+   0.0087 s  small: stitch_row | slice
+   0.0065 s  small: stitch_row | concat
+   0.0053 s  small: stitch_column | slice
+   0.0047 s  small: stitch_column | concat
+   0.0041 s  small: read_canvas | clip
+   0.0035 s  small: stitch_row | add
+   0.0035 s  small: stitch_row | subtract
+   0.0034 s  small: stitch_row | multiply
+   0.0029 s  small: read_canvas | permute
+   0.0026 s  decoder: concat
+   0.0016 s  decoder: slice
+   0.0014 s  small: stitch_column | multiply
+   0.0014 s  small: stitch_column | add
+   0.0014 s  small: stitch_column | subtract
+   0.0012 s  small: read_canvas | mesh_partition
+   0.0010 s  outside the ranges: mesh_partition
+   0.0010 s  small: read_canvas | clamp
+   0.0009 s  small: unpatchify | generic_op
+   0.0008 s  outside the ranges: typecast
+   0.0008 s  small: read_canvas | typecast
+   0.0006 s  decoder: layer_norm
+   0.0001 s  decoder: from_torch
+   profiler overhead: wall 1.238 - span 1.126 = 0.112 s; profiled wall - unprofiled wall 1.205 = 0.033 s
