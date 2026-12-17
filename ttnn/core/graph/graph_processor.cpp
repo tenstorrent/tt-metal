@@ -227,8 +227,17 @@ GraphProcessor::GraphProcessor(RunMode mode) : run_mode(mode) { GraphProcessor::
 void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
     // A closed device has no allocator to read: Device::close resets it. Its programs can still be freed during the
     // capture, after the device closed (by Python's garbage collector, say), and their circular-buffer deallocation
-    // reaches here with it.
+    // reaches here with it. This relies on the Device object itself still existing. When closing a MeshDevice also
+    // destroys its MetalContext, the per-chip Device objects are deleted with it, and a program freed after that holds
+    // dangling pointers; ProgramImpl::deallocate_circular_buffers dereferences them itself, so no check here helps.
     if (device == nullptr || !device->is_initialized()) {
+        return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
+        dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
+    // A mesh with no chips on this host reports itself initialized, but reading its allocator throws.
+    if (mesh_device != nullptr && mesh_device->is_remote_only()) {
         return;
     }
     auto device_id = device->id();
@@ -276,9 +285,6 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
     captured_device_info[device_id] = std::move(info);
 
     // Store device pointer for buffer page capture (MeshDevice extends IDevice)
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-    auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
-        dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
     if (mesh_device != nullptr) {
         captured_mesh_devices.push_back(mesh_device->weak_from_this());
     }
