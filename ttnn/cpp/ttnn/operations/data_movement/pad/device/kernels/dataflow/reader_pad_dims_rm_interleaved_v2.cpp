@@ -54,15 +54,23 @@ inline __attribute__((always_inline)) void read_input_stick_into_l1(
     i_page += num_input_pages_in_row;
 }
 
-void kernel_main() {
-    auto num_sticks_per_core = get_arg(args::num_sticks_per_core);
-    auto num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
-    auto start_page_id = get_arg(args::start_page_id);
-    auto front_pad_n = get_arg(args::front_pad_n);
-    auto front_pad_c = get_arg(args::front_pad_c);
-    auto front_pad_h = get_arg(args::front_pad_h);
+// Returns the number of values in [front, front + length) below x.
+inline uint32_t count_in_range_below(uint32_t x, uint32_t front, uint32_t length) {
+    const uint32_t below = x > front ? x - front : 0;
+    return below < length ? below : length;
+}
 
-    // The sizes are runtime args, so one binary serves every size with the same row width and padding.
+void kernel_main() {
+    const auto core_index = get_arg(args::core_index);
+    auto num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
+
+    // The sizes and the stick count are common runtime args, so one binary and one program work for every size
+    // with the same row width and padding. A cache hit at another size updates only these args.
+    const auto num_cores = get_arg(args::num_cores);
+    const auto total_sticks = get_arg(args::total_sticks);
+    const auto front_pad_n = get_arg(args::front_pad_n);
+    const auto front_pad_c = get_arg(args::front_pad_c);
+    const auto front_pad_h = get_arg(args::front_pad_h);
     const auto N = get_arg(args::N);
     const auto H = get_arg(args::H);
     const auto C = get_arg(args::C);
@@ -70,6 +78,9 @@ void kernel_main() {
     const auto N_padded = get_arg(args::N_padded);
     const auto H_padded = get_arg(args::H_padded);
     const auto C_padded = get_arg(args::C_padded);
+    const auto N_in = get_arg(args::N_in);
+    const auto C_in = get_arg(args::C_in);
+    const auto H_in = get_arg(args::H_in);
     constexpr auto stick_size_padded = get_arg(args::stick_size_padded);
     constexpr auto stick_size_padded_front = get_arg(args::stick_size_padded_front);
     constexpr auto stick_size_padded_aligned = get_arg(args::stick_size_padded_aligned);
@@ -120,9 +131,24 @@ void kernel_main() {
     (void)ckernel::load_blocking(pad_last_word_ptr);
 #endif
 
-    uint32_t i_page = start_page_id;
-    uint32_t curr_c = get_arg(args::start_dim_offset_c), curr_h = get_arg(args::start_dim_offset_h),
-             curr_n = get_arg(args::start_dim_offset_n);
+    // Compute this core's sticks. The first total_sticks % num_cores cores take one extra stick. The reads
+    // start from the first stick's position in the padded output (h fastest) and the number of input sticks
+    // before it.
+    const uint32_t sticks_per_core = total_sticks / num_cores;
+    const uint32_t extra_sticks = total_sticks % num_cores;
+    const uint32_t num_sticks_per_core = sticks_per_core + (core_index < extra_sticks ? 1 : 0);
+    const uint32_t first_stick = core_index * sticks_per_core + (core_index < extra_sticks ? core_index : extra_sticks);
+    uint32_t curr_h = first_stick % H_padded;
+    uint32_t curr_c = (first_stick / H_padded) % C_padded;
+    uint32_t curr_n = first_stick / (H_padded * C_padded);
+    uint32_t input_sticks_before = count_in_range_below(curr_n, front_pad_n, N_in) * C_in * H_in;
+    if (curr_n >= front_pad_n && curr_n < front_pad_n + N_in) {
+        input_sticks_before += count_in_range_below(curr_c, front_pad_c, C_in) * H_in;
+        if (curr_c >= front_pad_c && curr_c < front_pad_c + C_in) {
+            input_sticks_before += count_in_range_below(curr_h, front_pad_h, H_in);
+        }
+    }
+    uint32_t i_page = input_sticks_before * num_input_pages_in_row;
     for (uint32_t iter = 0; iter < num_sticks_per_core;) {
         dfb_in0_exp.reserve_back(num_sticks_per_barrier);
         uint32_t l1_write_addr = dfb_in0_exp.get_write_ptr();
