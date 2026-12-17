@@ -750,7 +750,10 @@ ttnn::Shape default_tile_padded_shape(const ttnn::Tensor& tensor) {
 }  // namespace
 
 bool has_non_default_tile_padding(const ttnn::Tensor& tensor) {
-    if (tensor.layout() != Layout::TILE || tensor.is_sharded()) {
+    // Only 32x32 tiles count: the rebuild that removes the padding (an untilize and a tilize) takes no other tile.
+    const auto& tile = tensor.tensor_spec().tile();
+    if (tensor.layout() != Layout::TILE || tensor.is_sharded() || tile.get_height() != tt::constants::TILE_HEIGHT ||
+        tile.get_width() != tt::constants::TILE_WIDTH) {
         return false;
     }
     return tensor.padded_shape() != default_tile_padded_shape(tensor);

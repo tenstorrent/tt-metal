@@ -376,7 +376,8 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value);
 
 // Whether an interleaved TILE tensor's padded shape differs from the default one for its logical shape, as after
 // tilize_with_val_padding to a larger padded shape. Copies that walk its tiles in order onto a layout with the
-// default padding, such as a sharded one, then misplace every tile row after the first.
+// default padding, such as a sharded one, then misplace every tile row after the first. Only 32x32 tiles count, since
+// the rebuild takes no other tile.
 bool has_non_default_tile_padding(const ttnn::Tensor& tensor);
 
 // Whether such a tensor has a whole padding tile before a data tile in page order. When all of them come last, as
