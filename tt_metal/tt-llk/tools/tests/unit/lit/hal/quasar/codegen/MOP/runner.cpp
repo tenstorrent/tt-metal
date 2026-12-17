@@ -367,5 +367,13 @@ extern "C" __attribute__((noinline, used)) void assert_template1_runtime_inner(c
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void assert_template1_end_op(hal::Operation end)
 {
-    mop::program(mop::loop<2>(mop::loop<1>(hal::nop::scalar_operation()), end, hal::nop::vector_operation()));
+    mop::program(mop::loop<2>(mop::loop<1>(hal::nop::operation::scalar()), end, hal::nop::operation::vector()));
+}
+
+// ASSERT-LABEL: <assert_handle_runtime_inner>:
+// ASSERT: ebreak
+extern "C" __attribute__((noinline, used)) void assert_handle_runtime_inner(const std::uint32_t inner)
+{
+    const auto program = mop::program_queued(mop::loop<2>(mop::loop<1>(hal::nop::operation::scalar())));
+    program.run({.inner = inner});
 }

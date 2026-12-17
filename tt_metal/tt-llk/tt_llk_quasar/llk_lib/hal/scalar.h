@@ -375,6 +375,8 @@ inline constexpr __attribute__((always_inline)) hal::Operation binary(const hal:
 
 } // namespace detail
 
+namespace operation
+{
 /**
  * @brief Encode immediate-mode SETGPR for one 16-bit half-word GPR slot without issuing it.
  *
@@ -382,7 +384,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation binary(const hal:
  * @param value 16-bit immediate in [0, 0xffff].
  */
 template <std::uint32_t Word, bool High>
-inline constexpr __attribute__((always_inline)) hal::Operation set_operation(const hal::GprHalf<Word, High>, const std::uint32_t value)
+inline constexpr __attribute__((always_inline)) hal::Operation set(const hal::GprHalf<Word, High>, const std::uint32_t value)
 {
     hal::detail::require(value <= detail::HalfGprMaxValue, "GPR half value must fit in 16 bits");
     constexpr std::uint32_t half_index = hal::GprHalf<Word, High>::index;
@@ -393,33 +395,13 @@ inline constexpr __attribute__((always_inline)) hal::Operation set_operation(con
 }
 
 /**
- * @brief Set one 16-bit half-word GPR slot through Tensix (SETGPR), preserving the other half.
- *
- * @param destination Half-word GPR slot (use @ref hal::gpr_low or @ref hal::gpr_high).
- * @param value 16-bit immediate in [0, 0xffff].
- */
-template <std::uint32_t Word, bool High>
-inline __attribute__((always_inline)) void set(const hal::GprHalf<Word, High> destination, const std::uint32_t value)
-{
-    hal::run(set_operation(destination, value));
-}
-
-/** @brief Set all 32 bits of a GPR through Tensix (two SETGPR instructions: low half then high half). */
-template <std::uint32_t Dst>
-inline __attribute__((always_inline)) void set(const hal::Gpr<Dst>, const std::uint32_t value)
-{
-    set(hal::gpr_low<Dst>(), value & detail::HalfGprMaxValue);
-    set(hal::gpr_high<Dst>(), value >> 16u);
-}
-
-/**
  * @brief Encode 16-bit signal-mode SETGPR writing a routed packer statistic into a half-word GPR.
  *
  * @tparam S Routed packer exponent signal source; only @ref Signal::Packer0MaxExp is supported at 16 bits.
  * @see Signal for usage contract and supported width matrix.
  */
 template <Signal S, std::uint32_t Word, bool High>
-inline constexpr __attribute__((always_inline)) hal::Operation set_signal_operation(const hal::GprHalf<Word, High>)
+inline constexpr __attribute__((always_inline)) hal::Operation set_signal(const hal::GprHalf<Word, High>)
 {
     static_assert(detail::is_valid(S), "Scalar-unit signal source must be Packer0/1 MaxExp or MinExp");
     static_assert(
@@ -439,7 +421,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation set_signal_operat
  * @see Signal for usage contract and supported width matrix.
  */
 template <Signal S, SignalWidth W, std::uint32_t Dst>
-inline constexpr __attribute__((always_inline)) hal::Operation set_signal_operation(const hal::Gpr<Dst>)
+inline constexpr __attribute__((always_inline)) hal::Operation set_signal(const hal::Gpr<Dst>)
 {
     static_assert(detail::is_valid(S), "Scalar-unit signal source must be Packer0/1 MaxExp or MinExp");
     static_assert(detail::is_valid(W), "Scalar-unit signal width must be Bits32 or Bits128");
@@ -453,147 +435,65 @@ inline constexpr __attribute__((always_inline)) hal::Operation set_signal_operat
     return hal::detail::make_operation(TT_OP_SETGPR(hal::to_underlying(W), hal::to_underlying(S), detail::SetGprSignalMode, Dst * 2u));
 }
 
-/**
- * @brief Capture a routed packer statistic into a 16-bit half-word GPR (SETGPR signal mode).
- *
- * @tparam S Routed packer exponent signal source; only @ref Signal::Packer0MaxExp is supported at 16 bits.
- * @see Signal for usage contract and supported width matrix.
- */
-template <Signal S, std::uint32_t Word, bool High>
-inline __attribute__((always_inline)) void set_signal(const hal::GprHalf<Word, High> destination)
-{
-    hal::run(set_signal_operation<S>(destination));
-}
-
-/**
- * @brief Capture a routed packer statistic into a 32-bit or 128-bit GPR destination (SETGPR signal mode).
- *
- * @tparam S Routed packer exponent signal source.
- * @tparam W Transfer width (@ref SignalWidth::Bits32 or @ref SignalWidth::Bits128).
- * @see Signal for usage contract and supported width matrix.
- */
-template <Signal S, SignalWidth W, std::uint32_t Dst>
-inline __attribute__((always_inline)) void set_signal(const hal::Gpr<Dst> destination)
-{
-    hal::run(set_signal_operation<S, W>(destination));
-}
-
 /** @brief Encode ADDGPR (GPR or 6-bit unsigned @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation add_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation add(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::Add>(destination, lhs, rhs);
 }
 
-/** @brief Add lhs and rhs (GPR or 6-bit @ref imm [0, 63]) with unsigned 32-bit wraparound (ADDGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void add(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(add_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode SUBGPR (GPR or 6-bit unsigned @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation subtract_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation subtract(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::Subtract>(destination, lhs, rhs);
 }
 
-/** @brief Subtract rhs (GPR or 6-bit @ref imm [0, 63]) from lhs with unsigned 32-bit wraparound (SUBGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void subtract(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(subtract_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode MULGPR (GPR or 6-bit unsigned @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation multiply_low_u16_operation(
-    const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation multiply_low_u16(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::MultiplyLowU16>(destination, lhs, rhs);
 }
 
-/** @brief Multiply the low 16 unsigned bits of lhs and rhs (GPR or 6-bit @ref imm [0, 63]) into 32 bits (MULGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void multiply_low_u16(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(multiply_low_u16_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode bitwise-AND BITWOPGPR (GPR or 6-bit @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation bit_and_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation bit_and(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::BitAnd>(destination, lhs, rhs);
 }
 
-/** @brief Compute 32-bit bitwise AND of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void bit_and(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(bit_and_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode bitwise-OR BITWOPGPR (GPR or 6-bit @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation bit_or_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation bit_or(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::BitOr>(destination, lhs, rhs);
 }
 
-/** @brief Compute 32-bit bitwise OR of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void bit_or(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(bit_or_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode bitwise-XOR BITWOPGPR (GPR or 6-bit @ref imm [0, 63] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation bit_xor_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation bit_xor(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::BitXor>(destination, lhs, rhs);
 }
 
-/** @brief Compute 32-bit bitwise XOR of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void bit_xor(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(bit_xor_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode logical left SHIFTGPR (GPR or 5-bit @ref imm [0, 31] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation shift_left_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation shift_left(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::ShiftLeft>(destination, lhs, rhs);
 }
 
-/** @brief Logically shift lhs left by the low 5 bits of rhs (GPR or 5-bit @ref imm [0, 31]) (SHIFTGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void shift_left(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(shift_left_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode logical right SHIFTGPR (GPR or 5-bit @ref imm [0, 31] rhs) without issuing it. */
 template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation shift_right_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation shift_right(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     return detail::binary<detail::Op::ShiftRight>(destination, lhs, rhs);
 }
 
-/** @brief Logically shift lhs right by the low 5 bits of rhs (GPR or 5-bit @ref imm [0, 31]) (SHIFTGPR). */
-template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void shift_right(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(shift_right_operation(destination, lhs, rhs));
-}
-
 /** @brief Encode unsigned 32-bit CMPGPR (GPR or 6-bit @ref imm [0, 63] rhs) without issuing it. */
 template <Compare Predicate, std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline constexpr __attribute__((always_inline)) hal::Operation compare_operation(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+inline constexpr __attribute__((always_inline)) hal::Operation compare(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     static_assert(detail::is_valid(Predicate), "Scalar-unit comparison must be GreaterThan, LessThan, or Equal");
     if constexpr (detail::is_valid(Predicate))
@@ -604,13 +504,6 @@ inline constexpr __attribute__((always_inline)) hal::Operation compare_operation
     {
         return hal::detail::make_operation(0u);
     }
-}
-
-/** @brief Compare unsigned 32-bit lhs with rhs (GPR or 6-bit @ref imm [0, 63]) and write 0 or 1 (CMPGPR). */
-template <Compare Predicate, std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
-inline __attribute__((always_inline)) void compare(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
-{
-    hal::run(compare_operation<Predicate>(destination, lhs, rhs));
 }
 
 /**
@@ -624,18 +517,11 @@ inline __attribute__((always_inline)) void compare(const hal::Gpr<Dst> destinati
  *       Scalar unit before reading through RISC MMIO.
  */
 template <std::uint32_t Dst>
-inline constexpr __attribute__((always_inline)) hal::Operation load_local_operation(const hal::Gpr<Dst>, const std::uint32_t address)
+inline constexpr __attribute__((always_inline)) hal::Operation load_local(const hal::Gpr<Dst>, const std::uint32_t address)
 {
     hal::detail::require(
         detail::is_valid_local_register(address), "LOADREG address must be a word-aligned local register in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE)");
     return hal::detail::make_operation(TT_OP_LOADREG(Dst, detail::local_register_word_index(address)));
-}
-
-/** @brief Issue LOADREG (@see load_local_operation). */
-template <std::uint32_t Dst>
-inline __attribute__((always_inline)) void load_local(const hal::Gpr<Dst> destination, const std::uint32_t address)
-{
-    hal::run(load_local_operation(destination, address));
 }
 
 /**
@@ -645,18 +531,11 @@ inline __attribute__((always_inline)) void load_local(const hal::Gpr<Dst> destin
  * @param address Word-aligned byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE).
  */
 template <std::uint32_t Src>
-inline constexpr __attribute__((always_inline)) hal::Operation store_local_operation(const hal::Gpr<Src>, const std::uint32_t address)
+inline constexpr __attribute__((always_inline)) hal::Operation store_local(const hal::Gpr<Src>, const std::uint32_t address)
 {
     hal::detail::require(
         detail::is_valid_local_register(address), "STOREREG address must be a word-aligned local register in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE)");
     return hal::detail::make_operation(TT_OP_STOREREG(Src, detail::local_register_word_index(address)));
-}
-
-/** @brief Issue STOREREG (@see store_local_operation). */
-template <std::uint32_t Src>
-inline __attribute__((always_inline)) void store_local(const hal::Gpr<Src> source, const std::uint32_t address)
-{
-    hal::run(store_local_operation(source, address));
 }
 
 /**
@@ -667,17 +546,10 @@ inline __attribute__((always_inline)) void store_local(const hal::Gpr<Src> sourc
  * @note Only 32-bit zero-offset indirect writes are supported for the local-register aperture.
  */
 template <std::uint32_t Src, std::uint32_t Addr>
-inline constexpr __attribute__((always_inline)) hal::Operation store_local_indirect_operation(const hal::Gpr<Src>, const hal::Gpr<Addr>)
+inline constexpr __attribute__((always_inline)) hal::Operation store_local_indirect(const hal::Gpr<Src>, const hal::Gpr<Addr>)
 {
     return hal::detail::make_operation(
         TT_OP_STOREIND(hal::to_underlying(TransferWidth::Bits32), detail::StoreIndMemSelLocal, NoOffset::index, hal::to_underlying(NoOffset::inc), Src, Addr));
-}
-
-/** @brief Issue 32-bit indirect local-register STOREIND (@see store_local_indirect_operation). */
-template <std::uint32_t Src, std::uint32_t Addr>
-inline __attribute__((always_inline)) void store_local_indirect(const hal::Gpr<Src> source, const hal::Gpr<Addr> address)
-{
-    hal::run(store_local_indirect_operation(source, address));
 }
 
 /**
@@ -695,7 +567,7 @@ inline __attribute__((always_inline)) void store_local_indirect(const hal::Gpr<S
  *       Scalar unit before reading through RISC MMIO.
  */
 template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
-inline constexpr __attribute__((always_inline)) hal::Operation load_l1_operation(const hal::Gpr<Dst>, const hal::Gpr<Addr>, const Offset = {})
+inline constexpr __attribute__((always_inline)) hal::Operation load_l1(const hal::Gpr<Dst>, const hal::Gpr<Addr>, const Offset = {})
 {
     if constexpr (detail::validate_l1_operands<W, Offset>())
     {
@@ -718,13 +590,6 @@ inline constexpr __attribute__((always_inline)) hal::Operation load_l1_operation
     }
 }
 
-/** @brief Issue indirect L1 LOADIND (@see load_l1_operation). */
-template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
-inline __attribute__((always_inline)) void load_l1(const hal::Gpr<Dst> destination, const hal::Gpr<Addr> base_16B, const Offset byte_offset = {})
-{
-    hal::run(load_l1_operation<W>(destination, base_16B, byte_offset));
-}
-
 /**
  * @brief Encode indirect L1 store (STOREIND, MemSel = 1) without issuing it.
  *
@@ -737,7 +602,7 @@ inline __attribute__((always_inline)) void load_l1(const hal::Gpr<Dst> destinati
  *                    @ref auto_inc<Inc>(gpr_half).
  */
 template <TransferWidth W, std::uint32_t Src, std::uint32_t Addr, typename Offset = NoOffset>
-inline constexpr __attribute__((always_inline)) hal::Operation store_l1_operation(const hal::Gpr<Src>, const hal::Gpr<Addr>, const Offset = {})
+inline constexpr __attribute__((always_inline)) hal::Operation store_l1(const hal::Gpr<Src>, const hal::Gpr<Addr>, const Offset = {})
 {
     if constexpr (detail::validate_l1_operands<W, Offset>())
     {
@@ -753,12 +618,149 @@ inline constexpr __attribute__((always_inline)) hal::Operation store_l1_operatio
         return hal::detail::make_operation(0u);
     }
 }
+} // namespace operation
 
-/** @brief Issue indirect L1 STOREIND (@see store_l1_operation). */
+/**
+ * @brief Set one 16-bit half-word GPR slot through Tensix (SETGPR), preserving the other half.
+ *
+ * @param destination Half-word GPR slot (use @ref hal::gpr_low or @ref hal::gpr_high).
+ * @param value 16-bit immediate in [0, 0xffff].
+ */
+template <std::uint32_t Word, bool High>
+inline __attribute__((always_inline)) void set(const hal::GprHalf<Word, High> destination, const std::uint32_t value)
+{
+    hal::run(operation::set(destination, value));
+}
+
+/** @brief Set all 32 bits of a GPR through Tensix (two SETGPR instructions: low half then high half). */
+template <std::uint32_t Dst>
+inline __attribute__((always_inline)) void set(const hal::Gpr<Dst>, const std::uint32_t value)
+{
+    set(hal::gpr_low<Dst>(), value & detail::HalfGprMaxValue);
+    set(hal::gpr_high<Dst>(), value >> 16u);
+}
+
+/**
+ * @brief Capture a routed packer statistic into a 16-bit half-word GPR (SETGPR signal mode).
+ *
+ * @tparam S Routed packer exponent signal source; only @ref Signal::Packer0MaxExp is supported at 16 bits.
+ * @see Signal for usage contract and supported width matrix.
+ */
+template <Signal S, std::uint32_t Word, bool High>
+inline __attribute__((always_inline)) void set_signal(const hal::GprHalf<Word, High> destination)
+{
+    hal::run(operation::set_signal<S>(destination));
+}
+
+/**
+ * @brief Capture a routed packer statistic into a 32-bit or 128-bit GPR destination (SETGPR signal mode).
+ *
+ * @tparam S Routed packer exponent signal source.
+ * @tparam W Transfer width (@ref SignalWidth::Bits32 or @ref SignalWidth::Bits128).
+ * @see Signal for usage contract and supported width matrix.
+ */
+template <Signal S, SignalWidth W, std::uint32_t Dst>
+inline __attribute__((always_inline)) void set_signal(const hal::Gpr<Dst> destination)
+{
+    hal::run(operation::set_signal<S, W>(destination));
+}
+
+/** @brief Add lhs and rhs (GPR or 6-bit @ref imm [0, 63]) with unsigned 32-bit wraparound (ADDGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void add(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::add(destination, lhs, rhs));
+}
+
+/** @brief Subtract rhs (GPR or 6-bit @ref imm [0, 63]) from lhs with unsigned 32-bit wraparound (SUBGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void subtract(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::subtract(destination, lhs, rhs));
+}
+
+/** @brief Multiply the low 16 unsigned bits of lhs and rhs (GPR or 6-bit @ref imm [0, 63]) into 32 bits (MULGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void multiply_low_u16(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::multiply_low_u16(destination, lhs, rhs));
+}
+
+/** @brief Compute 32-bit bitwise AND of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void bit_and(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::bit_and(destination, lhs, rhs));
+}
+
+/** @brief Compute 32-bit bitwise OR of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void bit_or(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::bit_or(destination, lhs, rhs));
+}
+
+/** @brief Compute 32-bit bitwise XOR of lhs and rhs (GPR or zero-extended 6-bit @ref imm [0, 63]) (BITWOPGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void bit_xor(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::bit_xor(destination, lhs, rhs));
+}
+
+/** @brief Logically shift lhs left by the low 5 bits of rhs (GPR or 5-bit @ref imm [0, 31]) (SHIFTGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void shift_left(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::shift_left(destination, lhs, rhs));
+}
+
+/** @brief Logically shift lhs right by the low 5 bits of rhs (GPR or 5-bit @ref imm [0, 31]) (SHIFTGPR). */
+template <std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void shift_right(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::shift_right(destination, lhs, rhs));
+}
+
+/** @brief Compare unsigned 32-bit lhs with rhs (GPR or 6-bit @ref imm [0, 63]) and write 0 or 1 (CMPGPR). */
+template <Compare Predicate, std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
+inline __attribute__((always_inline)) void compare(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
+{
+    hal::run(operation::compare<Predicate>(destination, lhs, rhs));
+}
+
+/** @brief Issue LOADREG (@see operation::load_local). */
+template <std::uint32_t Dst>
+inline __attribute__((always_inline)) void load_local(const hal::Gpr<Dst> destination, const std::uint32_t address)
+{
+    hal::run(operation::load_local(destination, address));
+}
+
+/** @brief Issue STOREREG (@see operation::store_local). */
+template <std::uint32_t Src>
+inline __attribute__((always_inline)) void store_local(const hal::Gpr<Src> source, const std::uint32_t address)
+{
+    hal::run(operation::store_local(source, address));
+}
+
+/** @brief Issue 32-bit indirect local-register STOREIND (@see operation::store_local_indirect). */
+template <std::uint32_t Src, std::uint32_t Addr>
+inline __attribute__((always_inline)) void store_local_indirect(const hal::Gpr<Src> source, const hal::Gpr<Addr> address)
+{
+    hal::run(operation::store_local_indirect(source, address));
+}
+
+/** @brief Issue indirect L1 LOADIND (@see operation::load_l1). */
+template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
+inline __attribute__((always_inline)) void load_l1(const hal::Gpr<Dst> destination, const hal::Gpr<Addr> base_16B, const Offset byte_offset = {})
+{
+    hal::run(operation::load_l1<W>(destination, base_16B, byte_offset));
+}
+
+/** @brief Issue indirect L1 STOREIND (@see operation::store_l1). */
 template <TransferWidth W, std::uint32_t Src, std::uint32_t Addr, typename Offset = NoOffset>
 inline __attribute__((always_inline)) void store_l1(const hal::Gpr<Src> source, const hal::Gpr<Addr> base_16B, const Offset byte_offset = {})
 {
-    hal::run(store_l1_operation<W>(source, base_16B, byte_offset));
+    hal::run(operation::store_l1<W>(source, base_16B, byte_offset));
 }
 
 /**

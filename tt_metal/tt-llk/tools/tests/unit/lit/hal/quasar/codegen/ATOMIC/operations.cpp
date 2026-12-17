@@ -29,7 +29,7 @@ extern "C" __attribute__((noinline, used)) void set_address_compile_time()
     ha::set_address(hal::gpr<4>(), 0x10020u);
     ha::set_address(hal::gpr<63>(), L1_SIZE_IN_BYTES - 16u);
     ha::counter<16>(hal::gpr<5>()).set_address(0x200040u);
-    ha::fifo<4>(hal::gpr<6>()).set_address(0x300080u);
+    ha::fifo_slots<16>(hal::gpr<6>()).set_address(0x300080u);
     ha::lock(hal::gpr<7>()).set_address(0x3ffff0u);
 }
 
@@ -80,22 +80,22 @@ extern "C" __attribute__((noinline, used)) void reference_counter_ops()
 
 extern "C" __attribute__((noinline, used)) void fifo_capacity_sweep()
 {
-    ha::fifo<0>(hal::gpr<1>()).pop(hal::gpr<2>());
-    ha::fifo<1>(hal::gpr<1>()).push(hal::gpr<3>());
-    ha::fifo<2>(hal::gpr<1>()).pop_batch<4>(hal::gpr<4>());
-    ha::fifo<3>(hal::gpr<1>()).push_batch<2>(hal::gpr<5>());
-    ha::fifo<4>(hal::gpr<1>()).pop(hal::gpr<6>());
-    ha::fifo<5>(hal::gpr<1>()).push_batch<8>(hal::gpr<7>());
-    ha::fifo<6>(hal::gpr<1>()).pop_batch<16>(hal::gpr<8>());
-    ha::fifo<7>(hal::gpr<1>()).push_batch<128>(hal::gpr<9>());
-    ha::fifo<8>(hal::gpr<1>()).pop_batch<32>(hal::gpr<10>());
-    ha::fifo<9>(hal::gpr<1>()).push(hal::gpr<11>());
-    ha::fifo<10>(hal::gpr<1>()).pop_batch<64>(hal::gpr<12>());
-    ha::fifo<11>(hal::gpr<1>()).push_batch<256>(hal::gpr<13>());
-    ha::fifo<12>(hal::gpr<1>()).pop_batch<1024>(hal::gpr<14>());
-    ha::fifo<13>(hal::gpr<1>()).push_batch<4096>(hal::gpr<15>());
-    ha::fifo<14>(hal::gpr<63>()).pop_batch<16384>(hal::gpr<62>());
-    ha::fifo<14>(hal::gpr<63>()).push_batch<16384>(hal::gpr<61>());
+    ha::fifo_slots<1>(hal::gpr<1>()).pop(hal::gpr<2>());
+    ha::fifo_slots<2>(hal::gpr<1>()).push(hal::gpr<3>());
+    ha::fifo_slots<4>(hal::gpr<1>()).pop_batch<4>(hal::gpr<4>());
+    ha::fifo_slots<8>(hal::gpr<1>()).push_batch<2>(hal::gpr<5>());
+    ha::fifo_slots<16>(hal::gpr<1>()).pop(hal::gpr<6>());
+    ha::fifo_slots<32>(hal::gpr<1>()).push_batch<8>(hal::gpr<7>());
+    ha::fifo_slots<64>(hal::gpr<1>()).pop_batch<16>(hal::gpr<8>());
+    ha::fifo_slots<128>(hal::gpr<1>()).push_batch<128>(hal::gpr<9>());
+    ha::fifo_slots<256>(hal::gpr<1>()).pop_batch<32>(hal::gpr<10>());
+    ha::fifo_slots<512>(hal::gpr<1>()).push(hal::gpr<11>());
+    ha::fifo_slots<1024>(hal::gpr<1>()).pop_batch<64>(hal::gpr<12>());
+    ha::fifo_slots<2048>(hal::gpr<1>()).push_batch<256>(hal::gpr<13>());
+    ha::fifo_slots<4096>(hal::gpr<1>()).pop_batch<1024>(hal::gpr<14>());
+    ha::fifo_slots<8192>(hal::gpr<1>()).push_batch<4096>(hal::gpr<15>());
+    ha::fifo_slots<16384>(hal::gpr<63>()).pop_batch<16384>(hal::gpr<62>());
+    ha::fifo_slots<16384>(hal::gpr<63>()).push_batch<16384>(hal::gpr<61>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_fifo_capacity_sweep()
@@ -120,10 +120,10 @@ extern "C" __attribute__((noinline, used)) void reference_fifo_capacity_sweep()
 
 extern "C" __attribute__((noinline, used)) void fifo_wait()
 {
-    ha::fifo<0>(hal::gpr<1>()).wait_while<ha::FifoState::Empty>(hal::gpr<2>());
-    ha::fifo<7>(hal::gpr<3>()).wait_while<ha::FifoState::Full>(hal::gpr<4>());
-    ha::fifo<14>(hal::gpr<62>()).wait_while<ha::FifoState::Empty>(hal::gpr<63>());
-    ha::fifo<14>(hal::gpr<63>()).wait_while<ha::FifoState::Full>(hal::gpr<62>());
+    ha::fifo_slots<1>(hal::gpr<1>()).wait_while<ha::FifoState::Empty>(hal::gpr<2>());
+    ha::fifo_slots<128>(hal::gpr<3>()).wait_while<ha::FifoState::Full>(hal::gpr<4>());
+    ha::fifo_slots<16384>(hal::gpr<62>()).wait_while<ha::FifoState::Empty>(hal::gpr<63>());
+    ha::fifo_slots<16384>(hal::gpr<63>()).wait_while<ha::FifoState::Full>(hal::gpr<62>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_fifo_wait()
@@ -169,13 +169,13 @@ extern "C" __attribute__((noinline, used)) void reference_store_masked_ops()
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
     hal::run(ha::counter<12>(hal::gpr<2>(), ha::word<1>).operation().fetch_add(hal::gpr<3>()));
-    hal::run(ha::fifo<6>(hal::gpr<4>()).operation().pop_batch<4>(hal::gpr<5>()));
-    hal::run(ha::fifo<6>(hal::gpr<4>()).operation().push_batch<8>(hal::gpr<6>()));
-    hal::run(ha::fifo<14>(hal::gpr<4>()).operation().wait_while<ha::FifoState::Full>(hal::gpr<7>()));
+    hal::run(ha::fifo_slots<64>(hal::gpr<4>()).operation().pop_batch<4>(hal::gpr<5>()));
+    hal::run(ha::fifo_slots<64>(hal::gpr<4>()).operation().push_batch<8>(hal::gpr<6>()));
+    hal::run(ha::fifo_slots<16384>(hal::gpr<4>()).operation().wait_while<ha::FifoState::Full>(hal::gpr<7>()));
     hal::run(ha::lock(hal::gpr<8>(), ha::word<2>).operation().acquire());
     hal::run(ha::lock(hal::gpr<8>(), ha::word<2>).operation().release());
     hal::run(ha::lock(hal::gpr<8>(), ha::word<3>).operation().compare_set(4u, 9u));
-    hal::run(ha::store_masked_operation<0x3c>(hal::gpr<9>(), hal::gpr<16>()));
+    hal::run(ha::operation::store_masked<0x3c>(hal::gpr<9>(), hal::gpr<16>()));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operations()
@@ -215,10 +215,10 @@ extern "C" void accept_valid_boundaries()
     ha::set_address(hal::gpr<63>(), L1_SIZE_IN_BYTES - 16u);
     ha::counter<1>(hal::gpr<0>()).fetch_add(hal::gpr<1>());
     ha::counter<32>(hal::gpr<63>(), ha::word<3>).fetch_add(hal::gpr<62>());
-    ha::fifo<0>(hal::gpr<1>()).pop(hal::gpr<2>());
-    ha::fifo<14>(hal::gpr<1>()).push(hal::gpr<3>());
-    ha::fifo<14>(hal::gpr<1>()).wait_while<ha::FifoState::Empty>(hal::gpr<4>());
-    ha::fifo<14>(hal::gpr<1>()).wait_while<ha::FifoState::Full>(hal::gpr<5>());
+    ha::fifo_slots<1>(hal::gpr<1>()).pop(hal::gpr<2>());
+    ha::fifo_slots<16384>(hal::gpr<1>()).push(hal::gpr<3>());
+    ha::fifo_slots<16384>(hal::gpr<1>()).wait_while<ha::FifoState::Empty>(hal::gpr<4>());
+    ha::fifo_slots<16384>(hal::gpr<1>()).wait_while<ha::FifoState::Full>(hal::gpr<5>());
     ha::lock(hal::gpr<6>()).acquire();
     ha::lock(hal::gpr<6>(), ha::word<3>).release();
     ha::lock(hal::gpr<6>(), ha::word<2>).compare_set(0u, 15u);

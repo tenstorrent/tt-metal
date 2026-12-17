@@ -28,8 +28,8 @@ constexpr Operation make_operation(std::uint32_t word);
  *
  * @code
  * constexpr hal::Operation table[] = {
- *     hal::replay::operation(hal::replay::Range<4, 6> {}),
- *     hal::replay::operation(hal::replay::Range<10, 2> {})};
+ *     hal::replay::Range<4, 6> {}.operation(),
+ *     hal::replay::Range<10, 2> {}.operation()};
  * hal::run(table[index]);
  * @endcode
  */

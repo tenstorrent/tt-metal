@@ -15,7 +15,7 @@
 //--- unpacker2-op.cpp
 #include "hal/nop.h"
 
-constexpr auto operation = hal::nop::unpacker_operation<hal::unpack::Engine::Unpacker2>();
+constexpr auto operation = hal::nop::operation::unpacker<hal::unpack::Engine::Unpacker2>();
 
 //--- unpacker2-call.cpp
 #include "hal/nop.h"
@@ -28,4 +28,4 @@ void test()
 //--- out-of-range-op.cpp
 #include "hal/nop.h"
 
-constexpr auto operation = hal::nop::unpacker_operation<static_cast<hal::unpack::Engine>(3)>();
+constexpr auto operation = hal::nop::operation::unpacker<static_cast<hal::unpack::Engine>(3)>();

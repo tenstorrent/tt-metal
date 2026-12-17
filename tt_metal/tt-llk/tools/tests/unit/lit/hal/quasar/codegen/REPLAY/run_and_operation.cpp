@@ -43,7 +43,7 @@ namespace replay = hal::replay;
 
 extern "C" __attribute__((noinline, used)) void run_full_bank()
 {
-    replay::run(replay::Range<0, 32> {});
+    replay::Range<0, 32> {}.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_full_bank()
@@ -53,7 +53,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_full_bank()
 
 extern "C" __attribute__((noinline, used)) void run_last_slot()
 {
-    replay::run(replay::Range<31, 1> {});
+    replay::Range<31, 1> {}.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_last_slot()
@@ -63,7 +63,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_last_slot()
 
 extern "C" __attribute__((noinline, used)) void run_release_bank()
 {
-    replay::run<replay::BankAction::Release>(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run<replay::BankAction::Release>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_release_bank()
@@ -73,7 +73,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_release_bank()
 
 extern "C" __attribute__((noinline, used)) void run_lock_for_mmio()
 {
-    replay::run<replay::BankAction::LockForMmio>(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run<replay::BankAction::LockForMmio>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_lock_for_mmio()
@@ -83,7 +83,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_lock_for_mmio()
 
 extern "C" __attribute__((noinline, used)) void run_release_and_lock_for_mmio()
 {
-    replay::run<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run<replay::BankAction::ReleaseAndLockForMmio>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_release_and_lock_for_mmio()
@@ -93,7 +93,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_release_and_lock_f
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_max_count()
 {
-    return replay::operation(replay::Range<4, 28> {}).word;
+    return replay::Range<4, 28> {}.operation().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_max_count()
@@ -103,7 +103,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_max
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_last_slot_release()
 {
-    return replay::operation<replay::BankAction::Release>(replay::Range<31, 1> {}).word;
+    return replay::Range<31, 1> {}.operation<replay::BankAction::Release>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_last_slot_release()
@@ -113,7 +113,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_las
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_lock_for_mmio()
 {
-    return replay::operation<replay::BankAction::LockForMmio>(replay::Range<4, 8> {}).word;
+    return replay::Range<4, 8> {}.operation<replay::BankAction::LockForMmio>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_lock_for_mmio()
@@ -123,7 +123,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_loc
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_release_and_lock_for_mmio()
 {
-    return replay::operation<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<4, 8> {}).word;
+    return replay::Range<4, 8> {}.operation<replay::BankAction::ReleaseAndLockForMmio>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_release_and_lock_for_mmio()
@@ -137,7 +137,7 @@ extern "C" __attribute__((noinline, used)) void program_mop_with_replay()
     namespace rwc = hal::rwc;
     constexpr rwc::Counters advance {.src_b = rwc::Step(4u), .dest = rwc::Set(16u)};
     const auto row_epilogue = replay::record<16>(hal::sequence<advance>);
-    mop::program(mop::loop<1>(mop::loop<4>(replay::operation(row_epilogue))));
+    mop::program(mop::loop<1>(mop::loop<4>(row_epilogue.operation())));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_replay()
@@ -163,7 +163,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_repla
 // Encodes cleanly during constant evaluation.
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_constant_evaluated()
 {
-    constexpr std::uint32_t fragment = replay::operation<replay::BankAction::Release>(replay::Range<16, 16> {}.subrange<2, 4>()).word;
+    constexpr std::uint32_t fragment = replay::Range<16, 16> {}.subrange<2, 4>().operation<replay::BankAction::Release>().word;
     return fragment;
 }
 
@@ -181,7 +181,7 @@ namespace replay = hal::replay;
 
 extern "C" __attribute__((noinline, used)) void run_t0_full_bank()
 {
-    replay::run(replay::Range<0, 32> {});
+    replay::Range<0, 32> {}.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t0_full_bank()
@@ -191,7 +191,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t0_full_bank()
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_t0_last_slot()
 {
-    return replay::operation(replay::Range<31, 1> {}).word;
+    return replay::Range<31, 1> {}.operation().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t0_last_slot()
@@ -201,7 +201,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t0_
 
 extern "C" __attribute__((noinline, used)) void run_t0_lock_for_mmio()
 {
-    replay::run<replay::BankAction::LockForMmio>(replay::Range<0, 8> {});
+    replay::Range<0, 8> {}.run<replay::BankAction::LockForMmio>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t0_lock_for_mmio()
@@ -211,7 +211,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t0_lock_for_mmio()
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_t0_lock_for_mmio()
 {
-    return replay::operation<replay::BankAction::LockForMmio>(replay::Range<4, 8> {}).word;
+    return replay::Range<4, 8> {}.operation<replay::BankAction::LockForMmio>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t0_lock_for_mmio()
@@ -228,7 +228,7 @@ namespace replay = hal::replay;
 
 extern "C" __attribute__((noinline, used)) void run_t2_full_bank()
 {
-    replay::run(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t2_full_bank()
@@ -238,7 +238,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t2_full_bank()
 
 extern "C" __attribute__((noinline, used)) void run_t2_last_slot_release()
 {
-    replay::run<replay::BankAction::Release>(replay::Range<15, 1> {});
+    replay::Range<15, 1> {}.run<replay::BankAction::Release>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t2_last_slot_release()
@@ -248,7 +248,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t2_last_slot_relea
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_t2_last_slot_release()
 {
-    return replay::operation<replay::BankAction::Release>(replay::Range<15, 1> {}).word;
+    return replay::Range<15, 1> {}.operation<replay::BankAction::Release>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t2_last_slot_release()
@@ -258,7 +258,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t2_
 
 extern "C" __attribute__((noinline, used)) void run_t2_release_and_lock_for_mmio()
 {
-    replay::run<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run<replay::BankAction::ReleaseAndLockForMmio>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t2_release_and_lock_for_mmio()
@@ -268,7 +268,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t2_release_and_loc
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_t2_release_and_lock_for_mmio()
 {
-    return replay::operation<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<15, 1> {}).word;
+    return replay::Range<15, 1> {}.operation<replay::BankAction::ReleaseAndLockForMmio>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t2_release_and_lock_for_mmio()
@@ -286,7 +286,7 @@ namespace replay = hal::replay;
 // Sfpu (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void run_t3_full_bank_release_and_lock()
 {
-    replay::run<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<0, 32> {});
+    replay::Range<0, 32> {}.run<replay::BankAction::ReleaseAndLockForMmio>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_t3_full_bank_release_and_lock()
@@ -296,7 +296,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_t3_full_bank_relea
 
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_t3_last_slot_release()
 {
-    return replay::operation<replay::BankAction::Release>(replay::Range<31, 1> {}).word;
+    return replay::Range<31, 1> {}.operation<replay::BankAction::Release>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t3_last_slot_release()
@@ -312,7 +312,7 @@ namespace replay = hal::replay;
 // Valid constant ranges fold checks away completely.
 extern "C" __attribute__((noinline, used)) void assert_t1_valid_constant_run()
 {
-    replay::run<replay::BankAction::Release>(replay::Range<0, 32> {});
+    replay::Range<0, 32> {}.run<replay::BankAction::Release>();
 }
 
 // ASSERT_T1-LABEL: <assert_t1_valid_constant_run>:
@@ -322,7 +322,7 @@ extern "C" __attribute__((noinline, used)) void assert_t1_valid_constant_run()
 
 extern "C" __attribute__((noinline, used)) void assert_t1_valid_release_and_lock()
 {
-    replay::run<replay::BankAction::ReleaseAndLockForMmio>(replay::Range<0, 32> {});
+    replay::Range<0, 32> {}.run<replay::BankAction::ReleaseAndLockForMmio>();
 }
 
 // ASSERT_T1-LABEL: <assert_t1_valid_release_and_lock>:
@@ -338,7 +338,7 @@ namespace replay = hal::replay;
 // On Unpack, LockForMmio folds cleanly with no assertion code.
 extern "C" __attribute__((noinline, used)) void assert_t0_valid_lock_for_mmio()
 {
-    replay::run<replay::BankAction::LockForMmio>(replay::Range<0, 4> {});
+    replay::Range<0, 4> {}.run<replay::BankAction::LockForMmio>();
 }
 
 // ASSERT_T0-LABEL: <assert_t0_valid_lock_for_mmio>:
@@ -356,7 +356,7 @@ namespace replay = hal::replay;
 // On Pack, BUFFER_SIZE is 16: {0, 16} covers the full bank.
 extern "C" __attribute__((noinline, used)) void assert_t2_valid_full_bank()
 {
-    replay::run<replay::BankAction::Release>(replay::Range<0, 16> {});
+    replay::Range<0, 16> {}.run<replay::BankAction::Release>();
 }
 
 // ASSERT_T2-LABEL: <assert_t2_valid_full_bank>:

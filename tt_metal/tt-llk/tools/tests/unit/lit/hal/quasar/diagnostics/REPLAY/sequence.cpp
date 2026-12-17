@@ -36,7 +36,7 @@ static_assert(sizeof(hal::Operation) == sizeof(std::uint32_t));
 static_assert(std::is_trivially_copyable_v<hal::Operation>);
 static_assert(!std::is_constructible_v<hal::Operation, std::uint32_t>);
 static_assert(std::is_const_v<decltype(hal::Operation::word)>);
-constexpr auto pair = hal::sequence<hal::nop::thread_operation(), hal::nop::scalar_operation()>;
+constexpr auto pair = hal::sequence<hal::nop::operation::thread(), hal::nop::operation::scalar()>;
 static_assert(pair.count == 2 && std::is_empty_v<decltype(pair)>);
 static_assert(std::is_same_v<decltype(hal::sequence<pair>), decltype(pair)>);
 static_assert(hal::sequence<pair, pair>.count == 4);
@@ -74,8 +74,8 @@ void probe(hal::Operation op)
 
 void probe()
 {
-    constexpr auto nested = hal::sequence<hal::replay::operation(hal::replay::Range<4, 2> {})>;
-    hal::replay::record<0>(hal::sequence<hal::nop::thread_operation(), nested>);
+    constexpr auto nested = hal::sequence<hal::replay::Range<4, 2> {}.operation()>;
+    hal::replay::record<0>(hal::sequence<hal::nop::operation::thread(), nested>);
 }
 
 //--- mop.cpp
@@ -111,7 +111,7 @@ constexpr auto invalid = hal::replay::Range<4, 2> {}.subrange<1, 2>();
 
 void probe(unsigned count)
 {
-    hal::replay::record_callback<0, count>([] { TTI_NOP; });
+    hal::replay::unchecked_record<0, count>([] { TTI_NOP; });
 }
 
 //--- live-start.cpp
@@ -119,5 +119,5 @@ void probe(unsigned count)
 
 void probe(unsigned start)
 {
-    hal::replay::run(hal::replay::Range<start, 1> {});
+    hal::replay::Range<start, 1> {}.run();
 }

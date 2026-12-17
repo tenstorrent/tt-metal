@@ -64,19 +64,20 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/dynamic-config.cpp 2>&1 | FileCheck %s --check-prefix=DYNAMIC
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-faces.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FACE
 //
-// Semantic factories and variadic composition rejections:
+// Semantic factories and sequence composition rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-invalid-route.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-same-endpoint.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-raw-int-mod.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-broadcast-wrong-src.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-transpose-wrong-dst.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-missing-intermediate.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_INVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/variadic-empty.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/variadic-bad-step.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/variadic-invalid-span.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_DST_OVF
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/variadic-invalid-transfer-count.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FROM_RANGE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/transfer-empty.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sequence-bad-step.cpp 2>&1 | FileCheck %s --check-prefix=BAD_STEP
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sequence-invalid-span.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_DST_OVF
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sequence-invalid-transfer-count.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FROM_RANGE
 
 // NO_MATCH: error: no matching function for call to
+// BAD_STEP: error: static assertion failed: Sequence requires a HAL Operation, Sequence or supported descriptor
 // BAD_CONVERSION: {{error: cannot convert|error: could not convert}}
 // PRIVATE_CTOR: error: '{{.*}}FaceIndex{{.*}}' is private
 // DEST_ROW_PRIVATE_CTOR: error: '{{.*}}DestRow{{.*}}' is private
@@ -102,6 +103,11 @@
 // RETIRED: error: no matching function for call to 'transfer(
 // RETIRED: error: no matching function for call to 'operation(
 // RETIRED: error: no matching function for call to 'relative_row(
+// RETIRED: error: no matching function for call to 'faces(
+// RETIRED: error: no matching function for call to 'face(
+// RETIRED: error: no matching function for call to '{{.*}}row(
+// RETIRED: error: no matching function for call to 'transfer<
+// RETIRED: error: no matching function for call to 'instruction_count<
 // DYNAMIC: error: {{.*}}'width' is not a constant expression
 // DYNAMIC: error: {{.*}}'mod' is not a constant expression
 // DYNAMIC: error: {{.*}}'access' is not a constant expression
@@ -318,15 +324,15 @@ static_assert(f_bcast_scalar.options.broadcast == mv::Broadcast::Scalar && f_bca
 constexpr auto f_trnsp = mv::transpose_face(mv::Dest {0, mv::DestAccess::Low32}, mv::SrcB {16}, advance);
 static_assert(f_trnsp.rows.value == 16u && f_trnsp.options.transpose && f_trnsp.from.access == mv::DestAccess::Low32);
 
-// Variadic instruction_count across heterogeneous Transfer & Span descriptors (including >32 ops).
+// Count a heterogeneous sequence of Transfer and Span descriptors, even beyond replay capacity.
 constexpr mv::Transfer<mv::SrcA, mv::Dest> one_op {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = hold};
 constexpr auto read_4   = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold);
 constexpr auto write_f0 = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
 constexpr auto write_f1 = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
 constexpr auto write_f2 = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
 constexpr auto write_f3 = mv::copy_face(mv::SrcB {48}, mv::Dest {48}, hold);
-static_assert(mv::instruction_count<read_4, write_f0, write_f1, write_f2, write_f3>() == 16u);
-static_assert(mv::instruction_count<read_4, write_f0, write_f1, write_f2, write_f3, read_4, write_f0, write_f1, write_f2, write_f3, one_op>() == 33u);
+static_assert(hal::sequence<read_4, write_f0, write_f1, write_f2, write_f3>.count == 16u);
+static_assert(hal::sequence<read_4, write_f0, write_f1, write_f2, write_f3, read_4, write_f0, write_f1, write_f2, write_f3, one_op>.count == 33u);
 
 //--- face-no-implicit-int.cpp
 #include <cstdint>
@@ -685,7 +691,7 @@ void probe()
 }
 
 //--- retired-api.cpp
-#include "hal/move/transfer.h"
+#include "hal/move/span.h"
 
 namespace mv = hal::move;
 
@@ -697,6 +703,13 @@ void probe(mv::Transfer<mv::SrcB, mv::Dest> desc, std::int32_t offset)
     mv::debug::transfer(desc);
     (void)mv::debug::operation(desc);
     (void)mv::relative_row(offset);
+    (void)mv::rows::faces(offset);
+    (void)mv::face(offset);
+    (void)mv::face<0>().row(offset);
+
+    constexpr mv::Transfer<mv::SrcA, mv::Dest> step {.rows = mv::rows::One, .address_modifier = hal::rwc::AddrModId {0u}};
+    mv::transfer<step, step>();
+    (void)mv::instruction_count<step, step>();
 }
 
 //--- dynamic-config.cpp
@@ -779,7 +792,7 @@ void probe()
     hal::move::transfer<bad>();
 }
 
-//--- variadic-empty.cpp
+//--- transfer-empty.cpp
 #include "hal/move/span.h"
 
 void probe()
@@ -787,17 +800,17 @@ void probe()
     hal::move::transfer<>();
 }
 
-//--- variadic-bad-step.cpp
+//--- sequence-bad-step.cpp
 #include "hal/move/factories.h"
 #include "hal/rwc/addr_mod.h"
 
 void probe()
 {
     constexpr auto good = hal::move::copy_face(hal::move::SrcA {0}, hal::move::Dest {0}, hal::rwc::addr_mod<0>);
-    hal::move::transfer<good, 42>();
+    hal::run(hal::sequence<good, 42>);
 }
 
-//--- variadic-invalid-span.cpp
+//--- sequence-invalid-span.cpp
 #include "hal/move/factories.h"
 #include "hal/rwc/addr_mod.h"
 
@@ -805,10 +818,10 @@ void probe()
 {
     constexpr auto good = hal::move::copy_face(hal::move::SrcA {0}, hal::move::Dest {0}, hal::rwc::addr_mod<1>);
     constexpr auto bad  = hal::move::copy_face(hal::move::SrcA {0}, hal::move::Dest {504, hal::move::DestAccess::Low32}, hal::rwc::addr_mod<1>);
-    hal::move::transfer<good, bad>();
+    hal::run(hal::sequence<good, bad>);
 }
 
-//--- variadic-invalid-transfer-count.cpp
+//--- sequence-invalid-transfer-count.cpp
 #include "hal/move/factories.h"
 #include "hal/rwc/addr_mod.h"
 
@@ -817,7 +830,7 @@ void probe()
     constexpr auto good = hal::move::copy_face(hal::move::SrcA {0}, hal::move::Dest {0}, hal::rwc::addr_mod<1>);
     constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dest> bad {
         .from = {64u}, .to = {0u}, .rows = hal::move::rows::One, .address_modifier = hal::rwc::addr_mod<0>};
-    (void)hal::move::instruction_count<good, bad>();
+    (void)hal::sequence<good, bad>.count;
 }
 
 //--- span-rel-dest16-overflow.cpp
@@ -915,7 +928,7 @@ constexpr auto write_f0 = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
 constexpr auto write_f1 = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
 constexpr auto write_f2 = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
 constexpr auto write_f3 = mv::copy_face(mv::SrcB {48}, mv::Dest {48}, hold);
-static_assert(mv::instruction_count<read_4, write_f0, write_f1, write_f2, write_f3>() == 32u);
+static_assert(hal::sequence<read_4, write_f0, write_f1, write_f2, write_f3>.count == 32u);
 
 // Full 16-bit Dest broadcast (1024 rows) uses 256 four-row ops; 6-row broadcast lowers to 4 + 1 + 1.
 constexpr auto full_dest_bcast = mv::broadcast_row(mv::SrcB {0}, mv::Dest {0}, mv::rows::faces<64>(), hold);

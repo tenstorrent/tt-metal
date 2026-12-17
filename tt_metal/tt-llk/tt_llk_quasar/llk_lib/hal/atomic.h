@@ -28,7 +28,7 @@
  *       - Posted atomics (@ref Counter::fetch_add, @ref store_masked) release the instruction queue
  *         once the L1 request is accepted; @ref Counter::fetch_add returns the pre-increment value
  *         to its destination GPR asynchronously.
- *       - Blocking atomics (@ref Fifo::pop, @ref Fifo::push, their batch variants, @ref Fifo::wait_while, @ref Lock)
+ *       - Blocking atomics (@ref FifoSlots::pop, @ref FifoSlots::push, their batch variants, @ref FifoSlots::wait_while, @ref Lock)
  *         retry in hardware until their condition succeeds, blocking subsequent Scalar-unit
  *         instructions; stall dependent non-Scalar units (FPU, UNPACK, PACK, CFG) on
  *         @ref hal::sync::StallCondition::ScalarIdle when they depend on the atomic result.
@@ -41,7 +41,7 @@ namespace detail
 {
 inline constexpr std::uint32_t WordsPerLine        = 4u;
 inline constexpr std::uint8_t CounterWidthMax      = 32u;
-inline constexpr std::uint8_t FifoCapacityLog2Max  = 14u;
+inline constexpr std::uint32_t FifoSlotsMax        = 16384u;
 inline constexpr std::uint8_t CompareSetValueLimit = 16u;
 inline constexpr std::uint32_t GprsPerQuad         = 4u;
 inline constexpr std::uint32_t L1LineShift         = 4u;
@@ -63,7 +63,7 @@ constexpr bool is_valid_l1_line_address(const std::uint32_t l1_byte_address)
 
 } // namespace detail
 
-/** @brief Select the FIFO condition that blocks a readiness wait (@ref Fifo::wait_while). */
+/** @brief Select the FIFO condition that blocks a readiness wait (@ref FifoSlots::wait_while). */
 enum class FifoState : std::uint8_t
 {
     Empty,
@@ -79,11 +79,21 @@ constexpr FifoPointer pointer_for()
     return State == FifoState::Empty ? FifoPointer::Read : FifoPointer::Write;
 }
 
+constexpr bool is_power_of_two(const std::uint32_t slots)
+{
+    return slots != 0u && (slots & (slots - 1u)) == 0u;
+}
+
+constexpr std::uint32_t fifo_log2(const std::uint32_t slots)
+{
+    return slots == 0u ? 0u : __builtin_ctz(slots);
+}
+
 // A single producer/consumer (or externally serialized endpoint) keeps a successful snapshot
 // check valid until the update: the opposite endpoint can only add availability.
 // MOP encodings cannot perform this RISC-side diagnostic on each execution.
 // Evaluated only inside LLK_ASSERT so disabled assertions perform no synchronization or reads.
-template <std::uint8_t CapacityLog2, std::uint32_t Slots, FifoPointer Pointer, std::uint32_t Addr>
+template <std::uint32_t CapacitySlots, std::uint32_t Slots, FifoPointer Pointer, std::uint32_t Addr>
 inline __attribute__((always_inline)) bool is_valid_fifo_batch(const hal::Gpr<Addr> control_address)
 {
     // Complete earlier Tensix and scalar work before reading the address GPR and L1 control line.
@@ -96,10 +106,9 @@ inline __attribute__((always_inline)) bool is_valid_fifo_batch(const hal::Gpr<Ad
     const volatile std::uint32_t* const control = reinterpret_cast<const volatile std::uint32_t*>(line_address << L1LineShift);
     const std::uint32_t read                    = control[0];
     const std::uint32_t write                   = control[1];
-    constexpr std::uint32_t capacity            = 1u << CapacityLog2;
-    constexpr std::uint32_t pointer_mask        = (capacity << 1u) - 1u;
+    constexpr std::uint32_t pointer_mask        = (CapacitySlots << 1u) - 1u;
     const std::uint32_t used                    = (write - read) & pointer_mask;
-    return ((read | write) & ~pointer_mask) == 0u && used <= capacity && (Pointer == FifoPointer::Read ? Slots <= used : Slots <= capacity - used);
+    return ((read | write) & ~pointer_mask) == 0u && used <= CapacitySlots && (Pointer == FifoPointer::Read ? Slots <= used : Slots <= CapacitySlots - used);
 }
 
 } // namespace detail
@@ -206,20 +215,21 @@ inline constexpr Counter<WidthBits, Addr, Word> counter(const hal::Gpr<Addr> add
  * @brief Access hardware-managed FIFO pointers in one 16-byte L1 control line (ATINCGETPTR).
  *
  * Word 0 of the control line holds the 32-bit read pointer and word 1 holds the 32-bit write
- * pointer. Returned values include the wrap bit at bit @p CapacityLog2; mask with
- * `(1u << CapacityLog2) - 1` when deriving a slot index.
+ * pointer. Returned values include a wrap bit; mask with `CapacitySlots - 1` to derive a slot index.
  *
- * @tparam CapacityLog2 Base-two logarithm of FIFO capacity, in `[0, 14]`.
+ * @tparam CapacitySlots FIFO capacity in slots, a power of two in `[1, 16384]`.
  * @tparam Addr Control-line address GPR index prepared with @ref set_address.
  * @note Establish that the full batch is available and serialize callers advancing the same
  *       endpoint for multi-slot operations (`Slots > 1`). With LLK assertions enabled,
  *       @ref pop_batch and @ref push_batch synchronize with earlier work and verify the live L1 counters
  *       before advancing. Encodings from @ref operation() perform no live-state check.
  */
-template <std::uint8_t CapacityLog2, std::uint32_t Addr>
-struct Fifo
+template <std::uint32_t CapacitySlots, std::uint32_t Addr>
+struct FifoSlots
 {
-    static_assert(CapacityLog2 <= detail::FifoCapacityLog2Max, "ATINCGETPTR FIFO capacity logarithm must be in [0, 14]");
+    static_assert(
+        detail::is_power_of_two(CapacitySlots) && CapacitySlots <= detail::FifoSlotsMax,
+        "ATINCGETPTR FIFO capacity must be a power of two in [1, 16384] slots");
 
     /** @brief Encode FIFO operations without issuing instructions or checking live counters. */
     struct Operations
@@ -262,21 +272,20 @@ struct Fifo
         template <FifoState State, std::uint32_t Result>
         constexpr __attribute__((always_inline)) hal::Operation wait_while(const hal::Gpr<Result>) const
         {
-            static_assert(Result != Addr, "ATINCGETPTR result GPR must not alias the Fifo control-address GPR");
-            return hal::detail::make_operation(
-                TT_OP_ATINCGETPTR(1u, 0u, static_cast<std::uint32_t>(CapacityLog2) + 1u, hal::to_underlying(detail::pointer_for<State>()), Result, Addr));
+            static_assert(Result != Addr, "ATINCGETPTR result GPR must not alias the FIFO control-address GPR");
+            return hal::detail::make_operation(TT_OP_ATINCGETPTR(1u, 0u, PointerBits, hal::to_underlying(detail::pointer_for<State>()), Result, Addr));
         }
 
     private:
+        static constexpr std::uint32_t PointerBits = detail::fifo_log2(CapacitySlots) + 1u;
+
         template <detail::FifoPointer Pointer, std::uint32_t Slots, std::uint32_t Result>
         static constexpr hal::Operation advance()
         {
-            static_assert(Result != Addr, "ATINCGETPTR result GPR must not alias the Fifo control-address GPR");
-            static_assert(Slots != 0u && (Slots & (Slots - 1u)) == 0u, "ATINCGETPTR batch size must be a nonzero power of two");
-            static_assert(Slots <= (1u << CapacityLog2), "ATINCGETPTR batch size must not exceed FIFO capacity");
-            constexpr std::uint32_t increment_log2 = Slots == 0u ? 0u : __builtin_ctz(Slots);
-            return hal::detail::make_operation(
-                TT_OP_ATINCGETPTR(0u, increment_log2, static_cast<std::uint32_t>(CapacityLog2) + 1u, hal::to_underlying(Pointer), Result, Addr));
+            static_assert(Result != Addr, "ATINCGETPTR result GPR must not alias the FIFO control-address GPR");
+            static_assert(detail::is_power_of_two(Slots), "ATINCGETPTR batch size must be a nonzero power of two");
+            static_assert(Slots <= CapacitySlots, "ATINCGETPTR batch size must not exceed FIFO capacity");
+            return hal::detail::make_operation(TT_OP_ATINCGETPTR(0u, detail::fifo_log2(Slots), PointerBits, hal::to_underlying(Pointer), Result, Addr));
         }
     };
 
@@ -315,7 +324,7 @@ struct Fifo
         if constexpr (Slots > 1u)
         {
             LLK_ASSERT(
-                (detail::is_valid_fifo_batch<CapacityLog2, Slots, detail::FifoPointer::Read>(control_address)),
+                (detail::is_valid_fifo_batch<CapacitySlots, Slots, detail::FifoPointer::Read>(control_address)),
                 "FIFO pop requires valid counters and enough occupied slots");
         }
         hal::detail::run_immediate<Operations {}.template pop_batch<Slots>(result)>();
@@ -328,7 +337,7 @@ struct Fifo
         if constexpr (Slots > 1u)
         {
             LLK_ASSERT(
-                (detail::is_valid_fifo_batch<CapacityLog2, Slots, detail::FifoPointer::Write>(control_address)),
+                (detail::is_valid_fifo_batch<CapacitySlots, Slots, detail::FifoPointer::Write>(control_address)),
                 "FIFO push requires valid counters and enough free slots");
         }
         hal::detail::run_immediate<Operations {}.template push_batch<Slots>(result)>();
@@ -343,13 +352,13 @@ struct Fifo
 };
 
 /**
- * @brief Construct a @ref Fifo handle, deducing the control-line address GPR index.
+ * @brief Construct a @ref FifoSlots handle, deducing the control-line address GPR index.
  *
- * @tparam CapacityLog2 Base-two logarithm of FIFO capacity, in `[0, 14]`.
- * @param control_address Address GPR to prepare with @ref Fifo::set_address.
+ * @tparam Slots FIFO capacity in slots, a power of two in `[1, 16384]`.
+ * @param control_address Address GPR to prepare with @ref FifoSlots::set_address.
  */
-template <std::uint8_t CapacityLog2, std::uint32_t Addr>
-inline constexpr Fifo<CapacityLog2, Addr> fifo(const hal::Gpr<Addr> control_address) noexcept
+template <std::uint32_t Slots, std::uint32_t Addr>
+inline constexpr FifoSlots<Slots, Addr> fifo_slots(const hal::Gpr<Addr> control_address) noexcept
 {
     return {control_address};
 }
@@ -468,6 +477,8 @@ inline constexpr Lock<Addr, Word> lock(const hal::Gpr<Addr> address, WordIndex<W
     return {address};
 }
 
+namespace operation
+{
 /**
  * @brief Encode a posted masked 16-byte L1 write from a 4-word-aligned GPR quad (ATSWAP) without issuing it.
  *
@@ -480,17 +491,18 @@ inline constexpr Lock<Addr, Word> lock(const hal::Gpr<Addr> address, WordIndex<W
  * @param data Four-word-aligned base GPR of four consecutive source GPRs (`Data..Data+3`).
  */
 template <std::uint8_t GranuleMask, std::uint32_t Addr, std::uint32_t Data>
-inline constexpr hal::Operation store_masked_operation(const hal::Gpr<Addr>, const hal::Gpr<Data>)
+inline constexpr hal::Operation store_masked(const hal::Gpr<Addr>, const hal::Gpr<Data>)
 {
     static_assert((Data & (detail::GprsPerQuad - 1u)) == 0u, "ATSWAP data GPR must be four-word aligned");
     return hal::detail::make_operation(TT_OP_ATSWAP(GranuleMask, Data, Addr));
 }
+} // namespace operation
 
-/** @brief Issue a posted masked 16-byte L1 write (ATSWAP) (@see store_masked_operation). */
+/** @brief Issue a posted masked 16-byte L1 write (ATSWAP) (@see operation::store_masked). */
 template <std::uint8_t GranuleMask, std::uint32_t Addr, std::uint32_t Data>
 inline __attribute__((always_inline)) void store_masked(const hal::Gpr<Addr> address, const hal::Gpr<Data> data)
 {
-    hal::detail::run_immediate<store_masked_operation<GranuleMask>(address, data)>();
+    hal::detail::run_immediate<operation::store_masked<GranuleMask>(address, data)>();
 }
 
 } // namespace hal::atomic

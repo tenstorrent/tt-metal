@@ -27,8 +27,8 @@ namespace debug = hal::debug;
 //--- compile_time.cpp
 #include "common.h"
 
-static_assert(debug::halt_operation() == TT_OP_HALT);
-static_assert(static_cast<std::uint32_t>(debug::halt_operation()) == (0x23u << 24));
+static_assert(debug::operation::halt() == TT_OP_HALT);
+static_assert(static_cast<std::uint32_t>(debug::operation::halt()) == (0x23u << 24));
 
 extern "C" __attribute__((noinline, used)) void issue_halt()
 {
@@ -54,7 +54,7 @@ extern "C" __attribute__((noinline, used)) void reference_emit_halt()
 
 extern "C" __attribute__((noinline, used)) void run_encoded_halt()
 {
-    hal::run(debug::halt_operation());
+    hal::run(debug::operation::halt());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_encoded_halt()
@@ -64,7 +64,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_encoded_halt()
 
 extern "C" __attribute__((noinline, used)) void store_encoded_halt(std::uint32_t *words)
 {
-    words[0] = debug::halt_operation().word;
+    words[0] = debug::operation::halt().word;
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_halt(std::uint32_t *words)

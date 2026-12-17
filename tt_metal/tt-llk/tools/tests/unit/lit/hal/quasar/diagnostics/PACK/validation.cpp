@@ -62,14 +62,14 @@
 // ROW_OFFSET-DAG: error: static assertion failed: PACR ROW dst_row must be in [0, 15]
 // ROW_OFFSET-DAG: error: static assertion failed: PACR ROW src_face must be in [0, 3]
 // ROW_OFFSET-DAG: error: static assertion failed: PACR ROW dst_face must be in [0, 3]
-// INVALID_SRC_STEP: error: static assertion failed: PACR FACE SrcStep must be a valid
-// INVALID_DST_STEP: error: static assertion failed: PACR FACE DstStep must be a valid
-// INVALID_STRIDE_STEP: error: static assertion failed: PACR_STRIDE Step must be a valid
+// INVALID_SRC_STEP: error: static assertion failed: PACR FACE src_step must be a valid
+// INVALID_DST_STEP: error: static assertion failed: PACR FACE dst_step must be a valid
+// INVALID_STRIDE_STEP: error: static assertion failed: PACR_STRIDE tile_step must be a valid
 // SCHEDULE-DAG: error: static assertion failed: PACR TILE src_tile increment must fit
 // SCHEDULE-DAG: error: static assertion failed: PACR FACE dst_face increment must be in [0, 3]
 // SCHEDULE-DAG: error: static assertion failed: PACR ROW src_row increment must be in [0, 15]
-// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE SrcRowInc must be in [0, 63]
-// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE SrcRowInc requires Increment mode
+// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE src_row_inc must be in [0, 63]
+// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE src_row_inc requires Increment mode
 // RUNTIME-COUNT-4: error: no matching function for call to
 // RUNTIME: error: no matching function for call to {{.*}}face<
 // RUNTIME: error: no matching function for call to {{.*}}row<
@@ -77,17 +77,18 @@
 // RUNTIME: error: no matching function for call to {{.*}}face_inc<
 // RUNTIME: error: no matching function for call to {{.*}}stride<
 // RUNTIME: error: no matching function for call to {{.*}}stride_inc<
+// RUNTIME: error: no matching function for call to {{.*}}untilize<
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}face<
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}row<
 // RUNTIME-DAG: error: 'face_offset' is not a constant expression
 // RUNTIME-DAG: error: 'row_offset' is not a constant expression
 // INVALID_ENGINE: error: static assertion failed: Pack Engine must be Packer0 or Packer1
-// INVALID_DVALID: error: static assertion failed: Pack DataValid must be Keep or Clear
+// INVALID_DVALID-COUNT-2: error: static assertion failed: Pack DataValid must be Keep or Clear
 // INVALID_STRIDE_MODE: error: static assertion failed: PACR_STRIDE StrideSrcRowMode must be Offset or Increment
 // UNTILIZE_PACKER0_ONLY: error: static assertion failed: PACR_UNTILIZE only supports Packer0 (Dest -> L1)
 // INVALID_UNTILIZE_RESET: error: static assertion failed: PACR_UNTILIZE ZCounterReset must be None, SrcZ, DstZ, or Both
-// INVALID_UNTILIZE_SRCZ: error: static assertion failed: PACR_UNTILIZE SrcZInc must be in [0, 3]
-// INVALID_UNTILIZE_DSTZ: error: static assertion failed: PACR_UNTILIZE DstZInc must be in [0, 3]
+// INVALID_UNTILIZE_SRCZ: error: static assertion failed: PACR_UNTILIZE src_z_inc must be in [0, 3]
+// INVALID_UNTILIZE_DSTZ: error: static assertion failed: PACR_UNTILIZE dst_z_inc must be in [0, 3]
 // RV_CONVERSION: error: static assertion failed: RV_PACR (src_format, dst_format) pair is not a legal Quasar packer conversion
 // RV_MX_SIZE: error: static assertion failed: RV transfer MX L1 formats cannot use TileSize::Face1x16
 // RV_SIZE: error: static assertion failed: RV transfer tile_size must be a valid hal::tdma::TileSize
@@ -145,9 +146,10 @@ static_assert(count_legal_pack_conversions() == 44u);
 
 // Omitted offsets and tile steps encode as zero.
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().face<pack::DataValid::Keep>(tdma::buffer_descriptor<3>)) == TT_OP_PACR0_FACE(0u, 0u, 0u, 0u, 3u, 0u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().face<pack::FaceConfig {.dvalid = pack::DataValid::Keep}>(tdma::buffer_descriptor<3>)) ==
+    TT_OP_PACR0_FACE(0u, 0u, 0u, 0u, 3u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::DataValid::Clear>(tdma::buffer_descriptor<3>)) ==
+    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::RowConfig {.dvalid = pack::DataValid::Clear}>(tdma::buffer_descriptor<3>)) ==
     TT_OP_PACR1_ROW(0u, 0u, 0u, 0u, 0u, 0u, 3u, 1u));
 
 // 12 regular transfer opcodes (2 engines x 6 opcodes) bit-exact parity against TT_OP_PACR*.
@@ -157,26 +159,39 @@ static_assert(
 static_assert(
     static_cast<std::uint32_t>(pack::Packer0.operation().tile_inc<pack::DataValid::Keep, pack::Tile {.src_tile = 33u, .dst_tile = 17u}>(
         tdma::buffer_descriptor<1>)) == TT_OP_PACR0_TILE_INC(17u, 33u, 1u, 0u));
+constexpr pack::FaceConfig packer0_face {
+    .dvalid   = pack::DataValid::Clear,
+    .src_face = 3u,
+    .dst_face = 2u,
+    .src_step = tdma::RegTileStep::Step4,
+    .dst_step = tdma::L1TileStep::Step64,
+};
+static_assert(static_cast<std::uint32_t>(pack::Packer0.operation().face<packer0_face>(tdma::buffer_descriptor<2>)) == TT_OP_PACR0_FACE(2u, 3u, 7u, 3u, 2u, 1u));
+constexpr pack::FaceConfig packer0_face_inc {
+    .dvalid   = pack::DataValid::Keep,
+    .src_face = 1u,
+    .dst_face = 3u,
+    .src_step = tdma::RegTileStep::Step2,
+    .dst_step = tdma::L1TileStep::Step16,
+};
 static_assert(
-    static_cast<std::uint32_t>(
-        pack::Packer0.operation().face<pack::DataValid::Clear, pack::Face {.src_face = 3u, .dst_face = 2u}, tdma::RegTileStep::Step4, tdma::L1TileStep::Step64>(
-            tdma::buffer_descriptor<2>)) == TT_OP_PACR0_FACE(2u, 3u, 7u, 3u, 2u, 1u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().face_inc<packer0_face_inc>(tdma::buffer_descriptor<3>)) ==
+    TT_OP_PACR0_FACE_INC(3u, 1u, 5u, 2u, 3u, 0u));
+constexpr pack::RowConfig packer0_row {
+    .dvalid   = pack::DataValid::Clear,
+    .src_row  = 15u,
+    .dst_row  = 14u,
+    .src_face = 2u,
+    .dst_face = 1u,
+    .src_step = tdma::RegTileStep::Step1,
+    .dst_step = tdma::L1TileStep::Step8,
+};
 static_assert(
-    static_cast<std::uint32_t>(
-        pack::Packer0.operation()
-            .face_inc<pack::DataValid::Keep, pack::Face {.src_face = 1u, .dst_face = 3u}, tdma::RegTileStep::Step2, tdma::L1TileStep::Step16>(
-                tdma::buffer_descriptor<3>)) == TT_OP_PACR0_FACE_INC(3u, 1u, 5u, 2u, 3u, 0u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().row<packer0_row>(tdma::buffer_descriptor<4>)) == TT_OP_PACR0_ROW(14u, 15u, 1u, 2u, 4u, 1u, 4u, 1u));
+constexpr pack::RowConfig packer0_row_inc {.dvalid = pack::DataValid::Keep, .src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u};
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation()
-                                   .row<
-                                       pack::DataValid::Clear,
-                                       pack::Row {.src_row = 15u, .dst_row = 14u, .src_face = 2u, .dst_face = 1u},
-                                       tdma::RegTileStep::Step1,
-                                       tdma::L1TileStep::Step8>(tdma::buffer_descriptor<4>)) == TT_OP_PACR0_ROW(14u, 15u, 1u, 2u, 4u, 1u, 4u, 1u));
-static_assert(
-    static_cast<std::uint32_t>(
-        pack::Packer0.operation().row_inc<pack::DataValid::Keep, pack::Row {.src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u}>(
-            tdma::buffer_descriptor<5>)) == TT_OP_PACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().row_inc<packer0_row_inc>(tdma::buffer_descriptor<5>)) ==
+    TT_OP_PACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
 
 static_assert(
     static_cast<std::uint32_t>(pack::Packer1.operation().tile<pack::DataValid::Keep>(tdma::buffer_descriptor<8>, {.src_tile = 20u, .dst_tile = 10u})) ==
@@ -185,38 +200,45 @@ static_assert(
     static_cast<std::uint32_t>(pack::Packer1.operation().tile_inc<pack::DataValid::Clear, pack::Tile {.src_tile = 2u, .dst_tile = 1u}>(
         tdma::buffer_descriptor<9>)) == TT_OP_PACR1_TILE_INC(1u, 2u, 9u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().face<pack::DataValid::Keep, pack::Face {.src_face = 2u, .dst_face = 1u}>(
+    static_cast<std::uint32_t>(pack::Packer1.operation().face<pack::FaceConfig {.dvalid = pack::DataValid::Keep, .src_face = 2u, .dst_face = 1u}>(
         tdma::buffer_descriptor<10>)) == TT_OP_PACR1_FACE(1u, 2u, 0u, 0u, 10u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().face_inc<pack::DataValid::Clear, pack::Face {.src_face = 1u, .dst_face = 0u}>(
+    static_cast<std::uint32_t>(pack::Packer1.operation().face_inc<pack::FaceConfig {.dvalid = pack::DataValid::Clear, .src_face = 1u, .dst_face = 0u}>(
         tdma::buffer_descriptor<11>)) == TT_OP_PACR1_FACE_INC(0u, 1u, 0u, 0u, 11u, 1u));
+constexpr pack::RowConfig packer1_row {.dvalid = pack::DataValid::Keep, .src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u};
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::DataValid::Keep, pack::Row {.src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u}>(
-        tdma::buffer_descriptor<12>)) == TT_OP_PACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().row<packer1_row>(tdma::buffer_descriptor<12>)) == TT_OP_PACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().row_inc<pack::DataValid::Clear, pack::Row {.src_row = 3u, .dst_row = 2u}>(
+    static_cast<std::uint32_t>(pack::Packer1.operation().row_inc<pack::RowConfig {.dvalid = pack::DataValid::Clear, .src_row = 3u, .dst_row = 2u}>(
         tdma::buffer_descriptor<13>)) == TT_OP_PACR1_ROW_INC(2u, 3u, 0u, 0u, 0u, 0u, 13u, 1u));
 
 // PACR_STRIDE (both engines, both TileIdxInc, both StrideSrcRowMode) & PACR_UNTILIZE.
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(
+    static_cast<std::uint32_t>(pack::Packer0.operation().stride<pack::StrideConfig {.dvalid = pack::DataValid::Keep}>(
         tdma::buffer_descriptor<6>, {.l1_row = 63u, .l1_tile = 7u, .src_row_mul4 = 63u})) == TT_OP_PACR_STRIDE(63u, 0u, 7u, 0u, 63u, 6u, 0u, 0u));
+constexpr pack::StrideIncConfig packer0_stride_inc {
+    .dvalid       = pack::DataValid::Clear,
+    .src_row_mode = pack::StrideSrcRowMode::Increment,
+    .tile_step    = tdma::StrideTileStep::Step128,
+};
+static_assert(
+    static_cast<std::uint32_t>(pack::Packer0.operation().stride_inc<packer0_stride_inc>(tdma::buffer_descriptor<7>, {.l1_row = 12u})) ==
+    TT_OP_PACR_STRIDE(0u, 1u, 7u, 1u, 12u, 7u, 0u, 1u));
+constexpr pack::StrideConfig packer1_stride {.dvalid = pack::DataValid::Clear, .src_row_mode = pack::StrideSrcRowMode::Increment, .src_row_inc = 8u};
+static_assert(
+    static_cast<std::uint32_t>(pack::Packer1.operation().stride<packer1_stride>(tdma::buffer_descriptor<14>, {.l1_row = 2u, .l1_tile = 3u})) ==
+    TT_OP_PACR_STRIDE(8u, 1u, 3u, 0u, 2u, 14u, 1u, 1u));
 static_assert(
     static_cast<std::uint32_t>(
-        pack::Packer0.operation().stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, tdma::StrideTileStep::Step128, 0u>(
-            tdma::buffer_descriptor<7>, {.l1_row = 12u})) == TT_OP_PACR_STRIDE(0u, 1u, 7u, 1u, 12u, 7u, 0u, 1u));
-static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().stride<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, 8u>(
-        tdma::buffer_descriptor<14>, {.l1_row = 2u, .l1_tile = 3u})) == TT_OP_PACR_STRIDE(8u, 1u, 3u, 0u, 2u, 14u, 1u, 1u));
-static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset, tdma::StrideTileStep::Step1>(
-        tdma::buffer_descriptor<15>, {.l1_row = 16u, .src_row_mul4 = 4u})) == TT_OP_PACR_STRIDE(4u, 0u, 0u, 1u, 16u, 15u, 1u, 0u));
+        pack::Packer1.operation().stride_inc<pack::StrideIncConfig {.dvalid = pack::DataValid::Keep, .tile_step = tdma::StrideTileStep::Step1}>(
+            tdma::buffer_descriptor<15>, {.l1_row = 16u, .src_row_mul4 = 4u})) == TT_OP_PACR_STRIDE(4u, 0u, 0u, 1u, 16u, 15u, 1u, 0u));
 
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().untilize<pack::DataValid::Clear, tdma::ZCounterReset::None, 3u, 2u>(tdma::buffer_descriptor<0>)) ==
-    TT_OP_PACR_UNTILIZE(0u, 0u, 2u, 3u, 0u, 0u, 1u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().untilize<pack::UntilizeConfig {.dvalid = pack::DataValid::Clear, .src_z_inc = 3u, .dst_z_inc = 2u}>(
+        tdma::buffer_descriptor<0>)) == TT_OP_PACR_UNTILIZE(0u, 0u, 2u, 3u, 0u, 0u, 1u));
+constexpr pack::UntilizeConfig packer0_untilize_reset {.dvalid = pack::DataValid::Keep, .reset = tdma::ZCounterReset::Both, .src_z_inc = 1u};
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().untilize<pack::DataValid::Keep, tdma::ZCounterReset::Both, 1u, 0u>(tdma::buffer_descriptor<31>)) ==
+    static_cast<std::uint32_t>(pack::Packer0.operation().untilize<packer0_untilize_reset>(tdma::buffer_descriptor<31>)) ==
     TT_OP_PACR_UNTILIZE(0u, 3u, 0u, 1u, 0u, 31u, 0u));
 
 // RV_PACR 3-word bitfield encoding (direct/inc whole-tile and direct/inc untilize).
@@ -273,7 +295,11 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer0.tile<static_cast<hal::pack::DataValid>(2u)>(hal::tdma::buffer_descriptor<0>);
+    using namespace hal::pack;
+    constexpr auto invalid = static_cast<DataValid>(2u);
+    constexpr auto bd      = hal::tdma::buffer_descriptor<0>;
+    Packer0.tile<invalid>(bd);
+    (void)Packer0.operation().stride_inc<StrideIncConfig {.dvalid = invalid}>(bd);
 }
 
 //--- forged-stride-mode.cpp
@@ -281,7 +307,8 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer0.stride<hal::pack::DataValid::Clear, static_cast<hal::pack::StrideSrcRowMode>(2u)>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer0.stride<hal::pack::StrideConfig {.dvalid = hal::pack::DataValid::Clear, .src_row_mode = static_cast<hal::pack::StrideSrcRowMode>(2u)}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- packer1-untilize.cpp
@@ -289,7 +316,7 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer1.untilize<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer1.untilize<hal::pack::UntilizeConfig {.dvalid = hal::pack::DataValid::Clear}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- untilize-forged-reset.cpp
@@ -297,7 +324,8 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer0.untilize<hal::pack::DataValid::Clear, static_cast<hal::tdma::ZCounterReset>(4u)>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer0.untilize<hal::pack::UntilizeConfig {.dvalid = hal::pack::DataValid::Clear, .reset = static_cast<hal::tdma::ZCounterReset>(4u)}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- untilize-srcz-oob.cpp
@@ -305,7 +333,7 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer0.untilize<hal::pack::DataValid::Clear, hal::tdma::ZCounterReset::None, 4u, 0u>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer0.untilize<hal::pack::UntilizeConfig {.dvalid = hal::pack::DataValid::Clear, .src_z_inc = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- untilize-dstz-oob.cpp
@@ -313,7 +341,7 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer0.untilize<hal::pack::DataValid::Keep, hal::tdma::ZCounterReset::None, 0u, 4u>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer0.untilize<hal::pack::UntilizeConfig {.dvalid = hal::pack::DataValid::Keep, .dst_z_inc = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- rv-packer1-untilize.cpp
@@ -344,10 +372,10 @@ constexpr auto keep   = DataValid::Keep;
 void probe()
 {
     engine.tile_inc<keep, Tile {.src_tile = 512u}>(bd);
-    (void)engine.operation().face_inc<keep, Face {.dst_face = 4u}>(bd);
-    engine.row_inc<keep, Row {.src_row = 16u}>(bd);
-    engine.stride<keep, StrideSrcRowMode::Increment, 64u>(bd);
-    (void)engine.operation().stride_inc<keep, StrideSrcRowMode::Offset, tdma::StrideTileStep::Step1, 1u>(bd);
+    (void)engine.operation().face_inc<FaceConfig {.dvalid = keep, .dst_face = 4u}>(bd);
+    engine.row_inc<RowConfig {.dvalid = keep, .src_row = 16u}>(bd);
+    engine.stride<StrideConfig {.dvalid = keep, .src_row_mode = StrideSrcRowMode::Increment, .src_row_inc = 64u}>(bd);
+    (void)engine.operation().stride_inc<StrideIncConfig {.dvalid = keep, .tile_step = tdma::StrideTileStep::Step1, .src_row_inc = 1u}>(bd);
 }
 
 //--- runtime-config.cpp
@@ -365,22 +393,23 @@ void probe(tdma::BufferDescriptorId id, Tile inc, tdma::RegTileStep step, tdma::
     (void)engine.operation().tile<keep>(id);
     engine.tile_inc<keep>(bd, inc);
     (void)engine.operation().tile_inc<keep>(bd, inc);
-    engine.face<keep, Face {}, step>(bd);
-    (void)engine.operation().row<keep, Row {}, step>(bd);
-    engine.row_inc<keep, Row {.src_row = rows}>(bd);
-    (void)engine.operation().face_inc<keep, Face {.dst_face = rows}>(bd);
-    engine.stride<keep, StrideSrcRowMode::Increment, rows>(bd);
-    (void)engine.operation().stride_inc<keep, StrideSrcRowMode::Offset, stride_step>(bd);
+    engine.face<FaceConfig {.dvalid = keep, .src_step = step}>(bd);
+    (void)engine.operation().row<RowConfig {.dvalid = keep, .src_step = step}>(bd);
+    engine.row_inc<RowConfig {.dvalid = keep, .src_row = rows}>(bd);
+    (void)engine.operation().face_inc<FaceConfig {.dvalid = keep, .dst_face = rows}>(bd);
+    engine.stride<StrideConfig {.dvalid = keep, .src_row_mode = StrideSrcRowMode::Increment, .src_row_inc = rows}>(bd);
+    (void)engine.operation().stride_inc<StrideIncConfig {.dvalid = keep, .tile_step = stride_step}>(bd);
+    engine.untilize<UntilizeConfig {.dvalid = keep, .src_z_inc = rows}>(bd);
 }
 
-void probe_offsets(Face face_offset, Row row_offset)
+void probe_offsets(FaceConfig face_offset, RowConfig row_offset)
 {
-    engine.face<keep>(bd, face_offset);
-    (void)engine.operation().face<keep>(bd, face_offset);
-    engine.row<keep>(bd, row_offset);
-    (void)engine.operation().row<keep>(bd, row_offset);
-    engine.face<keep, face_offset>(bd);
-    (void)engine.operation().row<keep, row_offset>(bd);
+    engine.face<FaceConfig {.dvalid = keep}>(bd, face_offset);
+    (void)engine.operation().face<FaceConfig {.dvalid = keep}>(bd, face_offset);
+    engine.row<RowConfig {.dvalid = keep}>(bd, row_offset);
+    (void)engine.operation().row<RowConfig {.dvalid = keep}>(bd, row_offset);
+    engine.face<face_offset>(bd);
+    (void)engine.operation().row<row_offset>(bd);
 }
 
 //--- bd-oob.cpp
@@ -413,8 +442,8 @@ extern "C" void probe()
 extern "C" void probe()
 {
     using namespace hal::pack;
-    Packer1.face<DataValid::Keep, Face {.src_face = 4u}>(hal::tdma::buffer_descriptor<0>);
-    (void)Packer1.operation().face<DataValid::Keep, Face {.dst_face = 4u}>(hal::tdma::buffer_descriptor<0>);
+    Packer1.face<FaceConfig {.dvalid = DataValid::Keep, .src_face = 4u}>(hal::tdma::buffer_descriptor<0>);
+    (void)Packer1.operation().face<FaceConfig {.dvalid = DataValid::Keep, .dst_face = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-src-step-oob.cpp
@@ -422,7 +451,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.face<hal::pack::DataValid::Keep, hal::pack::Face {}, static_cast<hal::tdma::RegTileStep>(4u)>(hal::tdma::buffer_descriptor<0>);
+    hal::pack::Packer1.face<hal::pack::FaceConfig {.dvalid = hal::pack::DataValid::Keep, .src_step = static_cast<hal::tdma::RegTileStep>(4u)}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-dst-step-oob.cpp
@@ -430,7 +460,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.face<hal::pack::DataValid::Keep, hal::pack::Face {}, hal::tdma::RegTileStep::Step0, static_cast<hal::tdma::L1TileStep>(8u)>(
+    hal::pack::Packer1.face<hal::pack::FaceConfig {.dvalid = hal::pack::DataValid::Keep, .dst_step = static_cast<hal::tdma::L1TileStep>(8u)}>(
         hal::tdma::buffer_descriptor<0>);
 }
 
@@ -441,10 +471,10 @@ extern "C" void probe()
 {
     using namespace hal::pack;
     constexpr auto bd = hal::tdma::buffer_descriptor<0>;
-    Packer1.row<DataValid::Clear, Row {.src_row = 16u}>(bd);
-    Packer1.row<DataValid::Clear, Row {.dst_row = 16u}>(bd);
-    (void)Packer1.operation().row<DataValid::Clear, Row {.src_face = 4u}>(bd);
-    (void)Packer1.operation().row<DataValid::Clear, Row {.dst_face = 4u}>(bd);
+    Packer1.row<RowConfig {.dvalid = DataValid::Clear, .src_row = 16u}>(bd);
+    Packer1.row<RowConfig {.dvalid = DataValid::Clear, .dst_row = 16u}>(bd);
+    (void)Packer1.operation().row<RowConfig {.dvalid = DataValid::Clear, .src_face = 4u}>(bd);
+    (void)Packer1.operation().row<RowConfig {.dvalid = DataValid::Clear, .dst_face = 4u}>(bd);
 }
 
 //--- stride-row-oob.cpp
@@ -452,7 +482,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.stride<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>, {.l1_row = 64u});
+    hal::pack::Packer0.stride<hal::pack::StrideConfig {.dvalid = hal::pack::DataValid::Clear}>(hal::tdma::buffer_descriptor<0>, {.l1_row = 64u});
 }
 
 //--- stride-tile-oob.cpp
@@ -460,7 +490,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.stride<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>, {.l1_tile = 8u});
+    hal::pack::Packer0.stride<hal::pack::StrideConfig {.dvalid = hal::pack::DataValid::Clear}>(hal::tdma::buffer_descriptor<0>, {.l1_tile = 8u});
 }
 
 //--- stride-src-row-oob.cpp
@@ -468,7 +498,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.stride<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>, {.src_row_mul4 = 64u});
+    hal::pack::Packer0.stride<hal::pack::StrideConfig {.dvalid = hal::pack::DataValid::Clear}>(hal::tdma::buffer_descriptor<0>, {.src_row_mul4 = 64u});
 }
 
 //--- stride-inc-step-oob.cpp
@@ -476,7 +506,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.stride_inc<hal::pack::DataValid::Clear, hal::pack::StrideSrcRowMode::Offset, static_cast<hal::tdma::StrideTileStep>(8u)>(
+    hal::pack::Packer0.stride_inc<hal::pack::StrideIncConfig {.dvalid = hal::pack::DataValid::Clear, .tile_step = static_cast<hal::tdma::StrideTileStep>(8u)}>(
         hal::tdma::buffer_descriptor<0>);
 }
 

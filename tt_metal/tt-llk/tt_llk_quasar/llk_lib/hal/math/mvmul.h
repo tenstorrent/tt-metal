@@ -8,9 +8,11 @@
 #include "../utils/operation.h"
 #include "ckernel_ops.h"
 
-namespace hal::math::operation
+namespace hal::math
 {
 
+namespace operation
+{
 /** @brief Encode the counter-addressed MVMUL used by matmul, with no instruction modifier or Dest offset. */
 template <rwc::AddrModId Slot, rwc::ClearDvalid Clear = rwc::ClearDvalid::None>
 constexpr hal::Operation mvmul()
@@ -20,4 +22,13 @@ constexpr hal::Operation mvmul()
     return hal::detail::make_operation(TT_OP_MVMUL(hal::to_underlying(Clear), 0u, hal::to_underlying(Slot), 0u));
 }
 
-} // namespace hal::math::operation
+} // namespace operation
+
+/** @brief Issue a counter-addressed MVMUL immediately. */
+template <rwc::AddrModId Slot, rwc::ClearDvalid Clear = rwc::ClearDvalid::None>
+inline __attribute__((always_inline)) void mvmul()
+{
+    hal::detail::run_immediate<operation::mvmul<Slot, Clear>()>();
+}
+
+} // namespace hal::math

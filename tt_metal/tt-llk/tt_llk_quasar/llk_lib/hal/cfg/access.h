@@ -286,6 +286,8 @@ inline __attribute__((always_inline)) void rv_write64(const std::uint32_t lo, co
  * In-order CFGSHIFTMASK interface (9-bit internal opcode alias selection)
  ************************************************************************************************/
 
+namespace operation
+{
 /** @brief Encode a general 9-bit CFGSHIFTMASK operation without issuing it. */
 template <
     auto Anchor,
@@ -295,7 +297,7 @@ template <
     std::uint32_t MaskWidth  = 32u,
     std::uint32_t RightShift = 0u,
     std::uint32_t WordOffset = 0u>
-inline constexpr hal::Operation shift_mask_operation()
+inline constexpr hal::Operation shift_mask()
 {
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(detail::is_whole_word_anchor(F), "CFGSHIFTMASK requires a whole-word anchor starting at bit 0");
@@ -305,6 +307,7 @@ inline constexpr hal::Operation shift_mask_operation()
 
     return detail::encode_shift_mask<static_cast<std::uint32_t>(addr), OldMask, Op, MaskWidth, RightShift, Scratch>();
 }
+} // namespace operation
 
 /** @brief Issue a general 9-bit CFGSHIFTMASK operation with explicit scratch selection and ordering. */
 template <
@@ -318,7 +321,7 @@ template <
     std::uint32_t WordOffset = 0u>
 inline __attribute__((always_inline)) void shift_mask()
 {
-    hal::run(shift_mask_operation<Anchor, Op, Scratch, OldMask, MaskWidth, RightShift, WordOffset>());
+    hal::run(operation::shift_mask<Anchor, Op, Scratch, OldMask, MaskWidth, RightShift, WordOffset>());
     if constexpr (Comp == Completion::Wait)
     {
         hal::run(hal::detail::make_operation(TT_OP_NOP));
@@ -357,6 +360,8 @@ inline constexpr std::uint32_t shadow_slot_mask()
 }
 } // namespace detail
 
+namespace operation
+{
 /**
  * @brief Encode COMMIT_SHADOW(0) to commit only this thread's valid pending shadowed 32-bit words.
  *
@@ -364,15 +369,9 @@ inline constexpr std::uint32_t shadow_slot_mask()
  *       CHICKEN_BITS.DISABLE_AUTOMATIC_SHADOW_REG_COMMITTING == 0; if set, hardware skips per-word
  *       valid bits so use commit_shadow / commit_shadow_slots instead).
  */
-inline constexpr hal::Operation commit_pending_shadow_operation()
+inline constexpr hal::Operation commit_pending_shadow()
 {
     return hal::detail::make_operation(TT_OP_COMMIT_SHADOW(0u));
-}
-
-/** @brief Commit only this thread's valid pending shadowed 32-bit words (COMMIT_SHADOW(0)). */
-inline __attribute__((always_inline)) void commit_pending_shadow()
-{
-    hal::detail::run_immediate<commit_pending_shadow_operation()>();
 }
 
 /**
@@ -382,17 +381,10 @@ inline __attribute__((always_inline)) void commit_pending_shadow()
  *       into the live registers, including sibling words not written via MMIO.
  */
 template <std::uint32_t SlotMask>
-inline constexpr hal::Operation commit_shadow_slots_operation()
+inline constexpr hal::Operation commit_shadow_slots()
 {
     static_assert(SlotMask != 0u && SlotMask <= ((1u << detail::ShadowSlotCount) - 1u), "COMMIT_SHADOW slot mask must be a non-zero 20-bit mask");
     return hal::detail::make_operation(TT_OP_COMMIT_SHADOW(SlotMask));
-}
-
-/** @brief Force-commit one or more 128-bit shadow CFG slots (COMMIT_SHADOW). */
-template <std::uint32_t SlotMask>
-inline __attribute__((always_inline)) void commit_shadow_slots()
-{
-    hal::detail::run_immediate<commit_shadow_slots_operation<SlotMask>()>();
 }
 
 /**
@@ -401,7 +393,7 @@ inline __attribute__((always_inline)) void commit_shadow_slots()
  * @note Unconditionally copies all four 32-bit words of each selected 128-bit slot from shadow to live.
  */
 template <auto Anchor>
-inline constexpr hal::Operation commit_shadow_operation()
+inline constexpr hal::Operation commit_shadow()
 {
     constexpr Field F            = detail::word_anchor<Anchor>;
     constexpr std::uint32_t addr = F.addr32();
@@ -421,16 +413,30 @@ inline constexpr hal::Operation commit_shadow_operation()
         }
         else
         {
-            return commit_shadow_slots_operation<mask>();
+            return commit_shadow_slots<mask>();
         }
     }
+}
+} // namespace operation
+
+/** @brief Commit only this thread's valid pending shadowed 32-bit words (COMMIT_SHADOW(0)). */
+inline __attribute__((always_inline)) void commit_pending_shadow()
+{
+    hal::detail::run_immediate<operation::commit_pending_shadow()>();
+}
+
+/** @brief Force-commit one or more 128-bit shadow CFG slots (COMMIT_SHADOW). */
+template <std::uint32_t SlotMask>
+inline __attribute__((always_inline)) void commit_shadow_slots()
+{
+    hal::detail::run_immediate<operation::commit_shadow_slots<SlotMask>()>();
 }
 
 /** @brief Force-commit the 128-bit shadow slot(s) covered by a 4-word-aligned Raw anchor (COMMIT_SHADOW). */
 template <auto Anchor>
 inline __attribute__((always_inline)) void commit_shadow()
 {
-    hal::detail::run_immediate<commit_shadow_operation<Anchor>()>();
+    hal::detail::run_immediate<operation::commit_shadow<Anchor>()>();
 }
 
 } // namespace hal::cfg

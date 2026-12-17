@@ -124,11 +124,13 @@ inline __attribute__((always_inline)) volatile std::uint32_t *mop_config_ptr()
 template <bool HasA123, bool HasB>
 struct Template0Plan
 {
+    static constexpr MopTemplate tmpl = MopTemplate::Template0;
 };
 
 template <std::uint32_t Outer, std::uint32_t Inner, bool HasEndOp>
 struct Template1Plan
 {
+    static constexpr MopTemplate tmpl = MopTemplate::Template1;
 };
 } // namespace detail
 
@@ -142,10 +144,10 @@ template <typename Plan>
 struct cfg;
 
 template <Bank Selected = Bank::Bank0, typename Plan>
-inline __attribute__((always_inline)) void program(const cfg<Plan> &config);
+inline __attribute__((always_inline)) auto program(const cfg<Plan> &config);
 
 template <typename Plan>
-inline __attribute__((always_inline)) void program_queued(const cfg<Plan> &config);
+inline __attribute__((always_inline)) auto program_queued(const cfg<Plan> &config);
 
 // ---------------- Template 0 ----------------
 
@@ -162,7 +164,7 @@ struct IfClear
     Operation a1;
     Operation a2;
     Operation a3;
-    Operation b = nop::thread_operation();
+    Operation b = nop::operation::thread();
 };
 
 /**
@@ -197,7 +199,7 @@ constexpr auto if_clear(const Operation a0, const Instructions... rest)
     // Initialize the selected shape directly; an intermediate Operation array spills live ops to the stack.
     if constexpr (count <= 2)
     {
-        constexpr auto idle = nop::thread_operation();
+        constexpr auto idle = nop::operation::thread();
         return IfClear<false, count == 2> {a0, idle, idle, idle, rest...};
     }
     else
@@ -209,7 +211,7 @@ constexpr auto if_clear(const Operation a0, const Instructions... rest)
 /** @brief Issue skip_a0 on a set mask bit. */
 constexpr Otherwise<false> otherwise(const Operation skip_a0)
 {
-    return {skip_a0, nop::thread_operation()};
+    return {skip_a0, nop::operation::thread()};
 }
 
 /**
@@ -231,9 +233,9 @@ private:
     template <bool A, bool B, bool SkipB>
     friend constexpr cfg<detail::Template0Plan<A, B>> foreach_mask_bit(IfClear<A, B>, Otherwise<SkipB>);
     template <Bank Selected, typename Plan>
-    friend void program(const cfg<Plan> &);
+    friend auto program(const cfg<Plan> &);
     template <typename Plan>
-    friend void program_queued(const cfg<Plan> &);
+    friend auto program_queued(const cfg<Plan> &);
 
     IfClear<HasA123, HasB> clear_;
     Otherwise<HasB> set_;
@@ -300,7 +302,7 @@ public:
 template <bool HasA123, bool HasB>
 constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfClear<HasA123, HasB> clear)
 {
-    return cfg<detail::Template0Plan<HasA123, HasB>>(clear, {nop::thread_operation(), nop::thread_operation()});
+    return cfg<detail::Template0Plan<HasA123, HasB>>(clear, {nop::operation::thread(), nop::operation::thread()});
 }
 
 /**
@@ -327,18 +329,9 @@ struct InnerLoop
 {
     static_assert(detail::is_valid_register_count(Count), "Template 1 MOP register loop count must be in [1, 1023]");
 
-    Operation op;                                     // LoopOp
-    Operation alternate_op = nop::thread_operation(); // LoopOp1; a NOP disables it
+    Operation op;                                      // LoopOp
+    Operation alternate_op = nop::operation::thread(); // LoopOp1; a NOP disables it
 };
-
-/** @brief Select a last-iteration instruction when building a Template 1 configuration. */
-template <bool Outer>
-struct LastIteration
-{
-};
-
-inline constexpr LastIteration<true> last_outer {};  // Last inner iteration of the last outer iteration.
-inline constexpr LastIteration<false> last_inner {}; // Last inner iteration of every other outer iteration.
 
 namespace detail
 {
@@ -355,9 +348,9 @@ private:
     template <std::uint32_t O, bool EndOp, std::uint32_t I>
     friend constexpr cfg<detail::Template1Plan<O, I, EndOp>> detail::make_loop(Operation, InnerLoop<I>, Operation, Operation);
     template <Bank Selected, typename Plan>
-    friend void program(const cfg<Plan> &);
+    friend auto program(const cfg<Plan> &);
     template <typename Plan>
-    friend void program_queued(const cfg<Plan> &);
+    friend auto program_queued(const cfg<Plan> &);
 
     Operation start_op_;
     InnerLoop<Inner> inner_;
@@ -411,18 +404,16 @@ private:
 public:
     constexpr cfg(const cfg &) = default;
 
-    /**
-     * @brief Return a copy that issues instruction in place of the selected last-iteration op.
-     *
-     * @param last: Iteration selector, @ref last_outer or @ref last_inner.
-     * @param instruction: Encoded instruction issued instead.
-     * @note Without a patch, both last-iteration ops repeat the last op of the inner loop body.
-     *       This only builds a configuration; it never modifies a programmed bank.
-     */
-    template <bool OuterLast>
-    [[nodiscard]] constexpr cfg patch([[maybe_unused]] LastIteration<OuterLast> last, const Operation instruction) const
+    /** @brief Return a copy replacing the final inner-body op of the last outer iteration. */
+    [[nodiscard]] constexpr cfg last_outer(const Operation instruction) const
     {
-        return cfg(start_op_, inner_, end_op_, second_end_op_, OuterLast ? instruction : last_outer_op_, OuterLast ? last_inner_op_ : instruction);
+        return cfg(start_op_, inner_, end_op_, second_end_op_, instruction, last_inner_op_);
+    }
+
+    /** @brief Return a copy replacing the final inner-body op of all outer iterations except the last. */
+    [[nodiscard]] constexpr cfg last_inner(const Operation instruction) const
+    {
+        return cfg(start_op_, inner_, end_op_, second_end_op_, last_outer_op_, instruction);
     }
 };
 
@@ -434,7 +425,7 @@ public:
  * @param alternate_op: Second op of every iteration (LoopOp1); a NOP disables it.
  */
 template <std::uint32_t Count>
-constexpr InnerLoop<Count> loop(const Operation op, const Operation alternate_op = nop::thread_operation())
+constexpr InnerLoop<Count> loop(const Operation op, const Operation alternate_op = nop::operation::thread())
 {
     return {op, alternate_op};
 }
@@ -467,31 +458,40 @@ constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(
 template <std::uint32_t Outer, std::uint32_t Inner>
 constexpr auto loop(const InnerLoop<Inner> inner)
 {
-    return detail::make_loop<Outer, false>(nop::thread_operation(), inner, nop::thread_operation(), nop::thread_operation());
+    return detail::make_loop<Outer, false>(nop::operation::thread(), inner, nop::operation::thread(), nop::operation::thread());
 }
 
 /** @brief Build a Template 1 configuration that issues start_op before each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
 constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner)
 {
-    return detail::make_loop<Outer, false>(start_op, inner, nop::thread_operation(), nop::thread_operation());
+    return detail::make_loop<Outer, false>(start_op, inner, nop::operation::thread(), nop::operation::thread());
 }
 
 /** @brief Issue one or two end ops after each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto loop(const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::thread_operation())
+constexpr auto loop(const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
 {
-    return detail::make_loop<Outer, true>(nop::thread_operation(), inner, end_op, second_end_op);
+    return detail::make_loop<Outer, true>(nop::operation::thread(), inner, end_op, second_end_op);
 }
 
 /** @brief Issue start_op before and one or two end ops after each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::thread_operation())
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
 {
     return detail::make_loop<Outer, true>(start_op, inner, end_op, second_end_op);
 }
 
 // ---------------- Programming ----------------
+
+namespace detail
+{
+template <MopTemplate Tmpl, Bank Selected>
+struct Program;
+
+template <MopTemplate Tmpl>
+struct QueuedProgram;
+} // namespace detail
 
 /**
  * @brief Program one explicit MopCfg bank in SW bank-control mode.
@@ -500,18 +500,22 @@ constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, cons
  * active words of @p config (skipping disabled Template 0 InsnA1-3 / InsnB+SkipB groups and
  * Template 1 EndOp1 when unused).
  *
- * @param config: Configuration built by @ref foreach_mask_bit or @ref loop (optionally @ref cfg::patch).
+ * @param config: Configuration built by @ref foreach_mask_bit or @ref loop.
  * @tparam Selected: Destination bank, defaults to Bank0.
- * @note Program a new configuration for persistent changes. Runner overrides apply to one expansion only.
- * @note Run with @ref Runner::run using the same bank. Wait for
+ * @return A stateless handle to run or encode a MOP on this bank. Reprogramming the bank
+ *         replaces its contents even for existing handles.
+ * @note Use `handle.run<Count, High>(mask)` for Template 0 or `handle.run({.inner = n})`
+ *       for a Template 1 override. `handle.operation` encodes the same MOP without issuing it.
+ * @note For separate init and execution, use @ref Runner::run with the same bank. Wait for
  *       @ref hal::sync::wait::mop_expander_idle before issuing a MOP for the other SW bank while
  *       one bank is still expanding. Do not mix SW-controlled programming with @ref program_queued
  *       within the same kernel without reconciling bank state.
  */
 template <Bank Selected, typename Plan>
-inline __attribute__((always_inline)) void program(const cfg<Plan> &config)
+inline __attribute__((always_inline)) auto program(const cfg<Plan> &config)
 {
     config.template commit<false, Selected>();
+    return detail::Program<Plan::tmpl, Selected> {};
 }
 
 /**
@@ -521,16 +525,21 @@ inline __attribute__((always_inline)) void program(const cfg<Plan> &config)
  * automatically if both banks are occupied, so no mop_expander_idle() is required) and publishes
  * the bank by writing MOP_CONFIG = 1 (cfg_done = 1, sw_control = 0).
  *
- * @param config: Configuration built by @ref foreach_mask_bit or @ref loop (optionally @ref cfg::patch).
- * @note Run with @ref Runner::run_queued, ending with @ref BankAction::Release to hand off the
+ * @param config: Configuration built by @ref foreach_mask_bit or @ref loop.
+ * @return A stateless handle to run or encode a MOP on the active bank, not a reservation
+ *         of this queue entry. The default action is @ref BankAction::Release.
+ * @note Specify the action last: `handle.run<Count, High, Action>(mask)` for Template 0
+ *       or `handle.run<Action>()` for Template 1.
+ * @note Use @ref BankAction::Keep for repeated runs, ending with @ref BankAction::Release to hand off the
  *       bank. If the queued template invokes REPLAY, coordinate replay bank ownership separately.
  *       Do not mix with SW-controlled @ref program within the same kernel without reconciling bank
  *       state.
  */
 template <typename Plan>
-inline __attribute__((always_inline)) void program_queued(const cfg<Plan> &config)
+inline __attribute__((always_inline)) auto program_queued(const cfg<Plan> &config)
 {
     config.template commit<true, Bank::Bank0>();
+    return detail::QueuedProgram<Plan::tmpl> {};
 }
 
 // ---------------- Running ----------------
@@ -723,5 +732,77 @@ public:
         hal::run(operation_queued<Action>(outer_override, inner_override));
     }
 };
+
+/** @brief Template 1 issue-time counts. Zero keeps the corresponding programmed count. */
+struct Overrides
+{
+    std::uint32_t outer = 0; // 10 bits
+    std::uint32_t inner = 0; // 9 bits
+};
+
+namespace detail
+{
+template <Bank Selected>
+struct Program<MopTemplate::Template0, Selected>
+{
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto>
+    constexpr Operation operation(const std::uint32_t mask = 0) const
+    {
+        return Runner<MopTemplate::Template0>::operation<Count, High, Selected>(mask);
+    }
+
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto>
+    inline __attribute__((always_inline)) void run(const std::uint32_t mask = 0) const
+    {
+        Runner<MopTemplate::Template0>::run<Count, High, Selected>(mask);
+    }
+};
+
+template <>
+struct QueuedProgram<MopTemplate::Template0>
+{
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    constexpr Operation operation(const std::uint32_t mask = 0) const
+    {
+        return Runner<MopTemplate::Template0>::operation_queued<Count, High, Action>(mask);
+    }
+
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) void run(const std::uint32_t mask = 0) const
+    {
+        Runner<MopTemplate::Template0>::run_queued<Count, High, Action>(mask);
+    }
+};
+
+template <Bank Selected>
+struct Program<MopTemplate::Template1, Selected>
+{
+    constexpr Operation operation(const Overrides counts = {}) const
+    {
+        return Runner<MopTemplate::Template1>::operation<Selected>(counts.outer, counts.inner);
+    }
+
+    inline __attribute__((always_inline)) void run(const Overrides counts = {}) const
+    {
+        Runner<MopTemplate::Template1>::run<Selected>(counts.outer, counts.inner);
+    }
+};
+
+template <>
+struct QueuedProgram<MopTemplate::Template1>
+{
+    template <BankAction Action = BankAction::Release>
+    constexpr Operation operation(const Overrides counts = {}) const
+    {
+        return Runner<MopTemplate::Template1>::operation_queued<Action>(counts.outer, counts.inner);
+    }
+
+    template <BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) void run(const Overrides counts = {}) const
+    {
+        Runner<MopTemplate::Template1>::run_queued<Action>(counts.outer, counts.inner);
+    }
+};
+} // namespace detail
 
 } // namespace hal::mop

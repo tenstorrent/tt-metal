@@ -80,10 +80,10 @@
 // ROW_OFFSET-DAG: error: static assertion failed: UNPACR ROW dst_row must be in [0, 15]
 // ROW_OFFSET-DAG: error: static assertion failed: UNPACR ROW src_face must be in [0, 3]
 // ROW_OFFSET-DAG: error: static assertion failed: UNPACR ROW dst_face must be in [0, 3]
-// INVALID_SRC_STEP: error: static assertion failed: UNPACR FACE SrcStep must be a valid
-// INVALID_DST_STEP: error: static assertion failed: UNPACR FACE DstStep must be a valid
-// INVALID_STRIDE_STEP: error: static assertion failed: UNPACR STRIDE Step must be a valid
-// INVALID_DST_ROW: error: static assertion failed: UNPACR STRIDE DstRowInc must be in [0, 15]
+// INVALID_SRC_STEP: error: static assertion failed: UNPACR FACE src_step must be a valid
+// INVALID_DST_STEP: error: static assertion failed: UNPACR FACE dst_step must be a valid
+// INVALID_STRIDE_STEP: error: static assertion failed: UNPACR STRIDE tile_step must be a valid
+// INVALID_DST_ROW: error: static assertion failed: UNPACR STRIDE dst_row_inc must be in [0, 15]
 // SCHEDULE-DAG: error: static assertion failed: UNPACR TILE src_tile increment must fit
 // SCHEDULE-DAG: error: static assertion failed: UNPACR FACE dst_face increment must be in [0, 3]
 // SCHEDULE-DAG: error: static assertion failed: UNPACR ROW src_row increment must be in [0, 15]
@@ -101,16 +101,18 @@
 // RUNTIME: error: no matching function for call to {{.*}}row_broadcast<
 // RUNTIME: error: no matching function for call to {{.*}}row_broadcast_inc<
 // RUNTIME: error: no matching function for call to {{.*}}tile_inc<
+// RUNTIME: error: no matching function for call to {{.*}}tilize<
+// RUNTIME: error: no matching function for call to {{.*}}clear<
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}face<
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}row<
 // RUNTIME-DAG: error: 'face_offset' is not a constant expression
 // RUNTIME-DAG: error: 'row_offset' is not a constant expression
 // INVALID_ENGINE: error: static assertion failed: Unpack Engine must be Unpacker0, Unpacker1, or Unpacker2
-// INVALID_DVALID: error: static assertion failed: Unpack DataValid must be Keep or Set
-// INVALID_MASK_REG: error: static assertion failed: UNPACR STRIDE RowMaskReg must be in [0, 7]
+// INVALID_DVALID-COUNT-2: error: static assertion failed: Unpack DataValid must be Keep or Set
+// INVALID_MASK_REG: error: static assertion failed: UNPACR STRIDE row_mask must be in [0, 7]
 // INVALID_TILIZE_RESET: error: static assertion failed: UNPACR_TILIZE ZCounterReset must be None, SrcZ, DstZ, or Both
-// INVALID_TILIZE_SRCZ: error: static assertion failed: UNPACR_TILIZE SrcZInc must be in [0, 3]
-// INVALID_TILIZE_DSTZ: error: static assertion failed: UNPACR_TILIZE DstZInc must be in [0, 3]
+// INVALID_TILIZE_SRCZ: error: static assertion failed: UNPACR_TILIZE src_z_inc must be in [0, 3]
+// INVALID_TILIZE_DSTZ: error: static assertion failed: UNPACR_TILIZE dst_z_inc must be in [0, 3]
 // INVALID_CLEAR_VAL: error: static assertion failed: UNPACR_NOP ClearValue must be Zero or NegativeInfinity
 // INVALID_CLEAR_BANKS: error: static assertion failed: UNPACR_NOP BankScope must be Current or All
 // INVALID_BANK_WAIT: error: static assertion failed: UNPACR_NOP BankWait must be FpuBank or UnpackerBank
@@ -168,10 +170,10 @@ static_assert(sizeof(unp::arg_fifo<unp::Engine::Unpacker0>) == 1u);
 
 // Omitted offsets and tile steps encode as zero.
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation().face<unp::DataValid::Keep>(tdma::buffer_descriptor<3>)) ==
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().face<unp::FaceConfig {.dvalid = unp::DataValid::Keep}>(tdma::buffer_descriptor<3>)) ==
     TT_OP_UNPACR0_FACE(0u, 0u, 0u, 0u, 3u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().row<unp::DataValid::Set>(tdma::buffer_descriptor<3>)) ==
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().row<unp::RowConfig {.dvalid = unp::DataValid::Set}>(tdma::buffer_descriptor<3>)) ==
     TT_OP_UNPACR2_ROW(0u, 0u, 0u, 0u, 0u, 0u, 3u, 1u));
 
 // 28 regular transfer opcodes (4 routes x 7 opcodes) bit-exact parity against TT_OP_UNPACR*.
@@ -181,32 +183,46 @@ static_assert(
 static_assert(
     static_cast<std::uint32_t>(unp::Unpacker0.operation().tile_inc<unp::DataValid::Keep, unp::Tile {.src_tile = 17u, .dst_tile = 33u}>(
         tdma::buffer_descriptor<1>)) == TT_OP_UNPACR0_TILE_INC(33u, 17u, 1u, 0u));
+constexpr unp::FaceConfig srca_face {
+    .dvalid   = unp::DataValid::Set,
+    .src_face = 3u,
+    .dst_face = 2u,
+    .src_step = tdma::L1TileStep::Step64,
+    .dst_step = tdma::RegTileStep::Step4,
+};
+static_assert(static_cast<std::uint32_t>(unp::Unpacker0.operation().face<srca_face>(tdma::buffer_descriptor<2>)) == TT_OP_UNPACR0_FACE(2u, 3u, 3u, 7u, 2u, 1u));
+constexpr unp::FaceConfig srca_face_inc {
+    .dvalid   = unp::DataValid::Keep,
+    .src_face = 1u,
+    .dst_face = 3u,
+    .src_step = tdma::L1TileStep::Step16,
+    .dst_step = tdma::RegTileStep::Step2,
+};
 static_assert(
-    static_cast<std::uint32_t>(
-        unp::Unpacker0.operation().face<unp::DataValid::Set, unp::Face {.src_face = 3u, .dst_face = 2u}, tdma::L1TileStep::Step64, tdma::RegTileStep::Step4>(
-            tdma::buffer_descriptor<2>)) == TT_OP_UNPACR0_FACE(2u, 3u, 3u, 7u, 2u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().face_inc<srca_face_inc>(tdma::buffer_descriptor<3>)) ==
+    TT_OP_UNPACR0_FACE_INC(3u, 1u, 2u, 5u, 3u, 0u));
+constexpr unp::RowConfig srca_row {
+    .dvalid   = unp::DataValid::Set,
+    .src_row  = 15u,
+    .dst_row  = 14u,
+    .src_face = 2u,
+    .dst_face = 1u,
+    .src_step = tdma::L1TileStep::Step8,
+    .dst_step = tdma::RegTileStep::Step1,
+};
 static_assert(
-    static_cast<std::uint32_t>(
-        unp::Unpacker0.operation()
-            .face_inc<unp::DataValid::Keep, unp::Face {.src_face = 1u, .dst_face = 3u}, tdma::L1TileStep::Step16, tdma::RegTileStep::Step2>(
-                tdma::buffer_descriptor<3>)) == TT_OP_UNPACR0_FACE_INC(3u, 1u, 2u, 5u, 3u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().row<srca_row>(tdma::buffer_descriptor<4>)) == TT_OP_UNPACR0_ROW(14u, 15u, 1u, 2u, 1u, 4u, 4u, 1u));
+constexpr unp::RowConfig srca_row_inc {.dvalid = unp::DataValid::Keep, .src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation()
-                                   .row<
-                                       unp::DataValid::Set,
-                                       unp::Row {.src_row = 15u, .dst_row = 14u, .src_face = 2u, .dst_face = 1u},
-                                       tdma::L1TileStep::Step8,
-                                       tdma::RegTileStep::Step1>(tdma::buffer_descriptor<4>)) == TT_OP_UNPACR0_ROW(14u, 15u, 1u, 2u, 1u, 4u, 4u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().row_inc<srca_row_inc>(tdma::buffer_descriptor<5>)) ==
+    TT_OP_UNPACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(
-        unp::Unpacker0.operation().row_inc<unp::DataValid::Keep, unp::Row {.src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u}>(
-            tdma::buffer_descriptor<5>)) == TT_OP_UNPACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 7u, .dst_row_inc = 15u}>(
+        tdma::buffer_descriptor<6>, {.l1_row = 63u, .l1_tile = 7u})) == TT_OP_UNPACR0_STRIDE(15u, 7u, 0u, 7u, 63u, 6u, 0u));
+constexpr unp::StrideIncConfig srca_stride_inc {.dvalid = unp::DataValid::Set, .row_mask = 4u, .tile_step = tdma::StrideTileStep::Step128};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation().stride<unp::DataValid::Keep, 7u, 15u>(tdma::buffer_descriptor<6>, {.l1_row = 63u, .l1_tile = 7u})) ==
-    TT_OP_UNPACR0_STRIDE(15u, 7u, 0u, 7u, 63u, 6u, 0u));
-static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation().stride_inc<unp::DataValid::Set, 4u, tdma::StrideTileStep::Step128, 0u>(
-        tdma::buffer_descriptor<7>, {.l1_row = 12u})) == TT_OP_UNPACR0_STRIDE(0u, 7u, 1u, 4u, 12u, 7u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().stride_inc<srca_stride_inc>(tdma::buffer_descriptor<7>, {.l1_row = 12u})) ==
+    TT_OP_UNPACR0_STRIDE(0u, 7u, 1u, 4u, 12u, 7u, 1u));
 
 static_assert(
     static_cast<std::uint32_t>(unp::Unpacker1.operation().tile<unp::DataValid::Keep>(tdma::buffer_descriptor<8>, {.src_tile = 10u, .dst_tile = 20u})) ==
@@ -215,20 +231,26 @@ static_assert(
     static_cast<std::uint32_t>(unp::Unpacker1.operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u, .dst_tile = 2u}>(
         tdma::buffer_descriptor<9>)) == TT_OP_UNPACR1_TILE_INC(2u, 1u, 9u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().face<unp::DataValid::Keep, unp::Face {.src_face = 2u, .dst_face = 1u}>(
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().face<unp::FaceConfig {.dvalid = unp::DataValid::Keep, .src_face = 2u, .dst_face = 1u}>(
         tdma::buffer_descriptor<10>)) == TT_OP_UNPACR1_FACE(1u, 2u, 0u, 0u, 10u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().face_inc<unp::DataValid::Set, unp::Face {.src_face = 1u, .dst_face = 0u}>(
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().face_inc<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 1u, .dst_face = 0u}>(
         tdma::buffer_descriptor<11>)) == TT_OP_UNPACR1_FACE_INC(0u, 1u, 0u, 0u, 11u, 1u));
+constexpr unp::RowConfig srcb_row {.dvalid = unp::DataValid::Keep, .src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().row<unp::DataValid::Keep, unp::Row {.src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u}>(
-        tdma::buffer_descriptor<12>)) == TT_OP_UNPACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().row<srcb_row>(tdma::buffer_descriptor<12>)) == TT_OP_UNPACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().row_inc<unp::DataValid::Set, unp::Row {.src_row = 3u, .dst_row = 2u}>(tdma::buffer_descriptor<13>)) ==
-    TT_OP_UNPACR1_ROW_INC(2u, 3u, 0u, 0u, 0u, 0u, 13u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().row_inc<unp::RowConfig {.dvalid = unp::DataValid::Set, .src_row = 3u, .dst_row = 2u}>(
+        tdma::buffer_descriptor<13>)) == TT_OP_UNPACR1_ROW_INC(2u, 3u, 0u, 0u, 0u, 0u, 13u, 1u));
+constexpr unp::StrideIncConfig srcb_stride_inc {
+    .dvalid      = unp::DataValid::Set,
+    .row_mask    = 1u,
+    .tile_step   = tdma::StrideTileStep::Step1,
+    .dst_row_inc = 8u,
+};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().stride_inc<unp::DataValid::Set, 1u, tdma::StrideTileStep::Step1, 8u>(
-        tdma::buffer_descriptor<14>, {.l1_row = 2u})) == TT_OP_UNPACR1_STRIDE(8u, 0u, 1u, 1u, 2u, 14u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().stride_inc<srcb_stride_inc>(tdma::buffer_descriptor<14>, {.l1_row = 2u})) ==
+    TT_OP_UNPACR1_STRIDE(8u, 0u, 1u, 1u, 2u, 14u, 1u));
 
 static_assert(
     static_cast<std::uint32_t>(unp::Unpacker2.operation().tile<unp::DataValid::Set>(tdma::buffer_descriptor<15>, {.src_tile = 4u, .dst_tile = 3u})) ==
@@ -237,20 +259,20 @@ static_assert(
     static_cast<std::uint32_t>(unp::Unpacker2.operation().tile_inc<unp::DataValid::Keep, unp::Tile {.src_tile = 1u, .dst_tile = 1u}>(
         tdma::buffer_descriptor<16>)) == TT_OP_UNPACR2_TILE_INC(1u, 1u, 16u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().face<unp::DataValid::Set, unp::Face {.src_face = 0u, .dst_face = 3u}>(tdma::buffer_descriptor<17>)) ==
-    TT_OP_UNPACR2_FACE(3u, 0u, 0u, 0u, 17u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().face<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 0u, .dst_face = 3u}>(
+        tdma::buffer_descriptor<17>)) == TT_OP_UNPACR2_FACE(3u, 0u, 0u, 0u, 17u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().face_inc<unp::DataValid::Keep, unp::Face {.src_face = 2u, .dst_face = 1u}>(
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().face_inc<unp::FaceConfig {.dvalid = unp::DataValid::Keep, .src_face = 2u, .dst_face = 1u}>(
         tdma::buffer_descriptor<18>)) == TT_OP_UNPACR2_FACE_INC(1u, 2u, 0u, 0u, 18u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().row<unp::DataValid::Set, unp::Row {.src_row = 7u, .dst_row = 8u}>(tdma::buffer_descriptor<19>)) ==
-    TT_OP_UNPACR2_ROW(8u, 7u, 0u, 0u, 0u, 0u, 19u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().row<unp::RowConfig {.dvalid = unp::DataValid::Set, .src_row = 7u, .dst_row = 8u}>(
+        tdma::buffer_descriptor<19>)) == TT_OP_UNPACR2_ROW(8u, 7u, 0u, 0u, 0u, 0u, 19u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().row_inc<unp::DataValid::Keep, unp::Row {.src_row = 1u, .dst_row = 2u}>(
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().row_inc<unp::RowConfig {.dvalid = unp::DataValid::Keep, .src_row = 1u, .dst_row = 2u}>(
         tdma::buffer_descriptor<20>)) == TT_OP_UNPACR2_ROW_INC(2u, 1u, 0u, 0u, 0u, 0u, 20u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().stride<unp::DataValid::Set, 2u, 4u>(tdma::buffer_descriptor<21>, {.l1_row = 16u, .l1_tile = 3u})) ==
-    TT_OP_UNPACR2_STRIDE(4u, 3u, 0u, 2u, 16u, 21u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker2.operation().stride<unp::StrideConfig {.dvalid = unp::DataValid::Set, .row_mask = 2u, .dst_row_inc = 4u}>(
+        tdma::buffer_descriptor<21>, {.l1_row = 16u, .l1_tile = 3u})) == TT_OP_UNPACR2_STRIDE(4u, 3u, 0u, 2u, 16u, 21u, 1u));
 
 static_assert(
     static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().tile<unp::DataValid::Keep>(
@@ -259,31 +281,33 @@ static_assert(
     static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u, .dst_tile = 4u}>(
         tdma::buffer_descriptor<23>)) == TT_OP_UNPACR_DEST_TILE_INC(4u, 1u, 23u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().face<unp::DataValid::Keep, unp::Face {.src_face = 3u, .dst_face = 2u}>(
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().face<unp::FaceConfig {.dvalid = unp::DataValid::Keep, .src_face = 3u, .dst_face = 2u}>(
         tdma::buffer_descriptor<24>)) == TT_OP_UNPACR_DEST_FACE(2u, 3u, 0u, 0u, 24u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().face_inc<unp::DataValid::Set, unp::Face {.src_face = 1u, .dst_face = 1u}>(
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().face_inc<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 1u, .dst_face = 1u}>(
         tdma::buffer_descriptor<25>)) == TT_OP_UNPACR_DEST_FACE_INC(1u, 1u, 0u, 0u, 25u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().row<unp::DataValid::Keep, unp::Row {.src_row = 10u, .dst_row = 11u}>(
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().row<unp::RowConfig {.dvalid = unp::DataValid::Keep, .src_row = 10u, .dst_row = 11u}>(
         tdma::buffer_descriptor<26>)) == TT_OP_UNPACR_DEST_ROW(11u, 10u, 0u, 0u, 0u, 0u, 26u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().row_inc<unp::DataValid::Set, unp::Row {.src_row = 12u, .dst_row = 13u}>(
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().row_inc<unp::RowConfig {.dvalid = unp::DataValid::Set, .src_row = 12u, .dst_row = 13u}>(
         tdma::buffer_descriptor<27>)) == TT_OP_UNPACR_DEST_ROW_INC(13u, 12u, 0u, 0u, 0u, 0u, 27u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().stride<unp::DataValid::Keep, 5u, 12u>(
-        tdma::buffer_descriptor<28>, {.l1_row = 40u, .l1_tile = 6u})) == TT_OP_UNPACR_DEST_STRIDE(12u, 6u, 0u, 5u, 40u, 28u, 0u));
+    static_cast<std::uint32_t>(
+        unp::Unpacker0.to_dest().operation().stride<unp::StrideConfig {.dvalid = unp::DataValid::Keep, .row_mask = 5u, .dst_row_inc = 12u}>(
+            tdma::buffer_descriptor<28>, {.l1_row = 40u, .l1_tile = 6u})) == TT_OP_UNPACR_DEST_STRIDE(12u, 6u, 0u, 5u, 40u, 28u, 0u));
 
 // Special opcodes: UNPACR_TILIZE, UNPACR_TILE_MISC (metadata & 4 row broadcasts), UNPACR_NOP.
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation().tilize<unp::DataValid::Set, tdma::ZCounterReset::None, 3u, 2u>(tdma::buffer_descriptor<0>)) ==
-    TT_OP_UNPACR_TILIZE(0u, 0u, 2u, 3u, 0u, 0u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker0.operation().tilize<unp::TilizeConfig {.dvalid = unp::DataValid::Set, .src_z_inc = 3u, .dst_z_inc = 2u}>(
+        tdma::buffer_descriptor<0>)) == TT_OP_UNPACR_TILIZE(0u, 0u, 2u, 3u, 0u, 0u, 1u));
+constexpr unp::TilizeConfig srcb_tilize {.dvalid = unp::DataValid::Keep, .reset = tdma::ZCounterReset::DstZ, .src_z_inc = 1u};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker1.operation().tilize<unp::DataValid::Keep, tdma::ZCounterReset::DstZ, 1u, 0u>(tdma::buffer_descriptor<1>)) ==
-    TT_OP_UNPACR_TILIZE(0u, 2u, 0u, 1u, 1u, 1u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().tilize<srcb_tilize>(tdma::buffer_descriptor<1>)) == TT_OP_UNPACR_TILIZE(0u, 2u, 0u, 1u, 1u, 1u, 0u));
+constexpr unp::TilizeConfig dest_tilize {.dvalid = unp::DataValid::Set, .reset = tdma::ZCounterReset::Both, .dst_z_inc = 1u};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().tilize<unp::DataValid::Set, tdma::ZCounterReset::Both, 0u, 1u>(
-        tdma::buffer_descriptor<2>)) == TT_OP_UNPACR_TILIZE(0u, 3u, 1u, 0u, 3u, 2u, 1u));
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().tilize<dest_tilize>(tdma::buffer_descriptor<2>)) ==
+    TT_OP_UNPACR_TILIZE(0u, 3u, 1u, 0u, 3u, 2u, 1u));
 
 static_assert(
     static_cast<std::uint32_t>(unp::Unpacker0.to_metadata().operation().tile<unp::DataValid::Keep>(
@@ -292,28 +316,40 @@ static_assert(
     static_cast<std::uint32_t>(unp::Unpacker0.to_metadata().operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u, .dst_tile = 2u}>(
         tdma::buffer_descriptor<4>)) == TT_OP_UNPACR_TILE_MISC(0u, 0u, 1u, 2u, 1u, 4u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker0.operation().row_broadcast<unp::DataValid::Set, unp::BroadcastRow {.src_face = 3u, .src_row = 15u}>(
-        tdma::buffer_descriptor<5>, {.src_tile = 31u, .dst_tile = 3u})) == TT_OP_UNPACR_TILE_MISC(3u, 0x3fu, 0u, 3u, 31u, 5u, 1u));
+    static_cast<std::uint32_t>(
+        unp::Unpacker0.operation().row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Set, .source = {.src_face = 3u, .src_row = 15u}}>(
+            tdma::buffer_descriptor<5>, {.src_tile = 31u, .dst_tile = 3u})) == TT_OP_UNPACR_TILE_MISC(3u, 0x3fu, 0u, 3u, 31u, 5u, 1u));
+constexpr unp::RowBroadcastIncConfig srcb_row_broadcast_inc {
+    .dvalid = unp::DataValid::Keep,
+    .source = {.src_face = 2u, .src_row = 7u},
+    .inc    = {.src_tile = 2u, .dst_tile = 1u},
+};
+static_assert(
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().row_broadcast_inc<srcb_row_broadcast_inc>(tdma::buffer_descriptor<6>)) ==
+    TT_OP_UNPACR_TILE_MISC(4u, (7u << 2u) | 2u, 1u, 1u, 2u, 6u, 0u));
 static_assert(
     static_cast<std::uint32_t>(
-        unp::Unpacker1.operation()
-            .row_broadcast_inc<unp::DataValid::Keep, unp::BroadcastRow {.src_face = 2u, .src_row = 7u}, unp::Tile {.src_tile = 2u, .dst_tile = 1u}>(
-                tdma::buffer_descriptor<6>)) == TT_OP_UNPACR_TILE_MISC(4u, (7u << 2u) | 2u, 1u, 1u, 2u, 6u, 0u));
+        unp::Unpacker2.operation().row_broadcast<unp::RowBroadcastConfig {.dvalid = unp::DataValid::Set, .source = {.src_face = 1u, .src_row = 0u}}>(
+            tdma::buffer_descriptor<7>, {.src_tile = 0u, .dst_tile = 0u})) == TT_OP_UNPACR_TILE_MISC(5u, 1u, 0u, 0u, 0u, 7u, 1u));
+constexpr unp::RowBroadcastIncConfig dest_row_broadcast_inc {
+    .dvalid = unp::DataValid::Keep,
+    .source = {.src_face = 0u, .src_row = 11u},
+    .inc    = {.src_tile = 5u, .dst_tile = 2u},
+};
 static_assert(
-    static_cast<std::uint32_t>(unp::Unpacker2.operation().row_broadcast<unp::DataValid::Set, unp::BroadcastRow {.src_face = 1u, .src_row = 0u}>(
-        tdma::buffer_descriptor<7>, {.src_tile = 0u, .dst_tile = 0u})) == TT_OP_UNPACR_TILE_MISC(5u, 1u, 0u, 0u, 0u, 7u, 1u));
-static_assert(
-    static_cast<std::uint32_t>(
-        unp::Unpacker0.to_dest()
-            .operation()
-            .row_broadcast_inc<unp::DataValid::Keep, unp::BroadcastRow {.src_face = 0u, .src_row = 11u}, unp::Tile {.src_tile = 5u, .dst_tile = 2u}>(
-                tdma::buffer_descriptor<8>)) == TT_OP_UNPACR_TILE_MISC(6u, 11u << 2u, 1u, 2u, 5u, 8u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker0.to_dest().operation().row_broadcast_inc<dest_row_broadcast_inc>(tdma::buffer_descriptor<8>)) ==
+    TT_OP_UNPACR_TILE_MISC(6u, 11u << 2u, 1u, 2u, 5u, 8u, 0u));
 
+constexpr unp::ClearConfig srca_clear {
+    .dvalid = unp::DataValid::Set,
+    .value  = unp::ClearValue::NegativeInfinity,
+    .banks  = unp::BankScope::All,
+    .wait   = unp::BankWait::UnpackerBank,
+};
+static_assert(static_cast<std::uint32_t>(unp::Unpacker0.operation().clear<srca_clear>()) == TT_OP_UNPACR_NOP(0u, 1u, 1u, 1u, 1u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(
-        unp::Unpacker0.operation().clear<unp::DataValid::Set, unp::ClearValue::NegativeInfinity, unp::BankScope::All, unp::BankWait::UnpackerBank>()) ==
-    TT_OP_UNPACR_NOP(0u, 1u, 1u, 1u, 1u, 0u));
-static_assert(static_cast<std::uint32_t>(unp::Unpacker1.operation().clear<unp::DataValid::Keep>()) == TT_OP_UNPACR_NOP(1u, 0u, 0u, 0u, 0u, 0u));
+    static_cast<std::uint32_t>(unp::Unpacker1.operation().clear<unp::ClearConfig {.dvalid = unp::DataValid::Keep}>()) ==
+    TT_OP_UNPACR_NOP(1u, 0u, 0u, 0u, 0u, 0u));
 static_assert(static_cast<std::uint32_t>(unp::Unpacker0.operation().set_dvalid()) == TT_OP_UNPACR_NOP(0u, 0u, 0u, 0u, 0u, 2u));
 static_assert(static_cast<std::uint32_t>(unp::Unpacker1.operation().set_dvalid<unp::BankWait::UnpackerBank>()) == TT_OP_UNPACR_NOP(1u, 0u, 1u, 0u, 0u, 2u));
 
@@ -378,7 +414,11 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.tile<static_cast<hal::unpack::DataValid>(2u)>(hal::tdma::buffer_descriptor<0>);
+    using namespace hal::unpack;
+    constexpr auto invalid = static_cast<DataValid>(2u);
+    constexpr auto bd      = hal::tdma::buffer_descriptor<0>;
+    Unpacker0.tile<invalid>(bd);
+    (void)Unpacker0.operation().stride_inc<StrideIncConfig {.dvalid = invalid}>(bd);
 }
 
 //--- stride-mask-oob.cpp
@@ -386,7 +426,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.stride<hal::unpack::DataValid::Set, 8u>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0.stride<hal::unpack::StrideConfig {.dvalid = hal::unpack::DataValid::Set, .row_mask = 8u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- srcs-tilize.cpp
@@ -394,7 +434,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker2.tilize<hal::unpack::DataValid::Set>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker2.tilize<hal::unpack::TilizeConfig {.dvalid = hal::unpack::DataValid::Set}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- tilize-forged-reset.cpp
@@ -402,7 +442,8 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.tilize<hal::unpack::DataValid::Set, static_cast<hal::tdma::ZCounterReset>(4u)>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0.tilize<hal::unpack::TilizeConfig {.dvalid = hal::unpack::DataValid::Set, .reset = static_cast<hal::tdma::ZCounterReset>(4u)}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- tilize-srcz-oob.cpp
@@ -410,7 +451,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.tilize<hal::unpack::DataValid::Set, hal::tdma::ZCounterReset::None, 4u, 0u>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0.tilize<hal::unpack::TilizeConfig {.dvalid = hal::unpack::DataValid::Set, .src_z_inc = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- tilize-dstz-oob.cpp
@@ -418,7 +459,8 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.to_dest().tilize<hal::unpack::DataValid::Keep, hal::tdma::ZCounterReset::None, 0u, 4u>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0.to_dest().tilize<hal::unpack::TilizeConfig {.dvalid = hal::unpack::DataValid::Keep, .dst_z_inc = 4u}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- srcs-clear.cpp
@@ -426,7 +468,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker2.clear<hal::unpack::DataValid::Keep>();
+    hal::unpack::Unpacker2.clear<hal::unpack::ClearConfig {.dvalid = hal::unpack::DataValid::Keep}>();
 }
 
 //--- srcs-set-dvalid.cpp
@@ -458,7 +500,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.clear<hal::unpack::DataValid::Keep, static_cast<hal::unpack::ClearValue>(2u)>();
+    hal::unpack::Unpacker0.clear<hal::unpack::ClearConfig {.dvalid = hal::unpack::DataValid::Keep, .value = static_cast<hal::unpack::ClearValue>(2u)}>();
 }
 
 //--- clear-forged-banks.cpp
@@ -466,7 +508,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0.clear<hal::unpack::DataValid::Keep, hal::unpack::ClearValue::Zero, static_cast<hal::unpack::BankScope>(2u)>();
+    hal::unpack::Unpacker0.clear<hal::unpack::ClearConfig {.dvalid = hal::unpack::DataValid::Keep, .banks = static_cast<hal::unpack::BankScope>(2u)}>();
 }
 
 //--- clear-forged-wait.cpp
@@ -474,8 +516,7 @@ void probe()
 
 void probe()
 {
-    hal::unpack::Unpacker0
-        .clear<hal::unpack::DataValid::Keep, hal::unpack::ClearValue::Zero, hal::unpack::BankScope::Current, static_cast<hal::unpack::BankWait>(2u)>();
+    hal::unpack::Unpacker0.clear<hal::unpack::ClearConfig {.dvalid = hal::unpack::DataValid::Keep, .wait = static_cast<hal::unpack::BankWait>(2u)}>();
 }
 
 //--- set-dvalid-forged-wait.cpp
@@ -522,12 +563,12 @@ constexpr auto keep   = DataValid::Keep;
 void probe()
 {
     engine.tile_inc<keep, Tile {.src_tile = 512u}>(bd);
-    (void)engine.operation().face_inc<keep, Face {.dst_face = 4u}>(bd);
-    engine.row_inc<keep, Row {.src_row = 16u}>(bd);
-    engine.row_broadcast<keep, BroadcastRow {.src_face = 4u}>(bd);
-    (void)engine.operation().row_broadcast_inc<keep, BroadcastRow {.src_row = 16u}>(bd);
+    (void)engine.operation().face_inc<FaceConfig {.dvalid = keep, .dst_face = 4u}>(bd);
+    engine.row_inc<RowConfig {.dvalid = keep, .src_row = 16u}>(bd);
+    engine.row_broadcast<RowBroadcastConfig {.dvalid = keep, .source = {.src_face = 4u}}>(bd);
+    (void)engine.operation().row_broadcast_inc<RowBroadcastIncConfig {.dvalid = keep, .source = {.src_row = 16u}}>(bd);
     engine.to_metadata().tile_inc<keep, Tile {.src_tile = 32u}>(bd);
-    engine.row_broadcast_inc<keep, BroadcastRow {}, Tile {.dst_tile = 4u}>(bd);
+    engine.row_broadcast_inc<RowBroadcastIncConfig {.dvalid = keep, .inc = {.dst_tile = 4u}}>(bd);
 }
 
 //--- runtime-config.cpp
@@ -545,25 +586,27 @@ void probe(tdma::BufferDescriptorId id, Tile inc, tdma::L1TileStep step, tdma::S
     (void)engine.operation().tile<keep>(id);
     engine.tile_inc<keep>(bd, inc);
     (void)engine.operation().tile_inc<keep>(bd, inc);
-    engine.face<keep, Face {}, step>(bd);
-    (void)engine.operation().row<keep, Row {}, step>(bd);
-    engine.row_inc<keep, Row {.src_row = rows}>(bd);
-    (void)engine.operation().face_inc<keep, Face {.dst_face = rows}>(bd);
-    engine.stride<keep, 0u, rows>(bd);
-    (void)engine.operation().stride_inc<keep, 1u, stride_step>(bd);
-    engine.row_broadcast<keep, BroadcastRow {.src_row = rows}>(bd);
-    (void)engine.operation().row_broadcast_inc<keep, BroadcastRow {}, inc>(bd);
+    engine.face<FaceConfig {.dvalid = keep, .src_step = step}>(bd);
+    (void)engine.operation().row<RowConfig {.dvalid = keep, .src_step = step}>(bd);
+    engine.row_inc<RowConfig {.dvalid = keep, .src_row = rows}>(bd);
+    (void)engine.operation().face_inc<FaceConfig {.dvalid = keep, .dst_face = rows}>(bd);
+    engine.stride<StrideConfig {.dvalid = keep, .dst_row_inc = rows}>(bd);
+    (void)engine.operation().stride_inc<StrideIncConfig {.dvalid = keep, .row_mask = 1u, .tile_step = stride_step}>(bd);
+    engine.row_broadcast<RowBroadcastConfig {.dvalid = keep, .source = {.src_row = rows}}>(bd);
+    (void)engine.operation().row_broadcast_inc<RowBroadcastIncConfig {.dvalid = keep, .inc = inc}>(bd);
     (void)engine.to_metadata().operation().tile_inc<keep, inc>(bd);
+    engine.tilize<TilizeConfig {.dvalid = keep, .dst_z_inc = rows}>(bd);
+    (void)engine.operation().clear<ClearConfig {.dvalid = keep, .banks = static_cast<BankScope>(rows)}>();
 }
 
-void probe_offsets(Face face_offset, Row row_offset)
+void probe_offsets(FaceConfig face_offset, RowConfig row_offset)
 {
-    engine.face<keep>(bd, face_offset);
-    (void)engine.operation().face<keep>(bd, face_offset);
-    engine.row<keep>(bd, row_offset);
-    (void)engine.operation().row<keep>(bd, row_offset);
-    engine.face<keep, face_offset>(bd);
-    (void)engine.operation().row<keep, row_offset>(bd);
+    engine.face<FaceConfig {.dvalid = keep}>(bd, face_offset);
+    (void)engine.operation().face<FaceConfig {.dvalid = keep}>(bd, face_offset);
+    engine.row<RowConfig {.dvalid = keep}>(bd, row_offset);
+    (void)engine.operation().row<RowConfig {.dvalid = keep}>(bd, row_offset);
+    engine.face<face_offset>(bd);
+    (void)engine.operation().row<row_offset>(bd);
 }
 
 //--- bd-oob.cpp
@@ -596,8 +639,8 @@ extern "C" void probe()
 extern "C" void probe()
 {
     using namespace hal::unpack;
-    Unpacker1.face<DataValid::Keep, Face {.src_face = 4u}>(hal::tdma::buffer_descriptor<0>);
-    (void)Unpacker1.operation().face<DataValid::Keep, Face {.dst_face = 4u}>(hal::tdma::buffer_descriptor<0>);
+    Unpacker1.face<FaceConfig {.dvalid = DataValid::Keep, .src_face = 4u}>(hal::tdma::buffer_descriptor<0>);
+    (void)Unpacker1.operation().face<FaceConfig {.dvalid = DataValid::Keep, .dst_face = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-src-step-oob.cpp
@@ -605,7 +648,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker1.face<hal::unpack::DataValid::Keep, hal::unpack::Face {}, static_cast<hal::tdma::L1TileStep>(8u)>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker1.face<hal::unpack::FaceConfig {.dvalid = hal::unpack::DataValid::Keep, .src_step = static_cast<hal::tdma::L1TileStep>(8u)}>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-dst-step-oob.cpp
@@ -613,7 +657,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker1.face<hal::unpack::DataValid::Keep, hal::unpack::Face {}, hal::tdma::L1TileStep::Step0, static_cast<hal::tdma::RegTileStep>(4u)>(
+    hal::unpack::Unpacker1.face<hal::unpack::FaceConfig {.dvalid = hal::unpack::DataValid::Keep, .dst_step = static_cast<hal::tdma::RegTileStep>(4u)}>(
         hal::tdma::buffer_descriptor<0>);
 }
 
@@ -624,10 +668,10 @@ extern "C" void probe()
 {
     using namespace hal::unpack;
     constexpr auto bd = hal::tdma::buffer_descriptor<0>;
-    Unpacker2.row<DataValid::Set, Row {.src_row = 16u}>(bd);
-    Unpacker2.row<DataValid::Set, Row {.dst_row = 16u}>(bd);
-    (void)Unpacker2.operation().row<DataValid::Set, Row {.src_face = 4u}>(bd);
-    (void)Unpacker2.operation().row<DataValid::Set, Row {.dst_face = 4u}>(bd);
+    Unpacker2.row<RowConfig {.dvalid = DataValid::Set, .src_row = 16u}>(bd);
+    Unpacker2.row<RowConfig {.dvalid = DataValid::Set, .dst_row = 16u}>(bd);
+    (void)Unpacker2.operation().row<RowConfig {.dvalid = DataValid::Set, .src_face = 4u}>(bd);
+    (void)Unpacker2.operation().row<RowConfig {.dvalid = DataValid::Set, .dst_face = 4u}>(bd);
 }
 
 //--- stride-row-oob.cpp
@@ -635,7 +679,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker0.stride<hal::unpack::DataValid::Set>(hal::tdma::buffer_descriptor<0>, {.l1_row = 64u});
+    hal::unpack::Unpacker0.stride<hal::unpack::StrideConfig {.dvalid = hal::unpack::DataValid::Set}>(hal::tdma::buffer_descriptor<0>, {.l1_row = 64u});
 }
 
 //--- stride-tile-oob.cpp
@@ -643,7 +687,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker0.stride<hal::unpack::DataValid::Set>(hal::tdma::buffer_descriptor<0>, {.l1_tile = 8u});
+    hal::unpack::Unpacker0.stride<hal::unpack::StrideConfig {.dvalid = hal::unpack::DataValid::Set}>(hal::tdma::buffer_descriptor<0>, {.l1_tile = 8u});
 }
 
 //--- stride-dst-row-oob.cpp
@@ -651,7 +695,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker0.stride<hal::unpack::DataValid::Set, 0u, 16u>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0.stride<hal::unpack::StrideConfig {.dvalid = hal::unpack::DataValid::Set, .dst_row_inc = 16u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- stride-inc-step-oob.cpp
@@ -659,7 +703,9 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker0.stride_inc<hal::unpack::DataValid::Set, 0u, static_cast<hal::tdma::StrideTileStep>(8u)>(hal::tdma::buffer_descriptor<0>);
+    hal::unpack::Unpacker0
+        .stride_inc<hal::unpack::StrideIncConfig {.dvalid = hal::unpack::DataValid::Set, .tile_step = static_cast<hal::tdma::StrideTileStep>(8u)}>(
+            hal::tdma::buffer_descriptor<0>);
 }
 
 //--- bcast-src-tile-5b-oob.cpp
@@ -667,7 +713,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker1.row_broadcast<hal::unpack::DataValid::Set>(hal::tdma::buffer_descriptor<0>, {.src_tile = 32u});
+    hal::unpack::Unpacker1.row_broadcast<hal::unpack::RowBroadcastConfig {.dvalid = hal::unpack::DataValid::Set}>(
+        hal::tdma::buffer_descriptor<0>, {.src_tile = 32u});
 }
 
 //--- bcast-dst-tile-oob.cpp
@@ -675,7 +722,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::unpack::Unpacker1.row_broadcast<hal::unpack::DataValid::Set>(hal::tdma::buffer_descriptor<0>, {.dst_tile = 4u});
+    hal::unpack::Unpacker1.row_broadcast<hal::unpack::RowBroadcastConfig {.dvalid = hal::unpack::DataValid::Set}>(
+        hal::tdma::buffer_descriptor<0>, {.dst_tile = 4u});
 }
 
 //--- meta-src-tile-oob.cpp

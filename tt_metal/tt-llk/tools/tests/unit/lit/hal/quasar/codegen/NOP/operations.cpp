@@ -25,11 +25,11 @@ namespace nop = hal::nop;
 //--- compile_time.cpp
 #include "common.h"
 
-static_assert(nop::thread_operation() == TT_OP_NOP);
-static_assert(nop::scalar_operation() == TT_OP_DMANOP);
-static_assert(nop::vector_operation() == static_cast<std::uint32_t>(TT_OP_SFPNOP(0, 0, 0)));
-static_assert(nop::unpacker_operation<hal::unpack::Engine::Unpacker0>() == TT_OP_UNPACR_NOP(0, 0, 0, 0, 0, 1));
-static_assert(nop::unpacker_operation<hal::unpack::Engine::Unpacker1>() == TT_OP_UNPACR_NOP(1, 0, 0, 0, 0, 1));
+static_assert(nop::operation::thread() == TT_OP_NOP);
+static_assert(nop::operation::scalar() == TT_OP_DMANOP);
+static_assert(nop::operation::vector() == static_cast<std::uint32_t>(TT_OP_SFPNOP(0, 0, 0)));
+static_assert(nop::operation::unpacker<hal::unpack::Engine::Unpacker0>() == TT_OP_UNPACR_NOP(0, 0, 0, 0, 0, 1));
+static_assert(nop::operation::unpacker<hal::unpack::Engine::Unpacker1>() == TT_OP_UNPACR_NOP(1, 0, 0, 0, 0, 1));
 
 extern "C" __attribute__((noinline, used)) void issue_every_nop()
 {
@@ -53,11 +53,11 @@ extern "C" __attribute__((noinline, used)) void issue_every_nop()
 
 extern "C" __attribute__((noinline, used)) void store_encoded_nops(std::uint32_t* words)
 {
-    words[0] = nop::thread_operation().word;
-    words[1] = nop::scalar_operation().word;
-    words[2] = nop::vector_operation().word;
-    words[3] = nop::unpacker_operation<hal::unpack::Engine::Unpacker0>().word;
-    words[4] = nop::unpacker_operation<hal::unpack::Engine::Unpacker1>().word;
+    words[0] = nop::operation::thread().word;
+    words[1] = nop::operation::scalar().word;
+    words[2] = nop::operation::vector().word;
+    words[3] = nop::operation::unpacker<hal::unpack::Engine::Unpacker0>().word;
+    words[4] = nop::operation::unpacker<hal::unpack::Engine::Unpacker1>().word;
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_nops(std::uint32_t* words)

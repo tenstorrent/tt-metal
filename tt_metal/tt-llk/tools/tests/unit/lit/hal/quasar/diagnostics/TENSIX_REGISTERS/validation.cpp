@@ -101,7 +101,7 @@ static_assert(
     expected_cleardvalid(3u, 3u, 0u, 0u, 0u, 2u));
 static_assert(static_cast<std::uint32_t>(tr::SrcS::Unpacker.operation().clear_dvalid()) == expected_cleardvalid(0u, 1u, 0u, 0u, 0u, 0u));
 static_assert(static_cast<std::uint32_t>(tr::SrcS::Packer.operation().clear_dvalid()) == expected_cleardvalid(0u, 2u, 0u, 0u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(tr::reset_src_dvalid_operation()) == expected_cleardvalid(0u, 0u, 0u, 0u, 0u, 1u));
+static_assert(static_cast<std::uint32_t>(tr::operation::reset_src_dvalid()) == expected_cleardvalid(0u, 0u, 0u, 0u, 0u, 1u));
 static_assert(static_cast<std::uint32_t>(tr::Dest.operation().pulse_dvalid<tr::DestClient::Math>()) == expected_cleardvalid(0u, 0u, 0u, 0u, 0x2u, 0u));
 static_assert(
     static_cast<std::uint32_t>(tr::Dest.operation().pulse_dvalid<tr::DestClient::Pack, tr::DestBankAction::ResetToBank0>()) ==
@@ -114,8 +114,8 @@ static_assert(
                                    .operation()
                                    .clear_dvalid_and_pulse_dest<tr::DestClient::Pack, tr::DestBankAction::ResetToBank0, tr::BankSwitch::Keep>()) ==
     expected_cleardvalid(3u, 1u, 0u, 0x8u, 0x8u, 2u));
-static_assert(static_cast<std::uint32_t>(tr::reset_all_dvalid_operation<>()) == expected_cleardvalid(0u, 0u, 0xfu, 0xfu, 0u, 1u));
-static_assert(static_cast<std::uint32_t>(tr::reset_all_dvalid_operation<0x0u, tr::DestClient::None>()) == expected_cleardvalid(0u, 0u, 0u, 0u, 0u, 1u));
+static_assert(static_cast<std::uint32_t>(tr::operation::reset_all_dvalid<>()) == expected_cleardvalid(0u, 0u, 0xfu, 0xfu, 0u, 1u));
+static_assert(static_cast<std::uint32_t>(tr::operation::reset_all_dvalid<0x0u, tr::DestClient::None>()) == expected_cleardvalid(0u, 0u, 0u, 0u, 0u, 1u));
 
 // ZEROSRC (0x11):
 //   [31:24] 0x11, [7] packed, [6] int, [5] exp_bias, [4] zero_val, [3] write_mode, [2] bank_mask, [1:0] src_mask

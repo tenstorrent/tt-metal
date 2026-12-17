@@ -24,40 +24,24 @@ constexpr bool is_valid(const hal::unpack::Engine engine)
 
 // A NOP is only meaningful relative to the queue it occupies; one function per pipeline.
 
+namespace operation
+{
 /** @brief Encode a one-cycle frontend issue bubble (NOP). */
-constexpr hal::Operation thread_operation()
+constexpr hal::Operation thread()
 {
     return hal::detail::make_operation(TT_OP_NOP);
 }
 
-/** @brief Consume one frontend issue slot and cycle (NOP). */
-inline __attribute__((always_inline)) void thread()
-{
-    hal::detail::run_immediate<thread_operation()>();
-}
-
 /** @brief Encode a ThCon/TDMA queue bubble (DMANOP). */
-constexpr hal::Operation scalar_operation()
+constexpr hal::Operation scalar()
 {
     return hal::detail::make_operation(TT_OP_DMANOP);
 }
 
-/** @brief Consume one TDMA instruction slot and cycle (DMANOP). */
-inline __attribute__((always_inline)) void scalar()
-{
-    hal::detail::run_immediate<scalar_operation()>();
-}
-
 /** @brief Encode a pure SFPU issue bubble (SFPNOP with all bank-done flags cleared). */
-constexpr hal::Operation vector_operation()
+constexpr hal::Operation vector()
 {
     return hal::detail::make_operation(static_cast<std::uint32_t>(TT_OP_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/)));
-}
-
-/** @brief Consume one SFPU issue slot and cycle (SFPNOP with all bank-done flags cleared). */
-inline __attribute__((always_inline)) void vector()
-{
-    hal::detail::run_immediate<vector_operation()>();
 }
 
 /**
@@ -67,7 +51,7 @@ inline __attribute__((always_inline)) void vector()
  * @note Quasar UNPACR_NOP supports only Unpacker0 and Unpacker1.
  */
 template <hal::unpack::Engine Engine>
-constexpr hal::Operation unpacker_operation()
+constexpr hal::Operation unpacker()
 {
     static_assert(detail::is_valid(Engine), "UNPACR_NOP engine must be Unpacker0 or Unpacker1");
     return hal::detail::make_operation(TT_OP_UNPACR_NOP(
@@ -78,12 +62,31 @@ constexpr hal::Operation unpacker_operation()
         0 /*Src_ClrVal_Ctrl*/,
         hal::to_underlying(hal::unpack::detail::NopMode::Delay)));
 }
+} // namespace operation
+
+/** @brief Consume one frontend issue slot and cycle (NOP). */
+inline __attribute__((always_inline)) void thread()
+{
+    hal::detail::run_immediate<operation::thread()>();
+}
+
+/** @brief Consume one TDMA instruction slot and cycle (DMANOP). */
+inline __attribute__((always_inline)) void scalar()
+{
+    hal::detail::run_immediate<operation::scalar()>();
+}
+
+/** @brief Consume one SFPU issue slot and cycle (SFPNOP with all bank-done flags cleared). */
+inline __attribute__((always_inline)) void vector()
+{
+    hal::detail::run_immediate<operation::vector()>();
+}
 
 /** @brief Consume one unpacker instruction slot and cycle (UNPACR_NOP, delay flavor). */
 template <hal::unpack::Engine Engine>
 inline __attribute__((always_inline)) void unpacker()
 {
-    hal::detail::run_immediate<unpacker_operation<Engine>()>();
+    hal::detail::run_immediate<operation::unpacker<Engine>()>();
 }
 
 } // namespace hal::nop

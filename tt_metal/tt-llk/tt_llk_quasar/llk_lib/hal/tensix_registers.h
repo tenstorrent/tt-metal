@@ -431,16 +431,12 @@ inline constexpr SourceRegister<detail::SRC_S_UNPACKER_BIT> Unpacker {};
 inline constexpr SourceRegister<detail::SRC_S_PACKER_BIT> Packer {};
 } // namespace SrcS
 
+namespace operation
+{
 /** @brief Encode CLEARDVALID full Src reset (clears all Src dvalid bits and resets read/write bank IDs to 0). */
-constexpr __attribute__((always_inline)) hal::Operation reset_src_dvalid_operation()
+constexpr __attribute__((always_inline)) hal::Operation reset_src_dvalid()
 {
     return hal::detail::make_operation(TT_OP_CLEARDVALID(0u, 0u, 0u, 0u, 0u, 0x1u));
-}
-
-/** @brief Issue immediate CLEARDVALID full Src reset (clears all Src dvalid bits and resets read/write bank IDs to 0). */
-inline __attribute__((always_inline)) void reset_src_dvalid()
-{
-    hal::detail::run_immediate<reset_src_dvalid_operation()>();
 }
 
 /**
@@ -450,18 +446,25 @@ inline __attribute__((always_inline)) void reset_src_dvalid()
  * @tparam BankResetClients: Dest clients whose bank IDs are reset to 0 (defaults to @ref DestClient::All).
  */
 template <std::uint8_t DvalidBitsMask = detail::DEST_DVALID_BITS_MAX, DestClient BankResetClients = DestClient::All>
-constexpr __attribute__((always_inline)) hal::Operation reset_all_dvalid_operation()
+constexpr __attribute__((always_inline)) hal::Operation reset_all_dvalid()
 {
     static_assert(DvalidBitsMask <= detail::DEST_DVALID_BITS_MAX, "dest_dvalid_reset mask must fit in four bits (<= 0xf)");
     static_assert(detail::is_valid(BankResetClients), "DestClient mask must fit in four bits");
     return hal::detail::make_operation(TT_OP_CLEARDVALID(0u, 0u, DvalidBitsMask, hal::to_underlying(BankResetClients), 0u, 0x1u));
+}
+} // namespace operation
+
+/** @brief Issue immediate CLEARDVALID full Src reset (clears all Src dvalid bits and resets read/write bank IDs to 0). */
+inline __attribute__((always_inline)) void reset_src_dvalid()
+{
+    hal::detail::run_immediate<operation::reset_src_dvalid()>();
 }
 
 /** @brief Issue one fused immediate CLEARDVALID resetting all Src dvalid state and Dest dvalid bits / client bank IDs. */
 template <std::uint8_t DvalidBitsMask = detail::DEST_DVALID_BITS_MAX, DestClient BankResetClients = DestClient::All>
 inline __attribute__((always_inline)) void reset_all_dvalid()
 {
-    hal::detail::run_immediate<reset_all_dvalid_operation<DvalidBitsMask, BankResetClients>()>();
+    hal::detail::run_immediate<operation::reset_all_dvalid<DvalidBitsMask, BankResetClients>()>();
 }
 
 // ---------------- Destination register handle ----------------
