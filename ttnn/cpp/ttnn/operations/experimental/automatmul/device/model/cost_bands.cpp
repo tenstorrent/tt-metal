@@ -10,8 +10,8 @@
 // - Geometry: each logical core's physical NoC position (the probed column map, DESIGN §2.26 HRV; else inferred from
 //   the east anchor) and the dimension-order routes on the 17 x 12 torus (DESIGN §1.3, §1.9).
 // - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
-// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K,
-//   MC_CONFLICT_K; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
+// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K;
+//   serial conflicts at factor 1, FIT2b; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
 // - channel_rates: per bank, the channel rate (CH_GBPS capped at 64 B x f) shared over the weight responses' routes by
 //   the measured merge rule R (noc::rule_r; DESIGN §2.33 IBW-1 round 10, §2.36 step 3, §2.39 b1), times the
 //   request-size efficiency (REQ_A / REQ_B), the door floor T_RESP_MIN when a bank has more than N_VC_RESP readers
@@ -661,7 +661,10 @@ MSet mc_sets(const McRes& r) {
         }
         out.hp[k] = std::vector<int>(hp.begin(), hp.end());
         if (grp.size() > 1) {
-            out.rk[k] = {id, r.xc.contains(k) ? 1.0 : C::MC_CONFLICT_K};
+            // FIT2b (DESIGN.md 2.48): conflicting linked streams run serially (MEAS_dm s10.5: one holds its path
+            // reservation for its whole stream while the other waits), factor 1; MC_CONFLICT_K 1.04 (the residue over the
+            // serial sum, no mechanism) removed
+            out.rk[k] = {id, 1.0};
         } else {
             out.rk[k] = {id, r.soft.contains(k) ? C::MC_RR_SPLIT_K : 1.0};
         }
@@ -879,26 +882,13 @@ double phase_finish(const Phases& ph, double t0, double nbytes) {
 
 }  // namespace detail_api
 
-double xch_cycles(double nbytes, bool loaded) {
-    if (!loaded) {
-        return C::XCH_FIX + C::XCH_PER_2K * nbytes / 2048 + C::XCH_SEM;
-    }
-    const auto& pts = C::XCH_WORST;
-    double k;
-    if (nbytes <= pts[0].first) {
-        k = pts[0].second;
-    } else {
-        k = pts.back().second;
-        for (size_t i = 0; i + 1 < pts.size(); ++i) {
-            const auto [b0, k0] = pts[i];
-            const auto [b1, k1] = pts[i + 1];
-            if (nbytes <= b1) {
-                k = k0 + (k1 - k0) * (nbytes - b0) / (b1 - b0);
-                break;
-            }
-        }
-    }
-    return (C::XCH_FIX + C::XCH_PER_2K * nbytes / 2048) * k + C::XCH_SEM;
+double xch_cycles(double nbytes, double hops, double share_bclk) {
+    // idle: XCH_FIX + XCH_PER_2K per 2 KB (MEAS_dm s9C, 8 pairs on NoC0, nothing else running); under the weight readers'
+    // load its data moves at the exchange flow's share of its busiest link where that is below the idle rate (replaces
+    // XCH_WORST, s9C's slowest-core / idle load factors 1.52-2.30); then the semaphore increment (replaces XCH_SEM 220,
+    // an estimate): one atomic's issue, its one-way trip and its service at the target, as xchg_cycles' sig
+    const double data = std::max(C::XCH_PER_2K * nbytes / 2048, nbytes / share_bclk);
+    return C::XCH_FIX + data + noc::C_ATOM_ISS + noc::lat_oneway(hops) + noc::ATOM_TGT;
 }
 
 double xchg_cycles(
@@ -1206,7 +1196,9 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     std::array<double, 8> ch_b;
     ch_b.fill(ch);
-    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;  // ISR: REQ_A_RD is the NoC0 measurement
+    // FIT2b (DESIGN.md 2.48): NoC1 at the door's per-read floor beyond a 16 KB packet's bytes (req_a_rd1), in place of
+    // REQ_A_CYC 5
+    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::req_a_rd1(double(C::PKT), C::CH_GBPS_NOC1 / f);
     const double eff16 = (C::PKT / C::REQ_B) / (ra + C::PKT / C::REQ_B);
     std::array<double, 8> mm{};
     if (!pl.readers.empty()) {  // CH_NOC: _noc.portfair over the weight responses' routes and the channels

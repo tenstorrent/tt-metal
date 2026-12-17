@@ -212,6 +212,107 @@ const std::map<Core, std::map<noc::Link, double>>& out_l1_links(
     return *pl.ol_links;
 }
 
+// FIT2b (DESIGN.md 2.48): an L1 input's activation pages, astream_out's landing interval per page (AICLK cycles) for
+// each sender, in place of C_PAGE_L1 / C_PAGE_L1_8 (77 / 73, a fitted landing from dm_read's 70-cycle probe loop). Each
+// page is one response of flits(act_tb) flits from the L1 of the core that holds it, the pages interleaved over the
+// die's cores (taken uniform: page p's core is the allocator's bank p, a shuffled map the planner does not read), on
+// the activation NoC's route source -> sender (its injection, hops and ejection). Every sender of the plan streams at
+// once; on a link the expected number of the OTHER senders' page flows is c_l - own_l (c_l: each sender's flows
+// through l, 1 / N per source core). A page shares its busiest link per packet round robin, so its interval is
+// flits x (1 + E_d[max_{l in route(d, s)} (c_l - own_l)]): 33 cycles (2 KB) for a lone reader, as N3's probe P8 measured
+// (33.3, astream_out's own L1 page loop). Derived: noc::flits (ISA packet = header + data flits), dimension-order routes
+// (ISA RoutingPaths), one flit per cycle per link (LINK_B); no fitted constant.
+// a dimension-order route's links as dense indices (injection, hops, ejection; noc::route's links, no allocation)
+template <class F>
+void route_ix(int noc, XY s, XY d, F&& fn) {
+    constexpr int GX = noc::GX, GY = noc::GY;
+    auto pm = [](int a, int m) { return ((a % m) + m) % m; };
+    auto ix = [&](int kind, int dim, int x, int y) { return size_t(((kind * 2 + dim) * GX + x) * GY + y); };
+    fn(ix(1, 0, s.first, s.second));
+    int x = s.first, y = s.second;
+    if (noc == 0) {
+        for (; x != d.first; x = pm(x + 1, GX)) {
+            fn(ix(0, 0, x, y));
+        }
+        for (; y != d.second; y = pm(y + 1, GY)) {
+            fn(ix(0, 1, x, y));
+        }
+    } else {
+        for (; y != d.second; y = pm(y - 1, GY)) {
+            fn(ix(0, 1, x, y));
+        }
+        for (; x != d.first; x = pm(x - 1, GX)) {
+            fn(ix(0, 0, x, y));
+        }
+    }
+    fn(ix(2, 0, d.first, d.second));
+}
+constexpr size_t RIX_N = size_t(6 * noc::GX * noc::GY);
+
+std::map<Core, double> l1_page_calc(const Geometry& die, const Plan& pl) {
+    const int noc_a = pl.noc_a;
+    std::vector<Core> snd;
+    for (const auto& g : pl.agroups) {
+        for (const auto& s : g.senders) {
+            if (std::find(snd.begin(), snd.end(), s) == snd.end()) {
+                snd.push_back(s);
+            }
+        }
+    }
+    const double inv = 1.0 / double(std::max<size_t>(1, die.phys_order.size()));
+    std::vector<double> c(RIX_N, 0.0);
+    for (const auto& sc : snd) {
+        const XY s = die.ph(sc);
+        for (const auto& [cd, d] : die.phys_order) {
+            if (d != s) {
+                route_ix(noc_a, d, s, [&](size_t k) { c[k] += inv; });
+            }
+        }
+    }
+    const double fl = double(noc::flits(double(pl.act_tb)));
+    std::map<Core, double> out;
+    std::vector<double> own(RIX_N);
+    for (const auto& sc : snd) {
+        const XY s = die.ph(sc);
+        std::fill(own.begin(), own.end(), 0.0);
+        for (const auto& [cd, d] : die.phys_order) {
+            if (d != s) {
+                route_ix(noc_a, d, s, [&](size_t k) { own[k] += inv; });
+            }
+        }
+        double e = 0.0;
+        for (const auto& [cd, d] : die.phys_order) {
+            if (d != s) {
+                double m = 0.0;
+                route_ix(noc_a, d, s, [&](size_t k) { m = std::max(m, c[k] - own[k]); });
+                e += m * inv;
+            }
+        }
+        out[sc] = fl * (1.0 + e);
+    }
+    return out;
+}
+// (cached in the plan: clock-independent)
+const std::map<Core, double>& l1_page_cyc(const Geometry& die, Plan& pl) {
+    if (!pl.l1pg) {
+        pl.l1pg = l1_page_calc(die, pl);
+    }
+    return *pl.l1pg;
+}
+
+// FIT2b (DESIGN.md 2.48): the ring credits' completion after the first credit issue, in place of C_CRED_RET 266 (the
+// intercept left after 10.3 x nrecv in W10's zones, MEAS_dm s18.2): the farthest member's credit atomic, its issue
+// (noc::C_ATOM_ISS, counted) and its one-way trip to the owner (noc::lat_oneway over its hops on the activation NoC);
+// the owner-serialised increments (C_CRED_RECV x nrecv) stay with the caller
+double cred_ret_cyc(const Geometry& die, int noc, const AGroup& g) {
+    double h = 0.0;
+    const XY o = die.ph(g.senders[0]);
+    for (const auto& m : g.members) {
+        h = std::max(h, double(noc::hops(noc, die.ph(m), o)));
+    }
+    return noc::C_ATOM_ISS + noc::lat_oneway(h);
+}
+
 struct RState {
     const Reader* r = nullptr;
     double rate = 0;
@@ -274,7 +375,8 @@ struct Sim {
     std::map<int, std::vector<std::pair<double, double>>> mc_runs;
     std::map<int, std::set<int>> xcg;
     std::map<Core, std::vector<PgWin>> pg_win;
-    double cpage = 0, lat = 0, cpg = 0;
+    double lat = 0, cpg = 0;
+    std::map<Core, double> l1pg;  // FIT2b: L1 input's page landing interval per sender (l1_page_cyc)
     std::optional<uint32_t> ring_c;
     uint32_t kt8 = 0, kr = 0;
     std::map<Core, std::array<double, 3>> pg_terms;
@@ -285,6 +387,66 @@ struct Sim {
         w(w_), epi(e_), pl(pl_), die(geometry_ref(w_)), f(f_), fk(f_ * 1e3) {}
 
     double us(double cyc) const { return cyc / fk; }
+    // FIT2b: an L1 input page's landing interval at sender s (cycles): its busiest shared link (l1_page_cyc) or its
+    // ejection port left over by the sender's own weight landing (page_terms), the later
+    double l1_cl(const Core& s) { return std::max(page_terms(s)[0], l1pg.at(s)); }
+    // FIT2b (DESIGN.md 2.48): a forwarding reader's one-in-flight read of one block after its forward (FWD_SERIAL), in
+    // place of C_RD1_16K (811 per 16 KB, MEAS_dm s9B's in-situ read phase): the lone read's round trip to its bank's
+    // door (noc::lat_read: wstream's issue, the NIUs, the hops both ways, the L1 and DRAM service, the flits) with the
+    // response streaming at the bank's channel rate where that is slower than the link (blk / chb > flits). Its bank
+    // queue is not added: in FWD_SERIAL's regime the bank's other readers are forwarding, not reading (MEAS_dm s10.11)
+    // FIT2b (DESIGN.md 2.48): the forwarding reader's RISC time for one partner's copy of nbytes, in place of FWD_CYC_16K
+    // (370 per 16 KB, MEAS_dm s9B's in-situ write phase over (P - 1)): each 16 KB packet's issue at the poll floor
+    // (C_ISS_FLOOR; the command buffer takes the next packet once this one has left) and its flits on the link
+    // (noc::flits) + UC_FIX, then the valid word (one flit + UC_FIX). fwd_ack_cyc: the round's write barrier, the last
+    // write's acknowledgement round trip to the farthest partner (two one-way trips + the target's L1 service).
+    // s9B write phases P = 2 / 3 / 4: 392 / 724 / 1056 derived vs 472 / 744 / 1117-1223 measured (C_RD1 + FWD: the
+    // 811 / 370 composites they replace gave 383 / 766 / 1149)
+    static double fwd_cyc(double nbytes) {
+        const double npk = std::max(1.0, std::ceil(nbytes / C::PKT));
+        return npk * (noc::C_ISS_FLOOR + C::UC_FIX) + double(noc::flits(nbytes)) + 1 + C::UC_FIX;
+    }
+    double fwd_ack_cyc(const Reader& r) const {
+        double h = 0.0;
+        for (const auto& p : r.partners) {
+            h = std::max(h, double(noc::hops(pl.noc_w, die.ph(r.core), die.ph(p))));
+        }
+        return 2.0 * noc::lat_oneway(h) + noc::T_SVC_L1;
+    }
+    // FIT2b: the K-split partial exchange's data rate under the weight readers' responses (xch_cycles' share_bclk): on
+    // each link of its route (member -> band 0's core on noc_a) it keeps what the readers' response flows (door -> reader
+    // on noc_w, each at its stream rate) leave of the link's EP_B_PER_CLK, and no less than one round-robin turn among
+    // the link's flows; the busiest link binds. Flows on the other NoC share no link (the idle rate)
+    std::optional<std::map<noc::Link, std::pair<double, int>>> rd_load;
+    double xch_share(const Core& m, const Core& dst) {
+        if (!rd_load) {
+            rd_load.emplace();
+            const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
+            for (const auto& st : rstate) {
+                for (const auto& l : noc::route(pl.noc_w, ep[st.r->bank], die.ph(st.r->core))) {
+                    auto& v = (*rd_load)[l];
+                    v.first += st.rate / fk;
+                    v.second += 1;
+                }
+            }
+        }
+        double sh = C::EP_B_PER_CLK;
+        for (const auto& l : noc::route(pl.noc_a, die.ph(m), die.ph(dst))) {
+            if (auto it = rd_load->find(l); it != rd_load->end()) {
+                const auto [ld, n] = it->second;
+                sh = std::min(sh, std::max(C::EP_B_PER_CLK - ld, C::EP_B_PER_CLK / double(n + 1)));
+            }
+        }
+        return sh;
+    }
+    double rd1_us(const Reader& r) const {
+        const auto& ep = (pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1)[r.bank];
+        const double b = double(r.blk);
+        const double chb = ch_b[r.bank] * 1e3 / fk;
+        const double cyc = noc::lat_read(pl.noc_w, die.ph(r.core), ep, b, true, noc::c_iss("wstream")) +
+                           std::max(0.0, b / chb - double(noc::flits(b)));
+        return us(cyc);
+    }
 
     opt popt(const Core& core, int64_t j) {
         if (j < 0) {
@@ -296,7 +458,7 @@ struct Sim {
 
     // WLAT_NOC (DESIGN §2.18 N2): a weight block's first response = noc::lat_read (reader -> its bank's door on noc_w,
     // DRAM service, the piece's flits; issue c_iss("wstream")) + the door wait behind the bank's other readers: (k - 1)
-    // requests' occupancy (REQ_A_RD on NoC0, REQ_A_CYC on NoC1) and their queued pieces at the channel rate, times the
+    // requests' occupancy (REQ_A_RD on NoC0, req_a_rd1 on NoC1: FIT2b) and their queued pieces at the channel rate, times the
     // bank's busy fraction u (from the previous clock iteration's end; 1 on the first pass and, with WLAT_START, for
     // the first fill). ISR: each other reader's queued request is its own piece, not a 16 KB packet (DESIGN §2.25).
     double l_first(const Reader& r, bool start = false) {
@@ -307,7 +469,7 @@ struct Sim {
         auto it = ub.find(r.bank);
         const double u = start ? 1.0 : (it != ub.end() ? it->second : 1.0);  // GLX WLAT_START: launch burst
         // ISR: each other reader's queued request is its own piece (a strip row when row-strided), not a 16 KB packet
-        const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;
+        const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::req_a_rd1(pc, chb);  // FIT2b: NoC1 at the door floor
         const double wait = u * (double(nrd_bank[r.bank] - 1) * ra + (pcs_bank[r.bank] - pc) / chb);
         return us(l + wait);
     }
@@ -421,7 +583,8 @@ struct Sim {
                 if (!pcs.empty()) {
                     auto ui = ub.find(b);
                     const double u = ui != ub.end() ? ui->second : 1.0;
-                    Tb.push_back(u * ((pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC) + *std::max_element(pcs.begin(), pcs.end()) / (ch_b[b] * 1e3 / fk)));
+                    const double pmx = *std::max_element(pcs.begin(), pcs.end()), chb_ = ch_b[b] * 1e3 / fk;
+                    Tb.push_back(u * ((pl.noc_w == 0 ? C::REQ_A_RD : C::req_a_rd1(pmx, chb_)) + pmx / chb_));
                 }
             }
             if (!Tb.empty()) {
@@ -500,23 +663,15 @@ struct Sim {
             const double t0_ = std::max(t, rf != res_free.end() ? rf->second : 0.0);
             // Linked multicast run (C::mc_linked_cyc: flits, one path reservation of H hops, per further packet, the
             // valid word). Measured: NOC-19, NOC-21. kf: the conflict-set factor (mc_sets: MC_RR_SPLIT_K /
-            // MC_CONFLICT_K).
+            // factor 1 for serial conflicts, FIT2b).
             double cy = C::mc_linked_cyc(nbytes, Hh, D);
             if (!riss.has_value()) {
                 riss = t0_;
             }
-            if (ring_c.has_value()) {
-                // ring: divided here, multiplied by slow_f below: net factor 1, the bare linked cost measured in
-                // situ (MEAS_dm s18.4, DESIGN §2.3 Ring sender)
-                cy /= C::MC_RECV_SLOW;
-            }
+            // FIT2b (DESIGN.md 2.48): the bare linked cost on rings and resident activations alike, as measured in
+            // situ (MEAS_dm s18.4, DESIGN §2.3 Ring sender; R1 RES_LINKED); MC_RECV_SLOW's divide-and-multiply removed
             const double xs = 0.0;
-            double slow_f = C::MC_RECV_SLOW;
-            // R1 RES_LINKED: a resident activation's multicast at the linked cost too (DESIGN §2.18 R1)
-            if (!ring_c.has_value()) {  // RES_LINKED
-                slow_f = 1.0;
-            }
-            t = t0_ + us(slow_f * cy * kf * k_same) + xs;
+            t = t0_ + us(cy * kf * k_same) + xs;
             mc_runs[gi].emplace_back(t0_, t);
             mc_bytes += double(nbytes);
             res_free[rk] = t;
@@ -551,7 +706,7 @@ struct Sim {
             pg_win[st.snd].push_back({ls, st.land, double(rows * kb)});
         } else {
             const double ls = std::max(t + lat, st.land);
-            st.land = std::max(ls + us(double(rows * kb) * cpage), t1 + lat);
+            st.land = std::max(ls + us(double(rows * kb) * l1_cl(st.snd)), t1 + lat);
             pg_win[st.snd].push_back({ls, st.land, double(rows * kb)});
         }
         st.iss[j] = st.land;
@@ -656,9 +811,9 @@ struct Sim {
         if (nrecv > 0) {
             const double mn = *std::min_element(c_first.begin(), c_first.end());
             const double mx = *std::max_element(c_last.begin(), c_last.end());
-            // credits complete: the first credit + C_CRED_RET + C_CRED_RECV per receiver (owner-serialised atomics), or
+            // credits complete: the first credit + cred_ret_cyc + C_CRED_RECV per receiver (owner-serialised atomics), or
             // the last credit + C_CRED_RET1
-            done = std::max(mn + us(C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)), mx + us(C::C_CRED_RET1));
+            done = std::max(mn + us(cred_ret_cyc(die, pl.noc_a, g) + C::C_CRED_RECV * double(nrecv)), mx + us(C::C_CRED_RET1));
         }
         auto xi = xcg.find(gi);
         // N7 MC_XCRED (DESIGN §2.18 N7): side groups whose credits cross another group's multicast tree wait out that
@@ -686,7 +841,7 @@ struct Sim {
         // R1 CRED_LAND: the members' credit atomics reach the owner while its pages land and delay the landing by the
         // overlap (DESIGN §2.18 R1)
         if (nrecv > 0 && !pl.in_l1) {  // CRED_LAND
-            const double w0 = *std::min_element(c_first.begin(), c_first.end()) + us(C::C_CRED_RET);
+            const double w0 = *std::min_element(c_first.begin(), c_first.end()) + us(cred_ret_cyc(die, pl.noc_a, g));
             const double w1 = w0 + us(C::C_CRED_RECV * double(nrecv));
             std::optional<double> ls_last;
             for (const auto& pw : pg_win[owner]) {
@@ -816,13 +971,13 @@ struct Sim {
             d = std::max(t + l1st, prev_done + double(r.blk) / st.rate);
         }
         // FWD_SERIAL (MEAS_dm s9B / s10.11): the reader's RISC forwards round j - 1 before it takes round j's
-        // responses; round j's blocks no earlier than that forward's end + C_RD1_16K per 16 KB
+        // responses; round j's blocks no earlier than that forward's end + rd1_us per block (FIT2b)
         if (!r.partners.empty()) {  // FWD_SERIAL
             const uint32_t j = b / r.Gw;
             if (j > 0) {
                 forward(si, j * r.Gw - 1);
                 const double fe = rstate[si].fwd_end_c.at(j - 1);
-                d = std::max(d, fe + us(C::C_RD1_16K * double(b - j * r.Gw + 1) * double(r.blk) / C::PKT));
+                d = std::max(d, fe + double(b - j * r.Gw + 1) * rd1_us(r));
             }
         }
         rstate[si].done[b] = d;
@@ -917,7 +1072,8 @@ struct Sim {
 
     // (BANDS_SIM path) Forward round of blocks [k0, k1) to the partners: after the reader's last block of the round,
     // its previous forward and, with the partners' slots full, their compute of block k1 - 1 - slots (+ L_NOC_US); each
-    // partner costs FWD_CYC_16K per 16 KB + one flit + UC_FIX (data, then the valid word) serially on the RISC.
+    // partner costs fwd_cyc (FIT2b: each packet's issue, flits and UC_FIX, then the valid word) serially on the RISC, and the
+    // round its write barrier (fwd_ack_cyc).
     void forward(size_t si, uint32_t b) {
         const Reader& r = *rstate[si].r;
         const uint32_t Gw = r.Gw;
@@ -949,11 +1105,14 @@ struct Sim {
             t_link = v > t_link ? v : t_link;
         }
         for (const auto& p : r.partners) {
-            t += us(C::FWD_CYC_16K * nbytes / C::PKT + 1 + C::UC_FIX);
+            t += us(fwd_cyc(nbytes));
             for (uint32_t bb = k0; bb < k1; ++bb) {
                 // BSM: the partner has the chunk when its forward has crossed the shared column links
                 w_av.at(p)[bb] = (t_link > t ? t_link : t) + noc::at_clock_us(C::L_NOC_US, 0.0, f);
             }
+        }
+        if (!r.partners.empty()) {
+            t += us(fwd_ack_cyc(r));  // FIT2b: the round's write barrier
         }
         st.fwd_end = t;
         // the data has left the core (flush, not ack): every partner's bytes at 64 B/clk + UC_FIX
@@ -1030,7 +1189,7 @@ struct Sim {
         return a.A0 + double(ci) * a.lam;
     }
     // one chunk's multicast of group gi from sender s: (its time on the resources, its issue return after the start)
-    // Same multicast cost as mc_send (linked run + valid word, kf, MC_RECV_SLOW cancelling on rings, bare on resident),
+    // Same multicast cost as mc_send (linked run + valid word, kf, k_same: the bare linked cost),
     // without its timing; per_res accumulates each resource's busy time
     std::pair<double, double> mc_cost(int gi, uint32_t nj, const Core& s, std::map<int, double>* per_res = nullptr) {
         auto& gs = groups[size_t(gi)];
@@ -1048,12 +1207,8 @@ struct Sim {
             const double D = double(rect.cores.size());
             const int64_t npk = std::max<int64_t>(1, ceil_div(nbytes, C::PKT));
             const auto [rk, kf] = mset.rk.at({gi, ri});
-            double cy = C::mc_linked_cyc(nbytes, Hh, D);
-            if (ring_c.has_value()) {
-                cy /= C::MC_RECV_SLOW;
-            }
-            const double slow_f = ring_c.has_value() ? C::MC_RECV_SLOW : 1.0;
-            const double d = us(slow_f * cy * kf * k_same);
+            const double cy = C::mc_linked_cyc(nbytes, Hh, D);
+            const double d = us(cy * kf * k_same);
             // (mc_send: the issue returns after each rectangle's first packets, MC_RISS_PKT)
             riss += npk > 1 ? us(C::MC_FIX + C::MC_HOP * Hh + double(npk - 1) * C::PKT / 64.0 +
                                  double(std::max<int64_t>(0, npk - 2)) * C::MC_LINK_FIX)
@@ -1073,7 +1228,6 @@ struct Sim {
 
 // P7 step 2: the closed-form chains (Sim::closed, declared in Sim)
 void Sim::closed() {
-    const double pkt = double(C::PKT);
     // ---- compute, per member: windows of `step` blocks
     // Compute windows: one K block, or KCB blocks when spilling (the packer accumulates fp32 partials per window)
     const uint32_t step = spill ? KCB : 1;
@@ -1153,16 +1307,16 @@ void Sim::closed() {
                 const uint32_t k0 = j * c.Gw, k1 = std::min(NB, k0 + c.Gw);
                 const double nb_ = double(k1 - k0), blk = double(r.blk);
                 const double nbytes = nb_ * blk;
-                // the forward's RISC time: per partner FWD_CYC_16K per 16 KB + the valid flit + UC_FIX
-                const double fc = double(c.npart) * us(C::FWD_CYC_16K * nbytes / pkt + 1 + C::UC_FIX);
+                // the forward's RISC time: per partner fwd_cyc (packets, flits, the valid word) + the write barrier
+                const double fc = double(c.npart) * us(fwd_cyc(nbytes)) + us(fwd_ack_cyc(r));
                 double own = w_done(si, k1 - 1);
                 if (j > 0) {
                     const double fe1 = c.fe[j - 1];
                     // the round's last block: the stream line; the stream resumed after the previous round's last
-                    // block; the resumed stream after round j - 1's forward (first block C_RD1_16K behind it); the
-                    // C_RD1_16K issue line
-                    own = std::max({own, pf(st, x, nbytes), pf(st, fe1 + us(C::C_RD1_16K * blk / pkt), nbytes - blk),
-                                    fe1 + us(C::C_RD1_16K * nbytes / pkt)});
+                    // block; the resumed stream after round j - 1's forward (first block rd1_us behind it); the
+                    // rd1_us issue line
+                    own = std::max({own, pf(st, x, nbytes), pf(st, fe1 + rd1_us(r), nbytes - blk),
+                                    fe1 + nb_ * rd1_us(r)});
                     if (c.slots < NB) {  // FWD_FLUSH_ONLY: with its slots full the reader issues the round's reads
                                          // after the previous round's forward has flushed
                         const double pb = double(int64_t(std::min(NB, j * c.Gw) - (j - 1) * c.Gw) * r.blk);
@@ -1330,7 +1484,7 @@ void Sim::closed() {
             const int64_t rows = int64_t(nj) * g.m_valid;
             const double req = double(rows) * act_reqs_row(kt8, kr);
             const double I = us(double(req) * cpg + double(rows) * C::C_ROW_ISSUE);
-            double lat_ = lat, cl = cpage, xm = 0.0;
+            double lat_ = lat, cl = pl.in_l1 ? l1_cl(s) : 0.0, xm = 0.0;
             if (!pl.in_l1) {
                 const auto t3 = page_terms(s);
                 cl = t3[0];
@@ -1373,7 +1527,7 @@ void Sim::closed() {
             start = std::max(t + us(C::C_RING_PRE - C::C_RING_POST), land0) + us(C::C_RING_POST);
             if (nrecv > 0) {  // the first credits (no chunk before)
                 const double v = us(C::C_MEMB_CRED);
-                start = std::max(start, std::max(v + us(C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)),
+                start = std::max(start, std::max(v + us(cred_ret_cyc(die, pl.noc_a, g) + C::C_CRED_RECV * double(nrecv)),
                                                  v + us(C::C_CRED_RET1)) + us(C::C_CRED_SEEN));
             }
         }
@@ -1407,7 +1561,7 @@ void Sim::closed() {
             }
             if (ring_c.has_value() && nrecv > 0) {  // the credits after the previous multicast
                 lam = std::max(lam, mc + us(C::C_VALID_LAST + C::C_MEMB_CRED + C::C_CRED_RET1 + C::C_CRED_SEEN));
-                lam = std::max(lam, mc + us(C::C_VALID_FIRST + C::C_MEMB_CRED + C::C_CRED_RET +
+                lam = std::max(lam, mc + us(C::C_VALID_FIRST + C::C_MEMB_CRED + cred_ret_cyc(die, pl.noc_a, g) +
                                             C::C_CRED_RECV * double(nrecv) + C::C_CRED_SEEN));
             }
             return lam;
@@ -1606,7 +1760,7 @@ void Sim::closed() {
             const uint32_t nj = std::min(Ga, NB);
             const int64_t rows = int64_t(nj) * g.m_valid;
             const double req = double(rows) * act_reqs_row(kt8, kr);
-            double lat_ = lat, cl = cpage, xm = 0.0;
+            double lat_ = lat, cl = pl.in_l1 ? l1_cl(s) : 0.0, xm = 0.0;
             if (!pl.in_l1) {
                 const auto t3 = page_terms(s);
                 cl = t3[0];
@@ -1618,7 +1772,7 @@ void Sim::closed() {
                                 us(C::C_RING_POST);
             double cred = us(C::C_RING_PRE);
             if (nrecv > 0) {
-                cred = std::max(cred, us(std::max(C::C_CRED_RET1, C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)) +
+                cred = std::max(cred, us(std::max(C::C_CRED_RET1, cred_ret_cyc(die, pl.noc_a, g) + C::C_CRED_RECV * double(nrecv)) +
                                          C::C_CRED_SEEN));
             }
             auto xi = xcg.find(gi);
@@ -1877,15 +2031,9 @@ std::tuple<double, double, Detail> Sim::run() {
             }
         }
     }
-    const double cpage1 = pl.in_l1 ? C::C_PAGE_L1 : C::C_PAGE_DRAM;
-    uint32_t n_conc = 0;
-    for (const auto& gs : groups) {
-        n_conc += gs.g->S;
+    if (pl.in_l1) {  // FIT2b: the L1 page landing per sender (DRAM input: PAGE_NOC's page_terms)
+        l1pg = l1_page_cyc(die, pl);
     }
-    const double c8 = pl.in_l1 ? C::C_PAGE_L1_8 : C::C_PAGE_DRAM_8;
-    // linear in the number of concurrent senders between the 1- and 8-sender measurements (an interpolation, MEAS_dm
-    // s4); read only for L1 input
-    cpage = cpage1 + (c8 - cpage1) * double(int(std::min<uint32_t>(n_conc, 8)) - 1) / 7;
     if (Da < NB) {
         // ring depth in chunks (Da activation blocks, Ga blocks per chunk); resident when Da >= NB
         ring_c = Da / Ga;
@@ -1974,7 +2122,8 @@ std::tuple<double, double, Detail> Sim::run() {
         const uint32_t wd = pl.member_w.at(m);
         if (ks > 1 && bi > 0) {
             // K split (ks > 1): bands 1..ks-1 send fp32 partials (m_r x width x th x 32 x 4 B) to band 0; xch_cycles at
-            // the loaded factor XCH_WORST only while some weight reader still streams (XCH_LOAD_T, DESIGN §2.18 N2)
+            // its link share under the readers' responses only while some weight reader still streams (XCH_LOAD_T, DESIGN §2.18
+            // N2; FIT2b: in place of XCH_WORST)
             bool ld = false;  // XCH_LOAD_T
             for (const auto& st : rstate) {
                 if (!st.done[NB - 1].has_value() || *st.done[NB - 1] > comp_end.at(m)) {
@@ -1982,7 +2131,10 @@ std::tuple<double, double, Detail> Sim::run() {
                     break;
                 }
             }
-            const double t = comp_end.at(m) + us(xch_cycles(double(int64_t(m_r) * wd * th * 32 * 4), ld));
+            const Core b0 = pl.lay.groups[gidx].cores[0];
+            const double t = comp_end.at(m) + us(xch_cycles(double(int64_t(m_r) * wd * th * 32 * 4),
+                                                            double(noc::hops(pl.noc_a, die.ph(m), die.ph(b0))),
+                                                            ld ? xch_share(m, b0) : 1e9));
             part_arr[pl.lay.groups[gidx].cores[0]].push_back(t);
             set_end(m, t);
         }
@@ -2042,8 +2194,8 @@ std::tuple<double, double, Detail> Sim::run() {
         tot_out += double(nt[m]) * (out_tb + zb);
     }
     double wr_delay = 0.0;
-    // R2 WR_CHAN: output pages written while their channel's weight readers stream delay them (wpt x REQ_A_CYC + page
-    // at the channel rate per page, pages / 8 per bank); goes to det.wr_delay for plan_bands' wr_tie only, not into the
+    // R2 WR_CHAN: output pages written while their channel's weight readers stream delay them (per page its door ingest
+    // or its bytes at the channel rate, pages / 8 per bank); goes to det.wr_delay for plan_bands' wr_tie only, not into the
     // price (WR_CHAN_PRICE off, DESIGN §2.3, §4 R2-1).
     if (!pl.out_l1 && !out_starts.empty()) {  // WR_CHAN (detail only: WR_CHAN_PRICE off)
         std::vector<std::pair<Core, double>> order = out_starts;
@@ -2064,7 +2216,10 @@ std::tuple<double, double, Detail> Sim::run() {
             if (W <= 0) {
                 continue;
             }
-            const double d = us(W * (wpt * C::REQ_A_CYC + (out_tb + zb) / (ch_b[b] * 1e3 / fk)));
+            // FIT2b: a page's write at its door, the later of the door's ingest of its packets (noc::wr_door_cyc) and
+            // its bytes at the channel rate (was wpt x REQ_A_CYC + the bytes at the channel rate)
+            const double pg = (out_tb + zb) / double(wpt);
+            const double d = us(W * double(wpt) * std::max(noc::wr_door_cyc(pg), pg / (ch_b[b] * 1e3 / fk)));
             wr_delay = have ? std::max(wr_delay, d) : std::max(0.0, d);
             have = true;
         }
@@ -2099,8 +2254,26 @@ std::tuple<double, double, Detail> Sim::run() {
             (*fin)[m] = e_;
         }
     } else if (pl.out_l1) {
-        // L1-interleaved output: the aggregate L1 write rate (MEAS_dm s1)
-        t_w = tot_out / (C::BW_W_L1 * fk);
+        // FIT2b (DESIGN.md 2.48): an L1-interleaved output's writes on their routes, in place of BW_W_L1 (700 B/clk, an
+        // aggregate cap fitted over MEAS_dm s1). Each member writes its pages to the cores of the L1 banks, taken
+        // uniform over the die (the allocator's shuffled bank map is not read): every link of the route member -> core
+        // on noc_a (its injection, hops and the core's ejection) carries 1 / N of the member's bytes; the write phase
+        // passes the busiest link's bytes at EP_B_PER_CLK (one flit per cycle), as BSM2's DRAM write phase does
+        if (!pl.owl1_mx) {
+            std::vector<double> load(RIX_N, 0.0);
+            const double N = double(std::max<size_t>(1, die.phys_order.size()));
+            for (const auto& [m, n_] : nt) {
+                const double mb = double(n_) * (out_tb + zb) / N;
+                const XY src = die.ph(m);
+                for (const auto& [cd, d] : die.phys_order) {
+                    if (d != src) {
+                        route_ix(pl.noc_a, src, d, [&](size_t k) { load[k] += mb; });
+                    }
+                }
+            }
+            pl.owl1_mx = *std::max_element(load.begin(), load.end());
+        }
+        t_w = us(*pl.owl1_mx / C::EP_B_PER_CLK);
     } else {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
         // door) passes one 2 KB page per noc::wr_door_cyc once the path backs up (replaced the old aggregate write cap)
@@ -2258,13 +2431,10 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         }
     }
     const uint32_t Ga = pl.Ga, nchunk = pl.nchunk, act_tb = pl.act_tb;
-    uint32_t n_conc = 0;
-    for (const auto& g : pl.agroups) {
-        n_conc += g.S;
-    }
-    const double cp1 = pl.in_l1 ? C::C_PAGE_L1 : C::C_PAGE_DRAM;
-    const double cp8 = pl.in_l1 ? C::C_PAGE_L1_8 : C::C_PAGE_DRAM_8;
-    const double cpage = cp1 + (cp8 - cp1) * double(int(std::min<uint32_t>(n_conc, 8)) - 1) / 7;
+    // FIT2b: L1 input's page landing per sender, the estimate's l1_page_cyc term (its ejection share is >= it, so the
+    // bound stays below the estimate)
+    const std::map<Core, double> l1pg =
+        !pl.in_l1 ? std::map<Core, double>{} : (pl.l1pg ? *pl.l1pg : l1_page_calc(die, pl));
     for (const auto& g : pl.agroups) {
         std::vector<double> own(g.S, 0.0);
         for (int ri = 0; ri < int(g.rects.size()); ++ri) {
@@ -2296,7 +2466,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
                         const double req_ = double(rows_) * rq_;
                         own[ci % g.S] += double(req_) * C::C_PG_ISSUE_DRAM + double(rows_) * C::C_ROW_ISSUE;
                     } else {
-                        own[ci % g.S] += double(int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * g.m_valid * kb) * cpage;
+                        own[ci % g.S] += double(int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * g.m_valid * kb) *
+                                         l1pg.at(g.senders[ci % g.S]);
                     }
                 }
             }

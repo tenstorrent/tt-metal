@@ -9644,7 +9644,7 @@ open (§4 NWT-3b).
 | REQ_DOOR_ACC | 6.5 | H | N9 probe P13 (234433) | |
 | REQ_VC_BUF, NOC_LOW, NOC_CREDIT, IL_BUF | 16, 48, 7, 16 | H / S | N10 P16 plateau; ttsim noc_perf.h (RTL-level) | |
 | K_RESP (noc 1, cost1d 2), DOOR_KRESP | 1 / 2 | H / F | N1 P3 (one response at a time); cost1d's K = 2 "fits sq4k / gdn blind doors" (N14) | cost1d::K_RESP = 2 is F (chosen by fit); PLN owns door_kresp |
-| REQ_A (noc), REQ_A_CYC (bands) | 5 | F | MEAS_dm s2 run A affine intercept (link sharing in the intercept) | open: the per-request channel slot (door_read_floor gives it for reads; writes: WR_DOOR) |
+| REQ_A (noc), REQ_A_CYC (bands) | 5 | F | MEAS_dm s2 run A affine intercept (link sharing in the intercept) | REQ_A (noc): open, the per-request channel slot (door_read_floor gives it for reads; writes: WR_DOOR). REQ_A_CYC: replaced (FIT2b): NoC1 weight reads `req_a_rd1` (D), output writes wr_door_cyc |
 | REQ_A_RD, REQ_B | 0.5, 47 | H | MEAS_dm s10.6 | |
 | WR_DOOR_PKT, WR_DOOR_FLIT | 4.22, 1.315 | F (held, WRDOOR=1 only) | least squares over the WRDOOR probe | the per-packet 4.22's cause is open (§2.33 round 16) |
 | WR_DOOR_CYC (cost2d, the default) | 45.8 per 2 KB | H | N14 one door alone | |
@@ -9711,29 +9711,29 @@ open (§4 NWT-3b).
 | L_PAGE_DRAM_US | 0.5 us | H (initial value only) | MEAS_dm s4 | PAGE_NOC replaces it on every DRAM-input path |
 | T_LAUNCH_CYC, T_PRE_W_CYC, REPLAY_US, DISP_N / DISP_E / DISP_CB | 911, 330, 2.35 us, points | H / K (stamped) | BSM, empty_pt.py | DISP_* beyond 110 cores: A (binds on nothing) |
 | ROWS_FIXED_US | 1.45 us | F | inherited T_GAP + T_START | open: stamp a ROWS program (BSM did BANDS only) |
-| C_PAGE_DRAM / _8 | 78.5 / 88 | K + A (linear between 1 and 8 senders) | MEAS_dm s4 | unused on DRAM-input paths |
-| C_PAGE_L1 / _8 | 77 / 73 | F | "the fitted landing" (§2.18 R1) | open: the L1 page's issue (34) + its landing at the sender's link load |
-| BW_W_L1 | 700 B/clk | F | MEAS_dm s1 aggregate | open: the busiest link of the L1 output writes (out_l1_link_cycles, as 2D_OWL1) |
-| MC_RECV_SLOW | 1.2 | F | MEAS_dm s4 ratio; cancels in BANDS, still read by ROWS' wdist | open: as MC_2S |
+| C_PAGE_DRAM / _8 | 78.5 / 88 | K + A (linear between 1 and 8 senders) | MEAS_dm s4 | removed (FIT2b): never read on a DRAM-input path |
+| C_PAGE_L1 / _8 | 77 / 73 | F | "the fitted landing" (§2.18 R1) | replaced (FIT2b): `l1_page_cyc`, the page's busiest shared link (D) |
+| BW_W_L1 | 700 B/clk | F | MEAS_dm s1 aggregate | replaced (FIT2b): the L1-interleaved writes' busiest link (D) |
+| MC_RECV_SLOW | 1.2 | F | MEAS_dm s4 ratio; cancels in BANDS, still read by ROWS' wdist | removed (FIT2b): BANDS bare (as it was in effect); ROWS wdist the receiver law 1 + 0.5 f (H law, D f) |
 | MC_LINK_FIX, MC_LINK_DEST, MC_FIX, MC_HOP, UC_FIX | 11, 0.9, 14, 16.06, 12 | H | NOC-19 / 21 / 22 | |
 | C_BLK_NOC | 100 | H | MEAS_cp s4 (= C_NOCW) | |
 | C_ISS_ROW, C_ISS_PIECE, T_RESP_MIN | 32, 238, 32 | K (counted) / K (stamped) / H | ISR disassembly, probes | |
-| C_RD1_16K, FWD_CYC_16K | 811, 370 | F | MEAS_dm s9B in-situ composites | open: the one-in-flight read = lat_read + the 16 KB's door time; the forward = the RISC's issue + the link |
+| C_RD1_16K, FWD_CYC_16K | 811, 370 | F | MEAS_dm s9B in-situ composites | replaced (FIT2b): `rd1_us` (lat_read + channel streaming), `fwd_cyc` / `fwd_ack_cyc` (D) |
 | XCH_FIX, XCH_PER_2K | 205, 33 | H | MEAS_dm s9C | |
-| XCH_SEM | 220 | A | estimated, not measured | |
-| XCH_WORST | 1.52-2.30 by payload | F | MEAS_dm s9C load factor | open: the exchange's link share under the reader load (maxmin) |
-| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | inert on the release suite (PRV sensitivity); open: the crossing routes' link shares |
+| XCH_SEM | 220 | A | estimated, not measured | replaced (FIT2b): the atomic's issue + one-way trip + target (D) |
+| XCH_WORST | 1.52-2.30 by payload | F | MEAS_dm s9C load factor | replaced (FIT2b): the exchange flow's link share under the readers' responses (D) |
+| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | MC_CONFLICT_K removed (FIT2b: serial, factor 1). MC_RR_SPLIT_K open (inert): needs the crossing runs' packet timeline |
 | MC_SAME_RECT_K | 1.0 | M (off) | | |
 | C_RES_PRE / POST, C_RING_POST, C_RING_TOP, C_RA_STEP, C_RING_PRE | 120 / 70, 143, 45, 70, 250 | K (stamped) | R1 / W10 zones | |
 | C_PG_ISSUE_DRAM / L1, C_ROW_ISSUE | 34.2, 32, 34 | K (stamped) | W10 s18.1 | |
-| C_VALID_FIRST / LAST, C_MEMB_CRED, C_CRED_RET, C_CRED_RECV, C_CRED_RET1, C_CRED_SEEN | 80 / 280, 114, 266, 10.3, 320, 47 | H / K (stamped) | W10 s18.2, s17.5 | C_CRED_RET is an intercept after 10.3 x nrecv: F-leaning |
+| C_VALID_FIRST / LAST, C_MEMB_CRED, C_CRED_RET, C_CRED_RECV, C_CRED_RET1, C_CRED_SEEN | 80 / 280, 114, 266, 10.3, 320, 47 | H / K (stamped) | W10 s18.2, s17.5 | C_CRED_RET replaced (FIT2b): `cred_ret_cyc`, the farthest member's credit atomic (D; 269-278 on the measured shapes) |
 | L_WR_US | 0.3 us | H | MEAS_dm s1 | |
 | L_NOC_US | 0.1 us | A | never measured | weak (PRV sensitivity: <= 1.3 % on 12-14 prices); replace by lat_oneway |
 | C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | C_COPY_ACC 102: D from two stamps, not measured |
 | C_BIAS_UNPACK | 16 | H + A (bf16 SrcB taken equal to SrcA) | mm_fast.h probe | |
 | DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | NOC_CYC_PER_B = half of DRAM: A |
-| ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | open: door model at ROWS' placement |
-| C_WDIST_RD, C_WDIST_RD_L1 | 95, 47 | F / K | MEAS_dm s10.17 (prices the multicast twice, QKV-3), QKV 238958 | |
+| ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | replaced (FIT2b): 8 channels at the page's rate (+ REQ_A_RD) or 8 doors' ejection (D) |
+| C_WDIST_RD, C_WDIST_RD_L1 | 95, 47 | F / K | MEAS_dm s10.17 (prices the multicast twice, QKV-3), QKV 238958 | C_WDIST_RD removed (FIT2b): both inputs C_WDIST_RD_L1 + the multicast once |
 
 *Clock, dispatch, call path*
 
@@ -9876,6 +9876,52 @@ fence: cold code once per program) and the slowest row's share of the busiest li
   the round trip at the worst-case 29 hops; the stamps' F_RD + F_RBAR (1 / 2 / 4 reads: 429 / 488 / 545) sit 6-12 %
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
   round trip at the core's own hops to each door, + the fixed part).
+
+**FIT2b (2026-12-17, branch `tcheda/automatmul-fit2b`): the BANDS / ROWS F / A rows replaced.** Offline (harness
+`scratchpad/fit2/b`, 830 runs and the 551-config accuracy against 6e990c6c715): **0 picks move**; 8 of 332 prices (+ 9
+of 498 die copies) move by -0.6 .. +1.0 %, all BANDS P = 2 (the forwarding terms); 551-config accuracy stamped -0.0071 /
+0.0669 -> -0.0069 / 0.0669, solved unchanged (+0.0058 / 0.0569), 13 records move, all BANDS P2 (q27_qkvg / q27_inproj
+p128, notra_m128_k4096; 10 of 13 closer). Warm planning <= 85 ms (block-sharded cases 12 -> 18 ms: the L1 page term,
+cached per plan). Per row (class of the replacement in brackets):
+- C_PAGE_DRAM / _8: dead (PAGE_NOC prices DRAM pages): removed.
+- C_PAGE_L1 / _8 (77 / 73, fitted) -> `l1_page_cyc` [D]: an L1 input page is one response of flits(page) from the core
+  holding it, pages taken uniform over the die's cores (the allocator's shuffled bank map is not read); per sender
+  flits x (1 + E_source[max over its route's links of the other senders' expected flows]), the larger of that and
+  page_terms' ejection share. A lone reader: 33 cycles per 2 KB page = N3 probe P8 (33.3, astream_out's own loop); the
+  77 came from dm_read's 70-cycle loop. Forced L1-input BANDS -0.7 % (q27_inproj_p128 P1c1k1 59.14 -> 58.74); no pick.
+- BW_W_L1 (700 B/clk aggregate) -> the L1-interleaved output writes' busiest link [D]: every member's bytes over its
+  routes to all cores (1 / N each, uniform bank map), its injection and the cores' ejection included, at 64 B/clk
+  (BSM2's DRAM write phase, ISR-5's sharded form). t5120_m128 P1c1k1 108.38 -> 108.29.
+- MC_RECV_SLOW 1.2: BANDS already priced every multicast bare (rings divided it out and multiplied it back, resident
+  RES_LINKED used 1): the dance removed, prices identical. ROWS' wdist (both inputs): the receiver law of N6-N8 (P5f-P5i:
+  1 + 0.5 f, 1.43-1.53 at full overlap, single uncontended flows 1.00) [H, probe-isolated] with f the busiest receiver's
+  activation landing rate over its 64 B/clk port [D]. N8 found the door-pair form over-pricing BANDS resident multicasts
+  in situ (+7 % measured vs +20 % priced); ROWS is inert here (no ROWS pick in the sets), not device-checked.
+- C_WDIST_RD 95 (DRAM input, an in-situ composite that held the multicast too, QKV-3): removed; both inputs take
+  C_WDIST_RD_L1 (wdist's loop, 47; P9 alone 47) + the multicast once.
+- C_RD1_16K 811 -> `rd1_us` [D]: the one-in-flight read after a forward = noc::lat_read (reader -> its bank's door,
+  wstream's issue) + the response streaming at the channel rate beyond its flits; 16 KB blocks 573 + 9.2 x round-trip
+  hops (~660-830; s9B 811), per block (8.7 KB blocks: 565-676, was 431 scaled linearly).
+- FWD_CYC_16K 370 -> `fwd_cyc` + `fwd_ack_cyc` [D]: per partner each 16 KB packet's issue (C_ISS_FLOOR) + its flits + UC_FIX,
+  then the valid word; per round the write barrier (the farthest partner's ack: 2 x lat_oneway + T_SVC_L1). s9B write
+  phases P = 2 / 3 / 4: 392 / 724 / 1056 derived vs 472 / 744 / 1117-1223 measured (the composites gave 383 / 766 /
+  1149). Open: ~80 cycles per round at P = 2 and 4 (a single acked 16 KB write's zones would settle it).
+- XCH_SEM 220 (estimate) -> C_ATOM_ISS + lat_oneway(member -> band 0's core) + ATOM_TGT [D] (as xchg_cycles' sig).
+  XCH_WORST (s9C's slowest-core ratios) -> the exchange's data at its max-min share of the busiest route link under the
+  weight readers' response flows (each at its stream rate; >= one round-robin turn) [D]; only while a reader streams
+  (XCH_LOAD_T), flows on the other NoC share nothing. Forced K-split -0.1 .. -0.5 % (l70_ff2 P1c1k2 19.82 -> 19.73).
+- MC_CONFLICT_K 1.04 -> 1 (s10.5: one stream holds its reservation for its whole stream, the other waits: serial; the
+  4 % residue has no mechanism). MC_RR_SPLIT_K 1.17 kept (F, inert): the crossing 'split' runs' overlap needs their
+  per-packet timeline (s10.5 has only the totals); open.
+- C_CRED_RET 266 (intercept) -> `cred_ret_cyc` [D]: the farthest member's credit atomic, C_ATOM_ISS + lat_oneway(hops
+  on the activation NoC): 269-278 cycles on l70_ff2 / q27_down / l70_wo groups (h 26-27).
+- ROWS_DRAM_GBPS 365 -> min(8 channels at CH_GBPS x page / (page + REQ_A_RD x channel rate), 8 doors' ejection at 64 B
+  x f) [D]: 2 KB pages 501 GB/s at 1.35 GHz; probe_row's 388 included link sharing, which each core's t_link prices.
+- REQ_A_CYC 5 -> NoC1 weight reads `req_a_rd1` = max(REQ_A_RD, door_read_floor(piece) - piece / channel) [H floor, D]:
+  576 B pieces keep ~5.8 at 1.35 GHz (ISR-4's kv512_bf4 k2 swap stays where it was), 1 KB+ pay REQ_A_RD; the wr_delay
+  detail (WR_CHAN, not in the price) takes each page's door ingest (noc::wr_door_cyc) or its channel bytes, the larger.
+Device: no BANDS / ROWS pick moves, so no ABBA cell; the moved P2 prices (q27_qkvg_p128, q27_inproj_p128,
+notra_m128_k4096, in place and prep, QB2 and Galaxy) are already in the accuracy records (13 samples above).
 
 ## 3. Rejected or removed: do not retry
 

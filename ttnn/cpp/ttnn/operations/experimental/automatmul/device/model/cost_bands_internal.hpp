@@ -79,34 +79,20 @@ inline constexpr std::array<double, 3> DISP_CB{0.069, 0.099, 0.134};  // + per C
 // rounds' intervals (DESIGN §2.38 step 2); the per-block simulation reads the previous clock iteration's rounds. DESIGN
 // §2.18 BSM.
 inline constexpr bool FWD_OVERLAP = true;       // BSM (G4): forward rounds share their busiest NoC0 link
-// Activation page landing interval per sender, cycles per 2 KB page, with 1 and with 8 concurrent senders, interpolated
-// linearly in between (an assumption) under the weight stream. Measured: MEAS_dm s4 16-page barrier loop (dm_read lab
-// kernel, 70-cycle issue loop). DRAM: computed into Sim::cpage but not used on any DRAM-input path (PAGE_NOC prices the
-// pages, DESIGN §2.18 N3).
-inline constexpr double C_PAGE_DRAM = 78.5;
-inline constexpr double C_PAGE_DRAM_8 = 88.0;
-// L1 input's page landing interval: 77 (1 sender) to 73 (8 senders). FITTED: DESIGN §2.18 R1 calls it the fitted
-// landing that covers the barrier window; MEAS_dm s10D measured 34 per page for the issue alone (CONSTANTS_REGISTER:
-// refuted as an issue rate). Used for L1 input in ring_issue, the closed chunk line and lower_bound.
-inline constexpr double C_PAGE_L1 = 77.0;
-inline constexpr double C_PAGE_L1_8 = 73.0;
+// (FIT2b, DESIGN.md 2.48: C_PAGE_DRAM / C_PAGE_DRAM_8 removed, never read on a DRAM-input path (PAGE_NOC prices those
+// pages); C_PAGE_L1 / C_PAGE_L1_8 replaced by cost_bands_sim.cpp l1_page_cyc, the page's busiest shared link)
 // Output write issue on the RISC: first page 66, each further page 48 cycles (47-50). Measured: MEAS_dm s1. A member's
 // writes end no earlier than its own issue (Sim::run tails).
 inline constexpr double C_WPAGE0 = 66.0;
 inline constexpr double C_WPAGE = 48.0;
-// Aggregate L1-interleaved output write rate, B per AICLK cycle over the whole die (an aggregate cap, not one link).
-// Measured: MEAS_dm s1 680-722 B/clk. Used only for an L1-interleaved output (not sharded).
-inline constexpr double BW_W_L1 = 700.0;
+// (FIT2b, DESIGN.md 2.48: BW_W_L1, the fitted 700 B/clk aggregate L1 write cap, replaced by the writes' busiest link,
+// cost_bands_sim.cpp)
 // Hops charged to a multicast from the corner opposite its NoC's start corner (its path reservation wraps the torus):
 // 705-714 cycles per 16 KB = 270 + 16.06 x 27. Measured: MEAS_dm s3 (every wrong-corner rectangle measured H = 27).
 // Used in cost_bands.cpp mc_hops. DESIGN §1.3, §2.3.
 inline constexpr double MC_WRONG_H = 27.0;
-// A multicast is 19-24 % slower while DRAM traffic on the other NoC lands in its receivers (MEAS_dm s4; 20-30 % s10.8).
-// FITTED: DESIGN §2.0 lists it as fitted residue (the receiver law is unpriced, §2.18 N6-N8). In the simulation it
-// cancels (ring: divided out then multiplied back; resident: RES_LINKED uses 1), so multicasts are priced bare, as
-// measured in situ (MEAS_dm s18.4, DESIGN §2.18 R1). lower_bound no longer applies it (PRV-1, DESIGN §2.42: a bound
-// term above the estimate's); still applied in ROWS' wdist_cycles (L1 input).
-inline constexpr double MC_RECV_SLOW = 1.2;
+// (FIT2b, DESIGN.md 2.48: MC_RECV_SLOW 1.2 removed. BANDS priced every multicast bare already (rings divided it out and
+// multiplied it back, resident RES_LINKED used 1); ROWS' wdist_cycles prices the receiver law of N6-N8 instead.)
 // Linked multicast: 16 KB = 256 flit cycles + MC_LINK_FIX + MC_LINK_DEST x D (D destinations: the acks) per packet;
 // only the run's first packet reserves the path. Measured: CATALOG NOC-21 (267 + 0.9 D), confirmed MEAS_dm s10.5.
 // DESIGN §2.18 (Multicast).
@@ -116,11 +102,16 @@ inline constexpr double MC_LINK_DEST = 0.9;
 // 90-110 (unpaced 16 KB writes at 44-53 B/clk). In situ BSM measured 0-66 cycles per block beyond the pair cycles where
 // compute binds; 44 everywhere made ab_check worse, so 100 is kept (DESIGN §2.18 BSM, §4 BSM-5).
 inline constexpr double C_BLK_NOC = 100.0;
-// Channel occupancy per request beyond its bytes, cycles: writes (wr_delay) and NoC1 weight reads. FITTED: the
-// intercept of MEAS_dm s2 run A's placement-blind affine fit (4-10 cycles; link sharing sits in the intercept). DESIGN
-// §1.4, §2.25.
-inline constexpr double REQ_A_CYC = 5.0;  // writes (out_tail); weight reads use REQ_A_RD (ISR)
-inline constexpr double REQ_A_RD = 0.5;  // NoC0 weight read occupancy; Measured MEAS_dm s10.6, DESIGN §2.25
+// Channel occupancy per request beyond its bytes, cycles: NoC0 weight reads. Measured: MEAS_dm s10.6, DESIGN §2.25 (ISR).
+inline constexpr double REQ_A_RD = 0.5;
+// FIT2b (DESIGN.md 2.48): a NoC1 weight read's occupancy beyond its bytes, in place of REQ_A_CYC 5 (MEAS_dm s2 run A's
+// placement-blind affine intercept, link sharing in it): the door's per-read floor beyond the piece's channel time
+// (noc::door_read_floor, PRV-10's one saturated door: 18.04 cycles at >= 576 B, 15.8-16.5 below), at least REQ_A_RD.
+// 576 B pieces (ISR-4's kv512_bf4 k2 swap) keep ~5.8 at 1.35 GHz; 1 KB and up pay REQ_A_RD. Output writes take their
+// door ingest (noc::wr_door_cyc, cost_bands_sim.cpp wr_delay)
+inline double req_a_rd1(double piece, double chb) {
+    return std::max(REQ_A_RD, noc::door_read_floor(piece) - piece / chb);
+}
 // Channel bytes per cycle of a request's data (occupancy = REQ_A + bytes / REQ_B). Measured: MEAS_dm s2, s10.6 (46.9
 // B/clk). Sets the request-size efficiency in channel_rates.
 inline constexpr double REQ_B = 47.0;
@@ -148,26 +139,19 @@ inline double mc_linked_cyc(int64_t nbytes, double H, double D) {
     return double(nbytes) / 64.0 + MC_FIX + MC_HOP * H + double(npk - 1) * (MC_LINK_FIX + MC_LINK_DEST * D) + 1 +
            MC_LINK_FIX + MC_LINK_DEST * D;
 }
-// A forwarding reader's 16 KB read with one request in flight (P = 4 read phase, its bank busy with the others'
-// writes): its next chunk arrives no earlier than its forward's end + this per 16 KB (FWD_SERIAL). Measured in situ:
-// MEAS_dm s9B / s10.11 (a composite of hops, channel and one-in-flight latency). DESIGN §2.3 (Forwarding costs).
-inline constexpr double C_RD1_16K = 811.0;
-// Weight forwarding at P >= 2: ~370 cycles per partner per 16 KB, serial with the reader's read issue on its RISC (44
-// B/clk per destination vs 268 for the bytes / 64 + 12). Measured: MEAS_dm s9B. With C_RD1_16K it reproduces s9B P =
-// 1-4 (1394 / 1394 / 1551 / 1921 vs 1387 / 1390 / 1534 / 2086). DESIGN §2.3.
-inline constexpr double FWD_CYC_16K = 370.0;
+// (FIT2b, DESIGN.md 2.48: C_RD1_16K 811 and FWD_CYC_16K 370, MEAS_dm s9B's in-situ composites, replaced in
+// cost_bands_sim.cpp by rd1_us (the one-in-flight read's round trip with its channel streaming) and fwd_cyc /
+// fwd_ack_cyc (each packet's issue and flits, the round's write barrier))
 // K-split partial unicast to band 0 while idle: XCH_FIX + XCH_PER_2K per 2 KB (33 per 2 KB = 62 B/clk, about the link).
-// Measured: MEAS_dm s9C. XCH_SEM: the trailing semaphore write; s9C did not include it and estimated ~200-240, so 220
-// is an estimate, not a measurement. Used by xch_cycles (cost_bands.cpp). DESIGN §2.18 N2 (XCH_LOAD_T).
+// Measured: MEAS_dm s9C. (FIT2b, DESIGN.md 2.48: XCH_SEM 220, an estimate of the trailing semaphore write, and
+// XCH_WORST, s9C's loaded / idle ratios, replaced in xch_cycles by the atomic's trip and the flow's link share.)
 inline constexpr double XCH_FIX = 205.0;
 inline constexpr double XCH_PER_2K = 33.0;
-inline constexpr double XCH_SEM = 220.0;
 // FITTED (DESIGN §2.0 fitted residue): stacked 'split' senders whose routes cross: 3420 vs 2929 cycles per 64 KB chunk
 // alone (MEAS_dm s10.5, linked). Used in cost_bands.cpp mc_sets.
 inline constexpr double MC_RR_SPLIT_K = 1.17;
-// FITTED (DESIGN §2.0 fitted residue): two conflicting far-corner linked streams take 3397-3620 cycles per 64 KB chunk
-// pair vs 1638-1694 alone = serial x 1.04 (MEAS_dm s10.5). Used in cost_bands.cpp mc_sets.
-inline constexpr double MC_CONFLICT_K = 1.04;
+// (FIT2b, DESIGN.md 2.48: MC_CONFLICT_K 1.04 removed: conflicting far-corner linked streams run serially, mc_sets
+// factor 1; the 4 % over the serial sum, MEAS_dm s10.5, has no mechanism)
 // Resident activation owner (res_iter / closed A0): read barrier start -> multicast start 110-122 cycles (barrier on
 // the landed pages, flush, valid set); C_RES_POST its part after the barrier, 58-70. Measured: R1 job a (p03t08) mtp_fc
 // M=128 P2 zones. DESIGN §2.18 R1.
@@ -192,14 +176,14 @@ inline constexpr double C_RA_STEP = 70.0;
 inline constexpr double C_RING_PRE = 250.0;
 // Ring credit chain (W10, MEAS_dm s18.2 zones, 6 plans; DESIGN §2.3 Ring sender): the valid word reaches the first /
 // last member 80 / 280 cycles after the multicast's data left (one value over 55-110 destinations); a member issues its
-// credit C_MEMB_CRED 114 after its valid word (111-120); credits complete at the owner C_CRED_RET 266 after the first
+// credit C_MEMB_CRED 114 after its valid word (111-120); credits complete at the owner (cred_ret_cyc) after the first
 // credit issue + C_CRED_RECV 10.3 per atomic (owner-serialised; probe s17.5, in situ 9.8); a lone late credit completes
 // C_CRED_RET1 320 after issue (316-329); the owner starts the multicast C_CRED_SEEN 47 after credits complete (57-67
-// less the zone's ~10). Measured; C_CRED_RET is the intercept left after 10.3 x nrecv (601-618 at nrecv 31).
+// less the zone's ~10). Measured. (FIT2b, DESIGN.md 2.48: C_CRED_RET 266, the intercept left after 10.3 x nrecv,
+// replaced by cost_bands_sim.cpp cred_ret_cyc, the farthest member's credit atomic: 269-278 on the measured shapes.)
 inline constexpr double C_VALID_FIRST = 80.0;
 inline constexpr double C_VALID_LAST = 280.0;
 inline constexpr double C_MEMB_CRED = 114.0;
-inline constexpr double C_CRED_RET = 266.0;
 inline constexpr double C_CRED_RECV = 10.3;
 inline constexpr double C_CRED_RET1 = 320.0;
 inline constexpr double C_CRED_SEEN = 47.0;
@@ -228,19 +212,13 @@ inline constexpr uint32_t ACT_AHEAD = 2;  // chunks read ahead (ACT_RA); Spec: a
 // read on the bf8 LoFi contour (0.0214 LoFi, 0.0230 HiFi4). Enters the clock solve's activity. DESIGN §1.8, §2.0.
 inline constexpr double DRAM_CYC_PER_B = 0.022;
 inline constexpr double NOC_CYC_PER_B = 0.011;
-// FITTED: slowest core / idle ratio of a K-split partial exchange under the 32-reader load, by payload (MEAS_dm s9C:
-// 364/239, 486/272, 710/340, 1083/471 cycles); an empirical load factor, applied only while a weight reader still
-// streams (XCH_LOAD_T). DESIGN §2.18 N2.
-inline constexpr std::array<std::pair<double, double>, 4> XCH_WORST{{{2048, 1.52}, {4096, 1.79}, {8192, 2.09}, {16384, 2.30}}};
 // Off (1.0): S senders into one rectangle measured 1.2-2.9x the serial sum (MEAS_dm s10.2), not applied because
 // astream_out runs its senders in lockstep and the forced L1 decode variants fit without it (s10.4).
 inline constexpr double MC_SAME_RECT_K = 1.0;
-// ROWS all-core activation read cap, GB/s: 110 spread readers, 2 KB interleaved pages, NoC0. Measured: probe_row.py
-// (CATALOG DRM-9 388). An aggregate cap (CONSTANTS_REGISTER: COMP). DESIGN §2.6.
-inline constexpr double ROWS_DRAM_GBPS = 365.0;
-// ROWS wdist, cycles per strip-row request. DRAM input: in situ W_BRD / reads 79-117 (MEAS_dm s10.17); QKV found
-// W_BRD holds the multicast too, so this form prices the multicast twice (kept for DRAM input, QKV-3).
-inline constexpr double C_WDIST_RD = 95.0;  // ROWS wdist / request, DRAM; Measured MEAS_dm s10.17, DESIGN §2.6
+// (FIT2b, DESIGN.md 2.48: ROWS_DRAM_GBPS 365, probe_row.py's aggregate cap, replaced in cost_rows.cpp by the channels'
+// rate per page and the doors' ejection)
+// ROWS wdist, cycles per strip-row request (FIT2b: C_WDIST_RD 95, DRAM input's in-situ composite that held the multicast
+// too, removed: both inputs take the loop's per-request cost and the multicast apart, cost_rows.cpp wdist_cycles)
 inline constexpr double C_WDIST_RD_L1 = 47.0;  // ROWS wdist per request, L1 input; Measured QKV 238958, DESIGN §2.6
 inline constexpr bool ROWS_L1_AGG = false;  // QKV: L1 read cap (s10.13) off; 238958 read >= 650 GB/s. DESIGN §2.6
 }  // namespace C
