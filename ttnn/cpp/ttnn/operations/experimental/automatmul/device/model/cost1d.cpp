@@ -1616,6 +1616,232 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     return memo.emplace(key, best).first->second;
 }
 
+// BLK-1b (DESIGN.md 2.46): the [N, K] weight's read (trb) priced with share starvation (il_starve) in place of DBK-1's
+// fitted barrier tail. Debug hook 1D_ILSTV (_debug.py): "0" prices trb with DBK-1's tail as before (A / B only);
+// default on
+bool il_stv_enabled() { return debug::get_or("1D_ILSTV", "") != "0"; }
+// a door column's four doors (banks 0-3 at x 0, 4-7 at x 9) share one request queue (request VC 1, §2.30)
+constexpr int IL_COL_DOORS = 4;
+
+// BLK-1b: the requests a door column holds in arrival order: its doors' accepted reads (4 doors x DOOR_RD) plus IL_BUF
+// per router hop between the door and its nearest merge (the nearest reader row on the NoC0 +y path); the NTP
+// column queue C = 32 + 16 x hops (§2.30). Requests further up wait in the merges, where round robin serves the near
+// inputs first. Taken at the busiest door (as il_tail_frac: NoC0 requests, the ILNOC1 cross banks left out); among
+// equally busy doors the smallest C
+int64_t il_fifo_cap(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw,
+                    const IlMap& m) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t, std::pair<int64_t, int64_t>>;
+    thread_local std::map<K, int64_t> memo;
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw, m.key()};
+    if (const auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    std::optional<std::pair<int, int>> pr;
+    for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
+        for (int be = 4; be < 8; ++be) {
+            if (noc::EP_NOC0[bw].second == noc::EP_NOC0[be].second) {
+                pr = std::make_pair(bw, be);
+                break;
+            }
+        }
+    }
+    const IlReaders R = il_readers(geo, Nt, pcn, w_tb);
+    const size_t nr = R.rd.size();
+    std::vector<std::array<int64_t, 8>> d0(nr);  // block 0's NoC0 requests per reader and door
+    std::array<int64_t, 8> tot{};
+    for (size_t i = 0; i < nr; ++i) {
+        const auto& r = R.rd[i];
+        std::array<int64_t, 8> cnt{};
+        for (int64_t w = 0; w < r[3]; ++w) {
+            il_col_reads(m, Nt, r[2] + w, std::min(ibw, Kt), cnt);
+        }
+        for (int b = 0; b < 8; ++b) {
+            tot[size_t(b)] += cnt[size_t(b)];
+            const bool n1 = pr && int64_t(i) != R.snd &&
+                            ((b == pr->second && r[0] < 9) || (b == pr->first && r[0] > 9));
+            if (!n1) {
+                d0[i][size_t(b)] += cnt[size_t(b)];
+            }
+        }
+    }
+    const int64_t tmax = *std::max_element(tot.begin(), tot.end());
+    int64_t cap = -1;
+    for (int b = 0; b < 8; ++b) {
+        if (tot[size_t(b)] != tmax) {
+            continue;
+        }
+        const int yd = noc::EP_NOC0[size_t(b)].second;
+        int64_t hmin = -1;
+        for (size_t i = 0; i < nr; ++i) {
+            if (d0[i][size_t(b)] > 0) {
+                const int64_t h = ((int64_t(yd) - R.rd[i][1]) % IL_GY + IL_GY) % IL_GY;  // +y hops to the door row
+                hmin = hmin < 0 ? h : std::min(hmin, h);
+            }
+        }
+        if (hmin >= 0) {
+            const int64_t c = int64_t(noc::DOOR_RD) * IL_COL_DOORS + int64_t(IL_BUF) * hmin;
+            cap = cap < 0 ? c : std::min(cap, c);
+        }
+    }
+    if (cap < 0) {
+        cap = int64_t(noc::DOOR_RD) * IL_COL_DOORS;
+    }
+    return memo.emplace(key, cap).first->second;
+}
+
+// BLK-1b: the il read of an [N, K] weight with share starvation, per block in max-plus (cycles from the first issue).
+// The busiest door serves, first in first out, the fast readers' blocks (F: every reader but the slowest, DF door
+// cycles a block) and the in0 sender's block reads (D0w a block, din). The slowest reader S, the farthest from the
+// door's merges, reaches that queue only when the backlog ahead of it has fallen to the column queue's capacity
+// (Cw door cycles: il_fifo_cap's requests over the column's doors): until then the merges' round robin serves the
+// near inputs, whose newer blocks overtake S. So S's block lands at the end of the work that arrived before the
+// backlog first fell to Cw (288011's zones: pcn 3 ibw 8's slow row lands block 0 after the fast rows' blocks 0-2).
+// The fast readers run ahead of S by the slot window: in1 block k + 1 is issued after in0 block k (edge (a), ea:
+// in0r_il.cpp order 0 / 1) or after the reader's own block k + 1 - nslot1 is computed, and in0 block k is sent
+// only when every core, S included, has computed block k - nslot0. The in0 sender's chain: its read of block k after
+// its multicast of block k - 1 (and its own slot), the read's landing (door queue, rd0, L0), credits, multicast mc0
+// and flag fl0. Every core computes block k (tb) once its in1 and in0 block k have landed and block k - 1 is done.
+// F's first reader re-issues after its own block (its requests first in the queue: one reader chain c); F's last
+// reader lands at the end of F's block. Read end: the later of S's and F's last landings; C_last: the later
+// compute end + reload. One pass over the blocks: each quantity is computed once its inputs are known; an item is
+// queued in arrival order and only items arriving before S's queue entry can delay S (later ones depend on S's own
+// landing). No fitted constant: IL_ISS0 / IL_ISS / IL_RT (measured), the door rate (CH_GBPS), DOOR_RD, IL_BUF, the
+// program's slots and the in0 chain's terms.
+struct IlStv {
+    double read_end = 0.0, c_last = 0.0;
+};
+IlStv il_starve(int64_t nb, int64_t ns0, int64_t ns1, bool ea, double DF, double D0w, bool din, double Cw,
+                double door1, double rq, double tb, double rl, double cred, double mc0, double fl0, double L0,
+                double rd0) {
+    constexpr double NEG = -1e300;
+    const double UNK = std::numeric_limits<double>::quiet_NaN();
+    const auto kn = [](double v) { return !std::isnan(v); };
+    const size_t N = size_t(nb);
+    std::vector<double> AF(N, UNK), LF1(N, UNK), LFL(N, UNK), CF1(N, UNK), CFL(N, UNK), A0(N, UNK), R0(N, UNK),
+        D0(N, UNK), LS(N, UNK), CS(N, UNK);
+    const double c_tail = IL_ISS * (rq - 1.0) + IL_RT;  // a reader's last request's issue and round trip
+    auto at = [&](const std::vector<double>& v, int64_t k) { return k < 0 ? NEG : v[size_t(k)]; };
+    int64_t pD = 0, pF1 = 0, pFL = 0, pS = 0, i0 = 0, iF = 0;
+    double fe = NEG;  // the queue's end (its last item's service end)
+    auto derive = [&]() {
+        bool ch = true;
+        while (ch) {
+            ch = false;
+            while (pD < nb && kn(R0[size_t(pD)]) && kn(at(CS, pD - ns0)) && kn(at(CFL, pD - ns0))) {
+                const double g = pD >= ns0 ? std::max(CS[size_t(pD - ns0)], CFL[size_t(pD - ns0)]) + cred : NEG;
+                D0[size_t(pD)] = std::max(R0[size_t(pD)], g) + mc0 + fl0;
+                ++pD;
+                ch = true;
+            }
+            const auto chain = [&](std::vector<double>& X, const std::vector<double>& L, int64_t& p) {
+                while (p < nb && p < pD && kn(L[size_t(p)])) {
+                    X[size_t(p)] = std::max({L[size_t(p)], D0[size_t(p)], at(X, p - 1)}) + tb;
+                    ++p;
+                    ch = true;
+                }
+            };
+            chain(CF1, LF1, pF1);
+            chain(CFL, LFL, pFL);
+            chain(CS, LS, pS);
+        }
+    };
+    auto arr_in0 = [&]() -> double {
+        if (i0 >= nb) {
+            return UNK;
+        }
+        const size_t k = size_t(i0);
+        if (!kn(A0[k])) {
+            const double a = i0 == 0 ? 0.0 : D0[k - 1] - fl0;
+            const double b = at(CF1, i0 - ns0);
+            if (!kn(a) || !kn(b)) {
+                return UNK;
+            }
+            A0[k] = std::max(a, b);
+        }
+        return A0[k] + IL_ISS0 + IL_ISS;
+    };
+    auto arr_F = [&]() -> double {
+        if (iF >= nb) {
+            return UNK;
+        }
+        const size_t k = size_t(iF);
+        if (!kn(AF[k])) {
+            if (iF == 0) {
+                AF[k] = 0.0;
+            } else {
+                const double e = ea ? D0[k - 1] : NEG, s = at(CF1, iF - ns1);
+                if (!kn(LF1[k - 1]) || !kn(e) || !kn(s)) {
+                    return UNK;
+                }
+                AF[k] = std::max({LF1[k - 1], e, s});
+            }
+        }
+        return AF[k] + IL_ISS0 + IL_ISS;
+    };
+    // queue the earliest item whose arrival is known and <= lim; its arrival, or UNK. On a tie the in0 block goes
+    // first: F's block reaches the door over its readers' issue (IL_ISS a request), the in0 block's few pages per
+    // bank with the sender's first issue
+    auto next = [&](double lim) -> double {
+        derive();
+        const double a0 = arr_in0(), aF = arr_F();
+        const bool okF = kn(aF) && aF <= lim, ok0 = kn(a0) && a0 <= lim;
+        if (okF && (!ok0 || aF < a0)) {
+            const size_t k = size_t(iF);
+            const double s = std::max(aF, fe);
+            fe = s + DF;
+            LF1[k] = s + c_tail;  // F's first reader: its requests first in its block (s >= its arrival)
+            LFL[k] = fe + IL_RT;
+            ++iF;
+            return aF;
+        }
+        if (ok0) {
+            const size_t k = size_t(i0);
+            double e = NEG;
+            if (din) {
+                e = std::max(a0, fe) + D0w;
+                fe = e;
+            }
+            R0[k] = std::max(e, A0[k] + rd0) + L0;
+            ++i0;
+            return a0;
+        }
+        return UNK;
+    };
+    for (int64_t j = 0; j < nb; ++j) {
+        derive();
+        const size_t k = size_t(j);
+        double is = 0.0;
+        if (j > 0) {
+            const double e = ea ? D0[k - 1] : NEG, s = at(CS, j - ns1);
+            if (!kn(LS[k - 1]) || !kn(e) || !kn(s)) {
+                return {};  // (not reached: S's inputs precede its block)
+            }
+            is = std::max({LS[k - 1], e, s});
+        }
+        const double a = is + IL_ISS0 + IL_ISS * rq;  // S's last request queued
+        while (kn(next(a))) {
+        }
+        double E = fe, t = a;
+        while (E - t > Cw) {
+            const double x = next(E - Cw);
+            if (!kn(x)) {
+                break;
+            }
+            t = x;
+            E = fe;
+        }
+        LS[k] = std::max(E, a) + door1 + IL_RT;
+    }
+    while (kn(next(std::numeric_limits<double>::infinity()))) {
+    }
+    derive();
+    const size_t l = N - 1;
+    if (!kn(CS[l]) || !kn(CFL[l])) {
+        return {};
+    }
+    return {std::max(LS[l], LFL[l]), std::max(CS[l], CFL[l]) + rl};
+}
+
 // f_L: the busiest NoC0 response link's load in bank streams (each (reader, bank) flow weighted by its share of the
 // bank's reads), for il_rate's link bound. DESIGN §2.29 (the row-11 response links: 1.45-1.65 on the dies measured)
 double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt) {
@@ -2500,8 +2726,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the next block pays anyway). In the lower bound (lb_at: a bound for every clock <= f) the chain is taken at
         // the firmware floor: its time in us is at most its cycles at f over F_MIN, while the share's time does not
         // fall at a lower clock (every read-bound term is a + b / f, b >= 0)
+        // BLK-1b: on trb's read with edge (a) (TRB8's strips with the cross reads on NoC1, in0r_il.cpp order 0 / 1: the
+        // default trb program) il_starve replaces the tail (the lower bound keeps the bounds below alone). The stock
+        // reader's trb (1D_ILNOC1=0, tile reads) keeps DBK-1's tail: open, §2.46 BLK-1b
+        const bool ea = ld.xr && il_order(nslot0) < 2 && il_a_enabled();
+        const bool stv = cfg.trb && ea && il_stv_enabled();
         double il_tail = 0.0;
-        if (il_tail_enabled() && nb > 1) {
+        if (il_tail_enabled() && nb > 1 && !stv) {
             // tail = a x Rb / nb: a = the laggards' share of a block (il_tail_frac), Rb / nb = one block's read time
             const double tail = il_tail_frac(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im) * Rb / double(nb);
             // ovl = the next block's chain (first issue IL_ISS0 + round trip IL_RT + in0 credit, multicast and flag).
@@ -2511,10 +2742,28 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             il_tail = double(nb - 1) * std::max(0.0, tail - ovl);  // at each of the nb - 1 block boundaries
         }
         // the read ends at the first request's issue and round trip + R (+ the tail), or at the reader's own chain
-        const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb + il_tail, chain);
+        double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb + il_tail, chain);
+        // BLK-1b: trb's read with share starvation (il_starve, per block): the slowest reader behind the fast readers'
+        // blocks up to the slot window, the in0 sender's chain and every core's compute. Not in the lower bound
+        // (lb_at): its regime test (backlog against the column queue) is not monotone in the clock, so lb_at keeps
+        // the bounds above, which hold at every clock <= f
+        double c_stv = 0.0;
+        if (stv && !t_il_lb) {
+            const double D = Rb / double(nb);
+            const double DF = D - D / double(n);  // the busiest door's block less the slowest reader's share
+            // the in0 block's bytes on the busiest bank (act_b) at the channel rate
+            const double D0w = din ? act_b / (noc::CH_GBPS / f) : 0.0;
+            const double Cw =
+                double(il_fifo_cap(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im)) * door_cyc / double(IL_COL_DOORS);
+            const IlStv s = il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, door_cyc, double(rq_blk), t_blk * fk,
+                                      reload * fk, cred * fk, mc0 * fk, fl0 * fk, L0 * fk, rd0 * fk);
+            read_end = std::max(read_end, s.read_end);
+            c_stv = s.c_last;
+        }
         IlOut o;
         // then the last block's compute (+ reload), or the compute chain alone (nb blocks back to back): the later
-        o.C_last = std::max(read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk) / fk;
+        o.C_last =
+            std::max({read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk, c_stv}) / fk;
         o.last = read_end / fk;
         o.A0 = (IL_ISS0 + IL_ISS + IL_RT) / fk;
         o.B0 = o.A0;

@@ -51,6 +51,8 @@ ones this package applies (the ops' arguments):
                       row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
+  1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
+                      BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
                       routes (DESIGN.md 2.45 PRV-2; held off until its pick moves are measured)
   2D_QPATH=1          C++: the 2D in1 issue pacing (IN1_PACED) from each request path's queue, NIU_Q + (DOOR_RD +
@@ -90,7 +92,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "1D_TRB8"})
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "1D_TRB8", "1D_ILSTV"})
 
 
 def _check(names, where):
