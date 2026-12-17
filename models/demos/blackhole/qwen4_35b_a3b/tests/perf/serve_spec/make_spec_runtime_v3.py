@@ -19,6 +19,11 @@ TILE_ENV = {"QWEN4_K7_ROWS": "1", "QWEN4_GDN_TILE_LANES": "4", "QWEN4_MOE_STREAM
 MOE32_COPY_BYTES = (
     64 * 40 * 1_769_472
 )  # KC_MOE_FLOOR s3: the stream-layout expert copy, 4.22 GiB / chip, not resident at B = 8 (STREAM_ONLY is impossible: prefill reads the stock copy); charged to ``other`` (pages shrink)
+# boot16_b8_1217_1022Z (pages 15456) OOMed in ``prefix.store.prepare()``.  Measured: DRAM allocated at ``prefix_ready`` 30,151,379,456 B/chip (8 x 3,768,922,432); the B = 8 K = 3 boot (no 64-row path, same arena / ring arena) grew
+# 8 x (3,847,558,848 - 3,168,686,336) = 5,430,980,096 B/chip after ``prefix_ready`` (arena + ring arena 4.25 GB + warmup / decode-trace residue) => need 35,582,359,552 vs 32,836,553,728 (8 x 4,104,569,216): short by 2,745,805,824 B/chip
+# while the formula showed +356,717,801 of headroom: the formula under-charged the 64-row build by 3,102,523,625 B/chip (resident at ``model_built``: the build holds ~4.66 GB more than K = 3 + the charged MoE copy + chunk GDN state;
+# the stream-expert / tile-weight copy is the main suspect, not isolated).  Charged to ``other`` (pages shrink), plus 1 GiB of headroom after the prefix store.
+K7_ROWS_UNCHARGED_BYTES = 3_102_523_625 + (1 << 30)
 v2.KS[8] = (3, 7)
 v2.KS[16] = (1, 7)
 
@@ -29,7 +34,7 @@ def build(T, B, k, **kw):
         v2.SPEC_ENV.update({flag: "1", "QWEN4_QSA_SCORE_ROWS": "1", **(TILE_ENV if B == 8 else {})})
         if B == 8:
             other = v2._other_bytes
-            v2._other_bytes = lambda T_: other(T_) + MOE32_COPY_BYTES
+            v2._other_bytes = lambda T_: other(T_) + MOE32_COPY_BYTES + K7_ROWS_UNCHARGED_BYTES
     spec, gen = v2.build(T, B, k, **kw)
     if flag:
         sys.path.insert(0, os.path.realpath(T))
@@ -40,6 +45,7 @@ def build(T, B, k, **kw):
         gen.update(
             rows_flag=flag,
             moe32_copy_bytes=MOE32_COPY_BYTES if B == 8 else 0,
+            k7_rows_uncharged_bytes=K7_ROWS_UNCHARGED_BYTES if B == 8 else 0,
             gdn_round_bytes=dram.gdn_round_bytes(B, k + 1),
             gdn_dense_slab_bytes=dram.gdn_round_bytes(B, k + 1, "dense"),
             kernel_blockers=sb.kernel_blockers(B, k),
