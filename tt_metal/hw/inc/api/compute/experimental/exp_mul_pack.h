@@ -40,16 +40,17 @@ namespace ckernel {
 //   - Valid for all finite inputs with scale * x <= 88.7f
 //     (scale * x / ln(2) + 127 < 255) and negative underflow down to -inf.
 //     Omitting the +255.0f upper clamp keeps the zero-NOP fused body at
-//     16 instructions so it fits inside TRISC_PACK's 16-slot SFPU replay
-//     window; inputs with scale * x >= 88.72f produce NaN or wrap and are
-//     unsupported.
+//     16 instructions so it fits inside TRISC_PACK replay slots [0, 16)
+//     (ckernel::packer::replay_buf_offset); inputs with scale * x >= 88.72f
+//     produce NaN or wrap and are unsupported.
 //   - Underflow (scale * x < -87.34f, including -inf) masks the exponent to 0:
 //     DEST[dst_exp] holds a non-negative FP32 subnormal (< 1.18e-38f) and
-//     DEST[dst_mul] flushes to zero in SFPMUL.
+//     DEST[dst_mul] flushes to +0.0f in SFPMUL (DAZ with VC = LCONST_0).
 //
 // Preconditions:
 //   - FP32 DEST accumulation enabled (DST_ACCUM_MODE or runtime
 //     enable_fp32_dest_acc() with Fp32DestAccEn = true).
+//   - Standard 32x32 tile geometry (4 faces of 16x16, 64 DEST rows per tile).
 //   - Call exp_mul_21f_pack_init<ScaleBits>() at a quiescent point (e.g. kernel
 //     startup) with no TRISC_MATH SFPU work in flight. Note that
 //     tile_regs_wait() stalls only TDMA|SYNC (not SFPU|CFG) on MATH_PACK, so it
@@ -60,8 +61,9 @@ namespace ckernel {
 //     disjoint and within active FP32 DEST capacity (4 tiles in SyncHalf, 8 in
 //     SyncFull).
 //   - Overwrites TRISC_PACK replay buffer slots [0, 16) on every call; do not
-//     interleave with PackMode::Tilize or other pack-thread ops that assume
-//     replay slots [0, 16) persist across calls.
+//     interleave with pack modes or pack-thread SFPU ops whose MOP/replay lives
+//     in [0, 16) (e.g. PackMode::Tilize, pack_block_contiguous,
+//     pack_fast_tilize, sfpu_binary_bcast_pack) without re-initializing them.
 //   - TRISC_MATH must not execute SFPU instructions concurrently (LREG0..15 are
 //     shared); concurrent TRISC_MATH FPU operations on the other DEST half are
 //     safe.
@@ -83,15 +85,16 @@ constexpr float kExp21fC2 = 4.791750143340323e-15F;
 template <uint32_t ScaleBits>
 ALWI void init_impl() {
     static_assert((ScaleBits & 0x7F800000U) != 0x7F800000U, "ScaleBits must be a finite IEEE-754 float32");
-    static_assert(kReplayLen <= ckernel::packer::replay_buf_offset, "replay body exceeds SFPU replay window");
+    static_assert(kReplayLen <= ckernel::packer::replay_buf_offset, "replay body exceeds packer replay_buf_offset");
     constexpr float kScale = __builtin_bit_cast(float, ScaleBits);
     constexpr float kScaledInvLn2 = kScale * kInvLn2;
     static_assert(
         (sfpu::Converter::as_uint(kScaledInvLn2) & 0x7F800000U) != 0x7F800000U, "scale / ln(2) must be finite");
 
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_SFPU, p_stall::WAIT_SFPU);
+    // llk_math_eltwise_unary_sfpu_init<SfpuType::exponential> already programs
+    // ADDR_MOD_7 = {0, 0, 0}; only ADDR_MOD_6 needs a non-zero DEST stride.
     ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>([=] {
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
         addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
         sfpu::_sfpu_load_config32_(
@@ -101,7 +104,7 @@ ALWI void init_impl() {
 }
 
 ALWI void run_tiles_impl(uint32_t dst_exp_start, uint32_t dst_mul_start, uint32_t num_tiles) {
-    static_assert(kReplayLen <= ckernel::packer::replay_buf_offset, "replay body exceeds SFPU replay window");
+    static_assert(kReplayLen <= ckernel::packer::replay_buf_offset, "replay body exceeds packer replay_buf_offset");
     if (num_tiles == 0U) {
         return;
     }
@@ -222,6 +225,8 @@ ALWI void exp_mul_21f_pack_tiles(uint32_t dst_exp_start, uint32_t dst_mul_start,
  *
  * Computes DEST[dst_exp] = P = exp_21f(scale * DEST[dst_exp]) and DEST[dst_mul] *= P.
  * Must be called between tile_regs_wait() and pack_tile() / tile_regs_release().
+ * Prefer exp_mul_21f_pack_tiles() for contiguous ranges to amortize the SFPU drain,
+ * LREG5..7 constant loads, and replay-buffer recording across tiles.
  *
  * @tparam Fp32DestAccEn Compile-time FP32 DEST check (defaults to DST_ACCUM_MODE).
  * @param  dst_exp       DEST tile index for exponentiation.
