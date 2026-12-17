@@ -26,10 +26,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import llk_source as sc  # strip, match, calls_with_arity, param_range, functions
 
+# LLK_ARCH=wormhole_b0 reads another generation's LLK with the same contract (to measure what carries over); the
+# default, and everything the checks report, is Blackhole.
+import os  # noqa: E402
+
+ARCH = os.environ.get("LLK_ARCH", "blackhole")
 LLK_DIRS = [
-    "tt_metal/tt-llk/tt_llk_blackhole/llk_lib",
-    "tt_metal/tt-llk/tt_llk_blackhole/common/inc",
+    f"tt_metal/tt-llk/tt_llk_{ARCH}/llk_lib",
+    f"tt_metal/tt-llk/tt_llk_{ARCH}/common/inc",
 ]
+CFG_DEFINES = {
+    "blackhole": "tt_metal/hw/inc/internal/tt-1xx/blackhole/cfg_defines.h",
+    "wormhole_b0": "tt_metal/hw/inc/internal/tt-1xx/wormhole/wormhole_b0_defines/cfg_defines.h",
+}[ARCH]
 
 # register symbols, as written in cfg_defines.h: <NAME>_ADDR32 (word), <NAME>_RMW (field), <NAME>_SHAMT/_MASK
 SYM = r"([A-Z][A-Za-z0-9_]*?)_(ADDR32|RMW)\b"
@@ -45,6 +54,8 @@ WRITES = [
     ),  # 32/128-bit word from a GPR
     ("setc16", re.compile(r"\bTTI?_SETC16\s*\(\s*" + SYM)),  # 16-bit immediate
     ("rmwcib", re.compile(r"\bTTI?_RMWCIB[0-3]\s*\([^;]*?" + SYM)),  # byte RMW
+    # THCON word from a GPR (Wormhole; the Blackhole LLK does not use it for configuration)
+    ("reg2flop", re.compile(r"\bTTI?_REG2FLOP\s*\([^;]*?" + SYM)),
 ]
 RMW_PART = re.compile(
     r"cfg_reg_rmw_tensix\s*<\s*([A-Z][A-Za-z0-9_]*)_ADDR32\s*,\s*([A-Z][A-Za-z0-9_]*)_SHAMT"

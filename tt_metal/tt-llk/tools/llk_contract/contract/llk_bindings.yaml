@@ -24,6 +24,20 @@ tilize.execute:
   template:                                   # tilize.h:176-182
     math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
     pack: {pack_mode: PackMode::Default}
+  issues:                                     # for prove-hw; the unpack-to-DEST path (32-bit input) is not covered yet
+    - action: unpack_rows_tileize
+      with: {row_pitch: "scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32))"}
+      when: "in0.format.l1 not in (Int32, UInt32) and in0.format.unpacked != Float32"
+      code: llk_unpack_tilize.h:108-110 (unpack_to_dest), 118-125
+    - action: copy_srca_to_dst
+      when: "not kernel.fp32_dest_acc and in0.format.unpacked != UInt8 and not (kernel.unpack_to_dest and is_32bit_input(in0.format.l1, in0.format.unpacked))"
+      code: llk_math_eltwise_unary_datacopy.h:490-507 (MOVA2D unless FP32 DEST or UInt8; otherwise ELWADD)
+    - action: eltwise_faces
+      when: "((kernel.fp32_dest_acc and in0.format.unpacked != UInt16) or in0.format.unpacked == UInt8) and not (kernel.unpack_to_dest and is_32bit_input(in0.format.l1, in0.format.unpacked))"
+      code: llk_math_eltwise_unary_datacopy.h:490-493 (ELWADD for FP32 DEST, except UInt16, and for UInt8)
+    - action: pack_tiles
+      with: {relu: kernel.relu}
+      when: "in0.format.l1 not in (Int32, UInt32) and in0.format.unpacked != Float32"
 
 tilize.uninit:
   llk: {unpack: _llk_unpack_tilize_uninit_, pack: _llk_pack_init_}
@@ -31,9 +45,32 @@ tilize.uninit:
   template:                                   # tilize.h:243
     pack: {pack_mode: PackMode::Default}
 
+fast_tilize.init:
+  llk: {unpack: _llk_unpack_fast_tilize_init_, math: _llk_math_fast_tilize_init_, pack: _llk_pack_fast_tilize_init_}
+  compute_api: [tilize::fast_tilize_init, tilize::fast_tilize_init_skip_remap, tilize::fast_tilize_init_with_dt, tilize::fast_tilize_init_with_dt_skip_remap]
+
+fast_tilize.execute:
+  llk:
+    unpack: [_llk_unpack_fast_tilize_reinit_xdim_, _llk_unpack_fast_tilize_block_]
+    math: _llk_math_fast_tilize_block_
+    pack: [_llk_pack_fast_tilize_row_begin_, _llk_pack_fast_tilize_reinit_unit_dim_, _llk_pack_fast_tilize_row_chunk_, _llk_pack_fast_tilize_row_end_]
+  compute_api: [tilize::fast_tilize_block]
+  issues:                                     # for prove-hw. Not listed: the unpacker's 8-row reads into SrcA
+                                              # (UNPACR, not tileize mode) and the packer's strided reads of DEST
+                                              # (PACR with DST_ACCESS_STRIDED_MODE), which hw/ has no action for yet;
+                                              # pack_tiles describes whole-row reads (Ystride = 16 * addr_unit)
+    - action: copy_srca_to_dst
+      code: "llk_math_fast_tilize.h:59 (MOVA2D MOV_8_ROWS, always; the init forces a 16-bit DEST view)"
+
+fast_tilize.uninit:
+  llk: {unpack: _llk_unpack_fast_tilize_uninit_, math: _llk_math_fast_tilize_uninit_, pack: _llk_pack_fast_tilize_uninit_}
+  compute_api: [tilize::fast_tilize_uninit]
+  template:                                   # llk_pack_fast_tilize.h:296-297 (_llk_pack_init_ in Default mode)
+    pack: {pack_mode: PackMode::Default}
+
 reconfig_srca.reconfigure:
   llk: {unpack: _llk_unpack_reconfig_data_format_srca_impl_, math: _llk_math_reconfig_data_format_srca_}
-  compute_api: [tilize::tilize_init_short_with_dt]
+  compute_api: [tilize::tilize_init_short_with_dt, reconfig_data_format::reconfig_data_format_srca, experimental/2_0/reconfig_data_format::reconfig_data_format_srca]
   template:                                   # tilize.h:135
     unpack: {dim_stride_target: p_dim_stride_target::IGNORE}
 
@@ -44,6 +81,303 @@ matmul.init:
 matmul.execute:
   llk: {unpack: _llk_unpack_AB_matmul_, math: _llk_math_matmul_}
   compute_api: [matmul::matmul_tiles, experimental/2_0/matmul::matmul_tiles]
+  issues:
+    - action: unpack_tiles_srcA
+      with: {transpose: op.transpose}
+    - action: unpack_tiles_srcB
+    - action: matmul_faces
 
 matmul.uninit:                                # no compute API call on Blackhole: mm_uninit is Quasar-only
   llk: {unpack: _llk_unpack_AB_matmul_uninit_, math: _llk_math_matmul_uninit_}
+
+
+# ------------------------------------------------------------------------------------------- copy
+copy.init:
+  llk: {unpack: _llk_unpack_A_init_, math: _llk_math_eltwise_unary_datacopy_init_}
+  compute_api: [tile_move_copy::copy_init, experimental/2_0/tile_move_copy::copy_init]
+  template:                                   # tile_move_copy.h:59-64
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+
+copy.execute:
+  llk: {unpack: _llk_unpack_A_, math: _llk_math_eltwise_unary_datacopy_}
+  compute_api: [tile_move_copy::copy_tile, tile_move_copy::copy_block, experimental/2_0/tile_move_copy::copy_tile, experimental/2_0/tile_move_copy::copy_block]
+  template:
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+  issues:                                     # for prove-hw; math only (unpacker A's addressing is not a hardware action yet); with unpack_to_dest and 32-bit input and output the tile goes to DEST and math issues nothing (llk_math_eltwise_unary_datacopy.h:78)
+    - action: copy_srca_to_dst
+      when: "not kernel.fp32_dest_acc and in0.format.unpacked != UInt8 and not (kernel.unpack_to_dest and is_32bit_input(in0.format.l1, in0.format.unpacked))"
+      code: llk_math_eltwise_unary_datacopy.h:490-507
+    - action: eltwise_faces
+      when: "((kernel.fp32_dest_acc and in0.format.unpacked != UInt16) or in0.format.unpacked == UInt8) and not (kernel.unpack_to_dest and is_32bit_input(in0.format.l1, in0.format.unpacked))"
+      code: llk_math_eltwise_unary_datacopy.h:490-493 (ELWADD for FP32 DEST, except UInt16, and for UInt8)
+
+# ------------------------------------------------------------------------------------ unary_bcast
+unary_bcast.init:
+  llk: {unpack: _llk_unpack_A_init_, math: _llk_math_eltwise_unary_datacopy_init_}
+  compute_api: [bcast::unary_bcast_init, experimental/2_0/bcast::unary_bcast_init]
+  template:                                   # bcast.h:63-76
+    unpack: {acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+
+unary_bcast.execute:
+  llk: {unpack: _llk_unpack_A_, math: _llk_math_eltwise_unary_datacopy_}
+  compute_api: [bcast::unary_bcast, experimental/2_0/bcast::unary_bcast_tile]
+  template:
+    unpack: {acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+
+unary_bcast.uninit:
+  llk: {unpack: _llk_unpack_A_uninit_, math: _llk_math_eltwise_unary_datacopy_uninit_}
+  compute_api: [bcast::unary_bcast_uninit]
+
+# --------------------------------------------------------------------------------- eltwise_binary
+eltwise_binary.init:
+  llk: {unpack: _llk_unpack_AB_init_, math: _llk_math_eltwise_binary_init_}
+  compute_api: [eltwise_binary::binary_tiles_init, eltwise_binary::add_init, eltwise_binary::sub_init, eltwise_binary::mul_init, experimental/2_0/eltwise_binary::binary_tiles_init, experimental/2_0/eltwise_binary::add_init, experimental/2_0/eltwise_binary::sub_init, experimental/2_0/eltwise_binary::mul_init]
+  template:
+    unpack: {BType: BroadcastType::NONE}
+    math: {src_b_bcast_type: BroadcastType::NONE, binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+
+eltwise_binary.execute:
+  llk: {unpack: _llk_unpack_AB_, math: _llk_math_eltwise_binary_}
+  compute_api: [eltwise_binary::add_tiles, eltwise_binary::sub_tiles, eltwise_binary::mul_tiles, eltwise_binary::add_block, eltwise_binary::sub_block, eltwise_binary::mul_block, experimental/2_0/eltwise_binary::add_tiles, experimental/2_0/eltwise_binary::sub_tiles, experimental/2_0/eltwise_binary::mul_tiles, experimental/2_0/eltwise_binary::add_block, experimental/2_0/eltwise_binary::sub_block, experimental/2_0/eltwise_binary::mul_block]
+  template:
+    unpack: {BType: BroadcastType::NONE}
+    math: {src_b_bcast_type: BroadcastType::NONE, binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+  issues:                                     # math only
+    - action: eltwise_faces
+      code: llk_math_eltwise_binary.h (ELWADD, ELWSUB, ELWMUL by op.type)
+
+# ----------------------------------------------------------------------------------- bcast_binary
+bcast_binary.init:
+  llk: {unpack: _llk_unpack_AB_init_, math: _llk_math_eltwise_binary_init_}
+  compute_api: [bcast::bcast_init, bcast::add_bcast_rows_init, bcast::add_bcast_cols_init, bcast::add_bcast_scalar_init, bcast::sub_bcast_rows_init, bcast::sub_bcast_cols_init, bcast::sub_bcast_scalar_init, bcast::mul_bcast_rows_init, bcast::mul_bcast_cols_init, bcast::mul_bcast_scalar_init, experimental/2_0/bcast::bcast_init]
+  template:
+    math: {binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+
+bcast_binary.execute:
+  llk: {unpack: _llk_unpack_AB_, math: _llk_math_eltwise_binary_}
+  compute_api: [bcast::any_tiles_bcast, bcast::add_tiles_bcast, bcast::sub_tiles_bcast, bcast::mul_tiles_bcast, bcast::add_tiles_bcast_rows, bcast::add_tiles_bcast_cols, bcast::add_tiles_bcast_scalar, bcast::sub_tiles_bcast_rows, bcast::sub_tiles_bcast_cols, bcast::sub_tiles_bcast_scalar, bcast::mul_tiles_bcast_rows, bcast::mul_tiles_bcast_cols, bcast::mul_tiles_bcast_scalar, experimental/2_0/bcast::any_tiles_bcast, experimental/2_0/bcast::add_tiles_bcast, experimental/2_0/bcast::sub_tiles_bcast, experimental/2_0/bcast::mul_tiles_bcast]
+  template:
+    math: {binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+  issues:                                     # math only
+    - action: eltwise_faces
+      code: llk_math_eltwise_binary.h (ELWADD, ELWSUB, ELWMUL with SrcB broadcast)
+
+# ------------------------------------------------------------------------------ binary_reuse_dest
+binary_reuse_dest.init:
+  llk: {unpack: _llk_unpack_A_init_, math: _llk_math_eltwise_binary_init_}
+  compute_api: [eltwise_binary::binary_reuse_dest_init, eltwise_binary::add_reuse_dest_init, eltwise_binary::sub_reuse_dest_init, eltwise_binary::mul_reuse_dest_init, experimental/2_0/eltwise_binary::binary_reuse_dest_init]
+  template:                                   # eltwise_binary.h:62
+    unpack: {BType: BroadcastType::NONE}
+    math: {src_b_bcast_type: BroadcastType::NONE}
+
+binary_reuse_dest.execute:
+  llk: {unpack: _llk_unpack_A_, math: _llk_math_eltwise_binary_}
+  compute_api: [eltwise_binary::binary_reuse_dest_tiles, eltwise_binary::add_reuse_dest_tiles, eltwise_binary::sub_reuse_dest_tiles, eltwise_binary::mul_reuse_dest_tiles, experimental/2_0/eltwise_binary::binary_reuse_dest_tiles]
+  template:
+    unpack: {BType: BroadcastType::NONE}
+    math: {src_b_bcast_type: BroadcastType::NONE}
+
+# ----------------------------------------------------------------------------------------- reduce
+reduce.init:
+  llk: {unpack: _llk_unpack_AB_reduce_init_, math: _llk_math_reduce_init_, pack: _llk_pack_reduce_mask_config_}
+  compute_api: [reduce::reduce_init, experimental/2_0/reduce::reduce_init]
+  template:
+    pack: {pack_mode: PackMode::Default}
+
+reduce.execute:
+  llk: {unpack: _llk_unpack_AB_reduce_, math: _llk_math_reduce_}
+  compute_api: [reduce::reduce_tile, reduce::reduce_block, experimental/2_0/reduce::reduce_tile, experimental/2_0/reduce::reduce_block]
+  issues:                                     # math only; the moves that transpose partial results (MOVD2B, TRNSPSRCB, MOVB2A) are not hardware actions yet
+    - action: max_pool_faces
+      when: "op.pool == max"
+      code: llk_math_reduce.h:85-88, 168, 196, 254-262
+    - action: sum_pool_faces
+      when: "op.pool != max"
+      code: llk_math_reduce.h:126-143, 174-176, 191, 200
+    - action: eltwise_faces
+      when: "op.pool == max and op.dim == row"
+      code: llk_math_reduce.h:95-96 (ELWADD of the transposed row onto a zeroed SrcA)
+
+reduce.uninit:
+  llk: {math: _llk_math_reduce_uninit_, pack: _llk_pack_reduce_mask_clear_}
+  compute_api: [reduce::reduce_uninit, experimental/2_0/reduce::reduce_uninit]
+
+reduce_row_sum.init:                          # SUM shown; AVG takes the same branches
+  llk: {unpack: _llk_unpack_AB_reduce_init_, math: _llk_math_reduce_init_, pack: _llk_pack_reduce_mask_config_}
+  compute_api: [reduce::reduce_init, experimental/2_0/reduce::reduce_init]
+  template:
+    unpack: {pool_type: PoolType::SUM, reduce_dim: ReduceDim::REDUCE_ROW}
+    math: {type: PoolType::SUM, dim: ReduceDim::REDUCE_ROW}
+    pack: {dim: ReduceDim::REDUCE_ROW, pack_mode: PackMode::Default}
+
+reduce_row_sum.execute:
+  llk: {unpack: _llk_unpack_AB_reduce_, math: _llk_math_reduce_}
+  compute_api: [reduce::reduce_tile, reduce::reduce_block, experimental/2_0/reduce::reduce_tile, experimental/2_0/reduce::reduce_block]
+  template:
+    unpack: {pool_type: PoolType::SUM, reduce_dim: ReduceDim::REDUCE_ROW}
+    math: {type: PoolType::SUM, dim: ReduceDim::REDUCE_ROW}
+  issues:                                     # math only
+    - action: matmul_faces
+      code: llk_math_reduce.h:52-59
+
+reduce_row_sum.uninit:
+  llk: {math: _llk_math_reduce_uninit_, pack: _llk_pack_reduce_mask_clear_}
+  compute_api: [reduce::reduce_uninit, experimental/2_0/reduce::reduce_uninit]
+
+# -------------------------------------------------------------------------------------- transpose
+transpose.init:                               # 8- and 16-bit tiles: the unpacker transposes (transpose.h:63, 70)
+  llk: {unpack: _llk_unpack_A_init_, math: _llk_math_eltwise_unary_datacopy_init_}
+  compute_api: [transpose::transpose_init, experimental/2_0/transpose::transpose_init]
+  template:
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE, unpack_to_dest: "false"}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+
+transpose.execute:
+  llk: {unpack: _llk_unpack_A_, math: _llk_math_eltwise_unary_datacopy_}
+  compute_api: [transpose::transpose_tile, transpose::transpose_block, experimental/2_0/transpose::transpose_tile, experimental/2_0/transpose::transpose_block]
+  template:
+    unpack: {BType: BroadcastType::NONE, binary_reuse_dest: EltwiseBinaryReuseDestType::NONE, unpack_to_dest: "false"}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+
+transpose_32b.init:                           # 32-bit tiles: unpack to DEST, then transpose in DEST (transpose.h:54-57)
+  llk: {unpack: _llk_unpack_A_init_, math: [_llk_math_eltwise_unary_datacopy_init_, _llk_math_transpose_dest_init_]}
+  compute_api: [transpose::transpose_init, experimental/2_0/transpose::transpose_init]
+  template:
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE, transpose_of_faces: "false", is_32bit: "true"}
+
+transpose_32b.execute:
+  llk: {unpack: _llk_unpack_A_, math: [_llk_math_eltwise_unary_datacopy_, _llk_math_transpose_dest_]}
+  compute_api: [transpose::transpose_tile, transpose::transpose_block, experimental/2_0/transpose::transpose_tile, experimental/2_0/transpose::transpose_block]
+  template:
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE, transpose_of_faces: "false", is_32bit: "true"}
+
+transpose_dest.init:
+  llk: {math: _llk_math_transpose_dest_init_}
+  compute_api: [transpose_dest::transpose_dest_init]
+
+transpose_dest.execute:
+  llk: {math: _llk_math_transpose_dest_}
+  compute_api: [transpose_dest::transpose_dest]
+
+# ------------------------------------------------------------------------------------------- pack
+pack.init:
+  llk: {pack: _llk_pack_init_}
+  compute_api: [pack::pack_init, experimental/2_0/pack::pack_init]
+  template:
+    pack: {pack_mode: PackMode::Default}
+
+pack.execute:
+  llk: {pack: _llk_pack_}
+  compute_api: [pack::pack_tile, pack::pack_block, experimental/2_0/pack::pack_tile, experimental/2_0/pack::pack_block]
+  template:
+    pack: {pack_mode: PackMode::Default}
+  issues:
+    - action: pack_tiles
+      with: {relu: kernel.relu}
+
+# ---------------------------------------------------------------------------------- pack_untilize
+pack_untilize.init:
+  llk:
+    unpack: _llk_unpack_A_init_
+    math: [_llk_math_eltwise_unary_datacopy_init_, _llk_math_reconfig_remap_]
+    pack: [_llk_pack_reconfig_data_format_, _llk_pack_untilize_init_, _llk_init_packer_dest_offset_registers_]
+  compute_api: [pack_untilize::pack_untilize_init, experimental/2_0/pack_untilize::pack_untilize_init]
+  template:                                   # pack_untilize.h:55-63
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+
+pack_untilize.execute:
+  llk: {unpack: _llk_unpack_A_, math: _llk_math_eltwise_unary_datacopy_, pack: _llk_pack_untilize_}
+  compute_api: [pack_untilize::pack_untilize_block, experimental/2_0/pack_untilize::pack_untilize_block]
+  template:
+    unpack: {BType: BroadcastType::NONE, acc_to_dest: "false", binary_reuse_dest: EltwiseBinaryReuseDestType::NONE}
+    math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
+
+pack_untilize.uninit:
+  llk: {pack: [_llk_pack_untilize_uninit_, _llk_init_packer_dest_offset_registers_, _llk_pack_reconfig_data_format_, _llk_pack_init_]}
+  compute_api: [pack_untilize::pack_untilize_uninit, experimental/2_0/pack_untilize::pack_untilize_uninit]
+  template:                                   # pack_untilize.h:373-385
+    pack: {pack_mode: PackMode::Default}
+
+pack_untilize_dest.init:
+  llk:
+    math: _llk_math_reconfig_remap_
+    pack: [_llk_pack_reconfig_data_format_, _llk_pack_untilize_init_, _llk_init_packer_dest_offset_registers_]
+  compute_api: [pack_untilize::pack_untilize_dest_init, experimental/2_0/pack_untilize::pack_untilize_dest_init]
+
+pack_untilize_dest.execute:
+  llk: {pack: _llk_pack_untilize_}
+  compute_api: [pack_untilize::pack_untilize_dest, experimental/2_0/pack_untilize::pack_untilize_dest_block]
+
+# ------------------------------------------------------------------------------------- reconfigure
+reconfig_srcb.reconfigure:
+  llk: {unpack: _llk_unpack_reconfig_data_format_srcb_impl_, math: _llk_math_reconfig_data_format_srcb_}
+  compute_api: [reconfig_data_format::reconfig_data_format_srcb, experimental/2_0/reconfig_data_format::reconfig_data_format_srcb]
+  template:
+    unpack: {dim_stride_target: p_dim_stride_target::IGNORE}
+
+reconfig_both.reconfigure:
+  llk: {unpack: [_llk_unpack_reconfig_data_format_srca_impl_, _llk_unpack_reconfig_data_format_srcb_impl_], math: _llk_math_reconfig_data_format_}
+  compute_api: [reconfig_data_format::reconfig_data_format]
+  template:
+    unpack: {dim_stride_target: p_dim_stride_target::IGNORE}
+
+reconfig_pack.reconfigure:
+  llk: {pack: _llk_pack_reconfig_data_format_}
+  compute_api: [reconfig_data_format::pack_reconfig_data_format, experimental/2_0/reconfig_data_format::pack_reconfig_data_format]
+
+pack_l1_acc.reconfigure:
+  llk: {pack: _llk_pack_reconfig_l1_acc_}
+  compute_api: [pack::pack_reconfig_l1_acc]
+
+pack_relu.reconfigure:
+  llk: {pack: _llk_pack_relu_config_}
+  compute_api: [pack::pack_relu_config]
+
+fp32_dest_acc.reconfigure:
+  llk: {unpack: _llk_set_fp32_dest_acc_, math: _llk_set_fp32_dest_acc_, pack: _llk_set_fp32_dest_acc_}
+  compute_api: [compute_kernel_hw_startup::set_fp32_dest_acc]
+
+# ------------------------------------------------------------------------------------------- SFPU
+sfpu_unary.init:
+  llk: {math: _llk_math_eltwise_unary_sfpu_init_}
+  compute_api: ["eltwise_unary/exp::exp_tile_init", "eltwise_unary/recip::recip_tile_init", "eltwise_unary/sqrt::sqrt_tile_init", "eltwise_unary/gelu::gelu_tile_init", "eltwise_unary/relu::relu_tile_init", "eltwise_unary/typecast::typecast_tile_init"]
+
+sfpu_unary.execute:
+  llk: {math: _llk_math_eltwise_unary_sfpu_params_}
+  compute_api: ["eltwise_unary/exp::exp_tile", "eltwise_unary/recip::recip_tile", "eltwise_unary/sqrt::sqrt_tile", "eltwise_unary/gelu::gelu_tile", "eltwise_unary/relu::relu_tile", "eltwise_unary/typecast::typecast_tile"]
+  issues:                                     # the default-format loads and stores of the generic SFPU entry point
+    - action: sfpu_dst_access
+
+sfpu_binary.init:
+  llk: {math: _llk_math_eltwise_binary_sfpu_init_}
+  compute_api: [eltwise_binary_sfpu::add_binary_tile_init, eltwise_binary_sfpu::div_binary_tile_init, copy_dest_values::copy_dest_values_init]
+
+sfpu_binary.execute:
+  llk: {math: _llk_math_eltwise_binary_sfpu_params_}
+  compute_api: [eltwise_binary_sfpu::add_binary_tile, eltwise_binary_sfpu::div_binary_tile, copy_dest_values::copy_dest_values]
+  issues:                                     # the default-format loads and stores of the generic SFPU entry point
+    - action: sfpu_dst_access
+
+sfpu_ternary.init:
+  llk: {math: _llk_math_eltwise_ternary_sfpu_init_}
+  compute_api: ["eltwise_unary/where::where_tile_init", "eltwise_unary/lerp::lerp_tile_init", "eltwise_unary/addcmul::addcmul_tile_init", "eltwise_unary/addcdiv::addcdiv_tile_init", "eltwise_unary/mac::mac_tile_init"]
+
+sfpu_ternary.execute:
+  llk: {math: _llk_math_eltwise_ternary_sfpu_params_}
+  compute_api: ["eltwise_unary/where::where_tile", "eltwise_unary/lerp::lerp_tile", "eltwise_unary/addcmul::addcmul_tile", "eltwise_unary/addcdiv::addcdiv_tile", "eltwise_unary/mac::mac_tile"]
+  issues:                                     # the default-format loads and stores of the generic SFPU entry point
+    - action: sfpu_dst_access
+
+reconfig_tile_shape_srca.reconfigure:
+  llk: {unpack: _llk_unpack_reconfig_tile_shape_srca_}
+  compute_api: [reconfig_data_format::reconfig_tile_shape_srca, reconfig_data_format::reconfig_ts_srca]
+
+reconfig_tile_shape_srcb.reconfigure:
+  llk: {unpack: _llk_unpack_reconfig_tile_shape_srcb_}
+  compute_api: [reconfig_data_format::reconfig_tile_shape_srcb, reconfig_data_format::reconfig_ts_srcb]
+

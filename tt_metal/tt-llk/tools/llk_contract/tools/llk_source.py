@@ -33,7 +33,10 @@ SKIP_DIRS = {
     "tt-train",
 }
 TOP_DIRS = ("ttnn", "tt_metal", "tests", "models")
-CALL = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*?>)?\s*\(")
+# template arguments may hold one level of calls or templates: f<a, g(b), C<d>>(...)
+CALL = re.compile(
+    r"\b([A-Za-z_]\w*)\s*(?:<(?:[^;{}()<>]|\([^;{}()]*\)|<[^;{}()<>]*>)*?>)?\s*\("
+)
 
 
 KEYWORDS = {
@@ -93,6 +96,8 @@ def strip(text):
             seg = text[i : (n if j < 0 else j + 2)]
             out.append("\n" * seg.count("\n"))
             i = n if j < 0 else j + 2
+        elif c == "'" and 0 < i < n - 1 and text[i - 1].isalnum() and text[i + 1].isalnum():
+            i += 1  # C++14 digit separator (0b00'01'00'01), not a character literal
         elif c in "\"'":
             j = i + 1
             while j < n and text[j] != c:
@@ -232,18 +237,30 @@ OUTSIDE_RX = [(name, re.compile(rx)) for name, rx in OUTSIDE]
 
 
 def bodies_of(defs, name, memo, stack=()):
-    """The text of `name` and every LLK helper it calls, transitively."""
+    """The text of `name` and every LLK helper it calls, transitively, each body once.
+
+    Each function's body appears once however many paths reach it, so the text stays linear in
+    the code reached (the earlier version repeated a helper per call site, which grows
+    exponentially once helpers call shared helpers several times)."""
     if name in memo:
         return memo[name]
-    if name in stack:
-        return ""
-    parts = []
-    for rng, params, body, rel in defs.get(name, []):
-        parts.append(body)
-        for c, argc in calls_with_arity(body):
-            if c in defs and c != name:
-                parts.append(bodies_of(defs, c, memo, stack + (name,)))
-    memo[name] = "\n".join(parts)
+    seen, order, todo = {name}, [], [name]
+    while todo:
+        n = todo.pop()
+        order.append(n)
+        calls = memo.setdefault(("calls", n), None)
+        if calls is None:
+            calls = []
+            for rng, params, body, rel in defs.get(n, []):
+                calls += [c for c, argc in calls_with_arity(body) if c in defs]
+            memo[("calls", n)] = calls
+        for c in calls:
+            if c not in seen:
+                seen.add(c)
+                todo.append(c)
+    memo[name] = "\n".join(
+        body for n in order for rng, params, body, rel in defs.get(n, [])
+    )
     return memo[name]
 
 

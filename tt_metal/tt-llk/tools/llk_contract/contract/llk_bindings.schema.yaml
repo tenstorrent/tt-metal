@@ -15,7 +15,10 @@ additionalProperties:
     llk:
       type: object
       propertyNames: {enum: [unpack, math, pack]}
-      additionalProperties: {type: string, pattern: "^_llk_\\w+_$"}
+      additionalProperties:              # one LLK function, or several called in turn
+        oneOf:
+          - {type: string, pattern: "^_llk_\\w+_$"}
+          - {type: array, minItems: 1, items: {type: string, pattern: "^_llk_\\w+_$"}}
     compute_api:
       type: array
       items: {type: string, pattern: "^[A-Za-z0-9_/]+::\\w+$"}
@@ -25,3 +28,14 @@ additionalProperties:
       additionalProperties:
         type: object
         additionalProperties: {type: string}
+    issues:                            # the hardware actions (hw/tensix_rules.yaml) the entry point performs
+      type: array
+      items:
+        type: object
+        required: [action]
+        additionalProperties: false
+        properties:
+          action: {type: string}
+          with: {type: object, additionalProperties: {type: [string, integer, boolean]}}   # the action's params
+          when: {type: string}           # the condition under which the code issues it
+          code: {type: string}           # where the code issues it

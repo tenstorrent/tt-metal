@@ -59,17 +59,55 @@ OPERANDS = ("in0", "in1", "out")
 
 
 BINDINGS = "llk_bindings.yaml"
-BOUND = ("llk", "compute_api", "template")
+BOUND = ("llk", "compute_api", "template", "issues")
+
+
+def parse_functions(defs):
+    """{'name(a, b)': {def: ...}} as {name: (params, body, entry)}."""
+    out = {}
+    for sig, f in (defs or {}).items():
+        m = re.match(r"^(\w+)\(([\w, ]*)\)$", sig)
+        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        out[m.group(1)] = (params, str(f["def"]), f)
+    return out
+
+
+def hardware_state(c, raw, path):
+    """The state the tools work on: the hardware state of hw/tensix_state.yaml, with the LLK's own fields
+    (llk_state) and its code patterns and writer threads added. Also the hardware rules and every function
+    (hardware and LLK) with its definition."""
+    hw_dir = (path.parent / raw.get("hardware", "../hw")).resolve()
+    state = copy.deepcopy(yaml.safe_load(open(hw_dir / "tensix_state.yaml"))["state"])
+    rules = yaml.safe_load(open(hw_dir / "tensix_rules.yaml"))
+    for unit, fields in (raw.get("llk_state") or {}).items():
+        for name, f in fields.items():
+            state.setdefault(unit, {})[name] = copy.deepcopy(f)
+    for ref, rx in (raw.get("code_patterns") or {}).items():
+        unit, field = ref.split(".")
+        state[unit][field]["detect"] = rx
+    for ref, thread in (raw.get("writer_thread") or {}).items():
+        unit, field = ref.split(".")
+        state[unit][field]["thread"] = thread
+    c["state"] = state
+    c["hw_rules"] = rules
+    c["hw_functions"] = parse_functions(rules.get("functions"))
+    c["llk_functions"] = parse_functions(raw.get("functions"))
+    c["functions"] = {**c["hw_functions"], **c["llk_functions"]}
+    import contract_values
+
+    contract_values.set_functions(c["functions"], rules.get("formats", {}))
 
 
 def load(path):
-    """The contract, with llk_bindings.yaml (next to it) merged into its entry points.
-    The files as written are kept in "__files__" for validate."""
+    """The contract, with llk_bindings.yaml (next to it) merged into its entry points and the hardware
+    state (hw/) as its state. The files as written are kept in "__files__" for validate.
+    """
     path = Path(path).resolve()
     raw = yaml.safe_load(open(path))
     bpath = path.with_name(BINDINGS)
     bindings = yaml.safe_load(open(bpath)) if bpath.exists() else {}
     c = copy.deepcopy(raw)
+    hardware_state(c, raw, path)
     unbound = []
     for key, b in (bindings or {}).items():
         op_name, _, entry = key.partition(".")
@@ -137,6 +175,14 @@ def canon(op, d):
     return {canon_ref(op, r): canon_val(op, v) for r, v in d.items()}
 
 
+def llk_pairs(en):
+    """(thread, LLK function) for every function bound to an entry point; a thread may have several."""
+    out = []
+    for t, fns in en.get("llk", {}).items():
+        out += [(t, f) for f in (fns if isinstance(fns, list) else [fns])]
+    return out
+
+
 def thread_of(c, ref):
     """The thread that writes a field: its `thread`, or its unit."""
     u, f, _ = parse_ref(ref)
@@ -194,7 +240,7 @@ def detect_of(c, op, ref):
 
 
 # --------------------------------------------------------------------------------------------- validate
-def validate(c):
+def validate(c, accepted=None):
     errors, notes = [], []
     files = c.get(
         "__files__", {"contract": c, "bindings": {}, "unbound": [], "dir": HERE}
@@ -282,6 +328,11 @@ def validate(c):
         }
         for inv in invs:
             fs = {base(r) for r in inv["fields"]}
+            if fs & touched and not fs <= touched and where in inv.get("exceptions", {}):
+                notes.append(
+                    f"{where}: changes {', '.join(sorted(fs & touched))} alone, an exception to {inv['id']}: {inv['exceptions'][where]}"
+                )
+                continue
             if fs & touched and not fs <= touched:
                 errors.append(
                     f"{where}: changes {', '.join(sorted(fs & touched))} but not {', '.join(sorted(fs - touched))} ({inv['id']})"
@@ -410,8 +461,44 @@ def validate(c):
                     )
                 )
 
-    report(errors, notes, findings)
-    return errors
+    if accepted is None:
+        report(errors, notes, findings)
+        return errors
+    rules = (yaml.safe_load(Path(accepted).read_text()) or {}).get("accepted", [])
+    for n, rule in enumerate(rules, 1):
+        if not rule.get("why") or rule.get("kind") not in (
+            "establish",
+            "between",
+            "restore",
+            "interfere",
+        ):
+            errors.append(f"{accepted}: entry {n} needs a kind and a why")
+
+    def accepts(rule, kind, where, text):
+        return (
+            rule.get("kind") == kind
+            and re.search(rule.get("where", ""), where)
+            and re.search(rule.get("text", ""), text)
+        )
+
+    used = [0] * len(rules)
+    new = []
+    for f in findings:
+        hit = [i for i, r in enumerate(rules) if accepts(r, *f)]
+        for i in hit:
+            used[i] += 1
+        if not hit:
+            new.append(f)
+    for i, r in enumerate(rules):
+        if not used[i]:
+            notes.append(
+                f"{accepted}: entry {i + 1} ({r['kind']} {r.get('where', '')} {r.get('text', '')}) accepts nothing; remove it"
+            )
+    report(errors, notes, new)
+    print(
+        f"validate: {len(findings) - len(new)} of {len(findings)} findings accepted ({accepted}), {len(new)} not"
+    )
+    return errors or new
 
 
 def report(errors, notes, findings):
@@ -432,7 +519,12 @@ WRCFG_W = re.compile(
 
 
 RMW_MASKED = re.compile(
-    r"cfg_reg_rmw_tensix\s*<\s*[A-Z]\w*_ADDR32\s*,\s*\d+\s*,\s*([A-Za-z_]\w*)\s*>"
+    r"cfg_reg_rmw_tensix\s*<\s*[A-Z]\w*_ADDR32\s*,\s*(?:\d+|[A-Z]\w*_SHAMT)\s*,\s*([A-Za-z_]\w*)\s*>"
+)
+# the same, with the word: a mask defined outside the function bodies (a file-level constant) is taken
+# to cover the whole word
+RMW_MASKED_WORD = re.compile(
+    r"cfg_reg_rmw_tensix\s*<\s*([A-Z]\w*)_ADDR32\s*,\s*(?:\d+|[A-Z]\w*_SHAMT)\s*,\s*([A-Za-z_]\w*)\s*>"
 )
 RMW_PAIR = re.compile(
     r"cfg_reg_rmw_tensix\s*<\s*([A-Z]\w*)_ADDR32\s*,\s*([A-Z]\w*)_SHAMT"
@@ -462,7 +554,9 @@ def masked_fields(text):
 
 
 def cfg_table(repo):
-    p = repo / "tt_metal/hw/inc/internal/tt-1xx/blackhole/cfg_defines.h"
+    import llk_cfg_map as lm
+
+    p = repo / lm.CFG_DEFINES
     return {
         m.group(1): int(m.group(2))
         for m in re.finditer(r"#define\s+(\w+)_ADDR32\s+(\d+)", p.read_text())
@@ -490,6 +584,20 @@ def words_written(text, addr):
         span(m.group(1), m.group(2), 1)
     for m in WRCFG_W.finditer(text):
         span(m.group(2), m.group(3), 4 if "128b" in m.group(1) else 1)
+    return out
+
+
+REG2FLOP_W = re.compile(r"\bTTI?_REG2FLOP\s*\(\s*(\d+)\s*,[^;]*?\b([A-Z][A-Za-z0-9_]*?)_ADDR32\s*(?:\+\s*(\d+))?")
+
+
+def reg2flop_words(text, addr):
+    """Config words a REG2FLOP writes: one, or the aligned four with SizeSel 0 (REG2FLOP_Configuration.md)."""
+    out = set()
+    for m in REG2FLOP_W.finditer(text):
+        if m.group(2) not in addr:
+            continue
+        w = addr[m.group(2)] + int(m.group(3) or 0)
+        out |= set(range(w & ~3, (w & ~3) + 4)) if m.group(1) == "0" else {w}
     return out
 
 
@@ -530,7 +638,11 @@ def check_code(c, repo):
             for a, b in RMW_PAIR.findall(text)
             if a != b and addr.get(a) != addr.get(b)
         }
-        return names, words_written(text, addr), text, missing
+        words = words_written(text, addr) | reg2flop_words(text, addr)
+        for m in RMW_MASKED_WORD.finditer(text):
+            if not masked_fields_of(m.group(2), text) and m.group(1) in addr:
+                words.add(addr[m.group(1)])
+        return names, words, text, missing
 
     def sets(op, ref, names, words, text):
         rx = detect_of(c, op, ref)
@@ -549,15 +661,15 @@ def check_code(c, repo):
 
     total = ok = extra = 0
     for name, ename, op, en in entries(c):
-        llk = en.get("llk", {})
+        pairs = llk_pairs(en)
         where = f"{name}.{ename}"
         mentioned = list(en.get("ensures", {})) + en.get("may_change", [])
         for ref in en.get("ensures", {}):
             u = thread_of(c, ref)
             fns = (
-                list(llk.items())
+                pairs
                 if ename == "hw_configure"
-                else [(u, llk[u])] if u in llk else []
+                else [(t, f) for t, f in pairs if t == u]
             )
             total += 1
             if not fns:
@@ -571,19 +683,19 @@ def check_code(c, repo):
                     f"  MISSING  {where}: {', '.join(miss)} not found in the LLK source"
                 )
                 continue
-            if sets(op, ref, names, words, text):
+            kept = str(en.get("requires", {}).get(ref, object())) == str(
+                en["ensures"][ref]
+            )
+            if kept or sets(op, ref, names, words, text):
                 ok += 1
             else:
                 print(
                     f"  MISSING  {rid(name, ename, 'ensures', ref)}: {' + '.join(f for _, f in fns)} does not set it"
                 )
-        for u, fn in llk.items():
-            names, words, text, miss = facts([(u, fn)], en)
-            scope = (
-                mentioned
-                if ename == "hw_configure"
-                else [r for r in mentioned if thread_of(c, r) == u]
-            )
+        for u in dict.fromkeys(t for t, _ in pairs):
+            fn = " + ".join(f for t, f in pairs if t == u)
+            names, words, text, miss = facts([(t, f) for t, f in pairs if t == u], en)
+            scope = mentioned  # a write of a field the entry point mentions, from any of its threads
             known = {
                 r
                 for ref in scope
@@ -611,6 +723,7 @@ def check_code(c, repo):
     print(
         f"check-code: {ok} of {total} fields the entry points ensure are set by the LLK functions named for them; {extra} writes not mentioned"
     )
+    return ok == total and extra == 0
 
 
 # -------------------------------------------------------------------------------------------- check-api
@@ -635,8 +748,17 @@ def write_sites(c, op, ref, body, fulltext, addr):
                     names = {p.group(1), p.group(2)}
                 mm = RMW_MASKED.match(body, m.start())
                 if mm:
-                    names |= masked_fields_of(mm.group(1), body + "\n" + fulltext)
+                    masked = masked_fields_of(mm.group(1), body + "\n" + fulltext)
+                    names |= masked
+                    mw = RMW_MASKED_WORD.match(body, m.start())
+                    if not masked and mw and addr.get(mw.group(1)) in words:
+                        names |= (
+                            regs  # a mask defined outside the bodies covers the word
+                        )
             hit = bool(names & regs)
+            if not hit and how == "reg2flop":
+                end = body.find(";", m.end())
+                hit = bool(reg2flop_words(body[m.start() : (len(body) if end < 0 else end + 1)], addr) & words)
             if not hit and how in ("word", "wrcfg"):
                 end = body.find(";", m.end())
                 hit = bool(
@@ -701,7 +823,7 @@ def trace(c, repo, md_path=None, only_op=None):
                 seen.add(key)
                 for off in write_sites(c, op, ref, body, full, addr):
                     ln = line_of(rel, orig[2], off)
-                    out.append(f"{rel.split('/tt_llk_blackhole/')[-1]}:{ln} ({name})")
+                    out.append(f"{re.split(r'/tt_llk_[a-z0-9_]+/', rel)[-1]}:{ln} ({name})")
                 for callee, argc in sc.calls_with_arity(body):
                     if callee in ldefs and callee != name:
                         walk(callee, stack + (name,))
@@ -715,19 +837,23 @@ def trace(c, repo, md_path=None, only_op=None):
             continue
         heads.append((name, ename, en, len(rows)))
         why = en.get("why", {})
-        llk = en.get("llk", {})
+        pairs = llk_pairs(en)
         for part in ("requires", "ensures"):
             for ref, val in en.get(part, {}).items():
                 u = thread_of(c, ref)
                 fns = (
-                    list(llk.items())
+                    pairs
                     if ename == "hw_configure"
-                    else [(u, llk[u])] if u in llk else []
+                    else [(t, f) for t, f in pairs if t == u]
                 )
                 where = []
                 if part == "ensures":
                     for t, fn in fns:
                         where += sites(op, ref, fn, en.get("template", {}).get(t))
+                    if not where and str(
+                        en.get("requires", {}).get(ref, object())
+                    ) == str(val):
+                        where = ["kept: the entry point requires the same value"]
                 rows.append(
                     (
                         rid(name, ename, part, ref),
@@ -825,7 +951,7 @@ def write_trace_md(c, md_path, rows, heads, only_op, use=None):
                     + "\n\n"
                 )
             fh.write("| Thread | LLK function |\n| --- | --- |\n")
-            for t, fn in en.get("llk", {}).items():
+            for t, fn in llk_pairs(en):
                 tpl = en.get("template", {}).get(t)
                 fh.write(
                     f"| {t} | `{fn}`"
@@ -1018,7 +1144,7 @@ def check_api(c, api_map_path):
     total = ok = 0
     for name, ename, op, en in entries(c):
         for api in en.get("compute_api", []):
-            for t, fn in en.get("llk", {}).items():
+            for t, fn in llk_pairs(en):
                 total += 1
                 got = reach.get(api, {}).get(t)
                 if got is None:
@@ -1034,6 +1160,7 @@ def check_api(c, api_map_path):
     print(
         f"check-api: {ok} of {total} (compute API function, thread) pairs reach the LLK function the contract names"
     )
+    return ok == total
 
 
 def main():
@@ -1046,14 +1173,25 @@ def main():
     ap.add_argument("target", nargs="?")
     ap.add_argument("--md", help="trace: also write the requirements as Markdown")
     ap.add_argument("--op", help="trace: only these operations, comma-separated")
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="check-code, check-api: exit 1 unless everything matches (for CI)",
+    )
+    ap.add_argument(
+        "--accepted",
+        help="validate: findings accepted in this file are not listed; exit 1 on any other",
+    )
     a = ap.parse_args()
     c = load(a.contract)
     if a.cmd == "validate":
-        sys.exit(1 if validate(c) else 0)
+        sys.exit(1 if validate(c, a.accepted) else 0)
     if a.cmd == "check-code":
-        check_code(c, Path(a.target).expanduser().resolve())
+        good = check_code(c, Path(a.target).expanduser().resolve())
+        sys.exit(1 if a.strict and not good else 0)
     if a.cmd == "check-api":
-        check_api(c, a.target)
+        good = check_api(c, a.target)
+        sys.exit(1 if a.strict and not good else 0)
     if a.cmd == "trace":
         trace(c, Path(a.target).expanduser().resolve(), a.md, a.op)
     if a.cmd == "check-sequence":

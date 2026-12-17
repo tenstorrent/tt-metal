@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Tensix ordering rules, Blackhole: what must come between two instructions, on one thread or across threads.
+#
+# Hardware only, like tensix_state.yaml and tensix_rules.yaml. tensix_rules.yaml says what an instruction needs in
+# the state when it executes; this file says what must separate two instructions for the second to see the effect of
+# the first (or not to disturb it). Most hazards on Tensix are of this kind: a configuration write and its consumer,
+# a write to Dst and a read of it, an unpacker and the Matrix Unit sharing a bank, one thread handing Dst to another.
+#
+# Each rule:
+#   first, then  the two instructions, in program order (on one thread unless `threads: across`)
+#   rule         what must separate them
+#   level        MUST (otherwise the result is wrong or undefined) or SHOULD (a recommendation of the ISA)
+#   else         what goes wrong otherwise
+#   isa          the section that states it, as in the other files
+# STALLWAIT block bits: B0 misc/mover/scalar/packer/unpacker, B1 sync unit, B2 packer, B3 unpacker, B4 mover,
+# B5 scalar unit, B6 Matrix Unit, B7 configuration unit, B8 Vector Unit. Conditions: C0 scalar unit, C1 unpacker 0,
+# C2 unpacker 1, C3 packer, C4 Matrix Unit, C5-C8 source-bank ownership, C10 RISCV requests, C11 Vector Unit,
+# C12 configuration unit (STALLWAIT.md § "Block mask" and § "Condition mask").
+
+contract:
+  name: Tensix ordering rules
+  arch: blackhole
+  isa: tt-isa-documentation 894a5d6 (29 November 2026)
+  state: tensix_state.yaml
+
+rules:
+
+  # ------------------------------------------------------------------ configuration writes and their consumers
+  CFG-WRCFG:
+    first: WRCFG
+    then: an instruction that reads the configuration WRCFG wrote
+    rule: at least one instruction between them (any Tensix NOP)
+    level: MUST
+    else: the consumer may read the old value
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/WRCFG.md § "Instruction scheduling"'
+  CFG-SHIFTMASK:
+    first: CFGSHIFTMASK
+    then: an instruction other than a configuration-unit instruction that reads the configuration it wrote
+    rule: at least one NOP between them
+    level: MUST
+    else: the consumer may read the old value
+    isa: 'TensixTile/TensixCoprocessor/CFGSHIFTMASK.md § "Instruction scheduling"'
+  CFG-STREAMWRCFG:
+    first: STREAMWRCFG
+    then: any instruction that consumes what it wrote, or another configuration-unit instruction
+    rule: STALLWAIT after the STREAMWRCFG (or use LOADREG then WRCFG instead)
+    level: SHOULD
+    else: later configuration writes can overtake it (hardware bug), and a non-configuration consumer can read the old value
+    isa: 'TensixTile/TensixCoprocessor/STREAMWRCFG.md § "Instruction scheduling"'
+  CFG-RDCFG:
+    first: RDCFG
+    then: an instruction that reads the GPR RDCFG wrote
+    rule: not the next instruction; STALLWAIT for the configuration unit (B7 with C12) is the safe way
+    level: MUST
+    else: the consumer reads the GPR's old value
+    isa: 'TensixTile/TensixCoprocessor/RDCFG.md § "Instruction scheduling"'
+  CFG-RMWCIB-FPU:
+    first: RMWCIB of the zero flag, the explicit SrcA format or Fp32_enabled
+    then: Matrix Unit instructions
+    rule: nothing; each Matrix Unit instruction uses the values written before it in the thread's stream
+    level: MUST
+    else: (no hazard; listed so that no STALLWAIT is added where none is needed)
+    isa: 'TensixTile/TensixCoprocessor/RMWCIB.md § "Instruction scheduling"'
+  CFG-SETC16-MATH:
+    first: SETC16 of DEST_TARGET_REG_CFG_MATH_Offset or ADDR_MOD_DST_SEC
+    then: Matrix Unit and Vector Unit instructions
+    rule: nothing; the instruction right after the SETC16 uses the new value
+    level: MUST
+    else: (no hazard)
+    isa: 'TensixTile/TensixCoprocessor/SETC16.md § "Instruction scheduling"'
+  CFG-STATE-ID:
+    first: reset
+    then: any Tensix instruction
+    rule: SETC16 of CFG_STATE_ID_StateID once after reset; no instruction fused in the same RISCV bundle after it may depend on the new value
+    level: MUST
+    else: Auto TTSync misbehaves (hardware bug)
+    isa: 'TensixTile/TensixCoprocessor/SETC16.md § "Instruction scheduling"'
+
+  # ------------------------------------------------------------------ unpackers and source banks
+  UNP-SETDVALID:
+    first: UNPACR to a bank
+    then: SETDVALID that hands the bank to the Matrix Unit
+    rule: STALLWAIT B0 with C1 (SrcA) or C2 (SrcB) between them; across threads, synchronize with the unpacking thread instead
+    level: MUST
+    else: the Matrix Unit gets the bank with only the datums written so far
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/SETDVALID.md § "Instruction scheduling"'
+  UNP-ZEROSRC:
+    first: UNPACR to a bank
+    then: ZEROSRC that clears that bank
+    rule: STALLWAIT B6 with C1 and/or C2 (the unpackers that may still be writing) before the ZEROSRC
+    level: MUST
+    else: datums of the unpack land after the clear and stay in the bank
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/ZEROSRC.md § "Instruction scheduling"'
+  UNP-DST-THEN-SRCA:
+    first: UNPACR on unpacker 0 to Dst
+    then: UNPACR on unpacker 0 to SrcA
+    rule: STALLWAIT B3 (or B0) with C1 before the second UNPACR; a configuration write in between is not enough
+    level: MUST
+    else: the last writes of the first unpack also land in SrcA (Blackhole)
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Instruction scheduling"'
+  UNP-DST-SETOVRD:
+    first: UNPACR to Dst
+    then: SETC16 that sets SetOvrdWithAddr back to 1
+    rule: STALLWAIT B7 with C1 before the SETC16
+    level: MUST
+    else: the unpack's remaining writes go to Row & 0x3CF and overwrite rows 0 to 15 of each group of 64
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Instruction scheduling"'
+  UNP-BFP2:
+    first: UNPACR with OutDataFormat BFP2 (or BFP8, BFP4, FP8, INT8)
+    then: UNPACR on the same unpacker with any other OutDataFormat (or BFP2)
+    rule: STALLWAIT B3 (or B0) with C1 (C2 for unpacker 1) before the later UNPACR
+    level: MUST
+    else: undefined; the last 32 datums are not written, or writes go past the end, or the unpacker hangs (Blackhole bug)
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Instruction scheduling"'
+
+  # ------------------------------------------------------------------ the Matrix Unit and Dst
+  FPU-DST-REREAD:
+    first: a Matrix Unit instruction that writes or accumulates into an 8x16 block of Dst
+    then: a Matrix Unit instruction that reads that block
+    rule: nothing for correctness (hardware stalls for five cycles); loop over at least six distinct blocks to avoid the stall
+    level: SHOULD
+    else: the thread stalls
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  FPU-THEN-SFPLOAD:
+    first: a Matrix Unit instruction that writes Dst
+    then: SFPLOAD of the same rows
+    rule: at least three unrelated Tensix instructions between them, or STALLWAIT B8 with C4
+    level: MUST
+    else: SFPLOAD reads the old contents
+    isa: 'TensixTile/TensixCoprocessor/SFPLOAD.md § "Instruction scheduling"'
+  MOV-THEN-PACK:
+    first: MOVA2D or MOVB2D
+    then: PACR or SFPLOAD of the rows it wrote
+    rule: STALLWAIT with C7 and B2 (before PACR) or B8 (before SFPLOAD)
+    level: MUST
+    else: the move's write can land later than three cycles, after the read
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVB2D.md § "Instruction scheduling"'
+  MOV-BANK-OWNER:
+    first: an UNPACR (or UNPACR_NOP clear) of the bank the Matrix Unit uses next
+    then: MOVD2A, MOVD2B or MOVB2A into that bank
+    rule: the move must not run before the Matrix Unit owns the bank; these moves do not wait for it
+    level: MUST
+    else: undefined; which write survives depends on timing
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md § "Instruction scheduling"'
+  MOV-B2A-AFTER-MATH:
+    first: MVMUL, DOTPV, ELWADD, ELWSUB, ELWMUL, GAPOOL or GMPOOL
+    then: MOVB2A
+    rule: STALLWAIT B6 with C4 (Blackhole) before the MOVB2A; counting instructions or NOPs is not reliable
+    level: MUST
+    else: undefined if MOVB2A starts exactly three cycles after; an internal queue entry is lost and later Dst writes go to wrong rows or are dropped
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVB2A.md § "Instruction scheduling"'
+  MOV-D2X-FORMAT:
+    first: configuration
+    then: MOVD2A or MOVD2B
+    rule: set DISABLE_IMPLIED_SRCA_FMT (SrcA_format_explicit) on Blackhole
+    level: SHOULD
+    else: the format of an invalid bank is ill-specified
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md § "Instruction scheduling"'
+
+  # ------------------------------------------------------------------ the Vector Unit
+  SFPU-STORE-THEN-FPU:
+    first: SFPSTORE
+    then: a Matrix Unit instruction on the same rows (MOVD2A, MOVD2B, MOVA2D ...)
+    rule: at least one instruction between them, or STALLWAIT B6 with C11
+    level: MUST
+    else: the Matrix Unit can get to Dst first when the SFPSTORE is held by an SFPMAD stall
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  SFPU-MAD-RESULT:
+    first: SFPMAD (or another instruction that writes its result a cycle late)
+    then: SFPAND or SFPOR with USE_VB, SFPIADD, SFPSHFT, SFPCONFIG, SFPSETEXP/SFPSETMAN/SFPSETSGN without ARG_IMM, SFPSWAP (other than SWAP mode), or SFPSHFT2 shuffle modes reading its result; or any consumer inside an SFPLOADMACRO sequence
+    rule: an SFPNOP between them
+    level: MUST
+    else: the automatic stall misses these reads and the consumer reads the old value
+    isa: 'TensixTile/TensixCoprocessor/SFPMAD.md § "Instruction scheduling"'
+  SFPU-SWAP:
+    first: SFPSWAP
+    then: the next Vector Unit instruction
+    rule: nothing outside SFPLOADMACRO (hardware stalls one cycle); inside SFPLOADMACRO, account for its two cycles
+    level: MUST
+    else: inside a macro, the next instruction collides with its second cycle
+    isa: 'TensixTile/TensixCoprocessor/SFPSWAP.md § "Instruction scheduling"'
+  SFPU-CONFIG:
+    first: SFPCONFIG that changes LaneConfig.DISABLE_BACKDOOR_LOAD
+    then: the next Vector Unit instruction
+    rule: an SFPNOP between them if the old and new values would behave differently
+    level: MUST
+    else: the next instruction may see either value
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/SFPCONFIG.md § "Instruction scheduling"'
+
+  # ------------------------------------------------------------------ Dst shared between clients and threads
+  DST-UNPACK-VS-FPU:
+    first: Matrix Unit instructions that write Dst (or an UNPACR to Dst)
+    then: an UNPACR to Dst (or Matrix Unit instructions), on any thread, even into the other half of Dst
+    rule: the issuing thread waits for the first with STALLWAIT C4 (C1 after an unpack) before the second starts, e.g. B1 with C4 before its SEMPOST
+    level: MUST
+    else: the two writes merge (bitwise OR into one row) and the intended rows keep their old contents
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  DST-HANDOFF-PACK:
+    first: Matrix Unit (and Vector Unit) instructions that write a half of Dst
+    then: SEMPOST that hands the half to the packer on another thread
+    threads: across
+    rule: STALLWAIT B1 with C4 (and C11 if the Vector Unit wrote) before the SEMPOST; no further padding is needed
+    level: MUST
+    else: the packer reads rows before the results are in Dst
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  DST-HANDOFF-UNPACK:
+    first: UNPACR to Dst
+    then: SEMPOST that lets another thread read those rows (SFPLOAD, MOVD2A, MOVD2B), or the same thread's own reads
+    threads: across
+    rule: STALLWAIT B1 with C1 before the SEMPOST (or before the reads)
+    level: MUST
+    else: readers get to the half between two rows of the unpack and read old contents
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  DST-PACK-THEN-WRITE:
+    first: PACR of rows of Dst
+    then: a Matrix Unit instruction, SFPSTORE or ZEROACC that writes those rows
+    rule: STALLWAIT B6 and B8 with C3 before the write; across threads, the packing thread waits (B1) before its SEMGET or SEMPOST; no number of NOPs is enough
+    level: MUST
+    else: the packer reads some of the new values
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  DST-UNPACK-THEN-PACK:
+    first: UNPACR to Dst
+    then: PACR of the rows it wrote
+    rule: STALLWAIT B2 with C1 before the PACR
+    level: MUST
+    else: the packer reads the old contents of the rows the unpack writes first
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+  DST-RISCV-ORDER:
+    first: Tensix instructions issued by a thread
+    then: a RISCV store (to a semaphore or to L1) from the same core
+    rule: a RISCV store is not ordered after the thread's earlier Tensix instructions; use a STALLWAIT before a Tensix SEMPOST instead
+    level: MUST
+    else: the other side sees the signal before the results
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Instruction scheduling"'
+
+  # ------------------------------------------------------------------ semaphores and waits
+  SEM-AFTER-WORK:
+    first: a Tensix instruction whose completion a semaphore should signal
+    then: SEMPOST, SEMGET or SEMINIT
+    rule: STALLWAIT B1 with the conditions of the units that must finish
+    level: MUST
+    else: the semaphore changes while the work is still running
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/SEMPOST.md § "Instruction scheduling"'
+  WAIT-CONDITIONS:
+    first: STALLWAIT
+    then: (its own conditions)
+    rule: do not use conditions C6 and C9; include the block bit that matches each condition (C1/C2 with B3, C3 with B2, C4 with B6, C11 with B8, C12 with B7)
+    level: MUST
+    else: C6 and C9 are unsupported; without the matching block bit, new instructions keep flowing into the unit being waited for
+    isa: 'TensixTile/TensixCoprocessor/STALLWAIT.md § "Condition mask"'

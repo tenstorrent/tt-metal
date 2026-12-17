@@ -43,6 +43,7 @@ import z3
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import contract_values  # noqa: E402
 from contract_tool import canon_ref, canon_val, load, rid  # noqa: E402
 from contract_values import DATUM_BYTES, FORMATS, _split_if  # noqa: E402
 
@@ -74,6 +75,10 @@ class Sym:
         if name not in self.vars:
             if kind == "fmt":
                 v = z3.Const(name, Fmt)
+            elif (
+                kind == "enum"
+            ):  # a named value (sum, max, row): constrained by the caller
+                v = z3.Const(name, Val)
             elif kind == "bool":
                 v = z3.Int(name)
                 self.domain.append(z3.Or(v == 0, v == 1))
@@ -106,9 +111,12 @@ class Params(dict):
         super().__init__()
         self.sym, self.prefix = sym, prefix
 
+    BOOL_KERNEL = ("fp32_dest_acc", "fpu_srnd", "pack_srnd", "unpack_to_dest")  # kernel settings that are flags
+
     def get_attr(self, attr):
         if attr not in self:
-            self[attr] = self.sym.var(f"{self.prefix}.{attr}", "int")
+            kind = "bool" if self.prefix == "kernel" and attr in self.BOOL_KERNEL else "int"
+            self[attr] = self.sym.var(f"{self.prefix}.{attr}", kind)
         return self[attr]
 
 
@@ -158,6 +166,10 @@ def to_fmt(x):
         return F[x]
     if isinstance(x, z3.ExprRef) and x.sort() == Fmt:
         return x
+    if (
+        isinstance(x, z3.ExprRef) and x.sort() == Val
+    ):  # a field's value: its format, if it holds one
+        return Val.f(x)
     raise Untranslatable(f"not a format: {x!r}")
 
 
@@ -192,6 +204,12 @@ def known(name, args):
     if name == "tile_datums":
         t = args[0]
         return t["face_r_dim"] * t["num_faces"] * 16
+    if name == "fmt_code":
+        f = to_fmt(args[0])
+        e = z3.IntVal(0)
+        for k in FORMATS:
+            e = z3.If(f == F[k], contract_values.FMT_CODES.get(k, FORMATS[k] & 0xF), e)
+        return e
     if name == "datum_size":
         f = to_fmt(args[0])
         e = z3.IntVal(1)
@@ -221,10 +239,23 @@ def tr(n, env):
         return tuple(tr(e, env) for e in n.elts)
     if isinstance(n, ast.Call):
         name = ast.unparse(n.func)
+        if name == "st":  # the value a field holds now (hardware rules)
+            ref = n.args[0].value
+            state = env.get("__state__", {})
+            if ref not in state:
+                raise Untranslatable(f"st('{ref}'): nothing sets {ref}")
+            return state[ref]
         args = [tr(a, env) for a in n.args]
         k = known(name, args)
         if k is not None:
             return k
+        if (
+            name in contract_values.DEFS
+        ):  # defined in the hardware contract or the LLK contract
+            params, body, _ = contract_values.DEFS[name]
+            return tr(
+                ast.parse(body, mode="eval").body, {**env, **dict(zip(params, args))}
+            )
         vals = []
         for a in args:
             if isinstance(a, dict):
@@ -241,6 +272,10 @@ def tr(n, env):
             return a - b
         if isinstance(n.op, ast.Mult):
             return a * b
+        if isinstance(n.op, ast.FloorDiv):
+            return a / b  # integer division on Z3 integers
+        if isinstance(n.op, ast.Mod):
+            return a % b
     if isinstance(n, ast.BoolOp):
         vs = [to_bool(tr(v, env)) for v in n.values]
         return z3.And(vs) if isinstance(n.op, ast.And) else z3.Or(vs)
@@ -310,7 +345,17 @@ class Run:
                 }
             )
             supported = (op.get("supports") or {}).get("params", {})
+            # a parameter compared with a name (op.pool == max) takes named values, not numbers
+            named = set(re.findall(r"\bop\.(\w+)\s*[!=]=\s*(?![0-9])\w", text)) | {
+                a for a, xs in supported.items() if any(isinstance(x, str) for x in xs)
+            }
             for attr in sorted(set(re.findall(r"\bop\.(\w+)", text))):
+                if attr in named:
+                    v = p[attr] = self.sym.var(f"op[{op_name}].{attr}", "enum")
+                    xs = supported.get(attr)
+                    if xs:  # the supported names, where the operation lists them
+                        self.sym.domain.append(z3.Or([v == to_val(str(x)) for x in xs]))
+                    continue
                 v = p.get_attr(attr)
                 if (
                     attr in supported
@@ -324,7 +369,28 @@ class Run:
                             ]
                         )
                     )
+            # combinations the operation leaves to another operation (reduce's sum along rows: reduce_row_sum)
+            for combo in (op.get("supports") or {}).get("except", []):
+                if all(a in p for a in combo):
+                    self.sym.domain.append(
+                        z3.Not(
+                            z3.And(
+                                [
+                                    (
+                                        p[a] == to_val(str(x))
+                                        if a in named
+                                        else p[a] == int(x)
+                                    )
+                                    for a, x in combo.items()
+                                ]
+                            )
+                        )
+                    )
             self.params[op_name] = p
+            # operand combinations the operation does not support (supports.unsupported) are outside the domain
+            for e in (op.get("supports") or {}).get("unsupported", []):
+                env = {**self.ops, "op": p, "kernel": self.kernel}
+                self.sym.domain.append(z3.Not(to_bool(tr(ast.parse(canon_val(op, e), mode="eval").body, env))))
         return {**self.ops, "op": self.params[op_name], "kernel": self.kernel}
 
     def fresh(self, why):
@@ -372,6 +438,8 @@ def check(sym, formula):
     """None if `formula` holds for all values in the domain; otherwise a counterexample."""
     s = z3.Solver()
     s.add(sym.domain)
+    if s.check() == z3.unsat:  # no operands at all: a proof would be vacuous
+        return "no values satisfy the domain (the supports or the parameter types contradict each other)"
     s.add(z3.Not(formula))
     r = s.check()
     if r == z3.unsat:
@@ -393,6 +461,17 @@ def run_sequence(c, calls):
     sym = Sym()
     r = Run(c, sym)
     out = []
+    # Two operations whose supported operand formats exclude each other (supports.unsupported) cannot share a
+    # kernel's operands: such a sequence is not applicable, rather than a vacuous proof or a failure. One operation
+    # with an empty domain is still an error (finding 25).
+    ops_in = {o for o, _ in calls if o != "configure"}
+    for o in ops_in:
+        r.env(o)
+    s0 = z3.Solver()
+    s0.add(sym.domain)
+    r.na = len(ops_in) > 1 and s0.check() == z3.unsat
+    if r.na:
+        return out, r, sym
     for n, (op_name, entry) in enumerate(calls, 1):
         label = f"call {n} {op_name}.{entry}"
         for iid, f, setter, _ in r.call(op_name, entry, label):
@@ -463,7 +542,10 @@ def prove(c):
                 + ([(a, "uninit")] if "uninit" in c["operations"][a] else [])
                 + [(b, "init"), (b, "execute")]
             )
-            res, _, _ = run_sequence(c, seq)
+            res, rr, _ = run_sequence(c, seq)
+            if rr.na:
+                print(f"  {a} then {b:<10} not applicable (no operand formats both support)")
+                continue
             res = [x for x in res if x[0].endswith(f"{b}.execute")]
             print(f"  {a} then {b:<10} {'PROVED' if not res else 'FAILS'}")
             for _, iid, why in res:
@@ -480,7 +562,9 @@ def prove(c):
             for e in ("init", "execute", "uninit"):
                 if e not in opa:
                     continue
-                res, _, _ = run_sequence(c, cfg + [(b, "init"), (a, e), (b, "execute")])
+                res, rr, _ = run_sequence(c, cfg + [(b, "init"), (a, e), (b, "execute")])
+                if rr.na:
+                    continue
                 res = [x for x in res if x[0].endswith(f"{b}.execute")]
                 if res:
                     print(

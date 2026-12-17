@@ -1,0 +1,37 @@
+contract-alloy cross: bf16, kernel 1 up to 4 calls, kernel 2 up to 3 calls; hardware state kept, software state reset, kernel 2 starts with configure
+
+  fields configure does not set that kernel 1 can leave changed (755 distinct carried states):
+    math.Addr_mod[s0]: kernel start <nothing set it>, can be left at datacopy, datacopy_bcast(op), eltwise_binary(op), matmul(op), reduce(op), transpose_dest(op)
+    math.Addr_mod[s1]: kernel start <nothing set it>, can be left at eltwise_binary(op), matmul(op), reduce(op), transpose_dest(op)
+    math.Addr_mod[s2]: kernel start <nothing set it>, can be left at datacopy, datacopy_bcast(op), eltwise_binary(op), fast_tilize, matmul(op), reduce(op), transpose_dest(op)
+    math.Addr_mod[s3]: kernel start <nothing set it>, can be left at datacopy, datacopy_bcast(op), eltwise_binary(op), matmul(op), reduce(op), transpose_dest(op)
+    math.Addr_mod[s4]: kernel start <nothing set it>, can be left at matmul(op), reduce(op)
+    math.Addr_mod[s5]: kernel start <nothing set it>, can be left at matmul(op), reduce(op)
+    math.Dest_offset: kernel start <nothing set it>, can be left at <left unknown>
+    math.Dest_remap: kernel start 0, can be left at 1
+    math.MOP: kernel start <nothing set it>, can be left at datacopy, datacopy_bcast(op), eltwise_binary(op), fast_tilize, matmul(op), reduce(op), transpose_dest(op)
+    math.Replay: kernel start <nothing set it>, can be left at matmul(op), reduce(op), transpose_dest(op)
+    math.SFPU_lane_config: kernel start <nothing set it>, can be left at default
+    math.SrcA_format: kernel start <nothing set it>, can be left at <left unknown>
+    pack.Addr_mod[s0]: kernel start <nothing set it>, can be left at default, fast_tilize, tilize, untilize
+    pack.Addr_mod[s1]: kernel start <nothing set it>, can be left at default, fast_tilize, tilize, untilize
+    pack.Addr_mod[s2]: kernel start <nothing set it>, can be left at default, fast_tilize, tilize
+    pack.Addr_mod[s3]: kernel start <nothing set it>, can be left at fast_tilize
+    pack.Dest_offset: kernel start <nothing set it>, can be left at <left unknown>
+    pack.L1_address: kernel start <nothing set it>, can be left at <left unknown>
+    pack.MOP: kernel start <nothing set it>, can be left at <left unknown>, fast_tilize, pack(out, default), pack(out, tilize), pack_untilize(out, op)
+    pack.Replay: kernel start <nothing set it>, can be left at fast_tilize, pack_untilize(out, op), tilize_unswizzle(out)
+    pack.Untilize_row_offset: kernel start <nothing set it>, can be left at untilize_row_offset(out, op)
+    pack.X_end: kernel start <nothing set it>, can be left at 15, pack_untilize_x_end(op)
+    unpack.Base_address[srcA]: kernel start <nothing set it>, can be left at <left unknown>
+    unpack.Base_address[srcB]: kernel start <nothing set it>, can be left at <left unknown>
+    unpack.MOP: kernel start <nothing set it>, can be left at fast_tilize, matmul(op), tilize(srcA, 4, 0), unpack_A(srcA, op), unpack_A(srcB, op), unpack_AB(op), unpack_reduce(op)
+    unpack.Replay: kernel start <nothing set it>, can be left at matmul(op), unpack_A(srcA, op), unpack_AB(op), unpack_reduce(op)
+    unpack.X_end: kernel start <nothing set it>, can be left at <left unknown>, fast_tilize_x_end(op.ct_dim), matmul(op), tilize_x_end(srcA), unpack_AB_x_end(srcA, srcB), unpack_A_x_end(srcA, op), unpack_A_x_end(srcB, op), unpack_reduce(op)
+
+  pack.execute
+    math.Dest_remap = 0: is 1
+      kernel 1: configure.hw_configure ; fast_tilize[remap=true].init
+      kernel 2: configure.hw_configure ; pack.init ; pack.execute
+
+contract-alloy cross: 1 entry points, 1 (entry point, field) pairs broken only after an earlier kernel; 27 fields carry over

@@ -120,7 +120,9 @@ def parse_dir_functions(repo, rel_dir, files=None):
 THREAD = re.compile(
     r"\b(UNPACK|MATH|PACK)\s*\("
 )  # MATH((...)) and MATH(SFPU_...(...)) both
-LLK_CALL = re.compile(r"\b(llk_\w+)\s*(?:<[^;{}()]*?>)?\s*\(")
+LLK_CALL = re.compile(
+    r"\b(llk_\w+)\s*(?:<(?:[^;{}()<>]|\([^;{}()]*\)|<[^;{}()<>]*>)*?>)?\s*\("
+)
 UNDER_LLK = re.compile(r"\b(_llk_\w+_)\s*(?:<[^;{}()]*?>)?\s*\(")
 # SFPU operations call the LLK through macros (llk_math_eltwise_{unary,binary,ternary}_sfpu_macros.h):
 #   SFPU_<KIND>_CALL...  ->  _llk_math_eltwise_<kind>_sfpu_params_   (the execute)
