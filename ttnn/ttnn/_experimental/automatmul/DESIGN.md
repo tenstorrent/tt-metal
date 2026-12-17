@@ -9851,6 +9851,31 @@ rewrite.
   block loop's lines (amm_out_r1 / AmmOwFence::issue and close outlined, `__attribute__((noinline, cold))`, or the
   writer in its own function after the loop), then re-measure wl1_m32 (an A / B; a kernel change, krn rules). Tools:
   scratchpad/fit/mock_wl1.sh / mock_wl1.py (both arms' ELFs).
+  **The fix (6a85ee41b36): amm_out_r1 `__attribute__((noinline, cold))` under AMM_FENCE_EARLY only.** Mock-JIT ELFs of
+  the same wl1_m32 program: in0r_il's NCRISC text 3036 -> 2896 B (flush-first 2576); amm_out_r1 is one out-of-line
+  function (`_Z10amm_out_r1m.constprop.0`, 0x6a58-0x7050, 1528 B) after the kernel's own code; the block loops'
+  source range (in0r_il.cpp 131-216) is 0x67cc-0x6a4c = 640 B with no writer code in it (before: 1572 B with the
+  writer interleaved; flush-first 1448 B). in0s_wr likewise (its writer out of line at 0x6a2c). Kernels built without
+  AMM_FENCE_EARLY (flush-first writers: BANDS, ROWS, 2D, gather, collectives, the 1D L1-output writers) are
+  token-identical after preprocessing (the attribute and comment are the only change, the attribute under the
+  #ifdef); no NoC access changes (DRAM door rule, response-VC lock and the AMM_RD1 split unaffected).
+  **Device check, exabox 289399 (QB2 qb2-120-p01t01 d0; one tree 6a85ee41b36, old arm = the head 6e990c6c715's kernels
+  through AMM_KERNEL_DIR, the same _ttnncpp.so; template v2, reset first, end reset served, host reset on exit rc 0):**
+  race (bands, d1, il, d2, rows; 100 k producer calls each, both consumer NoCs, comparator check 1): 0 bad words; io
+  (test_automatmul_io.py): 610 passed, 2 skipped. A / B new / old, mean over tags a-d (per-tag spread):
+  wl1_m32 in place **0.9978** (0.9975-0.9979: the +0.25 % is gone, slightly better than before fence-early),
+  tra_m32 in place 0.9969, sub86o_m32 prep 0.9973, but **sub86o_m32 in place 1.0040** (1.0030-1.0046), **tra_m32 prep
+  1.0028** (1.0010-1.0043), wl1ws_m32 in place 1.0019 (three tags 1.0021-1.0030), sub84_m32 in place 1.0009; BANDS,
+  ROWS, trb, il_q27 and the 2D cells 0.9998-1.0008 (dt_dn m1024 TDP-bound, its tags bimodal +-2.4 %).
+  **Not landed (reverted on the branch):** it fails "nothing else slower". The cells move both ways by up to 0.4 %
+  with the same kernel change: once the writer is out of line, the in0r_il block loop is 640 B, still above NC's
+  512 B cache, so which of its lines are refetched each block, and how many, still depends on where the compiler
+  places them; the fix moves that lottery instead of removing it. The mechanism stands (a 1D NCRISC kernel's block
+  loop larger than 512 B, fetched without prefetch: per-program layout changes of +-0.4 %), and so does the
+  conclusion that it cannot be priced. What would remove it: a block loop that fits 512 B on its executed path (the
+  per-block read / multicast / wait code without the rarely-taken branches inline), or the prefetcher on Blackhole
+  (RISC_PREFETCH_CTRL, set only for Wormhole in tt-metal's HAL; a firmware-level device setting: user's OK). Both are
+  larger changes than this item.
 **FIT-3, the rest of sub84's miss, decomposed (288011 zones, pcn 4 ibw 8 in place; price at 1.35 GHz; cycles).** The
 price is 16.26 us = 21.95 k (span 14.73 us + OVH 1.53 us); measured 17.21 us sustained (23.2 k), kernel span in the zone
 build 22.4-22.9 k. Against the price's own timeline (fill 1.59 us, eight blocks gated by the read at 2.0 k each,
