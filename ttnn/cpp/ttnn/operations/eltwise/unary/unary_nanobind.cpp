@@ -1137,7 +1137,8 @@ void bind_unary_chain(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained.
+            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained. Integer parameters, given as
+                ``ttnn.UnaryWithParam(op, int)`` or as an ``(op, int)`` tuple, reach INT32 and UINT32 kernels exactly.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
@@ -1157,6 +1158,8 @@ void bind_unary_chain(nb::module_& mod) {
                  - Layouts
                * - BFLOAT16, BFLOAT8_B, FLOAT32
                  - TILE, ROW_MAJOR
+               * - INT32, UINT32 (for ops in the chain that support them)
+                 - TILE
         )doc",
         "unary_chain",
         "ttnn.unary_chain");
