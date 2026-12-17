@@ -35,3 +35,37 @@ Next
 - Next: collect2037.sh (copy audio of the clips to yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2037/in, read,
   metrics, mp4 + stills at 6/8/9.5 s), rows2037.py (table and verdict by PASSLINE.md), ROWS notes, wav pairs to
   /home/smarton/fasth3/private/audio-flash/t2037-cue, note to sulphur, obligation o1112 receipt (due 21:00 PST).
+
+## State 19:22 PST 12-16 (run 8241 handed off `waiting`)
+
+Done:
+- Text form rendered (lane job 373), collected, read, judged: MISS (s43 cue 7 extra / 0.36, s44 cue 8 extra / 0.27; s42 cue
+  1 extra / 0.91). Table, transcripts, picture lines: `ROWS.md` (commit 497a61f2caba). `ROWS cue: text form` note posted.
+  Since condition 1 of PASSLINE.md fails on the text form, the cue is a MISS whatever the voice form gives.
+- Machine change entries: 11253 (blx04 folders), 11254 (lane folders), 11259 (yyz2-c31u02 folder).
+- Obligation o1112: progress recorded 19:16 PST. The receipt is still owed (after the voice rows).
+
+Running detached (both write into run folder /home/smarton/fasth3/tt-metal/tt-project/state/runs/8241):
+- `t2037-voice` = `chain2037.sh voice 1797479100`: submits the voice job through blx04's broker at 19:45 PST (up to 3 tries),
+  reports each try with `ttp progress report`. Box files: /home/smarton/fasth3/data/t2037/{chain.log,chain-steps.log,out/voice}.
+- `t2037-voicecollect` = `collect-voice2037.sh <run 8241>`: waits for the chain's rc, checks the noise shas of each pair, makes
+  mp4 / wav / npy / stills in /home/smarton/fasth3/private/audio-flash/t2037-cue/voice, reads them on yyz2-c31u02
+  (read2037.sh voice), metrics on blx04, then writes /home/smarton/fasth3/private/audio-flash/t2037-cue/rows-all.md
+  (rows2037.py, both forms, with VERDICT and ROWSJSON lines).
+
+Next step (the wake), in order:
+1. `cut -c1-400 /home/smarton/fasth3/tt-metal/tt-project/state/runs/8241/t2037-voicecollect.log` : the `COLLECT noise` lines
+   must say `same True hooked True/True drawn_as a2` for 42, 43, 44; `COLLECT clips done 6 of 6`; the `| voice` rows; VERDICT.
+   If the job failed: last 20 lines of t2037-voice.log and of the broker job's log, first error line, then one more try only
+   if it was the box (users first), else name voice-s42..44 in `cells_unrunnable`.
+2. Blx04 job id and seconds: /home/smarton/fasth3/data/t2037/chain-steps.log; check `tt-project/harness/bin/fasth3-box-hours
+   report | grep 2037` has the blx04 line (else `fasth3-box-hours add blx04 t2037 <seconds> "Flash voice form, cue pair, 6 clips"`).
+3. Picture lines: view the six `voice/voice-s4N-<plain|cue>-stills.jpg` strips (2 / 6 / 8 / 9.5 s): mouth still after the line?
+4. Fill the voice section of `ROWS.md` (table rows from rows-all.md, transcripts, picture lines, likeness against 0.52,
+   task 2003's voice rows: s42 0 extra / 1.0 / 0.529, s43 ~28 extra / 0.0 / 0.584, s44 26 extra / 0.0 / 0.570), final verdict;
+   tp-commit. `ttp note "ROWS cue: voice form ..."`.
+5. `ttp note --to sulphur "... [Authored by AI]"` under 4,000 chars: verdict MISS by the line written first, per-seed rows of
+   both forms, nothing changes on serving (no cue to append); keep the note id.
+6. `ttp obligation receipt o1112 "<ROWS.md commit, note id>"` (due 21:00 PST 12-16).
+7. `tp-commit --check`; result.json: done, `message` for the chat (verdict, rows of both forms, PST, links, no AI tag),
+   `cells` text-s42..44 and voice-s42..44, artifacts (ROWS.md, wav folder, lane job 373, blx04 job id, note id), `no_push`.
