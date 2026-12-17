@@ -653,7 +653,7 @@ class ModelOptimisations1024x1024BH:
         self.groupnorm_configs = {}
         self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE"] = {
             "op_config": {
-                "core_grid": ttnn.CoreGrid(y=8, x=8),
+                "core_grid": ttnn.CoreGrid(y=8, x=10),
                 "num_out_blocks": None,
                 "inplace": True,
             },
@@ -662,7 +662,7 @@ class ModelOptimisations1024x1024BH:
         }
         self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE_NEGATIVE"] = {
             "op_config": {
-                "core_grid": ttnn.CoreGrid(y=8, x=8),
+                "core_grid": ttnn.CoreGrid(y=8, x=10),
                 "num_out_blocks": None,
                 "inplace": True,
             },
@@ -671,7 +671,7 @@ class ModelOptimisations1024x1024BH:
         }
         self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE"] = {
             "op_config": {
-                "core_grid": ttnn.CoreGrid(y=8, x=8),
+                "core_grid": ttnn.CoreGrid(y=8, x=10),
                 "num_out_blocks": None,
                 "inplace": False,
             },
@@ -1030,10 +1030,16 @@ class ModelOptimisations1024x1024BH:
     def __generate_groupnorm_params(self, config, weights, bias, groups, device):
         if config["memory_config"] != ttnn.DRAM_MEMORY_CONFIG:
             gamma, beta = prepare_gn_beta_gamma(device, weights, bias, config["op_config"]["core_grid"].x)
-            mask = prepare_gn_mask(device, weights.shape[0], groups, config["op_config"]["core_grid"].x)
+            # Groups that span channel cores (groups not divisible by core_grid.x) need group_norm's own masks.
+            groups_fit_cores = groups % config["op_config"]["core_grid"].x == 0
+            mask = (
+                prepare_gn_mask(device, weights.shape[0], groups, config["op_config"]["core_grid"].x)
+                if groups_fit_cores
+                else None
+            )
             negative_mask = (
                 prepare_gn_mask_negative_mask(device, weights.shape[0], groups, config["op_config"]["core_grid"].x)
-                if config["negative_mask"]
+                if config["negative_mask"] and groups_fit_cores
                 else None
             )
         else:

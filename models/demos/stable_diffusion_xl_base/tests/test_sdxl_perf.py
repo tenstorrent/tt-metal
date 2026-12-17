@@ -110,8 +110,8 @@ DEVICE_PERF_EXPECTATIONS = {
     "unet_1024x1024": {
         # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (178.68M..180.33M)
         "wormhole": 179_605_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # mean of 3 scheduled bh_p150 runs 2026-10-10..10-12 (70.70M..70.74M); previous target 73.75M (2026-09-24, #55698)
-        "blackhole": 70_724_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 3 bh_p150 CI runs 2026-12-08 on the sharded GroupNorm 10x8 grid (67.40M..67.43M); previous target 70.72M (mean of 3 scheduled runs 2026-10-10..10-12)
+        "blackhole": 67_408_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "unet_512x512": {
         # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (70.62M..71.07M)
