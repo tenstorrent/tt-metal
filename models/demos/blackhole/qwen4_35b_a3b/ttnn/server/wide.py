@@ -51,9 +51,16 @@ def spec_k(environ=None):
     return k
 
 
+def rows_limit() -> int:
+    """Verify rows a round may hold: 32 (the tile), 64 / 128 behind ``QWEN4_WIDE_ROWS64`` / ``QWEN4_WIDE_ROWS128`` (D-796, ``dfl.iface.max_rows``)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
+
+    return iface.max_rows()
+
+
 def k_max(B) -> int:
-    """The most drafts a batch of B users can verify: B x (1 + K) rows must fit the tile."""
-    return max(0, TILE_ROWS // int(B) - 1)
+    """The most drafts a batch of B users can verify: B x (1 + K) rows must fit the verify rows (one tile, or 2 / 4 with the multi-tile flags)."""
+    return max(0, rows_limit() // int(B) - 1)
 
 
 def required_extra(K) -> int:
@@ -121,7 +128,7 @@ class WideState:
         B, K = int(B), int(K)
         if K > k_max(B):
             raise ValueError(
-                f"{ENV}={K}: B={B} users x {1 + K} rows = {B * (1 + K)} > the {TILE_ROWS}-row tile (K <= {k_max(B)})"
+                f"{ENV}={K}: B={B} users x {1 + K} rows = {B * (1 + K)} > the {rows_limit()}-row tile limit (K <= {k_max(B)})"
             )
         missing = [n for n in ("wide_widths", "round_wide", "commit_wide") if not hasattr(model, n)]
         if missing:

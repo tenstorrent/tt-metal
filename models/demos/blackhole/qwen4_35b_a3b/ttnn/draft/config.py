@@ -22,6 +22,11 @@ TILE = 32
 LANE_ROWS = 8  # block rows per lane: 1 anchor + 7 mask rows (the draft block size); K < 7 simply ignores the last rows (causal: exact truncation)
 
 
+def default_lane_rows(B: int, max_rows: int = TILE) -> int:
+    """Block rows per lane at ``B`` lanes: 8 at B <= 4, else ``max_rows // B`` capped at 8 (D-759: 32 rows -> B 8: 4, B 16: 2; D-796: ``QWEN4_WIDE_ROWS64`` 64 rows -> B 8: 8, ``..ROWS128`` -> B 16: 8)."""
+    return LANE_ROWS if int(B) <= 4 else min(LANE_ROWS, int(max_rows) // int(B))
+
+
 @dataclass(frozen=True)
 class DraftConfig:
     hidden: int = 2048

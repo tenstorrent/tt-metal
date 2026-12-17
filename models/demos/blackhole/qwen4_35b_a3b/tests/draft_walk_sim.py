@@ -16,7 +16,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import OUT_WORDS, TOPK, DraftWalk, reference_walk
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import TOPK, DraftWalk, out_words, reference_walk
 
 sys.path.insert(0, "/home/ttuser/ssinghal/qwen4_program/g0")
 
@@ -39,7 +39,7 @@ def torch_walk(e, cand, B, K):
     """g0/eval_al.Draft.walk per lane (the oracle): scores [K, 16 pred, 16 cand], slot 0 starts at pred 0."""
     import eval_al as E
 
-    out = np.zeros(OUT_WORDS, dtype=np.uint32)
+    out = np.zeros(out_words(B, K), dtype=np.uint32)
     for u in range(B):
         ids = E.Draft.walk(torch.from_numpy(cand[u * K : (u + 1) * K]), torch.from_numpy(e[u * K : (u + 1) * K]))
         for l, t in enumerate(ids):
@@ -52,7 +52,11 @@ def main():
     dev = open_dev()
     rng = np.random.default_rng(0)
     bad, n_cases, mutants_differ = [], 0, {1: 0, 2: 0}
-    for B, K in [(4, 7), (4, 3), (4, 5), (8, 3), (1, 7)]:
+    for B, K in [(4, 7), (4, 3), (4, 5), (8, 3), (1, 7)] + [
+        (8, 7),
+        (8, 5),
+        (6, 7),
+    ]:  # D-796: B * K = 56 / 40 / 42 > 32: 64-word output
         for kind in ["normal", "ties", "neg", "large"]:
             for rep in range(2):
                 e, cand = tables(rng, B, K, kind)
@@ -74,7 +78,7 @@ def main():
                 )
                 for mutant in (0, 1, 2):
                     out = ttnn.from_torch(
-                        torch.zeros(1, 1, 1, OUT_WORDS, dtype=torch.int32),
+                        torch.zeros(1, 1, 1, out_words(B, K), dtype=torch.int32),
                         dtype=ttnn.uint32,
                         layout=ttnn.ROW_MAJOR_LAYOUT,
                         device=dev,
@@ -89,6 +93,33 @@ def main():
                     elif kind == "ties" and not (got == want).all():
                         mutants_differ[mutant] += 1
         print(f"B={B} K={K} done {time.time() - t0:.0f}s", flush=True)
+    # D-796: a 64-word buffer serving a smaller K (dflash2f ``P["walk"]`` is sized for R - 1 = 7 and used for every k <= 7)
+    e, cand = tables(rng, 8, 3, "normal")
+    et = ttnn.from_torch(
+        torch.from_numpy(e),
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ct = ttnn.from_torch(
+        torch.from_numpy(cand.astype(np.int32)),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 64, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    DraftWalk(dev, 8, 3, et, ct, out).run()
+    got = (ttnn.to_torch(out).reshape(-1).to(torch.int64) & 0xFFFFFFFF).numpy().astype(np.uint32)
+    if not (got == reference_walk(e, cand, 8, 3, 64)).all():
+        bad.append(("wide-buffer", 8, 3))
     close_dev(dev)
     ok = not bad and all(v > 0 for v in mutants_differ.values())
     print(

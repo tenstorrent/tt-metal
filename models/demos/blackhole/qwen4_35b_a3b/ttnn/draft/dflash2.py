@@ -29,7 +29,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import ring as R
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS, DraftConfig
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import PerRank, Single, cat
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import RankShard
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import DraftWalk
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import DraftWalk, out_words
 
 BF16, FP32, TILE, RM, DRAM = (
     ttnn.bfloat16,
@@ -125,6 +125,7 @@ class DraftTT:
         self._mm_cache = {}
         self.mm_explicit = 0  # matmuls issued with an explicit program config (a test hook)
         self.n = lanes * self.R
+        self.tiles = max(1, -(-self.n // 32))  # 32-row tiles of the block rows (D-796: 2 at B 8 x R 8 = 64)
         self.allreduce = allreduce or (lambda x: x)
         self.ckc = ttnn.init_device_compute_kernel_config(
             dev.arch(),
@@ -522,7 +523,7 @@ class DraftTT:
 
     def _walk_out(self):
         return ttnn.from_torch(
-            torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+            torch.zeros(1, 1, 1, out_words(self.lanes, self.R - 1), dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=RM,
             device=self.dev,

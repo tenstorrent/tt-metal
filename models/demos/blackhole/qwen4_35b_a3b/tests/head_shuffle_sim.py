@@ -22,11 +22,12 @@ ap = argparse.ArgumentParser()
 ap.add_argument(
     "--rows", type=int, default=8, help="D-759: block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: B = 32 / R lanes)"
 )
+ap.add_argument("--tiles", type=int, default=1, help="D-796: 32-row tiles of the projections (2 = 64 rows: B 8 x R 8)")
 ap.add_argument(
     "--mutant", default="", help="'rows8' = the op built with rows 8 whatever --rows says (must FAIL for --rows < 8)"
 )
 a = ap.parse_args()
-R, BF = a.rows, 32 // a.rows
+R, BF = a.rows, 32 * a.tiles // a.rows
 t0 = time.time()
 dev = open_dev()
 rng = np.random.default_rng(11)
@@ -50,20 +51,21 @@ for B, nh, hd, off_tiles, W, cores in (
     op = HeadShuffle(dev, B, nh, hd, cores=cores, rows=R)
     if a.mutant == "rows8":
         op.kernel_rows = 8  # the kernel built for 8-row lanes: must fail for R < 8
-    x = torch.from_numpy(rng.standard_normal((32, W)).astype(np.float32)).to(torch.bfloat16).float().numpy()
+    NR = 32 * op.NT
+    x = torch.from_numpy(rng.standard_normal((NR, W)).astype(np.float32)).to(torch.bfloat16).float().numpy()
     if B < BF:
         x[B * R :] = 0
-    got = ttnn.to_torch(op.split(up(x.reshape(1, 1, 32, W)), off_tiles)).float().numpy().reshape(B, nh * R, hd)
+    got = ttnn.to_torch(op.split(up(x.reshape(1, 1, NR, W)), off_tiles)).float().numpy().reshape(B, nh * R, hd)
     ref = reference_split(x, B, nh, hd, off_tiles * 32, rows=R)
     n += 1
     if not np.array_equal(got, ref):
         bad.append(("split", B, nh, off_tiles))
     am = torch.from_numpy(rng.standard_normal((B, nh * R, hd)).astype(np.float32)).to(torch.bfloat16).float().numpy()
-    got = ttnn.to_torch(op.merge(up(am.reshape(B, 1, nh * R, hd)))).float().numpy().reshape(32, nh * hd)
+    got = ttnn.to_torch(op.merge(up(am.reshape(B, 1, nh * R, hd)))).float().numpy().reshape(NR, nh * hd)
     n += 1
     if not np.array_equal(got, reference_merge(am, B, nh, hd, rows=R)):
         bad.append(("merge", B, nh))
-    rt = ttnn.to_torch(op.merge(op.split(up(x.reshape(1, 1, 32, W)), off_tiles))).float().numpy().reshape(32, nh * hd)
+    rt = ttnn.to_torch(op.merge(op.split(up(x.reshape(1, 1, NR, W)), off_tiles))).float().numpy().reshape(NR, nh * hd)
     n += 1
     if not np.array_equal(rt, x[:, off_tiles * 32 : off_tiles * 32 + nh * hd]):
         bad.append(("roundtrip", B, nh))

@@ -151,7 +151,7 @@ def cfg_of(B: int, W: int) -> I.Cfg:
 def shift_matrices(cfg: I.Cfg) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
     """``(ups, downs, keep)`` as ``mtp_k.shift_matrices`` for W groups: ``ups[j-1] @ x`` moves compact rows ``j B .. j B + B - 1`` to ``0 .. B - 1`` (rest zero), ``downs[j-1] @ x`` the reverse, ``keep`` [32, 1]
     = 1 on rows < B.  Bit-equal to ``mtp_k.shift_matrices(k, B)`` at W <= 4 (tests)."""
-    B, W, T = cfg.B, cfg.W, I.TILE_ROWS
+    B, W, T = cfg.B, cfg.W, cfg.tile_rows
     ups, downs = [], []
     for j in range(1, W):
         up, dn = torch.zeros(T, T), torch.zeros(T, T)
@@ -169,7 +169,7 @@ def dead_fill_matrix(cfg: I.Cfg) -> torch.Tensor:
     """0/1 [32, 32]: identity on the live rows ``< B W``, compact row 0 on the padded rows (K-C: the MoE input of a padded row IS live row 0's, so it routes by row 0's logits and adds no expert).  Equals
     ``mtp_vk.dead_fill_matrix(k, B)`` (tests); the identity at B W = 32 ((4, 8), (8, 4): no padded row, the fill is off).
     """
-    T, n = I.TILE_ROWS, cfg.rows
+    T, n = cfg.tile_rows, cfg.rows
     fill = torch.zeros(T, T)
     fill[:n, :n] = torch.eye(n)
     fill[n:, I.PAD_SOURCE_ROW] = 1
@@ -179,7 +179,7 @@ def dead_fill_matrix(cfg: I.Cfg) -> torch.Tensor:
 def lane_perm_canonical(cfg: I.Cfg, pair: int) -> np.ndarray:
     """0/1 [32, 32] composite of the canonical-rows 1x4 chain (row0 = 0 on every chip: lane row ``W i + j`` of user i of the pair, NO ``16 pair`` offset; ``mtp_v2.lane_perm_matrix(canonical=True)``'s
     generalisation): ``(P @ x)[lane row] = x[compact row j B + u]``, every other row zero."""
-    P = np.zeros((I.TILE_ROWS, I.TILE_ROWS), dtype=np.float32)
+    P = np.zeros((cfg.tile_rows, cfg.tile_rows), dtype=np.float32)
     for i, u in enumerate(I.users_of_pair(cfg, pair)):
         for j in range(cfg.W):
             P[cfg.W * i + j, I.compact_row(cfg, u, j)] = 1
@@ -212,7 +212,7 @@ def stash_taps(W: int) -> int:
 
 # ---- opts / sizes ---------------------------------------------------------------------------------------------------------------------------------------------
 def check_served(B: int, W: int) -> I.Cfg:
-    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4, B = 16 with W = 2."""
+    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4, B = 16 with W = 2; with ``QWEN4_WIDE_ROWS64=1`` also (8, W = 8), with ``QWEN4_WIDE_ROWS128=1`` (16, W = 8) (D-796)."""
     return I.compile_cfg(B, W - 1)
 
 

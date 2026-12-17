@@ -34,8 +34,12 @@ void kernel_main() {
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     constexpr uint32_t ROWS = get_compile_time_arg_val(
         dst_args.next_compile_time_args_offset());  // rows per lane R (8: B = 4; 4: B = 8; 2: B = 16)
+    // D-796: width in tiles of the projections tensor (the tile-row page stride of a 64-row src / dst); lanes per
+    // 32-row tile LT = 32 / R, tile rows NT = ceil(B / LT) (1 for every 32-row geometry)
+    constexpr uint32_t PW = get_compile_time_arg_val(dst_args.next_compile_time_args_offset() + 1);
     static_assert(
-        ROWS >= 1 && 32 % ROWS == 0 && B >= 1 && B * ROWS <= 32, "B lanes of R rows fill (at most) one 32-row tile");
+        ROWS >= 1 && 32 % ROWS == 0 && B >= 1 && B * ROWS <= 64, "B lanes of R rows fill at most two 32-row tiles");
+    constexpr uint32_t LT = 32 / ROWS, NT = (B + LT - 1) / LT;
     constexpr uint32_t HPT = 32 / ROWS;  // heads per attention tile (rows h * R + j of a 32-row tile)
     constexpr uint32_t NRT = (NH + HPT - 1) / HPT, rows = ROWS, tile_bytes = 2048, l1_align = 64;
     constexpr uint32_t MAXSRC = HPT > B ? HPT : B;
@@ -51,20 +55,24 @@ void kernel_main() {
     const uint32_t base = (cb.get_write_ptr() + l1_align - 1) & ~(l1_align - 1);
     const CoreLocalMem<volatile uint32_t> d(base);
     for (uint32_t unit = unit0; unit < unit0 + count; ++unit) {
-        uint32_t dst_page, a, b;  // MODE 0: a = u, b = rt; MODE 1: a = h
+        uint32_t dst_page, a, b, t;  // MODE 0: a = u, b = rt; MODE 1: a = h, t = projections tile row
         if (MODE == 0) {
             a = unit / (NRT * HT);
             b = (unit / HT) % NRT;
+            t = a / LT;
         } else {
-            a = unit / HT;
+            a = (unit / HT) % NH;
             b = 0;
+            t = unit / (NH * HT);
         }
         const uint32_t c = unit % HT;
         // MODE 0: the heads b * HPT .. of this tile row (the last tile row may hold fewer); MODE 1: one source tile per
         // lane
-        const uint32_t nsrc = MODE == 0 ? (NH - b * HPT < HPT ? NH - b * HPT : HPT) : B;
+        const uint32_t nsrc =
+            MODE == 0 ? (NH - b * HPT < HPT ? NH - b * HPT : HPT) : (B - t * LT < LT ? B - t * LT : LT);
         for (uint32_t i = 0; i < nsrc; ++i) {
-            const uint32_t page = MODE == 0 ? SRC_OFF + (b * HPT + i) * HT + c : (i * NRT + a / HPT) * HT + c;
+            const uint32_t page =
+                MODE == 0 ? t * PW + SRC_OFF + (b * HPT + i) * HT + c : ((t * LT + i) * NRT + a / HPT) * HT + c;
             noc.async_read(
                 src,
                 CoreLocalMem<uint32_t>(base + (1 + i) * tile_bytes),
@@ -83,7 +91,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < nsrc; ++i) {
             const CoreLocalMem<volatile uint32_t> s(base + (1 + i) * tile_bytes);
             for (uint32_t j = 0; j < rows; ++j) {
-                const uint32_t rs = MODE == 0 ? a * rows + j : (a % HPT) * rows + j;  // source row
+                const uint32_t rs = MODE == 0 ? (a % LT) * rows + j : (a % HPT) * rows + j;  // source row
                 const uint32_t rd = MODE == 0 ? i * rows + j : i * rows + j;        // destination row
                 const uint32_t so = ((rs >> 4) * 512 + (rs & 15) * 16) / 2,
                                dof = ((rd >> 4) * 512 + (rd & 15) * 16) / 2;
@@ -94,7 +102,7 @@ void kernel_main() {
                 }
             }
         }
-        dst_page = MODE == 0 ? (a * NRT + b) * HT + c : a * HT + c;
+        dst_page = MODE == 0 ? (a * NRT + b) * HT + c : t * PW + a * HT + c;
         noc.async_write(
             CoreLocalMem<uint32_t>(base),
             dst,

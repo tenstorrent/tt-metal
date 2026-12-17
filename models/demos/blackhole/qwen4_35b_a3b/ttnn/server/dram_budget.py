@@ -69,6 +69,21 @@ def draft_bytes(B: int = 4) -> int:
     return DRAFT_WEIGHTS_BYTES + DRAFT_HEAD_BYTES + iface.ring_bytes_per_chip(B) + DRAFT_EXTRA_BYTES
 
 
+def gdn_round_bytes(B: int, W: int, strategy: str = "chunk") -> int:
+    """D-796: per-chip DRAM of the GDN state a W-row round of B users keeps for its commit, 30 layers.  ``chunk`` (V2: ``ring_stack`` + pending records, what every spec window boots with ``QWEN4_WIDE_GDN=chunk``;
+    ``ring_stack`` is 32 rows x (W + 3) pages per tile, so it scales with the 32-row tiles of the carrier, the records with B): 0.048 GiB at (4, 8), 0.096 GiB at (8, 8), 0.19 GiB at (16, 8).
+    ``dense`` (V1 snapshot slab, the serial-GDN fallback): (W - 1) x B x 8 x 64 KiB x 30 = 0.41 GiB at (4, 8), 0.82 at (8, 8), 1.64 at (16, 8): at (8, 8) it is 0.47 GiB more than (8, 4), the whole headroom of the B = 8 spec entry.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan, iface
+
+    if strategy == "dense":
+        return iface.snapshot_bytes_per_chip(W, B)
+    if strategy != "chunk":
+        raise ValueError(f"GDN round strategy {strategy!r}: chunk | dense")
+    b = chunk_plan.buffer_bytes(B, W)
+    return iface.GDN_LAYERS * (b["ring_stack"] * -(-B * W // TILE) + b["rec"])
+
+
 def ring_record_bytes() -> int:
     """One record's ring image(s) on one chip."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
@@ -124,6 +139,14 @@ def usage(o) -> dict:
             ring_arena=slots() * ring_record_bytes(),
             min_pages=reserved_pages(users) + ctx // PAGE,
         )
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import wide
+
+        k = wide.spec_k()
+        if (
+            o.live * (1 + k) > TILE
+        ):  # multi-tile verify (QWEN4_WIDE_ROWS64 / ROWS128): the chunk GDN state is charged to ``other`` (flag off: unchanged)
+            u["gdn_round"] = gdn_round_bytes(o.live, 1 + k)
+            u["other"] += u["gdn_round"]
     return u
 
 

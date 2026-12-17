@@ -35,6 +35,10 @@ void kernel_main() {
     constexpr uint32_t LANE_R = get_named_compile_time_arg_val(
         "lane_rows");  // block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: D-759), a power of two
     static_assert(LANE_R >= 1 && LANE_R <= 32 && (LANE_R & (LANE_R - 1)) == 0, "lane rows: a power of two");
+    // D-796: a unit is a tile (tile row t, channel tile column c) of x [1, 1, 32 * NT, H]; unit = t * TILES + c (NT =
+    // 1: unit = c, the shipped kernel)
+    constexpr uint32_t TILES = get_named_compile_time_arg_val("tiles");
+    constexpr uint32_t DW = 4 * G / 32;  // tile columns of D
     constexpr uint32_t cb_x = get_named_compile_time_arg_val("cb_x");
     constexpr uint32_t cb_xs = get_named_compile_time_arg_val("cb_xs");
     constexpr uint32_t cb_e0 = get_named_compile_time_arg_val("cb_e0");
@@ -59,7 +63,8 @@ void kernel_main() {
                          ~(l1_align - 1);  // [D tile k = 0][D tile k = 1][base row k = 0][base row k = 1]
     const uint32_t s_d0 = scr, s_d1 = scr + d_tile, s_b0 = scr + 2 * d_tile, s_b1 = s_b0 + base_bytes;
 
-    for (uint32_t c = first; c < first + units; ++c) {
+    for (uint32_t unit = first; unit < first + units; ++unit) {
+        const uint32_t c = unit % TILES, trow = unit / TILES;
         X.reserve_back(1);
         XS.reserve_back(1);
         E0.reserve_back(1);
@@ -69,12 +74,12 @@ void kernel_main() {
         // the D tile column that holds the groups of this channel tile, for each tap (blk = 2 m + k; its G groups start
         // at column blk * G)
         const uint32_t g0 = (c * 32) / GS;  // first group of the tile
-        const uint32_t tc0 = ((2 * m) * G + g0) / 32, tc1 = ((2 * m + 1) * G + g0) / 32;
+        const uint32_t tc0 = trow * DW + ((2 * m) * G + g0) / 32, tc1 = trow * DW + ((2 * m + 1) * G + g0) / 32;
         noc.async_read(
             xt,
             CoreLocalMem<uint32_t>(X.get_write_ptr()),
             x_tile,
-            {.page_id = c, .offset_bytes = 0},
+            {.page_id = unit, .offset_bytes = 0},
             {.offset_bytes = 0});
         noc.async_read(
             dt, CoreLocalMem<uint32_t>(s_d0), d_tile, {.page_id = tc0, .offset_bytes = 0}, {.offset_bytes = 0});

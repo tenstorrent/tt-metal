@@ -117,11 +117,14 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 
 def lane_shifts(shift, B: int, h: int, g: int = 2) -> list[int]:
     """The 32 per-lane rope shifts ``S`` of the full tile in the layout of ``lane_positions`` (user u: all ``g`` rows (2 = k 1; K + 1 of the k / wide rounds: lane ``16 pair + g i + j``) at ``shift[u]``; dead lanes 0): image requests (D-329), ``QsaShard.set_rope_shift``."""
-    ls = [0] * ROWS
+    pl = 16 * max(
+        1, -(-B * g // ROWS)
+    )  # lanes per pair: 16 per 32-row tile (D-796: B = 8, g = 8 -> 32 lanes per pair, 64 in all)
+    ls = [0] * (2 * pl)
     for pair in (0, 1):
         for k, u in enumerate(users_of_pair(pair, B, h)):
             for r in range(g):
-                ls[16 * pair + g * k + r] = int(shift[u])
+                ls[pl * pair + g * k + r] = int(shift[u])
     return ls
 
 
