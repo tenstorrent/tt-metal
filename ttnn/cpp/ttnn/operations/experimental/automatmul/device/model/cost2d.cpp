@@ -5925,9 +5925,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     continue;
                 }
                 const int64_t nb = Kt / ibw;
-                const int64_t s1 = nb * q > 1 ? 3 : 1;
+                // SPM2: the weight's read-ahead slots: sparse_in1_slots' Q_RD depth, else as many as the CBs leave
+                // (at least the old three; checked per candidate below)
+                const int64_t s1_want = sparse_in1_slots(uint32_t(nb * q), uint32_t(ibw * pcn));
                 for (int res = 0; res <= res_max; ++res) {
-                const int64_t s0 = res ? nb : s1;
+                const int64_t s0 = res ? nb : (nb * q > 1 ? 3 : 1);  // (the in0 sender's slots)
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
                         continue;
@@ -5944,10 +5946,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // CBs as plan_batched (the resident activation: its whole row block), plus each reader's mask
                     // scratch (build_sparse_program, sparse_scratch_bytes) and one zero tile for the fill
                     // (SPM: the indexed bias, two items' bias rows and the bias pass's fp32 scratch)
-                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
-                                      double(Mt * pcn) * (ocb + ptb) + sp_cb + (sp.zero_fill ? ocb : 0.0) +
-                                      (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
-                    if (cb > double(budget)) {
+                    const double cb_rest = double(Mt * ibw * s0) * atb + double(Mt * pcn) * (ocb + ptb) + sp_cb +
+                                           (sp.zero_fill ? ocb : 0.0) +
+                                           (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
+                    const double slot_b = double(pcn * ibw * w_tb);
+                    const int64_t s1_fit = slot_b > 0 ? int64_t((double(budget) - cb_rest) / slot_b) : s1_want;
+                    const int64_t s1 = std::min<int64_t>(s1_want, s1_fit);
+                    if (s1 < std::min<int64_t>(s1_want, 3)) {
                         continue;
                     }
                     const double nreq1 = double(ibw * pcn);
@@ -6038,6 +6043,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.bq = uint32_t(q);  // the most active items a group can get (the upper bound's)
                         ch.cfg.bg = uint32_t(G);
                         ch.cfg.sp_res = res != 0;
+                        ch.cfg.sp_s1 = uint32_t(s1);
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;

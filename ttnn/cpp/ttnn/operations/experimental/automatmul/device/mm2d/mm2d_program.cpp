@@ -338,6 +338,7 @@ static Mm2dProgram build_sparse_program(
              "automatmul sparse: item space {} (E {}, k {}, pages {})", sp.T, sp.E, sp.k, sp.pages);
     const uint32_t nb = Kt / ibw, pcm = Mt;
     const uint32_t dbuf = nb * qmax > 1 ? 3 : 1;
+    const uint32_t dbuf1 = sp.in1_slots ? sp.in1_slots : sparse_in1_slots(nb * qmax, ibw * pcn);  // SPM2: read-ahead
     // SPM: the resident activation: the in0 CB is the row block (one slot per K block), same-row items replay it
     TT_FATAL(!sp.res || sp.D0 != 1, "automatmul sparse: a resident activation needs items that share a row block");
     const uint32_t dbuf0 = sp.res ? nb : dbuf;
@@ -464,7 +465,7 @@ static Mm2dProgram build_sparse_program(
         }
         k.named_compile_time_args = {{"Kt", Kt},          {"NF", NF},           {"Mt", Mt},
                                      {"ibw", ibw},        {"pcn", pcn},         {"sh", sh},
-                                     {"sw", sw},          {"in1_nslot", dbuf},  {"w_experts", w.batch},
+                                     {"sw", sw},          {"in1_nslot", dbuf1},  {"w_experts", w.batch},
                                      {"sp_zero", sp.zero_fill ? 1u : 0u},     {"cb_in1", 1},
                                      {"cb_out", 4},       {"cb_sparsity", 7},   {"cb_zero", 8},
                                      {"cb_bias", 3}};
@@ -505,7 +506,7 @@ static Mm2dProgram build_sparse_program(
         pd.kernels.push_back(std::move(k));
     }
     pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
-    pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    pd.cbs.push_back(cb(pcn * ibw * dbuf1 * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb, tdesc));
     pd.cbs.push_back(cb(pcm * pcn * part_tb, all, 5, tt::DataFormat::Float32, part_tb, tdesc));
     pd.cbs.push_back(cb(sp_cb0, all, 6, tt::DataFormat::UInt32, sp_cb0));
