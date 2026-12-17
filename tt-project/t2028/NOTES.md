@@ -117,10 +117,10 @@ Next:
   If the chain is still held at 20:00 PST: `ttp obligation progress o1099`, read the lane's free space and the
   coordinator's newest update, and wait again on the chain.
 
-## State at 18:15 PST: blx04 freed, old 10Eros rendered
+## State at 18:13 PST: blx04 freed, old 10Eros rendered
 - blx04's stream ended about 18:07 PST; the chain started (prompt check 18:07:57 PST), J1 = broker job 256 (submitted
   18:10:41 PST, completed exit 0 at 18:12:42 PST, 121 s booked by the chain): out/q7a/clip-q4-s42.mp4, tree c3aa12b56948.
-- Delivery of old 10Eros started detached at 18:14 PST: t2028-after-q4 (after2028.sh, marker out/q7a/done-q4-s42.json,
+- Delivery of old 10Eros started detached at 18:13 PST: t2028-after-q4 (after2028.sh, marker out/q7a/done-q4-s42.json,
   note 3/n); log and rc in runs/8199/t2028-after-q4.{log,rc}.
 - J2 (full H3 50) waits its turn at blx04 behind another FastH3 job (one FastH3 job at a time); the chain retries its
   submit every 30 s and touches /home/smarton/fasth3/data/t2028/chain.done at its end.
