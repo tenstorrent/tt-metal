@@ -87,6 +87,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     {
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        START_PERF_MEASURE("UNTILIZE_INIT")
+        PROFILER_SYNC();
+    }
+
+    {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -122,6 +128,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+    {
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        ZONE_SCOPED("UNINIT")
+        PROFILER_SYNC();
+    }
 }
 #endif
 
@@ -149,6 +160,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_reconfig_remap_wrapper_(true /* remap_enable */);
+        PROFILER_SYNC();
+    }
+
+    {
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        START_PERF_MEASURE("UNTILIZE_INIT")
         PROFILER_SYNC();
     }
 
@@ -225,6 +242,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+    {
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        ZONE_SCOPED("UNINIT")
+        PROFILER_SYNC();
+    }
 }
 
 #endif
@@ -265,6 +287,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
             formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
+        PROFILER_SYNC();
+    }
+
+    {
+        // Production re-arms untilize separately from the hw configure (pool once per tilize round, topk per block).
+        START_PERF_MEASURE("UNTILIZE_INIT")
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM, num_faces);
         PROFILER_SYNC();
     }
@@ -299,7 +327,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_pack_untilize_uninit_wrapper_(formats.pack_src, TEST_FACE_R_DIM);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_pack_untilize_uninit_wrapper_(formats.pack_src, TEST_FACE_R_DIM);
+        PROFILER_SYNC();
+    }
 }
 
 #endif
