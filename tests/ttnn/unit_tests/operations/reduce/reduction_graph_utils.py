@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from math import prod
+from math import ceil, prod
 import re
 
 import pytest
@@ -39,7 +39,7 @@ def assert_width_shard_placement(device, data, shards, op):
     assert counts == {workers}, f"Expected {workers} workers for {shards} shards per tile row, got {counts}"
     if shards > 1:
         # Bound per-core L1 usage without depending on buffer order or a particular core grid.
-        input_tiles = data.padded_shape[-1] // 32 // shards + 1  # Includes the common anchor.
+        input_tiles = ceil(data.padded_shape[-1] / (32 * shards)) + 1  # Longest shard and common anchor.
         state_tiles = 1 + shards  # One local tile and one gathered tile per shard.
         max_bytes = (input_tiles + state_tiles + 1) * 32 * 32 * 4  # Includes the FP32 output.
         assert sum(int(buf["size"]) for buf in buffers) <= max_bytes

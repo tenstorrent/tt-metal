@@ -144,10 +144,12 @@ ALWI void two_pass_stats_finish_mean_offset(std::uint32_t reciprocal_bits) {
  * @brief Accumulate (input - anchor - mean_offset)^2 using two accumulators.
  * @note Call @ref two_pass_stats_finish_mean_offset before this pass. Do not pair this helper with
  *       `two_pass_stats_finish_shifted_mean<true, true>`, which already includes the anchor in the mean.
- * @param input_dst_idx Index of a full transposed input tile in DST.
+ * @param input_dst_idx Index of the transposed input tile in DST.
+ * @param num_rows Number of valid rows from the start of the tile (0 to 32).
  */
-ALWI void two_pass_stats_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(input_dst_idx)));
+ALWI void two_pass_stats_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx, std::uint32_t num_rows = 32) {
+    ASSERT(num_rows <= TILE_HEIGHT);
+    MATH((llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(input_dst_idx, num_rows)));
 }
 
 /**

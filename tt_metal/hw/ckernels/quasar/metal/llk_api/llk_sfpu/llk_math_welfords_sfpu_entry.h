@@ -263,7 +263,7 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(const std::uint32_t recip
 void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_bits);
 
 [[gnu::error("two_pass_stats_accumulate_anchored_m2_tile is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx);
+void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx, std::uint32_t num_rows);
 
 [[gnu::error("two_pass_stats_fold_accumulator_block is not supported on Quasar")]]
 void llk_math_two_pass_sfpu_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last);

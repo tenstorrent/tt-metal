@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -9,7 +10,7 @@ from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import DestAccumulation, DestSync
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import DEST_SYNC, generate_input_dim
+from helpers.test_variant_parameters import DEST_SYNC, IN_TILE_DIMS, generate_input_dim
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import result_tensor
 
@@ -19,7 +20,8 @@ SHARDS = 2
 TILES_PER_SHARD = 2
 
 
-def test_sfpu_welfords_two_pass():
+@pytest.mark.parametrize("valid_rows", [TILE_DIM, 17])
+def test_sfpu_welfords_two_pass(valid_rows):
     """Fold two blocks per shard, then merge the compact states in a shared anchor frame."""
     fmt = DataFormat.Float32
     input_tiles = SHARDS * TILES_PER_SHARD
@@ -27,14 +29,17 @@ def test_sfpu_welfords_two_pass():
     rows = torch.arange(input_tiles * TILE_DIM, dtype=torch.float32)[:, None]
     cols = torch.arange(TILE_DIM, dtype=torch.float32)
     # Vary the block means by column. All offsets and M2 values are exactly representable.
-    x = 2.0**20 + (rows % 4 + (rows // TILE_DIM) * (cols + 1)) / 8
+    x = 2.0**20 + (rows % TILE_DIM + (rows // TILE_DIM) * (cols + 1)) / 8
 
-    # Two constant shards of 64 samples: delta^2 = 2^-128 flushes on SFPU,
-    # but the weighted M2 correction (32 * delta) * delta = 2^-123 is normal.
+    # For two constant shards, delta^2 = 2^-128 flushes on SFPU, but the
+    # weighted M2 correction is normal (2^-123 for full tiles).
     x[:rows_per_shard, 0] = 0
     x[rows_per_shard:, 0] = 2.0**-64
 
-    shifted = x.double() - x[0].double()
+    # Row 17 starts a new face and a new four-row SFPU block.
+    valid = rows[:, 0] % TILE_DIM < valid_rows
+    x[~valid] = torch.nan
+    shifted = x[valid].double() - x[0].double()
     mean = shifted.mean(dim=0)
     m2 = (shifted - mean).square().sum(dim=0)
     expected = torch.stack((mean, m2))
@@ -48,6 +53,7 @@ def test_sfpu_welfords_two_pass():
             generate_input_dim(
                 dims, [TILE_DIM, TILE_DIM], block_rt_dim=TILES_PER_SHARD
             ),
+            IN_TILE_DIMS(in0_r_dim=valid_rows),
             DEST_SYNC(DestSync.Full),
         ],
         runtimes=[],

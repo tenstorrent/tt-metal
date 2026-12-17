@@ -462,9 +462,10 @@ def test_welford_cache_reuse_across_scalars(device, isolate_program_cache, op, d
 
 @pytest.mark.merge_gate
 @pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
-def test_var_width_shard_cache_reuse_across_scalars(device, isolate_program_cache):
-    # Eight shards with eight tiles each: the leaf fits in a single accumulation block.
-    values = torch.randn((32, 2048), generator=torch.Generator().manual_seed(69121))
+@pytest.mark.parametrize("width", [2048, 2049])
+def test_var_width_shard_cache_reuse_across_scalars(device, isolate_program_cache, width):
+    # Only the extra column at width 2049 requires a second accumulation block on the last shard.
+    values = torch.randn((32, width), generator=torch.Generator().manual_seed(69121))
     reference = values.double().var(dim=-1, keepdim=True, correction=0)
     tensor = ttnn.from_torch(values, layout=ttnn.TILE_LAYOUT, device=device)
     for scalar in (1.0, -2.5, 0.0):

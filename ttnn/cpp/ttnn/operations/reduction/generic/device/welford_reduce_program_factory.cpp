@@ -11,6 +11,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "welford_reduce_device_operation.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <cstdint>
 
@@ -111,12 +112,14 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     // hash, so the streaming and replay programmes remain distinct cache entries as the available L1 span changes.
     const auto usable_l1 = ttnn::operations::core::usable_program_l1_capacity(tensor_arg.device());
     plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    // The last tile may contain padding, but every shard needs at least one valid sample.
+    const bool width_has_no_empty_tiles = plan.Wt == tt::div_up(plan.W, plan.tile_width);
     // Width groups use consecutive cores from the full grid. A custom manager can split
     // a group across sub-devices or leave some of those workers outside its partitions.
     const auto* device = tensor_arg.device();
     if ((arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0) && plan.reduce_w &&
         plan.input_format == DataFormat::Float32 && plan.output_format == DataFormat::Float32 &&
-        plan.fp32_dest_acc_en && plan.tile_width == 32 && plan.tile_height == 32 && plan.W == plan.W_padded &&
+        plan.fp32_dest_acc_en && plan.tile_width == 32 && plan.tile_height == 32 && width_has_no_empty_tiles &&
         !operation_attributes.sub_core_grids &&
         device->get_active_sub_device_manager_id() == device->get_default_sub_device_manager_id()) {
         // At higher grid occupancy the gather cost moves the crossover to wider rows.
@@ -126,16 +129,16 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
         constexpr std::uint32_t four_shard_min_tiles = 64;
 
         const auto grid = device->compute_with_storage_grid_size();
-        // Split each output only when enough cores are idle to give every shard a full-width tile range.
+        // Assign a separate core to every shard of every tile row.
         for (auto shards : {8u, 4u}) {
             const std::uint32_t min_tiles = plan.num_work_units <= width_shard_low_occupancy_units
                                                 ? low_occupancy_min_tiles
                                                 : (shards == 8 ? eight_shard_min_tiles : four_shard_min_tiles);
-            if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards || plan.Wt % shards != 0) {
+            if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards) {
                 continue;
             }
-            // Replayed input, common anchor, one local state, one state per shard and the output.
-            const auto fp32_pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 1 + shards;
+            // All cores reserve space for the longest shard, anchor, local state and gathered states.
+            const auto fp32_pages = static_cast<std::uint64_t>(tt::div_up(plan.Wt, shards)) + 1 + 1 + shards;
             if (fp32_pages * plan.input_tile_size + plan.output_tile_size < usable_l1) {
                 plan.width_shards = shards;
                 plan.use_l1_replay = true;

@@ -97,11 +97,12 @@ inline void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_b
  * @brief Accumulate squared residuals using the retained anchor and mean offset.
  * @note Call @ref llk_math_two_pass_sfpu_finish_mean_offset before this pass.
  *       @ref llk_math_two_pass_sfpu_finish_shifted_mean produces a full mean even when retaining the anchor.
- * @param input_dst_idx DST tile containing a full transposed input tile.
+ * @param input_dst_idx DST tile containing the transposed input.
+ * @param num_rows Number of valid rows from the start of the tile.
  */
-inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
+inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx, std::uint32_t num_rows) {
     SAN_HOOK(unsupported());
-    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_accumulate_anchored_m2_tile_, input_dst_idx);
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_accumulate_anchored_m2_tile_, input_dst_idx, num_rows);
 }
 
 /**

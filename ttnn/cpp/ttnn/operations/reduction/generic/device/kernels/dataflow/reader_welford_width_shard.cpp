@@ -12,7 +12,7 @@
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr auto tiles = get_arg(args::tiles);
+    const auto tiles = get_arg(args::max_tiles) - (get_arg(args::shard) < get_arg(args::short_shards));
     constexpr uint32_t read_block_tiles = 8;
     const auto src = TensorAccessor(tensor::src);
     const Noc noc;

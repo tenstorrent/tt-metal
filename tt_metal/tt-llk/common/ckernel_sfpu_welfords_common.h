@@ -509,18 +509,27 @@ sfpi_inline void _two_pass_accumulate_m2_dual_block_()
  * Load and process the intersection of a tile row range with one four-row block.
  * @tparam accumulate_m2 Selects centred-M2 rather than shifted-sum accumulation.
  * @tparam dual_accumulator Enables the second sum or M2 dependency chain.
- * @tparam shifted_mean Marks the only supported pass-one mode.
+ * @tparam subtract_anchor Subtract the anchor for shifted sums or for M2 centred on a mean offset.
  * @tparam I Tile face-row index.
  * @tparam J Four-row block index within the face row.
  */
-template <bool accumulate_m2, bool dual_accumulator, bool shifted_mean, std::uint32_t I, std::uint32_t J>
+template <bool accumulate_m2, bool dual_accumulator, bool subtract_anchor, std::uint32_t I, std::uint32_t J>
 sfpi_inline void _two_pass_block_rows_(std::uint32_t start_row, std::uint32_t end_row)
 {
-    static_assert(accumulate_m2 || shifted_mean, "plain-sum accumulation is not a supported two-pass state");
+    static_assert(accumulate_m2 || subtract_anchor, "plain-sum accumulation is not a supported two-pass state");
     TWO_PASS_BLOCK_ROW_INTERSECTION(I, J);
     _welfords_load_block_<I, J>();
     if constexpr (accumulate_m2)
     {
+        if constexpr (subtract_anchor)
+        {
+            static_assert(dual_accumulator, "anchored M2 requires the dual accumulators");
+            // Subtract the shared anchor first. The dual-M2 helper then subtracts the shard's mean offset in LREG4.
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG2, ckernel::p_sfpu::LREG2, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LREG3, 0);
+        }
         if (first == 0 && last == 4)
         {
             if constexpr (dual_accumulator)
@@ -774,33 +783,22 @@ sfpi_inline void _two_pass_finish_mean_offset_(std::uint32_t reciprocal_bits)
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, 0);
 }
 
-template <std::uint32_t I, std::uint32_t J>
-sfpi_inline void _two_pass_accumulate_anchored_m2_block_()
-{
-    _welfords_load_block_<I, J>();
-    // Subtract the shared anchor first. The dual-M2 helper then subtracts the shard's mean offset in LREG4.
-    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, 0);
-    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, 0);
-    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG2, ckernel::p_sfpu::LREG2, 0);
-    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LREG3, 0);
-    _two_pass_accumulate_m2_dual_block_();
-}
-
 /**
- * @brief Accumulate squared residuals from a full tile using the anchor and mean offset.
+ * @brief Accumulate squared residuals from the first num_rows rows using the anchor and mean offset.
  * @note Call @ref _two_pass_finish_mean_offset_ before this pass. Do not pair this helper with
  *       `_two_pass_finish_shifted_mean_<true, true>` because the anchor would be subtracted twice.
+ * @param num_rows Number of valid rows in the transposed tile (0 to 32).
  */
-sfpi_inline void _two_pass_accumulate_anchored_m2_tile_()
+sfpi_inline void _two_pass_accumulate_anchored_m2_tile_(std::uint32_t num_rows)
 {
-    _two_pass_accumulate_anchored_m2_block_<0, 0>();
-    _two_pass_accumulate_anchored_m2_block_<0, 1>();
-    _two_pass_accumulate_anchored_m2_block_<0, 2>();
-    _two_pass_accumulate_anchored_m2_block_<0, 3>();
-    _two_pass_accumulate_anchored_m2_block_<1, 0>();
-    _two_pass_accumulate_anchored_m2_block_<1, 1>();
-    _two_pass_accumulate_anchored_m2_block_<1, 2>();
-    _two_pass_accumulate_anchored_m2_block_<1, 3>();
+    _two_pass_block_rows_<true, true, true, 0, 0>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 1>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 2>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 3>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 0>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 1>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 2>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 3>(0, num_rows);
 }
 
 /**

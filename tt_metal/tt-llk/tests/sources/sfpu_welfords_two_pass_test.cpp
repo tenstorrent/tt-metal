@@ -77,7 +77,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     _llk_math_eltwise_unary_datacopy_uninit_<BroadcastType::NONE, unpack_to_dest>();
 
-    constexpr float count = TILES_PER_SHARD * TILE_R_DIM;
+    // Unpack full tiles, but exclude the padding in both passes.
+    constexpr float count = TILES_PER_SHARD * in0_tile_r_dim;
     _llk_math_two_pass_sfpu_init_();
     for (std::uint32_t shard = 0; shard < SHARDS; ++shard)
     {
@@ -96,13 +97,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _two_pass_update_shifted_rows_<false /*accumulate_m2*/, false /*initialize_anchor*/, true /*dual_accumulator*/>,
                 first_tile + block,
                 0u /*start_row*/,
-                TILE_R_DIM);
+                in0_tile_r_dim);
             _llk_math_welfords_sfpu_params_(_two_pass_fold_accumulator_block_, MEAN_DST, block == 0, block + 1 == TILES_PER_SHARD);
         }
         _llk_math_welfords_sfpu_params_(_two_pass_finish_mean_offset_, 0 /*dst_index0*/, __builtin_bit_cast(std::uint32_t, 1.0f / count));
         for (std::uint32_t block = 0; block < TILES_PER_SHARD; ++block)
         {
-            _llk_math_welfords_sfpu_params_(_two_pass_accumulate_anchored_m2_tile_, first_tile + block);
+            _llk_math_welfords_sfpu_params_(_two_pass_accumulate_anchored_m2_tile_, first_tile + block, in0_tile_r_dim);
             _llk_math_welfords_sfpu_params_(_two_pass_fold_accumulator_block_, MEAN_DST, block == 0, block + 1 == TILES_PER_SHARD);
         }
         _llk_math_welfords_sfpu_params_(_two_pass_store_mean_m2_to_dst_<false /*dual_m2*/, true /*compact*/>, COMPACT_DST + shard);

@@ -118,19 +118,26 @@ def test_std_w_streaming_output_padding_is_finite(device):
 
 
 @pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
-@pytest.mark.parametrize("shards", [4, 8])
-def test_fp32_width_shard_statistics(device, enabled_program_cache, shards):
+@pytest.mark.parametrize(
+    "shards, width",
+    [(4, 4096), (4, 2097), (8, 8192), (8, 8191), (8, 8193), (8, 8224)],
+)
+def test_fp32_width_shard_statistics(device, enabled_program_cache, shards, width):
     grid = device.compute_with_storage_grid_size()
     # One row group beyond eight-way capacity forces the four-way path on either grid.
     four_shard_tile_rows = grid.x * grid.y // 8 + 1
-    shape = (1, 1, 32 * four_shard_tile_rows, 4096) if shards == 4 else (2, 1, 33, 8192)
+    shape = (1, 1, 32 * four_shard_tile_rows, width) if shards == 4 else (2, 1, 33, width)
     generator = torch.Generator().manual_seed(69121)
     values = torch.randn(shape, generator=generator) + 65536
     values += (torch.arange(shape[-1]) // 512) * 0.25
     values[..., 0, :] = 65536
     values[..., 1, :] = 65536
     values[..., 1, 0] = 65520
+    values[..., 2, :] = 65536
+    values[..., 2, -1] = 65520
     data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    if width % 32:
+        data = ttnn.fill_implicit_tile_padding(data, -65536.0)
     one_core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
         assert_width_shard_placement(device, data, shards, tt_op)
