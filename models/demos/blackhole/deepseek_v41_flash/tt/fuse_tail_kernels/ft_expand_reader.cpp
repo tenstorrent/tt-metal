@@ -76,6 +76,26 @@ void kernel_main() {
         }
     }
     noc.async_read_barrier();
+#ifdef KFT_FPF
+    // DSV41_KF_TAIL_FPF: projection core r of the NEXT mHC front program streams its weight block (NW tiles) into the
+    // resident L1 buffer while this program waits for the all-reduce; transaction id KFT_FPF_TRID keeps the y read
+    // below independent of it
+    constexpr uint32_t FB = x_args.next_compile_time_args_offset();
+    constexpr uint32_t FPF_NW = get_compile_time_arg_val(FB);
+    constexpr uint32_t FPF_WT = get_compile_time_arg_val(FB + 1);
+    constexpr auto fw_args = TensorAccessorArgs<FB + 2>();
+    const uint32_t fpf_r = get_arg_val<uint32_t>(5);
+    if (fpf_r != 0xFFFFFFFFu) {
+        DeviceZoneScopedN("ER_FPF");
+        const auto fw = TensorAccessor(fw_args, get_common_arg_val<uint32_t>(3), FPF_WT);
+        const uint32_t res = get_common_arg_val<uint32_t>(4);
+        noc_async_read_set_trid(KFT_FPF_TRID);
+        for (uint32_t n = 0; n < FPF_NW; ++n) {
+            noc_async_read(fw.get_noc_addr(fpf_r * FPF_NW + n), res + n * FPF_WT, FPF_WT);
+        }
+        noc_async_read_set_trid(0);
+    }
+#endif
 
     // y from the all-reduce
     uint32_t y_l1;
@@ -94,8 +114,15 @@ void kernel_main() {
             noc_semaphore_wait_min(ps, 1);
             noc_semaphore_set(ps, 0);
             y_l1 = cbs.get_write_ptr();
+#ifdef KFT_FPF
+            noc_async_read_set_trid(KFT_FPF_TRID + 1);
+            noc_async_read(get_noc_addr(partner_x, partner_y, land_base), y_l1, NG * YB);
+            noc_async_read_set_trid(0);
+            noc_async_read_barrier_with_trid(KFT_FPF_TRID + 1);
+#else
             noc_async_read(get_noc_addr(partner_x, partner_y, land_base), y_l1, NG * YB);
             noc_async_read_barrier();
+#endif
         }
     }
 #ifdef FT_ER_FAST
@@ -162,4 +189,9 @@ void kernel_main() {
     // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
     // its start: wait for the ack here.
     noc_async_atomic_barrier();
+#ifdef KFT_FPF
+    if (fpf_r != 0xFFFFFFFFu) {
+        noc_async_read_barrier_with_trid(KFT_FPF_TRID);
+    }
+#endif
 }

@@ -27,6 +27,9 @@ class DSV41Decoder:
         )
         self.groups = groups or {}
         self.step_states = step_states or {}
+        from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+        kft_fpf.link(self.layers)  # DSV41_KF_TAIL_FPF: which front follows each layer
         self.pos = None
         self.ctrl = None  # persistent packed control input [T, 32] int32 per device: col 0 = token id, col 1 = position
         self.rows_cat = None  # persistent packed Engram rows [T,1,1, n_engram * Kin] bf16

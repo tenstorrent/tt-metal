@@ -92,8 +92,10 @@ def mhc_mixes_cn(
     defer=False,
     wbank=False,
     wbf16=False,
+    resident=None,
 ):
     """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)
+    ``resident``: DSV41_KF_TAIL_FPF, the L1 buffer on the projection cores that already holds this program's weight blocks (tt/kft_fpf.py).
     ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it).  ``wbank`` / ``wbf16``: ``wt``
     is the bank-paged (DSV41_MHC_WBANK) / bf16 (DSV41_MHC_WBF16) copy of the projection weights."""
     T, _, n, D = (int(v) for v in x.shape)
@@ -219,10 +221,14 @@ def mhc_mixes_cn(
         rrt,
         None,
         ttnn.ReaderConfigDescriptor(),
-        common=[x.buffer_address(), wt.buffer_address()],
+        common=[x.buffer_address(), wt.buffer_address()]
+        + ([resident.buffer_address()] if resident is not None else []),
     )
     rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
     rdef += [("MHC_WBF16", "1")] if wbf16 else []
+    if resident is not None:
+        assert ff and not xf and not wbf16, "DSV41_KF_TAIL_FPF: the stock-order FRONT_FAST reader only"
+        rdef += [("KFT_FPF", "1")]
     if rdef:
         proj_reader.defines = rdef
     proj_compute = _kernel(
@@ -398,8 +404,15 @@ def mhc_mixes_cn(
         int(xf),
         int(wbank),
         int(wbf16),
+        resident.buffer_address() if resident is not None else -1,
     )
-    ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h] + ([skin] if defer else []) + [rm_t], prog)
+    ttnn.generic_op(
+        [x, pre_in, w4, wt, consts, pre, post, comb, h]
+        + ([skin] if defer else [])
+        + [rm_t]
+        + ([resident] if resident is not None else []),
+        prog,
+    )
     if defer:
         groups = (
             [(g, g * TG, max(0, min(TG, plan.tv - g * TG))) for g in range(len(post_cores))] if par else [(0, 0, T)]

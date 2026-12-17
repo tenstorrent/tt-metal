@@ -57,13 +57,17 @@ def run(gate, sk, h, T):
     # DSV41_ROUTER_SHARED_SEQ=1 (call time): SkinnyShared's bank readers wait until all router cores' weight reads have landed, so the
     # router streams alone and its serial tail (partial reduce, score, top-k) runs under the SkinnyShared stream
     seq = os.environ.get("DSV41_ROUTER_SHARED_SEQ", "0") == "1"
+    # DSV41_KF_TAIL_RS_WAIT=<n> (call time, with SEQ): the bank readers start once n of the router cores' reads have landed instead of all of
+    # them, so the shared-expert stream overlaps the router's last weight blocks. Timing only: the same reads and arithmetic, bit-identical.
+    nwait = int(os.environ.get("DSV41_KF_TAIL_RS_WAIT", "0") or 0)
+    nwait = len(rc) if nwait <= 0 else min(nwait, len(rc))
 
     def build(cores):
         assert not taken & {(c.x, c.y) for c in cores}, "router cores overlap the bank cores"
         if seq:
             phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
             rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs)[0]
-            sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, len(rc)))
+            sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, nwait))
         else:
             rp, sprog = rprog, sk._program(cores, h, MT, out)
         prog = ttnn.merge_program_descriptors([rp, sprog])

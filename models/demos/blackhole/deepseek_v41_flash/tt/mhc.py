@@ -260,11 +260,17 @@ class DSV41MHC:
         w4 = self._norm_weight(w, T)
         wbank = mhc_front_wbank(plan)
         wbf = mhc_front_wbf16()
+        wt = self._wt_bank(plan, bf16=wbf) if wbank else self._wt(plan, bf16=wbf)
+        from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+        res = (
+            kft_fpf.take(self.device, wt) if kft_fpf.enabled() else None
+        )  # DSV41_KF_TAIL_FPF: weights prefetched into L1
         pre, post, comb, h, rm = mhc_mixes_cn(
             x,
             pre_in,
             w4,
-            self._wt_bank(plan, bf16=wbf) if wbank else self._wt(plan, bf16=wbf),
+            wt,
             self.consts9,
             plan,
             self.mix_col,
@@ -277,6 +283,7 @@ class DSV41MHC:
             defer=defer,
             wbank=wbank,
             wbf16=wbf,
+            resident=res,
         )
         return ((pre, post, comb), h, rm) if emit_rm else ((pre, post, comb), h)
 

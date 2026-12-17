@@ -188,6 +188,16 @@ void kernel_main() {
     cbw.reserve_back(4 * TPJ);
     // weights first (transaction id 1), then the x rows of group g (transaction id 2 + g): the compute of group g
     // starts when its rows have landed, not when all groups have
+#ifdef KFT_FPF
+    // DSV41_KF_TAIL_FPF: the previous fused-tail program left this core's weight block in the resident L1 buffer
+    // (common arg 2): one local copy of the same bytes instead of the DRAM stream
+    noc_async_read_set_trid(1);
+    noc_async_read(
+        get_noc_addr(my_x[noc_index], my_y[noc_index], get_common_arg_val<uint32_t>(2)),
+        cbw.get_write_ptr(),
+        4 * TPJ * WTILE);
+    noc_async_read_set_trid(0);
+#else
     for (uint32_t n = 0; n < 4 * TPJ; ++n) {
         noc.async_read<NocOptions::TXN_ID>(
             w_acc,
@@ -197,6 +207,7 @@ void kernel_main() {
             {.offset_bytes = n * WTILE},
             {.trid = 1});
     }
+#endif
     {
         DeviceZoneScopedN("PR_Wissued");
     }

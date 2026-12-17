@@ -40,6 +40,13 @@ _X2LITE = (
 )  # default OFF: the attention-side expand writes only rows 0..3 of x2 (see mhc_expand2 lite)
 
 
+def _kft_fpf_target(mhc, x):
+    """DSV41_KF_TAIL_FPF: (weights, S, NW, resident) of the mHC front that follows this call_post, or None"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    return kft_fpf.target(mhc, int(x.shape[0])) if kft_fpf.enabled() else None
+
+
 def _rnd_bf16(t):
     return ttnn.typecast(ttnn.typecast(t, ttnn.bfloat16), ttnn.float32)
 
@@ -323,7 +330,9 @@ class DSV41Layer:
         ):  # DSV41_FUSE_TAIL: all-reduce + attention-side mHC post in ONE program (tt/fuse_tail_ar.py)
             self.attention._ft_defer = False
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(xp.shape[3]), self.mhc_pool_tag, "attn")
-            x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf)
+            x2 = _FT.shared(self.mesh_device).call_post(
+                a.part, xp, attn_comb, attn_post, _buf, fpf=_kft_fpf_target(self.mhc_ffn if fuse_pre else None, xp)
+            )
             ttnn.deallocate(a.part)
             fused = None
             if not fuse_pre:
@@ -407,7 +416,10 @@ class DSV41Layer:
                 and _flag("DSV41_MHC_EXPAND_V2", "1")
             )
             m = self.moe.forward(h, h_tok, forced_routing, fold=part, **({"ft_defer": True} if _ft_moe else {}))
-            ttnn.deallocate(part)
+            if getattr(m, "tail", None) is None:
+                ttnn.deallocate(
+                    part
+                )  # (DSV41_KF_TAIL_TAILAR: the fold is read by the call_post program, freed after it)
         else:
             m = self.moe.forward(h, h_tok, forced_routing)  # [1,1,T,D/cols] per device
         # ffn_comb complete (a no-op when SkinnyShared / the router took the deferred Sinkhorn)
@@ -440,8 +452,18 @@ class DSV41Layer:
             m, _FT.FusedPartial
         ):  # DSV41_FUSE_TAIL: reduce_scatter + all_gather + FFN-side mHC post in ONE program
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(x2.shape[3]), self.mhc_pool_tag, "ffn")
-            x3 = _FT.shared(self.mesh_device).call_post(m.part, x2, ffn_comb, ffn_post, _buf)
+            x3 = _FT.shared(self.mesh_device).call_post(
+                m.part,
+                x2,
+                ffn_comb,
+                ffn_post,
+                _buf,
+                tail=m.tail,
+                fpf=_kft_fpf_target(getattr(self, "_kft_next_mhc", None) if fuse_pre else None, x2),
+            )
             ttnn.deallocate(m.part)
+            if m.tail is not None:
+                ttnn.deallocate(m.tail["fold"])
         else:
             x3 = S0o(
                 self.mhc_ffn.expand(

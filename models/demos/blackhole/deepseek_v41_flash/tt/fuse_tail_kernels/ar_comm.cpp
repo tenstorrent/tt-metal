@@ -80,6 +80,16 @@ void kernel_main() {
     volatile PACKET_HEADER_TYPE* hdr1 = PacketHeaderPool::allocate_header(1);
 
     const uint32_t pkt = get_write_ptr(CB_PKT);
+#ifdef KFT_TAR_N
+    {
+        // DSV41_KF_TAIL_TAILAR: the partial is written by the MoE tail inside this program (the expand cores'
+        // prologue): read it once all KFT_TAR_N producers have signalled
+        DeviceZoneScopedN("C_TARW");
+        volatile tt_l1_ptr uint32_t* ks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KFT_TAR_SEM));
+        noc_semaphore_wait_min(ks, KFT_TAR_N);
+        noc_semaphore_set(ks, 0);
+    }
+#endif
     {
         DeviceZoneScopedN("C_READ");
         for (uint32_t di = 0; di < ND; ++di) {
