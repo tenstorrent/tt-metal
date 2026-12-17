@@ -453,8 +453,10 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - Logical x = 7 can sit physically east of the east DRAM column. Probe each die. [CAT NOC-20]
   - (N9) The anchor does not identify the harvest: measured dies p01t01 phys x {1-7, 10, 13, 14, 15} (anchor 7), p02t03
     {1, 2, 3, 5, 6, 7, 11-15} (anchor 6), p02t05 {1, 3, 4, 6, 7, 10-15} (anchor 5), from ENABLED_TENSIX_COL in UMD's bit
-    order (§2.18 N9). Offline pricing takes `die=`. **Since HRV (§2.26) the live planner prices and places on the
-    probed columns (WeightLayout::phys_x); the anchor rule is only for records without them.** [M; N9; HRV]
+    order (§2.18 N9). Offline pricing takes `die=`. ~~Since HRV (§2.26) the live planner prices and places on the
+    probed columns (WeightLayout::phys_x); the anchor rule is only for records without them.~~ **Since HRV2 (§2.47) the
+    planner prices and places on one column model, the same on every die (WeightLayout::phys_x: 6 west columns); the
+    dies' probed columns (WeightLayout::die_phys_x) feed only the broadcast guard and diagnostics.** [M; N9; HRV; HRV2]
 - **(GLX) BH Galaxy chips have 12 x 10 = 120 workers** (one disabled Tensix column, not two; dispatch keeps one column as
   on p300c); translated x 1-7, 10-14; DRAM anchors and doors as p300c (§2.21). [M; GLX]
 - **Mesh:** one SPMD program on every die. All dies must share the logical-to-NoC map (checked; otherwise NotImplementedError). [HW probe_coords line 434-442; R line 71-74; R17 Mesh]
@@ -5626,6 +5628,12 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
 
 ### 2.26 The die's true physical columns: probed, priced and placed on (HRV, 2026-12-07)
 
+> **Superseded by §2.47 (HRV2, 2026-12-17)** where it makes the probed columns a planning input: the planner now prices
+> and places on a fixed column model, and the probe feeds only the broadcast guard (per die) and diagnostics. The per-die
+> data, the probe and the Galaxy facts below stay valid. The il_q27_inproj_m32 / m128 over-tt numbers below are from the
+> INT tree (2026-12-07), before ILNOC1 and the il closed form (§2.33 rounds 12-19): job B (2026-12-16) measured them at
+> 0.80-0.87 of tt on all four p01t01 dies and 0.84-0.87 on a09u14 chip 0.
+
 - **Why (release-blocking).** The INT release validation on exabox qb2-120-p01t06 die 0 measured il_q27_inproj_m32 at
   1.077 of tt-metal and il_q27_inproj_m128 at 1.02 (in-process ABBA, 16 rounds, CI +-0.0005), on the same picks and the
   same tt-metal program that gave 0.963 / 0.999 on p06t01. The INT and NAT-4 trees timed identically on that die (not a
@@ -9352,6 +9360,78 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
   Rb / nb on alternating door halves, a mechanism neither price has.
+
+### 2.47 Planning does not depend on the die's harvest: the column model (HRV2, 2026-12-17)
+
+**Decision (user, 2026-12-17).** Planning must not depend on the die's harvest pattern. Harvest stays a known source of
+error between a price and a measurement; it is not a planner input. Supersedes §2.26 (HRV) wherever HRV made the probed
+columns a planning input; §2.26's per-die data and the probe itself stay.
+
+- **What the planner reads now** (`weight_prep.cpp` `probe_geometry`, `amm_hw` `model_columns` / `model_east_anchor`):
+  - `WeightLayout::phys_x` is the **column model**, the same on every die: logical column x at NoC0 column 1-6 (x 0-5),
+    then 10, 11, ... (a die with 6 west columns: column 7 and the easternmost harvested; an unharvested 14-column grid
+    would keep all 7). BANDS / GATHER / 1D / 2D pricing (`cost::Geometry`, `cost1d::Geo`, 2D `out_px`), the 1D
+    builder's near / rows placement and the plan and program keys read only this. A sub-device view slices it.
+  - `WeightLayout::readers`: rows from tt-metal's bank -> worker anchors (the die's DRAM view, like the door tables),
+    columns fixed: a west bank's (tt-metal anchor x 0) from x 0, an east bank's from `model_east_anchor` = 7. Column 7
+    is east of the DRAM column on every Blackhole die (a die has at most 7 west columns), so a reader the plan puts east
+    is east on every die; the model prices it at its model column (11).
+  - `WeightLayout::die_phys_x`: the true physical columns of every die of the mesh (tt-metal's harvest-aware NoC hop
+    distances, `probe_phys_x` per mesh coordinate; distinct harvests, the first device's first). Not in the content
+    hash; read by no plan, price or placement. Uses: the broadcast guard (below) and a diagnostic
+    (`layout.die_phys_x`).
+- **Hang safety stays per die.** The K5 / K6 / K7 broadcast guard (§1.2 K6) checks physical trees: their links and hop
+  counts move with the harvest. `cost::guard_geometries(w)` is the column model's geometry plus each probed die's; the
+  planner's BANDS filter (`guard::bands_ok`), the gather sender cap (`bands_program.cpp`) and every launch check
+  (`check_program`, matmul and collectives) refuse a program that violates on any of them. This makes the guard per die
+  on a multi-die mesh too (HRV checked the first die only). Like the DRAM door tables (§2.41), this is safety, not
+  pricing. Over the 830-run set the dies' geometries change no pick (offline, below).
+- **Why 6 west columns (the model's choice).** What moves the prices is the west column count, which is 5-7 on p300c
+  (2 harvested of 14) and 6-7 on Galaxy (1 of 14): on an il read, the readers west of the DRAM column take banks 4-7's
+  responses round the torus and the east ones banks 0-3's, so the count sets the busiest links (§2.29, §2.30). Offline
+  (`scratchpad/hrv2/tools`: `hharn` = pharn on the model with every pick repriced on each known die's columns, placed and
+  VC-assigned on the model as its program is; `runh.py`, `an.py`): over the 830-run set and the 33 known harvests (18 QB2
+  dies with recorded masks, the set's 4 QB2 dies, the old nominal die, the 14 Galaxy single-column cases; deduplicated
+  on the grid's columns), each model's picks priced on every die against that die's old per-die pick (HRV's planner on
+  its own columns):
+
+  | column model (QB2 / Galaxy) | picks moved vs ed7043f203c | worst loss vs per-die planning | where |
+  |---|---|---|---|
+  | 7 west: 1-7, 10-13 / 1-7, 10-14 (tt-metal's translated map) | 34 | +16.7 % | sub84_m32 prep on p01t01 d2 (5 west) |
+  | **6 west: 1-6, 10-14 / 1-6, 10-15 (chosen)** | **9** | **+9.3 %** | t5120_m128 prep on p02t05 d0 (5 west) |
+  | 6 west, other columns (2-7, 10-14; 1-6, 11-15) | 9 | +9.3 % | the same |
+  | 6 west with 4 harvested (1-3, 5-7, 10-14) | 10 | +13.0 % | |
+  | 5 west: 1-5, 10-15 / 1-5, 10-16 | 52 | +34.2 % | |
+
+  6 west minimizes the worst loss over the known dies (minimax); which west columns are missing does not matter. The
+  release dies measured so far: QB2 p01t01 d0 7 west, d1 7, d2 5, d3 7; Galaxy a09u14 chip 0 6.
+- **The harvest error band of a plan (offline, priced).** The model pick's price on each known die's true columns: max /
+  min over the dies median 1.000, p90 1.012, max 1.105 (sub84_m32 prep); every 1D. The worst loss against the per-die
+  pick: median 1.000, p90 1.000, max 1.093. The largest moves are 1D configs with near placement (placed on the model's
+  columns, priced on the die's) and the sub-device cells (a rectangle of 8 columns: 6, 7 or 5 west).
+- **Pick diff against ed7043f203c (830 runs, 9 moves; `tools/moves.py`).** Every move is the case's die (its own columns
+  in the old plan) replaced by the model; the new pick priced on the case's die against the old (QB2 only: the Galaxy
+  release die a09u14 chip 0 has 6 west columns like the model and its picks do not move):
+
+  | run (case's die) | old pick | new pick | priced old -> new (model) | new on the case's die |
+  |---|---|---|---|---|
+  | l70_wo_p1k in place (set d0, 7 west) | 2D pc 4x6 ibw 16 sb 1x2 amm | 2D pc 4x6 ibw 8 sb 1x3 pad tt l1acc | 34.886 -> 34.786 | 35.871 (+2.8 %) |
+  | notra_m1024 in place (d0) | 2D pc 4x6 ibw 16 sb 1x3 | ibw 8 | 62.720 -> 62.170 | 63.243 (+0.8 %) |
+  | q27_qkvg_p2k prep (d0) | 2D two M chunks (20 + 44 rows) | one chunk pc 6x12 ibw 16 tr | 266.409 -> 265.105 | 266.565 (+0.1 %) |
+  | sub84_m32 in place (d0) | 1D pcn 4 ibw 16 sb 1x4 | pcn 2 ibw 8 sb 1x2 | 15.835 -> 14.436 | 15.847 (+0.1 %) |
+  | sub84_m32 prep (d0) | 1D pcn 3 ibw 8 near | pcn 2 ibw 8 sb 1x2 near | 14.501 -> 12.670 | 14.002 (-3.4 %) |
+  | sub86o_m32 prep (d1, 6 west) | 1D pcn 2 ibw 16 blind | pcn 2 ibw 8 near | 12.383 -> 12.190 | 12.190 (-1.6 %) |
+  | t5120_m128 prep (d0) | 1D pcn 3 ibw 10 sb 1x3 pad near | pcn 2 ibw 10 sb 1x2 amm, 3 in0 slots, near | 66.606 -> 64.977 | 64.977 (-2.4 %) |
+  | t5120_m128 prep (d3, 6 west) | 1D pcn 2 ibw 8 amm near | ibw 10 | 65.284 -> 64.977 | 64.977 (-0.5 %) |
+  | tra_m32 prep (d0) | 1D pcn 2 ibw 16 rows (11 x 10) | pcn 2 ibw 8 near (11 x 3) | 13.171 -> 13.210 | 13.291 (+0.9 %) |
+
+  Each is a re-rank by the columns (the d0 rows' die has 7 west columns, the model 6: the d1-d3 rows' picks); the two
+  near-placed 1D prep moves price lower on their own die than the old pick because the new placement on the model is
+  also a better one there. The broadcast guard on the dies' columns changes no pick (identical with and without them).
+- **Gates (offline).** krn audit (`tools/krn_audit_h.cpp`: the release set on the model, the die's columns as
+  `die_phys_x`): 857 programs, doors OK under both tables, 0 response-VC lock exposures, fence OK; coverage 268 clean +
+  the 12 GCL refusals (unchanged). Planning (830 runs, cold, one thread, this Mac): median 6.1 ms, p99 51 ms, max 75 ms
+  (ed7043f203c: 6.1 / 51 / 75).
 
 ## 3. Rejected or removed: do not retry
 
