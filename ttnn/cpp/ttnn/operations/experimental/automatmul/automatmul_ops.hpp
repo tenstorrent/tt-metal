@@ -62,7 +62,7 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // NAT-4
-    std::optional<uint32_t> in0_column_offset = std::nullopt);              // NAT5: read in place (1D / 2D)
+    std::optional<uint32_t> in0_column_offset = std::nullopt);              // NAT5: read in place
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,

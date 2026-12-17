@@ -478,8 +478,9 @@ Tensor matmul(
     // NAT-4 transpose_a: a is [..., K, M] (the 1D / 2D in0 reads swap the tile strides, compute transposes the tiles)
     uint32_t a_K = tra ? shape[-2] : shape[-1];
     // NAT5 in0_column_offset (ttnn.linear's wider-input read, as tt-metal's validate_matmul_in0_column_window): a's K
-    // columns [offset, offset + K) of a tile-aligned window of an interleaved TILE a, no transpose_a; read in place by
-    // the 1D / 2D tt in0 sender (row stride: a's padded width in tiles, start tile + offset / 32)
+    // columns [offset, offset + K) of a tile-aligned window of an interleaved TILE a, no transpose_a; read in place (the
+    // in0 readers' row stride: a's padded width in tiles, start tile + offset / 32; BANDS / ROWS: astream_out's Kt_in /
+    // AMM_IN_KOFF on a natural-K-order weight, the planner keeps a bank-major one on 1D / 2D)
     uint32_t koff = 0, ktf = 0;
     if (in0_column_offset.has_value()) {
         const uint32_t off = *in0_column_offset, Kp = layout->K;

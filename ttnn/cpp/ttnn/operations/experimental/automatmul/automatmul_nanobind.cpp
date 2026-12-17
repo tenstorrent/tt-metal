@@ -870,7 +870,7 @@ void bind_automatmul(nb::module_& mod) {
         one ttnn op after the call otherwise (SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
         plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
-        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place by 1D / 2D (NAT5). A call signature first seen inside a trace
+        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place (NAT5). A call signature first seen inside a trace
         capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
         plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
         per weight (least recently used dropped).)doc",

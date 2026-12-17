@@ -228,7 +228,7 @@ Tensor io_impl(
     bool arg_tables,
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
     bool allow_tiny,
-    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place by 1D / 2D)
+    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place)
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)

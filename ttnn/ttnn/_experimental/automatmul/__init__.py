@@ -682,7 +682,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     global_cb, prefetcher_pipes: refused (the DRAM prefetcher; tt-metal refuses a worker-sender global CB on Blackhole;
        automatmul reads the weight itself). An empty prefetcher_pipes (ttnn's default) is accepted.
     in0_column_offset (USE; NAT5): a's K columns start at this tile-aligned column of a wider interleaved TILE a
-       (ttnn.linear's argument): read in place by the 1D / 2D programs (the tt in0 sender's row stride), no copy.
+       (ttnn.linear's argument): read in place (the in0 readers' row stride is a's width), no copy.
     fallback (USE, DESIGN.md §2.40): True runs a call automatmul refuses (ValueError / TypeError / NotImplementedError,
        an unknown keyword argument included) as ttnn.linear (with a bias, in0_column_offset, or from amm.linear) or
        ttnn.matmul with the same arguments; last_info then reads {"mode": "ttnn.linear" | "ttnn.matmul", "fallback":

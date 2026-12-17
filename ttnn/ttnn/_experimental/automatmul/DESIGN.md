@@ -9487,14 +9487,18 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   ROWS 65.40 (80.30 -> 71.86), 8192 x 2560 x 256 160.51 -> 138.34; no other pick of the 830 moves. The DRAM audit
   models the new read (amm_dram_audit.hpp k_wdist): TensorAccessor pages on wdist's NoC (one door per NoC), no acked
   DRAM writes, SAFE with and without the fabric bit.
-- **in0_column_offset read in place (1D / 2D).** ttnn.linear's wider-input read (GLM-5.3-flash / DeepSeek KDA's decay
-  projection) was one ttnn.slice. tt-metal reads it only in its 2D reuse-multicast config, through the in0 reader's
-  row stride. automatmul does the same in both of its tt-sender programs: Epilogue koff / ktf (offset tiles, a's padded
-  width in tiles) set the tt in0 sender's row stride (CT 1) = ktf, next row block (CT 3) = pcm ktf, batch stride
-  (CT 19) = Mt ktf, start tile + koff; the planner restricts the call to 1D / 2D with the tt sender (CostEpi::coff:
-  tiles_only, CandKw tt_only, cost1d in0s = tt). No price change: the reads are the same K-row runs of the same page
-  size, only the row base moves. Validation as tt-metal (tile-aligned window inside a, interleaved TILE a, no
-  transpose_a) plus one weight matrix and 32-row tiles; the window is in the plan key and the program hash.
+- **in0_column_offset read in place (every interleaved family).** ttnn.linear's wider-input read (GLM-5.3-flash /
+  DeepSeek KDA's decay projection) was one ttnn.slice. tt-metal reads it only in its 2D reuse-multicast config, through
+  the in0 reader's row stride. automatmul's readers all walk a's rows with a row stride, so the window is that stride
+  plus a start offset: Epilogue koff / ktf (offset tiles, a's padded width in tiles); 1D / 2D: compile arg 1 of every
+  in0 sender / reader (tt_mm2d_in0_sender, mm2d_in0_sender, in0d_rd) = ktf, the tt sender's next row block (CT 3) and
+  batch stride (CT 19) with it, start tile + koff; BANDS / ROWS: astream_out's Kt_in (compile arg 2) = ktf and
+  AMM_IN_KOFF = koff (natural K order only: a bank-major prepared weight, kt8 > 0, keeps the call on 1D / 2D). No price
+  changes: every reader issues the same requests (same pages per row, same page size); only the row base moves, and the
+  rows' start banks rotate as before. So the plan is the plain call's (pharn coff=1 = plain on every probed cell; the
+  sliced route paid the slice on top of the same plan). The window is in the plan key and the program hash.
+  Validation as tt-metal (tile-aligned window inside a, interleaved TILE a, no transpose_a) plus one weight matrix and
+  32-row tiles.
 - **float32 activations in 16x32 / 8x32 tiles** are read by the tiny-tile BANDS plans as they are (a Float32 in0 CB of
   th x 32 tiles, 2048 / 1024 B pages, already 64 B aligned); the bf16 typecast is gone. tt-metal reads them in place
   (reuse; 2D / 1D).
