@@ -481,7 +481,7 @@ double kresp_clock(double f) {
     return cost::py_round(std::min(std::max(g, clk::F_MIN), clk::F_MAX), 3);
 }
 
-// PLN2 (DESIGN.md 2.51): the KRESP_F_STEP grid point at or below (up = false) / at or above (up = true) f, within
+// PLN2 (DESIGN.md 2.54): the KRESP_F_STEP grid point at or below (up = false) / at or above (up = true) f, within
 // [F_MIN, F_MAX] (F_MAX itself a grid point, as kresp_clock's clamp makes it); f taken to the kHz
 double kresp_grid(double f, bool up) {
     const double x = std::nearbyint(f * 1e6) / (KRESP_F_STEP * 1e6);

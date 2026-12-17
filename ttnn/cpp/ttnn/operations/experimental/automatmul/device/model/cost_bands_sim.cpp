@@ -339,7 +339,7 @@ struct Sim {
         }
         return double(kb) * (split ? rd1_iss(double(rd1_pieces(double(act_tb))), cpg) : 1.0);
     }
-    // PLN2 (DESIGN.md 2.51, PLN-2): page_terms of a DRAM page of pgb bytes (l1 false) for any page kind: the bias read
+    // PLN2 (DESIGN.md 2.54, PLN-2): page_terms of a DRAM page of pgb bytes (l1 false) for any page kind: the bias read
     // of an L1-input program (GATHER) is a DRAM read though its activation is not
     std::array<double, 3> page_terms(const Core& s) { return page_terms_at(s, pl.in_l1, double(act_tb)); }
     std::array<double, 3> page_terms_at(const Core& s, bool l1, double pgb) {
@@ -1350,7 +1350,7 @@ void Sim::closed() {
         // PRV-5 (DESIGN §2.42): a fused bias. astream_out reads an output core's w bias tiles (one 2 KB page each,
         // from DRAM through the bias's TensorAccessor) and waits on their barrier before its stream: the sender's first
         // issue waits for w page issues, the first response under the weight load and the rest landing (PAGE_NOC's
-        // terms). PLN2 (DESIGN.md 2.51, PLN-2): with an L1 input (GATHER: l1s_astream.cpp reads its bias pages the
+        // terms). PLN2 (DESIGN.md 2.54, PLN-2): with an L1 input (GATHER: l1s_astream.cpp reads its bias pages the
         // same way, before its stream) the bias pages are still DRAM pages: PAGE_NOC's DRAM terms for a page of the
         // bias tile's bytes (page_terms_at), where PRV-5 left them unpriced
         if (epi.bias) {

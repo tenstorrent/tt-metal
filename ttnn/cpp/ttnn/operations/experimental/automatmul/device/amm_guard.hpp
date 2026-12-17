@@ -273,13 +273,18 @@ inline std::vector<Mcast> bands_mcasts(const cost::Geometry& g, const cost::Plan
     return out;
 }
 
-// false: the candidate is dropped before pricing (DESIGN.md §1.2 K6)
+// false: the candidate is dropped before pricing (DESIGN.md §1.2 K6). HRV2: on the column model and on every probed
+// die's columns (cost::guard_geometries: hang safety is per die)
 inline bool bands_ok(const WeightLayout& w, const cost::Plan& pl) {
     if (!enabled()) {
         return true;
     }
-    const auto g = cost::geometry(w);
-    return mcast_violations(bands_mcasts(g, pl), receivers(g)).empty();
+    for (const auto& g : *cost::guard_geometries(w)) {
+        if (!mcast_violations(bands_mcasts(g, pl), receivers(g)).empty()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------- built programs (launch)
@@ -492,7 +497,18 @@ inline std::vector<Mcast> program_mcasts(const tt::tt_metal::ProgramDescriptor& 
 
 // K5 / K6 / K7 on a built program (per-core runtime args, before the arg-table conversion); throws on a violation
 inline void check_program(
-    const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what = "program") {
+    const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what = "program");
+// HRV2: a built program checked on every geometry of cost::guard_geometries(w) (the column model's and each probed die's)
+inline void check_program(
+    const tt::tt_metal::ProgramDescriptor& pd, const WeightLayout& w, const std::string& what = "program") {
+    if (!enabled()) {
+        return;
+    }
+    for (const auto& g : *cost::guard_geometries(w)) {
+        check_program(pd, g, what);
+    }
+}
+inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what) {
     if (!enabled()) {
         return;
     }
