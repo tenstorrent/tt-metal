@@ -49,3 +49,33 @@ Next, in order:
    the lane; Mystic is not staged there: not run, with that reason). Order 6956: the picker cell is measured on the
    default path the tip has.
 5. `ttp obligation receipt o1095`, close ledger entry 11247 if nothing of it is left, tp-commit the broker `.rec` files.
+
+## 19:30 PST 12-16 (run 8255)
+
+- Broker job 372 (yyz2-c21u08, 408 s, tree 61c59f0d9df1), single-clip, seeds 42-44, rows in
+  `/home/smarton/fasth3/data/t2021/out/web/rows.jsonl`:
+  first + last 10 s: unset 13.494 s (denoise 11.569, decode 1.198, load1 7.5), on 13.420 s, off 13.409 s;
+  start picture 10 s: unset 12.512 s (denoise 10.948, decode 1.218, load1 9.3), on 12.483 s, off 12.474 s.
+  Frames and sound byte-equal unset = on = off on every seed of both cells, 0 warm misses. on - off = +0.011 / +0.009 s:
+  the first build (host converts a stage's latent rows during static prep) saves nothing; the preamble is host-bound.
+- Box-hours: the kit's send script records each job itself. My extra 408 s line of 19:20:24 PST is cancelled by a -408 line.
+- New build, worktree commit dd4f83bbc40c (on top of 61c59f0d9df1; the row conversion is taken out again): lagged step
+  wait. Under `MINIMAX_H3_STEP_OVERLAP` (unset / `on`) the loop records an event after queuing step i
+  (`ttnn.record_event(mesh, 0)`), queues step i + 1, and only then waits for step i (`ttnn.event_synchronize`) and fires its
+  `DenoiseStep`; a stage's last step is waited for with `synchronize_device` as before. Off with `off`, with a step cache or
+  in a distributed env. Same ops, same order: byte-equal expected, not measured yet. Side effects to tell sulphur: a
+  `DenoiseStep` fires after the next step is queued; a stop from a callback leaves one step queued.
+- Orders 6996 / 7001 (updates 19:14 and 19:22 PST): each arm is timed with 10 requests at once, e2e / 10, to the end of
+  device work and to the ready video, beside the single-clip stage split. Job `b10` in drive2021.py: cell `web83-fl10x10`
+  (first + last 10 s, seeds 42-51), arm off then on, each behind its untimed clips; sha and YUV export on one host thread
+  behind the pipeline; a `batch` row per arm.
+- Not proven yet: `test_step_overlap_is_on_unless_the_switch_says_off` through `ttp checks --tests` (run 8221 said base fail,
+  head fail: likely the checks env). No test of the wait order yet (needed before a landing).
+
+Next:
+1. `ttp detach t2021-b10 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t2021/chain2021.sh dd4f83bbc40c b10 1`
+2. Read: `python3 tt-project/t2021/read2021.py /home/smarton/fasth3/data/t2021/out/b10/rows.jsonl` (batch rows, byte-equal per seed).
+3. Gain over 0.1 s a clip and byte-equal: test of the wait order, checks, review, `-land` branch, default-path run on the
+   landing head with the arms in reverse order, `ttp push`, landed note, gap row, note to sulphur, then across recipes.
+   No gain: hand off rejected with `no_push`, follow-ups: stage 2 set-up prepared during the upscaler wait; a batch driver
+   through a server on the lane.
