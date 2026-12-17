@@ -533,6 +533,11 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             _pw.inner_of(self.pp.backend).capture_traces(
                 int(os.environ.get("PONE_WIRE_WARM_USER", str(int(self.m.B) - 1)))
             )
+        # instrumentation only: the served host gap between verify rounds (tt/hostloop_tl.py)
+        if os.environ.get("DSV41_HOSTLOOP_TL", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import hostloop_tl
+
+            hostloop_tl.install(self, log=logger.info)
         return self
 
     def warm_serving(self):
