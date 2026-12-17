@@ -52,7 +52,7 @@ enum class TargetPlacement : uint32_t {
     SameCoreL1 = 1,
 };
 
-inline constexpr uint32_t payload_slots_for_mode(SendMode mode) {
+constexpr uint32_t payload_slots_for_mode(SendMode mode) {
     return mode == SendMode::WriteBurstThenAtomicInc ? kBurstWrites : kRingSlots;
 }
 
