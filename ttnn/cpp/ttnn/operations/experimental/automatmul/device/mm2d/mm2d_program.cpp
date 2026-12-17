@@ -371,7 +371,10 @@ static Mm2dProgram build_sparse_program(
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s;
-        cores.push_back(mc ? Core{(g % gpr) * s + x, g / gpr} : Core{i % w.gx, i / w.gx});
+        // (mc: the sender, column part 0, at the segment's east end and part x at x0 + s - 1 - x: NoC1 runs west, so
+        // each row multicast stays inside its own segment; from the west end it would wrap the row's torus through the
+        // other groups' segments: the launch check's K6, a linked multicast holding a link another one reserves)
+        cores.push_back(mc ? Core{(g % gpr) * s + (s - 1 - x), g / gpr} : Core{i % w.gx, i / w.gx});
     }
     std::vector<Core> snd_cores, rcv_cores;
     for (uint32_t i = 0; i < s * G; ++i) {
@@ -416,8 +419,8 @@ static Mm2dProgram build_sparse_program(
             out.io_slots.push_back(IoSlot{3, cc, 2, 4, 0});
         } else {
             uint32_t r[4] = {0, 0, 0, 0};
-            if (mc) {  // the receivers' row segment on NoC1: from its east end to the core after the sender
-                const Core e0 = cores[i + s - 1], e1 = cores[i + 1];
+            if (mc) {  // the receivers' row segment on NoC1: from its east end (part 1) to its west end (part s - 1)
+                const Core e0 = cores[i + 1], e1 = cores[i + s - 1];
                 const auto& ve = w.co.at({e0.first, e0.second});
                 const auto& vb = w.co.at({e1.first, e1.second});
                 r[0] = ve[0];
