@@ -126,7 +126,7 @@ ttnn::device_operation::ProgramArtifacts RebankRmMergeFactory::create_program_ar
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = RM_INPUT, .accessor_name = "src"}},
         .compile_time_args = {{"chunk", N1}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
-        .hw_config = ttnn::create_reader_datamovement_config(device_raw->arch()),
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
     KernelSpec writer{
@@ -143,7 +143,7 @@ ttnn::device_operation::ProgramArtifacts RebankRmMergeFactory::create_program_ar
         .compile_time_args =
             {{"chunk", N1}, {"chunks_per_merge", chunks_per_merge}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
-        .hw_config = ttnn::create_writer_datamovement_config(device_raw->arch()),
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
     KernelRunArgs reader_run_args{.kernel = RM_READER};

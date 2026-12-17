@@ -160,7 +160,7 @@ inline KernelSpec make_writer(tt::ARCH arch, uint32_t row_len, bool is_bf16) {
              TensorBinding{.tensor_parameter_name = OUT_I, .accessor_name = "out_i"}},
         .compile_time_args = {{"n1", row_len}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_row", "num_rows"}},
-        .hw_config = ttnn::create_writer_datamovement_config(arch),
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 }
 
@@ -171,7 +171,7 @@ inline KernelSpec make_writer(tt::ARCH arch, uint32_t row_len, bool is_bf16) {
 // outright; the legacy descriptor asked for unpack-to-dest on every fp32
 // buffer, which for the consumed ones is UnpackToDest.
 inline KernelSpec make_compute() {
-    ComputeGen1Config gen1{
+    ComputeHardwareConfig gen1{
         .fpu_math_fidelity = MathFidelity::HiFi4,
         .enable_32_bit_dest = true,
     };

@@ -305,7 +305,7 @@ inline Group<DFBBinding> compute_bindings() {
 
 // Compute kernel spec.
 inline KernelSpec make_compute(uint32_t log2_N_inner, uint32_t num_tiles_inner) {
-    ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    ComputeHardwareConfig gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
     // All CBs read via copy_tile need UnpackToDest.
     for (const auto& name : {X0_R, X0_I, X1_R, X1_I, X2_R, X2_I, X3_R, X3_I,
                              W_HALF_R, W_HALF_I, W_QUARTER_R, W_QUARTER_I,

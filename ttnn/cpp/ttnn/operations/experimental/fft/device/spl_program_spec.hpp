@@ -156,7 +156,7 @@ inline Group<DFBBinding> compute_bindings() {
 }
 
 inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles) {
-    ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    ComputeHardwareConfig gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
     // Match batch_fft_compute: unpack the per-stage CBs to DEST for the SFPU.
     for (const auto& name : {EVEN_R, EVEN_I, ODD_R, ODD_I, TWIDDLE_R, TWIDDLE_I, TW_ODD_R, TW_ODD_I, TMP_R, TMP_I}) {
         gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);

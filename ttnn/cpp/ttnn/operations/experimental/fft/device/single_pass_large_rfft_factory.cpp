@@ -116,7 +116,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
             {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}, {"log2_N", log2_N_inner}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
-        .hw_config = ttnn::create_reader_datamovement_config(device->arch())};
+        .hw_config = ttnn::create_reader_datamovement_config()};
 
     KernelSpec writer{
         .unique_id = spec::WRITER,
@@ -130,7 +130,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
         .compile_time_args = {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
-        .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
+        .hw_config = ttnn::create_writer_datamovement_config()};
 
     KernelSpec compute = spec::make_compute(log2_N_inner, num_tiles_inner);
 

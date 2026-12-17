@@ -335,7 +335,7 @@ inline Group<DFBBinding> compute_bindings() {
 // and the INT scratch CBs.  UNSCR outputs are packed via pack_tile and
 // don't need unpack mode set.
 inline KernelSpec make_compute(uint32_t log2_N_inner, uint32_t num_tiles_inner) {
-    ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    ComputeHardwareConfig gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
     // Match spl_spec::make_compute for the butterfly CBs.
     for (const auto& name : {EVEN_R, EVEN_I, ODD_R, ODD_I, TWIDDLE_R, TWIDDLE_I,
                              TW_ODD_R, TW_ODD_I, TMP_R, TMP_I}) {

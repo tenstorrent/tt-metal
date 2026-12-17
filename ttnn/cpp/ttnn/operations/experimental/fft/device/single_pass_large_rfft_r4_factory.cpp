@@ -23,7 +23,7 @@
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 #include "spl_rfft_r4_program_spec.hpp"
 #include "stockham_host.hpp"
@@ -185,7 +185,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftR4Factory::create_pr
             {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}, {"log2_N", log2_N_inner}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
-        .hw_config = ttnn::create_reader_datamovement_config(device->arch())};
+        .hw_config = ttnn::create_reader_datamovement_config()};
 
     // Writer is UNCHANGED — reuses spl_writer_rfft.cpp verbatim.  Reader
     // populates STATE identically regardless of r2/r4 butterfly impl.
@@ -201,7 +201,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftR4Factory::create_pr
         .compile_time_args = {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
-        .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
+        .hw_config = ttnn::create_writer_datamovement_config()};
 
     KernelSpec compute = spec::make_compute(log2_N_inner, num_tiles_inner);
 

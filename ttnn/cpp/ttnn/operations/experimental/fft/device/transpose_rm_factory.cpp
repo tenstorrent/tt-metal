@@ -106,7 +106,7 @@ ttnn::device_operation::ProgramArtifacts TransposeRmFactory::create_program_arti
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = TR_INPUT, .accessor_name = "src"}},
         .compile_time_args = {{"a_tiles", A_tiles}, {"c_tiles", C_tiles}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
-        .hw_config = ttnn::create_reader_datamovement_config(device_raw->arch()),
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
     KernelSpec writer{
@@ -121,7 +121,7 @@ ttnn::device_operation::ProgramArtifacts TransposeRmFactory::create_program_arti
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = TR_OUTPUT, .accessor_name = "dst"}},
         .compile_time_args = {{"a_tiles", A_tiles}, {"c_tiles", C_tiles}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
-        .hw_config = ttnn::create_writer_datamovement_config(device_raw->arch()),
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
     KernelRunArgs reader_run_args{.kernel = TR_READER};
