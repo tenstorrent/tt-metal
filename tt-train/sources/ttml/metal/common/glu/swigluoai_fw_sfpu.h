@@ -22,8 +22,8 @@
 #include <limits>
 
 #include "api/compute/common_globals.h"
-#include "tt-train/sources/ttml/metal/common/glu_activation_common.hpp"
-#include "tt-train/sources/ttml/metal/common/sigmoid_core_sfpu.h"
+#include "tt-train/sources/ttml/metal/common/glu/glu_activation_common.hpp"
+#include "tt-train/sources/ttml/metal/common/glu/sigmoid_core_sfpu.h"
 
 #ifdef TRISC_MATH
 #include "llk_assert.h"
@@ -47,7 +47,8 @@ inline void calculate_swigluoai_fw() {
     constexpr int kTile = 32;  // SFPU rows per 32x32 tile
     constexpr float limit = Constants::limit;
     // From this gate down the product is formed at 2^64 times its value (see below). The switch point is a whole
-    // number, so it loads in one instruction, with alpha * |it| near 64: far below 87, where exp(-x) leaves fp32.
+    // number, so it loads in one instruction, with alpha * |it| between 56.9 (alpha just above 64 / 9) and 64: far
+    // below 87, where exp(-x) leaves fp32.
     constexpr float scaled_from = static_cast<float>(static_cast<int>(-64.0f / Constants::alpha));
     // The SFPU has few LRegs: gate and up are read from DEST where they are used rather than held.
 #pragma GCC unroll 0
@@ -63,10 +64,10 @@ inline void calculate_swigluoai_fw() {
         vFloat S = P;
         v_if(g < 0.0f) {
             S = N;
-            // For g <= scaled_from, s(alpha * g) is below 2^-90 and falls out of fp32 as g goes on down while
-            // g * s is still a BF16 value: the product is formed with s at 2^64 times its value, rounded to BF16
-            // there and scaled back below. s * 2^64 is below 2^-26 and shrinks faster than g grows, so the
-            // product cannot overflow.
+            // For g <= scaled_from, s(alpha * g) is below 2^-82 for every alpha in the range (2^-90 at 1.702) and
+            // falls out of fp32 as g goes on down while g * s is still a BF16 value: the product is formed with s
+            // at 2^64 times its value, rounded to BF16 there and scaled back below. s * 2^64 is below 2^-18 and
+            // shrinks faster than g grows, so the product cannot overflow.
             v_if(g <= scaled_from) {
                 S = es * P;
             }

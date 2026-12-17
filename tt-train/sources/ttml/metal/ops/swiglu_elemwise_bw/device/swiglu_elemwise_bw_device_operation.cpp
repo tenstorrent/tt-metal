@@ -12,8 +12,8 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
 void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    if (args.activation == GluActivationKind::SwigluOai) {
-        check_swigluoai_constants(args.alpha, args.limit, "SwigluElemwiseBw");
+    if (args.activation.kind == GluActivationKind::SwigluOai) {
+        check_swigluoai_constants(args.activation.alpha, args.activation.limit, "SwigluElemwiseBw");
     }
 
     check_device_tensor(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
@@ -22,6 +22,10 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     check_default_tile(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
     check_default_tile(tensor_args.gate, "SwigluElemwiseBw", "gate");
     check_default_tile(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
+    // The outputs take linear1's logical shape with whole-tile padding, and the kernels walk linear1's padded shape.
+    check_tile_padding(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
+    check_same_device(tensor_args.gate, tensor_args.linear1, "SwigluElemwiseBw", "gate", "linear1");
+    check_same_device(tensor_args.dL_dprod, tensor_args.linear1, "SwigluElemwiseBw", "dL_dprod", "linear1");
 
     const auto& expected_logical_shape = tensor_args.linear1.logical_shape();
     const auto& expected_padded_shape = tensor_args.linear1.padded_shape();
@@ -150,10 +154,9 @@ ttml_swiglu_elemwise_bw(
     };
 
     // SiLU reads neither constant: its attributes stay at the defaults, so it keeps one program.
-    const auto attributes =
-        activation.kind == ttml::metal::GluActivationKind::SwigluOai
-            ? Op::operation_attributes_t{.activation = activation.kind, .alpha = activation.alpha, .limit = activation.limit}
-            : Op::operation_attributes_t{};
+    const auto attributes = activation.kind == ttml::metal::GluActivationKind::SwigluOai
+                                ? Op::operation_attributes_t{.activation = activation}
+                                : Op::operation_attributes_t{};
     return ttnn::device_operation::launch<Op>(attributes, tensor_args);
 }
 

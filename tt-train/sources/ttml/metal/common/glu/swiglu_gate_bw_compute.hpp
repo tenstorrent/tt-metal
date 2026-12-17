@@ -22,7 +22,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "tt-train/sources/ttml/metal/common/swiglu_gate_bw_sfpu.h"
+#include "tt-train/sources/ttml/metal/common/glu/swiglu_gate_bw_sfpu.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 // Compute one block of a gated activation's backward with the SFPU pass `Pass`: `Pass::init()` sets the pass up and

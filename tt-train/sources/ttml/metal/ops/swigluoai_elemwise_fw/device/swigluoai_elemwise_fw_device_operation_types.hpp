@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "metal/common/glu_activation_common.hpp"
+#include "metal/common/glu/glu_activation_common.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::swigluoai_elemwise_fw::device {

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "metal/common/glu_activation.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal {

@@ -7,7 +7,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "tt-train/sources/ttml/metal/common/swiglu_gate_bw_compute.hpp"
+#include "tt-train/sources/ttml/metal/common/glu/swiglu_gate_bw_compute.hpp"
 
 constexpr uint32_t num_blocks_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t block_size = get_compile_time_arg_val(1);

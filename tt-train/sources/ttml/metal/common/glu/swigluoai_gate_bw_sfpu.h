@@ -17,12 +17,16 @@
 // kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive, at most
 // kSwigluOaiMaxLimit; the bounds on up + 1 in the comments below are those of a BF16 limit).
 //
-// Where alpha * gate is below -131.75, exp(alpha * gate) * 2^64 is below the smallest normal and both gradients are
-// zero, as in swiglu_gate_bw_sfpu.h for gate below -131.75.
+// Where alpha * gate is below -190 ln 2 (-131.698), exp(alpha * gate) * 2^64 is below the smallest normal and both
+// gradients are zero. swiglu_gate_bw_sfpu.h gives the same cut-off as gate below -131.75: the BF16 gates next to it
+// are whole numbers.
 // Infinite inputs give what PyTorch autograd gives: gate = +inf and up = +-inf are clamped (no gradient for the
 // clamped one); gate = -inf gives a NaN dL/d(gate), and a NaN dL/d(up) where up is not clamped. A NaN gate gives
 // the same as gate = -inf. A NaN up gives a NaN dL/d(gate) and a zero dL/d(up). PyTorch differs for NaN inputs
 // only in dL/d(gate): zero for a NaN gate, and for a NaN up next to a clamped gate.
+// An infinite or NaN dL/dh is a factor like any other: a gradient is NaN where the rest of its product is zero (below
+// the cut-off too) and zero through a clamped value. For an infinite dL/dh PyTorch also gives a NaN dL/d(gate) at
+// every gate at or below zero, where the two terms of its chain rule cancel.
 //
 // KERNEL-SIDE ONLY: include this from a compute kernel .cpp.
 
@@ -32,8 +36,8 @@
 #include <limits>
 
 #include "api/compute/common_globals.h"
-#include "tt-train/sources/ttml/metal/common/glu_activation_common.hpp"
-#include "tt-train/sources/ttml/metal/common/sigmoid_core_sfpu.h"
+#include "tt-train/sources/ttml/metal/common/glu/glu_activation_common.hpp"
+#include "tt-train/sources/ttml/metal/common/glu/sigmoid_core_sfpu.h"
 
 #ifdef TRISC_MATH
 #include "llk_assert.h"
@@ -58,10 +62,10 @@ inline void calculate_swigluoai_gate_bw() {
     constexpr float limit = Constants::limit;
     constexpr float alpha = Constants::alpha;
     // From this gate down both products are formed at 2^64 times their value (see below). The switch point is a
-    // whole number, so it loads in one instruction, with alpha * |it| near 64: far below 87, where exp(-x) leaves
-    // fp32.
+    // whole number, so it loads in one instruction, with alpha * |it| between 56.9 (alpha just above 64 / 9) and 64:
+    // far below 87, where exp(-x) leaves fp32.
     constexpr float scaled_from = static_cast<float>(static_cast<int>(-64.0f / Constants::alpha));
-    // Below this gate s(alpha x) is zero (alpha * |it| is near 192, past the 131.75 above), so x can stop there in
+    // Below this gate s(alpha x) is zero (alpha * |it| is at least 184, past the 131.698 above), so x can stop there in
     // a'(x): alpha * x then stays inside fp32 for the largest BF16 gate too.
     constexpr float zero_below = static_cast<float>(static_cast<int>(-192.0f / Constants::alpha));
     // The SFPU has few LRegs: gate, dL/dh and up are read from DEST where they are used rather than held.
@@ -80,9 +84,10 @@ inline void calculate_swigluoai_gate_bw() {
         v_if(x < 0.0f) {
             S = N;
             T = P;
-            // For x <= scaled_from, s(alpha x) is below 2^-90 and falls out of fp32 as x goes on down: both
-            // products are formed with s at 2^64 times its value, so they stay in range near the bottom of fp32,
-            // rounded to BF16 there and scaled back below. s * 2^64 is below 2^-26, so they cannot overflow.
+            // For x <= scaled_from, s(alpha x) is below 2^-82 for every alpha in the range (2^-90 at 1.702) and
+            // falls out of fp32 as x goes on down: both products are formed with s at 2^64 times its value, so they
+            // stay in range near the bottom of fp32, rounded to BF16 there and scaled back below. s * 2^64 is below
+            // 2^-18, so with up + 1 at most kSwigluOaiMaxLimit + 1 they cannot overflow (glu_activation_common.hpp).
             v_if(x <= scaled_from) {
                 S = es * P;
             }
