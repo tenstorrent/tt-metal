@@ -14,7 +14,6 @@
 #include "utils/helpers.h"
 #include "utils/memory_ordering.h"
 #include "utils/operation.h"
-#include "utils/validate.h"
 
 namespace hal::sync
 {
@@ -368,15 +367,16 @@ public:
         /**
          * @brief Encode SEMINIT without issuing it.
          *
-         * @param initial Initial 4-bit count; must satisfy `0 <= initial <= maximum <= 15`.
-         * @param maximum Maximum 4-bit count; must satisfy `0 <= initial <= maximum <= 15`.
+         * @tparam Initial Initial count, in `[0, Maximum]`.
+         * @tparam Maximum Maximum count, in `[0, 15]`.
          */
-        constexpr __attribute__((always_inline)) hal::Operation init(const std::uint32_t initial, const std::uint32_t maximum) const
+        template <std::uint32_t Initial, std::uint32_t Maximum>
+        constexpr hal::Operation init() const
         {
-            hal::detail::require(initial <= hal::sync::detail::SemaphoreMaxValue, "SEMINIT initial value must fit in four bits");
-            hal::detail::require(maximum <= hal::sync::detail::SemaphoreMaxValue, "SEMINIT maximum value must fit in four bits");
-            hal::detail::require(initial <= maximum, "SEMINIT initial value must not exceed the maximum");
-            return hal::detail::make_operation(TT_OP_SEMINIT(maximum, initial, static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
+            static_assert(Initial <= detail::SemaphoreMaxValue, "SEMINIT initial value must fit in four bits");
+            static_assert(Maximum <= detail::SemaphoreMaxValue, "SEMINIT maximum value must fit in four bits");
+            static_assert(Initial <= Maximum, "SEMINIT initial value must not exceed the maximum");
+            return hal::detail::make_operation(TT_OP_SEMINIT(Maximum, Initial, static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
         }
 
         /** @brief Encode SEMPOST without issuing it. */
@@ -460,9 +460,10 @@ public:
      *
      * @note MMIO has no equivalent to SEMINIT.
      */
-    inline __attribute__((always_inline)) void init(const std::uint32_t initial, const std::uint32_t maximum) const
+    template <std::uint32_t Initial, std::uint32_t Maximum>
+    inline __attribute__((always_inline)) void init() const
     {
-        hal::run(Operations {}.init(initial, maximum));
+        hal::detail::run_immediate<Operations {}.template init<Initial, Maximum>()>();
     }
 
     /**

@@ -41,4 +41,4 @@ void probe()
 //--- mutex-release-operation.cpp
 #include "common.h"
 
-constexpr std::uint32_t operation = sync::mutex<6>.operation().release();
+constexpr auto operation = sync::mutex<6>.operation().release();
