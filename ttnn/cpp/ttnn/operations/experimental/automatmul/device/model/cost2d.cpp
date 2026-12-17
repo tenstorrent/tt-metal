@@ -5009,28 +5009,14 @@ namespace ttnn::experimental::prim::automatmul::cost2d {
 // measured readers (PV 4:8:8, QKt, B4) sit on grid rows, and NoC1 brings every response into the reader's row first
 // (Y then X), so the row's westbound links carry the responses of every reader of the row (PV: 1221 flits on one link
 // vs the reader's own 264; measured 1572 cycles). A reader's own rate is its ejection port's, one flit per cycle.
-// L1_SAT(n): one NoC's L1-interleaved page stream across the die, n cores streaming with one block in flight each
-// (Measured, exabox 286127: GDN B384 TT2, NoC0's 31.5 MB (weight + output) in 59.9 / 47.6 / 41.4 / 38.9 us at 32 / 48 /
-// 64 / 96 cores = 390 / 490 / 564 / 600 B per cycle at 1.35 GHz; linear between the points, flat outside them: below 32
-// cores the 32-core rate (a bound: fewer streaming cores do not saturate the die sooner; P V's 8 cores never reach it),
-// beyond 96 the last point (an assumption until a larger scan). PV (DESIGN 2.43 PV):
-// replaces the single point fitted at 96 cores (590), which priced a 32-core stream at the 96-core rate (P V 32 heads,
-// S 1024 / 4096, V interleaved: pcn 4 on 32 cores priced 10.5 us, measured 15.7; 289046). Not derived (NWT-3a): the
-// max-link-load bound (l1_link_flits) sits 2.2x below the 96-core point; the wormhole network saturates well under its
-// links' capacity.
-static double l1_sat_b_clk(int64_t cores) {
-    static constexpr std::array<std::pair<double, double>, 4> pts{{{32, 390.0}, {48, 490.0}, {64, 564.0}, {96, 600.0}}};
-    const double n = double(cores);
-    if (n <= pts[0].first) {
-        return pts[0].second;
-    }
-    for (size_t i = 0; i + 1 < pts.size(); ++i) {
-        if (n <= pts[i + 1].first) {
-            return pts[i].second + (pts[i + 1].second - pts[i].second) * (n - pts[i].first) / (pts[i + 1].first - pts[i].first);
-        }
-    }
-    return pts.back().second;
-}
+// L1_SAT: one NoC's L1-interleaved page stream across the die saturates at ~590 B per cycle (FITTED: 286127 TT2 G96
+// fp32 B384, NoC0's 31.0 MB in 52.5k cycles). The same job's core-count scan (31.5 MB in 59.9 / 47.6 / 41.4 / 38.9 us
+// at 32 / 48 / 64 / 96 cores: 390 / 490 / 564 / 600 B per cycle) shows it depends on the streaming cores; PV tried the
+// scan as the rate (289292): it fixed P V 32 heads d 128 with V interleaved but moved P V 8 heads (SPLIT priced above
+// TT2: the activation on NoC0 counted at the 32-core weight-stream rate; measured the other way, 1.12-1.17x tt), so it
+// stays the one point until the stream's saturation is derived (NWT-3a). The max-link-load bound (l1_link_flits) is 2.2x
+// below it: the wormhole network saturates well under its links' capacity.
+constexpr double L1_SAT_B_CLK = 590.0;
 
 // PV (DESIGN 2.43 PV): the batched program's launch. It is three kernels on one core set, the shape of DM s6's
 // variant A and of BANDS, not program_2d's seven kernels on five core groups (period()'s floor B, 3.23 us + 0.0384 us per
@@ -5183,7 +5169,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     // time: GDN B384 SPLIT on 96 cores 28.4 us (286156, 289046) vs 64 cores 30.8 (288959); P V and Q K^T at 32 heads,
     // S 128, d 128, K / V interleaved: 64 cores 3.69 / 3.65 us (288959) vs 32 cores 5.39 / 5.37 (289046)
     int64_t best_cores = 0;
-    double last_link = 0.0, best_link = 0.0;  // (then, at equal cores, the lower busiest link: l1_link_flits' all)
+    // (then, at equal cores, the variant's measured rank: SPLIT with the in0 RISC on NoC0 first, then TT2 with the weight
+    // on NoC0, then the rest; every measured tie: GDN B384 23 27.66 us vs 7 28.44 (289292); P V 8 heads S 1024 / 4096
+    // d 128 V interleaved 23 5.85 / 16.28 vs 3 9.51 / 19 27.55 (289046 / 289292); 32 heads S 1024 d 128 pcn 2: 23 11.67,
+    // 3 11.77, 7 14.98, 19 14.93 (289046))
+    auto vrank = [](uint32_t v) { return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2; };
+    int best_rank = 3;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         // (PV: the in-place batch-sharded weight needs pcn = N, also above 16: Q K^T with K^T sharded, N = S)
         const bool pcn_inplace = kw.l1b && kw.l1bps && pcn == int64_t(Nt);
@@ -5291,7 +5282,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // (the in1 RISC's NoC: the weight, its even half with SPLIT, and the output; the in0 RISC's:
                         // the activation and SPLIT's odd half; PV: swapped with BL1_N0)
                         const double n1b_ = (v_split ? wb / 2 : wb) + ob, n0b_ = ab + (v_split ? wb / 2 : 0.0);
-                        const double sat = lat + std::max(n1b_, n0b_) / l1_sat_b_clk(cores) + comp;
+                        const double sat = lat + std::max(n1b_, n0b_) / L1_SAT_B_CLK + comp;
                         // PV: the weight's L1 banks serve its B Kt Nt pages (each read once), one read at a time per bank:
                         // the L1 target service then the response's flits on the bank's port (NWT R3's serve term, the
                         // lone-read decomposition, MEAS_dm s10.6), over the l1b banks (interleaved: every bank; sharded
@@ -5300,8 +5291,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                   : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
                                                               (double(noc::T_SVC_L1) + fw) + tail;
                         double tc = std::max({core, dram_c, sat, serve});
-                        last_link = 0.0;
-                        if (!best || batched_period(tc, fk, uint32_t(cores), 4) <= best->first * (1 + TIE)) {
+                        if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in, v_n0);
                             auto it = link_cache.find(key);
                             if (it == link_cache.end()) {
@@ -5318,7 +5308,6 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // share of the writes' busiest link): the in1 RISC writes the batch before it reads the
                             // next one, so the two phases do not overlap
                             const L1Links& lk = it->second;
-                            last_link = lk.all;
                             const double ph = lat + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
                                                                  comp + rl + lk.wr / double(q));
                             tc = std::max(tc, ph);
@@ -5421,14 +5410,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                           serve_w_us + lat0 + tail}),
                                                 uint32_t(cores));
                     }
-                    // (ties: more cores; at equal cores the lower busiest link: P V 32 heads S 1024 d 128 V
-                    // interleaved, pcn 2 ibw 2: SPLIT with the in0 RISC on NoC0 11.67 us, on NoC1 14.98; TT2 with the
-                    // weight on NoC0 11.77, on NoC1 14.93, 289046)
+                    // (ties: more cores, then the variant's measured rank, vrank above)
                     const bool l1_tie = kw.l1b && best && t <= best->first * (1 + TIE) &&
-                                        (cores > best_cores || (cores == best_cores && last_link < best_link * (1 - TIE)));
+                                        (cores > best_cores || (cores == best_cores && vrank(v) < best_rank));
                     if (!best || t < best->first * (1 - TIE) || l1_tie) {
                         best_cores = cores;
-                        best_link = last_link;
+                        best_rank = vrank(v);
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);
                         ch.cfg.grid_y = uint32_t(G);
