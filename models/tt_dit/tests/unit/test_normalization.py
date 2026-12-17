@@ -601,7 +601,7 @@ def test_distributed_group_norm(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=cluster_axis,
+        cluster_axes=[cluster_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn=activation_fn,
@@ -683,8 +683,7 @@ def test_distributed_group_norm_2d(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=h_axis,
-        second_cluster_axis=w_axis,
+        cluster_axes=[h_axis, w_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn=activation_fn,
@@ -791,7 +790,7 @@ def test_distributed_group_norm_fused_vs_unfused_silu(
         return DistributedGroupNorm.from_torch(
             torch_ref=torch_model,
             mesh_device=mesh_device,
-            cluster_axis=cluster_axis,
+            cluster_axes=[cluster_axis],
             mesh_axis=None,
             ccl_manager=ccl_manager,
             activation_fn=activation_fn,
@@ -868,7 +867,7 @@ def test_distributed_group_norm_program_cache_hit(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=cluster_axis,
+        cluster_axes=[cluster_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
     )
@@ -920,7 +919,7 @@ def test_dit_fused_distributed_groupnorm_rejects_zero_virtual_cols(device, expec
         ttnn.experimental.dit_fused_distributed_groupnorm(
             x,
             num_groups=num_groups,
-            cluster_axis=1,
+            cluster_axes=[1],
             mesh_device=device,
             multi_device_global_semaphore=_full_grid_semaphores(device),
             topology=ttnn.Topology.Linear,
@@ -948,7 +947,7 @@ def test_dit_fused_distributed_groupnorm_rejects_empty_mask_and_affine(
         ttnn.experimental.dit_fused_distributed_groupnorm(
             x,
             num_groups=2,
-            cluster_axis=1,
+            cluster_axes=[1],
             mesh_device=device,
             multi_device_global_semaphore=_full_grid_semaphores(device),
             topology=ttnn.Topology.Linear,
@@ -1093,8 +1092,7 @@ def test_distributed_group_norm_sizes_one_program(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=h_axis,
-        second_cluster_axis=w_axis if two_axes else None,
+        cluster_axes=[h_axis, w_axis] if two_axes else [h_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn="silu",
