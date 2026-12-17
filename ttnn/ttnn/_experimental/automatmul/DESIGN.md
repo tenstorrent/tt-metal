@@ -9671,6 +9671,46 @@ tt-metal #56272 / telemetry tag 72 shows as a difference) must equal die 0's; ot
 door placements and (fabric) DRAM addresses (§4 X7-3), so a mismatch would address other cores or doors on that die: a
 correctness / hang guard, not pricing. `automatmul_check_dies(mesh)` exposes it.
 
+**5. R2D's C7 findings (the "clock under-solve"; scratchpad/r2d/clk_base.txt, h/acc_base/clkdbg.json) and what the
+power model does with them.**
+- The solve is consistent: on 658 forced-2D records, clock(busy / T_measured) misses the stamped clock by what the
+  solved f does, so the fixed point is not the error; the activity-to-clock map is.
+- Sustained prices and the limiter's lock bands. The firmware's TDP loop runs on a ~1.0008 ms tick and reads power
+  through its own filter; a sustained call loop whose period is near p/q of that tick (q <= 12; §2.25's lock bands:
+  q27_down_p4k 500.3 us = 1000.8 / 2, 600.5 us = 3/5 x 1000.8) phase-locks to it, the limiter samples one phase of the
+  load, and the die settles above its TDP: 157 W true against the 124 W it reads (memory bh-forced-clock-true-power;
+  125 W true is ~914 MHz there), i.e. 1.06-1.17 GHz stamped where the model's 0.94-0.97 GHz is the TDP equilibrium.
+  The planner prices the equilibrium, not the lock: whether a loop locks depends on its exact period against the tick
+  and on what runs around it (other ops, dispatch), a firmware sampling artifact, not a property of the program. So a
+  sustained price is an upper bound for a loop that locks (it runs faster than priced, drawing above TDP for as long as
+  it stays locked) and the expected time for one that does not; comparisons against tt-metal are made within one lock
+  band or unlocked (§0.1 items 5-6, §2.25), and no constant is fitted to locked records.
+- The activity-to-clock map is not a function of busy cycles G alone. At one G and within 5 % of one period, Galaxy
+  ws_p512 holds 1.00 GHz in place and 0.817 GHz prepared; residuals log(clock(busy / T_meas) / stamped) by platform
+  and band (clkdbg.json): Galaxy 0.85-1.0 GHz -1.0 % mean (rms 4.4 %, the in-place reads down to -22 %), QB2 1.0-1.3
+  GHz -6.5 % (rms 9.4 %), QB2 >= 1.3 -4.4 %, QB2 < 1.0 +2.7 %; fp32-input plans +3.6 % (QB2) and +9.8 % (Galaxy).
+  Negative: the model's clock is below the measured one (the price is slow, safe); positive: above it (fast).
+  First principles: P = P_idle(f) + V(f)^2 f sum_r c_r a_r over what the cores do per cycle (FPU at its duty and
+  fidelity, SFPU, unpack / pack L1 traffic, NoC link flits, DRAM-side NIU and controller traffic), with the contour
+  measured on one mix (the probe kernel: FPU-heavy, no DRAM / NoC). Today's busy count is that sum with the FPU term
+  from duty_k (in-situ duty from compute cycles per pair: CLK-5) and the traffic terms as single per-byte constants
+  (0.022 per DRAM byte, 0.011 per NoC-only byte, CP s3). The residual pattern points at both: in-place reads (more
+  NoC flits per tile, less FPU duty) and prepared strips of the same plan differ by 20 % at one G, and fp32 inputs
+  (unpacker-heavy) are priced at a higher clock than they run: their power per busy cycle is higher than counted. Each c_r / c_fpu is a ratio of kernel power per cycle, which CLK found die-independent
+  within 1 % (§2.10), so isolated probes on one die give constants usable on every die without per-die state.
+- Not landed today (CAL-1, §4): the per-role terms need isolated measurements this release did not make: role-pure
+  kernels on the calibrate probe's program factory (calibrate.cpp: the same host-timed f = d wall / d host), each run
+  at several core counts against the contour kernel on the same die in the same session: a DRAM-stream reader with no
+  compute (bytes per cycle swept), an L1-to-L1 NoC streamer (flits per cycle swept), an SFPU loop (the activation
+  forms), the FPU at three duties (the FASTBLK set), and an unpacker-bound fp32-input variant; then each plan's busy
+  count from its own per-role cycles and bytes (the cost models already compute them) instead of the FPU duty from
+  cycles per pair. Until then the model keeps its form: its large errors are on the safe side (QB2 1.0-1.3 GHz and the
+  Galaxy in-place reads are priced below the measured clock), but fp32-input plans (+3.6 / +9.8 %) and QB2 below
+  1.0 GHz (+2.7 %) are priced at a clock above the measured one; those are the first terms CAL-1 must measure.
+- Part of QB2's offset is the die: R2D's records ran on p03t06 and are priced on p03t08's contour, 1.6-4 % slower. By
+  the user's rule this is not a per-die default: `amm.calibrate(device)` measures the die (its cache record then
+  prices it), and without it the default contour is the margin.
+
 **Validation.** Offline (pharn / krn_audit against the stub headers, scratchpad/cal/tools): the 830 cases and the 332
 release cases pick and price identically to 700f54c1fa4 (0 moves, every price ratio 1.0000; planning median 5.8 ms,
 p90 14.8, max 79.7 ms, as before); the DRAM door / response-VC audit is clean fabric off (858 programs, 0 exposed,
@@ -11494,6 +11534,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   where no 2D plan fits: qsa_kv / shared_fused M 128 native 2D; on the Galaxy grid the M 128 sharded calls that
   converted to a 1D plan now gather: six signatures). NAT-4's C++ cells: the moves (QB2 5, Galaxy 10, all 2D at M >= 1024) vanish
   with AMM_2D_OUT_LINKS=0. No unexplained move.
+- **CAL-1 (2026-12-17, §2.48 item 5): per-activity power terms.** The clock map is not a function of busy cycles alone
+  (R2D C7: Galaxy ws_p512 1.00 vs 0.817 GHz at one G; QB2 1.0-1.3 GHz reads 6.5 % low). Measure c_r / c_fpu for DRAM
+  streaming, NoC flits, SFPU, unpacker-bound fp32 input and FPU duty with role-pure kernels on calibrate.cpp's program
+  factory (one die, ratios die-independent), and form each plan's busy count from its per-role cycles and bytes.
 - **NPY-1 (2026-12-11, §2.34): what only the removed Python planner had.** None of it is on the call path; each is
   a tool or an inspection aid with no C++ equivalent yet:
   - `calibrate_clock(device)` (`_clockcal`): the per-die contour probe that writes the cache `die_contour.cpp` reads
