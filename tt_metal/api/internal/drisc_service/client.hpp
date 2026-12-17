@@ -49,11 +49,12 @@ inline constexpr uint32_t stream_max_txn_bytes = 48 * 1024;
 inline constexpr uint32_t stream_dram_alignment = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
-// GDDR6 MC MPFE ports per DRAM bank: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+// GDDR6 MC MPFE ports per DRAM bank, one per tile: [0] free tile, [1] NoC1-endpoint tile, [2] NoC0-endpoint tile.
 inline constexpr uint32_t num_mpfe_ports = 3;
 // Highest GDDR6 MC MPFE round-robin weight a client may request; 0 is the hardware default.
 inline constexpr uint32_t max_mpfe_weight = 7;
-// Per-port GDDR6 MC MPFE round-robin weight: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+// Per-tile GDDR6 MC MPFE round-robin weight, in the tile order above (main's tensor prefetcher order: free_sender,
+// noc1_sender, ordinary).
 using MpfeWeights = std::array<uint32_t, num_mpfe_ports>;
 
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
@@ -172,8 +173,8 @@ public:
     // first publish. Costs no PCIe read and stays readable when the chip hangs.
     uint32_t heartbeat() const;
 
-    // The kernel's MPFE status words from L1 over PCIe (abi::MPFE_STATUS_*, [0] NoC0, [1] NoC1, [2] ordinary).
-    // Only the bank's NoC1 (free) seat accesses MC registers; NoC0 seat always reports {0, 0, 0}.
+    // The kernel's MPFE status words from L1 over PCIe (abi::MPFE_STATUS_*, in MpfeWeights' tile order).
+    // Only the bank's free-tile seat accesses MC registers; the NoC1-endpoint-tile seat always reports {0, 0, 0}.
     std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
 
     // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error messages.
@@ -191,8 +192,8 @@ private:
 };
 
 // A client of the service on both seats of each of `banks` on one chip. Checks every bank before attaching any seat,
-// then attaches in ascending bank order, NoC0 seat before NoC1 seat, so concurrent clients take seats in one order; on
-// any failure detaches what it attached and rethrows. Not copyable or movable.
+// then attaches in ascending bank order, NoC1-endpoint-tile seat before free-tile seat, so concurrent clients take
+// seats in one order; on any failure detaches what it attached and rethrows. Not copyable or movable.
 class Client {
 public:
     // Loads the service ELFs, runtime/hw/lib/blackhole/drisc_service_noc<noc>.elf, from tt-metal's runtime root, found
@@ -202,9 +203,9 @@ public:
     // its gate stays taken, all max_clients_per_seat slots stay attached, a hung kernel serves other clients, or the
     // kernel does not ack the attach in time (the message carries the seat's state, heartbeat and slot words). The ELFs
     // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
-    // Client in a process logs a warning when it is set. Every seat issues through `issue_path` and requests
-    // `mpfe_weights[noc]` on its own GDDR6 MC MPFE port (0..max_mpfe_weight; effective weight across concurrent
-    // clients on a seat is the max). `cluster` must outlive the Client.
+    // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. The free-tile seat
+    // sets each tile's GDDR6 MC MPFE port to `mpfe_weights` (0..max_mpfe_weight; the effective weight across concurrent
+    // clients is the max). `cluster` must outlive the Client.
     Client(
         tt::umd::Cluster& cluster,
         ChipId chip,

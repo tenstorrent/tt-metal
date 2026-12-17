@@ -468,14 +468,14 @@ TEST_F(DriscService, KernelWithNoClientBootsAndStops) {
         for (uint32_t p = 0; p < abi::MPFE_NUM_PORTS; p++) {
             const uint32_t status = core.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(p));
             if (seat.noc == 0) {
-                EXPECT_EQ(status, 0u) << "NoC0 seat must not access MC registers (port idx " << p << ")";
+                EXPECT_EQ(status, 0u) << "NoC1-endpoint-tile seat must not access MC registers (port idx " << p << ")";
             } else {
                 EXPECT_EQ((status >> abi::MPFE_STATUS_PORT_SHIFT) & abi::MPFE_STATUS_PORT_MASK, seat.mpfe_ports[p])
-                    << "NoC1 port idx " << p << " mpfe_status=" << std::hex << status;
+                    << "free-tile seat port idx " << p << " mpfe_status=" << std::hex << status;
                 EXPECT_EQ(status & abi::MPFE_STATUS_MISMATCH_BIT, 0u)
-                    << "NoC1 port idx " << p << " mpfe_status=" << std::hex << status;
+                    << "free-tile seat port idx " << p << " mpfe_status=" << std::hex << status;
                 EXPECT_EQ(status & abi::MPFE_STATUS_WRITTEN_BIT, 0u)
-                    << "NoC1 clean boot should not write MC register (port idx " << p << ")";
+                    << "free-tile seat clean boot should not write MC register (port idx " << p << ")";
                 EXPECT_EQ((status >> abi::MPFE_STATUS_EXPECTED_SHIFT) & abi::MPFE_STATUS_EXPECTED_MASK, 0u);
                 EXPECT_EQ(status & abi::MPFE_STATUS_OBSERVED_MASK, 0u);
             }
@@ -491,7 +491,7 @@ TEST_F(DriscService, KernelServesSlotCommands) {
     const Seat seat = device().seats(0)[0];
     const std::optional<internal::drisc_service::SeatLock> lock =
         internal::drisc_service::SeatLock::try_acquire_client(seat.id);
-    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC0 seat is in use";
+    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC1-endpoint-tile seat is in use";
     const DriscCore core = device().core(seat);
     core.force_stop();
 
@@ -620,7 +620,7 @@ TEST_F(DriscService, KernelSkipsAttachAlreadyDetached) {
     const Seat seat = device().seats(0)[0];
     const std::optional<internal::drisc_service::SeatLock> lock =
         internal::drisc_service::SeatLock::try_acquire_client(seat.id);
-    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC0 seat is in use";
+    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC1-endpoint-tile seat is in use";
     const DriscCore core = device().core(seat);
     core.force_stop();
 
@@ -822,7 +822,7 @@ TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
     const Seat seat = device().seats(last_bank())[1];
     const std::optional<internal::drisc_service::SeatLock> metal =
         internal::drisc_service::SeatLock::try_acquire_exclusive(seat.id);
-    ASSERT_TRUE(metal.has_value()) << "something else holds the last bank's NoC1 seat";
+    ASSERT_TRUE(metal.has_value()) << "something else holds the last bank's free-tile seat";
     std::optional<Client> client;
     try {
         attach(client, {0, last_bank()});
@@ -1322,11 +1322,10 @@ TEST_F(DriscService, DetachMidBatch) {
     expect_all_stopped({0});
 }
 
-// Single-writer per bank (SYSIP-400): only the free seat (NoC1) accesses MC registers, managing all 3 bank ports
-// ([0] NoC0 seat, [1] NoC1 seat, [2] ordinary worker_endpoint[0]).
-// Verifies: (1) NoC0 seat never touches MC registers; (2) a {0, 0, 0}-only session never writes MC registers;
-// (3) {1, 0, 5} applies on attach, combines as max with concurrent {3, 2, 4} on bank 0 and bank 4 (mirrored),
-// steps down on detach, and restores all 3 ports to 0 before SERVICE_STOPPED across all 8 banks;
+// Single-writer per bank (SYSIP-400): only the free-tile seat accesses MC registers, for all 3 tiles of the bank.
+// Verifies: (1) the NoC1-endpoint-tile seat never touches MC registers; (2) a {0, 0, 0}-only session never writes MC
+// registers; (3) main's default {0, 1, 5} applies on attach, combines as max with concurrent {3, 2, 4} on bank 0 and
+// bank 4 (mirrored), steps down on detach, and restores all 3 ports to 0 before SERVICE_STOPPED across all 8 banks;
 // (4) boot read-check resets ports left non-zero by a forced stop.
 TEST_F(DriscService, MpfeWeightLifecycle) {
     using MpfeStatus = std::array<uint32_t, internal::drisc_service::num_mpfe_ports>;
@@ -1352,19 +1351,21 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
         EXPECT_EQ(seats[0].mpfe_ports, (std::array<uint8_t, 3>{0, 0, 0}));
-        // All 3 ports on NoC1 seat must be a permutation of {1, 2, 3}.
+        // The free-tile seat's 3 ports must be a permutation of {1, 2, 3}.
         EXPECT_EQ(
             (1u << seats[1].mpfe_ports[0]) | (1u << seats[1].mpfe_ports[1]) | (1u << seats[1].mpfe_ports[2]),
             (1u << 1) | (1u << 2) | (1u << 3))
             << "bank " << bank;
     }
 
-    // Phase 1: {0, 0, 0}-only session across all 8 banks — NoC0 has zero MC access, NoC1 performs zero MC writes.
+    // Phase 1: {0, 0, 0}-only session across all 8 banks: the NoC1-endpoint-tile seat makes no MC access and the
+    // free-tile seat no MC write.
     {
         Client zero(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{0, 0, 0});
         for (const uint32_t bank : banks) {
             const auto seats = device().seats(bank);
-            EXPECT_EQ(zero.seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u})) << "zero attach b" << bank << " NoC0";
+            EXPECT_EQ(zero.seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
+                << "zero attach b" << bank << " NoC1-endpoint-tile seat";
             const auto st1 = zero.seat(bank, 1).mpfe_status();
             for (uint32_t p = 0; p < internal::drisc_service::num_mpfe_ports; ++p) {
                 expect_mpfe(st1[p], seats[1].mpfe_ports[p], 0, false, fmt::format("zero attach b{} port{}", bank, p));
@@ -1374,23 +1375,25 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     expect_all_stopped(banks);
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u})) << "zero post-STOPPED b" << bank << " NoC0";
+        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u}))
+            << "zero post-STOPPED b" << bank << " NoC1-endpoint-tile seat";
         const auto st1 = read_status(seats[1]);
         for (uint32_t p = 0; p < internal::drisc_service::num_mpfe_ports; ++p) {
             expect_mpfe(st1[p], seats[1].mpfe_ports[p], 0, false, fmt::format("zero post-STOPPED b{} port{}", bank, p));
         }
     }
 
-    // Phase 2: {1, 0, 5} across all 8 banks + concurrent {3, 2, 4} on bank 0 and mirrored bank (last_bank()).
+    // Phase 2: {0, 1, 5} across all 8 banks + concurrent {3, 2, 4} on bank 0 and mirrored bank (last_bank()).
     const uint32_t mirrored_bank = last_bank();
     std::optional<Client> first;
-    first.emplace(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{1, 0, 5});
+    first.emplace(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{0, 1, 5});
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(first->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u})) << "attach b" << bank << " NoC0";
+        EXPECT_EQ(first->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
+            << "attach b" << bank << " NoC1-endpoint-tile seat";
         const auto st1 = first->seat(bank, 1).mpfe_status();
-        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 1, true, fmt::format("attach b{} port0", bank));
-        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 0, false, fmt::format("attach b{} port1", bank));
+        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, false, fmt::format("attach b{} port0", bank));
+        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, true, fmt::format("attach b{} port1", bank));
         expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("attach b{} port2", bank));
     }
 
@@ -1401,32 +1404,33 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
         for (const uint32_t bank : second_banks) {
             const auto seats = device().seats(bank);
             EXPECT_EQ(second.seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-                << "second attach b" << bank << " NoC0";
+                << "second attach b" << bank << " NoC1-endpoint-tile seat";
             const auto st1 = second.seat(bank, 1).mpfe_status();
             expect_mpfe(st1[0], seats[1].mpfe_ports[0], 3, true, fmt::format("second attach b{} port0", bank));
             expect_mpfe(st1[1], seats[1].mpfe_ports[1], 2, true, fmt::format("second attach b{} port1", bank));
             expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("second attach b{} port2", bank));
         }
     }
-    // Second client detached: effective weight steps back down to first client's {1, 0, 5}.
+    // Second client detached: effective weight steps back down to first client's {0, 1, 5}.
     for (const uint32_t bank : second_banks) {
         const auto seats = device().seats(bank);
         const auto st1 = first->seat(bank, 1).mpfe_status();
-        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 1, true, fmt::format("after second detach b{} port0", bank));
-        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 0, true, fmt::format("after second detach b{} port1", bank));
+        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, true, fmt::format("after second detach b{} port0", bank));
+        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, true, fmt::format("after second detach b{} port1", bank));
         expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("after second detach b{} port2", bank));
     }
 
     first.reset();
     expect_all_stopped(banks);
-    std::string final_line = "MpfeWeightLifecycle post-SERVICE_STOPPED NoC1 mpfe_status (p0,p1,p2):";
+    std::string final_line = "MpfeWeightLifecycle post-SERVICE_STOPPED free-tile seat mpfe_status (p0,p1,p2):";
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u})) << "post-STOPPED b" << bank << " NoC0";
+        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u}))
+            << "post-STOPPED b" << bank << " NoC1-endpoint-tile seat";
         const auto st1 = read_status(seats[1]);
-        const bool port1_touched = (bank == 0 || bank == mirrored_bank);
-        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, true, fmt::format("post-STOPPED b{} port0", bank));
-        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 0, port1_touched, fmt::format("post-STOPPED b{} port1", bank));
+        const bool port0_touched = (bank == 0 || bank == mirrored_bank);
+        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, port0_touched, fmt::format("post-STOPPED b{} port0", bank));
+        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 0, true, fmt::format("post-STOPPED b{} port1", bank));
         expect_mpfe(st1[2], seats[1].mpfe_ports[2], 0, true, fmt::format("post-STOPPED b{} port2", bank));
         final_line += fmt::format(" b{}=({:#x},{:#x},{:#x})", bank, st1[0], st1[1], st1[2]);
     }
@@ -1446,7 +1450,8 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     }
     {
         Client clean(device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, 0, 0});
-        EXPECT_EQ(clean.seat(0, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u})) << "clean relaunch b0 NoC0";
+        EXPECT_EQ(clean.seat(0, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
+            << "clean relaunch b0 NoC1-endpoint-tile seat";
         const auto st1 = clean.seat(0, 1).mpfe_status();
         expect_mpfe(st1[0], bank0_seats[1].mpfe_ports[0], 0, true, "clean relaunch b0 port0");
         expect_mpfe(st1[1], bank0_seats[1].mpfe_ports[1], 0, true, "clean relaunch b0 port1");
