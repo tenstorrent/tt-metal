@@ -588,6 +588,9 @@ def _compute_heuristic_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int
     return M_block, K_block, N_block, (sb_h, sb_w)
 
 
+# Wormhole 8x9 devices with two rows held back (Attention.get_core_grid for M <= 1152); entries come from models.
+grid_87_configs = {}
+
 grid_12_8_configs = {
     # Concat-shapes grid sweep — bh_4x8_sp0_tp1 (TP8_SP4), K_global=6144
     # Source: 1024_TP8_X_both_06_21_26.csv.  Swept 2026-06-22.
@@ -603,6 +606,7 @@ grid_12_8_configs = {
 }
 
 _grid_config_lookup = {
+    (8, 7): grid_87_configs,
     (8, 8): grid_88_configs,
     (8, 9): grid_89_configs,
     (13, 9): grid_13_9_configs,
@@ -1185,7 +1189,7 @@ def register_matmul_configs(configs: dict) -> None:
 
     Args:
         configs: Mapping from grid key string to dict of (M,K,N) -> config tuples.
-            Grid keys: ``"11x10"``, ``"12x10"``, ``"12x9"``, ``"13x9"``, ``"8x8"``, ``"8x9"``.
+            Grid keys: ``"11x10"``, ``"12x10"``, ``"12x9"``, ``"13x9"``, ``"8x7"``, ``"8x8"``, ``"8x9"``.
             Config tuple format: ``(M_block, K_block, N_block)`` or
             ``(M_block, K_block, N_block, (sub_h, sub_w))``.
             When subblock is omitted, the default ``(2, 2)`` is used.
@@ -1200,6 +1204,7 @@ def register_matmul_configs(configs: dict) -> None:
         })
     """
     grid_map = {
+        "8x7": grid_87_configs,
         "8x8": grid_88_configs,
         "8x9": grid_89_configs,
         "11x10": grid_11_10_configs,

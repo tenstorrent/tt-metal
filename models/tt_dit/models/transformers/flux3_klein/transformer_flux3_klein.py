@@ -18,8 +18,9 @@ from ....layers.module import Module, ModuleList
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
+from ....pipelines.flux3_klein.packing import DOWNSAMPLING_RATIO, TEXT_BUCKETS
 from ....utils import tensor
-from ....utils.matmul import register_matmul_configs
+from ....utils.matmul import FusedMMRSConfig, register_fused_mmrs_configs, register_matmul_configs
 from ....utils.substate import rename_substate
 from .transformer_block_flux3_klein import HIDDEN, Flux3KleinTransformerBlock
 
@@ -82,9 +83,52 @@ register_matmul_configs(
             (9216, 3072, 4608): (6, 8, 16, (1, 4)),
             (10752, 3072, 2304): (8, 8, 8, (1, 4)),
             (10752, 3072, 4608): (6, 8, 16, (1, 4)),
-        }
+        },
+        # Wormhole Galaxy 4x8, reference-image Ms: these only fit WH L1 (the heuristic's M blocks overflow past ~9
+        # M tiles per core); the text-only Ms are generated below from in-model sweeps.
+        "8x8": {
+            (1536, 3072, 2304): (6, 8, 12, (1, 4)),
+            (3072, 3072, 2304): (6, 8, 12, (1, 4)),
+            (4608, 3072, 2304): (6, 8, 12, (1, 4)),
+            (9216, 3072, 2304): (6, 8, 12, (1, 4)),
+            (10752, 3072, 2304): (7, 8, 12, (1, 4)),
+            (1536, 3072, 4608): (3, 8, 16, (1, 4)),
+            (3072, 3072, 4608): (4, 8, 16, (1, 4)),
+            (4608, 3072, 4608): (3, 8, 16, (1, 4)),
+            (9216, 3072, 4608): (4, 8, 16, (1, 4)),
+            (10752, 3072, 4608): (3, 8, 16, (1, 4)),
+        },
     }
 )
+
+# Wormhole Galaxy 4x8 text-only blockings per output side, swept in-model (test_matmul_sweep_flux3_klein.py):
+# (to_qkv, proj_mlp, proj_out). They apply to the single stage of every text bucket and to the early image stack.
+# proj_out is the fused matmul + reduce-scatter, which on WH otherwise takes the generic default (subblock 1x1).
+_WH_PROJ_OUT_LARGE = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 8, 1, 4, None, 1)
+_WH_PROJ_OUT_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 12, 1, 4, None, 1)
+_WH_TEXT_ONLY_BLOCKINGS = {
+    1024: ((4, 8, 6, (2, 2)), (4, 8, 6, (2, 2)), _WH_PROJ_OUT_SMALL),
+    2048: ((8, 8, 9, (4, 1)), (6, 8, 6, (2, 2)), _WH_PROJ_OUT_LARGE),
+    4096: ((8, 8, 9, (4, 1)), (8, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+}
+_WH_SP = 8
+
+
+def _register_wh_text_only_blockings() -> None:
+    agmm, mmrs = {"8x7": {}, "8x8": {}}, {}
+    for side, (qkv, mlp, proj_out) in _WH_TEXT_ONLY_BLOCKINGS.items():
+        image_rows = (side // DOWNSAMPLING_RATIO) ** 2
+        for m in {image_rows // _WH_SP, *((image_rows + t) // _WH_SP for t in TEXT_BUCKETS)}:
+            # Attention.get_core_grid holds back two rows of the 8x9 grid up to 1152 rows, one above.
+            grid = agmm["8x7" if m <= 1152 else "8x8"]
+            grid[(m, HIDDEN, 2304)] = qkv
+            grid[(m, HIDDEN, 4608)] = mlp
+            mmrs[(m, HIDDEN, HIDDEN)] = proj_out
+    register_matmul_configs(agmm)
+    register_fused_mmrs_configs({ttnn.CoreCoord(8, 9): mmrs})
+
+
+_register_wh_text_only_blockings()
 
 
 @dataclass(frozen=True)

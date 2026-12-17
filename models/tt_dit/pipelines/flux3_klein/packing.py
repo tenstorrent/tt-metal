@@ -14,6 +14,9 @@ DOWNSAMPLING_RATIO = 16
 IMAGE_ROPE_SCALE = 0.5
 TEXT_PAD_MULTIPLE = 80
 MAX_TEXT_LENGTH = 4096
+# Text rows are padded to the smallest bucket holding the attended tokens: each bucket is one compiled shape, and the
+# masked rows past it would otherwise cost a full MAX_TEXT_LENGTH of DiT rows per step.
+TEXT_BUCKETS = (512, 1024, 2048, MAX_TEXT_LENGTH)
 
 
 def latent_shape(height: int, width: int) -> tuple[int, int]:
@@ -41,6 +44,10 @@ def text_ids(length: int) -> torch.Tensor:
 
 def padded_text_length(real_length: int) -> int:
     return min(ttnn.core.roundup(real_length, TEXT_PAD_MULTIPLE), MAX_TEXT_LENGTH)
+
+
+def text_bucket(valid: int) -> int:
+    return next(b for b in TEXT_BUCKETS if valid <= b)
 
 
 def pad_rows(rows: torch.Tensor, length: int) -> torch.Tensor:

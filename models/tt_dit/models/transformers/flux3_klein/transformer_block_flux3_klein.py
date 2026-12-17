@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ....blocks.attention_opt import Attention
 from ....layers.linear import ColParallelLinear, RowParallelLinear
@@ -14,12 +15,26 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
+from ....pipelines.flux3_klein.packing import TEXT_BUCKETS
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
 HIDDEN = 3072
 HEADS = 24
 HEAD_DIM = 128
 MLP_RATIO = 3
+
+# Wormhole ring SDPA (q_chunk, k_chunk) by the attention's padded global length, swept on a 4x8 Galaxy
+# (test_ring_sdpa_sweep_flux3_klein.py). The best q chunk depends on how evenly q chunks x 6 local heads divide over
+# 64 cores, so entries are per swept length (image only, image + 512 text); other 4096x4096 lengths take (96, 512)
+# and everything else (128, 512). q > 160 does not fit WH L1 at 4096x4096.
+_WH_4K_IMAGE = 65536
+_WH_4K_LENGTHS = {_WH_4K_IMAGE} | {_WH_4K_IMAGE + text + cond for text in TEXT_BUCKETS for cond in (0, 4096, 16384)}
+_WH_SWEPT_CHUNKS = {65536: (160, 512), 16384: (256, 256), 4096: (128, 256)}
+WH_RING_SDPA_CHUNKS = {
+    -1: (128, 512),
+    **{n: (96, 512) for n in sorted(_WH_4K_LENGTHS)},
+    **{n + t: c for n, c in _WH_SWEPT_CHUNKS.items() for t in (0, TEXT_BUCKETS[0])},
+}
 
 
 class Flux3KleinTransformerBlock(Module):
@@ -61,6 +76,10 @@ class Flux3KleinTransformerBlock(Module):
             ring_sdpa_exp_approx=True,
             sdpa_fp32_dest_acc=True,
         )
+        if not is_blackhole():
+            key = (False, parallel_config.sequence_parallel.factor, parallel_config.tensor_parallel.factor)
+            self.attn.ring_sdpa_chunk_size_map = {**Attention.ring_sdpa_chunk_size_map, key: WH_RING_SDPA_CHUNKS}
+            self.attn.ring_sdpa_q_chunk_max = None
 
         self.norm = DistributedLayerNorm(
             HIDDEN,

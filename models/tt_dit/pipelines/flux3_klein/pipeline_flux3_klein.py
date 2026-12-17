@@ -34,7 +34,7 @@ from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
 from .dbcache_flux3_klein import Flux3KleinCachedSample, content_mask
-from .packing import DOWNSAMPLING_RATIO, MAX_TEXT_LENGTH, image_ids, latent_shape, pad_rows, reference_ids
+from .packing import DOWNSAMPLING_RATIO, MAX_TEXT_LENGTH, image_ids, latent_shape, pad_rows, reference_ids, text_bucket
 from .policy import (
     FLUX3_KLEIN_DEFAULT_SIZE,
     FLUX3_KLEIN_MAX_REFERENCES,
@@ -274,7 +274,8 @@ class Flux3KleinPipeline:
         seed = caption_seed(prompt) if request.seed is None else request.seed
 
         t0 = time.time()
-        text = self._prompt_encoder.encode(prompt, MAX_TEXT_LENGTH)
+        valid = self._prompt_encoder.tokenize(prompt, MAX_TEXT_LENGTH)[2]
+        text = self._prompt_encoder.encode(prompt, text_bucket(valid))
         timings["encode"] = time.time() - t0
 
         t0 = time.time()
