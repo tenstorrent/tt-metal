@@ -15,3 +15,4 @@ Finding: the ops-csv consumer decodes about 0.1 GB/s while the four decodes make
 fl10 timed decode at full count (class mean x calls, scale2005.py): small ops 0.064 s (seen 0.051 s), decoder 1.07 s, all classes 1.136 s against 1.12 s profiled chip in job 158; span 1.126 s, busy 0.816 s of the seen 72%.
 Both cells run the same 4934-op decode, so es10 should match; to check, chain c3 sends step p3 with cells es10 only (es10 then is the last decode). run2005.sh has a 5th arg (cells), chain2005.sh passes T2005_CELLS.
 Next: when state/runs/8185/t2005-chain3.rc exists, reduce data/t2005/out/p3 with scale2005.py and split2005.py; write the answer (small ops < or >= 0.05 s removable); no fold unless removable >= 0.05 s.
+Update 16:50 PST: p3 (job 242, es10 only) reduced: small ops 0.065 s a clip (matches fl10 0.064). Removable 0.012-0.03 s < 0.05: no fold. Answer in tt-project/t2005/ANSWER.md, rows in tt-project/t2005/rows/p3. Box hours already booked by the chain.

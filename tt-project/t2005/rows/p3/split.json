@@ -1,0 +1,36 @@
+csv rows 197209, devices 32, op ids 1..11585 (8264 distinct); decodes 2
+csv id = hook id + 0 (kernel time under the attention ops: 4104 ms summed over devices)
+
+== es10 decode 1: profiled wall 1.210 s, rows 4437/4934 ids, 3501 on every device, chip time (sum of kernel durations, mean of devices) 0.9050 s
+   span 1.1227 s and busy 0.8728 s at 1350 MHz (cycles); gap 0.2499 s
+   small ops (fold candidates): 0.0527 s
+   0.4104 s  decoder: minimal_matmul
+   0.1503 s  decoder: dit_minimal_matmul_addcmul_fused
+   0.1133 s  decoder: scaled_dot_product_attention
+   0.0520 s  decoder: dit_fused_distributed_rmsnorm
+   0.0506 s  outside the ranges: all_gather
+   0.0354 s  decoder: nlp_create_qkv_heads
+   0.0310 s  decoder: dit_rms_norm_unary_fused
+   0.0091 s  small: stitch_row | slice
+   0.0067 s  small: stitch_row | concat
+   0.0054 s  small: stitch_column | slice
+   0.0049 s  small: stitch_column | concat
+   0.0043 s  small: read_canvas | clip
+   0.0036 s  small: stitch_row | add
+   0.0036 s  small: stitch_row | subtract
+   0.0035 s  small: stitch_row | multiply
+   0.0030 s  small: read_canvas | permute
+   0.0025 s  decoder: concat
+   0.0017 s  decoder: slice
+   0.0015 s  small: stitch_column | multiply
+   0.0015 s  small: stitch_column | add
+   0.0014 s  small: stitch_column | subtract
+   0.0013 s  small: read_canvas | mesh_partition
+   0.0011 s  outside the ranges: mesh_partition
+   0.0011 s  small: read_canvas | clamp
+   0.0009 s  small: unpatchify | generic_op
+   0.0008 s  outside the ranges: typecast
+   0.0008 s  small: read_canvas | typecast
+   0.0006 s  decoder: layer_norm
+   0.0001 s  decoder: from_torch
+   profiler overhead: wall 1.210 - span 1.123 = 0.088 s; profiled wall - unprofiled wall 1.210 = 0.000 s
