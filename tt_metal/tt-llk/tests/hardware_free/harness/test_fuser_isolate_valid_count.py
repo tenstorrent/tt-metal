@@ -30,8 +30,9 @@ TestConfig.CHIP_ARCH = get_chip_architecture()
 rows = []
 for name, limit in (("pack_untilize", None), ("pack_untilize_32b", None), ("sfpu_unary", 1)):
     for index, (case, config) in enumerate(validated_fuser_configs(name, FuserConfigSchema.load_definition(name))):
-        if limit is not None and index >= limit:
-            break
+        # sfpu_unary: the first case plus every case production routes to unpack-to-Dest.
+        if limit is not None and index >= limit and not config.global_config.unpack_routed:
+            continue
         config.operand_registry.allocate_l1_addresses()
         g = config.global_config
         kernels = {}
@@ -39,7 +40,7 @@ for name, limit in (("pack_untilize", None), ("pack_untilize_32b", None), ("sfpu
             g.profiler_enabled = run_type is not None
             g.perf_run_type = run_type
             kernels[run_type.name if run_type else "FUNCTIONAL"] = generate_kernels(config)
-        rows.append([name, case, kernels])
+        rows.append([name, case, kernels, config.global_config.unpack_routed])
 print("ROWS" + json.dumps(rows))
 """
 
@@ -68,7 +69,7 @@ def _rows():
 def test_untilize_isolate_mocks_one_valid_per_unpacked_tile():
     rows = _rows()
     assert rows
-    for name, case, kernels in rows:
+    for name, case, kernels, _ in rows:
         if not name.startswith("pack_untilize"):
             continue
         tiles = set(INIT_TILES.findall(kernels["FUNCTIONAL"]["unpack"]))
@@ -88,8 +89,8 @@ SFPU_ISOLATE_FORBIDDEN = re.compile(
 
 def test_sfpu_isolate_emits_no_dest_sync():
     rows = _rows()
-    assert any(name == "sfpu_unary" for name, _, _ in rows)
-    for name, case, kernels in rows:
+    assert any(name == "sfpu_unary" for name, _, _, _ in rows)
+    for name, case, kernels, _ in rows:
         for thread in ("math", "pack"):
             source = kernels["SFPU_ISOLATE"][thread]
             found = SFPU_ISOLATE_FORBIDDEN.findall(source)
@@ -101,3 +102,28 @@ def test_sfpu_isolate_emits_no_dest_sync():
                 "_llk_pack_dest_semaphore_section_done_"
                 in kernels["FUNCTIONAL"]["pack"]
             ), case
+
+
+def test_sfpu_isolate_routed_case_emits_no_dest_sync():
+    """A datacopy production routes to unpack-to-Dest feeds the SFPU the same way; it must also run no handoff."""
+    routed = {
+        case: kernels
+        for name, case, kernels, is_routed in _rows()
+        if name == "sfpu_unary" and is_routed
+    }
+    # The Float32 -> Float16_b narrow-Dest case is the one the routing change restored.
+    narrow = [
+        case
+        for case in routed
+        if "dest_acc_False" in case
+        and case.endswith("operand1_format_Float32__operand2_format_Float16_b")
+    ]
+    assert narrow, sorted(routed)
+    for case, kernels in routed.items():
+        for thread in ("math", "pack"):
+            found = SFPU_ISOLATE_FORBIDDEN.findall(kernels["SFPU_ISOLATE"][thread])
+            assert not found, (case, thread, found)
+        assert "_llk_math_dest_section_done_" in kernels["FUNCTIONAL"]["math"], case
+        assert (
+            "_llk_pack_dest_semaphore_section_done_" in kernels["FUNCTIONAL"]["pack"]
+        ), case
