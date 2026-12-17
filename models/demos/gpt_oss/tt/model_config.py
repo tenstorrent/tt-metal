@@ -239,14 +239,16 @@ class ModelArgs:
         if p > 65536 and not resumed:  # (DFLASH_PAD_Q_BIG: sub-buckets per octave for fresh prompts past 64K only)
             q = int(os.environ.get("DFLASH_PAD_Q_BIG", str(q)))
         if q > 1 and pmin < p <= int(os.environ.get("DFLASH_PAD_MAX", str(1 << 30))):
-            step = max(smin, p // (2 * q))  # (multiples of 256 at least)
+            # a multiple of 256 (q or the step minimum need not divide p into one: DFLASH_PAD_Q=3), so every bucket is
+            # a multiple of 64; capped at the power of two
+            step = -(-max(smin, p // (2 * q)) // 256) * 256
             b = -(-int(seq_len) // step) * step
             skip = {
                 int(x) for x in os.environ.get("DFLASH_PAD_SKIP", "").split(",") if x
             }  # (sizes that fail: next one)
             while b in skip and b < p:
                 b += step
-            return b
+            return min(b, p)
         return p
 
     def can_enable_trace(self, prefill_seq_len, num_cached_tokens=0):

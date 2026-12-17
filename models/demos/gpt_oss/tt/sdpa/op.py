@@ -137,16 +137,26 @@ def chunked_sdpa_ksplit(
     """The K-split chunked SDPA (module doc), whatever the routing says. Returns a new [B, NQH, Sq, DH] TILE tensor of
     q's dtype in memory_config (DRAM interleaved by default, as ttnn)."""
     out_mem = ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
+    # every call, before the cache lookup (the key holds q's device only): the program runs on q's device and reads the
+    # other operands by buffer address alone
+    device = q.device()
+    did = device.id()
+    for name, t in (("k", k), ("v", v), ("page_table", page_table), ("chunk_start_idx", chunk_start_idx),
+                    ("attention_sink", attention_sink)):  # fmt: skip
+        if t is not None:
+            d = t.device()
+            assert d is not None and d.id() == did, f"{name} must be on q's device"
     key = _key(
-        q, k, v, page_table, chunk_start_idx, attention_sink, program_config, compute_kernel_config, scale, out_mem
-    )
+        device, q, k, v, page_table, chunk_start_idx, attention_sink, program_config, compute_kernel_config, scale,
+        out_mem,
+    )  # fmt: skip
     entry = _PROGRAMS.get(key)
     if entry is None:
         entry = _PROGRAMS[key] = _build(
             key, q, k, v, page_table, chunk_start_idx, attention_sink, program_config, compute_kernel_config, scale,
             out_mem,
         )  # fmt: skip
-    out = ttnn.empty(entry.out_shape, dtype=entry.out_dtype, layout=ttnn.TILE_LAYOUT, device=q.device(),
+    out = ttnn.empty(entry.out_shape, dtype=entry.out_dtype, layout=ttnn.TILE_LAYOUT, device=device,
                      memory_config=out_mem)  # fmt: skip
     sink_addr = attention_sink.buffer_address() if attention_sink is not None else 0
     addrs = (
@@ -185,8 +195,7 @@ def _tensor_key(t):
     return (tuple(t.shape), t.dtype, t.layout, tuple(t.tile.tile_shape), mc.buffer_type, mc.memory_layout)
 
 
-def _key(q, k, v, page_table, csi, sink, pc, ckc, scale, out_mem):
-    device = q.device()
+def _key(device, q, k, v, page_table, csi, sink, pc, ckc, scale, out_mem):
     grid = pc.compute_with_storage_grid_size
     ck = (
         None

@@ -160,7 +160,12 @@ void kernel_main() {
             volatile tt_l1_ptr uint16_t* aug =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>((h ? slot_b : slot) + (seg_tiles - 1) * htile);
             for (uint32_t i = 0; i < 32 * 8; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+                // the split / transposed bias terms at K = 0 and 16: column 0 of both faces of the half's 8 rows
+                aug[i] = i % 16 == 0 ? w[(8 * h + (i / 16) % 8) * 32 + order[e]] : 0;
+#else
                 aug[i] = (i < 16 * 8 && i % 16 < nbias) ? w[(8 * h + i / 16) * 32 + order[e]] : 0;
+#endif
             }
         }
 #else

@@ -281,6 +281,41 @@ def test_sdpa_ksplit_routing(mesh_device, device_params):
         sdpa_op.chunked_sdpa_ksplit = orig
 
 
+@parametrize_mesh_with_fabric([(1, 1)])
+def test_sdpa_ksplit_rejects_other_device(mesh_device, device_params, expect_error):
+    """K, V, the page table, the chunk start and the sinks must be on q's device, checked on every call: after a valid
+    call built the program (the key holds q's device only), each operand on the host or on another mesh (a stand-in
+    whose device has another id: a second mesh cannot be opened next to the test's own) is rejected before anything
+    is enqueued."""
+    from types import SimpleNamespace
+
+    from models.demos.gpt_oss.tt.sdpa import chunked_sdpa_ksplit
+
+    if not ttnn.device.is_blackhole(mesh_device):
+        pytest.skip("the K-split resumed prefill runs on Blackhole")
+    S, P, s = 128, 8192, 7
+    inp = Inputs(mesh_device, S, P, seed=11)
+    pc = _program_config(mesh_device, S, s)
+    _, qt = inp.q()
+    ttnn.deallocate(_local(inp, qt, pc))  # (builds and caches the program)
+    other = SimpleNamespace(id=lambda: mesh_device.id() + 1)
+    names = ("k", "v", "page_table", "start", "sinks")
+    for where in ("the host", "another mesh"):
+        for name in names:
+            args = {n: getattr(inp, n) for n in names}
+            if where == "the host":
+                args[name] = ttnn.from_device(getattr(inp, name))
+            else:
+                args[name] = SimpleNamespace(device=lambda: other)
+            label = {"start": "chunk_start_idx", "sinks": "attention_sink"}.get(name, name)
+            logger.info(f"{label} on {where}")
+            with expect_error(AssertionError, f"{label} must be on q's device"):
+                chunked_sdpa_ksplit(qt, args["k"], args["v"], args["page_table"], args["start"], pc, _compute_config(),
+                                    attention_sink=args["sinks"])  # fmt: skip
+    ttnn.deallocate(_local(inp, qt, pc))  # (still runs)
+    ttnn.deallocate(qt)
+
+
 BENCH_CASES = [(128, 8192, 7), (128, 65536, 7), (2048, 8192, 4), (2048, 65536, 4), (8192, 65536, 4)]
 
 

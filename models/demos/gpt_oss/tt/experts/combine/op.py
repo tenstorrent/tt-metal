@@ -17,8 +17,9 @@ Only the configuration gpt-oss calls is supported, and every other input is reje
   * an interleaved output memory config (L1 by default, as the C++ wrapper).
 
 The returned tensor is a new [..., tokens, emb] bf16 TILE tensor in output_memory_config, as the C++ op allocates it,
-or output_tensor when one is given (a preallocated bf16 TILE interleaved tensor of the same volume, e.g. a ttnn.narrow
-row view of a larger output: DFLASH_PCR_OUT in prefill_routed.py), written in place.
+or output_tensor when one is given (a preallocated bf16 TILE (32x32 tiles) interleaved tensor of the same volume on
+combine_output's device, e.g. a ttnn.narrow row view of a larger output: DFLASH_PCR_OUT in prefill_routed.py),
+written in place.
 
 Caching: the program depends only on the call's shapes, dtypes, memory layouts, expert_dim and skip_row (see _key),
 never on buffer addresses, which are per-core runtime args (the kernels read them with get_arg_val). _PROGRAMS maps the
@@ -148,6 +149,11 @@ def post_combine_reduce(
         # (the C++ op's output_tensor check: same dtype, TILE, the output's volume and width)
         assert output_tensor.dtype == combine_output.dtype, "output_tensor dtype must match combine_output dtype"
         assert output_tensor.layout == ttnn.TILE_LAYOUT, "output_tensor must be TILE layout"
+        # (every call, cache hits included: _build sizes the output pages at 2048 bytes and the writer emits 32-row
+        # tiles; generic_op runs on combine_output's device and the writer only gets out's buffer address)
+        assert output_tensor.tile.tile_shape == [32, 32], "output_tensor must have 32x32 tiles"
+        out_dev = output_tensor.device()
+        assert out_dev is not None and out_dev.id() == device.id(), "output_tensor must be on combine_output's device"
         assert output_tensor.shape[-1] == out_shape[-1], f"output_tensor width must be {out_shape[-1]}"
         assert output_tensor.logical_volume() == _volume(out_shape), "output_tensor volume must match the output's"
         out = output_tensor

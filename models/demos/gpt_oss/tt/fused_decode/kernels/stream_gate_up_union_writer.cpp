@@ -111,7 +111,11 @@ void kernel_main() {
     for (uint32_t h = 0; h < 2; ++h) {
         volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>((h ? x2_l1 : x_l1) + kx * htile);
         for (uint32_t i = 0; i < 32 * 8; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+            ones[i] = i % 16 == 0 ? 0x3F80 : 0;  // the bias terms at K = 0 and 16: column 0 of both faces
+#else
             ones[i] = (i < 16 * 8 && i % 16 < nbias) ? 0x3F80 : 0;  // BF16 1.0
+#endif
         }
     }
 #else

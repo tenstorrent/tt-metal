@@ -26,18 +26,6 @@ def prefill_residual_bf16():
     return flag("GPT_OSS_PREFILL_RESIDUAL_BF16")
 
 
-def _safe_move(t):
-    """ttnn.move (defragments DRAM on long prefills), skipped when its circular buffers do not fit below the resident
-    L1 (the batch-1 DFlash runner's buffers): the move is only an allocation aid, and the clash is raised when the
-    program is built, before anything is enqueued."""
-    try:
-        return ttnn.move(t)
-    except RuntimeError as e:
-        if "clash with L1 buffers" not in str(e):
-            raise
-        return t
-
-
 class DecoderLayer:
     def __init__(
         self,
@@ -325,7 +313,7 @@ class DecoderLayer:
         _mark("tap")
         if residual.shape[-2] * self.self_attn.mesh_config.tp > 32 * 1024:
             # As in __call__: reallocate the residual to limit DRAM fragmentation on long prefills.
-            residual = _safe_move(residual)
+            residual = ttnn.move(residual)
         x = self.input_layernorm(residual)
         x_full = gather_users(x, batch_size, cluster_axis, self.self_attn.ccl_manager)
         x.deallocate(True)
@@ -386,8 +374,10 @@ class DecoderLayer:
 
         seqlen = hidden_states.shape[-2]
         if seqlen > 32 * 1024:
-            # Reallocate hidden states to prevent memory fragmentation.
-            hidden_states = _safe_move(hidden_states)
+            # Reallocate hidden states to prevent memory fragmentation. No fallback on failure: ttnn.move deallocates
+            # its input before it builds the program. Resident L1 (the DFlash runners' buffers) does not make it fail:
+            # it fits its circular buffers / staging below the lowest live L1 buffer (move_l1_cb_limit).
+            hidden_states = ttnn.move(hidden_states)
 
         # hidden_states: [1, 1, tokens/num_rows, hidden_size/num_columns]
         # residual: [1, 1, tokens/num_rows, hidden_size/num_columns]
