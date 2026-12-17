@@ -52,7 +52,8 @@ Multi-run mode (load weights + compile ONCE, then run many specs against the res
                                            (truncated if N < trace). Tiling keeps MoE routing / MSA block
                                            selection realistic; zero-padding would collapse both. KV PCC
                                            still checks the first min(N, trace) tokens (causal: the tail
-                                           cannot touch them).                       [default: trace length]
+                                           cannot touch them). Not for a trace with images.
+                                                                                     [default: trace length]
                         capacity=N         KV-cache capacity for this run (tokens; rounded up to a chunk
                                            multiple)                          [default: PREFILL_MAX_SEQ_LEN or fit]
                         label=<str>        tag for the log lines / summary
@@ -62,7 +63,8 @@ Multi-run mode (load weights + compile ONCE, then run many specs against the res
                       capacity=; when unset each run FITS the cache to its trace (padded length), as a
                       standalone run would. [default: unset -> fit]
   PREFILL_RESULTS_JSONL  append one JSON line per run (perf + min PCC + status)         [default: unset]
-  PREFILL_ISL         default isl= for every run (single-run mode too)                   [default: trace length]
+  PREFILL_ISL         default isl= for every run (single-run mode too), not for a trace with images
+                                                                                         [default: trace length]
   PREFILL_WARMUP_ITERS untimed whole-sequence passes before the timed iterations of each run. Programs are
                       keyed by cache capacity and chunk kind (first / cache-read / ragged), not by ISL, and
                       compile() warms those three; iteration 0 still carries host-side first-call costs
@@ -694,7 +696,8 @@ def main():
         if not golden_dir:
             print("ERROR: set PREFILL_TRACE_DIR to a golden trace dir (or PREFILL_RUNS for multi-run)", file=sys.stderr)
             return 1
-        n_tokens = int(os.environ.get("PREFILL_ISL") or len(load_trace_tokens(golden_dir)))
+        single_spec = RunSpec.from_env(golden_dir)  # a bad spec fails here, before the build
+        n_tokens = single_spec.isl or len(load_trace_tokens(golden_dir))
         n_chunks, chunk, capacity = plan(n_tokens, chunk_size, chunked)
         print(
             f"[prefill-pcc] golden={golden_dir} n_tokens={n_tokens} "
@@ -893,7 +896,7 @@ def main():
 
         clean_exit = False  # a streaming session that ended on quit/EOF/Ctrl-C with no runs is not a failure
         if runs_source is None:
-            spec = RunSpec.from_env(golden_dir)
+            spec = single_spec
             spec.capacity = capacity  # single-run: exactly the historical capacity (padded length); PREFILL_MAX_SEQ_LEN is multi-run only
             do_run(spec)
         elif batch_specs is not None:
