@@ -479,6 +479,7 @@ DitFusedDistributedRmsnormDeviceOperation::create_output_tensors(
 // that selects a kernel path, and the row-free specs.
 ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    using ttnn::operations::common::hash_spec_row_width;
     using ttnn::operations::common::hash_spec_without_rows;
     const auto& input = tensor_args.input;
     const auto& weight = tensor_args.weight;
@@ -496,6 +497,13 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
     const auto map_hash = map.has_value() ? ttsl::hash::hash_objects_with_default_seed(
                                                 true, map->dtype(), map->layout(), map->memory_config())
                                           : ttsl::hash::hash_objects_with_default_seed(false);
+    // Without RoPE, per-token or per-batch affine, a row map or a head split, the kernels take every row alike, so
+    // of the input's shape only the row width keys the program: one program serves every split of the rows into the
+    // upper dims, such as a VAE's [1, h, w, C] at every h.
+    const bool rows_alike = !tensor_args.rope_cos.has_value() && !tensor_args.rope_sin.has_value() &&
+                            !tensor_args.transformation_mat.has_value() && !map.has_value() && !per_token_weight &&
+                            !per_token_bias && !per_batch_weight && !per_batch_bias && args.num_heads_per_device == 1;
+    const auto input_hash = rows_alike ? hash_spec_row_width(input) : hash_spec_without_rows(input);
     // multi_device_global_semaphore is excluded: callers ping-pong it per launch, and
     // DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments re-applies it on every hit.
     return tt::tt_metal::operation::hash_operation<DitFusedDistributedRmsnormDeviceOperation>(
@@ -520,7 +528,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
         per_token_bias,
         per_batch_weight,
         per_batch_bias,
-        hash_spec_without_rows(input),
+        input_hash,
         hash_spec_without_rows(weight),
         hash_spec_without_rows(bias),
         hash_spec_without_rows(tensor_args.rope_cos),
