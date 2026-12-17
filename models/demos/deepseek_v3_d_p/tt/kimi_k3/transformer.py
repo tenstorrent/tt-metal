@@ -28,7 +28,7 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
+from models.demos.common.prefill.media.fetch import fetch_media, media_rows, report_failed
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, TtAttnResWalk
@@ -479,7 +479,7 @@ class TtKimiK3Transformer(LightweightModule):
             media_refs, rows_of, failed = fetch_media(
                 self.media_embedding_reader,
                 media_refs,
-                image_rows(media_format, self.embed.emb_dim),
+                media_rows(media_format, self.embed.emb_dim),
                 self.chunk_failure_sink,
                 self.media_failures,
             )
