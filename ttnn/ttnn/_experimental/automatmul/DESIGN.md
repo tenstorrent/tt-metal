@@ -8050,16 +8050,20 @@ changed, warm planning max 90 ms; the sweep cells plan in 0.1-20 ms).**
   had dropped; it binds when 8 shard cores serve 32-64 column cores: the round-1 picks that read V from its shards on
   pcn 1 measured 1.4-4.5x tt).
 - INPLACE may take pcn = N above 16 (Q K^T with K^T sharded, N = S).
-- L1_SAT is the measured core-count scan (286127: 390 / 490 / 564 / 600 B per cycle at 32 / 48 / 64 / 96 streaming cores,
-  NoC0's weight + output bytes), linear between, flat outside, instead of the single point fitted at 96 cores (590). That
-  point priced a 32-core stream at the 96-core rate: V interleaved, 32 heads, d 128 picked pcn 4 on 32 cores, priced
-  10.5 us, measured 15.7; pcn 2 on 64 cores measured 11.6 (289046). Still not derived (NWT-3a).
-- Ties (DESIGN §2.0 "Ties", a measured preference) for an L1 weight: more cores, then the lower busiest link.
+- L1_SAT stays the single point fitted at 96 cores (590, NWT-3a). Tried (tree a47e723960d, exabox 289292): the same
+  job's core-count scan (390 / 490 / 564 / 600 B per cycle at 32 / 48 / 64 / 96 streaming cores) as the rate. It moved
+  P V 32 heads d 128 with V interleaved to pcn 2 on 64 cores (11.67 / 38.57 us vs tt 14.74 / 49.33), but it priced
+  SPLIT above TT2 on P V 8 heads (the activation on NoC0 counted at the 32-core weight-stream rate) and moved ibw on
+  P V 32 heads sharded: 1.12-1.17x tt where round 2 measured 0.69-0.97. Reverted: the stream's saturation needs its
+  derivation, not a second measured curve.
+- Ties (DESIGN §2.0 "Ties", a measured preference) for an L1 weight: more cores, then the variant's measured rank
+  (SPLIT with the in0 RISC on NoC0, then TT2 with the weight on NoC0, then the rest).
   - At a die-wide bound the candidates price the same, and the faster one was measured on more cores each time: GDN
     B384 SPLIT on 96 cores 28.4 us vs 64 cores 30.8; P V / Q K^T 32 heads S 128 d 128 interleaved, 64 cores 3.69 /
     3.65 vs 32 cores 5.39 / 5.37.
-  - At equal cores, the lower link was measured faster: S 1024 d 128 pcn 2: the in0 RISC on NoC0 11.67 vs NoC1 14.98;
-    the weight on NoC0 11.77 vs NoC1 14.93.
+  - At equal cores, every measured tie: GDN B384 SPLIT N0 27.66 vs SPLIT 28.44 (289292); P V 8 heads S 1024 / 4096 d 128
+    V interleaved: SPLIT N0 5.85 / 16.28 vs TT2 9.51 / TT2 N0 27.55 (289046 / 289292); 32 heads S 1024 d 128 pcn 2:
+    SPLIT N0 11.67, TT2 11.77, SPLIT 14.98, TT2 N0 14.93 (289046).
 
 **Device (QB2, exabox; one process per arm; tt-metal's reuse program in the same job; HiFi2, fp32 accumulate).**
 - Round 1 (288959, p03t06 die 0, tree 7fdec0a4074): P V forced, sustained us. In place (INPLACE + WFLUSH): NoC1 in0
