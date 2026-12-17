@@ -9,11 +9,11 @@ quiet (chunk_sched.py: synchronize, then no enqueue until the window ends), so e
 run back to back with no host sync: the host stays at most RUN_AHEAD_OPS
 heavy ops ahead of the device (ub0_repro.py's RunAhead, ttnn events); without events it synchronizes every
 RUN_AHEAD_OPS launches and the LOAD line names that fallback. One launch, its parts in this order:
-  heavy --heavy-n ops of --heavy (default ub0_repro.HEAVY_DEFAULT, the C4 burst's load, so a heavier default there is
+  heavy --heavy-n ops of --heavy (default ub0_repro.HEAVY_DEFAULT, the burst's load, so a heavier default there is
         the chunks' too; lofi_all), in bursts of --burst-steps with --burst-gap-ms of
         pause after each (ub0_repro.BurstGap; 0 = back to back): the full-load step after each quiet; its last output is
         checked
-  h3    --blocks H3-shaped blocks (h3shape_repro.py's): all_gather_async on the SP (8-way) and TP (4-way) axes,
+  h3    --blocks H3-shaped blocks: all_gather_async on the SP (8-way) and TP (4-way) axes,
         reduce_scatter_minimal_async on TP, --mm matmuls + a 5376x5376 matmul (FPU), gelu, rms_norm, untilize/tilize
   mm    a replicated matmul (FPU), the same on every chip: its output is compared across chips
   sfpu  exp -> sqrt -> reciprocal -> gelu on a replicated tensor (SFPU), --sfpu-reps times. With --sfpu-par 1 (the
@@ -30,7 +30,7 @@ mismatch, a non-finite element, or disagreeing with the other chips (replicated 
 ttnn lacks is turned off at launch 0 (row "part_off"), the rest go on.
 Utilization rows: "calib" (each part alone, synchronized: its measured device seconds per launch) and per chunk
 launches/s, TFLOP/s per chip and DRAM/ETH/PCIe GB/s per chip derived from the measured launch rate and the parts'
-tensor sizes (not hardware counters). Beat protocol as h3shape_repro.py ("launch N", "done N", "verify K", "close").
+tensor sizes (not hardware counters). Beat protocol: "launch N", "done N", "verify K", "close".
 Each chunk row carries "load" (heavy op, run-ahead, checks queued, smaller heavy blocks, fallbacks);
 chunk_sched.report() makes one LOAD line per chunk from it. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
 import argparse
@@ -91,7 +91,7 @@ ap.add_argument("--parts", default="heavy,h3,mm,sfpu,dram,pcie")
 
 def heavy_list(v):
     """--heavy: one HEAVY op, or several comma-separated, run back to back in each launch, each output checked on its own
-    (the stage 5 DIDT numeric chunk runs 16k_hifi2,16k_bf8_lofi)."""
+    (the DIDT numeric chunk runs 16k_hifi2,16k_bf8_lofi)."""
     ok = sorted(HEAVY)
     hs = [h for h in v.split(",") if h]
     if not hs or any(h not in ok for h in hs) or len(set(hs)) != len(hs):
@@ -145,7 +145,7 @@ ap.add_argument(
     "--heavy-pcie-mb",
     type=int,
     default=HEAVY_PCIE_MB,
-    help="lofi_all's PCIe write per step, MB per chip " "(quick keeps the C4 burst's)",
+    help="lofi_all's PCIe write per step, MB per chip " "(quick keeps the burst's)",
 )
 ap.add_argument(
     "--heavy-check-each",
@@ -153,7 +153,7 @@ ap.add_argument(
     choices=(0, 1),
     default=0,
     help="1: every one of a launch's --heavy-n heavy outputs is compared with its reference on the device, not only "
-    "the last (the stage 5 DIDT numeric chunk; 16x the checked matmuls per launch)",
+    "the last (the DIDT numeric chunk; 16x the checked matmuls per launch)",
 )
 ap.add_argument(
     "--sfpu-vote",

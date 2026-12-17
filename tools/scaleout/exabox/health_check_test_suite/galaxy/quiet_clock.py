@@ -5,7 +5,7 @@
 
 """quiet_clock.py: the clock check at every quiet.
 
-Every quiet (C4's cold half and its open-mesh idle, the after-sustained step's quiet, the sustained stage's lead quiet and
+Every quiet (the burst's cold half and its open-mesh idle, the after-sustained step's quiet, the sustained stage's lead quiet and
 the quiet after each chunk) first asks every live chip for its idle clock (AICLK_GO_LONG_IDLE, ARC 0x54, as
 ub0_repro.py's end-of-run go_long_idle does) and polls every chip's tt_aiclk until all read <= 800 MHz: the quiet counts
 only from there. The wait is capped at 5 min (healthy chips: under 1 s, go_long_idle's 0.34-0.39 s for

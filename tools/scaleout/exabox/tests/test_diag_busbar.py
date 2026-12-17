@@ -108,7 +108,7 @@ class TestSteps(unittest.TestCase):
         total = {m: sum(s.quiet_s + s.load_s for s in sts) for m, sts in BUSBAR_STEPS.items()}
         self.assertLess(total["smoke"], 120)
         self.assertLess(total["smoke"], total["daily"])
-        self.assertLessEqual(total["daily"], 19.5 * 60)  # a fleet run's bus-bar stage without its power virus
+        self.assertLessEqual(total["daily"], 19.5 * 60)  # a fleet run's bus-bar stage
         self.assertLess(total["daily"], total["weekly"])
         self.assertLess(total["weekly"], total["full"])
         self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))

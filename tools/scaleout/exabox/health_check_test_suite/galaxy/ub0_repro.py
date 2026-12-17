@@ -1222,7 +1222,7 @@ FABRIC_CONFIG = "FABRIC_1D_RING"  # set before the mesh open
 SFPU_ACT = "gelu:1"
 # Measured TFLOP/s per chip of lofi_all (at 50 ms gaps): the op cap when ttnn has no events
 HEAVY_TFLOPS = {"lofi_all": 297.0}
-# lofi_all's PCIe host -> device write per step, MB per chip: 16 in a C4 burst (--pcie-mb 16). The sustained part
+# lofi_all's PCIe host -> device write per step, MB per chip: 16 in a burst (--pcie-mb 16). The sustained part
 # (the bus-bar stage chunks, full's long chunk included) writes 16 too: an earlier setting of 48 came from one box's run
 # (11.19 kW mean against 10.90 kW for 16), but another box measured 16 MB at 12.15 kW mean and
 # 48 MB at 11.89 kW. chunk_load.py's --heavy-pcie-mb sets it; heavy_op reads a.heavy_pcie_mb.
