@@ -55,7 +55,7 @@ bool niu0_stream_enabled;
 
 // The GDDR DMA engine can read `bytes` at `src`: inside the seat's bank, in 16 B units. SeatClient::validate() mirrors
 // this.
-__attribute__((noinline, optimize("Os"))) bool dma_readable(const abi::NocEndpoint& src, uint32_t bytes) {
+bool dma_readable(const abi::NocEndpoint& src, uint32_t bytes) {
     if ((bytes & (abi::LOCAL_SIZE_ALIGN - 1)) != 0 || bytes > bank_size || src.local_addr > bank_size - bytes) {
         return false;
     }
@@ -630,7 +630,7 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
 
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
 // batch entry into the cursor, and keeps its batch window pulled ahead.
-__attribute__((noinline)) bool carve_ready(uint32_t slot) {
+FORCE_INLINE bool carve_ready(uint32_t slot) {
     Client& client = clients[slot];
     CarveCursor& carve = client.carve;
     if (carve.state == CARVE_IDLE) {
@@ -776,7 +776,7 @@ FORCE_INLINE void start_transaction(
 
 
 // MoE load-list + contiguous scatter accept loop (kept out-of-line so main()'s TP/copy hot path has zero extra spills).
-__attribute__((noinline)) AcceptOutcome accept_moe_stream(
+__attribute__((noinline, optimize("Os"))) AcceptOutcome accept_moe_stream(
     uint32_t slot,
     bool shared,
     uint32_t& turn,
@@ -921,7 +921,7 @@ __attribute__((noinline)) bool issue_krow_scatter_write(
 
 // Scatter posted-write + pipelined SENT atomic emitter (MoE mode; out-of-line so TP single-recv issue_writes stays
 // register-lean). Also dispatches KRowMajor multi-receiver scatter so main()'s hot loop keeps one branch/call.
-__attribute__((noinline)) bool issue_scatter_write(
+__attribute__((noinline, optimize("Os"))) bool issue_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart) {
     if (__builtin_expect(t.krow_rows != 0u, 0)) {
         return issue_krow_scatter_write(trid, t, txn_ring, wait_posted_depart);
@@ -1582,7 +1582,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
 }
 
 // Non-stream copy/batch carve loop (out-of-line so main()'s MoE/TP hot loop stays compact and register-lean).
-__attribute__((noinline)) AcceptOutcome accept_copy_turn(
+FORCE_INLINE AcceptOutcome accept_copy_turn(
     uint32_t slot,
     bool shared,
     uint32_t& turn,
