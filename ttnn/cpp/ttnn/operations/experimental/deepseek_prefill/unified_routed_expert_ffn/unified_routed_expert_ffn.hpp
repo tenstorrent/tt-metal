@@ -41,14 +41,18 @@ namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_exper
 //   global_expert_idx_table: UINT32 local-slot -> global-expert-id map.
 //   gate_projs/up_projs/down_projs: one (emb, hidden)/(emb, hidden)/(hidden,
 //     emb) weight tensor per local expert (all identical shape/dtype).
+//     gate_projs is empty for the ungated ReluSquared.
 //   max_dispatched_tokens_per_expert: per-expert M the program is sized for.
 //
 // Keyword args:
 //   compute_kernel_config: optional matmul math fidelity / accumulator config.
 //   activation: Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 /
-//     gpt-oss), SituGlu (Kimi K3) or ClampedSiluGlu (DeepSeek V4).
+//     gpt-oss), SituGlu (Kimi K3), ClampedSiluGlu (DeepSeek V4), ReluGlu or
+//     ReluSquared (ungated relu(x @ up)^2, Amazon Ergo).
 //   gate_biases/up_biases/down_biases: optional per-local-expert biases
 //     (gpt-oss), all three lists together or none, one entry per local expert.
+//   intermediate_dtype: BFLOAT8_B (default) or BFLOAT16 for the tilized
+//     row-major x and the activated hidden fed to the down matmul.
 //
 // Returns:
 //   ttnn::Tensor: expert outputs, same shape as dispatched_buffer.
@@ -75,7 +79,8 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index = std::nullopt,
     // ROW_MAJOR bf16 output instead of TILE bf8 (row-major dispatched_buffer only), and one of its rows zeroed.
     bool output_row_major = false,
-    uint32_t zero_output_row = std::numeric_limits<uint32_t>::max());
+    uint32_t zero_output_row = std::numeric_limits<uint32_t>::max(),
+    tt::tt_metal::DataType intermediate_dtype = tt::tt_metal::DataType::BFLOAT8_B);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn
 

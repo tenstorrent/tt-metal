@@ -94,6 +94,12 @@ void kernel_main() {
     constexpr uint32_t in0_block_w_gu = get_compile_time_arg_val(17);
     constexpr uint32_t K_gate_tiles = get_compile_time_arg_val(18);
     constexpr uint32_t writer_split_up = get_compile_time_arg_val(19);
+#ifdef UNGATED
+    // The reader reads `up`; this RISC only multicasts it.
+    constexpr bool writer_reads_up = false;
+#else
+    constexpr bool writer_reads_up = true;
+#endif
     // DOWN_SPLIT: this RISC reads [down_split_k, in0_block_w_d) of each down K-block on
     // NoC 1 while the reader reads [0, down_split_k) on NoC 0. Split rather than handed
     // over wholesale because the reads are issue-bound: two RISCs issuing half each beat
@@ -131,10 +137,19 @@ void kernel_main() {
     // The multicast and its mcast_done signal live in the UP_SPLIT branch; without it the
     // reader would wait for mcast_done forever.
     static_assert(!writer_mcasts_in1 || writer_split_up != 0, "IN1_WRITER_MCAST requires UP_SPLIT (writer_split_up)");
+#ifdef UNGATED
+    // Reader reads down blocks whole; this RISC multicasts.
+    constexpr bool writer_mcasts_down = writer_mcasts_in1 && writer_split_down;
+#else
+    constexpr bool writer_mcasts_down = false;
+#endif
     // Active-token band, appended after the DOWN_SPLIT block above rather than at 20/21:
     // those slots carry the down-weight args this branch added, so the band moved instead.
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(28);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(29);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved;
     // see the reader and weight_runs.hpp. Must match the reader's values — both RISCs read the
     // same tensors.
@@ -238,7 +253,16 @@ void kernel_main() {
     // DOWN_SPLIT: the down slot index advances once per down K-block and runs across
     // chunks and experts, so kb % 2 is the wrong slot after the first chunk.
     const uint32_t down_tile_bytes = get_tile_size(cb_in1_down);
+    constexpr uint32_t kDownNumSlots = 2;
+    const uint32_t down_slot_bytes = d_in1_block_num_tiles * down_tile_bytes;
+    // Counts the reader's cb_in1_down pushes on every core.
     uint32_t down_blk = 0;
+    // Split-K: each slot holds kGridY K-blocks of own columns.
+    constexpr uint32_t sk_n_d = per_core_N_d / adaptive_chunk::kGridY;
+    constexpr uint32_t sk_slot_rows = adaptive_chunk::kGridY * in0_block_w_d;
+    constexpr uint32_t sk_down_slots = (num_blocks_d + adaptive_chunk::kGridY - 1) / adaptive_chunk::kGridY;
+    const uint32_t sk_col0 = down_col0 + my_mt * sk_n_d;
+    const uint32_t sk_col_end = (sk_col0 + sk_n_d < N_down_tiles_full) ? sk_col0 + sk_n_d : N_down_tiles_full;
     // Separate counter and sems so up_seq stays a pure gate/up count.
     uint32_t down_seq = 0;
     Semaphore<> down_go_sem(get_arg_val<uint32_t>(DOWN_SEM_RT));
@@ -270,8 +294,10 @@ void kernel_main() {
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
-        const uint32_t count_value =
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
         // Same capacity clamp the reader and compute apply to the device-produced
         // count (see adaptive_chunk::clamp_count_tiles): arithmetic, so it bounds
         // the chunk loop in Release too, where ASSERT is a no-op.
@@ -283,6 +309,8 @@ void kernel_main() {
         // and compute kernels run, so all three agree on the row mapping (a
         // mismatch would emit this expert's rows at the wrong token offsets).
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        // Split-K: every core reads its own up.
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
@@ -295,7 +323,7 @@ void kernel_main() {
                 // `up` slice on NoC 1 into it, then signal up_done so the reader
                 // mcasts on NoC 0. Only a NoC-1 DRAM read here (fabric-safe); the
                 // reader owns cb_in1_up reserve/push.
-                if (is_up_sender) {
+                if (is_up_sender && !sk) {
                     // The CB write pointer is PER-RISC and the reader owns push, so
                     // the writer's get_write_ptr never advances. Replicate the
                     // reader's cadence: cb_in1_up is double-buffered, one push per
@@ -305,26 +333,28 @@ void kernel_main() {
                     const uint32_t up_slot_bytes = g_in1_block_num_tiles * up_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
                         ++up_seq;
-                        up_go_sem.wait_min(up_seq);
                         const uint32_t up_slot_offset = ((up_seq - 1) % kUpNumSlots) * up_slot_bytes;
-                        uint32_t l1_w_up = cb_in1_up_buf.get_write_ptr() + up_slot_offset;
-                        // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
-                        // a down K position the down matmul never reduces (the compute bounds
-                        // its K-loop by real_k_tiles), so stale L1 is dropped.
-                        for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                            GuRuns::read(
-                                noc_up,
-                                up_acc,
-                                kb * in0_block_w_gu + k,
-                                N_gate_tiles_full,
-                                up_col0,
-                                up_col_end,
-                                l1_w_up,
-                                up_tile_bytes);
-                            l1_w_up += per_core_N_gu * up_tile_bytes;
+                        if constexpr (writer_reads_up) {
+                            up_go_sem.wait_min(up_seq);
+                            uint32_t l1_w_up = cb_in1_up_buf.get_write_ptr() + up_slot_offset;
+                            // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
+                            // a down K position the down matmul never reduces (the compute bounds
+                            // its K-loop by real_k_tiles), so stale L1 is dropped.
+                            for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
+                                GuRuns::read(
+                                    noc_up,
+                                    up_acc,
+                                    kb * in0_block_w_gu + k,
+                                    N_gate_tiles_full,
+                                    up_col0,
+                                    up_col_end,
+                                    l1_w_up,
+                                    up_tile_bytes);
+                                l1_w_up += per_core_N_gu * up_tile_bytes;
+                            }
+                            noc_up.async_read_barrier();
+                            up_done_sem.set(up_seq);
                         }
-                        noc_up.async_read_barrier();
-                        up_done_sem.set(up_seq);
 
                         // IN1_WRITER_MCAST: wait for the reader's gate read (mcast_go), then
                         // for the receivers to free their slots (in1_ready), multicast
@@ -337,6 +367,7 @@ void kernel_main() {
                             mcast_go_sem.wait_min(mc_seq);
                             in1_ready_sem.wait(in1_num_receivers);
                             in1_ready_sem.set(0);
+#ifndef UNGATED
                             CircularBuffer cb_in1_gate_buf(cb_in1_gate);
                             const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
@@ -356,6 +387,7 @@ void kernel_main() {
                                  .noc_y_end = in1_mc_ny_end,
                                  .offset_bytes = gate_slot_offset},
                                 /*linked=*/true);
+#endif
                             noc_up.async_write_multicast(
                                 CoreLocalMem<uint32_t>(cb_in1_up_buf.get_write_ptr() + up_slot_offset),
                                 cb_in1_up_buf,
@@ -383,6 +415,37 @@ void kernel_main() {
                 }
             }
 
+            // Split-K: cb_out drained, so every slot is free.
+            if (sk) {
+                const auto down_acc = TensorAccessor(
+                    down_args, get_common_arg_val<uint32_t>(COMMON_DOWN + local_expert_id), down_tile_bytes);
+                CircularBuffer cb_in1_down_buf(cb_in1_down);
+                for (uint32_t s = 0; s < sk_down_slots; ++s) {
+                    ++down_seq;
+                    const uint32_t l1_slot =
+                        cb_in1_down_buf.get_write_ptr() + (down_blk % kDownNumSlots) * down_slot_bytes;
+                    ++down_blk;
+                    for (uint32_t i = 0; i < sk_slot_rows; ++i) {
+                        // Grid rows start apart to spread banks.
+                        const uint32_t r = (i + my_mt) % sk_slot_rows;
+                        const uint32_t row = s * sk_slot_rows + r;
+                        if (row < K_down_tiles) {
+                            DRuns::read(
+                                noc_up,
+                                down_acc,
+                                row,
+                                N_down_tiles_full,
+                                sk_col0,
+                                sk_col_end,
+                                l1_slot + r * sk_n_d * down_tile_bytes,
+                                down_tile_bytes);
+                        }
+                    }
+                    noc_up.async_read_barrier();
+                    down_done_sem.set(down_seq);
+                }
+            }
+
             // ---- DOWN_SPLIT: read the UPPER K-rows of each down block on NoC 1 ----
             // Mirrors the UP_SPLIT block above. The reader owns cb_in1_down's reserve/push
             // and multicast and reads rows [0, down_split_k) on NoC 0; this RISC reads
@@ -396,22 +459,47 @@ void kernel_main() {
             // blocks into that counter shifts the up slot by num_blocks_d per chunk and
             // corrupts the gate/up path from the second chunk on.
             if constexpr (writer_split_down) {
-                if (is_up_sender) {
+                if (is_up_sender && !sk) {
                     const auto down_acc = TensorAccessor(
                         down_args, get_common_arg_val<uint32_t>(COMMON_DOWN + local_expert_id), down_tile_bytes);
                     // cb_in1_down is double-buffered with one push per down K-block, and this
                     // RISC never pushes, so its write pointer is static: index the live slot
                     // off the block counter, exactly as the UP_SPLIT block does.
-                    constexpr uint32_t kDownNumSlots = 2;
                     CircularBuffer cb_in1_down_buf(cb_in1_down);
                     const uint32_t down_cb_base = cb_in1_down_buf.get_write_ptr();
-                    const uint32_t down_slot_bytes = d_in1_block_num_tiles * down_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
                         ++down_seq;
                         down_go_sem.wait_min(down_seq);
-                        uint32_t l1_w = down_cb_base + (down_blk % kDownNumSlots) * down_slot_bytes +
-                                        down_split_k * per_core_N_d * down_tile_bytes;
-                        ++down_blk;
+                        const uint32_t down_slot_offset = ((down_blk + kb) % kDownNumSlots) * down_slot_bytes;
+                        if constexpr (writer_mcasts_down) {
+                            // Linked data + valid multicast, as for up.
+                            in1_ready_sem.wait(in1_num_receivers);
+                            in1_ready_sem.set(0);
+                            noc_up.async_write_multicast(
+                                CoreLocalMem<uint32_t>(down_cb_base + down_slot_offset),
+                                cb_in1_down_buf,
+                                down_slot_bytes,
+                                in1_num_receivers,
+                                {.offset_bytes = 0},
+                                {.noc_x_start = in1_mc_nx_start,
+                                 .noc_y_start = in1_mc_ny_start,
+                                 .noc_x_end = in1_mc_nx_end,
+                                 .noc_y_end = in1_mc_ny_end,
+                                 .offset_bytes = down_slot_offset},
+                                /*linked=*/true);
+                            noc_up.async_writes_flushed();
+                            in1_valid_sem.set(1);
+                            in1_valid_sem.set_multicast<NocOptions::DEFAULT>(
+                                noc_up,
+                                in1_mc_nx_start,
+                                in1_mc_ny_start,
+                                in1_mc_nx_end,
+                                in1_mc_ny_end,
+                                in1_num_receivers);
+                            down_done_sem.set(down_seq);
+                            continue;
+                        }
+                        uint32_t l1_w = down_cb_base + down_slot_offset + down_split_k * per_core_N_d * down_tile_bytes;
                         // Both OOB directions left UNWRITTEN, matching the reader: the compute
                         // bounds its down K-loop by real_k_tiles and the writer's col guard drops
                         // phantom output columns.
@@ -435,14 +523,20 @@ void kernel_main() {
                     }
                 }
             }
+            if (!sk) {
+                down_blk += num_blocks_d;
+            }
 
             // ---- Drain cb_out (down matmul output) to DRAM ----
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller
             // divisor for the tail); chunk starts are uniform at chunk*chunk_M_max.
             // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
-            const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
-            const uint32_t row0 = chunk * chunk_M_max + my_mt * per_core_M;
-            const uint32_t col0 = my_nt_d * per_core_N_d;
+            // Split-K: every row, own columns.
+            const uint32_t per_core_M =
+                sk ? count_tiles : adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
+            const uint32_t row0 = sk ? 0 : chunk * chunk_M_max + my_mt * per_core_M;
+            const uint32_t col0 = sk ? sk_col0 : down_col0;
+            const uint32_t col_end = sk ? sk_col_end : down_col_end;
             // The DOWN matmul packs and pushes the FULL compile-time-MAX ring (its
             // L1_ACC needs full-ring cycling), so DRAIN all d_in1_num_subblocks_M
             // rows to keep cb_out balanced — but only WRITE the first per_core_M
@@ -452,7 +546,8 @@ void kernel_main() {
             if constexpr (output_row_major) {
                 // Same row guards as the tile path below (d_out_subblock_h == 1, so sb_m is the tile-row);
                 // the column guard becomes the segment width: this core's real columns only.
-                const uint32_t seg_bytes = (down_col_end > down_col0 ? down_col_end - down_col0 : 0) * RM_COL_BYTES;
+                const uint32_t seg_bytes = (col_end > col0 ? col_end - col0 : 0) * RM_COL_BYTES;
+                const uint32_t l1_row_stride = sk ? sk_n_d * RM_COL_BYTES : rm_l1_row_stride;
                 for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
                     cb_out_buf.wait_front(per_core_N_d);
                     const uint32_t row = row0 + sb_m;
@@ -470,7 +565,7 @@ void kernel_main() {
                                     cb_out_buf,
                                     out_acc,
                                     seg_bytes,
-                                    {.offset_bytes = r * rm_l1_row_stride},
+                                    {.offset_bytes = r * l1_row_stride},
                                     {.page_id = dst_row * TILE_HEIGHT + r, .offset_bytes = col0 * RM_COL_BYTES});
                             }
                         }
@@ -480,10 +575,11 @@ void kernel_main() {
                 }
                 continue;
             }
+            // Split-K: one push per row.
+            const uint32_t n_subblocks = sk ? 1 : d_in1_num_subblocks_N;
             for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
-                for (uint32_t sb_n = 0; sb_n < d_in1_num_subblocks_N; ++sb_n) {
-                    const uint32_t this_w =
-                        (sb_n + 1 == d_in1_num_subblocks_N) ? d_out_subblock_w_tail : d_out_subblock_w;
+                for (uint32_t sb_n = 0; sb_n < n_subblocks; ++sb_n) {
+                    const uint32_t this_w = (sb_n + 1 == n_subblocks) ? d_out_subblock_w_tail : d_out_subblock_w;
                     const uint32_t this_tiles = this_w * d_out_subblock_h;
                     cb_out_buf.wait_front(this_tiles);
                     uint32_t subblock_tile_offset = 0;
@@ -498,8 +594,7 @@ void kernel_main() {
                             const uint32_t dst_row = row_offset_tiles + row;
                             // Bounds that decide whether this is a real output tile
                             // for this expert:
-                            //   * col < N_down_tiles_full: GRID_X=11 ceil_div
-                            //     produces phantom output cols past actual N.
+                            //   * col < col_end: phantom cols past N, split-K pad.
                             //   * row < M_tiles_full: ceil_div of M produces a
                             //     last-chunk tail past actual M when
                             //     M_tiles_full doesn't divide chunk_M_tiles.
@@ -513,8 +608,7 @@ void kernel_main() {
                             //     spans d_out_subblock_h rows, so comparing the subblock
                             //     index would pass the whole subblock holding the first
                             //     out-of-range row.
-                            if (local_row < per_core_M && col < N_down_tiles_full && row < M_tiles_full &&
-                                row < count_tiles) {
+                            if (local_row < per_core_M && col < col_end && row < M_tiles_full && row < count_tiles) {
                                 // The destination tile-row must stay inside the
                                 // (possibly shared) output buffer. ttnn::insert
                                 // asserted the whole-slice fit
