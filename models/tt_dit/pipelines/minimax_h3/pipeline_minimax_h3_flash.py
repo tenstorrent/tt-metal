@@ -300,6 +300,7 @@ FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
 FLASH_AUDIO_LIMIT_ENV = "MINIMAX_H3_FLASH_AUDIO_LIMIT"
 FLASH_AUDIO_LIMIT_MODES = ("off", "scale")
 FLASH_AUDIO_LEVEL_ENV = "MINIMAX_H3_FLASH_AUDIO_LEVEL"
+FLASH_AUDIO_LEVEL_MIN_DB = -60.0
 
 
 def limit_waveform(waveform: torch.Tensor, mode: str) -> torch.Tensor:
@@ -359,11 +360,13 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     @contextlib.contextmanager
     def _clamp_left_off(self):
         """The audio decoder with the vocoder's clamp left off, put back as it was after: it is the base pipeline's
-        too after `release`. Warm-up and trace capture run under it as well, so they build the graph that serves."""
+        too after `release`. Warm-up and trace capture run under it as well, so they build the graph that serves.
+        Yields the limit mode and the level; both keys are read here, so a bad one fails at warm-up."""
+        mode, level = self._audio_limit, self._audio_level
         decoder = self._prepare_audio_decoder()
-        decoder.pre_clamp = self._audio_limit != "off"
+        decoder.pre_clamp = mode != "off"
         try:
-            yield
+            yield mode, level
         finally:
             decoder.pre_clamp = False
 
@@ -375,10 +378,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         with self._clamp_left_off():
             super()._capture_audio(trace_audio)
 
-    # The voice form comes out loud: the first + last clip with a voice of task 2073 at -12.5 dB mean square (-9.2
-    # LUFS) against -18.2 to -18.5 dB (-14.2 to -14.4 LUFS) for HyperFlow 8 and full H3, and the same clip without the
-    # voice at -19.7 dB. `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, -60 to 0>` turns a louder clip down to that mean-square
-    # level after the limit; unset, the waveform is the limit's, bit for bit.
+    # `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, -60 to 0>` turns a louder clip down to that mean-square level after the limit.
     @property
     def _audio_level(self) -> float | None:
         raw = os.environ.get(FLASH_AUDIO_LEVEL_ENV, "").strip()
@@ -388,13 +388,14 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             level = float(raw)
         except ValueError:
             level = float("nan")
-        if not -60.0 <= level <= 0.0:
-            raise ValueError(f"{FLASH_AUDIO_LEVEL_ENV} is a level in dB from -60 to 0, got {raw!r}")
+        if not FLASH_AUDIO_LEVEL_MIN_DB <= level <= 0.0:
+            raise ValueError(
+                f"{FLASH_AUDIO_LEVEL_ENV} is a level in dB from {FLASH_AUDIO_LEVEL_MIN_DB:g} to 0, got {raw!r}"
+            )
         return level
 
     def _decode_audio(self, audio_decoder, *args, **kwargs) -> torch.Tensor:
-        mode, level = self._audio_limit, self._audio_level
-        with self._clamp_left_off():
+        with self._clamp_left_off() as (mode, level):
             waveform = super()._decode_audio(audio_decoder, *args, **kwargs)
         return level_waveform(limit_waveform(waveform, mode), level)
 
