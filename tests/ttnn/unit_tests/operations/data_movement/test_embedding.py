@@ -1365,3 +1365,34 @@ def test_embedding_runtime_rows_bound_follows_table_on_cache_hit(device):
         expected = torch.nn.functional.embedding(indices * in_range, torch_weights) * in_range.unsqueeze(-1)
         assert_equal(expected, result)
     assert device.num_program_cache_entries() == 1
+
+
+# A row-major table can carry row padding (host pad keeps the logical shape). The bound is the
+# logical row count: index 64 of a 64-row table padded to 96 rows reads zeros, not a padding row.
+@pytest.mark.parametrize(
+    "index_layout, output_layout, runtime_rows",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False),
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT, False),
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT, True),
+        (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False),
+    ],
+    ids=["rm", "tile", "runtime_rows", "tile_indices"],
+)
+def test_embedding_padded_table_bound_is_logical_rows(device, index_layout, output_layout, runtime_rows):
+    torch.manual_seed(0)
+    vocabulary_size, padded_rows, hidden_embedding_dim = 64, 96, 64
+    torch_weights = torch.randn(vocabulary_size, hidden_embedding_dim).to(torch.bfloat16)
+    host_weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    host_weights = host_weights.pad([padded_rows, hidden_embedding_dim], [0, 0], 7.0)
+    assert list(host_weights.shape) == [vocabulary_size, hidden_embedding_dim]
+    assert list(host_weights.padded_shape) == [padded_rows, hidden_embedding_dim]
+    weights = host_weights.to(device)
+    indices = torch.tensor([[1, 63, 64, 65, 95, 100] + [2] * 26])
+
+    input_tensor = _indices_to_device(indices, ttnn.uint32, index_layout, device)
+    output_tensor = ttnn.embedding(input_tensor, weights, layout=output_layout, runtime_rows=runtime_rows)
+
+    in_range = indices < vocabulary_size
+    expected = torch.nn.functional.embedding(indices * in_range, torch_weights) * in_range.unsqueeze(-1)
+    assert_equal(expected, ttnn.to_torch(output_tensor).reshape(expected.shape))

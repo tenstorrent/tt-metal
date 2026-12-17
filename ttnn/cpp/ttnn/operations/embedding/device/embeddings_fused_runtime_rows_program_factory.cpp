@@ -367,7 +367,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedRuntimeRowsProgramFactor
     KernelRunArgs writer_run_args{.kernel = WRITER};
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
     reader_run_args.common_runtime_arg_values = {
-        {kLengthArg, num_blocks_per_batch}, {kTableRowsArg, weights.padded_shape()[-2]}};
+        {kLengthArg, num_blocks_per_batch}, {kTableRowsArg, weights.logical_shape()[-2]}};
     writer_run_args.common_runtime_arg_values = {{kLengthArg, num_blocks_per_batch}};
     compute_run_args.common_runtime_arg_values = {{kLengthArg, num_blocks_per_batch}};
     for (uint32_t i = 0; i < cores.size(); ++i) {
@@ -402,7 +402,7 @@ tt::tt_metal::ProgramRunArgs EmbeddingsFusedRuntimeRowsProgramFactory::override_
             .kernel = KernelSpecName{kernel}, .common_runtime_arg_values = {{kLengthArg, blocks_per_batch}}});
     }
     params.kernel_run_args.front().common_runtime_arg_values.emplace(
-        kTableRowsArg, tensor_args.weight_arg.padded_shape()[-2]);
+        kTableRowsArg, tensor_args.weight_arg.logical_shape()[-2]);
     params.tensor_args.emplace(TensorParamName{"input"}, tensor_args.input_tensor_arg.mesh_tensor());
     params.tensor_args.emplace(TensorParamName{"weights"}, tensor_args.weight_arg.mesh_tensor());
     params.tensor_args.emplace(TensorParamName{"output"}, tensor_return_value.mesh_tensor());

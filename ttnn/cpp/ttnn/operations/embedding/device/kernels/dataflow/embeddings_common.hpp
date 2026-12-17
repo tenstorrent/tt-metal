@@ -79,8 +79,8 @@ FORCE_INLINE void prepare_local_cache(
 }
 
 // Issues an async read of one token's weight stick (or a chunk of it) into the local destination
-// `dst`. Caller must barrier before use. A token at or past `num_embeddings` has no row: it gets zeros
-// instead of whatever follows the table in DRAM.
+// `dst`. Caller must barrier before use. A token at or past `num_embeddings` (the logical row count, so
+// padding rows count as past the table) has no row: it gets zeros instead of whatever follows in DRAM.
 //
 // `chunk_offset_bytes` selects the chunk within the (already column-sliced) stick and applies to
 // both the DRAM read and the local-cache replay. `weight_col_offset_bytes` is the core's column

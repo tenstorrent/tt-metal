@@ -198,7 +198,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsTilizedIndicesProgramFactory:
                 {"weight_stick_size", weight_page_size},
                 // width/length of a row
                 {"row_length", num_cols},
-                {"num_embeddings", weights.padded_shape()[-2]},
+                {"num_embeddings", weights.logical_shape()[-2]},
             },
         .runtime_arg_schema =
             {.runtime_arg_names = {"tile_offset", "face_offset", "num_rows", "curr_col", "starting_index"}},

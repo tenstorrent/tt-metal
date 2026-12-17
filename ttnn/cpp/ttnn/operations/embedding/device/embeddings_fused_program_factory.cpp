@@ -319,7 +319,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
             {
                 {"input_page_size", input_page_size},
                 {"weight_block_size", weight_block_size},
-                {"num_embeddings", weights.padded_shape()[-2]},
+                {"num_embeddings", weights.logical_shape()[-2]},
                 {"tiles_per_chunk", tiles_per_chunk},
                 {"input_block_size_bytes", input_block_size_bytes},
                 {"num_chunks", num_chunks},

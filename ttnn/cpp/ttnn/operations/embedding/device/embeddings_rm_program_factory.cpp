@@ -272,7 +272,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
             {
                 {"input_page_size", input_page_size},
                 {"weight_stick_size", weight_page_size},
-                {"num_embeddings", weights.padded_shape()[-2]},
+                {"num_embeddings", weights.logical_shape()[-2]},
                 {"rows_per_block", block_height},
                 {"input_block_size_bytes", block_height * input_element_size_bytes},
                 {"chunk_size", chunk_size},
