@@ -45,6 +45,8 @@ final = read(W + "/final-e.txt") or read(W + "/final-d.txt")
 avail = re.search(r"^FINAL \S+ avail=(\d+)", final, re.M)
 avail_gb = int(avail.group(1)) / 1e9 if avail else float("nan")
 dfline = next((l for l in final.splitlines() if l.startswith("/dev/")), "df line missing")
+cols = dfline.split()
+free_h, used_pct = (cols[3], cols[4]) if len(cols) > 4 else ("?", "?")
 left = re.findall(r"^LEFT (\S+) (\d*)", final, re.M)
 closed = re.findall(r"^CLOSED (#\d+) (fasth3-t\d{4})", log, re.M)
 checks = re.findall(r"^CHECK (t\d{4}) rc=0 expect=(\d+) list=\2 bad=0", read(R + "/copy2067.log"), re.M)
@@ -65,7 +67,7 @@ section = f"""
   (`CHECK <id> rc=0 expect=N list=N bad=0`; files copied and checked: {chk_txt}): {rm_txt}.
   Phase 2 removed {p2_gb:.2f} GB; phase 1 and 2 together {P1_GB + p2_gb:.2f} GB.
 - Ledger entries closed in phase 2: {', '.join(f'{e} ({d})' for e, d in closed)}. Never run their undo again.
-- /mnt/raid at the end: `{dfline}` ({avail_gb:.0f} GB free; {FREE0} free before the task).
+- /mnt/raid at the end: `{dfline}` ({FREE0} free before the task; other accounts cleaned up in the same hours too).
 - FastH3 folders on the box now: {left_txt}.
 - The table's "until phase 2" and "in phase 2" cells above are settled by this section; logs are in the record folder.
 """
@@ -73,7 +75,7 @@ section = f"""
 summary = (
     f"On yyz2-c31u02 FastH3's data of finished tasks under /mnt/raid/smarton is removed: {P1_GB + p2_gb:.1f} GB "
     f"({P1_GB} GB at 11:11 PST, {p2_gb:.2f} GB by {end_t}); /mnt/raid went from {FREE0} free at 10:46 PST to "
-    f"{avail_gb:.0f} GB free ({dfline.split()[4] if len(dfline.split()) > 4 else '?'} used). "
+    f"{free_h} free ({used_pct} used; other accounts cleaned up in the same hours too). "
     "17 folders are gone whole (t1603, t1686, t1693, t1700, t1745, t1749, t1756, t1785, t1792, t1793, t1809, t1908, "
     "t2052, t1659, t1917, t1895, t1631) and the device-sample parts of t1678 (12.22 GB). "
     "Kept: fasth3-checks, fasth3-score and fasth3-t1735 (in use), and 23.8 GB in fasth3-t1678: its 118 result files "
@@ -92,7 +94,7 @@ result = {
     "summary": summary,
     "artifacts": [NOTES, ROOT + "/tt-project/t2067/p2b.sh", REC, "/home/smarton/fasth3/data/t<id>/from-c31u02/"],
     "metrics": {"removed_gb": round(P1_GB + p2_gb, 2), "removed_gb_phase2": round(p2_gb, 2),
-                "free_before": FREE0, "free_after_gb": round(avail_gb, 1), "folders_removed_whole": 13 + len(removed),
+                "free_before": FREE0, "free_after": free_h, "folders_removed_whole": 13 + len(removed),
                 "ledger_entries_closed": len(P1_CLOSED) + len(closed), "result_files_lost": 0,
                 "kept_on_box": left_txt},
     "outcome": "kept",
@@ -142,6 +144,6 @@ if MARK not in old:
 tmp = out + ".tmp"
 json.dump(result, open(tmp, "w"), indent=1)
 os.replace(tmp, out)
-subprocess.run(["ttp", "note", f"t2067 done: {P1_GB + p2_gb:.1f} GB removed on yyz2-c31u02, {avail_gb:.0f} GB free, "
+subprocess.run(["ttp", "note", f"t2067 done: {P1_GB + p2_gb:.1f} GB removed on yyz2-c31u02, {free_h} free on /mnt/raid, "
                 f"14 ledger entries closed, no result file lost; fasth3-t1678's 23.8 GB kept (no host copy)"], cwd=ROOT)
 print("finish: done hand-off written")
