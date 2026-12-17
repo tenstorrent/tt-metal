@@ -78,17 +78,21 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
-# The original single-VC screens, then the full transaction-type matrix of #66133 (eth_txns, tensix_all). The
+# The original single-VC screens, then the full transaction-type matrix of #66133 (the burst-1 unicast steps). The
 # Ethernet-source cases run in the C++ test (tests/didt/noc_eth), the others in test_noc_integrity.py.
-NOC_GTEST = {"eth": "Eth", "eth_txns": "EthTxns", "eth_mcast": "EthMcast"}
+NOC_GTEST = {
+    "from_eth_unicast_burst8": "UnicastBurst8",
+    "from_eth_unicast_burst1": "UnicastBurst1",
+    "from_eth_multicast": "Multicast",
+}
 NOC_INTEGRITY_CASES = {
-    "nd:noc-integrity-eth": "eth",
-    "nd:noc-integrity-tensix": "tensix",
-    "nd:noc-integrity-eth-txns": "eth_txns",
-    "nd:noc-integrity-tensix-all": "tensix_all",
-    "nd:noc-integrity-tensix-mcast": "tensix_mcast",
-    "nd:noc-integrity-eth-mcast": "eth_mcast",
-    "nd:noc-integrity-pcie-mcast": "pcie_mcast",
+    "nd:noc-from-eth-unicast-burst8": "from_eth_unicast_burst8",
+    "nd:noc-from-tensix-unicast-burst8": "from_tensix_unicast_burst8",
+    "nd:noc-from-eth-unicast-burst1": "from_eth_unicast_burst1",
+    "nd:noc-from-tensix-unicast-burst1": "from_tensix_unicast_burst1",
+    "nd:noc-from-tensix-multicast": "from_tensix_multicast",
+    "nd:noc-from-eth-multicast": "from_eth_multicast",
+    "nd:noc-from-host-multicast": "from_host_multicast",
 }
 NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
 
@@ -108,7 +112,7 @@ def test_install_noc_integrity_steps():
             src = NOC_INTEGRITY_CASES[s.key]
             cpp = src in NOC_GTEST
             if cpp:  # the C++ test opens the whole system mesh, as the galaxy id does
-                assert s.ids == [f"build/test/didt/unit_tests_didt_noc_eth::NocEth.{NOC_GTEST[src]}"]
+                assert s.ids == [f"build/test/didt/unit_tests_didt_noc_eth::NocFromEth.{NOC_GTEST[src]}"]
             else:
                 assert s.ids == [f"tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-{src}]"]
             runner = "gtest" if cpp else "pytest"
@@ -119,7 +123,7 @@ def test_install_noc_integrity_steps():
             # transaction types where the case runs one, and every Tensix core as a source to every destination (a
             # Tensix rerun, so not for the C++ Ethernet steps). The multicast cases run all their types from every
             # sender already: the sweep only
-            one_type, mcast = src in ("eth", "tensix"), src.endswith("_mcast")
+            one_type, mcast = src.endswith("_burst8"), src.endswith("_multicast")
             every_tensix = not mcast and not cpp
             assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
                 [("noc_all_txns", "env")] if one_type else []
@@ -233,7 +237,11 @@ def test_vf_sweep_needs_a_full_mesh_step(tmp_path):
 
 def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
     cfg = _sweep_cfg()
-    cfg["steps"][0] |= {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    cfg["steps"][0] |= {
+        "runner": "gtest",
+        "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst8"],
+        "opts": [],
+    }
     path = tmp_path / "c.json"
     path.write_text(json.dumps(cfg))
     assert [f.kind for f in load(path).steps[0].fallbacks] == ["env", "vf_sweep"]
@@ -327,7 +335,7 @@ def test_each_chip_needs_nd_report(tmp_path):
 
 def test_gtest_step_with_nd_report_loads(tmp_path):
     path = tmp_path / "c.json"
-    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst8"], "opts": []}
     path.write_text(json.dumps(_with_step(**step)))
     s = load(path).steps[0]
     assert (s.runner, s.check) == ("gtest", "nd_report")

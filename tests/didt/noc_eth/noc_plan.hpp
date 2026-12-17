@@ -40,8 +40,8 @@ inline constexpr uint32_t RECORD_BYTES = RECORD_WORDS * sizeof(uint32_t);
 inline constexpr std::array<int, 2> UNUSED_GALAXY_ETH_CHANNELS = {10, 11};  // unused by design on a Blackhole Galaxy
 inline constexpr int EXIT_WEDGED = 3;                                       // process exit code when a chip wedges
 inline constexpr int RELEASE_S = 60;  // how long a wedged run waits for the VF sweep's forces to be released
-// Multicast types 16-31 (NOC_TXN_MCAST); eth_mcast runs those without loopback, since an Ethernet sender is never
-// inside a Tensix rectangle
+// Multicast types 16-31 (NOC_TXN_MCAST); from_eth_multicast runs those without loopback, since an Ethernet sender
+// is never inside a Tensix rectangle
 inline constexpr uint32_t MCAST_TXNS = ALL_TXNS << NOC_TXNS;
 inline constexpr uint32_t MCAST_ETH_TXNS = 0x33330000;
 // An Ethernet kernel takes far more runtime args than a Tensix one, so an Ethernet sender reads its whole grid back in
@@ -50,14 +50,14 @@ inline constexpr uint32_t MCAST_ETH_MAX_DESTS = 256;
 
 using Record = std::array<uint32_t, RECORD_WORDS>;
 
-enum class Case { ETH, ETH_TXNS, ETH_MCAST };
+enum class Case { UNICAST_BURST8, UNICAST_BURST1, MULTICAST };
 std::string_view case_name(Case test_case);
 
 // The NOC_TEST_* settings the case reads, named, defaulted, parsed (Python's int(text, 0)) and checked as
 // test_noc_integrity.py does
 struct Settings {
-    Case test_case = Case::ETH;
-    // eth_mcast: the NOC_MCAST_SYNC_* its multicasts send around their data (NOC_TEST_MCAST_FLAGS, _ATOMICS)
+    Case test_case = Case::UNICAST_BURST8;
+    // from_eth_multicast: the NOC_MCAST_SYNC_* its multicasts send around their data (NOC_TEST_MCAST_FLAGS, _ATOMICS)
     uint32_t mcast_sync = 0;
     int64_t iterations = 1;
     int64_t slice_size = 4096;
@@ -126,7 +126,7 @@ struct Source {
     bool active = false;
     int channel = -1;
     std::string name;   // as the log lines name it, e.g. "eth ch 4 [active, logical 0-4]"
-    uint32_t slot = 0;  // this source's slot in every destination, within its wave (eth_mcast: its index)
+    uint32_t slot = 0;  // this source's slot in every destination, within its wave (from_eth_multicast: its index)
     uint32_t wave = 0;
     std::array<std::vector<Target>, 2> targets;  // per NOC: the destinations, then the endpoints targeted on that NOC
 };
@@ -181,10 +181,10 @@ struct Plan {
     std::vector<ChipPlan> chips;     // mesh coordinate order
     std::map<ChipId, size_t> chip_index;
     uint32_t txn_mask = 0;
-    bool mcast = false;          // eth_mcast: every Ethernet core multicasts to the Tensix grid
+    bool mcast = false;          // from_eth_multicast: every Ethernet core multicasts to the Tensix grid
     uint32_t mcast_sync = 0;     // what the multicasts send around their data (NOC_MCAST_SYNC_*)
     bool nocs_together = false;  // each launch runs its NOC0 and NOC1 kernels at once
-    uint32_t role_slots = 0;     // eth_mcast: a slot per source in every Tensix core, per NOC when both run at once
+    uint32_t role_slots = 0;     // multicast case: a slot per source in each Tensix core, per NOC when both run at once
     uint32_t slot_bytes = 0;     // a slot: the slice, and the multicast flag and counter after it
     uint32_t max_dests = 0;
     uint32_t num_slots = 0;

@@ -52,7 +52,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step; last the NOC data integrity steps `nd:noc-integrity-*` (the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in `test_noc_integrity.py`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
+| `weekly` | every step; last the NOC data integrity steps `nd:noc-from-*` (the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in `test_noc_integrity.py`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
 | `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
 
 ### Results
@@ -170,10 +170,13 @@ which compares only the last run: syncing after every run to keep each diff woul
 gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
 as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
 
-`nd:noc-integrity-eth`, `-eth-txns` and `-eth-mcast` run `unit_tests_didt_noc_eth` (gtest runner, check `nd_report`,
-needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet kernels the
-runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same lines, so
-the runner treats them as the Python steps, `vf_sweep` included; a wedged chip ends the run with its hang lines.
+The NOC steps are named `nd:noc-from-<eth|tensix|host>-<unicast|multicast>[-burst1|-burst8]`: who sends, unicast or
+multicast, and how many writes are in flight before the acks (burst). `nd:noc-from-eth-unicast-burst8`,
+`nd:noc-from-eth-unicast-burst1` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
+`nd_report`, needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet
+kernels the runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same
+lines, so the runner treats them as the Python steps, `vf_sweep` included; a wedged chip ends the run with its hang
+lines.
 
 ### Env knobs
 
