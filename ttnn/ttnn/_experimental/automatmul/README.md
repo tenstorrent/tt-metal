@@ -76,7 +76,6 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 | call | error | instead |
 |---|---|---|
-| a batched second operand L1-sharded by batch (attention P·V's V, HEIGHT / BLOCK_SHARDED) | ValueError: `a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul` | L1 interleaved or DRAM; refused until it is at or below tt-metal (DESIGN §2.43 NWT-3) |
 | `ttnn.sparse_matmul` | not served: there is no `amm.sparse_matmul` (AttributeError), so the fallback cannot route it either | `ttnn.sparse_matmul`; a native one is designed, not built (DESIGN §2.43 R1) |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
@@ -320,9 +319,8 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 
-The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`, `AMM_GLX_WLAT`,
-`AMM_NWT3`) are experiment switches: they force or exclude choices the planner already prices, or lift a refusal for
-device rounds. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
+The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`,
+`AMM_GLX_WLAT`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
 need `amm._debug.reset_caches()` after a change inside a running process.
 ## Weight layout: strips or tt-metal's DRAM-sharded weight
 
