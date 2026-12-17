@@ -32,6 +32,9 @@ from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import (
     DSV41SharedExpertV2 as DSV41SharedExpert,  # 155 -> 112 us/layer (tuned 1D mcast configs)
 )
 
+if os.environ.get("DSV41_KF_TAIL_L1PROBE"):  # diagnostics: per-program L1 budget (tt/kft_l1probe.py)
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_l1probe  # noqa: F401
+
 _STREAM_BF16 = os.environ.get("DSV41_STREAM_BF16") == "1"
 _TLOG = os.environ.get("DSV41_MHC_TLOG") == "1"
 _TLOG_SEEN = set()

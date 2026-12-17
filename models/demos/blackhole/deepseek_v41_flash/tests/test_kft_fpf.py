@@ -34,6 +34,8 @@ for _k, _v in (
 ):
     os.environ.setdefault(_k, _v)
 
+os.environ.setdefault("DSV41_KF_TAIL_L1PROBE", os.path.join(os.environ.get("KFT_OUT", "/tmp/kft"), "l1probe_fpf.json"))
+
 import pytest  # noqa: E402
 import torch  # noqa: E402
 
@@ -42,6 +44,7 @@ from models.demos.blackhole.deepseek_v41_flash.tests.test_kft_tar import _inputs
 from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf  # noqa: E402
+from models.demos.blackhole.deepseek_v41_flash.tt import kft_l1probe  # noqa: E402,F401
 from models.demos.blackhole.deepseek_v41_flash.tt import mhc_stream_pool  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc import DSV41MHC  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt.moe_tail import make_col_tensor  # noqa: E402
