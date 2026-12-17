@@ -46,6 +46,31 @@ def test_failed_unlink_stops_and_retries_removal(publisher, expect_error):
     publisher.return_value.stop.assert_called_once()
 
 
+@pytest.mark.parametrize("redirect", ["chdir", "symlink"])
+def test_stop_removes_map_from_original_directory(publisher, tmp_path, monkeypatch, redirect):
+    original, other = tmp_path / "original", tmp_path / "other"
+    original.mkdir()
+    other.mkdir()
+    if redirect == "chdir":
+        monkeypatch.chdir(original)
+        monkeypatch.setenv(rdma.MAP_DIR_ENV, ".")
+    else:
+        current = tmp_path / "current"
+        current.symlink_to(original)
+        monkeypatch.setenv(rdma.MAP_DIR_ENV, str(current))
+    with rdma.HostRdmaServices(None) as services:
+        name = services.map_path.name
+        assert (original / name).exists()
+        (other / name).write_text("unrelated")
+        if redirect == "chdir":
+            monkeypatch.chdir(other)
+        else:
+            current.unlink()
+            current.symlink_to(other)
+    assert not (original / name).exists()
+    assert (other / name).read_text() == "unrelated"
+
+
 def test_duplicate_rank_preserves_first_map(publisher, expect_error):
     with rdma.HostRdmaServices(None, rank=3) as first:
         with expect_error(FileExistsError, "Host RDMA map already exists"):

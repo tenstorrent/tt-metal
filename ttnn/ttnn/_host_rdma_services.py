@@ -93,9 +93,10 @@ class HostRdmaServices:
         import ttnn
 
         domain = int(os.environ.get(DOMAIN_ENV, "0"))
-        path = Path(map_dir) / map_file_name(socket.gethostname(), rank)
-        # Fails before any service starts if the directory cannot be made.
-        path.parent.mkdir(parents=True, exist_ok=True)
+        directory = Path(map_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        # Publish and unlink in the same directory even if cwd or a directory symlink changes.
+        path = directory.resolve(strict=True) / map_file_name(socket.gethostname(), rank)
         if path.exists():
             raise FileExistsError(f"Host RDMA map already exists: {path}. Use a fresh map directory or a unique rank.")
         self._handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)

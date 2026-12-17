@@ -480,34 +480,33 @@ public:
     // Source host: records each source's bytes and posts the writes.
     void cross_post() {
         const nlohmann::json plan = read_json(o_.cross_dir / "plan.json");
-        size_t posted = 0;
+        const auto sources =
+            host_rdma::driver::resolve_sources(plan, [this](uint64_t asic) { return local_index(asic); });
+        std::vector<host_rdma::WriteRequest> requests;
+        requests.reserve(plan.size());
         for (size_t i = 0; i < plan.size(); ++i) {
             const auto& w = plan[i];
-            const auto chip = local_index(w.at("src_asic").get<uint64_t>());
-            if (!chip) {
-                continue;
-            }
             TT_FATAL(w.contains("dst_addr"), "write {} was not prepared on its destination host", i);
             const Chunk src{
-                .chip = *chip,
+                .chip = sources[i],
                 .at =
                     {{w.at("src_x").get<uint32_t>(), w.at("src_y").get<uint32_t>()}, w.at("src_addr").get<uint32_t>()},
                 .bytes = w.at("bytes").get<uint32_t>()};
-            const auto data = read(src);
-            std::ofstream(o_.cross_dir / fmt::format("data_{}.bin", i), std::ios::binary)
-                .write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * 4));
-            const host_rdma::WriteRequest request{
+            host_rdma::driver::write_reference(o_.cross_dir / fmt::format("data_{}.bin", i), read(src));
+            requests.push_back(host_rdma::WriteRequest{
                 .src = src.at,
                 .dst = parse_node(w.at("dst_node").get<std::string>()),
                 .dst_at =
                     {{w.at("dst_x").get<uint32_t>(), w.at("dst_y").get<uint32_t>()}, w.at("dst_addr").get<uint32_t>()},
                 .size = src.bytes,
-                .flow = w.at("flow").get<uint32_t>()};
-            chips_[*chip].client->write_batch(std::span<const host_rdma::WriteRequest>(&request, 1));
-            ++posted;
+                .flow = w.at("flow").get<uint32_t>()});
+        }
+        // Only post once all reference files have been written successfully.
+        for (size_t i = 0; i < requests.size(); ++i) {
+            chips_[sources[i]].client->write_batch(std::span<const host_rdma::WriteRequest>(&requests[i], 1));
         }
         drain();
-        fmt::print("cross post: {} write(s) posted\n", posted);
+        fmt::print("cross post: {} write(s) posted\n", requests.size());
     }
 
     // Destination host: each write lands, byte for byte, and its flow's counter reaches the count posted on it.
@@ -533,9 +532,7 @@ public:
             }
             ++here;
             const uint32_t bytes = w.at("bytes").get<uint32_t>();
-            std::vector<uint32_t> data(bytes / 4);
-            std::ifstream(o_.cross_dir / fmt::format("data_{}.bin", i), std::ios::binary)
-                .read(reinterpret_cast<char*>(data.data()), bytes);
+            const auto data = host_rdma::driver::read_reference(o_.cross_dir / fmt::format("data_{}.bin", i), bytes);
             const Chunk dst{
                 .chip = *chip,
                 .at =
