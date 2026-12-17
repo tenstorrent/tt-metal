@@ -388,7 +388,7 @@ def test_fill_pad_sharded(device, fill_value, shape, shard_scheme, dtype):
     assert_quality(padded_torch_tensor, padded_torch_output_tensor)
 
 
-def _make_interior_core_block_shard_memory_config(shape):
+def _make_interior_core_block_shard_memory_config(shape, orientation=ttnn.ShardOrientation.ROW_MAJOR):
     """2×2 block shards (64×64 elements = 2×2 tiles) over a 128×128-padded tensor.
 
     Exercises interior-core skip (rp=0, bp=0 → no kernels placed) and all four
@@ -404,13 +404,21 @@ def _make_interior_core_block_shard_memory_config(shape):
     ), f"interior-core block shard fixture expects 128×128 padded tensor, got {padded_shape[-2]}×{padded_shape[-1]}"
 
     shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))])
-    shard_spec = ttnn.ShardSpec(shard_grid, (64, 64), ttnn.ShardOrientation.ROW_MAJOR)
+    shard_spec = ttnn.ShardSpec(shard_grid, (64, 64), orientation)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+
+SHARD_ORIENTATIONS = pytest.mark.parametrize(
+    "orientation",
+    [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR],
+    ids=["row_major", "col_major"],
+)
 
 
 @pytest.mark.parametrize("fill_value", [1])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.uint32])
-def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype):
+@SHARD_ORIENTATIONS
+def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype, orientation):
     """Cover interior-core skip and all four sharded writer (rp, bp) KernelSpec combos.
 
     (97, 97) pads to 128×128 (4×4 tiles). 2×2 block shards of 64×64 elements (2×2 tiles)
@@ -421,7 +429,56 @@ def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype):
     torch_input_tensor, padded_torch_tensor = create_nd_padded_tiled_tensor(
         shape, 32, fill_value, ttnn_dtype_to_torch_dtype[dtype]
     )
-    input_mem_config = _make_interior_core_block_shard_memory_config(shape)
+    input_mem_config = _make_interior_core_block_shard_memory_config(shape, orientation)
+
+    input_tensor = ttnn.to_device(
+        ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT),
+        device,
+        memory_config=input_mem_config,
+    )
+
+    output_tensor = ttnn.fill_implicit_tile_padding(input_tensor, fill_value, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    padded_torch_output_tensor = ttnn.from_device(output_tensor).to_torch_with_padded_shape()
+
+    assert_quality(padded_torch_tensor, padded_torch_output_tensor)
+
+
+def _block_shard_grid(shard_counts, orientation, extra_cores=(0, 0)):
+    """The core grid for (shard rows, shard columns) block shards: COL_MAJOR places shard (row r, column c) on core
+    (r, c), ROW_MAJOR on core (c, r). extra_cores widens the grid by that many cores holding no shard."""
+    rows, cols = shard_counts
+    x, y = (rows, cols) if orientation == ttnn.ShardOrientation.COL_MAJOR else (cols, rows)
+    return x + extra_cores[0], y + extra_cores[1]
+
+
+@pytest.mark.parametrize(
+    "shape, shard_shape, extra_cores",
+    [
+        ((1, 1, 100, 256), (64, 128), (0, 0)),
+        ((1, 1, 33, 17), (32, 32), (0, 0)),
+        ((1, 1, 1, 33), (32, 32), (1, 1)),
+    ],
+    ids=["100x256_2x2_shards", "33x17_2x1_shards", "1x33_1x2_shards_with_empty_cores"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.uint32])
+@SHARD_ORIENTATIONS
+def test_fill_pad_block_sharded_orientations(device, shape, shard_shape, extra_cores, dtype, orientation):
+    """Each core fills the padding of the block shard the buffer places on it, in both shard orientations, including
+    on a grid with cores that hold no shard."""
+    padded_h, padded_w = math.ceil(shape[-2] / 32) * 32, math.ceil(shape[-1] / 32) * 32
+    shard_counts = (math.ceil(padded_h / shard_shape[0]), math.ceil(padded_w / shard_shape[1]))
+    grid_x, grid_y = _block_shard_grid(shard_counts, orientation, extra_cores)
+    grid_size = device.compute_with_storage_grid_size()
+    if grid_size.x < grid_x or grid_size.y < grid_y:
+        pytest.skip(f"needs a worker grid of at least {grid_x}x{grid_y}")
+    fill_value = 1
+    torch.manual_seed(0)
+    torch_input_tensor, padded_torch_tensor = create_nd_padded_tiled_tensor(
+        shape, 32, fill_value, ttnn_dtype_to_torch_dtype[dtype]
+    )
+    shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))])
+    shard_spec = ttnn.ShardSpec(shard_grid, shard_shape, orientation)
+    input_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
 
     input_tensor = ttnn.to_device(
         ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT),
