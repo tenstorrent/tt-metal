@@ -172,18 +172,22 @@ NocRun::NocRun(std::shared_ptr<distributed::MeshDevice> mesh, Case test_case) :
     wait_s_ = read_wait_s().value_or(
         static_cast<double>(int64_t{largest} * plan_.p.iterations * plan_.p.timeout_ms) / 1000 + 30);
     const std::vector<uint32_t> pass_nocs = plan_.pass_nocs();
-    for (uint32_t noc = 0; noc < 2; noc++) {
-        const bool starts = std::find(pass_nocs.begin(), pass_nocs.end(), noc) != pass_nocs.end();
-        programs_[noc].resize(plan_.num_waves);
-        for (uint32_t wave = 0; wave < plan_.num_waves; wave++) {
-            for (uint32_t batch = 0; batch < plan_.windows[noc].size(); batch++) {
-                programs_[noc][wave].push_back(starts ? make_workload(plan_.launch_nocs(noc), wave, batch) : nullptr);
+    programs_.resize(plan_.p.bursts.size());
+    for (size_t b = 0; b < plan_.p.bursts.size(); b++) {
+        for (uint32_t noc = 0; noc < 2; noc++) {
+            const bool starts = std::find(pass_nocs.begin(), pass_nocs.end(), noc) != pass_nocs.end();
+            programs_[b][noc].resize(plan_.num_waves);
+            for (uint32_t wave = 0; wave < plan_.num_waves; wave++) {
+                for (uint32_t batch = 0; batch < plan_.windows[noc].size(); batch++) {
+                    programs_[b][noc][wave].push_back(
+                        starts ? make_workload(plan_.launch_nocs(noc), wave, batch, plan_.p.bursts[b]) : nullptr);
+                }
             }
         }
     }
 }
 
-std::vector<uint32_t> NocRun::compile_args(uint32_t noc, uint32_t batch, ChipId chip) const {
+std::vector<uint32_t> NocRun::compile_args(uint32_t noc, uint32_t batch, ChipId chip, int64_t burst) const {
     const Settings& p = plan_.p;
     const CoreLayout& layout = plan_.eth_layout;
     const bool inject = p.inject_txn != NOC_INJECT_ANY && (p.inject_chip == -1 || p.inject_chip == chip);
@@ -196,7 +200,7 @@ std::vector<uint32_t> NocRun::compile_args(uint32_t noc, uint32_t batch, ChipId 
         static_cast<uint32_t>(p.iterations),
         static_cast<uint32_t>(p.timeout_ms),
         static_cast<uint32_t>(p.packet_size),
-        static_cast<uint32_t>(p.burst),
+        static_cast<uint32_t>(burst),
         plan_.txn_mask,
         inject ? static_cast<uint32_t>(p.inject_txn) : uint32_t{NOC_INJECT_ANY},
         static_cast<uint32_t>(p.inject_xy[0]),
@@ -207,7 +211,7 @@ std::vector<uint32_t> NocRun::compile_args(uint32_t noc, uint32_t batch, ChipId 
 }
 
 std::unique_ptr<distributed::MeshWorkload> NocRun::make_workload(
-    const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const {
+    const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch, int64_t burst) const {
     auto workload = std::make_unique<distributed::MeshWorkload>();
     bool empty = true;
     for (const ChipPlan& chip : plan_.chips) {
@@ -252,7 +256,7 @@ std::unique_ptr<distributed::MeshWorkload> NocRun::make_workload(
                     .eth_mode = active ? Eth::SENDER : Eth::IDLE,
                     .noc = kernel_noc != 0 ? NOC::NOC_1 : NOC::NOC_0,
                     .processor = processor != 0 ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
-                    .compile_args = compile_args(noc, batch, chip.id),
+                    .compile_args = compile_args(noc, batch, chip.id, burst),
                 });
             for (const size_t i : indices) {
                 const Source& s = chip.sources[i];
@@ -302,21 +306,37 @@ void NocRun::run_pass() {
         return;
     }
     passes_++;
+    for (size_t b = 0; b < programs_.size(); b++) {
+        burst_ = b;
+        if (b > 0) {
+            clear_results();  // this burst's launches reuse the records: a kernel that never starts cannot pass
+        }
+        run_launches();
+    }
+}
+
+std::string NocRun::where(const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const {
+    const std::string w = plan_.where(passes_, nocs, wave, batch);
+    return plan_.p.bursts.size() > 1 ? fmt::format("{} burst {}", w, plan_.p.bursts.at(burst_)) : w;
+}
+
+void NocRun::run_launches() {
     for (const uint32_t noc : plan_.pass_nocs()) {
         const std::vector<uint32_t> nocs = plan_.launch_nocs(noc);
         for (uint32_t wave = 0; wave < plan_.num_waves; wave++) {
             for (uint32_t batch = 0; batch < plan_.windows[noc].size(); batch++) {
-                distributed::MeshWorkload* workload = programs_[noc][wave][batch].get();
+                distributed::MeshWorkload* workload = programs_[burst_][noc][wave][batch].get();
                 if (workload == nullptr) {
                     continue;
                 }
                 log_debug(
                     tt::LogTest,
-                    "NOC integrity: launch pass {} noc {} wave {} batch {}",
+                    "NOC integrity: launch pass {} noc {} wave {} batch {}{}",
                     passes_,
                     fmt::join(nocs, "+"),
                     wave,
-                    batch);
+                    batch,
+                    burst_label() != 0 ? fmt::format(" burst {}", burst_label()) : std::string());
                 launch(*workload, nocs, wave, batch);
                 for (const uint32_t n : nocs) {
                     wait_launch(n, wave, batch);
@@ -374,7 +394,7 @@ void NocRun::launch(
 }
 
 void NocRun::launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const {
-    const std::string where = plan_.where(passes_, nocs, wave, batch);
+    const std::string where = this->where(nocs, wave, batch);
     // A chip with a source that aborted on a timeout earlier is what blocks the launch: name it first
     std::optional<ChipId> stuck;
     for (const ChipId d : plan_.device_ids) {
@@ -416,12 +436,15 @@ void NocRun::launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, ui
         aborted != aborted_.end()
             ? fmt::format("after src {} on this chip stopped on a barrier timeout", aborted->second)
             : std::string("and this chip's sources never started it"));
-    log_error(tt::LogTest, "{}", wedged_line(plan_, *stuck, nocs, wave, batch, passes_, "the launch never reached it"));
+    log_error(
+        tt::LogTest,
+        "{}",
+        wedged_line(plan_, *stuck, nocs, wave, batch, passes_, burst_label(), "the launch never reached it"));
     exit_wedged({*stuck}, vf_sweep_);
 }
 
 void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
-    const std::string where = plan_.where(passes_, noc, wave, batch);
+    const std::string where = this->where({noc}, wave, batch);
     std::vector<std::shared_ptr<ChipWait>> waits;
     for (const ChipId d : plan_.device_ids) {
         if (wedged_.contains(d)) {
@@ -487,6 +510,7 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
                 wave,
                 batch,
                 passes_,
+                burst_label(),
                 fmt::format(
                     "{} source(s) did not finish{}",
                     num_pending,
@@ -510,6 +534,9 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
             const auto kept = latched_.find(key);
             if (kept == latched_.end() || is_clean(kept->second)) {
                 latched_[key] = record;
+            }
+            if (!is_clean(record)) {
+                latched_bursts_[key].insert(plan_.p.bursts.at(burst_));
             }
         }
         if (w->aborted) {
@@ -639,7 +666,7 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                         "NOC integrity: {} {} {}: {}",
                         didt::chip_name(w.chip),
                         timed_out ? "timed out" : "failed",
-                        plan_.where(passes_, noc, wave, batch),
+                        where({noc}, wave, batch),
                         text));
                 w.reported = true;
                 w.num_pending = pending.size();
@@ -677,6 +704,7 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 wave,
                 batch,
                 passes_,
+                burst_label(),
                 fmt::format(
                     "{} source(s) did not finish{}",
                     pending.size(),
@@ -736,6 +764,7 @@ std::vector<std::vector<uint32_t>> NocRun::read_outputs() {
         outputs.push_back(std::move(words));
     }
     latched_.clear();
+    check_bursts_ = std::exchange(latched_bursts_, {});
     return outputs;
 }
 

@@ -78,17 +78,13 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
-# The original single-VC screens, then the full transaction-type matrix of #66133 (the burst-1 unicast steps). The
-# Ethernet-source cases run in the C++ test (tests/didt/noc_eth), the others in test_noc_integrity.py.
-NOC_GTEST = {
-    "from_eth_unicast_burst8": "UnicastBurst8",
-    "from_eth_unicast_burst1": "UnicastBurst1",
-    "from_eth_multicast": "Multicast",
-}
+# Tensix: the original single-VC screen (burst 8), then the full transaction-type matrix of #66133 (burst 1);
+# Ethernet: both in one step, every type at burst 1 and at burst 8. The Ethernet-source cases run in the C++ test
+# (tests/didt/noc_eth), the others in test_noc_integrity.py.
+NOC_GTEST = {"from_eth_unicast": "Unicast", "from_eth_multicast": "Multicast"}
 NOC_INTEGRITY_CASES = {
-    "nd:noc-from-eth-unicast-burst8": "from_eth_unicast_burst8",
+    "nd:noc-from-eth-unicast": "from_eth_unicast",
     "nd:noc-from-tensix-unicast-burst8": "from_tensix_unicast_burst8",
-    "nd:noc-from-eth-unicast-burst1": "from_eth_unicast_burst1",
     "nd:noc-from-tensix-unicast-burst1": "from_tensix_unicast_burst1",
     "nd:noc-from-tensix-multicast": "from_tensix_multicast",
     "nd:noc-from-eth-multicast": "from_eth_multicast",
@@ -239,7 +235,7 @@ def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
     cfg = _sweep_cfg()
     cfg["steps"][0] |= {
         "runner": "gtest",
-        "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst8"],
+        "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"],
         "opts": [],
     }
     path = tmp_path / "c.json"
@@ -335,7 +331,7 @@ def test_each_chip_needs_nd_report(tmp_path):
 
 def test_gtest_step_with_nd_report_loads(tmp_path):
     path = tmp_path / "c.json"
-    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst8"], "opts": []}
+    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"], "opts": []}
     path.write_text(json.dumps(_with_step(**step)))
     s = load(path).steps[0]
     assert (s.runner, s.check) == ("gtest", "nd_report")

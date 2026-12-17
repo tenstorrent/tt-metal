@@ -50,20 +50,21 @@ inline constexpr uint32_t MCAST_ETH_MAX_DESTS = 256;
 
 using Record = std::array<uint32_t, RECORD_WORDS>;
 
-enum class Case { UNICAST_BURST8, UNICAST_BURST1, MULTICAST };
+enum class Case { UNICAST, MULTICAST };
 std::string_view case_name(Case test_case);
 
 // The NOC_TEST_* settings the case reads, named, defaulted, parsed (Python's int(text, 0)) and checked as
 // test_noc_integrity.py does
 struct Settings {
-    Case test_case = Case::UNICAST_BURST8;
+    Case test_case = Case::UNICAST;
     // from_eth_multicast: the NOC_MCAST_SYNC_* its multicasts send around their data (NOC_TEST_MCAST_FLAGS, _ATOMICS)
     uint32_t mcast_sync = 0;
     int64_t iterations = 1;
     int64_t slice_size = 4096;
     int64_t timeout_ms = 2000;
     int64_t packet_size = 2048;
-    int64_t burst = 8;
+    // Each pass runs every launch at each burst in turn: how many times a slice is written before its barrier
+    std::vector<int64_t> bursts = {1, 8};
     int64_t vc = 2;
     int64_t tensix_rows = 0;
     int64_t dram_all_nius = 0;

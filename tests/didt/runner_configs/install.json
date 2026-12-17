@@ -255,10 +255,10 @@
       "note": "Kimi K2.7 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep, no core attribution. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
     },
     {
-      "key": "nd:noc-from-eth-unicast-burst8",
+      "key": "nd:noc-from-eth-unicast",
       "runner": "gtest",
       "ids": [
-        "build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst8"
+        "build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
@@ -270,10 +270,9 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep",
-        "noc_all_txns"
+        "vf_sweep"
       ],
-      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocFromEth.UnicastBurst8, the Ethernet cases of test_noc_integrity.py): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types"
+      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocFromEth.Unicast): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier single-type burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
     },
     {
       "key": "nd:noc-from-tensix-unicast-burst8",
@@ -297,26 +296,6 @@
         "noc_every_tensix"
       ],
       "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), the four corner Tensix cores as sources, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types and noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for more routes into each tile"
-    },
-    {
-      "key": "nd:noc-from-eth-unicast-burst1",
-      "runner": "gtest",
-      "ids": [
-        "build/test/didt/unit_tests_didt_noc_eth::NocFromEth.UnicastBurst1"
-      ],
-      "opts": [
-        "--didt-workload-iterations=20",
-        "--determinism-check-interval=5"
-      ],
-      "env": {
-        "TT_METAL_SLOW_DISPATCH_MODE": "1"
-      },
-      "timeout": 2400,
-      "check": "nd_report",
-      "fallbacks": [
-        "vf_sweep"
-      ],
-      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocFromEth.UnicastBurst1), every Ethernet core as a source to every destination, all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), burst 1. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
     },
     {
       "key": "nd:noc-from-tensix-unicast-burst1",
