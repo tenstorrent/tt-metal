@@ -453,6 +453,7 @@ void py_module(nb::module_& m) {
             nb::arg("key"),
             nb::arg("value"),
             nb::arg("mask") = std::nullopt,
+            nb::kw_only(),
             nb::arg("high_precision") = false);
         // Overload 2: mask as ttnn.Tensor (or None) - wrap it in autograd::Tensor
         // ttnn.Tensor wraps ttnn::Tensor, so we accept that type
@@ -474,6 +475,7 @@ void py_module(nb::module_& m) {
             nb::arg("key"),
             nb::arg("value"),
             nb::arg("mask") = std::nullopt,
+            nb::kw_only(),
             nb::arg("high_precision") = false);
 
         py_attention.def(
@@ -761,6 +763,7 @@ void py_module(nb::module_& m) {
             "gelu",
             &ttml::ops::gelu,
             nb::arg("tensor"),
+            nb::kw_only(),
             nb::arg("variant") = GeluVariant::ACCURATE,
             "GELU activation. `variant` takes a ttnn.GeluVariant. Unlike ttnn, the FastLut variant is\n"
             "not supported.");
@@ -787,6 +790,7 @@ void py_module(nb::module_& m) {
             nb::arg("weight"),
             nb::arg("bias"),
             nb::arg("epsilon") = 1e-5F,
+            nb::kw_only(),
             nb::arg("fused_forward") = true,
             nb::arg("fused_backward") = true);
         py_unary.def("mean", &ttml::ops::mean, nb::arg("tensor"));
