@@ -13,6 +13,7 @@ import math
 import os
 from collections import defaultdict
 from collections.abc import Mapping as MappingABC
+from types import SimpleNamespace
 from typing import Mapping, Optional
 
 import torch
@@ -371,6 +372,218 @@ class Qwen36ForCausalLM(_Qwen36Generator):
         """vllm-tt-plugin hook: zero vLLM's new_block_ids_to_zero in every K and V buffer before the step."""
         self.model[0].gdn_blocks.zero_blocks(block_ids)
 
+    _KV_TRANSFER_TILE = 32
+
+    def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+        """Declare paged DRAM KV and overlaid GDN MambaSpec tensors for direct-DRAM NIXL P/D.
+
+        Every full-attention layer and every GDN ``MambaSpec`` layer sharing a layer slot
+        maps to that slot's ``[k_cache, v_cache]`` DRAM tensors with 1-chip shards
+        ``((0,), ..., (tp - 1,))`` for homogeneous P/D. Refuses layouts where
+        ``GdnBlockLayout.fp32_slices_are_blocks`` is False (for example ``QWEN_SDPA_BF8=1``
+        with ``block_size=1024`` at TP=8, where odd and even block IDs place float32 GDN
+        state pages at different byte offsets inside a block).
+        """
+        from models.demos.blackhole.qwen36.tt.kv_cache_spec import FP32_PAGE_BYTES, _period, layer_index
+
+        model = self.model[0]
+        gdn_blocks = getattr(model, "gdn_blocks", None)
+        if gdn_blocks is None:
+            raise ValueError("Qwen36ForCausalLM KV transfer requires allocate_kv_cache_per_layer to run first.")
+        gdn_layout = gdn_blocks.layout
+        if not gdn_layout.fp32_slices_are_blocks:
+            period = _period(gdn_layout.bank_bytes, FP32_PAGE_BYTES)
+            raise ValueError(
+                f"Qwen36 KV transfer requires block-ID-independent GDN float32 page offsets "
+                f"(bank_bytes % {FP32_PAGE_BYTES} == 0), but block_size={gdn_layout.block_size} has "
+                f"bank_bytes={gdn_layout.bank_bytes} (period={period} blocks). Use bfloat16 KV "
+                f"(QWEN_SDPA_BF8=0) or pass --block_size 2048 with QWEN_SDPA_BF8=1."
+            )
+
+        per_layer = kv_caches
+        if (
+            isinstance(per_layer, (list, tuple))
+            and len(per_layer) == 1
+            and isinstance(per_layer[0], (list, tuple))
+            and per_layer[0]
+            and isinstance(per_layer[0][0], (list, tuple))
+        ):
+            per_layer = per_layer[0]
+        elif (
+            isinstance(per_layer, (list, tuple))
+            and per_layer
+            and isinstance(per_layer[0], (list, tuple))
+            and per_layer[0]
+            and isinstance(per_layer[0][0], (list, tuple))
+        ):
+            raise ValueError(f"Qwen36 KV transfer requires a single DP submesh; got {len(per_layer)}.")
+
+        num_slots = len(model._attention_layer_indices)
+        if not isinstance(per_layer, (list, tuple)) or len(per_layer) != num_slots:
+            found = len(per_layer) if isinstance(per_layer, (list, tuple)) else type(per_layer).__name__
+            raise ValueError(f"Qwen36 KV transfer expected {num_slots} attention [k, v] slots, got {found}.")
+
+        attn_slot_by_layer = {int(idx): slot for slot, idx in enumerate(model._attention_layer_indices)}
+        gdn_slot_by_layer = getattr(gdn_blocks, "layer_slot", {})
+        tile_bytes_by_dtype = {
+            ttnn.bfloat16: 2048,
+            ttnn.float32: 4096,
+            ttnn.bfloat8_b: 1088,
+            ttnn.bfloat4_b: 576,
+        }
+        expected_blocks = int(kv_cache_config.num_blocks)
+        expected_block_bytes = int(gdn_layout.tiles * gdn_layout.kv_tile_bytes)
+
+        transfer_layout = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for name in group.layer_names:
+                idx = layer_index(name)
+                if idx in attn_slot_by_layer:
+                    slot = attn_slot_by_layer[idx]
+                elif idx in gdn_slot_by_layer:
+                    slot = gdn_slot_by_layer[idx]
+                else:
+                    raise ValueError(f"Qwen36 KV transfer: layer {name!r} (index {idx}) has no KV cache slot.")
+                entry = per_layer[slot]
+                if entry is None or len(entry) != 2:
+                    raise ValueError(f"Qwen36 KV transfer: slot {slot} for layer {name!r} is not a [k, v] pair.")
+                k_cache, v_cache = entry
+                parts = []
+                for cache in (k_cache, v_cache):
+                    shape = tuple(int(d) for d in cache.shape)
+                    if len(shape) != 4:
+                        raise ValueError(f"Layer {name}: expected 4-D KV tensor, got shape {shape}.")
+                    blocks, heads, bs, hd = shape
+                    if blocks != expected_blocks:
+                        raise ValueError(
+                            f"Layer {name}: KV tensor has num_blocks={blocks}, expected {expected_blocks}."
+                        )
+                    tile_bytes = tile_bytes_by_dtype.get(cache.dtype)
+                    if (
+                        tile_bytes is None
+                        or cache.layout != ttnn.TILE_LAYOUT
+                        or bs % self._KV_TRANSFER_TILE
+                        or hd % self._KV_TRANSFER_TILE
+                    ):
+                        raise ValueError(
+                            f"Layer {name}: unsupported KV tensor dtype={cache.dtype}, "
+                            f"layout={cache.layout}, shape={shape}."
+                        )
+                    block_bytes = heads * (bs // self._KV_TRANSFER_TILE) * (hd // self._KV_TRANSFER_TILE) * tile_bytes
+                    if block_bytes != expected_block_bytes:
+                        raise ValueError(
+                            f"Layer {name}: block_bytes={block_bytes} does not match GdnBlockLayout "
+                            f"expected_block_bytes={expected_block_bytes}."
+                        )
+                    chips = int(cache.device().get_num_devices())
+                    shards = tuple((chip,) for chip in range(chips))
+                    parts.append((cache, block_bytes, shards))
+                transfer_layout[name] = tuple(parts)
+        return transfer_layout
+
+    def _prefill_single_token_tail(self, row, row_tokens, page_table_row, kv_cache, mamba_state, rb, kwargs):
+        """Run a 1-token prompt tail (``start == T - 1 > 0``, e.g. P/D decode server after NIXL load)
+        through ``decode_forward`` so arbitrary non-block-aligned prompt lengths update attention KV
+        at ``T - 1`` and advance GDN state from ``rb.start`` into ``rb.dest``."""
+        model = self.model[0]
+        blocks = model.gdn_blocks
+        T = int(row_tokens.shape[-1])
+        start = T - 1
+
+        # Refuse multimodal 1-token tails even when vLLM stripped pixel payloads before sending to D:
+        # D does not receive P's M-RoPE rope_delta for images/videos.
+        if self._row_has_visual(kwargs, row):
+            raise ValueError(
+                f"{type(self).__name__} does not support 1-token tail prefill (P/D decode) for multimodal prompts."
+            )
+        visual_ids = [
+            int(tid)
+            for tid in (getattr(model.args, "image_token_id", None), getattr(model.args, "video_token_id", None))
+            if tid is not None
+        ]
+        if visual_ids and any(bool((row_tokens == tid).any()) for tid in visual_ids):
+            raise ValueError(
+                f"{type(self).__name__} does not support 1-token tail prefill (P/D decode) for prompts "
+                "containing image or video placeholder tokens."
+            )
+
+        if min(rb.start) <= 0 or min(rb.dest) <= 0:
+            raise ValueError(
+                f"1-token tail prefill at start_pos={start} requires positive start and destination blocks; "
+                f"got start={rb.start}, dest={rb.dest}."
+            )
+        if rb.checkpoint is not None and rb.checkpoint_pos not in (0, start, T):
+            raise ValueError(
+                f"1-token tail prefill [{start}, {T}) received invalid checkpoint_pos={rb.checkpoint_pos}."
+            )
+        if rb.checkpoint is not None and rb.checkpoint_pos == start:
+            blocks.copy_blocks(mamba_state, rb.start, rb.checkpoint)
+
+        row_mamba = SimpleNamespace(
+            groups=tuple(
+                SimpleNamespace(
+                    layer_names=g.layer_names,
+                    windows=g.windows[row : row + 1, :1],
+                    start_blocks=g.start_blocks[row : row + 1],
+                )
+                for g in mamba_state.groups
+            )
+        )
+
+        # Pick a warmed host-logits decode trace (sampling_params=None -> trace key False) if available.
+        store = getattr(self, "_bucket_trace_store", None) or {}
+        bmax = int(model.args.max_batch_size)
+        bucketing = os.environ.get("TT_DECODE_BUCKETING", "1") == "1"
+        if 1 in store and store[1][0].get(False):
+            b_run = 1
+            enable_trace = True
+            target_pt_w = int(store[1][1][False][0][3].shape[1])
+        elif not bucketing and bmax in store and store[bmax][0].get(False):
+            b_run = bmax
+            enable_trace = True
+            target_pt_w = int(store[bmax][1][False][0][3].shape[1])
+        else:
+            b_run = 1
+            enable_trace = False
+            target_pt_w = int(page_table_row.shape[1])
+
+        block_size = blocks.layout.block_size
+        if start // block_size >= target_pt_w:
+            raise ValueError(
+                f"1-token tail prefill position {start} (block {start // block_size}) exceeds decode "
+                f"page_table width {target_pt_w}."
+            )
+
+        tok_in = torch.zeros((b_run, 1), dtype=torch.long)
+        tok_in[0, 0] = int(row_tokens[start])
+        pos_in = torch.full((b_run,), -1, dtype=torch.int32)
+        pos_in[0] = start
+        pt_in = torch.zeros((b_run, target_pt_w), dtype=torch.int32)
+        copy_w = min(int(page_table_row.shape[1]), target_pt_w)
+        pt_in[0, :copy_w] = page_table_row[0, :copy_w].to(torch.int32)
+
+        if getattr(model, "rope", None) is not None:
+            model.rope.rope_delta = 0
+
+        out = self.decode_forward(
+            tok_in,
+            pos_in,
+            page_table=pt_in,
+            kv_cache=kv_cache,
+            mamba_state=row_mamba,
+            enable_trace=enable_trace,
+            read_from_device=True,
+            sampling_params=None,
+            reload_inputs=True,
+            reload_page_table=True,
+            reload_sampling_params=False,
+            reset_sampling_state=False,
+        )
+        logits = out[0] if isinstance(out, tuple) else out
+        if rb.checkpoint is not None and rb.checkpoint_pos == T:
+            blocks.copy_blocks(mamba_state, rb.dest, rb.checkpoint)
+        return logits[:1].reshape(1, model.args.vocab_size).float()
+
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
         """Prefill tokens [start_pos[u], prompt_lens[u]) of each row u on the GDN layers' batch-1 workspace, then copy
         the row's end state into its destination blocks (mamba_state.windows). ``tokens`` holds each row's tokens from
@@ -409,8 +622,16 @@ class Qwen36ForCausalLM(_Qwen36Generator):
         try:
             for u in range(N):
                 T = int(prompt_lens[u]) if prompt_lens is not None else tokens.shape[1]
+                start = int(start_pos[u]) if start_pos is not None else 0
                 rb = row_blocks(mamba_state, u)
-                segments = self._prefill_segments(int(start_pos[u]) if start_pos is not None else 0, T, rb)
+                if start > 0 and start == T - 1:
+                    logger.info(f"Prefilling row {u} via 1-token tail decode: token {start} of {T}")
+                    tail_logits = self._prefill_single_token_tail(
+                        u, tokens[u, :T], pt[u : u + 1], kv_cache, mamba_state, rb, kwargs
+                    )
+                    reads.append(("host", tail_logits))
+                    continue
+                segments = self._prefill_segments(start, T, rb)
                 logger.info(f"Prefilling row {u}: tokens [{segments[0][0]}, {T})")
                 # Read to the host once, before any segment's trace replay can overwrite the device rows
                 # (vision_rows_host).
@@ -440,25 +661,28 @@ class Qwen36ForCausalLM(_Qwen36Generator):
                     )
                 # The read is enqueued, and the logits freed, before the block writes: a write can replay a captured
                 # trace, which may overwrite a buffer allocated after its capture, such as these logits.
-                reads.append(_replica_read(logits))
+                reads.append(("device", _replica_read(logits)))
                 ttnn.deallocate(logits)
-                if u == N - 1:
-                    done = ttnn.record_event(model.mesh_device, 0)
+                done = ttnn.record_event(model.mesh_device, 0)
                 if segments[-1][2]:  # prefill_segments computes a checkpoint in a forward only in a one-part plan
                     blocks.write_checkpoint(mamba_state, rb.checkpoint)
                 blocks.write_state(mamba_state, rb.dest)
         except BaseException:
-            if reads:
+            if any(kind == "device" for kind, _ in reads):
                 ttnn.synchronize_device(model.mesh_device)  # the enqueued reads still write into their host tensors
             raise
         finally:
             model.hold_masked_trace_inputs(False)
             blocks.hold_replaced_tables(False)
         # Every kept host tensor was staged before the event; the last row's two block writes after it may still run.
-        ttnn.event_synchronize(done)
+        if done is not None:
+            ttnn.event_synchronize(done)
         model.release_masked_trace_inputs()
         blocks.release_held_tables()
-        rows = [ttnn.to_torch(r).reshape(-1, model.args.vocab_size)[:1].float() for r in reads]
+        rows = [
+            payload if kind == "host" else ttnn.to_torch(payload).reshape(-1, model.args.vocab_size)[:1].float()
+            for kind, payload in reads
+        ]
         # Zero rope deltas: the multimodal M-RoPE delta is applied model-side (rope.rope_delta).
         return torch.stack(rows).reshape(N, 1, -1), torch.zeros(N, dtype=torch.long)
 
@@ -780,6 +1004,15 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         model = self.model[0]
         model.mtp.attention.B = model.args.max_batch_size
         return kv_caches
+
+    def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+        """Refuse P/D KV transfer on the MTP speculative wrapper until the model-owned MTP KV cache
+        and per-slot anchor hidden states are transferred."""
+        raise ValueError(
+            "Qwen36MTPContractForCausalLM does not support P/D KV transfer yet: its MTP drafter "
+            "owns a separate paged KV cache (_mtp_kv_cache) and requires per-slot anchor hidden "
+            "states from prefill. Serve Qwen36ForCausalLM for P/D disaggregation."
+        )
 
     def _engine(self):
         from models.demos.blackhole.qwen36.tt.spec_engine import MTPBlockEngine, get_spec_engine
