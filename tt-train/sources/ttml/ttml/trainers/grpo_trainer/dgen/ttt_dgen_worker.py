@@ -281,6 +281,16 @@ def _make_handler(runtime: TTTDGenRuntime):
                         "active_slot": runtime.receiver.active_slot,
                     },
                 )
+            elif self.path == "/landing_slot":
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "landing_slot": runtime.receiver.next_landing_slot(),
+                        "active_slot": runtime.receiver.active_slot,
+                        "weight_version": runtime.weight_version,
+                    },
+                )
             elif self.path in ("/get_server_info", "/server_info"):
                 self._send_json(
                     200,
