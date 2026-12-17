@@ -114,6 +114,22 @@ set(NO_ISA_EXTENSIONS ON)
 # rejects every tt_metal translation unit as "Multiple source files".
 # Suppress Tracy's own ccache logic; ours handles it correctly.
 set(NO_CCACHE ON)
+
+# Tracy's config.cmake turns on LTO for its CLI tools in every non-Debug build. Archiving LTO objects
+# needs the compiler's own archiver (llvm-ar-20 for clang-20). A host can have clang-20 without the
+# llvm-20 package that provides llvm-ar-20; the build then stops hundreds of steps in, at the first
+# Tracy static library, with "CMAKE_C_COMPILER_AR-NOTFOUND: not found". Without that archiver, build
+# Tracy's CLI tools without LTO: they still work, and the rest of the build does not use LTO by default.
+if(NOT CMAKE_C_COMPILER_AR OR NOT CMAKE_CXX_COMPILER_AR)
+    message(
+        WARNING
+        "No archiver for ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} LTO objects found "
+        "(CMAKE_C_COMPILER_AR=${CMAKE_C_COMPILER_AR}, CMAKE_CXX_COMPILER_AR=${CMAKE_CXX_COMPILER_AR}). "
+        "Building Tracy's CLI tools without LTO. Install the matching llvm package (llvm-20 for clang-20) "
+        "to build them with LTO."
+    )
+    set(NO_LTO ON)
+endif()
 add_subdirectory(tracy/csvexport)
 add_subdirectory(tracy/capture)
 
