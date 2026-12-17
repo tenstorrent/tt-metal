@@ -104,8 +104,8 @@ Mm2dProgram build_batched_program(
     // both kernels is addressed for its own noc_index (bank ids, TensorAccessor), so a DRAM activation / output takes
     // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
     const bool n0 = (c.bl1 & BL1_N0) && w_l1;
-    const bool diag = (c.bl1 & BL1_DIAG) && w_l1;
-    const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !diag;
+    const bool col = (c.bl1 & BL1_COL) && w_l1;
+    const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !col;
     const uint32_t st = std::max<uint32_t>(1u, w.gy / std::max<uint32_t>(1u, (s * G + w.gx - 1) / w.gx));
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
@@ -123,9 +123,10 @@ Mm2dProgram build_batched_program(
     const uint32_t nsw = pcn / sw;
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        // NWT-3: on the shard cores; L1SAT BL1_DIAG: on the grid's diagonals (automatmul_program_config.hpp)
+        // NWT-3: on the shard cores; L1SAT BL1_COL: column-major; BL1_STRIDE (probe): strided rows
+        // (automatmul_program_config.hpp)
         cores.push_back(inplace ? w.l1_shard_cores[i]
-                        : diag  ? Core{(i % w.gy + i / w.gy) % w.gx, i % w.gy}
+                        : col   ? Core{i / w.gy, i % w.gy}
                         : strd  ? Core{i % w.gx, (st * (i / w.gx) + i % w.gx) % w.gy}
                                 : Core{i % w.gx, i / w.gx});
     }

@@ -5475,9 +5475,9 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
             const auto& c = (*shc)[size_t(i)];
             return std::pair<int, int>{px[size_t(c.first) % px.size()], int(c.second) + 2};
         }
-        // L1SAT BL1_DIAG: program core i on the grid's diagonals (mm2d_program.cpp)
+        // L1SAT BL1_COL: program core i column-major (mm2d_program.cpp)
         if (diag && gy > 0) {
-            return std::pair<int, int>{px[size_t((i % gy + i / gy) % gx)], int(i % gy) + 2};
+            return std::pair<int, int>{px[size_t(i / gy)], int(i % gy) + 2};
         }
         if (strd && gy > 0) {  // L1SAT BL1_STRIDE (mm2d_program.cpp)
             const int64_t st = std::max<int64_t>(1, gy / std::max<int64_t>(1, (s * G + gx - 1) / gx));
@@ -5779,9 +5779,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             vs[nv + i] = vs[i] | BL1_N0;
                         }
                         nv *= 2;
-                        // (L1SAT: BL1_STRIDE is not a candidate: its scattered cores are one dispatch core range each,
-                        // and the launch then costs ~0.82 us per range, unpriced: Galaxy 290512, 16 / 32 ranges 13.4 /
-                        // 26.4 us sustained whatever the data; DESIGN 2.43 L1SAT)
+                        // L1SAT: each also column-major (BL1_COL, tt-metal's placement), priced by its routes. (BL1_STRIDE
+                        // is not a candidate: its scattered cores are one dispatch core range each, and the launch then
+                        // costs ~0.82 us per range, unpriced: Galaxy 290512, 16 / 32 ranges 13.4 / 26.4 us sustained
+                        // whatever the data; DESIGN 2.43 L1SAT)
+                        if (!(vs[0] & BL1_INPLACE)) {
+                            for (int i = 0; i < nv; ++i) {
+                                vs[nv + i] = vs[i] | BL1_COL;
+                            }
+                            nv *= 2;
+                        }
                     }
                     for (int vi = 0; vi < nv; ++vi) {
                     const uint32_t v = vs[vi];
@@ -5790,7 +5797,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const bool v_tt2 = kw.l1b && (v & (BL1_TT2 | BL1_SPLIT)) && !v_in;
                     const bool v_wf = (v & BL1_WFLUSH) && !io.dout;
                     const bool v_n0 = kw.l1b && (v & BL1_N0);
-                    const bool v_dg = kw.l1b && (v & BL1_DIAG) && !v_in;  // L1SAT: diagonal placement
+                    const bool v_dg = kw.l1b && (v & BL1_COL) && !v_in;  // L1SAT: column-major placement
                     const bool v_st = kw.l1b && (v & BL1_STRIDE) && !v_in && !v_dg;  // L1SAT: strided placement
                     const int64_t s1 = v_in ? 0 : (v_tt2 ? std::min<int64_t>(s0, 2) : s0);
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
