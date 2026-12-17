@@ -181,6 +181,8 @@ class QuasarArch(ArchGolden):
         # Quasar's packer converts a 32-bit Dest itself, so it reads Dest's own
         # format. Wormhole and Blackhole let the gasket convert first.
         gasket_converts_wide_dest=False,
+        # Measured on the Quasar simulator only.
+        saturates_integer_output=True,
         dest_ties_away=False,
     )
 
