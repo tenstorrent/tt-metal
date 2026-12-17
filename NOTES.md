@@ -201,3 +201,8 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   arm; spectrogram pictures looked at; FIRST note, ROWS note, `ttp obligation receipt o1133 "<evidence>" --milestone
   voice-lost-rows` (due 16:30 PST).
 - Meanwhile (no device): step (2) export-step copies of the before clip (side cut, mono), step (3) words note from records.
+
+## 14:27 PST 12-17 (run 8461): steps 2 and 3 sent; job 461 still running
+- Step 2 DONE: `tt-project/t2073/export2073.py` (committed); copies in the private `listen/` folder; ROWS-export.md sent with `ttp note` (about 14:22 PST). No verdict (files for a listen).
+- Step 3 DONE: ROWS-words.md (from records, recognizer text only, proposals not run) sent with `ttp note` at 14:27 PST.
+- Step 1: blx04 job 461 running; `both` and `plain` rows on disk at 14:26 PST. If it exits 7 with arms missing, send the same spec again (clips on disk are skipped). Then the AFTER THE JOB list above.
