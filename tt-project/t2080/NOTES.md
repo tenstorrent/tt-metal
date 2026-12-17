@@ -1,0 +1,34 @@
+# t2080 notes (run 8477, started 15:07 PST 12-17)
+
+Order o1133. Deadlines: ROWS (A, B, A-sound) 17:15 PST; ROWS C likely 17:00, 18:00 PST latest.
+
+## Plan
+- A: HyperFlow 8 on job 432's exact request (first + last + voice, update 15:20 PST), seeds 42-44 when they fit, raw frames + raw sound; LightX2V 4 first + last, no voice, seed 42, raw frames. blx04 broker.
+- B: Flash ref2va from job 432's noise: nv (voice removed), vz (voice rows zeroed), ctl optional. Twin's latents on disk (flash-fl-voice-packet/t6/dump). blx04 broker.
+- C: authors' decoder on yyz2-d26u08 CPUs, chunk boundary moved by 1 and 2 latent frames, un-chunked if memory allows; folder /home/smarton/fasth3-t2080 there (change ledger).
+- Kit: tt-project/t2080/ ; data /home/smarton/fasth3/data/t2080 ; crops /home/smarton/fasth3/private/t2080-phase17b
+
+## Baseline rows (task 2075, rail | reel; peaks on 17k of 14, lag-17, 2nd diff at 17k / elsewhere)
+- Flash voice form (job 432): 14, 0.949, 1.945/1.034 | 12, 0.853, 3.766/1.701
+- Flash no-voice twin (t6): 14, 0.963, 1.341/0.708 | 9, 0.570, 1.725/1.019
+- authors' Flash latents, lossless frames (task 1792, 107 frames): 6, 0.934, 1.438/0.792 | 6, 0.886, 2.362/1.145
+- full H3 50 steps (mp4 only): 2, 0.271, 0.124/0.056 | 3, 0.170, 0.128/0.093
+- served HF8 mp4: 3, 0.225, 0.158/0.137 | 4, 0.332, 0.814/0.470 ; Console LX mp4: 4, 0.065, 0.319/0.095 | 4, 0.050, 0.767/0.345
+- LX4 raw (task 1460, reel): 12, 0.889, 3.164/1.495
+- latent step by phase: voice 2.15 rail / 1.98 reel, twin 2.00 / 1.84, authors 2.01 / 1.77
+
+## Status
+- 15:22 PST: folders made, 2075 scripts copied. Nothing submitted yet.
+
+## 15:44 PST state
+- Kit written by helpers: drive2080.py + job2080.sh (phase b: arms nv, vz, ctl; warm clip seed 41 kept; latents at out/b/lat/<arm>/vae-latent.npy),
+  driveA2080.py + jobA2080.sh (hf: Turbo pipeline task ref2va, HyperFlow adapter, shifts 12/3, fsdp on as served (serving h3.py:80-91,187-193),
+  first + last + voice, seeds 42,43,44, raw frames out/hf/frames/hf8-s<seed>.yuv, raw sound out/hf/sound/hf8-s<seed>-raw.wav; lx: LightX2V 4, t2va, first + last, seed 42).
+- hf needs leaf transformer_ref_resident_adaln_fsdp_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0: on no blx04 cache; first hf job builds it into
+  /home/smarton/fasth3/data/t2080/dit_ours (symlinks to t2058's leaves).
+- Chain: `ttp detach chain2080` runs kit/chain2080.sh hf lx b hf hf b lx hf hf (log kit/chain2080.log, per-send exits kit/chain2080.phases, done marker kit/chain2080.done).
+  First job: blx04 broker job 475 (hf.1), submitted 15:43 PST.
+- Step C: detach c2080 on yyz2-d26u08 (folder /home/smarton/fasth3-t2080, ledger 11577, ends 20:45 PST). Rows: scratch/pullC2080.sh -> /home/smarton/fasth3/data/t2080/c/rowsC.txt.
+  Control s0 = 2.155/1.032 rail, 3.252/1.627 reel (matches task 2075). s1: peaks staying at 17/34/51 = in the latents; moving to 21/38/55 = the chunk boundary.
+  Tile-overlap table: /home/smarton/fasth3/data/t2080/c/decode-settings-table.txt (ov32 reel -14.0% at marks, -10.9% elsewhere, ratio -3.4%; rail 0%).
+- Next: read rows as jobs end (scratch/phase17.py --brief, export rows, lat2075.py), sound read of hf8 by task 2073's reader, notes FIRST / ROWS C / ROWS / ROWS A-sound, receipts o1133.
