@@ -151,6 +151,9 @@ void RunMatmulBenchmark(
     if (use_trace) {
         TT_FATAL(enable_program_cache, "Tracing requires program cache to be enabled");
     }
+    if (!enable_program_cache) {
+        device->disable_and_clear_program_cache();
+    }
 
     const tt::tt_metal::Shape2D& grid_size = matmul_shape.grid_size;
     const int tile_h = matmul_shape.tile_shape.height();

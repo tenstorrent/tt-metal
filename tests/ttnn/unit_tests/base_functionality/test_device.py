@@ -263,14 +263,17 @@ def test_deallocate_buffers_clears_program_cache(device):
         return ttnn.to_torch(op(input_tensor))
 
     relu_before = run(ttnn.relu)
-    # relu hits the cache before DeallocateBuffers and misses after it.
+    run(ttnn.sqrt)
+    # Both programs hit the cache before DeallocateBuffers and miss after it.
     input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
     with program_cache_misses_forbidden(device):
         ttnn.relu(input_tensor)
+        ttnn.sqrt(input_tensor)
 
     ttnn.device.DeallocateBuffers(device)
     input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
     assert_program_cache_miss(device, lambda: ttnn.relu(input_tensor))
+    assert_program_cache_miss(device, lambda: ttnn.sqrt(input_tensor))
 
     run(ttnn.sqrt)
     relu_after = run(ttnn.relu)

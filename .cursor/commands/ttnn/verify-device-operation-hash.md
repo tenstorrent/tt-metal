@@ -288,8 +288,9 @@ Use the helpers in `tests/ttnn/utils_for_testing.py`:
 
 - `program_cache_misses_forbidden(device)`: a context manager. An op that misses inside it throws and
   names itself.
-- `assert_program_cache_miss(device, run)`: requires `run()` to miss. The miss throws before any program
-  is built, so call `run()` again afterwards to build it and check its output.
+- `assert_program_cache_miss(device, run)`: requires `run()` to miss. The op that misses throws before
+  its program is built (ops before it in `run()` still run), so call `run()` again afterwards to build
+  it and check its output.
 
 In C++ gtests, `forbid_program_cache_misses(device)` and `expect_program_cache_miss(device, run)` in
 `tests/ttnn/unit_tests/gtests/ttnn_test_fixtures.hpp` do the same.
