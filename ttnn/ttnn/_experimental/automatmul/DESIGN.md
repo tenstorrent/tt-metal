@@ -11378,7 +11378,7 @@ il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Gala
 - **290810's rows arms hung.** sub86o_m32 prep forced 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the [2,2]-[9,7]
   sub-device hung both arms (the 12-min hang guard, a / b, a reset between). No pick on the 830 is a rows layout on a
   sub-device, but the planner priced rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
-  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause open, §4 FIT2-5.
+  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause and fix: HANG1, §2.56 (the guard removed).
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
@@ -11853,7 +11853,7 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
 
 ### 2.56 The 1D rows placement on a sub-device: one slice per core (HANG1, 2026-12-17)
 
-**The hang (exabox 290810, QB2 p03t06 d0, FIT2's tree; §4 FIT2-5 on tcheda/automatmul-fit2).** sub86o_m32 prep (M 32,
+**The hang (exabox 290810, QB2 p03t06 d0, FIT2's tree; §2.48 piece 11, §4 FIT2-5).** sub86o_m32 prep (M 32,
 K 2048, N 2048, bf8 strips, HiFi2) forced to 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the sub-device
 [2,2]-[9,7] hung both arms (12-min guard, reset between). Root-caused statically (krn audit, no device repro needed):
 - The rows branch (mode1d_program.cpp place_slices; cost1d layout_impl the same) put bank b's slices in row
@@ -11888,10 +11888,9 @@ identical (no rows sub-device candidate was a pick; the planner's rows candidate
 Planning time unchanged (the layout memo).
 
 **FIT2's guard (FIT2 piece 12, 18a047f5c84: no rows on a sub-device in the planner, TT_FATAL in build_1d_program, test
-test_io_sub_device_no_rows).** With this fix the rows layout on a sub-device is correct by construction and K18 checks
-every program; the guard is no longer needed (it moved 0 picks; dropping it moves 0). When both branches are merged,
-drop its two code hunks and its test (test_io_sub_device_rows covers the cells), or keep the planner exclusion only until
-a rows sub-device candidate wins somewhere and is measured. Device check: below.
+test_io_sub_device_no_rows).** Removed (coordinator, 2026-12-17): the rows layout on a sub-device is correct by
+construction and K18 checks every program; the guard moved 0 picks and dropping it moves 0. test_io_sub_device_rows /
+test_io_sub_device_rows_refused replace test_io_sub_device_no_rows. Device check: below.
 
 ## 3. Rejected or removed: do not retry
 
@@ -14023,8 +14022,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
   configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
   fill) to find which 1D cycle term flips with the platform.
-- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810); guarded, root cause
-  open.** What is known:
+- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.56):
+  two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
     Dst, bf16 DRAM output), sub-device rectangle [2,2]-[9,7] (8 x 6 workers, the view's oy = 2), forced
     AMM_1D=1 AMM_1D_CORNER=1 AMM_1D_PCN=2 AMM_1D_IBW=8 AMM_1D_SUB=1x2 AMM_1D_IN0=tt AMM_1D_PLACE=rows (32 slice cores,

@@ -1255,11 +1255,6 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                             const std::vector<Place> places =
                                 kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
                             for (const Place place : places) {
-                                // FIT2-5 (DESIGN.md 2.48 / §4): no rows layout on a sub-device: a forced 2 / 8 rows
-                                // plan on [2,2]-[9,7] hung the device (exabox 290810); build_1d_program refuses it too
-                                if (place == Place::Rows && kw.subdev) {
-                                    continue;
-                                }
                                 const auto lp = layout_ptr(kw.geo, Nt, pcn, w_tb, segs, place, corner);
                                 if (!lp->has_value() || (place != Place::Blind && !corner)) {
                                     continue;

@@ -268,10 +268,6 @@ Mode1DProgram build_1d_program(
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
-    // FIT2-5 (DESIGN.md 2.48 / §4): a rows layout on a sub-device hung the device (exabox 290810); the planner never
-    // offers one, and an explicit or forced plan is refused here, before any program is built
-    TT_FATAL(!(w.subdev && cfg.place == Placement1D::Rows),
-             "automatmul 1D: the rows placement is not supported on a sub-device (sub_device_id); use blind or near");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
     const uint32_t otb = hw::out_tile_bytes(32, epi.odt);
     const bool pair = hw::is_pair(epi.act);
