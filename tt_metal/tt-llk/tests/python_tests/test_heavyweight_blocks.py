@@ -83,9 +83,9 @@ def _unmodelled_split():
 
 def _unmodelled_ties():
     # 1 + 2**-8 is an exact tie for a 7-mantissa-bit Float16_b Dest write, and
-    # Wormhole leaves its rounding mode unset.
-    DataCopyGolden(arch=WORMHOLE).run(
-        torch.full((N,), 1.0 + 2.0**-8),
+    # Wormhole leaves its rounding mode unset. An add, since a copy truncates.
+    EltwiseBinaryGolden(MathOperation.Elwadd, arch=WORMHOLE).run(
+        [torch.full((N,), 1.0 + 2.0**-8), torch.zeros(N)],
         DataFormat.Float16,
         DataFormat.Float16_b,
         dest_format=DataFormat.Float16_b,
