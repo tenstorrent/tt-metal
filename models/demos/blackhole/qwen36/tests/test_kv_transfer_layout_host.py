@@ -270,7 +270,7 @@ def _make_mamba_state(starts, dests, checkpoints=None, checkpoint_positions=None
                 checkpoint_blocks=(
                     None
                     if checkpoints is None
-                    else torch.tensor([checkpoints[r][g] for r in range(rows)], dtype=torch.int32)
+                    else torch.tensor([[checkpoints[r][g]] for r in range(rows)], dtype=torch.int32)
                 ),
             )
         )
