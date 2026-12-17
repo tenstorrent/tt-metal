@@ -27,6 +27,18 @@ Run 8204, started 17:19 PST 12-16. Times PST.
   (`/home/smarton/fasth3/data/t2029/tree-key`), cells N:52 key unset (table + picture keys = task 2011 job 236 N:52),
   K:52 = arm env + `H3_SOL_DENSE_BLOCKS=0,1,2,3,45,46,47,48` with no driver override (table = step 1's NE4 table),
   P:52 at commit B with `H3_SOL_ATTN=1` only. Needs a second kit commit (own driver copy for the key arms).
+- 17:52 commit B cdcdbb73a174 on this branch: preset `SOL_PRESETS["hyperflow-flash"]`, `SOL_PRESET_TASK` ref2va,
+  `MiniMaxH3FlashPipeline._sol_preset` (ref2va only), one parametrized test; 399 pass in the two test files; 108
+  added lines in models/ over both code commits. Not in `SOL_DEFAULT_ON`. It lands only where the arm passes every
+  line (charter exception 6921); else it stays on the branch and a follow-up names it. TODO: its policy.py comment
+  says "all blocks sparse" flickered 1.13x: arm N kept blocks 0, 1, 47, 48 dense; correct before landing.
+- 17:53 ne4 chain still waits on blx04 (users' streams). results.jsonl fields (task 2011): wall_s, frames_sha,
+  accepted, aiclk, load1, table, expected, cold, instrumented, audio_sha. Job 236: D:52 frames_sha 6861e59100e75c7e,
+  N:52 213c4a7522cb1a37, wall 15.423 / 12.441.
+- Key stage plan: second driver `drive2029k.py` = drive2029.py + arm K (`H3_SOL_DENSE_BLOCKS=0,1,2,3,45,46,47,48`,
+  no driver override; key added to SOL_KEYS), frozen tree `/home/smarton/fasth3/data/t2029/tree-key` at e862a0d7cc22,
+  `MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1`, cells `D:52 N:52 K:52`: N:52 (key unset) table + frames_sha = job 236's
+  N:52 shows unset changes nothing; K:52 table = step 1's NE4 table. Runs after `chain-ne4.done` (one job at a time).
 - Order 6938 (hold the st10p4 landing) is for task 1971/2030: nothing changed here for it.
 
 ## Next
