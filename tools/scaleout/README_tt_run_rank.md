@@ -14,7 +14,7 @@ With bare `mpirun` and no wrapper, application workers remain the application's 
 
 ## Internal C++ interface
 
-See the [C++ rank control interface](tt_run/README.md) for checkpoint types and the wrapper/guard report format.
+See the [C++ rank control interface](tt_run/README.md) for workload checkpoints, local failures, and peer-exit handling.
 
 ## Quick start
 
@@ -77,9 +77,11 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 [rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
 ```
 
-tt-run relays program startup checkpoints to the guard. The `--launch-timeout` budget (120 seconds by default,
-`0` disables it) begins at launch. If a rank program has yet to start when the deadline expires, the guard reports
-the missing ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
+tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
+(120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
+finishing any pending TT-Metal `MPI_Init_thread` call. If startup exceeds that budget, the guard reports the
+affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
+A workload that calls MPI without reporting entry into initialization is covered only through program startup.
 
 The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
 MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
@@ -138,13 +140,15 @@ tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 | Event | What each wrapper does |
 |---|---|
 | A wrapper cannot start its workload | Report the failing executable, stop the incomplete launch, and return 127. |
-| A peer fails | Write `exit <rank> <code> <signal> <reason>` to the workload event pipe, then send SIGUSR1 to a workload with a handler. The workload can read the record and recover. A failed write or missing handler requests job-wide STOP. |
+| A peer fails | Write `exit <rank> <code> <signal> <reason>` to the workload event pipe, then send SIGTERM. A workload with rank control reads the record and goes on, or recovers; one without ends on the signal, and its wrapper then requests job-wide STOP. |
+| A peer enters `MPI_Finalize` | Write `exit <rank> 0 0 finalizing` to the event pipe, then send SIGTERM: a wait that includes the peer can give up on it. Nothing is logged. |
+| A stop reaches the wrapper | Write `stop <signal>` to the event pipe, then send the signal: the workload can tell a stop from a notification. |
 | A workload abandons recovery | Accept a `JOB_STOP_REQUESTED` (503) report on its workload report pipe and request SIGTERM for all ranks. The original peer failure remains the job's exit status. |
 | Ctrl-C or SIGTERM at tt-run | Send SIGTERM to all ranks and enforce the stop grace regardless of any recovery in progress. |
 
 The event pipe carries the failed rank and reason. A signal alone carries neither. Workloads using ULFM can revoke
 and shrink an affected communicator before resuming MPI work. tt-run enables ULFM on supported ob1 launches and leaves its detector settings to Open MPI or explicit
-MPI arguments. Short heartbeat deadlines can declare paused or busy ranks dead. A workload that receives SIGUSR1 but blocks without checking for the event may need an operator stop or
+MPI arguments. Short heartbeat deadlines can declare paused or busy ranks dead. A workload that receives the SIGTERM but blocks without checking for the event may need an operator stop or
 an explicit job deadline. TT-Metal's language-specific exception handling lives in the distributed runtime.
 [C++ interface](tt_run/README.md)
 

@@ -4,6 +4,9 @@
 
 #include "device_manager.hpp"
 
+#include <algorithm>
+#include <utility>
+
 #include <numa.h>
 #include <pthread.h>
 #include <tracy/Tracy.hpp>
@@ -580,6 +583,17 @@ DeviceManager::DeviceManager(MetalEnv& env, MetalContext& ctx) :
     env_(env), env_impl_(MetalEnvAccessor(env).impl()), ctx_(ctx) {
     ZoneScoped;
     log_debug(tt::LogMetal, "DeviceManager constructor");
+}
+
+void DeviceManager::track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh) {
+    std::lock_guard lock(rank_exit_mutex_);
+    std::erase_if(meshes_for_rank_exit_, [](const auto& entry) { return entry.expired(); });
+    meshes_for_rank_exit_.push_back(std::move(mesh));
+}
+
+std::vector<std::weak_ptr<distributed::MeshDevice>> DeviceManager::take_meshes_for_rank_exit() {
+    std::lock_guard lock(rank_exit_mutex_);
+    return std::exchange(meshes_for_rank_exit_, {});
 }
 
 Device* DeviceManager::get_active_device(ChipId device_id) const {

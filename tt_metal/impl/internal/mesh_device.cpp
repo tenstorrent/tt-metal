@@ -16,4 +16,8 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_
     return mesh_device.impl().get_device(physical_device_id);
 }
 
+void close_mesh_device(distributed::MeshDevice& mesh_device, bool wait_for_peers) {
+    mesh_device.impl().close_impl(&mesh_device, wait_for_peers);
+}
+
 }  // namespace tt::tt_metal::internal

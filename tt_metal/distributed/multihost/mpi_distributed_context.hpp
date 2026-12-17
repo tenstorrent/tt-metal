@@ -5,31 +5,33 @@
 #pragma once
 
 #include <mpi.h>
+#include <chrono>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <vector>
 #include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
 
 namespace tt::tt_metal::distributed::multihost {
 
 class MPIContext;
 class MPIRequest;
+class InterruptibleWait;
 
+/// The one thing MPIContext throws. `peers()` is empty for an MPI error (`error_string()` has MPI's text) and for a
+/// stop of the job; it names the peers that ended a wait otherwise (see DistributedException).
 class MPIDistributedException : public DistributedException {
 public:
-    MPIDistributedException(Rank rank, int error_code, std::string msg);
+    /// An MPI call failed: appends MPI_Error_string to the message.
+    MPIDistributedException(Rank rank, int mpi_error_code, std::string call);
+    /// Peers ended a wait: they exited, MPI reported them failed, they are finalizing or never arrived.
+    MPIDistributedException(Rank rank, std::vector<Peer> peers, std::string what);
+    /// The job is stopping (128 + the signal), or this rank's own wait timed out (code 1).
+    MPIDistributedException(Rank rank, std::string what, int code = 128 + 15);
 
-    // implement interface
-    Rank rank() const noexcept override;
-
-    int error_code() const noexcept override;
-
-    const std::string& message() const noexcept override;
-
-    const std::string& error_string() const noexcept override;
+    const std::string& error_string() const noexcept;
 
 private:
-    Rank rank_{0};
-    int error_code_{0};
-    std::string message_;
     std::string error_string_;
 };
 
@@ -38,15 +40,20 @@ private:
 // ---------------------------------------------------------------------
 class MPIRequest : public Request {
 public:
-    explicit MPIRequest(MPI_Request req) : req_(req) {}
+    MPIRequest(MPI_Request req, MPI_Comm comm);
+    ~MPIRequest() override;
 
-    Status wait() override;
+    Status wait(OperationTimeout timeout = std::nullopt) override;
     std::optional<Status> test() override;
     void cancel() override;
     bool active() const override;
 
 private:
-    mutable MPI_Request req_{};
+    enum class Poll { Once, UntilComplete };
+    std::optional<Status> poll(Poll mode, OperationTimeout timeout);
+    std::unique_ptr<InterruptibleWait> progress_;
+    MPI_Request req_{};
+    MPI_Group group_{MPI_GROUP_NULL};
     bool done_{};
 };
 
@@ -76,60 +83,98 @@ public:
     [[nodiscard]] Rank rank() const override;
     [[nodiscard]] Size size() const override;
     [[nodiscard]] bool supports_fault_tolerance() const override;
-    void barrier() const override;
+    void barrier(OperationTimeout timeout = std::nullopt) const override;
 
     /* ---------------- point‑to‑point ------------------- */
-    void send(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
-    void ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
-    void recv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const override;
+    void send(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const override;
+    void ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const override;
+    void recv(ttsl::Span<std::byte> buf, Rank src, Tag tag, OperationTimeout timeout = std::nullopt) const override;
 
     [[nodiscard]] RequestPtr isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
     [[nodiscard]] RequestPtr irecv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const override;
 
     /* ---------------- collectives ---------------------- */
-    void broadcast(ttsl::Span<std::byte> buf, Rank root) const override;
+    void broadcast(ttsl::Span<std::byte> buf, Rank root, OperationTimeout timeout = std::nullopt) const override;
     void all_reduce(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
     void reduce(
         ttsl::Span<std::byte> send_buf,
         ttsl::Span<std::byte> recv_buf,
         ReduceOp op,
         DType dtype,
-        Rank root) const override;
-    void gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const override;
-    void scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const override;
-    void all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const override;
-    void all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const override;
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void scatter(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void all_gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const override;
+    void all_to_all(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const override;
     void reduce_scatter(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
     void scan(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
 
     void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const override;
 
     /* ------------- communicator management ------------- */
-    [[nodiscard]] ContextPtr duplicate() const override;
-    [[nodiscard]] ContextPtr split(Color color, Key key) const override;
-    [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
+    [[nodiscard]] ContextPtr duplicate(OperationTimeout timeout = std::nullopt) const override;
+    [[nodiscard]] ContextPtr split(Color color, Key key, OperationTimeout timeout = std::nullopt) const override;
+    [[nodiscard]] ContextPtr create_sub_context(
+        ttsl::Span<int> ranks, OperationTimeout timeout = std::nullopt) const override;
     void abort(int error_code) const override;
     void revoke_and_shrink() override;
     [[nodiscard]] bool is_revoked() override;
 
     /* ------------- message snooping ------------- */
-    std::size_t snoop_incoming_msg_size(Rank source, Tag tag) const override;
+    std::size_t snoop_incoming_msg_size(Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const override;
 
     /* ----------------- mpi constructors ---------------- */
+    // Collective over `comm`, like the call that created it: the timed barrier's communicator is duplicated here.
     explicit MPIContext(MPI_Comm comm);
     explicit MPIContext(MPI_Comm comm, MPI_Group group);
     const MPI_Comm& comm() const { return comm_; }
     const MPI_Group& group() const { return group_; }
 
 private:
+    // The timed barrier runs over point-to-point messages on a duplicate of comm_ reserved for it, so its
+    // messages can never match application traffic on comm_.
+    void open_barrier_comm();
+    void timed_barrier(std::chrono::duration<double> timeout) const;
+
     MPI_Comm comm_{MPI_COMM_NULL};
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};
     int size_{0};
+    MPI_Comm barrier_comm_{MPI_COMM_NULL};
+    // MPI cannot cancel or free a live nonblocking collective. Complete interrupted barriers after revoke.
+    mutable std::mutex interrupted_barriers_mutex_;
+    mutable std::vector<MPI_Request> interrupted_barriers_;
 
     // View of MPI_COMM_WORLD, created by create() (not freed in destructor).
     inline static ContextPtr mpi_job_world_;

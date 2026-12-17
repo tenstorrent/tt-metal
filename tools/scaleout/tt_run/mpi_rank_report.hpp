@@ -20,8 +20,11 @@ enum class RankReportCode : int {
     PROGRAM_SIGNALED = 502,
     JOB_STOP_REQUESTED = 503,
     LAUNCH_TIMEOUT = 602,
+    MPI_INIT_TIMEOUT = 603,
     PROGRAM_STARTED = 701,
+    MPI_INITIALIZATION = 702,
     APPLICATION_CHECKPOINT = 703,
+    MPI_FINALIZATION = 704,
 };
 
 constexpr bool is_rank_checkpoint(RankReportCode code) { return static_cast<int>(code) / 100 == 7; }

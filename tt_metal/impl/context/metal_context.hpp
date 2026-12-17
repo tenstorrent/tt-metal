@@ -6,6 +6,8 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -32,6 +34,9 @@ class DistributedContext;
 
 namespace tt::tt_metal::internal {
 class ServiceCoreManager;
+// Register these together when a distributed context takes ownership of the process exit: the exit hook (MPI
+// finalization, or the teardown line alone) and the terminate handler that reports an uncaught exception.
+void register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate);
 }  // namespace tt::tt_metal::internal
 
 namespace tt::tt_metal {
@@ -258,8 +263,8 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked(bool silicon_cluster_open);
+    // Caller holds g_instance_mutex. The exit teardown is registered again after the first silicon cluster opens.
+    static void register_device_exit_handlers_locked(bool silicon_cluster_open);
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode

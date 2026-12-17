@@ -240,12 +240,11 @@
       fi
     }
 
-    mpi_teardown() {
+    teardown_hosts() {
       # the hosts come from the hostfile SC4 provisions for this job (/etc/ttop/hostfile)
-      local hosts
       hosts=$(awk 'NF {print $1}' /etc/ttop/hostfile 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
-      if [ -z "${hosts}" ]; then
-        echo "::error::could not resolve the hosts from /etc/ttop/hostfile"; return 1
+      if [ "${hosts#*,}" = "${hosts}" ]; then
+        echo "::error::expected at least two distinct hosts in /etc/ttop/hostfile"; return 1
       fi
       echo "hosts: ${hosts}"
       # the setup action provisions passwordless ssh for the 'user' account and syncs the workspace with `ssh -l user`;
@@ -253,16 +252,32 @@
       export TEARDOWN_REMOTE_USER=user
       # the PR's tt-run, as every other entry runs it: the image's tt-run on PATH is an older copy
       export TEARDOWN_TTRUN="python3 ${TTRUN_PY}"
-      ./tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts "${hosts}" 2>&1 \
+    }
+
+    mpi_teardown() {
+      local hosts
+      teardown_hosts
+      ./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-mpi --hosts "${hosts}" 2>&1 \
         | tee "${PIPELINE_DIR}/teardown_multihost.log"
+    }
+
+    # how a job of tt-metal ranks stops when the fault is on a remote host: Ctrl-C / SIGTERM at tt-run, SIGTERM to
+    # the remote rank, sys.exit / an exception / SIGKILL / a segfault on it, a stuck rank, a collective hang
+    ttmetal_teardown() {
+      local hosts
+      teardown_hosts
+      git -C "$GITHUB_WORKSPACE" submodule update --init -- tt_metal/third_party/tt-cluster-descriptors
+      ./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal --hosts "${hosts}" 2>&1 \
+        | tee "${PIPELINE_DIR}/teardown_multihost_context.log"
     }
 
     run_section --timeout 20 "Per-mesh heterogeneous-config sanity" heterogeneous_sanity
     run_section --timeout 12 "MPI teardown tests" mpi_teardown
+    run_section --timeout 15 "tt-metal job stop teardown tests (remote rank)" ttmetal_teardown
     finish_sections
   skus:
     bh_sc4:
-      timeout: 32  # 2 sections: 20 + 12 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
+      timeout: 47  # 3 sections: 20 + 12 + 15 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar (heterogeneous); teardown: U08RRAU5E15 Ridvan Song
   team: scaleout
   budget_type: e2e

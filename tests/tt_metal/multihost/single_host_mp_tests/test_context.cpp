@@ -290,6 +290,24 @@ TEST(DistributedContextExtraTest, IsendIrecvTestPolling) {
     }
 }
 
+TEST(DistributedContextExtraTest, CancelUnmatchedReceive) {
+    const auto& ctx = DistributedContext::get_current_world();
+    const Rank self = ctx->rank();
+    const Tag tag{9};
+    int original = 0;
+    auto pending = ctx->irecv(int_to_byte_span(&original), self, tag);
+    ASSERT_FALSE(pending->test().has_value());
+    pending->cancel();
+    EXPECT_FALSE(pending->active());
+
+    int sent = 42, received = 0;
+    auto replacement = ctx->irecv(int_to_byte_span(&received), self, tag);
+    ctx->send(int_to_byte_span(&sent), self, tag);
+    (void)replacement->wait(std::chrono::seconds{2});
+    EXPECT_EQ(received, sent);
+    EXPECT_EQ(original, 0);
+}
+
 // -----------------------------------------------------------------------------
 // Communicator management ------------------------------------------------------
 // -----------------------------------------------------------------------------
