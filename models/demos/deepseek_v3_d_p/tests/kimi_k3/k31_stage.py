@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Kimi-K3.1's deployments as the K3.1 tests share them: the runner's mesh, context, chunk and stage split, the
-measured user capacity of each layout, and any stage of either layout built with the K3 manifest's knobs.
+configured user count of each layout, and any stage of either layout built with the K3 manifest's knobs.
 
 Two layouts: PP4 (one 8x4 stage per galaxy, SP=8 on axis 0, 5120-token chunks), and the manifest's default, K3's
 4x4 stages (two per galaxy, SP=4 on axis 0, TP=4 on axis 1, 2560-token chunks), eight of them for the 93 layers.
@@ -34,21 +34,12 @@ TRACE_REGION_SIZE = 256 * 1024 * 1024  # the runner's PREFILL_TRACE_REGION_SIZE 
 STAGES = compute_layer_split(
     KimiK31Config.NUM_LAYERS, NUM_STAGES, ADAPTER.layer_split_boundaries(KimiK31Config.NUM_LAYERS)
 )
-# The most users PP4 fits at MAX_SEQ_LEN, measured on bh-glx-110-c10u14 with each stage built and traced as the
-# runner builds it (one more fails): stage 0 is the bound at 76; stages 1-3 fit 77 / 77 / 93.
-PP4_MAX_USERS = 76
-# The most users the first 4x4 stage (layers 0-11, SP=4 on axis 1) fits at MAX_SEQ_LEN, measured on a Blackhole Galaxy
-# through run_multirank_pcc.sh kimi_k3_1 sc1 (2x[4,4], rank 0 = stage 0 exactly), pass at N and fail at N+1 as K3's
-# 4x4 count was (#61481): 96 serves one full 1,049,600-token request; 97 fails in compile, the DSA indexer's score
-# buffer (42.6 MB per DRAM bank) finding no contiguous block (largest 38.4 MB of 63.3 MB free): fragmentation, not
-# total DRAM. 98 fails there too, 100 at the MoE dispatch buffer, 104 at the KDA slabs, 112 and up at the kvpe cache.
-# With the KDA state SP-sharded (#66430), stage 0 fits 103.
-STAGE0_4X4_MAX_USERS = 103
-# The users kimi_k3_1.json allocates for the 4x4 layout, below stage 0's maximum: SC4's stages 4-6 carry more AttnRes
-# history than stage 0 and bound the count (before sharding, 96 ran them out of DRAM on the first chunk, CI run
-# 45061518673). #67553 sets 100 from a per-bank DRAM model of stages 4-6 (100.96-101.04) after sharding. The 8x4 layout
-# keeps its measured maximum (PP4_MAX_USERS).
-MANIFEST_4X4_USERS = 100
+# The bounded gather frees 495 MiB per chip. A 12-layer 4x4 stage costs about 21.5 MiB per bank
+# per user (#67553, #68193). Stage 0 previously fit 103 users (#66430). Stages 4-6 carry more
+# AttnRes history, so the manifest stays below the estimated stage 0 limit.
+STAGE0_4X4_ESTIMATED_USERS = 103 + int(495 / (8 * 21.5))
+MANIFEST_4X4_USERS = 103
+PP4_USERS = 79  # run_multirank_pcc.sh's 8x4 override
 
 # The 4x4 stage of kimi_k3_1.json: SP on axis 0 and TP on the tray half's axis-1 ring, as the runner places them.
 MESH_4X4 = (4, 4)
