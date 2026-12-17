@@ -9919,8 +9919,8 @@ unpriced). 551-config accuracy (against 0c6052e7798): stamped -0.007 / 0.067 -> 
 -> +0.007 / 0.057; 1D-strip QB2 solved -0.041 / 0.053 -> -0.022 / 0.041, Galaxy -0.015 / 0.083 -> +0.004 / 0.077;
 1D-il QB2 +0.016 / 0.096 -> +0.023 / 0.096, Galaxy +0.047 / 0.107 -> +0.052 / 0.109 (its over-priced cells, tra_m32
 at ibw 2-4 and the stock-reader il_head, are other terms); picks stamped -0.016 / 0.057 -> -0.014 / 0.056; 2D and
-BANDS unchanged. 830 runs: 4 picks move, 51 prices move (+0.2 to +7.0 %; one -0.9 %); planning time unchanged (the
-slowest case re-timed serially: 42 ms warm on both trees):
+BANDS unchanged. 830 runs: 4 picks move, 85 prices move, all 1D picks (+0.06 to +7.0 %, the largest sub84 / sub86o /
+wl1ws; one -0.9 %); planning time unchanged (the slowest case re-timed serially: 42 ms warm on both trees):
 - QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.22 -> 17.36): the link term above; measured faster (17.21 against
   17.56 / 17.48).
 - Galaxy tra_m32 prep: pcn 1 ibw 16 (64 cores) -> pcn 2 ibw 16 (32 cores), 13.47 / 13.51 -> 13.86 / 13.84: a near tie
