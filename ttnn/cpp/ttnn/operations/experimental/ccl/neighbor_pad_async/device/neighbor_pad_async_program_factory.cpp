@@ -394,7 +394,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     KernelSpec::RuntimeArgSchema h_writer_args = writer_args;
     h_writer_args.common_runtime_arg_names.push_back("w2_t_start");
     h_writer_args.common_runtime_arg_names.push_back("w2_t_count");
+    // W writers: the H work-split args are unused by the two-pass path, so the same on every core.
     KernelSpec::RuntimeArgSchema w_writer_args = writer_args;
+    std::erase_if(w_writer_args.runtime_arg_names, [](const std::string& name) {
+        return name == "outer_dim_offset_start_id" || name == "stick_start_id" || name == "num_sticks_to_read";
+    });
+    w_writer_args.common_runtime_arg_names.insert(
+        w_writer_args.common_runtime_arg_names.end(),
+        {"outer_dim_offset_start_id", "stick_start_id", "num_sticks_to_read"});
     w_writer_args.runtime_arg_names.push_back("w2_t_start");
     w_writer_args.runtime_arg_names.push_back("w2_t_count");
 
