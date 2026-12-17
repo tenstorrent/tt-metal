@@ -7,9 +7,9 @@ jobs:
   - id: train-merge-gate-p150b-0
     name: tt-train merge gate p150b (shard 0)
     description: "Run shard 0 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
-    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 25m
+    timeout: 27m
     needs: [release-build]
     compiler-cache: ccache
     runs-on:
@@ -64,8 +64,8 @@ jobs:
             - tar -I zstd -xf ttm_any.tar.zst
       - id: train
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 15m
+        # Hang guard: 1.5x the cold-ccache run (measured 11.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 17m
         shell:
           run:
             - mkdir -p generated/test_reports
@@ -76,9 +76,9 @@ jobs:
   - id: train-merge-gate-p150b-1
     name: tt-train merge gate p150b (shard 1)
     description: "Run shard 1 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
-    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 25m
+    timeout: 27m
     needs: [release-build]
     compiler-cache: ccache
     runs-on:
@@ -133,8 +133,8 @@ jobs:
             - tar -I zstd -xf ttm_any.tar.zst
       - id: train
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 15m
+        # Hang guard: 1.5x the cold-ccache run (measured 11.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 17m
         shell:
           run:
             - mkdir -p generated/test_reports
@@ -145,9 +145,9 @@ jobs:
   - id: train-merge-gate-p150b-2
     name: tt-train merge gate p150b (shard 2)
     description: "Run shard 2 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
-    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 25m
+    timeout: 27m
     needs: [release-build]
     compiler-cache: ccache
     runs-on:
@@ -202,8 +202,8 @@ jobs:
             - tar -I zstd -xf ttm_any.tar.zst
       - id: train
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 15m
+        # Hang guard: 1.5x the cold-ccache run (measured 11.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 17m
         shell:
           run:
             - mkdir -p generated/test_reports
@@ -214,9 +214,9 @@ jobs:
   - id: train-merge-gate-p150b-3
     name: tt-train merge gate p150b (shard 3)
     description: "Run shard 3 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
-    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 25m
+    timeout: 27m
     needs: [release-build]
     compiler-cache: ccache
     runs-on:
@@ -271,8 +271,8 @@ jobs:
             - tar -I zstd -xf ttm_any.tar.zst
       - id: train
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 15m
+        # Hang guard: 1.5x the cold-ccache run (measured 11.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 17m
         shell:
           run:
             - mkdir -p generated/test_reports

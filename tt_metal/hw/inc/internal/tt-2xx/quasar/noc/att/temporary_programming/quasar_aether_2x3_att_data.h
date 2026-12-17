@@ -11,33 +11,31 @@
 /**
  * @file
  * @brief Compact bring-up ATT program for the aether 2x3 map, mirroring
- * aether_utils.h. The image test checks it against the transcribed
- * configuration.
+ * aether_utils.h. The endpoint rows come from the configuration's table; the
+ * image test checks them against the tiles.
  */
 namespace quasar_aether_2x3_att_program {
 
+namespace config = quasar_aether_2x3_att_config;
+
 inline constexpr noc_att::MaskEntry MASKS[] = {
-    {.slot = 0, .window = quasar_aether_2x3_att_config::LOCAL_WINDOW, .bar = 0},
-    {.slot = 1, .window = quasar_aether_2x3_att_config::REMOTE_WINDOW, .bar = 0},
+    {.slot = 0, .window = config::LOCAL_WINDOW, .bar = 0},
+    {.slot = 1, .window = config::REMOTE_WINDOW, .bar = 0},
 };
 
-inline constexpr noc_att::EndpointEntry ENDPOINTS[] = {
-    // Remote table starts at index 1. Index 0 is patched to the issuing tile
-    // for the local window by noc_att::program_for_test().
-    {.index = 1, .x = 0, .y = 1},  // selector 0: left Tensix
-    {.index = 2, .x = 1, .y = 1},  // selector 1: right Tensix
-    {.index = 3, .x = 0, .y = 0},  // selector 2: left DRAM
-    {.index = 4, .x = 1, .y = 0},  // selector 3: right DRAM
-    {.index = 5, .x = 0, .y = 2},  // selector 4: dispatch in 2x3_DISPATCH RTL
-    {.index = 6, .x = 1, .y = 2},  // selector 5: NOC2AXI in 2x3_DISPATCH RTL
+// Rows 1..6 for the remote window: both Tensix tiles, both DRAM tiles, and the
+// dispatch and NOC2AXI tiles of the 2x3_DISPATCH RTL. Row 0 is set to the
+// issuing tile, for the local window, by noc_att::program_for_test().
+inline constexpr noc_att::EndpointRun ENDPOINT_RUNS[] = {
+    noc_att::endpoint_run(config::REMOTE_WINDOW, config::ATT_FULL_TILE_ENDPOINT_WORDS),
 };
 
 inline constexpr noc_att::Program PROGRAM_IMAGE{
     .masks = MASKS,
     .mask_count = sizeof(MASKS) / sizeof(MASKS[0]),
-    .endpoints = ENDPOINTS,
-    .endpoint_count = sizeof(ENDPOINTS) / sizeof(ENDPOINTS[0]),
-    .local_endpoint_index = 0,
+    .endpoint_runs = ENDPOINT_RUNS,
+    .endpoint_run_count = sizeof(ENDPOINT_RUNS) / sizeof(ENDPOINT_RUNS[0]),
+    .local_endpoint_index = config::LOCAL_WINDOW.endpoint_table_offset,
 };
 
 }  // namespace quasar_aether_2x3_att_program
