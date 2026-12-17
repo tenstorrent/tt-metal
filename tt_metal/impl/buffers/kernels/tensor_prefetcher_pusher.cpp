@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <new>
 #include <optional>
 
@@ -42,7 +43,8 @@ using tensor_prefetcher::FifoConsumer;
 using tensor_prefetcher::kTrids;
 using tensor_prefetcher::LanePage;
 using tensor_prefetcher::region;
-using tensor_prefetcher::StageCursor;
+using tensor_prefetcher::stage_ring_base;
+namespace stage_counts = tensor_prefetcher::stage_counts;
 using tensor_prefetcher::TensorStream;
 using tensor_prefetcher::TridQueue;
 
@@ -50,35 +52,122 @@ static_assert(!tensor_prefetcher::kPlansBlocks, "The pusher sends what a kernel 
 
 namespace {
 
+// The ring geometry of one lane's pipe: every receiver of a lane has the same.
+struct LaneRing {
+    // Bytes a write may fill before the ring's end, and the whole allocation (one lap of credits).
+    uint32_t usable_bytes = 0;
+    uint32_t ring_bytes = 0;
+    // Units (L1_ALIGNMENT bytes) a write that reaches usable_bytes is credited beyond its payload.
+    uint32_t gap_units = 0;
+    // Units in the whole ring.
+    uint32_t total_units = 0;
+};
+
+// Everything the pusher's per-run path touches for one receiver, in one cache line: the data-movement core's L1 D$
+// is 4 KiB, and a run reads and writes all of it. The ring fields are set from the receiver's pipe whenever LanePipes
+// is built, and written back to the pipe when it is destroyed (PrefetcherPipe::ReceiverRing describes the protocol
+// they keep); the stage fields last for as long as the stage ring's layout does.
+struct alignas(64) Rx {
+    // NoC addresses of the receiver's ring base and of its sent count, the credit atomic's target.
+    uint64_t ring_noc_addr = 0;
+    uint64_t sent_noc_addr = 0;
+    // L1 address of this core's acked word for the receiver, uncached.
+    uint32_t acked_addr = 0;
+    // Units credited (the pipe's sent word), the acked count as last read (it only grows, so an old one undercounts
+    // the free space), and units written and not credited yet.
+    uint32_t sent = 0;
+    uint32_t acked_seen = 0;
+    uint32_t inflight_units = 0;
+    // Ring offset the next write starts at: after every run in flight.
+    uint32_t next_offset = 0;
+    // Bytes of the receiver's share of the stage ring written (runs in flight counted), and pushed (runs credited,
+    // which the reader may stage into again).
+    uint32_t written = 0;
+    uint32_t pushed = 0;
+    // The next run, planned when the last one was written (plan_run): where in the share it starts (as StageCursor
+    // places it), the bytes before the share's end it skips to start there, the staged bytes past `written` it needs
+    // to carry all of its blocks, and that block count.
+    uint32_t run_at = 0;
+    uint32_t run_skip = 0;
+    uint32_t run_need = 0;
+    uint16_t run_blocks = 0;
+    // The most blocks one run carries (LanePipes::max_run_blocks), the receiver's lane, and its runs in flight.
+    uint16_t max_run_blocks = 0;
+    uint8_t lane = 0;
+    uint8_t runs = 0;
+};
+static_assert(sizeof(Rx) == 64, "A receiver's per-run state is one cache line");
+
 // The PrefetcherPipe of each lane, alive for a run of tensors with the same block size. Constructing one applies
-// that block size to the pipe; destroying it persists the pipe's cursors for the next request.
+// that block size to the pipe; destroying it persists the pipe's cursors for the next request. While it is alive the
+// pusher writes and credits the receivers itself, through the Rx records it fills in (PrefetcherPipe::receiver_ring).
 class LanePipes {
 public:
-    LanePipes(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, uint32_t entry_size) :
-        entry_size_(entry_size), num_lanes_(num_lanes) {
+    LanePipes(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, uint32_t entry_size, Rx* rx) :
+        rx_(rx), entry_size_(entry_size), num_lanes_(num_lanes) {
+        // One thread owns every receiver: the Rx records are not partitioned between threads.
+        ASSERT(get_num_threads() == 1);
         const uint32_t transfer_blocks = TensorStream::max_run_blocks(entry_size);
+        uint32_t i = 0;
         for (uint32_t l = 0; l < num_lanes_; ++l) {
             const uint32_t config_page_addr = LanePage(slot, l).header()->prefetch.target_config_page_addr;
             config_page_addr_[l] = config_page_addr;
             new (&storage_[l]) PrefetcherPipe(DramSenderConfigPage{config_page_addr}, entry_size);
-            const uint32_t ring_entries = (*this)[l].ring_entries();
+            PrefetcherPipe& pipe = (*this)[l];
+            const uint32_t ring_entries = pipe.ring_entries();
             const uint32_t half_ring = ring_entries < 2 ? 1 : ring_entries / 2;
-            max_run_blocks_[l] = half_ring < transfer_blocks ? half_ring : transfer_blocks;
+            const uint32_t max_run = half_ring < transfer_blocks ? half_ring : transfer_blocks;
+            // The lanes' receivers in lane order, as TensorStream numbers them.
+            const uint32_t num_receivers = pipe.num_receivers();
+            for (uint32_t r = 0; r < num_receivers; ++r, ++i) {
+                ASSERT(i < fifo::kMaxReceivers);
+                const PrefetcherPipe::ReceiverRing ring = pipe.receiver_ring(r, Noc{});
+                if (r == 0) {
+                    lane_ring_[l] = {
+                        .usable_bytes = ring.usable_bytes,
+                        .ring_bytes = ring.ring_bytes,
+                        .gap_units = (ring.ring_bytes - ring.usable_bytes) / L1_ALIGNMENT,
+                        .total_units = ring.ring_bytes / L1_ALIGNMENT};
+                }
+                Rx& x = rx[i];
+                x.ring_noc_addr = ring.ring_noc_addr;
+                x.sent_noc_addr = ring.sent_noc_addr;
+                x.acked_addr = ring.acked_addr;
+                x.sent = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.sent_addr);
+                x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.acked_addr);
+                x.inflight_units = 0;
+                x.next_offset = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.cursor_addr);
+                x.max_run_blocks = static_cast<uint16_t>(max_run);
+                x.lane = static_cast<uint8_t>(l);
+                x.runs = 0;
+            }
         }
     }
     LanePipes(const LanePipes&) = delete;
     LanePipes& operator=(const LanePipes&) = delete;
+    // Writes each receiver's sent count and cursor back to its pipe, which persists them. Runs still in flight (at
+    // termination) are not credited, so the cursor goes back over them.
     ~LanePipes() {
+        uint32_t i = 0;
         for (uint32_t l = 0; l < num_lanes_; ++l) {
-            (*this)[l].~PrefetcherPipe();
+            PrefetcherPipe& pipe = (*this)[l];
+            const uint32_t ring_bytes = lane_ring_[l].ring_bytes;
+            for (uint32_t r = 0; r < pipe.num_receivers(); ++r, ++i) {
+                const PrefetcherPipe::ReceiverRing ring = pipe.receiver_ring(r, Noc{});
+                const Rx& x = rx_[i];
+                // next_offset is 0, not ring_bytes, after a write that reached the ring's end.
+                uint32_t cursor = x.next_offset + ring_bytes - x.inflight_units * L1_ALIGNMENT;
+                if (cursor >= ring_bytes) {
+                    cursor -= ring_bytes;
+                }
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.sent_addr) = x.sent;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.cursor_addr) = cursor;
+            }
+            pipe.~PrefetcherPipe();
         }
     }
     PrefetcherPipe& operator[](uint32_t l) { return *std::launder(reinterpret_cast<PrefetcherPipe*>(&storage_[l])); }
-    // The most blocks one run to a receiver of lane `l` carries: what one transfer moves
-    // (TensorStream::max_run_blocks), and at most half its ring. A run is credited only once all of it has left this
-    // core, so a run that filled a ring would leave its receiver with nothing to take while the run was written; with
-    // half, the receiver takes one half while the other is written.
-    uint32_t max_run_blocks(uint32_t l) const { return max_run_blocks_[l]; }
+    const LaneRing& lane_ring(uint32_t l) const { return lane_ring_[l]; }
     uint32_t entry_size() const { return entry_size_; }
     // Whether PREFETCH slot `slot` goes through these pipes: the same pipe for each of its lanes.
     bool carries(volatile tt_l1_ptr fifo::SlotHeader* slot) const {
@@ -98,7 +187,8 @@ private:
         uint8_t bytes[sizeof(PrefetcherPipe)];
     };
     Storage storage_[TENSOR_PREFETCHER_LANES];
-    uint32_t max_run_blocks_[TENSOR_PREFETCHER_LANES];
+    Rx* rx_ = nullptr;
+    LaneRing lane_ring_[TENSOR_PREFETCHER_LANES];
     uint32_t config_page_addr_[TENSOR_PREFETCHER_LANES];
     uint32_t entry_size_ = 0;
     uint32_t num_lanes_ = 0;
@@ -109,12 +199,30 @@ constexpr uint32_t kMaxRuns = TridQueue::kSlots;
 // A run in flight: written to its receiver and not credited yet.
 struct Run {
     uint32_t receiver = 0;
-    uint32_t lane = 0;
-    uint32_t receiver_in_lane = 0;
-    uint32_t blocks = 0;
-    // The bytes it takes in the receiver's share of the stage ring.
-    uint32_t taken = 0;
+    // The units crediting it takes in the receiver's ring, and the receiver's pushed count once it has left: the
+    // bytes of its share written up to and including this run.
+    uint32_t units = 0;
+    uint32_t pushed = 0;
 };
+
+// A write's flush-tagged last packet, held back so the rest of its payload streams while the pusher credits and plans
+// (PrefetcherPipe::issue_flush_tagged says why the tag goes on a transfer of its own).
+struct HeldTail {
+    uint64_t dst = 0;
+    uint32_t src = 0;
+    uint32_t len = 0;
+    uint32_t trid = 0;
+    bool pending = false;
+};
+
+// A NoC write of `len` bytes from this core's L1 to `dst`, tagged `trid`, on the write command buffer and
+// NOC_UNICAST_WRITE_VC: what Noc::async_write<NocOptions::TXN_ID> issues.
+FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint32_t trid) {
+    DEBUG_SANITIZE_NOC_TXN_ID(noc_index, trid);
+    DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
+    ncrisc_noc_fast_write_any_len<noc_mode, true>(
+        noc_index, write_cmd_buf, src, dst, len, NOC_UNICAST_WRITE_VC, false, false, 1, true, false, trid);
+}
 
 // The pusher, which lives as long as the kernel does. Its runs stay in flight from one tensor to the next, and from
 // one request to the next when that request is already queued through the same pipes, so a tensor's last runs leave
@@ -123,7 +231,8 @@ struct Run {
 class Pusher {
 public:
     // Serves one request slot. False if termination was requested first.
-    bool serve(const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {
+    // Per request, so cold: see push_tensor.
+    [[gnu::cold]] bool serve(const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {
         const uint32_t num_lanes = slot->num_lanes;
         ASSERT(num_lanes > 0);
         volatile tt_l1_ptr tt::tt_metal::TensorPrefetcherRequestHeader* header = LanePage(slot, 0).header();
@@ -147,24 +256,25 @@ public:
         TensorStream stream;
         for (uint32_t e = 0; e < num_tensors; ++e) {
             tensor_prefetcher::plan_tensor(slot, e, stream);
-            if (stream.num_receivers != layout_receivers_) {
-                // Every tensor of a request has the same receivers, so this is its first tensor. The reader lays the
-                // stage ring out for them only once it is empty, and starts each share over, as the pusher does here.
+            if (stream.num_receivers != layout_receivers_ || stream.share_bytes != layout_share_bytes_) {
+                // Every tensor of a request has the same receivers, and the ring's size changes only between
+                // requests, so this is its first tensor. The reader lays the stage ring out for them only once it is
+                // empty, and starts each share over, as the pusher does here.
                 ASSERT(e == 0);
                 if (!finish(requests)) {
                     return false;
                 }
                 layout_receivers_ = stream.num_receivers;
+                layout_share_bytes_ = stream.share_bytes;
                 for (uint32_t i = 0; i < fifo::kMaxReceivers; ++i) {
-                    stage_[i].reset();
+                    rx_[i].run_at = 0;
+                    rx_[i].run_skip = 0;
                 }
             }
             // As many blocks as the first kernel planned, which a group selector may make fewer than the tensor holds.
             uint32_t blocks = 0;
-            Noc noc;
-            issue_tail(noc);
-            if (!tensor_prefetcher::wait_for_tensor_blocks(
-                    requests, slot, e, blocks, [&] { return credit_sent(noc); })) {
+            issue_tail();
+            if (!tensor_prefetcher::wait_for_tensor_blocks(requests, slot, e, blocks, [&] { return credit_sent(); })) {
                 abandon();
                 return false;
             }
@@ -176,7 +286,7 @@ public:
                 if (!finish(requests)) {
                     return false;
                 }
-                pipes_.emplace(slot, num_lanes, stream.block_bytes);
+                pipes_.emplace(slot, num_lanes, stream.block_bytes, rx_);
             }
             if (!push_tensor(requests, stream, blocks)) {
                 return false;
@@ -194,12 +304,11 @@ public:
 
     // Credits every run in flight and closes the pipes, which persists their cursors. False if termination was
     // requested first.
-    bool finish(const FifoConsumer& requests) {
-        Noc noc;
-        issue_tail(noc);
+    [[gnu::cold, gnu::noinline]] bool finish(const FifoConsumer& requests) {
+        issue_tail();
         WAYPOINT("TPFW");
         while (queue_.in_flight > 0) {
-            if (!credit_sent(noc) && requests.terminate_requested()) {
+            if (!credit_sent() && requests.terminate_requested()) {
                 abandon();
                 return false;
             }
@@ -210,9 +319,8 @@ public:
     }
 
     // At termination: waits for every write to leave and closes the pipes without crediting what is in flight.
-    void abandon() {
-        Noc noc;
-        issue_tail(noc);
+    [[gnu::cold, gnu::noinline]] void abandon() {
+        issue_tail();
         for (uint32_t k = 0; k < kMaxRuns; ++k) {
             noc_async_write_flushed_with_trid(kTrids[k]);
         }
@@ -224,19 +332,31 @@ private:
     // Credits the runs whose writes have left this core's L1, in the order they were written, which is the order
     // their receivers' cursors take them in. Each run's last packet carries the NoC flush tag, so its receiver commits
     // the run before the credit. Leaving L1 is also what frees the run's stage bytes. Returns whether any was credited.
-    bool credit_sent(const Noc& noc) {
+    [[gnu::hot, gnu::noinline]] bool credit_sent() {
         bool credited = false;
         // The newest run waits for its held-back last packet (issue_tail) before it can leave.
-        const uint32_t held_back = tail_pipe_ != nullptr ? 1 : 0;
+        const uint32_t held_back = tail_.pending ? 1 : 0;
         while (queue_.in_flight > held_back &&
                ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, kTrids[queue_.oldest])) {
             const Run& run = runs_[queue_.oldest];
-            const uint32_t i = run.receiver;
-            (*pipes_)[run.lane].push_back_to_receiver(run.receiver_in_lane, run.blocks, noc);
-            pushed_[i] += run.taken;
-            *region.pushed(i) = pushed_[i];
-            --runs_to_[i];
-            pending_blocks_[i] -= run.blocks;
+            Rx& x = rx_[run.receiver];
+            // The pipe's credit (PrefetcherPipe::ReceiverRing). Its sent and cursor words are written back once, when
+            // LanePipes closes: nothing reads them while it is open.
+            x.sent += run.units;
+            noc_fast_atomic_increment<noc_mode>(
+                noc_index,
+                write_at_cmd_buf,
+                x.sent_noc_addr,
+                NOC_UNICAST_WRITE_VC,
+                run.units,
+                31 /*wrap*/,
+                false /*linked*/,
+                true /*posted*/,
+                MEM_NOC_ATOMIC_RET_VAL_ADDR);
+            x.inflight_units -= run.units;
+            --x.runs;
+            stage_counts::add_pushed(run.receiver, run.pushed - x.pushed);
+            x.pushed = run.pushed;
             queue_.pop();
             credited = true;
         }
@@ -244,89 +364,176 @@ private:
     }
 
     // Issues the newest run's flush-tagged last packet, if it is still held back.
-    void issue_tail(const Noc& noc) {
-        if (tail_pipe_ != nullptr) {
-            tail_pipe_->write_to_receiver_tail<NocOptions::TXN_ID>(noc, tail_, {.trid = tail_trid_});
-            tail_pipe_ = nullptr;
+    void issue_tail() {
+        if (tail_.pending) {
+            noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/true);
+            write_with_trid(tail_.src, tail_.dst, tail_.len, tail_.trid);
+            noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
+            tail_.pending = false;
         }
+    }
+
+    // The most blocks, up to `want`, of `entry_size` bytes that one write to receiver `x` can carry now: before the
+    // end of its ring, and with the units crediting them (the gap after the end included) free.
+    static FORCE_INLINE uint32_t
+    ring_space(Rx& x, const LaneRing& ring, uint32_t entry_size, uint32_t units_per_block, uint32_t want) {
+        const uint32_t to_end = ring.usable_bytes - x.next_offset;
+        const uint32_t want_bytes = want * entry_size;
+        uint32_t used = x.sent - x.acked_seen + x.inflight_units;
+        // Usually all of them fit short of the ring's end in the space last seen, which settles it without reading the
+        // acked count or dividing.
+        if (want_bytes < to_end && used + want * units_per_block <= ring.total_units) {
+            return want;
+        }
+        x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr);
+        used = x.sent - x.acked_seen + x.inflight_units;
+        const uint32_t free_units = ring.total_units - used;
+        const uint32_t free_bytes = free_units * L1_ALIGNMENT;
+        uint32_t blocks = want;
+        if (want_bytes > to_end || want_bytes > free_bytes) {
+            blocks = (to_end < free_bytes ? to_end : free_bytes) / entry_size;
+            blocks = blocks < want ? blocks : want;
+        }
+        // A write that reaches the ring's end is also credited the gap after it.
+        if (blocks != 0 && blocks * entry_size == to_end && blocks * units_per_block + ring.gap_units > free_units) {
+            --blocks;
+        }
+        return blocks;
+    }
+
+    // Plans receiver `x`'s next run from `stage_offset`, where its last one ended in its share, as StageCursor does: a
+    // block that does not fit before the share's end starts it over. The run holds at most `blocks_left` blocks, and
+    // `contiguous_blocks` (blocks lie back to back in a share only when their footprint is their size).
+    static FORCE_INLINE void plan_run(
+        Rx& x,
+        uint32_t stage_offset,
+        uint32_t share_bytes,
+        uint32_t footprint,
+        uint32_t contiguous_blocks,
+        uint32_t blocks_left) {
+        const bool wraps = stage_offset + footprint > share_bytes;
+        const uint32_t at = wraps ? 0 : stage_offset;
+        const uint32_t skip = wraps ? share_bytes - stage_offset : 0;
+        uint32_t longest = blocks_left < x.max_run_blocks ? blocks_left : x.max_run_blocks;
+        longest = longest < contiguous_blocks ? longest : contiguous_blocks;
+        longest = blocks_in(share_bytes - at, footprint, longest);
+        x.run_at = at;
+        x.run_skip = skip;
+        x.run_blocks = static_cast<uint16_t>(longest);
+        x.run_need = skip + longest * footprint;
     }
 
     // Writes `blocks` blocks of one tensor to each receiver as the reader stages them, and returns once every one is
     // written, with its last runs possibly still in flight. False if termination was requested first.
-    bool push_tensor(const FifoConsumer& requests, const TensorStream& stream, uint32_t blocks) {
-        Noc noc;
-        LanePipes& pipes = *pipes_;
+    // Each run's fixed cost bounds what one pusher delivers, so a run touches one Rx record and issues its write and
+    // credit straight to the NoC, rather than going through the generic pipe calls. And much of that cost was
+    // instruction fetch: the data-movement core's L1 I$ is 4 KiB, two-way. So this loop and credit_sent are functions
+    // of their own, kept together in the hot text, and what runs once per request (serve, finish, abandon, drain) is
+    // cold and laid out elsewhere, rather than all of it inlined into one kernel_main several times the cache's size.
+    [[gnu::hot, gnu::noinline]] bool push_tensor(
+        const FifoConsumer& requests, const TensorStream& stream, uint32_t blocks) {
+        const uint32_t num_receivers = stream.num_receivers;
         uint32_t blocks_sent[fifo::kMaxReceivers];
-        for (uint32_t i = 0; i < stream.num_receivers; ++i) {
+        for (uint32_t i = 0; i < num_receivers; ++i) {
             blocks_sent[i] = 0;
         }
         // Each receiver gets an equal share of the run slots, rounded up: a receiver that always has blocks staged
         // does not take them all, and no slot stays idle while a receiver could use it.
-        const uint32_t max_runs_per_receiver = (kMaxRuns + stream.num_receivers - 1) / stream.num_receivers;
-        uint32_t to_write = stream.num_receivers * blocks;
+        const uint32_t max_runs_per_receiver = (kMaxRuns + num_receivers - 1) / num_receivers;
+        const uint32_t entry_size = stream.block_bytes;
+        const uint32_t units_per_block = entry_size / L1_ALIGNMENT;
+        const uint32_t footprint = stream.block_footprint;
+        const uint32_t share_bytes = stream.share_bytes;
+        // Blocks lie back to back in a share, so one write moves several, only when their footprint is their size.
+        const uint32_t contiguous_blocks = footprint == entry_size ? TensorStream::max_run_blocks(entry_size) : 1;
+        uint32_t to_write = num_receivers * blocks;
+        // Plan each receiver's first run for this tensor's blocks, from where its last run ended.
+        for (uint32_t i = 0; i < num_receivers; ++i) {
+            Rx& x = rx_[i];
+            const uint32_t stage_offset = x.run_skip != 0 ? share_bytes - x.run_skip : x.run_at;
+            plan_run(x, stage_offset, share_bytes, footprint, contiguous_blocks, blocks);
+        }
         // The receiver a scan for new runs starts from, which moves on every scan.
         uint32_t first_receiver = 0;
         WAYPOINT("TPPW");
         while (to_write > 0) {
-            bool progressed = credit_sent(noc);
+            bool progressed = credit_sent();
             // Start runs while a slot is free: to each receiver with blocks staged and room in its ring, as many of
             // its staged blocks as lie back to back in its share and fit in its ring before the ring's end, in one
             // write placed after its runs in flight.
             bool waiting_on_receiver = false;
             uint32_t i = first_receiver;
-            for (uint32_t n = 0; n < stream.num_receivers && !queue_.full();
-                 ++n, i = i + 1 == stream.num_receivers ? 0 : i + 1) {
-                if (blocks_sent[i] == blocks || runs_to_[i] == max_runs_per_receiver) {
+            for (uint32_t n = 0; n < num_receivers && !queue_.full(); ++n, i = i + 1 == num_receivers ? 0 : i + 1) {
+                Rx& x = rx_[i];
+                if (blocks_sent[i] == blocks || x.runs == max_runs_per_receiver) {
                     continue;
                 }
-                StageCursor& cursor = stage_[i];
-                const uint32_t first_taken = cursor.bytes_taken(stream);
-                const uint32_t lane = stream.lane[i];
-                const uint32_t blocks_left = blocks - blocks_sent[i];
-                const uint32_t longest = cursor.run_blocks(
-                    stream, blocks_left < pipes.max_run_blocks(lane) ? blocks_left : pipes.max_run_blocks(lane));
-                uint32_t staged_bytes = staged_seen_[i] - written_[i];
-                if (staged_bytes < cursor.run_bytes_taken(stream, longest)) {
-                    staged_seen_[i] = *region.staged(i);
-                    staged_bytes = staged_seen_[i] - written_[i];
-                    if (staged_bytes < first_taken) {
+                // Usually the reader has staged the whole planned run. Otherwise send what it has: the reader stages
+                // whole runs, and a run never crosses the share's end, so every staged byte past the skipped ones is
+                // another block's footprint up to the end of the share. The unpushed bytes count the runs in flight.
+                uint32_t num_blocks = x.run_blocks;
+                const uint32_t staged_bytes = x.pushed + stage_counts::unpushed(i) - x.written;
+                if (staged_bytes < x.run_need) {
+                    if (staged_bytes < x.run_skip + footprint) {
                         continue;
                     }
+                    num_blocks = (staged_bytes - x.run_skip) / footprint;
                 }
-                // The reader stages whole runs, and a run never crosses the share's end, so every staged byte past
-                // the first block's is another block's footprint up to the end of the share.
-                uint32_t num_blocks = 1 + blocks_in(staged_bytes - first_taken, stream.block_footprint, longest - 1);
-                PrefetcherPipe& pipe = pipes[lane];
-                const uint32_t r = stream.receiver_in_lane[i];
-                num_blocks = pipe.receiver_contiguous_space(r, num_blocks, pending_blocks_[i]);
+                const LaneRing& ring = pipes_->lane_ring(x.lane);
+                num_blocks = ring_space(x, ring, entry_size, units_per_block, num_blocks);
                 if (num_blocks == 0) {
                     waiting_on_receiver = true;
                     continue;
                 }
-                const uint32_t taken = cursor.run_bytes_taken(stream, num_blocks);
-                const CoreLocalMem<uint8_t> src(stream.stage_addr(i, cursor.place_run(stream, num_blocks)));
                 const uint32_t slot = queue_.next();
+                const uint32_t trid = kTrids[slot];
                 // The previous run's last packet goes out now, so its payload streamed while this run was planned.
-                issue_tail(noc);
-                tail_ = pipe.write_to_receiver_head<NocOptions::TXN_ID>(
-                    noc, r, src, num_blocks, {}, {.trid = kTrids[slot]}, pending_blocks_[i]);
-                tail_pipe_ = &pipe;
-                tail_trid_ = kTrids[slot];
-                runs_[slot] = {
-                    .receiver = i, .lane = lane, .receiver_in_lane = r, .blocks = num_blocks, .taken = taken};
+                issue_tail();
+                const uint32_t len = num_blocks * entry_size;
+                const uint32_t src = stage_ring_base + i * share_bytes + x.run_at;
+                const uint64_t dst = x.ring_noc_addr + x.next_offset;
+                // Every whole packet but the last (the overlay cuts a transfer into NOC_OVERLAY_MAX_BYTES_IN_PACKET
+                // packets from its start): the last goes later, with the flush tag.
+                const uint32_t head = (len - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET * NOC_OVERLAY_MAX_BYTES_IN_PACKET;
+                if (head != 0) {
+                    write_with_trid(src, dst, head, trid);
+                }
+                // Field by field: an aggregate assignment here compiles to byte stores.
+                tail_.dst = dst + head;
+                tail_.src = src + head;
+                tail_.len = len - head;
+                tail_.trid = trid;
+                tail_.pending = true;
+                // A write that reaches the ring's end is credited the gap after it, and the next starts at the base.
+                uint32_t units = num_blocks * units_per_block;
+                const uint32_t end = x.next_offset + len;
+                if (end >= ring.usable_bytes) {
+                    units += ring.gap_units;
+                    x.next_offset = 0;
+                } else {
+                    x.next_offset = end;
+                }
+                x.inflight_units += units;
+                ++x.runs;
+                x.written += x.run_skip + num_blocks * footprint;
+                runs_[slot] = {.receiver = i, .units = units, .pushed = x.written};
                 queue_.push();
-                ++runs_to_[i];
-                pending_blocks_[i] += num_blocks;
-                written_[i] += taken;
                 blocks_sent[i] += num_blocks;
+                plan_run(
+                    x,
+                    x.run_at + num_blocks * footprint,
+                    share_bytes,
+                    footprint,
+                    contiguous_blocks,
+                    blocks - blocks_sent[i]);
                 to_write -= num_blocks;
                 progressed = true;
             }
-            first_receiver = first_receiver + 1 == stream.num_receivers ? 0 : first_receiver + 1;
+            first_receiver = first_receiver + 1 == num_receivers ? 0 : first_receiver + 1;
             if (!progressed) {
-                if (tail_pipe_ != nullptr) {
+                if (tail_.pending) {
                     // Nothing else to do: finish the newest run, so it can be credited.
-                    issue_tail(noc);
+                    issue_tail();
                     continue;
                 }
                 // Nothing to credit or write. The waypoint says whether writes in flight are what is left (TPPF), a
@@ -348,14 +555,13 @@ private:
             WAYPOINT("TPPW");
         }
         // The last run's last packet goes out now: the next tensor may be a while coming.
-        issue_tail(noc);
+        issue_tail();
         WAYPOINT("TPPD");
         return true;
     }
-
     // Waits for every receiver of each pipe a DRAIN page names to ack all it was sent. False if termination
     // was requested first.
-    static bool drain(const FifoConsumer& requests, const LanePage& page) {
+    [[gnu::cold, gnu::noinline]] static bool drain(const FifoConsumer& requests, const LanePage& page) {
         const uint32_t num_targets = page.header()->drain.num_targets;
         volatile tt_l1_ptr uint32_t* targets = page.body_words();
         for (uint32_t t = 0; t < num_targets; ++t) {
@@ -380,37 +586,26 @@ private:
         return true;
     }
 
-    // The pusher's place in each receiver's share of the stage ring, and the receiver count the shares are laid out
+    // Each receiver's per-run state (Rx), and the receiver count and share size the stage ring's shares are laid out
     // for.
-    StageCursor stage_[fifo::kMaxReceivers];
+    Rx rx_[fifo::kMaxReceivers];
     uint32_t layout_receivers_ = 0;
+    uint32_t layout_share_bytes_ = 0;
     // The pipes of the request being served, kept up for consecutive tensors and requests that use them with the same
     // block size.
     std::optional<LanePipes> pipes_;
-    // Bytes of each receiver's share the pusher has published as sent (runs in flight not counted), the bytes it has
-    // written (runs in flight counted), and each receiver's staged count as last read: it only grows, so the pusher
-    // reads it again only when the count it has does not cover the longest run it could write.
-    uint32_t pushed_[fifo::kMaxReceivers] = {};
-    uint32_t written_[fifo::kMaxReceivers] = {};
-    uint32_t staged_seen_[fifo::kMaxReceivers] = {};
-    // The runs in flight, slot k's writes carrying kTrids[k]. And each receiver's share of them: how many, and their
-    // blocks.
+    // The runs in flight, slot k's writes carrying kTrids[k].
     Run runs_[kMaxRuns] = {};
     TridQueue queue_;
-    uint32_t runs_to_[fifo::kMaxReceivers] = {};
-    uint32_t pending_blocks_[fifo::kMaxReceivers] = {};
-    // The newest run's flush-tagged last packet, not issued yet (write_to_receiver_head), the pipe it goes through
-    // and its transaction id. It goes out before the next write, so the run's payload streams while the pusher
-    // credits and plans.
-    PrefetcherPipe::WriteTail tail_ = {};
-    PrefetcherPipe* tail_pipe_ = nullptr;
-    uint32_t tail_trid_ = 0;
+    // The newest run's flush-tagged last packet, not issued yet. It goes out before the next write, so the run's
+    // payload streams while the pusher credits and plans.
+    HeldTail tail_;
 };
 
 // kernel_main keeps the Pusher on its stack, which shares the dispatch data-movement core's local memory
 // (MEM_DISPATCH_DM_LOCAL_SIZE) with the kernel's thread-local globals, the firmware's frames and the frames of every
-// call the pusher makes. At -O2 kernel_main's whole frame, the Pusher included, is about 1.7 KiB, and the deepest call
-// under it (credit_sent) adds 160 B. A quarter of the local memory for the Pusher leaves the rest several times what
+// call the pusher makes. At -O2 kernel_main's whole frame, the Pusher included, is about 2 KiB, and the deepest call
+// under it (credit_sent) adds 144 B. A quarter of the local memory for the Pusher leaves the rest several times what
 // they use.
 static_assert(
     sizeof(Pusher) <= MEM_DISPATCH_DM_LOCAL_SIZE / 4,
@@ -419,6 +614,10 @@ static_assert(
 }  // namespace
 
 void kernel_main() {
+    // The reader resets the stage counts as it starts.
+    WAYPOINT("TPCW");
+    while (!tensor_prefetcher::stage_counts::ready()) {
+    }
     // On the stack: the kernel runs until fast dispatch ends, and a global would need a destructor at exit.
     Pusher pusher;
     tensor_prefetcher::serve_requests(
