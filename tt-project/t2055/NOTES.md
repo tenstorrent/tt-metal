@@ -140,14 +140,14 @@ Next, in order:
    Not done by the time the table is written: hand off `waiting` on the rc file with the table already in `message`.
 4. tp-commit, `ttp obligation receipt o1126`, result.json (`cells`, `message` = the table, `no_push`).
 
-## State 23:20 PST 12-16 (run 8327, after the 5th compaction)
+## State 23:14 PST 12-16 (run 8327, after the 5th compaction)
 
 Done: TABLE.md written from records by `mktable2055.sh` and committed (230857d40b3b, device-backend VBench);
 `index2055.py` adapted to this task's arms (fast31a, fast32a, fast32r; folders `t2055-<arm>` in the pairs
 folder) and run: P/INDEX.txt, P/t2055-<arm>/INDEX.txt and table-<arm>.md exist; TABLE.md copied to P.
 Verdict on record: none of the three recipes holds every written line; fast 3 + 1 is the only one under 8.0 s.
 
-Open: the CPU rescore `t2055-cpuvb` (yyz2-d26u08; 20 of 24 parts done at 23:17 PST; rc file
+Open: the CPU rescore `t2055-cpuvb` (yyz2-d26u08; 20 of 24 parts done at 23:14 PST; rc file
 `tt-project/state/runs/8327/t2055-cpuvb.rc`). Near lines it settles: background_consistency on fast 3 + 1,
 motion_smoothness on all three arms.
 
@@ -160,3 +160,15 @@ Next, in this order:
 2. tp-commit, `tp-commit --check`, `ttp obligation receipt o1126`, result.json (`cells`, `message` = the
    table, `no_push`).
 Rescore not done when the rest is ready: hand off `waiting` on the rc file, the table already in `message`.
+
+## State 23:19 PST 12-16 (run 8327, after the 6th compaction)
+
+- New scripts, all in this folder: `cpuvb2055.py` (the "VBench on CPU" section from the device and CPU judge files),
+  `finish2055.sh` (one command for everything after the rescore: CPU judge files, `read/vb-cpu.md`,
+  `mktable2055.sh --cpu`, the index, the copy of TABLE.md to the pairs folder), `handoff2055.py RUN_DIR --cpu-line
+  "<what the rescore said>" [--waiting]` (writes result.json; `message` is TABLE.md's text).
+  `misses2055.py --cpu` takes only the NEAR VBench lines from the CPU judge file.
+- CPU rescore `t2055-cpuvb`: 22 of 24 parts done at 23:19 PST; the rc file is `tt-project/state/runs/8327/t2055-cpuvb.rc`.
+- Next: rc 0 -> `tt-project/t2055/finish2055.sh` from the project root; read its VB lines; a near line that misses on
+  CPU goes into that recipe's hand-written cell in `mktable2055.sh` (rerun with `--cpu`, copy to the pairs folder);
+  tp-commit; `tp-commit --check`; `ttp obligation receipt o1126`; `handoff2055.py`.

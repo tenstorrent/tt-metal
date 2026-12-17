@@ -3,7 +3,7 @@
 
   misses2055.py [--data DIR] [--cpu] ARM=LABEL ...
 
-Reads DIR/read/<arm>/judge-<arm>.txt (with --cpu: judge-<arm>-cpu.txt where it exists). A row a missed line:
+Reads DIR/read/<arm>/judge-<arm>.txt (with --cpu: the VBench lines within 0.002 of their bars come from judge-<arm>-cpu.txt). A row a missed line:
 the 8 + 3 values and the arm's values for seeds 42 / 43 / 44, the difference, the bar, the seeds that miss and
 how many times the bar each miss is (the judge file's own `miss:` line). Lines that pass are listed by name."""
 import argparse
@@ -16,8 +16,23 @@ ap.add_argument("--data", default="/home/smarton/fasth3/data/t2055"); a = ap.par
 for spec in a.arms:
     arm, label = spec.split("=", 1)
     d = Path(a.data) / "read" / arm
-    f = d / ("judge-%s-cpu.txt" % arm) if a.cpu and (d / ("judge-%s-cpu.txt" % arm)).exists() else d / ("judge-%s.txt" % arm)
+    f = d / ("judge-%s.txt" % arm)
     L = f.read_text().splitlines()
+    src = f.name
+    fc = d / ("judge-%s-cpu.txt" % arm)
+    if a.cpu and fc.exists():
+        # a device row within 0.002 of its bar takes the CPU rescore's row and miss line, and loses its NOT FINAL line;
+        # a device row that is not near keeps its device verdict (the CPU row is shown beside it in vb-cpu.md)
+        C = fc.read_text().splitlines()
+        for dim in ("background_consistency", "motion_smoothness"):
+            i = next((k for k, x in enumerate(L) if x.startswith("VB " + dim) and "NEAR" in x), None)
+            c = next((x for x in C if x.startswith("VB " + dim)), None)
+            if i is None or c is None:
+                continue
+            L[i] = c
+            L = [x for x in L if not (x.startswith(" ") and "VBench " + dim in x)]
+            L += [x for x in C if re.match(r"\s+miss: VBench " + dim, x)]
+        src = "%s, the near VBench lines from %s" % (f.name, fc.name)
     ratio = {}
     for x in L:
         m = re.match(r"\s+miss: (.*?): (.*)$", x)
@@ -25,7 +40,7 @@ for spec in a.arms:
             ratio[m.group(1).strip()] = m.group(2)
     def print(*a):  # a name with bars in it would break the table
         builtins.print(*[x.replace("|luma - picture|", "luma distance to the start picture").replace("|luma - last pic| last", "luma distance to the last picture, last frame") for x in a])
-    print("### %s: missed lines (from `%s`)\n" % (label, f.name))
+    print("### %s: missed lines (from `%s`)\n" % (label, src))
     print("| line | 8 + 3, seeds 42 / 43 / 44 | %s | difference | bar | misses, times the bar |" % label)
     print("|---|---|---|---|---|---|")
     passed, notfinal = [], []
