@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import os
+from pathlib import Path
 import numpy as np
 import torch
 import ttml
@@ -38,10 +39,12 @@ from ttml.common.utils import (
     validate_precision,
 )
 from ttml.modules import RunMode
+from ttml.modules.lora import LoraConfig, LoraModel
 
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
+from .peft_export import export_peft_adapter
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -308,9 +311,24 @@ class GRPOConfig:
     # Tokens whose ratio falls outside the configured bounds receive zero gradient.
     ratio_mask_min: Optional[float] = None
     ratio_mask_max: Optional[float] = None
+    # Optional LoRA / PEFT configuration. When set, setup_ttml_model wraps the base model in LoraModel,
+    # freezes all base weights, restricts optimizer / grad sync / grad clipping to trainable adapter params,
+    # and enables zero-extra-VRAM KL-to-base via model.disable_adapters().
+    peft_config: Optional[LoraConfig] = None
+    # When True (default) and peft_config is enabled, each trainer checkpoint also writes a HuggingFace PEFT
+    # adapter directory at ``<ckpt_dir>/peft_adapter``.
+    export_peft_on_checkpoint: bool = True
 
     def __post_init__(self) -> None:
         validate_precision(self.precision)  # a typo stops here, before a device opens and a model is built
+
+        if isinstance(self.peft_config, dict):
+            self.peft_config = LoraConfig(**self.peft_config)
+        elif self.peft_config is not None and not isinstance(self.peft_config, LoraConfig):
+            raise TypeError(
+                f"grpo_config: 'peft_config' must be a LoraConfig, dict, or None, "
+                f"got {type(self.peft_config).__name__}."
+            )
 
         if self.epsilon < 0.0:
             raise ValueError(f"grpo_config: 'epsilon' must be >= 0.0 (got {self.epsilon}).")
@@ -531,6 +549,10 @@ def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
     dgen_section = yaml_config.get("dgen_rollout_config")
     if dgen_section is not None:
         fields.setdefault("dgen_rollout", DGenRolloutConfig(**dgen_section))
+
+    peft_section = yaml_config.get("peft_config")
+    if peft_section is not None:
+        fields.setdefault("peft_config", peft_section)
 
     return GRPOConfig(**fields)
 
@@ -1219,6 +1241,28 @@ def save_checkpoint(
         f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
 
 
+def _trainable_parameters(model: Any) -> Any:
+    """Return a ``ttml.NamedParameters`` containing only parameters with ``requires_grad=True``."""
+    params = model.parameters()
+    if all(t.get_requires_grad() for t in params.values()):
+        return params
+    trainable = ttml.NamedParameters()
+    for name, tensor in params.items():
+        if tensor.get_requires_grad():
+            trainable[name] = tensor
+    return trainable
+
+
+class _TrainableModelView:
+    """Thin adapter exposing only trainable parameters to ``create_optimizer`` and ``validate_clip_grad_norm``."""
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+
+    def parameters(self) -> Any:
+        return _trainable_parameters(self._model)
+
+
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
     if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
@@ -1362,7 +1406,11 @@ class GRPOTrainer:
 
         if cfg.backend.in_process:
             self.model, self.tokenizer = setup_ttml_model(
-                transformer_config, device_config, self.model_source, precision=self.config.precision
+                transformer_config,
+                device_config,
+                self.model_source,
+                precision=self.config.precision,
+                peft_config=self.config.peft_config,
             )
             self._batch_layout = resolve_batch_layout()
             self.rollout_sampler = build_rollout_sampler(
@@ -1382,7 +1430,11 @@ class GRPOTrainer:
 
             dg = cfg.dgen_rollout
             self.model, self.tokenizer = setup_ttml_model(
-                transformer_config, device_config, self.model_source, precision=self.config.precision
+                transformer_config,
+                device_config,
+                self.model_source,
+                precision=self.config.precision,
+                peft_config=self.config.peft_config,
             )
             self._batch_layout = resolve_batch_layout()
             autograd_ctx = ttml.autograd.AutoContext.get_instance()
@@ -1420,6 +1472,7 @@ class GRPOTrainer:
                     self.model_source,
                     cfg.backend.num_command_queues,
                     precision=self.config.precision,
+                    peft_config=self.config.peft_config,
                 )
                 self._batch_layout = resolve_batch_layout()
                 self._rollout_client = self._build_rollout_client(autograd_ctx.get_device())
@@ -1653,9 +1706,10 @@ class GRPOTrainer:
         tokenizer = self.tokenizer
         pad_token = resolve_pad_token_id(tokenizer)
 
-        optimizer = create_optimizer(tt_model, self.optimizer_dict)
+        trainable_view = _TrainableModelView(tt_model) if isinstance(tt_model, LoraModel) else tt_model
+        optimizer = create_optimizer(trainable_view, self.optimizer_dict)
         if grpo_cfg.use_clip_grad_norm:
-            validate_clip_grad_norm(tt_model)
+            validate_clip_grad_norm(trainable_view)
         if grpo_cfg.kl_coef > 0.0 and self._ref_model is None and not hasattr(tt_model, "disable_adapters"):
             raise ValueError(
                 "GRPOTrainer: kl_coef > 0 requires either a LoRA model with disable_adapters() "
@@ -2004,29 +2058,32 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
+        trainable_params = (
+            _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+        )
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(trainable_params)
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
             # be a silent no-op here — it reduces over named mesh axes, and this
             # path opens no named mesh (``maybe_mesh()`` is None), so it would
             # leave gradients un-averaged.
-            ttml.core.distributed.synchronize_gradients(self.model.parameters())
+            ttml.core.distributed.synchronize_gradients(trainable_params)
         elif self._batch_layout.ddp_enabled:
             # Named-mesh DDP (Qwen3): no parallelism context exists,
             # so all-reduce + average grads over the "dp" mesh axis — the same
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(trainable_params)
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)
 
         if self.config.use_clip_grad_norm:
             ttml.core.clip_grad_norm(
-                self.model.parameters(),
+                trainable_params,
                 self.config.clip_grad_norm_max_norm,
             )
 
@@ -2063,6 +2120,17 @@ class GRPOTrainer:
         if self._monitor_cb is not None:
             self._time_callback(self._monitor_cb, "on_step_end", self, step, **self.metrics)
 
+    def export_peft(self, out_dir: str | os.PathLike, *, dtype: Any = np.float32) -> Path:
+        """Export the policy's LoRA adapters in HuggingFace PEFT format (``adapter_config.json`` +
+        ``adapter_model.safetensors``). Callable after any optimizer step or from a callback."""
+        return export_peft_adapter(
+            self.model,
+            out_dir,
+            base_model_name_or_path=self.model_source,
+            lora_config=self.config.peft_config,
+            dtype=dtype,
+        )
+
     def _maybe_checkpoint(self) -> None:
         """Save a checkpoint on interval + fire ``on_save`` for non-monitor
         callbacks (their timings fold into ``self.metrics``).
@@ -2082,6 +2150,8 @@ class GRPOTrainer:
             learning_rate=self.metrics["lr"],
         )
         ckpt_dir = os.path.join(cfg.output_dir, "checkpoints", f"grpo_step_{step}")
+        if isinstance(self.model, LoraModel) and cfg.export_peft_on_checkpoint:
+            self.export_peft(os.path.join(ckpt_dir, "peft_adapter"))
         for cb in self.callbacks:
             if cb is self._monitor_cb:
                 continue
