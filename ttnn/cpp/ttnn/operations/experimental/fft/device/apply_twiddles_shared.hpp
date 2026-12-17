@@ -132,7 +132,7 @@ inline KernelSpec::CompilerOptions::Defines reader_defines(bool is_bf16) {
 // `row_len` is the number of valid elements per row (N1 for apply_twiddles,
 // P for the xl and complex_mul variants); the writer emits exactly that many
 // so the tile's padding lanes never reach DRAM.
-inline KernelSpec make_writer(tt::ARCH arch, uint32_t row_len, bool is_bf16) {
+inline KernelSpec make_writer(uint32_t row_len, bool is_bf16) {
     Group<DFBBinding> bindings = {
         DFBBinding{.dfb_spec_name = B_R, .accessor_name = "b_r", .endpoint_type = DFBEndpointType::CONSUMER},
         DFBBinding{.dfb_spec_name = B_I, .accessor_name = "b_i", .endpoint_type = DFBEndpointType::CONSUMER},

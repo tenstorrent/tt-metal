@@ -138,7 +138,7 @@ ttnn::device_operation::ProgramArtifacts ApplyTwiddlesFactory::create_program_ar
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    KernelSpec writer = shared::make_writer(device_raw->arch(), N1, is_bf16);
+    KernelSpec writer = shared::make_writer(N1, is_bf16);
     KernelSpec compute = shared::make_compute();
 
     KernelRunArgs reader_run_args{.kernel = AT_READER};

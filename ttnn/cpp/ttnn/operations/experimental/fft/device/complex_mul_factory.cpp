@@ -114,7 +114,7 @@ ttnn::device_operation::ProgramArtifacts ComplexMulFactory::create_program_artif
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    KernelSpec writer = shared::make_writer(device_raw->arch(), P, is_bf16);
+    KernelSpec writer = shared::make_writer(P, is_bf16);
     KernelSpec compute = shared::make_compute();
 
     KernelRunArgs reader_run_args{.kernel = CM_READER};
