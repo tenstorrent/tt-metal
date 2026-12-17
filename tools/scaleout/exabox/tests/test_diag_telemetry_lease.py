@@ -13,6 +13,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -170,11 +171,15 @@ class LeaseTest(_Quiet):
         self.assertEqual(status, WARN)
         self.assertIn("from 20 to 5000", details)
 
-    def test_no_collector_is_skipped(self) -> None:
+    def test_no_collector_is_skipped_and_asked_again_only_once_a_renewal_period(self) -> None:
         lease = self.lease(free_port())
-        self.assertFalse(lease.begin())
-        lease.start()
-        summary = self.finish(lease)
+        with mock.patch.object(telemetry_lease, "RENEW_S", 10.0):
+            self.assertFalse(lease.begin())
+            lease.start()
+            time.sleep(0.5)
+            summary = self.finish(lease)
+        # One quick retry, in case the collector was starting; then one every RENEW_S.
+        self.assertEqual([o["op"] for o in lease_log(self.out / "lease.jsonl")], ["grant", "grant"])
         self.assertFalse(summary["leases"]["deployed"]["answered"])
         self.assertEqual(check(summary)[0], SKIP)
 

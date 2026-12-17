@@ -93,7 +93,8 @@ class Lease(threading.Thread):
     def run(self) -> None:
         delay = RENEW_S if self.lease_id is not None else RETRY_S
         while not self.stats.gave_up and not self._halt.wait(delay):
-            delay = RENEW_S if self._renew() else RETRY_S
+            renewed = self._renew()
+            delay = RETRY_S if not renewed and self.lease_id is not None else RENEW_S
 
     def end(self) -> None:
         """Ends the lease and notes what the collector is left at."""
