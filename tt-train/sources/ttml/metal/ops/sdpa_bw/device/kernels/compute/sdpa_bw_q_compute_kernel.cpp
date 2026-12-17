@@ -53,16 +53,21 @@
 // into a second CB that the writer kernel stores to DRAM for the KV kernel. u is computed
 // directly from dY and Y using the identity above.
 //
-// Processing order (each step only when one of the requested outputs needs it):
-//   for each query row q:
-//     compute u_scalar = rowsum(dY[q] ⊙ Y[q])            // grad_Q, u_scaler output
-//     [HAS_GATE] compute dO[q] = dY[q] ⊙ σ(G[q])         // grad_Q, gated dO output
-//     [HAS_GATE] compute dG[q] = dY[q] ⊙ Y[q] ⊙ (1 − σ(G[q]))  // grad_gate output
-//     for each K/V row k:                                // grad_Q only
-//       P[q,k] = softmax(Q[q] @ K[k]^T / sqrt(d) + mask[q,k])  // recomputed
-//       dP[q,k] = dO[q] @ V[k]^T
-//       dS[q,k] = P[q,k] * (dP[q,k] - u_scalar) * scale
-//       dQ[q] += dS[q,k] @ K[k]                                 // accumulate
+// A work item is query row q of heads_per_item heads j that share one K/V head (1 unless balanced): each K/V row
+// is read once for all of them (GQA reuse, tt-metal#69454). Processing order (each step only when one of the
+// requested outputs needs it):
+//   for each work item (query row q):
+//     for each head j:                                     // prologue; Y_j and G_j are popped after it
+//       compute u_j = rowsum(dY_j[q] ⊙ Y_j[q])            // grad_Q, u_scaler output
+//       [HAS_GATE] compute dO_j[q] = dY_j[q] ⊙ σ(G_j[q])   // grad_Q, gated dO output
+//       [HAS_GATE] compute dG_j[q] = dY_j[q] ⊙ Y_j[q] ⊙ (1 − σ(G_j[q]))  // grad_gate output
+//     for each K/V row k:                                  // grad_Q only
+//       for each head j:
+//         P[q,k] = softmax(Q_j[q] @ K[k]^T / sqrt(d) + mask[q,k])  // recomputed
+//         dP[q,k] = dO_j[q] @ V[k]^T
+//         dS[q,k] = P[q,k] * (dP[q,k] - u_j) * scale
+//         dQ_j[q] += dS[q,k] @ K[k]                                 // accumulate
+// Per head the arithmetic and its order are those of a one-head item, so grouping does not change the results.
 // ----------------------------------------------------------------------
 
 // For standard mode: num_rows_per_core = rows to process
@@ -74,7 +79,8 @@ constexpr uint32_t Ht = get_compile_time_arg_val(3);               // num_seq_le
 constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);      // sqrt(Et) - sdpa scaler factor
 constexpr uint32_t minus_one_bits = get_compile_time_arg_val(5);   // used to transform mask from 1/0 to 0/-1
 constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(6);  // used to transform mask from 0/-1 to 0/-inf
-constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size for update_grad_query (divides qWt)
+constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size of the dQ update (divides qWt)
+constexpr uint32_t heads_per_item = get_compile_time_arg_val(8);   // Q heads of one K/V group per work item
 
 // Which outputs to produce. Without grad_Q there is no K/V loop and Q, K, V, the mask, the intermediates and the
 // dP/dS/dQ CBs do not exist; u_scaler and the gate outputs only need dY, Y and G.
@@ -144,27 +150,43 @@ const uint32_t qk_tiles = qWt;            // Q/K inner dim tiles
 const uint32_t v_tiles = vWt;             // V/dO/O inner dim tiles
 const uint32_t num_of_interm_tiles = 1U;  // single FP32 logsumexp tile per Q row
 
+#ifdef HAS_GATE
+constexpr bool has_gate = true;
+#else
+constexpr bool has_gate = false;
+#endif
+// dY is the dP operand for grad_Q without a gate, so an item keeps all its heads' dY rows; otherwise each head's dY
+// row is popped after the prologue (the program factory sizes cb_grad_output the same way).
+constexpr bool keep_grad_output = compute_grad_query && !has_gate;
+// compute_u_scalar_row reduces through a one-tile fp32 scratch CB: cb_u_scalar_row itself for a one-head item, the
+// still-free dP CB when cb_u_scalar_row keeps one u per head.
+constexpr uint32_t cb_u_scratch = heads_per_item > 1U ? cb_grad_attn_weights : cb_u_scalar_row;
+static_assert(heads_per_item == 1U || compute_grad_query, "Several heads per item only share grad_Q's K/V loop");
+
 /**
- * The grad_Q part of one query row, the K/V loop:
+ * The grad_Q part of one work item, the K/V loop:
  * - Recompute P = softmax(Q @ K^T / sqrt(d) + mask) using stored intermediates
  * - Compute dP = dO @ V^T
  * - Compute dS = P * (dP - u) * scale (softmax backward)
  * - Accumulate dQ += dS @ K, then pack dQ
- * Expects u_scalar in cb_u_scalar_row and, with a gate, the gated dO in cb_gated_grad_output_local; pops both.
+ * for each of the item's heads, reading each K/V row once. Expects every head's Q, lse, u and dO (dY, or the gated
+ * dO in cb_gated_grad_output_local) fronted, and pops them.
  *
- * @param global_row_idx The global row index (across all batches/heads/sequences)
+ * @param q_row_tile The item's query row within the sequence
  */
-FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
-    cb_wait_front(cb_query, qk_tiles);
+FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
+    constexpr uint32_t q_tiles_per_item = heads_per_item * qk_tiles;
+    constexpr uint32_t v_tiles_per_item = heads_per_item * v_tiles;
+    constexpr uint32_t interm_tiles_per_item = heads_per_item * num_of_interm_tiles;
+
+    cb_wait_front(cb_query, q_tiles_per_item);
+    cb_wait_front(cb_dp_grad_output, v_tiles_per_item);
 
 #ifdef HAS_GATE
-    cb_wait_front(cb_gated_grad_output_local, v_tiles);
     // The gate helper leaves PACK in BF16; the loop below only reconfigures conditionally
     // from FP32, so restore FP32 here.
     pack_reconfig_data_format(cb_attention_weights);
 #endif
-
-    const uint32_t q_row_tile = global_row_idx % Ht;
 
 #ifdef CAUSAL_MASK
     const uint32_t num_kv_tiles_to_process = q_row_tile + 1;
@@ -172,131 +194,154 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
     const uint32_t num_kv_tiles_to_process = Ht;
 #endif
 
-    cb_wait_front(cb_intermediates, num_of_interm_tiles);
+    cb_wait_front(cb_intermediates, interm_tiles_per_item);
+    // One accumulator row per head, reserved for the whole loop and pushed once after it (update_grad_row).
+    cb_reserve_back(cb_grad_query_accum, q_tiles_per_item);
 
     const uint32_t matmul_accum_reg = 0;
     for (uint32_t h = 0; h < num_kv_tiles_to_process; ++h) {
         cb_wait_front(cb_key, qk_tiles);
         cb_wait_front(cb_value, v_tiles);
 
-        reconfig_data_format(cb_query, cb_key);
-        matmul_init(cb_query, cb_key, /*transpose*/ 1);
-        tile_regs_acquire();
-        for (uint32_t tile_idx = 0; tile_idx < qk_tiles; ++tile_idx) {
-            matmul_tiles(
-                cb_query,
-                cb_key,
-                /* tile_idx */ tile_idx,
-                /* tile_idx */ tile_idx,
-                /* dst_reg_idx*/ matmul_accum_reg);
-        }
+        for (uint32_t j = 0; j < heads_per_item; ++j) {
+            reconfig_data_format(cb_query, cb_key);
+            matmul_init(cb_query, cb_key, /*transpose*/ 1);
+            tile_regs_acquire();
+            for (uint32_t tile_idx = 0; tile_idx < qk_tiles; ++tile_idx) {
+                matmul_tiles(
+                    cb_query,
+                    cb_key,
+                    /* tile_idx */ j * qk_tiles + tile_idx,
+                    /* tile_idx */ tile_idx,
+                    /* dst_reg_idx*/ matmul_accum_reg);
+            }
 
 #ifdef CAUSAL_MASK
-        if (h == q_row_tile) {
+            if (h == q_row_tile) {
+                apply_mask_on_reg(matmul_accum_reg, cb_attn_mask, scaler_bits, minus_one_bits, custom_inf_bits);
+            } else {
+                binop_with_scalar_tile_init();
+                mul_unary_tile(matmul_accum_reg, scaler_bits);
+            }
+#elif defined(USE_ATTN_MASK)
             apply_mask_on_reg(matmul_accum_reg, cb_attn_mask, scaler_bits, minus_one_bits, custom_inf_bits);
-        } else {
+            cb_pop_front(cb_attn_mask, onetile);
+#else
             binop_with_scalar_tile_init();
             mul_unary_tile(matmul_accum_reg, scaler_bits);
-        }
-#elif defined(USE_ATTN_MASK)
-        apply_mask_on_reg(matmul_accum_reg, cb_attn_mask, scaler_bits, minus_one_bits, custom_inf_bits);
-        cb_pop_front(cb_attn_mask, onetile);
-#else
-        binop_with_scalar_tile_init();
-        mul_unary_tile(matmul_accum_reg, scaler_bits);
 #endif
 
-        // Fused softmax: scores are still in DST at full FP32 from the matmul.
-        // Apply exp(S - lse) directly on DST — no CB roundtrip, no TF32 truncation.
-        apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates);
+            // Fused softmax: scores are still in DST at full FP32 from the matmul.
+            // Apply exp(S - lse) directly on DST — no CB roundtrip, no TF32 truncation.
+            apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates, /* lse_tile_idx */ j);
 
-        tile_regs_commit();
-        tile_regs_wait();
-        cb_reserve_back(cb_attention_weights, onetile);
-        // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-        pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
-        pack_tile(matmul_accum_reg, cb_attention_weights);
-        tile_regs_release();
-        cb_push_back(cb_attention_weights, onetile);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_attention_weights, onetile);
+            // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
+            pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
+            pack_tile(matmul_accum_reg, cb_attention_weights);
+            tile_regs_release();
+            cb_push_back(cb_attention_weights, onetile);
 
-        compute_grad_attn_weights(
-            cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
+            compute_grad_attn_weights(
+                cb_dp_grad_output,
+                cb_value,
+                v_tiles,
+                cb_grad_attn_weights,
+                cb_attention_weights,
+                scaler_bits,
+                /* grad_output_tile_base */ j * v_tiles);
 
-        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores);
+            compute_grad_scores(
+                cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores, j);
 
-        update_grad_query(
-            cb_grad_scores,
-            cb_key,
-            cb_grad_query_accum,
-            qk_tiles,
-            block_size,
-            /* do_accumulate */ (h > 0));
-        cb_wait_front(cb_grad_query_accum, qk_tiles);
+            update_grad_row(
+                cb_grad_scores,
+                cb_key,
+                cb_grad_query_accum,
+                qk_tiles,
+                block_size,
+                /* accum_tile_base */ j * qk_tiles,
+                /* cb_prev_srca */ cb_grad_query_accum,
+                /* cb_prev_pack */ cb_grad_scores,
+                /* do_accumulate */ h > 0);
+
+            cb_pop_front(cb_attention_weights, onetile);
+            cb_pop_front(cb_grad_attn_weights, onetile);
+        }
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
-        cb_pop_front(cb_attention_weights, onetile);
-        cb_pop_front(cb_grad_attn_weights, onetile);
     }
 
-    pack_tiles_to_output(cb_grad_query_accum, cb_grad_query, qk_tiles);
+    cb_push_back(cb_grad_query_accum, q_tiles_per_item);
+    cb_wait_front(cb_grad_query_accum, q_tiles_per_item);
+    for (uint32_t j = 0; j < heads_per_item; ++j) {
+        copy_tiles_to_output(cb_grad_query_accum, cb_grad_query, j * qk_tiles, qk_tiles);
+    }
+    cb_pop_front(cb_grad_query_accum, q_tiles_per_item);
 
-#ifdef HAS_GATE
-    cb_pop_front(cb_gated_grad_output_local, v_tiles);
-#endif
-    cb_pop_front(cb_u_scalar_row, onetile);
-    cb_pop_front(cb_intermediates, num_of_interm_tiles);
-    cb_pop_front(cb_query, qk_tiles);
+    cb_pop_front(cb_dp_grad_output, v_tiles_per_item);
+    cb_pop_front(cb_u_scalar_row, heads_per_item);
+    cb_pop_front(cb_intermediates, interm_tiles_per_item);
+    cb_pop_front(cb_query, q_tiles_per_item);
 }
 
 /**
- * Process a single row of the SDPA backward Q computation: u_scalar = rowsum(dY * Y), the gate outputs, and the
- * K/V loop for grad_Q, each only when requested.
+ * Process one work item of the SDPA backward Q computation: for each head u_scalar = rowsum(dY * Y) and the gate
+ * outputs, then the K/V loop for grad_Q, each only when requested.
  *
- * @param global_row_idx The global row index (across all batches/heads/sequences)
+ * @param q_row_tile The item's query row within the sequence
  */
-FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
-    if constexpr (read_attn_output) {
-        cb_wait_front(cb_attn_output, v_tiles);
-    }
-    cb_wait_front(cb_grad_output, v_tiles);
+FORCE_INLINE void process_item(uint32_t q_row_tile) {
+    for (uint32_t j = 0; j < heads_per_item; ++j) {
+        // Y and G stream one head row at a time; dY does too unless it is the dP operand.
+        const uint32_t grad_output_tile_base = keep_grad_output ? j * v_tiles : 0U;
+        if constexpr (read_attn_output) {
+            cb_wait_front(cb_attn_output, v_tiles);
+        }
+        cb_wait_front(cb_grad_output, grad_output_tile_base + v_tiles);
 
 #ifdef COMPUTE_U
-    compute_u_scalar_row</* PackLocal */ compute_grad_query, /* PackOutput */ compute_u_scaler>(
-        cb_grad_output,
-        cb_attn_output,
-        cb_u_scalar_row,
-        cb_mat_mul_reduction,
-        v_tiles,
-        scaler_bits,
-        cb_u_scaler_output);
+        compute_u_scalar_row</* PackLocal */ compute_grad_query, /* PackOutput */ compute_u_scaler>(
+            cb_grad_output,
+            cb_attn_output,
+            cb_u_scalar_row,
+            cb_mat_mul_reduction,
+            v_tiles,
+            scaler_bits,
+            cb_u_scaler_output,
+            grad_output_tile_base,
+            cb_u_scratch);
 #endif
 
 #ifdef READ_GATE
-    compute_gated_grad_output_and_grad_gate<
-        /* PackLocal */ compute_grad_query,
-        /* PackOutput */ compute_gated_grad_output,
-        /* PackGradGate */ compute_grad_gate>(
-        cb_grad_output,
-        cb_attn_output,
-        cb_gate,
-        cb_gated_grad_output_local,
-        cb_gated_grad_output,
-        cb_grad_gate,
-        v_tiles);
+        compute_gated_grad_output_and_grad_gate<
+            /* PackLocal */ compute_grad_query,
+            /* PackOutput */ compute_gated_grad_output,
+            /* PackGradGate */ compute_grad_gate>(
+            cb_grad_output,
+            cb_attn_output,
+            cb_gate,
+            cb_gated_grad_output_local,
+            cb_gated_grad_output,
+            cb_grad_gate,
+            v_tiles);
+        cb_pop_front(cb_gate, v_tiles);
 #endif
+
+        if constexpr (read_attn_output) {
+            cb_pop_front(cb_attn_output, v_tiles);
+        }
+        if constexpr (!keep_grad_output) {
+            cb_pop_front(cb_grad_output, v_tiles);
+        }
+    }
 
     if constexpr (compute_grad_query) {
-        process_kv_loop(global_row_idx);
+        process_kv_loop(q_row_tile);
     }
-
-#ifdef READ_GATE
-    cb_pop_front(cb_gate, v_tiles);
-#endif
-    if constexpr (read_attn_output) {
-        cb_pop_front(cb_attn_output, v_tiles);
-    }
-    cb_pop_front(cb_grad_output, v_tiles);
 }
 
 void kernel_main() {
@@ -339,22 +384,16 @@ void kernel_main() {
     for (uint32_t p = 0; p < num_pairs; ++p) {
         const uint32_t global_pair_idx = start_idx + p;
 
-        const uint32_t seq_idx = global_pair_idx / pairs_per_seq;
         const uint32_t pair_in_seq = global_pair_idx % pairs_per_seq;
 
-        const uint32_t light_row_in_seq = pair_in_seq;
-        const uint32_t heavy_row_in_seq = Ht - 1 - pair_in_seq;
-
-        const uint32_t light_global_row = seq_idx * Ht + light_row_in_seq;
-        const uint32_t heavy_global_row = seq_idx * Ht + heavy_row_in_seq;
-
-        process_single_row(heavy_global_row);
-        process_single_row(light_global_row);
+        process_item(Ht - 1 - pair_in_seq);  // heavy
+        process_item(pair_in_seq);           // light
     }
 #else
+    static_assert(heads_per_item == 1U, "Several heads per item need light/heavy pairing");
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_single_row(global_row_idx);
+        process_item(global_row_idx % Ht);
     }
 #endif
 

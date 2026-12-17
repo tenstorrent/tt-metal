@@ -37,6 +37,7 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    [[maybe_unused]] constexpr uint32_t kv_rows_per_item = get_compile_time_arg_val(5);  // 1 unless balanced
 
 #ifdef CAUSAL_MASK
     // Generate causal mask tile ONCE - will be reused for every diagonal
@@ -48,7 +49,7 @@ void kernel_main() {
     const uint32_t tile_bytes_v = compute_grad_value ? get_tile_size(cb_grad_value) : 0U;
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_key_args = TensorAccessorArgs<5>();
+    constexpr auto grad_key_args = TensorAccessorArgs<6>();
     constexpr auto grad_value_args = TensorAccessorArgs<grad_key_args.next_compile_time_args_offset()>();
 
     // Create TensorAccessor generators for output gradients
@@ -76,7 +77,17 @@ void kernel_main() {
     };
 
 #ifdef BALANCED_PARALLELISM
-    constexpr uint32_t pairs_per_seq = Ht / 2;
+    // A work item is kv_rows_per_item consecutive K/V rows; the compute kernel emits each row's grad_V and grad_K in
+    // row order. The pair order is the reader's.
+    constexpr uint32_t items_per_seq = Ht / kv_rows_per_item;
+    constexpr uint32_t pairs_per_seq = items_per_seq / 2;
+
+    auto write_item = [&](const uint32_t seq_idx, const uint32_t item_in_seq) {
+        const uint32_t first_kv_row = seq_idx * Ht + item_in_seq * kv_rows_per_item;
+        for (uint32_t r = 0; r < kv_rows_per_item; ++r) {
+            write_row(first_kv_row + r);
+        }
+    };
 
     // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx
     for (uint32_t p = 0; p < num_rows_to_process; ++p) {
@@ -85,14 +96,8 @@ void kernel_main() {
         const uint32_t seq_idx = global_pair_idx / pairs_per_seq;
         const uint32_t pair_in_seq = global_pair_idx % pairs_per_seq;
 
-        const uint32_t light_row_in_seq = pair_in_seq;
-        const uint32_t heavy_row_in_seq = Ht - 1 - pair_in_seq;
-
-        const uint32_t light_global_row = seq_idx * Ht + light_row_in_seq;
-        const uint32_t heavy_global_row = seq_idx * Ht + heavy_row_in_seq;
-
-        write_row(heavy_global_row);
-        write_row(light_global_row);
+        write_item(seq_idx, items_per_seq - 1 - pair_in_seq);
+        write_item(seq_idx, pair_in_seq);
     }
 #else
     const uint32_t end_row = start_row + num_rows_to_process;

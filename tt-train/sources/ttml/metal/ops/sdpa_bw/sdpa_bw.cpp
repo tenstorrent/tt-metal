@@ -26,7 +26,8 @@ sdpa_bw(
     const float dropout_probability,
     const std::optional<ttnn::Tensor>& gate,
     const std::optional<ttnn::Tensor>& preallocated_grad_gate,
-    const SDPABackwardGrads& grads) {
+    const SDPABackwardGrads& grads,
+    const SDPABackwardProgramConfig& program_config) {
     const bool compute_grad_q = grads.query;
     const bool compute_grad_k = grads.key;
     const bool compute_grad_v = grads.value;
@@ -68,7 +69,9 @@ sdpa_bw(
             /*preallocated_grad_query=*/std::nullopt,
             /*preallocated_u_scaler=*/std::nullopt,
             gate,
-            preallocated_grad_gate);
+            preallocated_grad_gate,
+            // Grouping only shares grad_Q's K/V loop; without grad_Q the Q kernel is one head per row.
+            compute_grad_q ? program_config.heads_per_item : 1U);
     }
 
     std::optional<ttnn::Tensor> grad_K;
@@ -88,7 +91,8 @@ sdpa_bw(
             dropout_probability,
             {.grad_key = compute_grad_k, .grad_value = compute_grad_v},
             /*preallocated_grad_key=*/std::nullopt,
-            /*preallocated_grad_value=*/std::nullopt);
+            /*preallocated_grad_value=*/std::nullopt,
+            program_config.kv_rows_per_item);
     }
 
     // Each kernel only produces what was requested; the rest is nullopt.
