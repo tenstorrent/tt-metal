@@ -2217,11 +2217,15 @@ def test_two_level_long_rows(device, n, columns, noc):
     _check_rows(torch_input, _indices(out, rows), n, _edge_rows(rows, columns))
 
 
-@pytest.mark.parametrize("n", [1_500, 3_000])
-def test_two_level_program_short_single_level_rows(device, n):
-    """A two-level program running single-level on rows of one or two chunks, with split pairs, in scalar mode."""
-    rows, width = 3, 131_072
+@pytest.mark.parametrize("rows,n", [(3, 1_500), (3, 3_000), (3, 9_000), (160, 3_000), (160, 5_000), (160, 65_537)])
+def test_two_level_program_short_single_level_rows(device, rows, n):
+    """Single-level fallback with short rows, a mid-block split, or a one-chunk half in block two."""
+    # At 160 rows a core can process whole rows before its split half. With three chunks the
+    # receiver handles one chunk while the sender processes two starting inside the block.
+    width = 131_072
     torch_input = generate("iid", rows, width, 15, n=n)
+    # Make the final position a required winner, including the first key of the second 32-chunk block.
+    torch_input[:, n - 1] = 1000.0
     out = _topk(device, torch_input, valid_length=n, two_level_cutover=FORCE_SINGLE_LEVEL)
     _check_rows(torch_input, _indices(out, rows), n, range(rows))
 
