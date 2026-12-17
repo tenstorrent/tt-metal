@@ -235,6 +235,14 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                            uint64_t(k.bl1)}) {
             combine(h, v);
         }
+        if (k.sparse.has_value()) {  // NWT R1
+            const auto& sp = *k.sparse;
+            for (uint64_t v : {uint64_t(0x5BA25E), uint64_t(sp.T), uint64_t(sp.E), uint64_t(sp.D0), uint64_t(sp.pages),
+                               uint64_t(sp.page_bytes), uint64_t(sp.k), uint64_t(sp.a_sparse), uint64_t(sp.zero_fill),
+                               uint64_t(sp.cap)}) {
+                combine(h, v);
+            }
+        }
     }
     for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.odt),
                        uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables),
@@ -269,6 +277,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
         combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
                                                                t.bias->tensor_spec().tile(), t.bias->memory_config()));
+    }
+    if (t.sparsity.has_value()) {  // NWT R1: the mask / index accessor's compile-time args depend on its spec
+        combine(h, ttsl::hash::hash_objects_with_default_seed(t.sparsity->logical_shape(), t.sparsity->dtype(),
+                                                               t.sparsity->memory_config()));
     }
     // the debug hooks (IN0_PFWAIT, 1D_ILNOC1, ...) change the built program (defines, kernels) but not the launch: a
     // forced call must not hit the unforced call's cached program (job 272221: _debug.force(IN0_PFWAIT) in one process
@@ -308,9 +320,10 @@ Tensor automatmul_native_launch(
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2,
     const std::optional<Tensor>& hidden,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& sparsity) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,

@@ -82,9 +82,12 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* sp_items =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sp_scratch + sp_pages * sp_stride);
     amm_sp::read_rows(TensorAccessor(sp_args, sp_addr), sp_pages, sp_pb, sp_stride, sp_scratch);
-    const uint32_t sp_n = sp_k ? amm_sp::index_items(sp_k, sp_g, sp_G, sp_items)
-                               : amm_sp::mask_items(sp_scratch, sp_stride, sp_E, sp_T, sp_g, sp_G, sp_items, nullptr,
-                                                    nullptr);
+    constexpr uint32_t sp_cap = get_named_compile_time_arg_val("sp_cap");  // compact output: nnz slots (0: none)
+    uint32_t sp_n = sp_k ? amm_sp::index_items(sp_k, sp_g, sp_G, sp_items)
+                         : amm_sp::mask_items(sp_scratch, sp_stride, sp_E, sp_T, sp_g, sp_G, sp_items, nullptr, nullptr);
+    if constexpr (sp_cap > 0) {
+        sp_n = amm_sp::cap_items(sp_n, sp_g, sp_G, sp_cap);  // the in1 reader-writer drops the same items
+    }
     // in0 batch of item slot j (indexed b-sparse: the one shared row block; indexed a-sparse: slot j)
     auto sp_in0_of = [&](uint32_t j) -> uint32_t {
         const uint32_t t = sp_items[j];

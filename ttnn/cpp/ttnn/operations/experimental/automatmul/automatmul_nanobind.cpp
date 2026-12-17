@@ -877,6 +877,16 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
         nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
+    ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
+        mod,
+        R"doc(NWT R1: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded output's
+        inactive slots written as zeros by the program; a compact [1, nnz, M, N] output_tensor with nnz). b is read in
+        place through its batched layout (automatmul_wrap_weight of a [1, E, K, N] weight).)doc",
+        &ops::automatmul_sparse_matmul, nb::arg("a"), nb::arg("b"), nb::arg("layout"),
+        nb::arg("sparsity") = nb::none(), nb::arg("indices") = nb::none(), nb::arg("nnz") = nb::none(),
+        nb::arg("is_input_a_sparse") = false, nb::arg("is_input_b_sparse") = true, nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("kernel_dir") = "",
+        nb::arg("arg_tables") = true);
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),

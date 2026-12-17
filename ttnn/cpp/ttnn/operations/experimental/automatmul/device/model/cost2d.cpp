@@ -5378,6 +5378,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // startup: the mask pages (or the index row) and the scan
     const double pages = sp.mask_pages ? double(sp.mask_pages) : 1.0;
     const double mask_us = C::L_PAGE_DRAM + (pages * double(sp.page_bytes) / C::LINK_B_CLK + double(T) * SP_SCAN) / fk;
+    const double stride = std::ceil(double(sp.page_bytes) / 64.0) * 64.0;
+    auto r64 = [](double b) { return std::ceil(b / 64.0) * 64.0; };
+    const double sp_cb = r64(pages * stride + double(T) * 2.0 + 64.0) + r64(pages * stride + double(T) * 4.0 + 64.0);
     std::optional<std::pair<double, Chunk>> best;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         if (Nt % pcn || pcn > 16) {  // (search limits as plan_batched)
@@ -5405,15 +5408,17 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     if (!sw) {
                         continue;
                     }
-                    // CBs as plan_batched, plus the mask scratch (T x 2 B) and one zero tile for the fill
+                    // CBs as plan_batched, plus each reader's mask scratch (mm2d_program build_sparse_program: the
+                    // rows at a 64 B stride, then the item lists, 2 B each, the in1 reader-writer's two) and one zero
+                    // tile for the fill
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s0 * w_tb) +
-                                      double(Mt * pcn) * (ocb + 4096.0) + double(T) * 2.0 + (Z ? ocb : 0.0);
+                                      double(Mt * pcn) * (ocb + 4096.0) + sp_cb + (sp.zero_fill ? ocb : 0.0);
                     if (cb > double(budget)) {
                         continue;
                     }
                     const double nreq1 = double(ibw * pcn);
-                    const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE,
-                                                   nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
+                    const double in1_iss_us = (C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE) / fk;
+                    const double in1_us = std::max(in1_iss_us * fk, nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
@@ -5425,7 +5430,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
                     const double tail = comp_us + act_us + out_us;
                     const double lat0 = mask_us + std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
-                    const double core = lat0 + double(q) * (double(nb) * blk + tail) + double(zq) * out_us;
+                    // amm_sp_in1rw.cpp writes the zero tiles while it would wait (a read barrier, the next output
+                    // subblock): the fill costs nothing until it outgrows those waits; then the writer's own work
+                    // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
+                    // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
+                    // read per bank written
+                    const double wtiles = double((q + zq) * Mt * pcn);
+                    const double fen = posted_out(io, io.dout) && wtiles > 0
+                                           ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
+                                           : 0.0;
+                    const double core = std::max(lat0 + double(q) * (double(nb) * blk + tail),
+                                                 lat0 + double(q + zq) * out_us + double(q * nb) * in1_iss_us) +
+                                        fen;
                     const double dram_b = (io.din ? double(A) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(A + Z) * Mt * Nt * ocb : 0.0);
                     const double w_b = double(A) * Kt * Nt * w_tb;

@@ -155,6 +155,8 @@ struct CallIo {
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
+    uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
+    std::vector<uint32_t> sp_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live

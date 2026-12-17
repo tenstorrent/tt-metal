@@ -847,6 +847,50 @@ def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):
     return matmul(input_tensor_a, input_tensor_b, bias=bias, _linear=True, **kwargs)
 
 
+def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_config=None, nnz=None,
+                  is_input_a_sparse=False, is_input_b_sparse=True, memory_config=None, dtype=None,
+                  compute_kernel_config=None, core_grid=None, output_tile=None, optional_output_tensor=None,
+                  global_cb=None, sub_device_id=None, indices=None, bias=None, prefetcher_pipes=None,
+                  math_fidelity=None):
+    """NWT R1 (DESIGN.md §2.43 R1): ttnn.sparse_matmul's arguments, planned and run natively (no conversion).
+
+    input_tensor_b: the experts [1, E, K, N] (TILE 32x32, DRAM or L1 interleaved, bf16 / bf8 / bf4 / fp32), read in
+       place as a batched weight. Modes as ttnn.sparse_matmul: b-sparse (a [A, B, M, K], sparsity [A, B, 1, E], output
+       [A, B, 1, E, M, N]), a-sparse (a [A, E, M, K], sparsity [1, 1, A, E], output [A, E, M, N]), both (a [1, E, M, K],
+       sparsity [1, 1, 1, E]), indexed (indices: one ROW_MAJOR UINT16 stick of k ids; output with the expert axis k).
+       The expanded output's inactive slots are written as zeros by the same program; optional_output_tensor may be
+       the compact [1, nnz, M, N] with nnz. nnz: the active count (exact pricing; None: priced at every item; unlike
+       tt-metal a wrong nnz does not hang: extra items of a compact output are dropped).
+    program_config: accepted and ignored (automatmul plans the grid and blocking), as in matmul; core_grid,
+       sub_device_id, global_cb, prefetcher_pipes and a per-group bias are refused (ValueError) for now.
+    compute_kernel_config.math_fidelity / math_fidelity: the expert weights' fidelity (default HiFi2)."""
+    if core_grid is not None or sub_device_id is not None or global_cb is not None or prefetcher_pipes:
+        raise ValueError("automatmul sparse_matmul: core_grid / sub_device_id / global_cb / prefetcher_pipes are not "
+                         "supported yet")
+    if bias is not None:
+        raise ValueError("automatmul sparse_matmul: the indexed mode's per-group bias is not supported yet")
+    if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
+        raise ValueError(f"automatmul sparse_matmul: output_tile {list(output_tile.tile_shape)} unsupported ([32, 32])")
+    ckc_fid = _ckc_fidelity(compute_kernel_config)
+    if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
+        raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
+    fidelity = math_fidelity if math_fidelity is not None else ckc_fid
+    if not isinstance(input_tensor_b, ttnn.Tensor):
+        raise TypeError("automatmul sparse_matmul: input_tensor_b must be a ttnn tensor [1, E, K, N]")
+    w = _raw_weight(input_tensor_b, fidelity)
+    w0 = w
+    try:
+        if compute_kernel_config is not None and not bool(getattr(compute_kernel_config, "fp32_dest_acc_en", True)):
+            w = w.with_dst(False)
+        return _op().automatmul_sparse_matmul(
+            input_tensor_a, input_tensor_b, w.layout, sparsity=sparsity, indices=indices,
+            nnz=None if nnz is None else int(nnz), is_input_a_sparse=bool(is_input_a_sparse),
+            is_input_b_sparse=bool(is_input_b_sparse), dtype=dtype, memory_config=memory_config,
+            output_tensor=optional_output_tensor, kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0")
+    finally:
+        w.W = w0.W = None  # the cache does not keep the caller's tensor alive
+
+
 def last_info(w=None):
     """USE: what the last call on w ran: an AutoMatmulWeight's last_info, or for a ttnn weight tensor passed to
     matmul / linear its call's (a fallback: {"mode": "ttnn.linear" | "ttnn.matmul", "fallback": the refusal})."""

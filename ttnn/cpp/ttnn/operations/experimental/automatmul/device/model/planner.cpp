@@ -89,44 +89,74 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
     return it->second;
 }
 
+// _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
+// epilogue (plan2d_kw and NWT R1's plan_sparse)
+cost2d::CandKw Planner::cand_kw(bool tt_only) const {
+    cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
+    // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
+    // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
+    kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
+    kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
+    kw.nobw = 1;
+    {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+        const auto g = cost::geometry(w_);
+        kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
+        kw.out_perm = w_.out_perm;
+        kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
+    }
+    const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
+    if (hw::is_pair(epi_.act) || osc != 1.0) {
+        kw.pair = hw::is_pair(epi_.act);
+        kw.oscale = osc;
+        kw.ocb = uint32_t(2048 * osc);
+    }
+    kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
+    kw.tt_only = tt_only;
+    kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+    kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
+    kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+    kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
+    kw.bpb = w_.bpb;  // NAT-14
+    kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+    kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
+    kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
+    kw.phys_x = &w_.phys_x;
+    kw.gx = w_.gx;
+    kw.l1shr = w_.l1_shr;
+    kw.l1shc = w_.l1_shc;
+    kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    return kw;
+}
+
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul's plan on the batched mode's program shape (cost2d::plan_sparse). The weight
+// is [E, K, N] (w_.batch = E). nullopt where no configuration fits.
+std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1) {
+    const uint32_t Mt = (M + 31) / 32;
+    const cost2d::CandKw kw = cand_kw(false);
+    const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
+    const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
+                                       cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,
+                                       hw::act_cycles(epi_.act, 0), kw);
+    if (!b) {
+        return std::nullopt;
+    }
+    PlanC q;
+    q.mode = "2D";
+    q.t_us = b->first;
+    q.tile_h = 32;
+    q.Mt = Mt;
+    q.blocks = 1;
+    q.P = 0;
+    q.chunks = {b->second};
+    return q;
+}
+
 std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                         uint32_t in_mh, uint32_t in_kw) {
     {
         const uint32_t Mt = (M + 31) / 32;
-        cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
-        // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
-        // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
-        kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
-        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
-        kw.nobw = 1;
-        {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
-            const auto g = cost::geometry(w_);
-            kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
-            kw.out_perm = w_.out_perm;
-            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
-        }
-        const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
-        if (hw::is_pair(epi_.act) || osc != 1.0) {
-            kw.pair = hw::is_pair(epi_.act);
-            kw.oscale = osc;
-            kw.ocb = uint32_t(2048 * osc);
-        }
-        kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
-        kw.tt_only = tt_only;
-        kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
-        kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
-        kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
-        kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
-        kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
-        kw.bpb = w_.bpb;  // NAT-14
-        kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
-        kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
-        kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
-        kw.phys_x = &w_.phys_x;
-        kw.gx = w_.gx;
-        kw.l1shr = w_.l1_shr;
-        kw.l1shc = w_.l1_shc;
-        kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+        cost2d::CandKw kw = cand_kw(tt_only);
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)

@@ -88,6 +88,24 @@ Tensor automatmul_matmul(
                           kernel_dir, arg_tables, sub_device_id);
 }
 
+Tensor automatmul_sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const AutomatmulLayout& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::string& kernel_dir,
+    bool arg_tables) {
+    return amm::sparse_matmul(a, b, layout, sparsity, indices, nnz, is_input_a_sparse, is_input_b_sparse, dtype,
+                              memory_config, output_tensor, kernel_dir, arg_tables);
+}
+
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,

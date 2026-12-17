@@ -117,6 +117,28 @@ Tensor mlp(
     const std::string& kernel_dir,
     bool arg_tables = true);
 
+// NWT R1 (DESIGN.md §2.43 R1): ttnn.sparse_matmul's semantics, native. b: [..., E, K, N] (layout: its batched wrap,
+// batch E). Modes as ttnn: b-sparse (a [..., M, K] batches x E experts, sparsity [..., E] per a batch), a-sparse
+// (a [..., E, M, K], sparsity over its batches), both (a [1, E, M, K], sparsity [E]), indexed (indices: one UINT16
+// stick of k expert ids; a one batch, or k batches with is_input_a_sparse). Output: the expanded shape as ttnn (the
+// inactive slots zero, written by the program itself), the indexed shape, or a caller's compact [1, nnz, M, N] (with
+// nnz). nnz: the active count when known (priced exactly; None: priced at every item). Throws std::invalid_argument
+// for what it does not take.
+Tensor sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::string& kernel_dir,
+    bool arg_tables = true);
+
 MatmulStats matmul_stats();
 void clear_plans();  // drops every cached call plan (new contour, debug switch): a new generation
 
