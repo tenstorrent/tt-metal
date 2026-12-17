@@ -1185,6 +1185,11 @@ def save_checkpoint(
         f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
 
 
+def _has_dropout(model: Any) -> bool:
+    config = getattr(model, "config", None)
+    return any(getattr(config, name, 0.0) > 0.0 for name in ("attention_dropout", "mlp_dropout"))
+
+
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
     if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
@@ -1768,14 +1773,16 @@ class GRPOTrainer:
             inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
             ppo_old_np, tis_np = old_np, None
+            nlog_new = self._compute_policy_nlog_probs(inputs, targets)
+            new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
             if prox_nlogs is not None:
+                if len(prox_nlogs) == i:  # First pass: the weights are still those of pi_prox.
+                    prox_nlogs.append(new_np)
                 ppo_old_np = prox_nlogs[i]
                 tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, self.config.tis_cap)
-            nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             self._compute_loss_and_backward(
                 nlog_new, mask_np, ppo_old_np, advantages_np[rows], global_len, tis_np=tis_np
             )
-            new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
             deallocate_tensors([nlog_new])
             micro_batch_logprobs.append((old_np, ppo_old_np, new_np, mask_np, advantages_np[rows], tis_np))
         self._record_clipping_stats(micro_batch_logprobs)
@@ -1987,7 +1994,8 @@ class GRPOTrainer:
                 prox_start = time.perf_counter()
                 prox_nlogs = None
                 if self.config.importance_sampling == "decoupled-tis":
-                    prox_nlogs = self._compute_prox_nlog_probs(scored.rollout)
+                    # Without dropout, the forward pass of the first mini-epoch gives pi_prox.
+                    prox_nlogs = self._compute_prox_nlog_probs(scored.rollout) if _has_dropout(self.model) else []
                 self.metrics["prox_time_s"] = time.perf_counter() - prox_start
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):

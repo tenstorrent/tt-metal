@@ -99,7 +99,7 @@ Per generation batch the data flows as follows:
    `logprobs` array (`[B, max_completion_length]`) is `pi_old` for the whole
    batch, as reported by the sampler that generated it, and it stays fixed across
    `num_iterations` passes. With `importance_sampling: "ppo-is"` the trainer runs
-   **no** extra forward pass for it. With `"decoupled-tis"` the trainer runs one
+   **no** extra forward pass for it. With `"decoupled-tis"` and a model with dropout, the trainer runs one
    forward pass with no gradient for each batch (see [Importance sampling](#importance-sampling)).
    Every batch passes `validate_rollout_batch` first: row counts, shape, dtype,
    and finite, non-positive log-probs on every real token.
@@ -140,10 +140,11 @@ different kernels, precision and layouts. With `ttt_remote_async`, a batch can a
 | `importance_sampling` | PPO ratio in the clip | Weight of each token | Extra forward pass | Matched verl preset |
 |---|---|---|---|---|
 | `"ppo-is"` (default) | `pi / pi_rollout` | none | none | `RolloutCorrectionConfig.bypass_ppo_clip()` |
-| `"decoupled-tis"` | `pi / pi_prox` | `min(pi_prox / pi_rollout, tis_cap)`, no gradient | one for each generation batch, no gradient | `RolloutCorrectionConfig.decoupled_token_is(threshold=tis_cap)` |
+| `"decoupled-tis"` | `pi / pi_prox` | `min(pi_prox / pi_rollout, tis_cap)`, no gradient | none without dropout; else one for each generation batch, no gradient | `RolloutCorrectionConfig.decoupled_token_is(threshold=tis_cap)` |
 
-The trainer computes `pi_prox` once for each generation batch, before the first of the `num_iterations` passes. All
-passes use the same `pi_prox` and the same weights. The trainer keeps only these log-probs, not a copy of the model
+The trainer computes `pi_prox` once for each generation batch. Without dropout, it is the `-log pi` of the first of
+the `num_iterations` passes (the same weights give the same numbers). With dropout, it is a forward pass with no
+gradient in eval mode before the first pass. All passes use the same `pi_prox`. The trainer keeps only these log-probs, not a copy of the model
 weights. In a sync run, `pi_prox` uses the weights that generated the batch. In an async run, it uses newer weights,
 so the weight also corrects the staleness.
 
@@ -153,8 +154,8 @@ so the weight also corrects the staleness.
 - `"decoupled-tis"` corrects the two gaps separately. The weight corrects the gap between the sampler and the
   trainer. The clip limits only the change of the trainer's own policy. At the first pass `pi = pi_prox`, so
   `clip_frac` is 0. `tis_cap` limits the variance from rare tokens with a large weight. In the blog, this method was
-  better than PPO-IS in its tests, most when the gap was large (FP8 and INT8 rollouts). The cost is one forward pass
-  with no gradient for each generation batch.
+  better than PPO-IS in its tests, most when the gap was large (FP8 and INT8 rollouts). With dropout, the cost is
+  one forward pass with no gradient for each generation batch.
 
 `"decoupled-tis"` needs a rollout backend whose sampler is not the trainer's model (`ttt_remote_sync`,
 `ttt_remote_async`). Both methods differ from verl in three points:
@@ -592,7 +593,7 @@ the run; keys that first appear later are dropped with a one-time warning.
 
 Extra loss columns: `ppo_kl` is the mean of `log π_old − log π` over completion
 tokens, with the `π_old` of the PPO ratio. `prox_time_s` is the time of the
-`π_prox` forward pass (about 0 with `ppo-is`, and 0 in later passes). With
+`π_prox` forward pass (about 0 with `ppo-is` or without dropout, and 0 in later passes). With
 `decoupled-tis`, `prox_mismatch_mean` is the mean `|log π_prox − log π_rollout|`.
 `tis_weight_mean` and `tis_weight_max` are the mean and max of the token weight.
 `tis_truncated_frac` is the share of tokens whose weight reached `tis_cap`.

@@ -1403,7 +1403,7 @@ def _host_scored_batch(version=0, rollouts_dropped=0):
     )
 
 
-def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_overrides):
+def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, dropout=0.0, **config_overrides):
     """Run ``GRPOTrainer.train()`` on host fakes: ``num_batches`` scored batches of 2 prompts x 2 generations,
     ``num_iterations=2``, a checkpoint every step. The fake scheduler halves the LR each step."""
     from ttml.trainers import GRPOMonitor
@@ -1477,6 +1477,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
 
     def fake_build_policy(self, transformer_config, device_config, dataset_func):
         self.model = _FakeModel()
+        self.model.config = SimpleNamespace(attention_dropout=dropout)
         self.tokenizer = _IdsTokenizer()
         self._batch_layout = SimpleNamespace(
             fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
@@ -1526,17 +1527,20 @@ def test_train_loop_reuses_pi_old_across_mini_epochs(monkeypatch):
     np.testing.assert_array_equal(mini_epoch_1_pi_old, mini_epoch_2_pi_old)
 
 
-def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch):
+@pytest.mark.parametrize("dropout, eval_passes", [(0.0, 0), (0.1, 2)])
+def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch, dropout, eval_passes):
     run = _run_train_loop_on_host(
         monkeypatch,
         num_batches=2,
+        dropout=dropout,
         rollout_backend="ttt_remote_sync",
         remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=64),
         importance_sampling="decoupled-tis",
     )
+    # Without dropout, pi_prox is the forward pass of the first mini-epoch: no extra pass.
     eval_forwards = [mode for mode in run.forward_modes if mode != (RunMode.TRAIN, ttml.autograd.GradMode.ENABLED)]
-    assert eval_forwards == [(RunMode.EVAL, ttml.autograd.GradMode.DISABLED)] * 2
-    assert run.forward_modes[0] == eval_forwards[0]
+    assert eval_forwards == [(RunMode.EVAL, ttml.autograd.GradMode.DISABLED)] * eval_passes
+    assert len(run.forward_modes) == eval_passes + 4
     (old_1, w_1), (old_2, w_2) = run.pi_old[:2]
     np.testing.assert_array_equal(old_1, old_2)
     np.testing.assert_array_equal(w_1, w_2)
