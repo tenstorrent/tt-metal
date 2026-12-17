@@ -133,7 +133,8 @@ def prepare_conv_weights(
 
     Prepare the weights once and pass the result as `weight_tensor` to each ``ttnn.conv2d`` call with the same
     arguments: the same input memory configuration, layout and data type, the same sizes, and the same `conv_config`,
-    `compute_config` and `slice_config`.
+    `compute_config` and `slice_config`. When the convolution has a bias, set `conv_config.weights_dtype`, and pass the
+    same `conv_config` to ``ttnn.prepare_conv_bias``.
 
     Keyword Args:
         weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
