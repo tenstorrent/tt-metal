@@ -28,13 +28,21 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .basemanager_source import BaseManagerRolloutBatchSource, make_peft_weight_sync_hook
+    from .basemanager_source import (
+        QWEN3_LORA_TARGETS,
+        BaseManagerRolloutBatchSource,
+        make_peft_weight_sync_hook,
+        resolve_hf_dir,
+    )
     from .bridge_client import RLBridgeClient
-    from .ttt_lora_grpo import QWEN3_LORA_TARGETS, resolve_hf_dir
 except ImportError:
-    from basemanager_source import BaseManagerRolloutBatchSource, make_peft_weight_sync_hook
+    from basemanager_source import (
+        QWEN3_LORA_TARGETS,
+        BaseManagerRolloutBatchSource,
+        make_peft_weight_sync_hook,
+        resolve_hf_dir,
+    )
     from bridge_client import RLBridgeClient
-    from ttt_lora_grpo import QWEN3_LORA_TARGETS, resolve_hf_dir
 
 logger = logging.getLogger(__name__)
 

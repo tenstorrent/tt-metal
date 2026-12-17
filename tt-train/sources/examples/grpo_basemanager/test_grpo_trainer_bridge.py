@@ -34,7 +34,6 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import bridge_client
-import ttt_lora_grpo
 
 
 # ---------------------------------------------------------------------------
@@ -763,12 +762,8 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                 optimizer_dict={"type": "AdamW"},
             )
 
-    def test_multiturn_loss_mask_matches_prepare_shifted_sample_bit_for_bit(self) -> None:
+    def test_multiturn_loss_mask_and_shift_alignment(self) -> None:
         sample = _make_multiturn_sample(seq_len=14, mask_positions=[0, 2, 3, 7, 8, 13])
-        ref = ttt_lora_grpo.prepare_shifted_sample(sample, pad_token_id=99)
-        assert ref is not None
-        ref_inputs, ref_targets, ref_comp_mask, ref_old_nlog, ref_n_comp = ref
-
         scored = self.bms.pack_wire_samples_to_scored_batch([sample])
         rollout = scored.rollout
 
@@ -777,14 +772,21 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
         )
         old_np = self.gt.place_old_nlog_probs(rollout.prompts, rollout.completions, rollout.logprobs, Tp)
 
-        self.assertEqual(Tp, ref_inputs.shape[1])
-        np.testing.assert_array_equal(inputs, ref_inputs)
-        np.testing.assert_array_equal(targets, ref_targets)
-        np.testing.assert_array_equal(mask_np, ref_comp_mask.astype(np.float32))
-        np.testing.assert_allclose(old_np, ref_old_nlog)
-        self.assertEqual(int(mask_np.sum()), ref_n_comp)
+        self.assertEqual(Tp, 32)
+        np.testing.assert_array_equal(inputs[0, :13], sample.input_ids[:-1].astype(np.uint32))
+        np.testing.assert_array_equal(inputs[0, 13:], np.full(19, 99, dtype=np.uint32))
+        np.testing.assert_array_equal(targets[0, :13], sample.input_ids[1:].astype(np.uint32))
+        np.testing.assert_array_equal(targets[0, 13:], np.full(19, 99, dtype=np.uint32))
+
+        expected_mask = np.zeros((1, 32), dtype=np.float32)
+        expected_mask[0, :13] = sample.completion_mask[1:].astype(np.float32)
+        np.testing.assert_array_equal(mask_np, expected_mask)
+
+        expected_old = np.zeros((1, 32), dtype=np.float32)
+        expected_old[0, :13] = (-sample.old_log_probs[1:]).astype(np.float32)
+        np.testing.assert_allclose(old_np, expected_old)
         # Position 0 of sample was True, so shifted mask must have excluded it (5 tokens remain).
-        self.assertEqual(ref_n_comp, 5)
+        self.assertEqual(int(mask_np.sum()), 5)
 
     def test_prebuilt_lora_model_skips_setup_and_optimizes_only_trainable_params(self) -> None:
         model = _FakeLoraModel(run_mode="EVAL")

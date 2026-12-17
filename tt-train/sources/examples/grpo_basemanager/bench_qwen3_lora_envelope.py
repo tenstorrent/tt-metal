@@ -29,9 +29,9 @@ from typing import Any
 import numpy as np
 
 try:
-    from .ttt_lora_grpo import QWEN3_LORA_TARGETS, resolve_hf_dir
+    from .basemanager_source import QWEN3_LORA_TARGETS, resolve_hf_dir
 except ImportError:
-    from ttt_lora_grpo import QWEN3_LORA_TARGETS, resolve_hf_dir
+    from basemanager_source import QWEN3_LORA_TARGETS, resolve_hf_dir
 
 logger = logging.getLogger(__name__)
 

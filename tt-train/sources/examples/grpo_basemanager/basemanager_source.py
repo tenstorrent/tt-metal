@@ -30,6 +30,27 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+QWEN3_LORA_TARGETS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
+def resolve_hf_dir(model_ref: str) -> Path:
+    """Resolve a local HuggingFace checkpoint directory or download from HuggingFace Hub."""
+    local = Path(model_ref)
+    if local.is_dir():
+        return local
+    from huggingface_hub import snapshot_download
+
+    logger.info("Resolving HuggingFace repo %s via snapshot_download...", model_ref)
+    return Path(snapshot_download(model_ref))
+
 
 def pack_wire_samples_to_scored_batch(
     samples: list[WireSample],
