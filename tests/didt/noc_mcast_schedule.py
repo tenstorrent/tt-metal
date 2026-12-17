@@ -16,7 +16,10 @@ two multicasts of a launch pass through the same router of its NOC:
   the DRAM column and the Ethernet and PCIe rows when it wraps, carry that hop only: no Tensix core sends or receives
   there, and a row (column) has one hop across each such gap;
 - each corner's fan-out (the grid, its own row and column, the opposite ones) runs alone: the grid multicast crosses
-  every router.
+  every router;
+- the sweep launches (sweep_launches) have one multicast per row, per column or per two-row band, each inside its own
+  rows or column: a row's multicast wraps around its row, a column's around its column, and a band's sender sits in
+  the row its NOC enters the band from (NOC0 the top, NOC1 the bottom), so its route never leaves the band.
 The same page: a multicast whose rectangle holds only its sender never completes with path reservation
 (NOC_CMD_BRCST_SRC_INCLUDE). No group is one.
 """
@@ -113,15 +116,18 @@ def hop_launches(gx, rows, noc):
 
 
 def mcast_windows(gx, rows, noc, fanout_entries, max_entries):
-    """The multicast case's launches on noc, in order: the hop chains' (hop_launches), then each corner alone, its
-    fan-out's entries in batches of at most max_entries. Every source's entries are its hops first (as many for every
-    core), then its fan-out, so each launch reads the same offset of every sender's list. fanout_entries: corner ->
-    how many entries its fan-out has."""
+    """The multicast case's launches on noc, in order: the hop chains' (hop_launches), the sweep launches
+    (sweep_launches), then each corner alone, its fan-out's entries in batches of at most max_entries. Every source's
+    entries are its hops first (as many for every core), then its one group of a sweep launch or its fan-out, so each
+    launch reads the same offset of every sender's list. fanout_entries: corner -> how many entries its fan-out has."""
     hops = len(hop_targets(0, 0, gx, rows, noc))
     launches = hop_launches(gx, rows, noc) if hops else []
     windows = [
         Window(0, hops, frozenset(launch), f"hops {i + 1} of {len(launches)}") for i, launch in enumerate(launches)
     ]
+    for label, groups in sweep_launches(gx, rows, noc):
+        size = max(len(cores) for _, cores in groups.values())
+        windows.append(Window(hops, size, frozenset(groups), label))
     for c in corners(gx, rows):
         n = fanout_entries.get(c, 0)
         batches = -(-n // max_entries)
@@ -135,3 +141,47 @@ def mcast_windows(gx, rows, noc, fanout_entries, max_entries):
                 )
             )
     return windows
+
+
+def sweep_launches(gx, rows, noc):
+    """The sweep launches of the multicast case on noc, as (label, {sender: (shape, cores)}): one multicast along every
+    row, one down every column, then two-row bands (rows 0-1, 2-3 ..., then 1-2, 3-4 ...), so that every router of the
+    grid splits a multicast along its row and down its column, not only the corners' rows and columns. Each launch
+    has one sender per row, column or band, whose multicast stays inside its own rows or column, so no two multicasts
+    of a launch pass the same router. A band's sender is in its top row on NOC0 and its bottom row on NOC1, the row
+    the NOC enters the band from. No sender is a corner or a sender of another launch, so each sender's list is its
+    hops and one group."""
+    used = set(corners(gx, rows))
+
+    def pick(y, start):
+        """The first core of row y from column start on, wrapping, that sends nothing else."""
+        for k in range(gx):
+            x = (start + k) % gx
+            if (x, y) not in used:
+                used.add((x, y))
+                return x, y
+        return None
+
+    launches = []
+    groups = {}
+    for y in range(rows):
+        s = pick(y, (5 * y + 2) % gx)
+        if s is not None and gx > 1:
+            groups[s] = ("sweep row", {(i, y) for i in range(gx)})
+    launches.append(("rows", groups))
+    groups = {}
+    for x in range(gx):
+        column = [(x, (3 * x + 1 + k) % rows) for k in range(rows)]
+        sender = next((c for c in column if c not in used), None)
+        if sender is not None and rows > 1:
+            used.add(sender)
+            groups[sender] = ("sweep column", {(x, j) for j in range(rows)})
+    launches.append(("columns", groups))
+    for half, first in enumerate((0, 1)):
+        groups = {}
+        for top in range(first, rows - 1, 2):
+            s = pick(top if noc == 0 else top + 1, (4 * top + 7) % gx)
+            if s is not None:
+                groups[s] = ("sweep band", {(i, j) for i in range(gx) for j in (top, top + 1)})
+        launches.append((f"bands {half + 1} of 2", groups))
+    return [(label, groups) for label, groups in launches if groups]

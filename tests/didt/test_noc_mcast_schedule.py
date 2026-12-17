@@ -18,6 +18,7 @@ from tests.didt.noc_mcast_schedule import (
     hop_routers,
     hop_targets,
     mcast_windows,
+    sweep_launches,
 )
 
 GRIDS = [(13, 10), (14, 10), (12, 10), (13, 5), (7, 10), (13, 2), (13, 1), (1, 10), (2, 2)]
@@ -84,7 +85,14 @@ def test_each_corner_fans_out_alone_after_the_hops(noc):
     hops = [w for w in windows if w.label.startswith("hops")]
     assert [(w.offset, w.size) for w in hops] == [(0, 2)] * 5
     assert sorted(c for w in hops for c in w.senders) == sorted((x, y) for x in range(13) for y in range(10))
-    rest = windows[len(hops) :]
+    sweeps = windows[len(hops) : len(hops) + 4]
+    assert [(w.label, w.offset, w.size, len(w.senders)) for w in sweeps] == [
+        ("rows", 2, 13, 10),
+        ("columns", 2, 10, 13),
+        ("bands 1 of 2", 2, 26, 5),
+        ("bands 2 of 2", 2, 26, 4),
+    ]
+    rest = windows[len(hops) + len(sweeps) :]
     for corner, batches in zip(corners(13, 10), (rest[i : i + 3] for i in range(0, len(rest), 3))):
         assert [(w.offset, w.size, w.senders) for w in batches] == [
             (o, s, {corner}) for o, s in ((2, 64), (66, 64), (130, 50))
@@ -177,3 +185,63 @@ def test_the_unicast_senders_cover_every_path_every_tensix_core_would(harvested)
     layout = [(t, everything(t) if t in full else ethernet_and_next(t)) for t in tensix]
     got = router_paths(layout + [(e, everything(e)) for e in ETHERNET])
     assert len(full) == 20 and not wanted - got, sorted(wanted - got)[:8]
+
+
+@pytest.mark.parametrize("noc", [0, 1])
+@pytest.mark.parametrize("gx,rows", GRIDS)
+def test_sweep_senders_are_no_corners_and_send_in_one_launch(gx, rows, noc):
+    """Each sender's list is its hops and one group, so the launch windows line up."""
+    senders = [s for _, groups in sweep_launches(gx, rows, noc) for s in groups]
+    assert len(senders) == len(set(senders)) and not set(senders) & set(corners(gx, rows))
+    for _, groups in sweep_launches(gx, rows, noc):
+        for (x, y), (_, cores) in groups.items():
+            assert (x, y) in cores and all(0 <= cx < gx and 0 <= cy < rows for cx, cy in cores)
+
+
+@pytest.mark.parametrize("noc", [0, 1])
+def test_every_row_and_column_has_a_sweep_and_every_row_a_band(noc):
+    launches = dict(sweep_launches(13, 10, noc))
+    assert sorted(y for _, y in launches["rows"]) == list(range(10))
+    assert sorted(x for x, _ in launches["columns"]) == list(range(13))
+    band_rows = [
+        min(y for _, y in cores) for half in ("bands 1 of 2", "bands 2 of 2") for _, cores in launches[half].values()
+    ]
+    assert sorted(band_rows) == list(range(9))  # a band starting at every row but the last
+
+
+def mcast_routers(sender, cores, noc, columns):
+    """The routers a multicast from logical core sender to the rectangle of cores passes, on Blackhole's torus: the
+    route to the corner its NOC enters by (NOC0 the top-left, routed east then south; NOC1 the bottom-right, north
+    then west), then every router of the rectangle, the non-worker columns between its cores included."""
+    phys = lambda c: (columns[c[0]], c[1] + 2)
+    xs, ys = [phys(c)[0] for c in cores], [phys(c)[1] for c in cores]
+    entry = (min(xs), min(ys)) if noc == 0 else (max(xs), max(ys))
+    (x, y), step = phys(sender), 1 if noc == 0 else -1
+    routers = {(x, y)}
+    for axis in (0, 1) if noc == 0 else (1, 0):
+        while (x, y)[axis] != entry[axis]:
+            x, y = ((x + step) % NOC_COLUMNS, y) if axis == 0 else (x, (y + step) % NOC_ROWS)
+            routers.add((x, y))
+    return routers | {(i, j) for i in range(min(xs), max(xs) + 1) for j in range(min(ys), max(ys) + 1)}
+
+
+@pytest.mark.parametrize("noc", [0, 1])
+@pytest.mark.parametrize("harvested", [(), (4,), (13,), (1,), (16,), (7, 10)])
+def test_sweep_multicasts_share_no_router_in_a_launch(harvested, noc):
+    """The Blackhole path-reservation rule for the sweep launches: every multicast stays inside its own rows or
+    column, its route to the rectangle included."""
+    columns = [c for c in TENSIX_COLUMNS if c not in harvested]
+    for label, groups in sweep_launches(len(columns), 10, noc):
+        used = {}
+        for sender, (_, cores) in groups.items():
+            for router in mcast_routers(sender, cores, noc, columns):
+                assert used.setdefault(router, sender) == sender, f"{label}: {sender} and {used[router]} pass {router}"
+
+
+def test_a_band_sent_from_the_wrong_row_would_cross_the_others():
+    """The check above can fail: on NOC1 a band's sender in its top row reaches the band round the whole column."""
+    columns = TENSIX_COLUMNS[:7] + TENSIX_COLUMNS[8:]
+    band = {(i, j) for i in range(13) for j in (2, 3)}
+    outside = (columns[0], 6)  # NOC row 6: logical row 4, two rows below the band's rows 2-3 (NOC rows 4-5)
+    assert outside in mcast_routers((0, 2), band, 1, columns)
+    assert outside not in mcast_routers((0, 3), band, 1, columns)

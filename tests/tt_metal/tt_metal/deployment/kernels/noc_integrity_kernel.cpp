@@ -222,9 +222,10 @@ static bool mcast_slice(
     uint32_t num_dests,
     bool loopback,
     bool last_linked,
+    bool back_to_back,
     uint64_t timeout_cycles) {
     for (uint32_t offset = 0; offset < slice_bytes; offset += packet_bytes) {
-        if (!linked && offset > 0 && !wait_writes_flushed(timeout_cycles)) {
+        if (!linked && !back_to_back && offset > 0 && !wait_writes_flushed(timeout_cycles)) {
             return false;
         }
         const uint32_t len = slice_bytes - offset < packet_bytes ? slice_bytes - offset : packet_bytes;
@@ -315,6 +316,7 @@ static bool run_mcast(
     volatile uint32_t* rb) {
     const bool flags = mcast_sync & NOC_MCAST_SYNC_FLAG;
     const bool atomics = mcast_sync & NOC_MCAST_SYNC_ATOMIC;
+    const bool back_to_back = mcast_sync & NOC_MCAST_SYNC_BACK_TO_BACK;
     const uint32_t slot_bytes = slice_size + (mcast_sync ? NOC_MCAST_SYNC_BYTES : 0);
     volatile uint32_t* flag_src = progress + NOC_PROGRESS_FLAG_SRC;
     volatile uint32_t* zero_src = progress + NOC_PROGRESS_ZERO_SRC;
@@ -400,9 +402,10 @@ static bool run_mcast(
                             num_dests,
                             loopback,
                             flags,
+                            back_to_back,
                             timeout_cycles);
                         if (ok && flags) {  // unlinked: the data is acked before its flag goes out
-                            ok = linked || wait_writes_flushed(timeout_cycles);
+                            ok = linked || back_to_back || wait_writes_flushed(timeout_cycles);
                             if (ok) {
                                 mcast_flag((uint32_t)flag_src, flag_dst, vc, num_dests, loopback);
                             }
@@ -487,7 +490,8 @@ static bool run_mcast(
                     }
                     for (uint32_t k = 0; k < NOC_MCAST_ATOMIC_INCS; k++) {
                         noc_semaphore_inc_multicast(counter_dst, 1, acks, noc_index, vc);
-                        if (!wait_atomics_flushed(timeout_cycles)) {
+                        if ((!back_to_back || k + 1 == NOC_MCAST_ATOMIC_INCS) &&
+                            !wait_atomics_flushed(timeout_cycles)) {
                             abort_on_timeout(progress, first, NOC_STATUS_WRITE_TIMEOUT, NOC_PATTERN_ATOMIC, iter, txn);
                             return false;
                         }

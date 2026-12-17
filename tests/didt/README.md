@@ -175,7 +175,10 @@ unicast steps run every transaction type at burst 1 and then at burst 8 (how man
 acks), their failure lines naming the burst. In `nd:noc-from-tensix-unicast`, 20 Tensix cores, two in every row on two
 diagonals, write to every destination, and every other core to every Ethernet core and the next core in its row; with
 the Ethernet step that exercises every router path that every Tensix core writing to every destination would, which
-`tests/didt/test_noc_mcast_schedule.py` checks on a model of Blackhole's NOC routing.
+`tests/didt/test_noc_mcast_schedule.py` checks on a model of Blackhole's NOC routing. `nd:noc-from-tensix-multicast`
+adds launches in which one core per row, column or two-row band multicasts to it, so every router splits a multicast,
+and both multicast steps run each pass one at a time and then again back to back (several in flight, one barrier per
+chain); their failure lines say when a pair failed in one round only.
 `nd:noc-from-eth-unicast` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
 `nd_report`, needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet
 kernels the runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same

@@ -133,6 +133,9 @@ enum : uint32_t {
 enum : uint32_t {
     NOC_MCAST_SYNC_FLAG = 1u << 0,
     NOC_MCAST_SYNC_ATOMIC = 1u << 1,
+    // Several in flight, as kernels that send several multicasts before one barrier: unlinked packets, the flag and the
+    // atomic increments go out back to back, with one barrier per chain instead of one per packet
+    NOC_MCAST_SYNC_BACK_TO_BACK = 1u << 2,
     NOC_MCAST_COUNTER_OFFSET = 16,
     NOC_MCAST_SYNC_BYTES = 64,
     NOC_MCAST_ATOMIC_INCS = 4,
