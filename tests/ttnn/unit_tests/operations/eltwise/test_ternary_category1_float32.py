@@ -333,26 +333,25 @@ def test_lerp(device):
         -3.4028e38 and overflows, a + weight * (b - a) = -3.1901e38 does not.
 
     Blackhole evaluates 2 * (a / 2 + weight * (b / 2 - a / 2)), which does not
-    overflow where the result is finite, so it has no overflow stage. Every
-    halved value flushes below 2^-126, which is below 2^-125 at full scale.
-    e(x) is floor(log2(abs(x))); the multiply-add drops a product whose
-    factors' exponents sum below -127, here weight and (b - a) / 2.
+    overflow where the result is finite, where abs(a) and abs(b) are both at
+    least 2^-125, since halving them is exact there. Elsewhere it evaluates
+    a + weight * (b - a), which cannot overflow when a or b is that small.
+    Every halved value flushes below 2^-126, which is below 2^-125 at full
+    scale. e(x) is floor(log2(abs(x))); the multiply-add drops a product whose
+    factors' exponents sum below -127, here weight and (b - a) / 2 at half
+    scale, weight and b - a at full scale. t is 2^-125 at half scale and
+    2^-126 at full scale.
 
     | # | Stage                       | Range                           | Device returns          |
     |---|-----------------------------|---------------------------------|-------------------------|
-    | 1 | a / 2 flushes               | 2^-126 <= abs(a) < 2^-125       | weight * b rounded, 0   |
-    |   |                             |                                 | where abs(b) or abs(    |
-    |   |                             |                                 | weight * b) < 2^-125;   |
-    |   |                             |                                 | whole range             |
-    | 2 | b - a underflows            | abs(b - a) < 2^-125             | a, whole range          |
-    | 3 | weight * (b - a) is dropped | e(weight) + e(b - a) < -126     | a, whole range          |
-    | 4 | result flushes              | abs(a + weight * (b - a))       | 0, where it disagrees   |
-    |   |                             | < 2^-125                        |                         |
+    | 1 | b - a underflows            | abs(b - a) < t                  | a, whole range          |
+    | 2 | weight * (b - a) is dropped | e(weight) + e(b - a) < -126,    | a, whole range          |
+    |   |                             | -127 at full scale              |                         |
+    | 3 | result flushes              | abs(a + weight * (b - a))       | 0, where it disagrees   |
+    |   |                             | < 2^-125, half scale only       |                         |
 
-        a = 1.1755e-38, b = 4.7020e-38, weight = 0.5: a / 2 flushes, so the
-        device returns weight * b = 2.3510e-38 where the golden is 2.9387e-38.
-        a = 2.3510e-38, b = 0, weight = 0.5: the result 1.1755e-38 is below
-        2^-125 at full scale, so the device returns 0.
+        a = 1.1755e-38, b = 4.7020e-38, weight = 0.5: a is below 2^-125, so
+        the device uses the full-scale form and returns 2.9387e-38.
     """
     input_a, input_b, input_weight = ternary_inputs(include_zero=True, dtype=torch.float32)
     result = _run(device, ttnn.lerp, input_a, input_b, input_weight)
@@ -392,36 +391,23 @@ def test_lerp(device):
 def _lerp_half_scale_stages(input_a, a64, b64, w64, difference, exact, failures):
     """Blackhole lerp's flush stages, see test_lerp. Each region excludes the
     ones before it, since a whole-range stage asserts on every position."""
-    input_half_flushes = (a64.abs() >= MIN_NORMAL_F32) & (a64.abs() < HALF_SCALE_MIN_NORMAL_F32)
-    end_half = torch.where(b64.abs() < HALF_SCALE_MIN_NORMAL_F32, torch.zeros_like(b64), b64)
-    weight_times_end = (w64 * end_half).to(torch.float32)
-    weight_times_end = torch.where(
-        weight_times_end.abs() < HALF_SCALE_MIN_NORMAL_F32, torch.zeros_like(weight_times_end), weight_times_end
-    )
-    difference_flushes = ~input_half_flushes & _subnormal(difference, HALF_SCALE_MIN_NORMAL_F32)
+    half_scale = (a64.abs() >= HALF_SCALE_MIN_NORMAL_F32) & (b64.abs() >= HALF_SCALE_MIN_NORMAL_F32)
+    difference_threshold = torch.where(half_scale, HALF_SCALE_MIN_NORMAL_F32, MIN_NORMAL_F32)
+    difference_flushes = (difference != 0) & (difference.abs() < difference_threshold)
     rounded_difference = difference.to(torch.float32).double()
     product_dropped = (
-        ~input_half_flushes
-        & ~difference_flushes
+        ~difference_flushes
         & (w64 != 0)
         & (rounded_difference != 0)
-        & (_exponent(w64) + _exponent(rounded_difference) < -126)
+        & (_exponent(w64) + _exponent(rounded_difference) < torch.where(half_scale, -126, -127))
     )
     return [
-        collapses_exception(
-            "a / 2 flushes",
-            input_half_flushes,
-            weight_times_end,
-            failures,
-            "device is expected to return weight * b, flushed below 2^-125, when a / 2 flushes to zero",
-            whole_region=True,
-        ),
         collapses_exception(
             "b - a underflows",
             difference_flushes,
             input_a,
             failures,
-            "device is expected to return a when (b - a) / 2 flushes to zero",
+            "device is expected to return a when b - a flushes to zero",
             whole_region=True,
         ),
         collapses_exception(
@@ -429,17 +415,37 @@ def _lerp_half_scale_stages(input_a, a64, b64, w64, difference, exact, failures)
             product_dropped,
             input_a,
             failures,
-            "device is expected to return a when the multiply-add drops weight * (b - a) / 2",
+            "device is expected to return a when the multiply-add drops weight * (b - a)",
             whole_region=True,
         ),
         collapses_exception(
             "result flushes",
-            _subnormal(exact, HALF_SCALE_MIN_NORMAL_F32),
+            half_scale & _subnormal(exact, HALF_SCALE_MIN_NORMAL_F32),
             torch.zeros_like(input_a),
             failures,
-            "device is expected to return 0 when the result is below 2^-125",
+            "device is expected to return 0 when the result is below 2^-125 at half scale",
         ),
     ]
+
+
+def test_lerp_small_input(device):
+    """ttnn.lerp where abs(a) is in [2^-126, 2^-125), with weights outside [0, 1].
+
+    Halving a there flushes it, so the device must not use the half-scale
+    form: it would return weight * b, off by (1 - weight) * a.
+
+        a = 1.4694e-38, b = -1.4694e-38, weight = 1000: exact -2.9373e-35.
+        a = 2^-126, b = 0, weight = -2^20: exact 1.2326e-32.
+    """
+    cases = torch.tensor([[1.4694e-38, -1.4694e-38, 1000.0], [2.0**-126, 0.0, -(2.0**20)]], dtype=torch.float32)
+    triples = cases.repeat(32 * 32 // len(cases), 1)
+    input_a, input_b, input_weight = (triples[:, i].reshape(32, 32).contiguous() for i in range(3))
+    result = _run(device, ttnn.lerp, input_a, input_b, input_weight)
+
+    a64, b64, w64 = (t.double() for t in (input_a, input_b, input_weight))
+    term = w64 * (b64 - a64)
+    exact = a64 + term
+    assert_term_scaled(exact, _golden(exact), result, a64, term, LERP_TERM_ULP, "lerp, small input")
 
 
 @pytest.mark.parametrize("value", ADDC_VALUES)

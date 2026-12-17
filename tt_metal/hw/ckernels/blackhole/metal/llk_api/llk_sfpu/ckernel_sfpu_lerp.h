@@ -35,6 +35,21 @@ sfpi_inline sfpi::vFloat _lerp_fast_bf16_rne_for_16b_store_(
     return sfpi::as<sfpi::vFloat>(bits);
 }
 
+// One row of lerp. The half-scale form 2 * (input / 2 + weight * (end / 2 - input / 2)) does not
+// overflow for weight in [0, 1], but halving a value below 2^-125 flushes it. Use it only where
+// input and end are both at least 2^-125 (biased exponent 2 or more), where halving is exact;
+// elsewhere use input + weight * (end - input), which cannot overflow when either is that small.
+sfpi_inline sfpi::vFloat _lerp_row_(
+    const sfpi::vFloat in0, const sfpi::vFloat in1, const sfpi::vFloat in2, const sfpi::vFloat half) {
+    const sfpi::vFloat in0_half = in0 * half;
+    const sfpi::vFloat diff_half = in1 * half - in0_half;
+    const sfpi::vFloat half_res = in2 * diff_half + in0_half;
+    sfpi::vFloat res = in2 * (in1 - in0) + in0;
+    v_if(sfpi::exexp(in0, sfpi::ExponentMode::Biased) >= 2 && sfpi::exexp(in1, sfpi::ExponentMode::Biased) >= 2) { res = half_res + half_res; }
+    v_endif;
+    return res;
+}
+
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void _calculate_lerp_half_scale_(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_in2, const uint dst_index_out) {
@@ -46,64 +61,33 @@ inline void _calculate_lerp_half_scale_(
     const auto off_in1 = dst_index_in1 * dst_tile_size_sfpi;
     const auto off_in2 = dst_index_in2 * dst_tile_size_sfpi;
     const auto off_out = dst_index_out * dst_tile_size_sfpi;
-    const sfpi::vFloat half = 0.5f;
+    // 0.5f built by a shift, so the compiler does not fold it into an in-place SFPMULI, which would
+    // need a copy of input each row.
+    const sfpi::vFloat half = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0x3f00U) << 16);
     // RNE constant, loaded once per call. Unassigned unless rounding, which also gates its use.
     sfpi::vUInt rne_bias;
     if constexpr (!is_fp32_dest_acc_en) {
         rne_bias = 0x7fffU;
     }
-    // out = 2 * (input / 2 + weight * (end / 2 - input / 2)): no overflow for weight in [0, 1].
-    // Rotated, one row per iteration, so no instruction reads the SFPMAD/SFPMULI result right before it.
-    sfpi::vFloat half_res;
-    {
-        const sfpi::vFloat in0 = sfpi::dst_reg[off_in0];
-        const sfpi::vFloat in0_half = in0 * 0.5f;
-        const sfpi::vFloat in1 = sfpi::dst_reg[off_in1];
-        const sfpi::vFloat in2 = sfpi::dst_reg[off_in2];
-        const sfpi::vFloat diff_half = in1 * half - in0_half;
-        half_res = in2 * diff_half + in0_half;
-    }
-    // Unroll 16 fills the SFPU's 16 replay slots for fp32; check the disassembly when changing the loop.
+    // Rotated, one row per iteration: each row's result is stored in the next iteration.
+    sfpi::vFloat res = _lerp_row_(sfpi::dst_reg[off_in0], sfpi::dst_reg[off_in1], sfpi::dst_reg[off_in2], half);
 #pragma GCC unroll 16
-    for (int d = 1; d < ITERATIONS - 1; d++) {
+    for (int d = 1; d < ITERATIONS; d++) {
         const sfpi::vFloat in0 = sfpi::dst_reg[off_in0 + 1];
-        sfpi::vFloat prev = half_res * 2.0f;
-        const sfpi::vFloat in0_half = in0 * 0.5f;
+        const sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + 1];
+        sfpi::vFloat prev = res;
         if constexpr (!is_fp32_dest_acc_en) {
             prev = _lerp_bf16_rne_for_16b_store_(prev, _lerp_bf16_rne_lsb_(prev), rne_bias);
         }
-        const sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + 1];
-        const sfpi::vFloat diff_half = in1 * half - in0_half;
         sfpi::dst_reg[off_out].mode(ADDR_MOD_5) = prev;
         // The store above advanced dest to row d.
         const sfpi::vFloat in2 = sfpi::dst_reg[off_in2];
-        half_res = in2 * diff_half + in0_half;
+        res = _lerp_row_(in0, in1, in2, half);
     }
-    {
-        // Last row: the store of the row before goes between the final scale back and its store, and
-        // for bf16 the last add of that row's rounding goes right after the last SFPMAD.
-        const sfpi::vFloat in0 = sfpi::dst_reg[off_in0 + 1];
-        sfpi::vFloat prev = half_res * 2.0f;
-        const sfpi::vFloat in0_half = in0 * 0.5f;
-        sfpi::vUInt prev_lsb;
-        if constexpr (!is_fp32_dest_acc_en) {
-            prev_lsb = _lerp_bf16_rne_lsb_(prev);
-            prev = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(prev) + rne_bias);
-        }
-        const sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + 1];
-        const sfpi::vFloat diff_half = in1 * half - in0_half;
-        const sfpi::vFloat in2 = sfpi::dst_reg[off_in2 + 1];
-        const sfpi::vFloat last_half_res = in2 * diff_half + in0_half;
-        if constexpr (!is_fp32_dest_acc_en) {
-            prev = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(prev) + prev_lsb);
-        }
-        sfpi::vFloat last = last_half_res * 2.0f;
-        sfpi::dst_reg[off_out].mode(ADDR_MOD_5) = prev;
-        if constexpr (!is_fp32_dest_acc_en) {
-            last = _lerp_bf16_rne_for_16b_store_(last, _lerp_bf16_rne_lsb_(last), rne_bias);
-        }
-        sfpi::dst_reg[off_out].mode(ADDR_MOD_5) = last;
+    if constexpr (!is_fp32_dest_acc_en) {
+        res = _lerp_bf16_rne_for_16b_store_(res, _lerp_bf16_rne_lsb_(res), rne_bias);
     }
+    sfpi::dst_reg[off_out].mode(ADDR_MOD_5) = res;
 }
 
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
