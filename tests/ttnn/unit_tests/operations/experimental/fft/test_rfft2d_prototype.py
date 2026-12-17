@@ -112,9 +112,8 @@ def rfft2d_proto_device(tx: "ttnn.Tensor") -> "tuple[ttnn.Tensor, ttnn.Tensor]":
 # layout for the correctness diff.  NOT on the perf hot path.
 # ─────────────────────────────────────────────────────────────────────
 
-def scipy2d_to_torch_rfft2(
-    out_re: torch.Tensor, out_im: torch.Tensor
-) -> torch.Tensor:
+
+def scipy2d_to_torch_rfft2(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.Tensor:
     """
     Convert our (B, N1, N2/2) scipy-packed-along-N2 output to
     torch.fft.rfft2's (B, N1, N2/2+1) complex layout.
