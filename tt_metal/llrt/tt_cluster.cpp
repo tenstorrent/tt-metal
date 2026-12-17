@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>  // for get
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -623,14 +625,27 @@ void Cluster::start_driver(umd::DeviceParams& device_params) const {
     this->driver_->start_device(device_params);
 }
 
+namespace {
+
+void quarantine_driver_until_exit(std::unique_ptr<tt::umd::Cluster> driver) {
+    static std::mutex quarantine_mutex;
+    static auto* quarantined_drivers = new std::vector<std::unique_ptr<tt::umd::Cluster>>();
+    std::lock_guard<std::mutex> lock(quarantine_mutex);
+    quarantined_drivers->push_back(std::move(driver));
+}
+
+}  // namespace
+
 Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
     if (this->skip_driver_close_on_destroy_ && this->target_type_ == TargetDevice::Silicon) {
         // After quiesce_for_soft_reset() (either parked awaiting/under AI-IP soft-reset, or timed out with
         // potentially active DMA), UMD's LocalChip::close_device() must not touch get_clock(), set_clock_state(),
-        // assert_risc_reset(), or unpin_or_unmap_sysmem() before process exit. The OS reclaims /dev/tenstorrent
-        // descriptors and KMD mappings when the process terminates.
-        (void)this->driver_.release();
+        // assert_risc_reset(), or unpin_or_unmap_sysmem() before process exit. Quarantine the driver until process
+        // exit; the OS reclaims /dev/tenstorrent descriptors and KMD mappings when the process terminates.
+        if (this->driver_) {
+            quarantine_driver_until_exit(std::move(this->driver_));
+        }
     } else if (this->driver_) {
         this->driver_->close_device();
     }

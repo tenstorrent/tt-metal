@@ -774,8 +774,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiTimesOutOnStuckKernelAndFailsSafely) {
                 : HalProgrammableCoreType::DISPATCH;
         bool found_blocked_dispatcher = false;
         for (const auto& diag : res.unquiesced_cores) {
-            if (diag.chip_id == cid &&
-                std::find(dispatch_cores.begin(), dispatch_cores.end(), diag.virtual_core) != dispatch_cores.end()) {
+            if (diag.chip_id == cid && dispatch_cores.contains(diag.virtual_core)) {
                 found_blocked_dispatcher = true;
                 EXPECT_EQ(diag.core_type, expected_dispatch_type);
                 EXPECT_EQ(diag.raw_status, dev_msgs::QUIESCE_STATUS_RUNNING);
