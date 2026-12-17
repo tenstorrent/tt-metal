@@ -392,7 +392,7 @@ def test_release_drops_what_c2s_mode_full_kept(tmp_path, monkeypatch):
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
-    pipeline._c2s, pipeline._c2s_late, pipeline._c2s_bound = "full", True, True
+    pipeline._c2s, pipeline._c2s_late, pipeline._c2s_bound, pipeline._c2s_sound_hold = "full", True, True, True
     pipeline._c2s_host, pipeline._c2s_held, pipeline._c2s_warm = object(), {(): object()}, frozenset({1024})
     monkeypatch.setattr(ta, "dispatch_record", [])
 

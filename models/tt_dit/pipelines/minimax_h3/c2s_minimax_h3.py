@@ -33,6 +33,8 @@ C2S_MODES = ("off", "coarse", "full")
 #: Forwards on the coarse grid, and the full grid's size as (numerator, denominator) of the coarse grid's.
 C2S_COARSE_FORWARDS = 2
 C2S_RATIO = (3, 2)
+#: Set to 1, a C2S request's sound waits for the full grid: the coarse forwards' sound steps are dropped (off unset).
+C2S_SOUND_HOLD_ENV = "MINIMAX_H3_FLASH_C2S_SOUND_HOLD"
 
 
 def c2s_mode(environ: Mapping[str, str]) -> str:
@@ -43,13 +45,21 @@ def c2s_mode(environ: Mapping[str, str]) -> str:
     return mode
 
 
+def c2s_sound_hold(environ: Mapping[str, str]) -> bool:
+    """Whether `C2S_SOUND_HOLD_ENV` is set to 1; unset is 0."""
+    value = environ.get(C2S_SOUND_HOLD_ENV, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{C2S_SOUND_HOLD_ENV}={value!r}: expected 0 or 1")
+    return value == "1"
+
+
 def coarse_size(latent_height: int, latent_width: int) -> tuple[int, int] | None:
     """The coarse grid of a full latent grid, or None when the full grid has no even grid at `C2S_RATIO`."""
     up, down = C2S_RATIO
     if latent_height % up or latent_width % up:
         return None
     size = latent_height * down // up, latent_width * down // up
-    return None if latent_height % 2 or latent_width % 2 or size[0] % 2 or size[1] % 2 else size
+    return None if latent_height % 2 or latent_width % 2 else size  # the coarse sizes are even: 2 * (size // 3)
 
 
 def coarse_sigmas(sigmas: torch.Tensor, ratio: float) -> torch.Tensor:

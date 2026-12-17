@@ -154,7 +154,16 @@ def _stage_pipeline(calls, pdd=None):
 
 
 def _run_lowres(
-    pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, frames=FRAMES, height=HEIGHT, condition=None, **job
+    pipeline,
+    scheduler,
+    audio_scheduler,
+    layout=None,
+    width=WIDTH,
+    frames=FRAMES,
+    height=HEIGHT,
+    condition=None,
+    audio=None,
+    **job,
 ):
     """`_denoise_lowres` on a request's noise, behind the full-size `condition` rows of a frame or reference job;
     `job` is what only such a job passes. With what it returns, whether `_first_pass` said the stage the request
@@ -165,7 +174,8 @@ def _run_lowres(
     )
     if condition is not None:
         noise = torch.cat([condition, noise])
-    audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    if audio is None:
+        audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
     steps = scheduler.num_inference_steps
     stage = pipeline._first_pass(
         layout, steps, frames, height, width, job.get("lowres_condition_rows"), job.get("lowres_job")

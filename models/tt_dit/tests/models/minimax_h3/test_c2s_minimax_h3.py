@@ -20,9 +20,11 @@ from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     C2S_ENV,
     C2S_MODES,
     C2S_RATIO,
+    C2S_SOUND_HOLD_ENV,
     c2s_mode,
     c2s_noise_rows,
     c2s_restore_rows,
+    c2s_sound_hold,
     coarse_sigmas,
     coarse_size,
     coarse_window,
@@ -266,6 +268,54 @@ def test_a_c2s_job_runs_two_coarse_forwards_then_returns_to_the_full_grid(monkey
     assert audio_rows is audio and torch.equal(audio, torch.full_like(audio, 2.0))
 
 
+@pytest.mark.parametrize("anchors", [(), ("first", "last")])
+def test_the_sound_hold_key_starts_the_sound_on_the_full_grid(monkeypatch, anchors):
+    """With `C2S_SOUND_HOLD_ENV` the coarse stage is the call it is without the key and the picture comes back the
+    same; the sound comes back as it went in, bit for bit, and goes on with an audio grid of the full-size count."""
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    start = _noise((40, 3), 11, torch.float32)
+    kinds = ["audio"] + ["anchored-image"] * len(anchors)
+    blocks = {"condition_spec": [("audio", 4)] + [("video", 24)] * len(anchors), "reference_kinds": kinds}
+    runs = []
+    for hold in (False, True):
+        calls = []
+        pipeline = _flash_stage_pipeline(calls)
+        pipeline._c2s_sound_hold, pipeline.audio_shift, pipeline.flash_layout = hold, 3.0, SimpleNamespace(gate=0.25)
+        condition, lowres_condition = _picture_rows(anchors)
+        _layout_, _video, audio, result = _run_lowres(
+            pipeline,
+            _video_scheduler(),
+            _scheduler(3.0, 7),
+            layout=_voice_layout(anchors, HEIGHT, WIDTH),
+            height=HEIGHT,
+            width=WIDTH,
+            condition=condition,
+            audio=start.clone(),
+            lowres_condition_rows=lowres_condition if anchors else None,
+            lowres_job=(_voice_layout(anchors, *LOW), blocks),
+        )
+        runs.append((calls, audio, result))
+    (plain_calls, plain_audio, plain), (calls, stepped, held) = runs
+
+    # The coarse stage: one call on the same rows and the same two grids, and the stand-in stepped the sound in it.
+    assert len(calls) == len(plain_calls) == 1
+    assert torch.equal(calls[0][2], plain_calls[0][2])
+    for ours, theirs in zip(calls[0][3:5], plain_calls[0][3:5]):
+        assert torch.equal(ours.sigmas, theirs.sigmas) and torch.equal(ours.timesteps, theirs.timesteps)
+    assert torch.equal(stepped, plain_audio) and torch.equal(stepped, start + 2.0)
+    # The picture and its grid are the ones of the run without the key.
+    assert torch.equal(held[0], plain[0]) and torch.equal(held[2].sigmas, plain[2].sigmas)
+    assert held[2].num_inference_steps == 4
+
+    # Without the key the stepped sound goes on, on the tail of the request's audio grid.
+    assert plain[1] is plain_audio and float(plain[3].sigmas[0]) < 1.0
+    # With it the start rows go on, on Flash's 4-forward grid under the audio shift.
+    assert torch.equal(held[1], start)
+    assert held[3].num_inference_steps == 4 and float(held[3].sigmas[0]) == 1.0
+    assert torch.equal(held[3].sigmas, pipeline.contract(4).modality_sigmas(3.0))
+    assert held[3].sigmas.tolist() == pytest.approx([1.0, 0.8654, 0.4362, 0.1020, 0.0], abs=1e-4)
+
+
 def test_a_c2s_job_on_a_latent_with_no_coarse_grid_runs_one_pass_at_full_size():
     calls = []
     pipeline = _flash_stage_pipeline(calls)
@@ -378,6 +428,37 @@ def test_c2s_runs_only_for_a_6_forward_job_with_a_voice_and_anchored_pictures(
     # The next job is judged on its own.
     monkeypatch.delenv(C2S_ENV, raising=False)
     assert pipeline("a prompt", **request_) == "off"
+
+
+def test_the_sound_hold_key_is_0_or_1_and_unset_is_off(expect_error):
+    assert not c2s_sound_hold({}) and not c2s_sound_hold({C2S_SOUND_HOLD_ENV: "0"})
+    assert c2s_sound_hold({C2S_SOUND_HOLD_ENV: "1"})
+    with expect_error(ValueError, C2S_SOUND_HOLD_ENV):
+        c2s_sound_hold({C2S_SOUND_HOLD_ENV: "yes"})
+
+
+@pytest.mark.parametrize(
+    "mode, hold, held",
+    [("coarse", None, False), ("coarse", "0", False), ("coarse", "1", True), ("full", "1", True), (None, "1", False)],
+)
+def test_the_sound_hold_key_counts_only_for_a_request_that_runs_c2s(monkeypatch, mode, hold, held):
+    for name, value in ((C2S_ENV, mode), (C2S_SOUND_HOLD_ENV, hold)):
+        monkeypatch.delenv(name, raising=False) if value is None else monkeypatch.setenv(name, value)
+    pipeline = _gate_pipeline(monkeypatch)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", lambda self, prompt, **kwargs: self._c2s_sound_hold)
+    assert pipeline("a prompt", **_FIRST_LAST_VOICE) is held
+    # A request C2S does not run for goes without it, and so does a warm-up.
+    assert pipeline("a prompt", references=[_FIRST, _LAST]) is False
+    pipeline._warming = True
+    assert pipeline("a prompt", **_FIRST_LAST_VOICE) is False
+
+
+def test_a_bad_sound_hold_value_is_refused_before_the_base_call(monkeypatch, expect_error):
+    monkeypatch.setenv(C2S_ENV, "coarse")
+    monkeypatch.setenv(C2S_SOUND_HOLD_ENV, "yes")
+    pipeline = _gate_pipeline(monkeypatch)
+    with expect_error(ValueError, C2S_SOUND_HOLD_ENV):
+        pipeline("a prompt", **_FIRST_LAST_VOICE)
 
 
 def test_a_warm_up_never_runs_c2s(monkeypatch):

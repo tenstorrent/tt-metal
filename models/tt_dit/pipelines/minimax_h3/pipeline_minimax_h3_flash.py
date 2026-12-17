@@ -25,9 +25,11 @@ from .c2s_minimax_h3 import (
     C2S_COARSE_FORWARDS,
     C2S_ENV,
     C2S_RATIO,
+    C2S_SOUND_HOLD_ENV,
     c2s_mode,
     c2s_noise_rows,
     c2s_restore_rows,
+    c2s_sound_hold,
     coarse_size,
     coarse_window,
     local_block_mask,
@@ -114,7 +116,7 @@ _ADOPT_SAVES = (
     "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active bucket_ladder".split()
 )
 _FLASH_STATE = "flash_subfolder flash_dir flash_layout _flash_config _flash_digest _flash_time_embedding".split()
-_C2S_STATE = "_c2s _c2s_late _c2s_host _c2s_held _c2s_bound _c2s_warm".split()
+_C2S_STATE = "_c2s _c2s_late _c2s_sound_hold _c2s_host _c2s_held _c2s_bound _c2s_warm".split()
 
 
 @dataclass(frozen=True)
@@ -330,6 +332,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
     _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
     _c2s_late = False  # mode full: whether the request at hand has its coarse stage, so its late forwards run local
+    _c2s_sound_hold = False  # `C2S_SOUND_HOLD_ENV` for the request at hand: its sound waits for the full grid
     _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
     _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
     _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
@@ -566,6 +569,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                     f"{C2S_ENV}={self._c2s} does not run for this request: {reason}; it runs as with the key off"
                 )
                 self._c2s = "off"
+        self._c2s_sound_hold = self._c2s != "off" and c2s_sound_hold(os.environ)
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
@@ -602,6 +606,26 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             return super()._lowres_handoff(lowres_rows, noise_rows, sigma, video_shape, last)
         logger.info(f"C2S: the video returns to the full grid at sigma {sigma} with the start noise's high band")
         return c2s_restore_rows(lowres_rows, noise_rows, sigma, *video_shape)
+
+    def _denoise_lowres(self, transformer, layout, prompt_embeds, video_rows, audio_rows, *args, stage, **kwargs):
+        """With `C2S_SOUND_HOLD_ENV` the sound of a C2S request waits for the full grid. The coarse stage runs as it
+        does without the key, so its picture is the same; the sound it stepped beside the coarse picture is dropped,
+        and the full-size forwards step the start noise on the audio grid of their own count."""
+        hold = self._c2s_sound_hold and isinstance(stage, tuple)
+        start = audio_rows.clone() if hold else None
+        video_rows, audio_rows, scheduler, audio_scheduler = super()._denoise_lowres(
+            transformer, layout, prompt_embeds, video_rows, audio_rows, *args, stage=stage, **kwargs
+        )
+        if not hold:
+            return video_rows, audio_rows, scheduler, audio_scheduler
+        forwards = len(scheduler.timesteps)
+        held = MiniMaxH3Scheduler(shift=self.audio_shift)
+        held.set_timesteps(sigmas=self.contract(forwards).modality_sigmas(self.audio_shift))
+        logger.info(
+            f"{C2S_SOUND_HOLD_ENV}: the sound starts on the full grid, {forwards} forwards on audio sigmas "
+            f"{held.sigmas.tolist()}, not on the request's from {float(audio_scheduler.sigmas[0]):.4f}"
+        )
+        return video_rows, start, scheduler, held
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:
