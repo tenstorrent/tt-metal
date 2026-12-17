@@ -42,6 +42,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override token-embedding TP placement (llama only): "
         "replicated (default; sharding off) | vocab_parallel | feature_parallel",
     )
+    g.add_argument(
+        "--sdpa-backward",
+        dest="sdpa_backward",
+        type=str,
+        default=None,
+        metavar="MODE",
+        help="Override SDPA backward kernel (llama only): default | relay (Blackhole-only)",
+    )
 
     g = p.add_argument_group("Training overrides")
     g.add_argument("--batch-size", dest="batch_size", type=int, default=None, help="Override batch size")

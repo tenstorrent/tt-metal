@@ -88,7 +88,23 @@ void py_module_types(nb::module_& m) {
         nb::class_<ttml::ops::MoEGroupOutputs>(py_moe, "MoEGroupOutputs");
     }
     m.def_submodule("multi_head_utils");
-    m.def_submodule("attention");
+    {
+        auto py_attention = m.def_submodule("attention");
+        ttml::nanobind::util::export_enum<SDPABackward>(py_attention)
+            .def_static(
+                "from_string",
+                [](const std::string& s) {
+                    if (s == "default") {
+                        return SDPABackward::Default;
+                    }
+                    if (s == "relay") {
+                        return SDPABackward::Relay;
+                    }
+                    throw std::invalid_argument(
+                        fmt::format("Unknown sdpa_backward: '{}'. Supported values: [default, relay]", s));
+                },
+                nb::arg("name"));
+    }
     m.def_submodule("reshape");
     m.def_submodule("rmsnorm");
     m.def_submodule("sample");
@@ -445,13 +461,19 @@ void py_module(nb::module_& m) {
             [](const autograd::TensorPtr& query,
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
-               const std::optional<autograd::TensorPtr>& mask) -> autograd::TensorPtr {
-                return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
+               const std::optional<autograd::TensorPtr>& mask,
+               SDPABackward backward) -> autograd::TensorPtr {
+                return ttml::ops::scaled_dot_product_attention(
+                    query, key, value, mask, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, backward);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
-            nb::arg("mask") = std::nullopt);
+            nb::arg("mask") = std::nullopt,
+            nb::arg("backward") = SDPABackward::Default,
+            "Fused scaled dot-product attention. When mask is None, uses on-device causal masking.\n"
+            "backward selects the backward kernel (SDPABackward.Default or SDPABackward.Relay); Relay throws on\n"
+            "explicit masks and falls back to Default with a warning on unsupported devices, shapes, or layouts.");
         // Overload 2: mask as ttnn.Tensor (or None) - wrap it in autograd::Tensor
         // ttnn.Tensor wraps ttnn::Tensor, so we accept that type
         py_attention.def(
@@ -459,17 +481,23 @@ void py_module(nb::module_& m) {
             [](const autograd::TensorPtr& query,
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
-               const std::optional<ttnn::Tensor>& mask) -> autograd::TensorPtr {
+               const std::optional<ttnn::Tensor>& mask,
+               SDPABackward backward) -> autograd::TensorPtr {
                 std::optional<autograd::TensorPtr> mask_ptr = std::nullopt;
                 if (mask.has_value()) {
                     mask_ptr = autograd::create_tensor(mask.value(), false);
                 }
-                return ttml::ops::scaled_dot_product_attention(query, key, value, mask_ptr);
+                return ttml::ops::scaled_dot_product_attention(
+                    query, key, value, mask_ptr, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, backward);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
-            nb::arg("mask") = std::nullopt);
+            nb::arg("mask") = std::nullopt,
+            nb::arg("backward") = SDPABackward::Default,
+            "Fused scaled dot-product attention accepting a ttnn.Tensor mask (or None for on-device causal masking).\n"
+            "backward selects the backward kernel (SDPABackward.Default or SDPABackward.Relay); Relay throws on\n"
+            "explicit masks and falls back to Default with a warning on unsupported devices, shapes, or layouts.");
 
         py_attention.def(
             "scaled_dot_product_attention_composite",
