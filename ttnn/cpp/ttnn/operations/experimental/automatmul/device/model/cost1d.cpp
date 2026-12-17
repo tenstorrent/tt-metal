@@ -39,6 +39,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdlib>
+#include <functional>
 #include <exception>
 #include <limits>
 #include <map>
@@ -562,10 +563,28 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
     const Layout& lay = need_layout(lp);
     const double chb = noc::ch_bclk(f);
-    std::vector<std::pair<int, double>> slow;
+    // PLN2 (DESIGN.md 2.51): the door factor between kresp_clock's grid points. door_kresp's door time T(g) (cycles) is
+    // made non-increasing on the grid (§2.50); between grid points the factor of the grid point below, s(g_dn), scales
+    // with the channel time at f, capped by T(g_up), the door's time at the grid point above (its schedule is feasible
+    // at f < g_up). The door time in cycles is then non-increasing as f falls everywhere, not only on the grid:
+    // rounding f to the nearest grid point applied the factor of g_dn to the channel time at f > g_dn, a saw of up to
+    // +7 % in cycles at each half step as the clock fell (sub84 prep forced pcn 3 ibw 8 near: 17102 -> 16741 -> 16381
+    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz)
+    std::vector<std::pair<int, double>> slow_dn, slow_up;
+    const double g_up = kresp_grid(f, true), chb_up = noc::ch_bclk(g_up);
     if (!lb) {
-        slow = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, kresp_clock(f));
+        slow_dn = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, kresp_grid(f, false));
+        slow_up = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, g_up);
     }
+    const auto factor = [](const std::vector<std::pair<int, double>>& sl, int b) {
+        double s = 1.0;
+        for (const auto& [bk, v] : sl) {
+            if (bk == b) {
+                s = v;
+            }
+        }
+        return s;
+    };
     bool any = false;
     double ch = 0.0;
     for (int b = 0; b < 8; ++b) {
@@ -573,14 +592,11 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
         if (!rb) {
             continue;
         }
-        double s = 1.0;
-        for (const auto& [bk, v] : slow) {
-            if (bk == b) {
-                s = v;
-            }
-        }
-        const double v = s * double(ibw) * (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb)) +
-                         act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
+        const auto row = [&](double cb) {
+            return double(ibw) * (double(rb) / cb + double(rq) * req_occ(double(rb) / double(rq), cb));
+        };
+        const double door = std::min(factor(slow_dn, b) * row(chb), factor(slow_up, b) * row(chb_up));
+        const double v = door + act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
         if (!any || v > ch) {
             ch = v;
             any = true;
@@ -1658,6 +1674,16 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
 // fitted barrier tail. Debug hook 1D_ILSTV (_debug.py): "0" prices trb with DBK-1's tail as before (A / B only);
 // default on
 bool il_stv_enabled() { return debug::get_or("1D_ILSTV", "") != "0"; }
+// PLN2 (DESIGN.md 2.51, PLN-3): il_starve's clock grid (its feasibility envelope, in the price below). A numerical
+// resolution, not a fitted value: a price between grid points is il_starve's at the grid point above (an upper bound in
+// cycles: the door terms of up to one step more)
+constexpr double STV_F_STEP = 0.025;
+// the grid point at or above f (exact in integer MHz), at most F_MAX
+double stv_grid_up(double f) {
+    const double step_mhz = STV_F_STEP * 1e3;
+    const double g = std::ceil(std::nearbyint(f * 1e6) / (step_mhz * 1e3)) * step_mhz / 1e3;
+    return std::min(g, clk::F_MAX);
+}
 // a door column's four doors (banks 0-3 at x 0, 4-7 at x 9) share one request queue (request VC 1, §2.30)
 constexpr int IL_COL_DOORS = 4;
 
@@ -2736,7 +2762,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(rd_b))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
-        double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});  // (KRN RD1_IL / IL_DOORSLOT reprice it below)
+        // (KRN RD1_IL / IL_DOORSLOT reprice it below; rb_at: the same bounds at a clock g, for il_starve's envelope)
+        const auto rb_plain = [&](double g) {
+            return std::max({ld.link * FLc, nbmax * (double(rd_b) / (noc::CH_GBPS / g)), third});
+        };
+        double Rb = rb_plain(f);
+        std::function<double(double)> rb_at = rb_plain;
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
         double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT);
@@ -2749,33 +2780,38 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             // channel time plus REQ_A_RD per extra request; its door slots, each request held door_lat + its own
             // flits) and the reader chain with its split pieces (each further piece at RD1_WS cycles when set, else a
             // full IL_ISS)
-            double slot = 0.0, ch = 0.0;
-            // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt pages)
-            const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
-                                  ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
-            const double q0f = q0 * double(atb / 64 + 1);
-            // the cross tile's two pieces (RD1_IL), for the measured door floor
-            const bool xh = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
-            const double xp1 = rd1_il_half() ? double(w_tb / 2) : double(RD1_MAX), xp2 = double(w_tb) - xp1;
-            // a door's time per read of p bytes: the measured floor (PRV-10), or its bytes at the channel rate
-            const auto dr = [&](double p) { return std::max(noc::door_read_floor(p), p / (noc::CH_GBPS / f)); };
-            for (size_t b = 0; b < 8; ++b) {
-                if (per_door && il_door_measured()) {
-                    // 1D_ILDOOR=1 with IL_DOORSLOT: per door its reads at the measured floor by size (PRV-10)
-                    const double t0 = ld.nreq[b] - ld.nreq1[b], t1 = xh ? ld.nreq1[b] / 2.0 : ld.nreq1[b];
-                    slot = std::max({slot, t0 * dr(double(w_tb)) + q0 * dr(double(atb)),
-                                     xh ? t1 * (dr(xp1) + dr(xp2)) : t1 * dr(double(w_tb))});
-                } else if (per_door) {
-                    const double r0 = ld.nreq[b] - ld.nreq1[b] + q0, f0 = ld.nfl[b] - ld.nfl1[b] + q0f;
-                    slot = std::max({slot, (r0 * door_lat + f0) / double(noc::DOOR_RD),
-                                     (ld.nreq1[b] * door_lat + ld.nfl1[b]) / double(noc::DOOR_RD)});
-                } else {
-                    slot = std::max(slot, ((ld.nreq[b] + q0) * door_lat + ld.nfl[b] + q0f) / double(noc::DOOR_RD));
+            rb_at = [&](double g) {
+                double slot = 0.0, ch = 0.0;
+                // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt
+                // pages)
+                const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
+                                      ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+                const double q0f = q0 * double(atb / 64 + 1);
+                // the cross tile's two pieces (RD1_IL), for the measured door floor
+                const bool xh = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
+                const double xp1 = rd1_il_half() ? double(w_tb / 2) : double(RD1_MAX), xp2 = double(w_tb) - xp1;
+                // a door's time per read of p bytes: the measured floor (PRV-10), or its bytes at the channel rate
+                const auto dr = [&](double p) { return std::max(noc::door_read_floor(p), p / (noc::CH_GBPS / g)); };
+                for (size_t b = 0; b < 8; ++b) {
+                    if (per_door && il_door_measured()) {
+                        // 1D_ILDOOR=1 with IL_DOORSLOT: per door its reads at the measured floor by size (PRV-10)
+                        const double t0 = ld.nreq[b] - ld.nreq1[b], t1 = xh ? ld.nreq1[b] / 2.0 : ld.nreq1[b];
+                        slot = std::max({slot, t0 * dr(double(w_tb)) + q0 * dr(double(atb)),
+                                         xh ? t1 * (dr(xp1) + dr(xp2)) : t1 * dr(double(w_tb))});
+                    } else if (per_door) {
+                        const double r0 = ld.nreq[b] - ld.nreq1[b] + q0, f0 = ld.nfl[b] - ld.nfl1[b] + q0f;
+                        slot = std::max({slot, (r0 * door_lat + f0) / double(noc::DOOR_RD),
+                                         (ld.nreq1[b] * door_lat + ld.nfl1[b]) / double(noc::DOOR_RD)});
+                    } else {
+                        slot = std::max(slot, ((ld.nreq[b] + q0) * door_lat + ld.nfl[b] + q0f) / double(noc::DOOR_RD));
+                    }
+                    // REQ_A_RD 0.5 per extra request (MEAS_dm s10.6, §2.25)
+                    ch = std::max(ch, ld.bank[b] * (double(rd_b) / (noc::CH_GBPS / g)) +
+                                          (ld.nreq[b] - ld.bank[b]) * 0.5);
                 }
-                // REQ_A_RD 0.5 per extra request (MEAS_dm s10.6, §2.25)
-                ch = std::max(ch, ld.bank[b] * door_cyc + (ld.nreq[b] - ld.bank[b]) * 0.5);
-            }
-            Rb = std::max({ld.link_fl, ch, slot});
+                return std::max({ld.link_fl, ch, slot});
+            };
+            Rb = rb_at(f);
             const double ws = rd1_ws() >= 0.0 ? rd1_ws() : IL_ISS;
             double row = 0.0;
             for (const auto& [cols, xs] : ld.rrow) {
@@ -2817,16 +2853,62 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the bounds above, which hold at every clock <= f
         double c_stv = 0.0;
         if (stv && !t_il_lb) {
-            const double D = Rb / double(nb);
-            const double DF = D - D / double(n);  // the busiest door's block less the slowest reader's share
-            // the in0 block's bytes on the busiest bank (act_b) at the channel rate
-            const double D0w = din ? act_b / (noc::CH_GBPS / f) : 0.0;
-            const double Cw =
-                double(il_fifo_cap(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im)) * door_cyc / double(IL_COL_DOORS);
-            const IlStv s = il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, door_cyc, double(rq_blk), t_blk * fk,
-                                      reload * fk, cred * fk, mc0 * fk, fl0 * fk, L0 * fk, rd0 * fk);
-            read_end = std::max(read_end, s.read_end);
-            c_stv = s.c_last;
+            // PLN2 (DESIGN.md 2.51, PLN-3): il_starve's inputs at a clock g, in AICLK cycles. Every one is
+            // non-increasing in cycles as g falls (the door, channel and in0 read terms are bytes at CH_GBPS / g or a
+            // ns part; the link, issue, round trip, credit, multicast and compute terms are cycles), so il_starve's
+            // schedule at g is feasible at every clock below g (PLN's argument, §2.50). Its admission test (S enters
+            // the column queue when the backlog falls to C; an F block that arrives first is served first) is a race,
+            // not monotone: a few cycles decide whether S waits behind whole F blocks (trb_m32 pcn 1 ibw 32: in0 block
+            // 4's delivery 7 cycles earlier at 0.825 than at 0.85 GHz admits F's block 5 ahead of S, +2.5 k cycles).
+            // The price takes the feasibility bound: il_starve on the STV_F_STEP grid from the grid point at or above f
+            // up to F_MAX, the least in cycles (each grid point's schedule is feasible at f). Piecewise constant in
+            // cycles, so the price in cycles cannot rise as the clock falls
+            const int64_t cap_q = il_fifo_cap(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im);
+            const double atb_d = double(atb);
+            const auto stv_at = [&](double g) {
+                const double gk = g * 1e3;
+                const double dc = double(rd_b) / (noc::CH_GBPS / g);
+                const double Rg = rb_at(g);
+                const double D = Rg / double(nb);
+                const double DF = D - D / double(n);  // the busiest door's block less the slowest reader's share
+                // the in0 block's bytes on the busiest bank (act_b) at the channel rate
+                const double D0w = din ? act_b / (noc::CH_GBPS / g) : 0.0;
+                // PLN2 (PLN-3): the column queue drains at the busiest door's served rate, one read per Rg / nbmax
+                // cycles (the bound that sets D and DF: the response link, the channel or the door floor), not the
+                // channel's dc alone: with the link binding, dc shrank with the clock while DF did not, so the queue's
+                // capacity counted fewer of DF's reads at a lower clock
+                const double rd_cyc = nbmax > 0.0 ? std::max(dc, Rg / nbmax) : dc;
+                const double Cw = double(cap_q) * rd_cyc / double(IL_COL_DOORS);
+                // the in0 read at g (as r0 / rd0 / L0 above)
+                const double r0g =
+                    din ? std::min(atb_d * g / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
+                                   8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb) * effr0)
+                        : atb_d * g / in0_l1_page_cyc(cfg);
+                const double L0g = din ? noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, g)
+                                       : noc::at_clock_us(C::L_PAGE_L1, 0.0, g);
+                return il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, dc, double(rq_blk), t_blk * fk,
+                                 reload * fk, cred * fk, c2::mcast_us(double(B0), nmc, H, g, x2s) * gk,
+                                 c2::flag_us(H, g) * gk, L0g * gk, double(B0) / (r0g * 1e3) * gk);
+            };
+            IlStv s{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+            for (double g = stv_grid_up(f);; g = stv_grid_up(g + STV_F_STEP / 2)) {
+                const IlStv sg = stv_at(g);
+                if (!(sg.c_last > 0.0)) {  // (il_starve's unreachable empty result: no bound from this point)
+                    if (g >= clk::F_MAX) {
+                        break;
+                    }
+                    continue;
+                }
+                s.read_end = std::min(s.read_end, sg.read_end);
+                s.c_last = std::min(s.c_last, sg.c_last);
+                if (g >= clk::F_MAX) {
+                    break;
+                }
+            }
+            if (std::isfinite(s.c_last)) {
+                read_end = std::max(read_end, s.read_end);
+                c_stv = s.c_last;
+            }
         }
         IlOut o;
         // then the last block's compute (+ reload), or the compute chain alone (nb blocks back to back): the later

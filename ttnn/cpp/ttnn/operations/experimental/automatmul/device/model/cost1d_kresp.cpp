@@ -481,6 +481,14 @@ double kresp_clock(double f) {
     return cost::py_round(std::min(std::max(g, clk::F_MIN), clk::F_MAX), 3);
 }
 
+// PLN2 (DESIGN.md 2.51): the KRESP_F_STEP grid point at or below (up = false) / at or above (up = true) f, within
+// [F_MIN, F_MAX] (F_MAX itself a grid point, as kresp_clock's clamp makes it); f taken to the kHz
+double kresp_grid(double f, bool up) {
+    const double x = std::nearbyint(f * 1e6) / (KRESP_F_STEP * 1e6);
+    const double n = up ? std::ceil(x - 1e-9) : std::floor(x + 1e-9);
+    return cost::py_round(std::min(std::max(n * KRESP_F_STEP, clk::F_MIN), clk::F_MAX), 3);
+}
+
 namespace {
 // The doors' times at a kresp_clock grid point, made non-increasing in AICLK cycles as the clock falls (PLN, DESIGN
 // §2.50; FIT's trace, 2026-12-17). The links' capacity is LINK_B per AICLK cycle at every clock and a channel serves
