@@ -929,6 +929,18 @@ def test_a_datacopy_into_a_16_bit_dest_truncates(data_copy_type):
     assert out.flatten().float().tolist() == [1.0] * TILE
 
 
+def test_a_datacopy_rounds_where_the_mov_is_unmeasured():
+    """Blackhole does not set mov_truncates, so a Float16 copy, 10 bits in the
+    src register, rounds up into a bf16 Dest."""
+    out = get_golden(DataCopySpec(DataCopyType.A2D), BLACKHOLE).run(
+        [torch.full((TILE,), 1.0 + 2**-8 + 2**-10)],
+        DataFormat.Float16,
+        DataFormat.Float16_b,
+        dest_format=DataFormat.Float16_b,
+    )
+    assert out.flatten().float().tolist() == [1.0 + 2**-7] * TILE
+
+
 def test_a_second_operand_a_chain_never_reads_is_refused():
     """The single-tile path checks this the way run_l1 and the blocked path do."""
     with pytest.raises(  # allow-pytest.raises: host-only test

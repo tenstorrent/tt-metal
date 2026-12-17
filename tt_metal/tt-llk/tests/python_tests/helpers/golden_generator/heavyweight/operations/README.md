@@ -361,7 +361,7 @@ for tile in range(cfg.output_tiles):
         chain.then(
             unpack(cfg, source=In(0, tile), into=register, index=0),
             self.src_to_dest(cfg, lambda regs: regs[register],
-                             reads=(register,), into=Dest(tile), truncate=True),
+                             reads=(register,), into=Dest(tile), mov=True),
         )
     chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
 ```
@@ -374,8 +374,9 @@ there is no src register in it at all: a 32-bit input at `dest_acc=Yes` lands
 straight in Dest, where through SrcA a Float32 would lose mantissa and an Int32
 be refused. A kernel that always copies through a src register, as the
 Quasar datacopy test does, names it with `DataCopySpec(DataCopyType.A2D)` or
-`B2D`, which turns that branch off. The copy is a MOV, so `truncate=True`: into
-a 16-bit Dest it drops the low bits where an FPU result rounds. Worth more than
+`B2D`, which turns that branch off. The copy is a MOV, so `mov=True`: on Quasar,
+into a 16-bit Dest, it drops the low bits where an FPU result rounds.
+Wormhole and Blackhole round it, since their MOV is unmeasured. Worth more than
 it looks: because
 `dest_to_l1` really packs, a format-converting copy is **requantized onto the
 output lattice**, which a golden that only casts dtypes is not.

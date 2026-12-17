@@ -52,6 +52,7 @@ class Fpu:
         multiplier_srcA_bits: Optional[int] = None,
         dest_ties_away: Optional[bool] = None,
         low_mantissa_src_formats: Optional[FrozenSet[DataFormat]] = None,
+        mov_truncates: bool = False,
     ) -> None:
         # Mantissa bits the multiplier takes per phase, as (srcA, srcB).
         self.mantissa_split = mantissa_split
@@ -68,6 +69,10 @@ class Fpu:
         # is worth issuing. None where the FPU runs every requested phase
         # whatever the format.
         self.low_mantissa_src_formats = low_mantissa_src_formats
+
+        # Whether a MOV into a 16-bit Dest truncates. Off, it rounds like
+        # any other FPU write.
+        self.mov_truncates = mov_truncates
 
         self.l1 = l1
 
@@ -243,20 +248,20 @@ class Fpu:
         dest_format: DataFormat = DataFormat.Float32,
         current: Optional[torch.Tensor] = None,
         *,
-        truncate: bool = False,
+        mov: bool = False,
     ) -> torch.Tensor:
         """Write a math result into Dest.
 
         Rounded on the way *in*, not on the way out to L1, so a multi-pass op
-        passing `current` to accumulate rounds on every pass. With `truncate`
-        the low bits are dropped instead, as a MOVA2D or MOVB2D into a 16-bit
-        Dest does.
+        passing `current` to accumulate rounds on every pass. `mov` marks the
+        write as a MOVA2D or MOVB2D, which drops the low bits instead where
+        `mov_truncates` is set.
         """
         self.l1.check_dest_format(dest_format)
         if current is not None:
             values = self._accumulate(values, current)
         keep = DEST_MANTISSA_BITS.get(dest_format)
-        if truncate and keep is not None:
+        if mov and self.mov_truncates and keep is not None:
             # On the Dest grid now, so the rounding below has nothing to round.
             values = truncate_mantissa(values, keep)
         warn_dest_ties_unmodelled(
