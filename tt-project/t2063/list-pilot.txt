@@ -1,0 +1,1 @@
+/home/smarton/fasth3/data/t2062/out/j1/clip-srv-s42.mp4 t2063-pilot-srv-s42 subject_consistency /home/smarton/fasth3/data/t2063/score/pilot-srv-s42.log
