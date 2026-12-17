@@ -40,3 +40,15 @@ Next:
 - Next: guest box check for full50 and q4 (read only JSON + kits t1597/t1598/t1599); the "which arm goes where" note; as
   clips land: arms.tsv (box yyz2-c21u08 and commit 4f60c90b109a for lane arms), `deliver2028.py`, a `ROWS mallow harry
   (2/n)` note, `ttp obligation progress o1099`; hand-off `waiting` on the rc files with `finish2028.py` as finisher.
+
+## State at 17:56 PST (run 8199, after the 7th compaction)
+- The lane sender of 17:50 PST (`t2028-c21m`) was launched without `--step none`: it sat in blx04's stream check and sent nothing.
+  Stopped at 17:54 PST with `ttp detach --stop` and launched again as `t2028-c21n` (`--step none --idle-ok`, rc file
+  runs/8199/t2028-c21n.rc): lane broker job 358 (tag c21-rest-1) for lx4, hf8, fl6 on tree 4f60c90b109a.
+- Routing note posted 17:55 PST. Full H3 50 and old 10Eros can run only at blx04 (base H3 and q7a weight caches are nowhere
+  else); the blx04 chain `t2028-chain` still waits for the live stream to end.
+- Next: when `/home/smarton/fasth3/data/t2028/c21m.done` exists (or as arms land in out/lx, out/hf, out/fl): set rows d, e, h of
+  arms.tsv to box yyz2-c21u08, commit 4f60c90b109a and the lane job id; run
+  `timeout 230 python3 -I -B tt-project/t2028/deliver2028.py`; post `ROWS mallow harry (2/n)`; `ttp obligation progress o1099`.
+- Hand-off if blx04 is still held: `waiting`, retry_when on `test -e /home/smarton/fasth3/data/t2028/chain.done`, then deliver and
+  finish with finish2028.py (`--receipt o1099`, `--extra` with the real cell names).
