@@ -5362,18 +5362,15 @@ struct L1Links {
     };
     std::vector<Flow> flows;  // L1SAT: every (noc, source, destination, packet flits) with its packets
 };
-// L1SAT (DESIGN 2.43 L1SAT): the response VC buffer of a router input, in flits. Spec: ttsim-private noc_perf.h (16
-// flits per VC, as ttsim models the RTL; noc.hpp REQ_VC_BUF, N10 P16's request plateau of 16).
-constexpr int RESP_VC_BUF_FLITS = 16;
-// L1SAT: the wormhole occupancy bound of a set of packet flows on the die's two NoCs (replaces the fitted L1_SAT).
-// Wormhole switching: a packet of F flits that waits at a router holds every link its worm spans, ceil(F / buf) links
-// upstream of the wait (each router input buffers buf flits per VC); so a link is busy for each packet's flits plus the
-// waits at the next ceil(F / buf) links of that packet's route (the ejection port included). A wait at link k is the
-// M/D/1 residual of the packets that use k: rho_k / (1 - rho_k) x (k's mean packet flits) / 2, rho_k = k's occupancy /
-// T. The program can be no shorter than its busiest link's occupancy: T = max_l occ_l(T), the fixed point from the
-// plain link load up. flows: (noc, src, dst, flits) -> packets. Offline (DESIGN 2.43 L1SAT): within 0.68-0.80 of the
-// measured span on the 13 probe points of 286127 / 289046 / 289292 that bind on the links, ranking them as measured
-// except the in-flight term (ibw 8, 0.86-0.92).
+// L1SAT (DESIGN 2.43 L1SAT): the wormhole occupancy bound of a set of packet flows on the die's two NoCs (it replaces
+// the fitted L1_SAT). Wormhole switching holds a channel for a packet until its tail has passed, so a packet that waits
+// for the next channel of its route holds this one meanwhile: channel i is busy F + W(i+1) per packet (the
+// channel-holding recursion of wormhole networks, to first order: the next channel's wait only), W the M/D/1 residual
+// of the next channel's packets, rho / (1 - rho) x its mean packet flits / 2 with rho = its flits / T (the ejection
+// port is the route's last channel). The program can be no shorter than its busiest channel's occupancy:
+// T = max_l occ_l(T), the fixed point from the plain link load up. flows: (noc, src, dst, flits, packets). Offline
+// (DESIGN 2.43 L1SAT): measured / bound 0.79-1.10 over the 12 link-bound probes of 286127 / 289046 / 289292 / 290512
+// (tt-metal's own reuse program modelled as it places and routes included); the plain busiest link is 1.2-2.7x short.
 static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
     constexpr int NX = noc::GX, NY = noc::GY;
     auto lid = [](int nc, int kind, int x, int y) { return ((nc * 4 + kind) * NY + y) * NX + x; };
@@ -5417,7 +5414,7 @@ static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
         std::fill(occ.begin(), occ.end(), 0.0);
         for (size_t f = 0; f + 1 < po.size(); ++f) {
             const size_t a = po[f], e = po[f + 1];
-            const size_t span = size_t((int64_t(pf[f]) + RESP_VC_BUF_FLITS - 1) / RESP_VC_BUF_FLITS);
+            const size_t span = 1;  // (the next link's wait: the channel-holding recursion's first order)
             // the waits of the next span links, a sliding window from the route's end back
             double win = 0.0;
             for (size_t j = e; j-- > a;) {
@@ -5782,13 +5779,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             vs[nv + i] = vs[i] | BL1_N0;
                         }
                         nv *= 2;
-                        // L1SAT: the weight-reading variants also on strided cores (BL1_STRIDE), priced by their routes
-                        if (!(vs[0] & BL1_INPLACE)) {
-                            for (int i = 0; i < nv; ++i) {
-                                vs[nv + i] = vs[i] | BL1_STRIDE;
-                            }
-                            nv *= 2;
-                        }
+                        // (L1SAT: BL1_STRIDE is not a candidate: its scattered cores are one dispatch core range each,
+                        // and the launch then costs ~0.82 us per range, unpriced: Galaxy 290512, 16 / 32 ranges 13.4 /
+                        // 26.4 us sustained whatever the data; DESIGN 2.43 L1SAT)
                     }
                     for (int vi = 0; vi < nv; ++vi) {
                     const uint32_t v = vs[vi];
