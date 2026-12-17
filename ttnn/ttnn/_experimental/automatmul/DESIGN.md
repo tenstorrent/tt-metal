@@ -7914,7 +7914,12 @@ busiest bank is bounded per active expert: an interleaved expert's Kt Nt pages r
 ceil(Kt Nt / 8) on one bank), a weight height-sharded by expert (bpb experts per bank) can put min(A, bpb) active
 experts on one bank; an L1 weight is no DRAM read but its banks' serving (plan_batched's term); the activation reads (per
 column part per item, or per core once when resident) and every output slot spread over the 8 channels. pcn any divisor
-of Nt (gpt-oss's prime Nt 23). 830 regular picks unchanged (bit-identical prices).
+of Nt (gpt-oss's prime Nt 23). **nnz=None** (most model decode calls): R1 priced and picked at nnz = T (every item
+active); that pick put one expert per core for gpt-oss decode (32 cores, s = 1), so a real top-4 mask would run on 4
+cores. SPM keeps the upper bound as the reported price but picks by minimax regret over the active count: every
+candidate is priced at A_lo = one per mask row, at sqrt(A_lo T) and at T, and the candidate whose largest ratio to the
+best price at that count is smallest wins (a decision rule for runtime data, no constant; nnz given: its own price).
+830 regular picks unchanged (bit-identical prices).
 
 *Tests* (`test_automatmul_sparse.py`): b-sparse every mask (top-k, all-zero, all-active, one, -0.0) with and without
 nnz; decode bf16 / bf8 / bf4 weights, DRAM / L1 output; a-sparse [1, 8] / [2, 8] batches; a and b sparse; indexed (b, b

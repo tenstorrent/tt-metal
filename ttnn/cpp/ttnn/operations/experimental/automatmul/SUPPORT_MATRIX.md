@@ -472,7 +472,7 @@ The conversion ops alone (traced, us):
 | configuration | why |
 |---|---|
 | a batched second operand in L1 sharded by batch (attention P·V's V) | 1.36x tt-metal's reuse program on P V (exabox 286156): refused until it is at or below tt (NWT-3, DESIGN §2.43). L1 interleaved batched operands and every runtime DRAM operand are native |
-| sparse_matmul | no automatmul entry point (no `amm.sparse_matmul`, so the fallback cannot route it); the native design and its price exist offline, the kernels are not built (NWT R1, DESIGN §2.43) |
+| sparse_matmul with core_grid, global_cb / prefetcher_pipes, the indexed mode's per-group bias, non-32x32 input tiles, a transposed-tile or L1-sharded expert weight, a DRAM-sharded output | not native yet (ValueError; `fallback=True` runs ttnn.sparse_matmul). No model call site on main passes any of them (SPM survey, DESIGN §2.43 R1). Every other sparse_matmul call is native: `amm.sparse_matmul` (SPM) |
 | core_grid | automatmul plans its own grid (USE); a rectangular sub_device_id or ttnn.matmul |
 | global_cb | the prefetcher's ring is another program shape; tt-metal refuses a worker-sender global CB on BH (sub_device_id is native since NAT-4) |
 | a plain ttnn weight not readable in place (L1 HEIGHT_SHARDED, row-major, height-sharded / ND in DRAM, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so; an L1 HEIGHT_SHARDED weight is refused by tt-metal too (and its tile read gave wrong data) |
@@ -524,11 +524,11 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    outputs and row biases are native (NAT).
 5. **Second operands automatmul does not serve yet.** A batched second operand L1-sharded by batch (attention P·V's V)
    is refused (ValueError naming NWT-3) until it runs at or below tt-metal's reuse program (1.36x, exabox 286156);
-   `sparse_matmul` (17 production model files on main) has no automatmul entry point (NWT R1: designed and priced
-   offline, kernels not built). Batched L1-interleaved operands (GDN state, attention's K) are native, and runtime
+   `sparse_matmul` is served natively by `amm.sparse_matmul` (ttnn.sparse_matmul's signature; SPM, DESIGN §2.43 R1:
+   every mode, mask, nnz and output form the models use; the few refused arguments fall back with `fallback=True`). Batched L1-interleaved operands (GDN state, attention's K) are native, and runtime
    operands re-allocated every call are wrapped and planned once per tensor spec (NWT R3). The opt-in fallback
    (`fallback=True` / `AMM_FALLBACK=1`, off by default) routes a refused matmul / linear call site to ttnn without
-   editing it; it is a bring-up aid, and it cannot route sparse_matmul. `in0_column_offset` and `prefetcher_pipes` are
+   editing it; it is a bring-up aid (`amm.sparse_matmul(..., fallback=True)` routes to ttnn.sparse_matmul). `in0_column_offset` and `prefetcher_pipes` are
    accepted (USE; item 4, and refused like global_cb when non-empty).
 6. **Results depend on the plan.** fp32_dest_acc_en=False is honoured (bf16 Dst and partials, ISR-7 / DESIGN §2.33
    round 16); math_approx_mode / packer_l1_acc / dst_full_sync_en are accepted and ignored; bf16 outputs use form-H
