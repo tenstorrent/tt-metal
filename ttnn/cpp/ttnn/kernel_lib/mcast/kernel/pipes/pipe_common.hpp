@@ -33,6 +33,7 @@ FORCE_INLINE void wait_write_sources_read(NocT& noc) {
     noc.async_write_barrier();
 #else
     noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
+    asm volatile(".rept 32\n\tnop\n.endr" ::: "memory");  // NOP experiment
 #endif
 }
 
