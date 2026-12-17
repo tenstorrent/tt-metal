@@ -6,13 +6,19 @@ from typing import Callable, List, Union
 
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
+from helpers.format_config import (
+    DataFormat,
+    FormatConfig,
+    InputOutputFormat,
+    is_dest_acc_needed,
+)
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DEST_ACC_MODES,
     DestAccumulation,
     DestSync,
+    MathFidelity,
     StochasticRounding,
     Transpose,
 )
@@ -34,6 +40,7 @@ from helpers.matmul_sweep import (
     matmul_tile_count,
     mid_fill_rt_ct_pairs,
     skip_matmul_combination,
+    sweep_matmul_tile_shape_pairs,
     sweep_tiny_tiles_matmul,
 )
 from helpers.param_config import (
@@ -51,6 +58,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_IN1_ALT,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -389,6 +397,27 @@ TINY_TILES_MATMUL_COMBINATIONS = [
     if _fits_tiny_perf_tile_shape(cfg)
 ]
 
+# in1 32x32 is the only in1 tile of the sweeps above, so MATMUL_IN1_ALT (the alternating DEST row groups that MATMUL_IN1_ALT.for_tiles sets for an
+# in1 32x16 tile) would never be set in the timed config. These cells are an in0 32x32 over in1 32x16 block with Float16_b in and out, LoFi, 16-bit
+# DEST (a 32-bit DEST with LoFi keeps the default order), filling the DEST half buffer along rt (8x1) and along ct (1x8). Quasar owns the same
+# configurations (quasar/test_matmul_quasar.py tiny perf cases). Blackhole only.
+IN1_ALT_PERF_COMBINATIONS = (
+    [
+        config
+        for rt_dim, ct_dim in ((8, 1), (1, 8))
+        for config in sweep_matmul_tile_shape_pairs(
+            [InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+            [DestAccumulation.No],
+            [((32, 32), (32, 16))],
+            ct_dims=(ct_dim,),
+            kt_dims=(1, 4),
+            rt_dims=(rt_dim,),
+        )
+    ]
+    if get_chip_architecture() == ChipArchitecture.BLACKHOLE
+    else []
+)
+
 
 def _perf_config_columns(config):
     """The ``PERF_MATMUL_CONFIG_AXES`` values of ``config``."""
@@ -415,6 +444,7 @@ ALL_TEST_PARAMS = list(
             for throttle in THROTTLE_LEVELS
         ),
         _rows(ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS, 0, 1, False),
+        _rows([MathFidelity.LoFi], IN1_ALT_PERF_COMBINATIONS, 0, 1, False),
         _rows(
             ALL_MATH_FIDELITIES,
             [c for c in MATH_MATMUL_COMBINATIONS if c.tile_dimensions.kt_dim == 1],
@@ -547,6 +577,15 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
+            *MATMUL_IN1_ALT.for_tiles(
+                formats,
+                matmul_config.dest_acc,
+                math_fidelity,
+                matmul_config.tile_dimensions.in0_tile_r_dim,
+                matmul_config.tile_dimensions.in0_tile_c_dim,
+                matmul_config.tile_dimensions.in1_tile_r_dim,
+                matmul_config.tile_dimensions.in1_tile_c_dim,
+            ),
             # 128 is 8× faster than the original 1024 and within 0.2% of its
             # TILE_LOOP mean/median/max on a WH card (counters off).  Every
             # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()

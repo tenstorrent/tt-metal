@@ -60,6 +60,8 @@ inline bool math_matmul_init_reuse_a = true;
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; does not change the slots programmed here.
+ * @tparam in1_order: 1 alternates the four DEST row groups of the 8 MVMUL body of in1 32x16 tiles (ADDR_MOD_1 and 2 then step srcb by 40 and 24);
+ *         0 keeps the pair order. Takes effect only for in1 32x16 with in0 other than 16x32, the geometry of the alternating body.
  * @param transpose: True to transpose in1 faces during the multiply.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
  * @param in0_tile_c_dim: Column dimension of an in0 tile.
@@ -85,6 +87,9 @@ inline void matmul_configure_addrmod(
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
+    static_assert(in1_order == 0 || in1_order == 1, "in1_order is 0 (pair order) or 1 (alternating DEST row groups)");
+    // the alternating body exists for in1 32x16 with in0 other than 16x32 only (_llk_math_matmul_init_ asserts it for in1_order 1)
+    const bool in1_alt = in1_order == 1 && is_in1_32x16 && !is_in0_16x32; // alternate the four DEST row groups of the in1 32x16 body
 
     // MVMUL does D = B*A
 
@@ -132,7 +137,14 @@ inline void matmul_configure_addrmod(
     }
     else
     {
-        if (is_in1_32x16)
+        if (in1_alt)
+        {
+            // second face of in1 next, srcb back to face 1 of in0, dest back to the tile base
+            // from row 40 (B2, second half): 40 + 40 = 80 wraps modulo 64 to row 16 (B1): the SrcB row counter is 6 bits wide on Blackhole (tt-isa-documentation, TensixTile/TensixCoprocessor/RWCs.md), and the step of 48 from cr 32 (ADDR_MOD_4, below) relies on the same wrap
+            constexpr hal_lib::addr_mod::Math next_srca_face_alt_srcb_wrap_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 40}, .dest = {.cr = 1}};
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_alt_srcb_wrap_rewind_dest, bias_write>();
+        }
+        else if (is_in1_32x16)
         {
             constexpr hal_lib::addr_mod::Math next_srca_face_srcb_rows_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 8}, .dest = {.cr = 1}};
             hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_srcb_rows_rewind_dest, bias_write>();
@@ -152,7 +164,13 @@ inline void matmul_configure_addrmod(
         }
     }
 
-    if (is_in1_32x16)
+    if (in1_alt)
+    {
+        // jump from in0 face 0 (or 1) to face 2 (or 3) with the same in1 face
+        constexpr hal_lib::addr_mod::Math alt_next_in0_face {.srcb = {.incr = 24}, .dest = {.incr = 8}};
+        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, alt_next_in0_face, bias_write>();
+    }
+    else if (is_in1_32x16)
     {
         // cr=16
         constexpr hal_lib::addr_mod::Math next_srca_face_srcb_rows_rewind_dest {.srca = {.incr = 16}, .srcb = {.incr = 8}, .dest = {.cr = 1}};
@@ -234,8 +252,12 @@ inline void matmul_configure_addrmod(
     }
     else if (is_in1_32x16)
     {
-        constexpr hal_lib::addr_mod::Math rewind_srca_step_srcb_next_dest_face {.srca = {.cr = 1}, .srcb = {.incr = 8}, .dest = {.incr = 16, .cr = 1}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face, bias_write>();
+        // the alternating body issues no ADDR_MOD_4; testing in1_alt inside this arm keeps the in1_order 0 code free of the alternating body
+        if (!in1_alt)
+        {
+            constexpr hal_lib::addr_mod::Math rewind_srca_step_srcb_next_dest_face {.srca = {.cr = 1}, .srcb = {.incr = 8}, .dest = {.incr = 16, .cr = 1}};
+            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, rewind_srca_step_srcb_next_dest_face, bias_write>();
+        }
     }
     else
     {
@@ -272,6 +294,9 @@ inline void matmul_set_clear_all_addrmod()
  * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam in1_order: 1 records the alternating body of in1 32x16 tiles (the four DEST row groups in turn, so a group is rewritten four MVMULs later
+ *         instead of two); 0 keeps the pair order. Takes effect only for in1 32x16 with in0 other than 16x32, and needs the address mods of
+ *         @ref matmul_configure_addrmod with the same value.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -315,12 +340,15 @@ inline void matmul_configure_mop(
     const std::uint32_t replay_buf_len =
         ((is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16)) -
         (ROW_MOP ? 1 : 0);
+    static_assert(in1_order == 0 || in1_order == 1, "in1_order is 0 (pair order) or 1 (alternating DEST row groups)");
+    // the alternating body exists for in1 32x16 with in0 other than 16x32 only, as in matmul_configure_addrmod
+    const bool in1_alt = in1_order == 1 && is_in1_32x16 && !is_in0_16x32;
 
     const hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset, replay_buf_len};
     hal::replay::record(
         replay_range,
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, in1_alt, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
         {
             if (is_in1_32x16)
             {
@@ -329,6 +357,18 @@ inline void matmul_configure_mop(
                     hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
                     hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
                     hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
+                }
+                else if (in1_alt)
+                {
+                    // the four DEST row groups in turn, so a group is rewritten 4 MVMULs later instead of 2
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // dest 0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // dest 8, srcb to B2
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // dest 16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // dest 24, srca A1, srcb to B1, dest to base
+
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // dest 0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A1 // dest 8, srcb to B3
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A1 // dest 16
                 }
                 else
                 {
@@ -664,8 +704,8 @@ inline void matmul_configure_mop_rows(const std::uint32_t ct_dim, const std::uin
 
 // Whether the row form serves the in0 tiles of at most 16 rows by 32 columns, and the in1 32x16 bodies: one MOP per
 // reuse row, the body of @ref matmul_configure_mop without its phase end, which the MOP issues (the phase end of every
-// phase, the tile end on the last). The 8 MVMUL in1 32x16 body (in0 32x32) moves the DEST carriage return to row 16 half way, so it keeps
-// the tile MOP; only the 4 MVMUL body (in0 16x32) is served.
+// phase, the tile end on the last). The 8 MVMUL in1 32x16 body keeps the DEST carriage return at the tile base only in
+// its alternating order (in1_order 1); the default order moves it to row 16 half way, so it keeps the tile MOP.
 inline bool matmul_tiny_rows_supported(
     const std::uint32_t in0_tile_r_dim,
     const std::uint32_t in0_tile_c_dim,
@@ -677,8 +717,8 @@ inline bool matmul_tiny_rows_supported(
 {
     const bool is_in0_16x32 = (in0_tile_r_dim <= (allow_16_rows ? FACE_R_DIM : FACE_R_DIM / 2)) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
-    static_cast<void>(in1_order);
-    return !transpose && ((is_in0_16x32 && !is_in1_32x16) || (is_in1_32x16 && is_in0_16x32));
+    const bool is_in0_32x32 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    return !transpose && ((is_in0_16x32 && !is_in1_32x16) || (is_in1_32x16 && (is_in0_16x32 || (is_in0_32x32 && in1_order == 1))));
 }
 
 template <MathFidelity math_fidelity, int in1_order = 0, bool row_end_fold = false>
@@ -1048,6 +1088,8 @@ inline void matmul_configure_mop_throttled(
  * @tparam tiny_16_rows: Lets the row form serve 16 row in0 tiles (8 rows and fewer always); false at DestSync.Half with a 32-bit DEST, where it is slower.
  * @tparam row_end_fold: Ends each row of the default row form with reuse_b (rt_dim > ct_dim) on a MVMUL that frees both sources and clears
  *         the counters through ADDR_MOD_6, one SETRWC less per row; the matmul call programs ADDR_MOD_6 and restores its invariant.
+ * @tparam in1_order: For in1 32x16 tiles, 1 alternates the DEST row groups and 0 keeps the pair order; 1 needs in1 32x16 and
+ *         in0 other than 16x32.
  * @tparam size: True in LLK_SIZE_MODE kernels: no row form runs there, so the tile MOP init keeps the row form's DEST stride tracker untouched.
  * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this
  *        thread's calls (matmul_runtime_reuse_a), and the unpack thread's init must be given the same value.
@@ -1104,6 +1146,10 @@ inline void _llk_math_matmul_init_(
     // in1=16x32 with transpose: K is in1 columns, so the pair passes matmul_supports_tensor_shapes, but the addr mods
     // step SrcA by 32 rows past the 16 the tile fills (stale SrcA, silently wrong)
     LLK_ASSERT(!(transpose && (in1_tile_r_dim == FACE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM)), "Transpose with input 1 dimensions 16x32 not supported");
+    LLK_ASSERT(
+        in1_order != 1 ||
+            ((in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM) && !((in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM))),
+        "in1_order 1 needs in1 32x16 tiles and in0 other than 16x32");
 
     if constexpr (THROTTLE_LEVEL > 0)
     {

@@ -373,8 +373,10 @@ class MATMUL_IN1_ALT(TemplateParameter):
         in0_c_dim: int,
         in1_r_dim: int,
         in1_c_dim: int,
+        force: bool = False,
     ) -> list:
-        """[MATMUL_IN1_ALT()] for in1 32x16 with in0 other than 16x32, except LoFi with 32-bit DEST, else []."""
+        """[MATMUL_IN1_ALT()] for in1 32x16 with in0 other than 16x32, except LoFi with 32-bit DEST (the default order stays there) unless
+        force is set; else []."""
         if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
             return []
         if not (in1_r_dim > 16 and in1_c_dim <= 16):
@@ -382,7 +384,7 @@ class MATMUL_IN1_ALT(TemplateParameter):
         if in0_r_dim <= 16 and in0_c_dim > 16:
             return []
         fp32_dest = dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats)
-        if math_fidelity == MathFidelity.LoFi and fp32_dest:
+        if math_fidelity == MathFidelity.LoFi and fp32_dest and not force:
             return []
         return [MATMUL_IN1_ALT()]
 

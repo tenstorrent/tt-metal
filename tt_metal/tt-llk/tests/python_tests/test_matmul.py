@@ -70,6 +70,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_IN1_ALT,
     MATMUL_ROW_MOP,
     MATMUL_TINY_ROWS,
     NUM_BLOCKS,
@@ -676,12 +677,68 @@ def test_math_matmul_tiny_rows(
     run_math_matmul(math_fidelity, matmul_config, 0, False, tiny_rows=True)
 
 
+# in1 32x16 tiles with the DEST row groups alternating (in1_order 1) forced on every fidelity and DEST width, LoFi with a 32-bit DEST included, where the
+# front end keeps the default order but a caller may pass 1. The in0 32x32 pair runs the default row form (matmul_tiny_rows_supported).
+IN1_ALT_FORCED_COMBINATIONS = sweep_matmul_tile_shape_pairs(
+    MATMUL_FORMATS,
+    DEST_ACC_MODES,
+    [((32, 32), (32, 16))],
+    ct_dims=(1,),
+    kt_dims=(1,),
+    rt_dims=(2,),
+)
+
+
+@pytest.mark.nightly
+@parametrize(
+    **flat_axes(
+        ("math_fidelity", *MATMUL_CONFIG_AXES),
+        [
+            (fidelity, *matmul_config_columns(config))
+            for config in IN1_ALT_FORCED_COMBINATIONS
+            for fidelity in ALL_MATH_FIDELITIES
+        ],
+    )
+)
+def test_math_matmul_in1_alt_forced(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    stochastic_rnd,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
+):
+    if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+        pytest.skip("The in1 row group alternation is Blackhole only")
+    matmul_config = matmul_config_from_axes(
+        formats,
+        dest_acc,
+        dest_sync,
+        stochastic_rnd,
+        dst_index,
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_transpose_faces,
+    )
+    run_math_matmul(
+        math_fidelity, matmul_config, 0, False, tiny_rows=True, in1_alt_forced=True
+    )
+
+
 def run_math_matmul(
     math_fidelity,
     matmul_config,
     throttle,
     row_mop,
     tiny_rows=False,
+    in1_alt_forced=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -851,6 +908,16 @@ def run_math_matmul(
                 ),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+                *MATMUL_IN1_ALT.for_tiles(
+                    formats,
+                    matmul_config.dest_acc,
+                    math_fidelity,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    matmul_config.tile_dimensions.in0_tile_c_dim,
+                    matmul_config.tile_dimensions.in1_tile_r_dim,
+                    matmul_config.tile_dimensions.in1_tile_c_dim,
+                    force=in1_alt_forced,
+                ),
                 LOOP_FACTOR(1),
                 NUM_BLOCKS(num_blocks),
                 NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
