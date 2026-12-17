@@ -17,7 +17,7 @@
 // No DRAM traffic: the acks are atomics to the sender core's L1 (DESIGN.md 2.41's audit lists this kernel as DRAM-free).
 // RISCV_0 on NoC0 (the activation gather is RISCV_1 on NoC1: K1).
 // Compile-time args: 0 cb_in1 (local), 1 the remote CB index, 2 NB (K blocks = ring size), 3 tiles per block (KB x W),
-//                    4 AHEAD (>= 1; the GCB holds >= AHEAD + 1 blocks: host-checked).
+//                    4 AHEAD (blocks staged beyond the one compute drains; the GCB holds >= AHEAD + 1 blocks).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/remote_circular_buffer.h"
@@ -29,16 +29,20 @@ void kernel_main() {
     constexpr uint32_t NB = get_compile_time_arg_val(2);
     constexpr uint32_t wblk = get_compile_time_arg_val(3);
     constexpr uint32_t AHEAD = get_compile_time_arg_val(4);
-    static_assert(AHEAD >= 1, "gcb_in1: AHEAD >= 1");
     DeviceZoneScopedN("G_IN1");
     const uint32_t fifo_tiles = get_local_cb_interface(cb_in1).fifo_num_pages;
     uint32_t acked = 0;  // blocks handed back to the prefetcher
     // block q drained by compute, with `pushed` blocks pushed: at most pushed - q - 1 blocks left unconsumed
     auto retire = [&](uint32_t pushed) {
         const uint32_t left = pushed - acked - 1;
+#ifndef GCB_PLANT  // (the race test's planted bug: ack without waiting for compute)
         while (!cb_pages_reservable_at_back(cb_in1, fifo_tiles - left * wblk)) {
             invalidate_l1_cache();
         }
+#else
+        (void)left;
+        (void)fifo_tiles;
+#endif
         experimental::remote_cb_pop_front(remote_cb, 1);
         ++acked;
     };

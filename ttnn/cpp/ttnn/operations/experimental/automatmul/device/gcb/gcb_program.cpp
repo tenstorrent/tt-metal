@@ -10,6 +10,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../model/clock.hpp"
 #include "../model/cost_bands_internal.hpp"
@@ -184,6 +185,11 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         pd.cbs.push_back(std::move(d));
     }
 
+    // race-test hooks (DESIGN.md 2.49 "Race"): GCB_SWAP=1 puts the gather on NoC0 and the GCB consumer on NoC1 (each
+    // RISC still on its own NoC); GCB_PLANT=1 plants the race the handshake prevents: every GCB page acked as soon as it
+    // is staged, before compute has read it (the prefetcher may overwrite it mid-read: the race test must see it)
+    const bool swap = debug::get("GCB_SWAP") == std::optional<std::string>("1");
+    const bool plant = debug::get("GCB_PLANT") == std::optional<std::string>("1");
     KernelDescriptor k0;  // the activation gather: RISCV_1, NoC1
     k0.kernel_source = io.kernel_dir + "/gcb_in0.cpp";
     k0.source_type = KernelDescriptor::SourceType::FILE_PATH;
@@ -197,14 +203,19 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         }
         k0.runtime_args.emplace_back(io.ring[i], std::move(a));
     }
-    k0.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
+    k0.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1,
+                                             .noc = swap ? NOC::NOC_0 : NOC::NOC_1};
 
     KernelDescriptor k1;  // the GCB consumer: RISCV_0, NoC0
     k1.kernel_source = io.kernel_dir + "/gcb_in1.cpp";
     k1.source_type = KernelDescriptor::SourceType::FILE_PATH;
     k1.core_ranges = ring;
     k1.compile_time_args = {kCbIn1, kCbRemote, s.R, wblk, p.ahead};
-    k1.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+    if (plant) {
+        k1.defines.emplace_back("GCB_PLANT", "1");
+    }
+    k1.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0,
+                                             .noc = swap ? NOC::NOC_1 : NOC::NOC_0};
 
     KernelDescriptor ck;  // compute.cpp: activation resident (A_RES), weight a ring (W_RES 0), K order
     ck.kernel_source = io.kernel_dir + "/compute.cpp";

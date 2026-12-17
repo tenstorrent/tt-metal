@@ -23,6 +23,7 @@
 #endif
 
 #include "../../automatmul.hpp"
+#include "../amm_debug.hpp"
 #include "../amm_dram_audit.hpp"
 #include "../amm_hw.hpp"
 #include "../arg_tables.hpp"
@@ -294,6 +295,9 @@ Tensor gcb_matmul(
         combine(h, s.epi.act->p2);
     }
     combine(h, std::hash<std::string>{}(kernel_dir));
+    if (const std::string dk = debug::key(); !dk.empty()) {  // the race hooks change the built program
+        combine(h, std::hash<std::string>{}(dk));
+    }
     combine(h, ttsl::hash::hash_objects_with_default_seed(a.logical_shape(), a.dtype(), a.memory_config(),
                                                          out.memory_config(), out.dtype()));
     attrs.hash = h;
