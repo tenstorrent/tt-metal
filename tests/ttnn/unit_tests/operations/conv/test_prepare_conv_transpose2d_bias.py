@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_allclose, assert_equal, assert_with_pcc
 from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
@@ -51,13 +51,14 @@ def _docstring_prepare_conv_transpose2d_bias(device, *, host_dtype, host_layout,
         **input_args,
         **conv_args,
     )
-    bias = ttnn.prepare_conv_transpose2d_bias(
-        bias_tensor=ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_dtype, layout=host_layout),
-        **input_args,
-        **conv_args,
-    )
+    host_bias = ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_dtype, layout=host_layout)
+    bias = ttnn.prepare_conv_transpose2d_bias(bias_tensor=host_bias, **input_args, **conv_args)
     assert ttnn.is_tensor_storage_on_device(bias)
     assert (bias.dtype, bias.layout) == (weights_dtype, ttnn.TILE_LAYOUT)
+    # The prepared bias holds the host bias in conv_config.weights_dtype: compare each value with the same conversion
+    # on the host, since the convolution checks below can miss an offset that is constant within a channel.
+    expected_bias = ttnn.from_torch(ttnn.to_torch(host_bias), dtype=weights_dtype, layout=ttnn.TILE_LAYOUT)
+    assert_equal(ttnn.to_torch(expected_bias), ttnn.to_torch(bias))
 
     output, (output_height, output_width) = ttnn.conv_transpose2d(
         input_tensor=input_tensor, weight_tensor=weights, bias_tensor=bias, return_output_dim=True, **conv_args
