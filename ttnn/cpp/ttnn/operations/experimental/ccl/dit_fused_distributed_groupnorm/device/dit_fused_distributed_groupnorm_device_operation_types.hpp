@@ -31,7 +31,8 @@ struct DitFusedDistributedGroupnormParams {
     uint32_t cluster_axis = 0;
     uint32_t ring_size = 1;
     ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear;
-    std::vector<GlobalSemaphore> multi_device_global_semaphore;
+    // Caller's GlobalSemaphores; a program cache hit rebinds them from here.
+    std::vector<GlobalSemaphore> global_semaphores;
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
     auto attributes() const {

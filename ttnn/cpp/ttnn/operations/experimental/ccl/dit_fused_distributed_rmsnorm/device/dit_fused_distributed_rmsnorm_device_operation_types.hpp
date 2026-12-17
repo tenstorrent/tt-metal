@@ -47,7 +47,8 @@ struct DitFusedDistributedRmsnormParams {
     uint32_t num_links;
     uint32_t ring_size;
     ttnn::ccl::Topology topology;
-    std::vector<GlobalSemaphore> multi_device_global_semaphore;
+    // Caller's GlobalSemaphores; a program cache hit rebinds them from here.
+    std::vector<GlobalSemaphore> global_semaphores;
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
     DeviceComputeKernelConfig compute_kernel_config;
@@ -81,7 +82,7 @@ struct DitFusedDistributedRmsnormParams {
         num_links(num_links),
         ring_size(ring_size),
         topology(topology),
-        multi_device_global_semaphore(std::move(multi_device_global_semaphore)),
+        global_semaphores(std::move(multi_device_global_semaphore)),
         sub_device_id(sub_device_id),
         compute_kernel_config(compute_kernel_config),
         row_capacity(row_capacity) {}

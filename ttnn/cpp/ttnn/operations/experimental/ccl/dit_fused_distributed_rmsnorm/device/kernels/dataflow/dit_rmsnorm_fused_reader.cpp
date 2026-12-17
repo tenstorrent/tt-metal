@@ -24,41 +24,45 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
+#ifdef AFFINE_TILE_ROW_MAP
+#include "api/scratchpad.h"
+#endif
 #include "api/tile_constants.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 void kernel_main() {
-    constexpr uint32_t input_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t weight_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t rope_cos_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t rope_sin_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t num_tile_cols = get_compile_time_arg_val(4);
-    constexpr uint32_t block_size = get_compile_time_arg_val(5);
-    constexpr uint32_t has_weight = get_compile_time_arg_val(6);
-    constexpr uint32_t fuse_rope = get_compile_time_arg_val(7);
-    constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(8);
+    constexpr uint32_t input_cb = dfb::input;
+    constexpr uint32_t weight_cb = dfb::weight;
+    constexpr uint32_t rope_cos_cb = dfb::rope_cos;
+    constexpr uint32_t rope_sin_cb = dfb::rope_sin;
+    constexpr uint32_t num_tile_cols = get_arg(args::num_tile_cols);
+    constexpr uint32_t block_size = get_arg(args::block_size);
+    constexpr uint32_t has_weight = get_arg(args::has_weight);
+    constexpr uint32_t fuse_rope = get_arg(args::fuse_rope);
+    constexpr uint32_t head_dim_tiles = get_arg(args::head_dim_tiles);
     constexpr uint32_t chunk_size_rows = 1u;  // chunk size is always 1 (no CT arg)
-    constexpr uint32_t per_head_rope = get_compile_time_arg_val(9);
+    constexpr uint32_t per_head_rope = get_arg(args::per_head_rope);
     // Worker count of the program; this core's tile-row range is derived from its index and the
     // common tile-row count (runtime_length.hpp), the same way on every kernel of the program.
-    constexpr uint32_t num_workers = get_compile_time_arg_val(10);
-    constexpr uint32_t bias_cb = get_compile_time_arg_val(11);
-    constexpr uint32_t has_bias = get_compile_time_arg_val(12);
+    constexpr uint32_t num_workers = get_arg(args::num_workers);
+    constexpr uint32_t bias_cb = dfb::bias;
+    constexpr uint32_t has_bias = get_arg(args::has_bias);
     // Per-token weight/bias: shape [N, H] (vs broadcast [1, H]). Read pattern
     // is per-row (after each row's input is pushed) using a full-page
     // noc.async_read for full 4 KB/tile (vs face_row_bytes for the broadcast
     // case). Compute uses mul_tiles / add_tiles directly (no _bcast_rows).
-    constexpr uint32_t per_token_weight = get_compile_time_arg_val(13);
-    constexpr uint32_t per_token_bias = get_compile_time_arg_val(14);
+    constexpr uint32_t per_token_weight = get_arg(args::per_token_weight);
+    constexpr uint32_t per_token_bias = get_arg(args::per_token_bias);
     // Streaming low-L1: input_cb is block-sized, so the row is read in two
     // passes (PRE sum-of-squares, then a POST re-read for x*(1/rms)) in
     // block_size-tile pushes that compute pops as it consumes. The resident
     // fast path reads the whole row once. See program_factory.
-    constexpr uint32_t streaming_low_l1 = get_compile_time_arg_val(15);
+    constexpr uint32_t streaming_low_l1 = get_arg(args::streaming_low_l1);
     // input_schedule: WHERE the streaming input passes are read relative to the
     // resident weight/bias/cos pushes. The block-major POST consumes weight/bias/cos
     // mid-(POST pass), so they must be pushed BEFORE the POST pass — but PRE needs the
@@ -73,53 +77,34 @@ void kernel_main() {
     //   2 SPLIT: read the PRE pass at the top (stats produced ASAP -> ring gather starts),
     //     push side inputs, then read the POST pass (weight now resident). The AG
     //     (ring>1) block-major path: avoids the deadlock without delaying the gather.
-    constexpr uint32_t input_schedule = get_compile_time_arg_val(16);
+    constexpr uint32_t input_schedule = get_arg(args::input_schedule);
     constexpr uint32_t SCHED_INPUT_FIRST = 0u;
     constexpr uint32_t SCHED_DEFER_ALL = 1u;
     constexpr uint32_t SCHED_SPLIT = 2u;
     // Welford reciprocal LUT (LayerNorm). When use_recip_lut, read the reciprocals DRAM
     // tensor once into recip_lut_cb at the top so compute reads it as the LLK's
     // reciprocal_lut (array load vs soft-float 1/(N+1) per sample). recip accessor is the
-    // last TensorAccessorArgs; recip DRAM addr is reader RT arg 7.
-    constexpr uint32_t use_recip_lut = get_compile_time_arg_val(17);
-    constexpr uint32_t recip_lut_cb = get_compile_time_arg_val(18);
+    // reciprocals tensor binding.
+    constexpr uint32_t use_recip_lut = get_arg(args::use_recip_lut);
+    constexpr uint32_t recip_lut_cb = dfb::recip_lut;
     // Broadcast affine read count (CT 19/20): num_tile_cols — only TRUE broadcast [1,1,H]
     // weight/bias uses the one-shot resident face-row read. per-batch adaLN streams per row.
-    constexpr uint32_t weight_bcast_tiles = get_compile_time_arg_val(19);
-    constexpr uint32_t bias_bcast_tiles = get_compile_time_arg_val(20);
+    constexpr uint32_t weight_bcast_tiles = get_arg(args::weight_bcast_tiles);
+    constexpr uint32_t bias_bcast_tiles = get_arg(args::bias_bcast_tiles);
     // Batched RoPE (CT 21): 1 -> one cos/sin block per input batch, 0 -> the same block for every
     // batch. cos/sin is indexed by the within-batch seq row plus the batch's block offset.
-    constexpr uint32_t rope_per_batch = get_compile_time_arg_val(21);
+    constexpr uint32_t rope_per_batch = get_arg(args::rope_per_batch);
     // Per-batch adaLN weight/bias (CT 22/23/24): [batch,1,H] — broadcast over seq but distinct per
     // batch. Streamed like per-token (per-row push + compute pops per row), but the read is the
     // face-row broadcast read at wbatch*num_tile_cols, wbatch = tile_row / rows_per_batch_tiles.
-    constexpr uint32_t per_batch_weight = get_compile_time_arg_val(22);
-    constexpr uint32_t per_batch_bias = get_compile_time_arg_val(23);
-    constexpr uint32_t batch = get_compile_time_arg_val(24);
+    constexpr uint32_t per_batch_weight = get_arg(args::per_batch_weight);
+    constexpr uint32_t per_batch_bias = get_arg(args::per_batch_bias);
+    constexpr uint32_t batch = get_arg(args::batch);
     // The WRITER always populates the reduce_scalar_* / epsilon / trans_mat CBs,
     // so the reader's first NoC op is the input read (starts streaming ASAP).
-    constexpr auto input_args = TensorAccessorArgs<25>();
-    constexpr auto weight_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-    constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
-    constexpr auto rope_cos_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
-    constexpr auto rope_sin_args = TensorAccessorArgs<rope_cos_args.next_compile_time_args_offset()>();
-    constexpr auto recip_args = TensorAccessorArgs<rope_sin_args.next_compile_time_args_offset()>();
-#ifdef AFFINE_TILE_ROW_MAP
-    constexpr uint32_t tile_row_map_cb = get_compile_time_arg_val(recip_args.next_compile_time_args_offset());
-    constexpr auto tile_row_map_args = TensorAccessorArgs<recip_args.next_compile_time_args_offset() + 1>();
-#endif
 
-    const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t rope_cos_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t rope_sin_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t recip_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t total_tile_rows = get_common_arg_val<uint32_t>(6);
-#ifdef AFFINE_TILE_ROW_MAP
-    const uint32_t tile_row_map_addr = get_common_arg_val<uint32_t>(7);
-#endif
-    const uint32_t worker_index = get_arg_val<uint32_t>(0);
+    const uint32_t total_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t worker_index = get_arg(args::worker_index);
     const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_tile_rows, num_workers);
     const uint32_t tile_row_start = ttnn::runtime_length::core_start(worker_index, rows_per_worker, total_tile_rows);
     const uint32_t tile_row_end = ttnn::runtime_length::core_end(worker_index, rows_per_worker, total_tile_rows);
@@ -131,11 +116,12 @@ void kernel_main() {
 
     Noc noc;
 
-    CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_weight(weight_cb);
-    CircularBuffer cb_bias(bias_cb);
-    CircularBuffer cb_rope_cos(rope_cos_cb);
-    CircularBuffer cb_rope_sin(rope_sin_cb);
+    DataflowBuffer cb_input(input_cb);
+    DataflowBuffer cb_weight(weight_cb);
+    DataflowBuffer cb_bias(bias_cb);
+    DataflowBuffer cb_rope_cos(rope_cos_cb);
+    DataflowBuffer cb_rope_sin(rope_sin_cb);
+    DataflowBuffer cb_recip_lut(recip_lut_cb);
 
     const uint32_t input_tile_bytes = cb_input.get_tile_size();
     const uint32_t weight_tile_bytes = cb_weight.get_tile_size();
@@ -143,11 +129,12 @@ void kernel_main() {
     const uint32_t rope_cos_tile_bytes = cb_rope_cos.get_tile_size();
     const uint32_t rope_sin_tile_bytes = cb_rope_sin.get_tile_size();
 
-    const auto input_accessor = TensorAccessor(input_args, input_addr);
-    const auto weight_accessor = TensorAccessor(weight_args, weight_addr);
-    const auto bias_accessor = TensorAccessor(bias_args, bias_addr);
-    const auto rope_cos_accessor = TensorAccessor(rope_cos_args, rope_cos_addr);
-    const auto rope_sin_accessor = TensorAccessor(rope_sin_args, rope_sin_addr);
+    // Absent weight / bias / cos / sin bind the input tensor in their place (never read).
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto weight_accessor = TensorAccessor(tensor::weight);
+    const auto bias_accessor = TensorAccessor(tensor::bias);
+    const auto rope_cos_accessor = TensorAccessor(tensor::rope_cos);
+    const auto rope_sin_accessor = TensorAccessor(tensor::rope_sin);
 
     // Full-page read sizes. The face-row reads further down deliberately do NOT use
     // these — they read a fraction of a page.
@@ -162,8 +149,7 @@ void kernel_main() {
     // ONCE, before any row work, so compute's first welford_update has it. Compute reads
     // it as std::array<uint32_t, reduce_width>; absent -> compute uses runtime division.
     if constexpr (use_recip_lut) {
-        const auto recip_accessor = TensorAccessor(recip_args, recip_addr);
-        CircularBuffer cb_recip_lut(recip_lut_cb);
+        const auto recip_accessor = TensorAccessor(tensor::reciprocals);
         constexpr uint32_t recip_bytes = num_tile_cols * 128u;  // reduce_width * sizeof(float)
         cb_recip_lut.reserve_back(1);
         // Size is recip_bytes, not the accessor's page size: the LUT is one DRAM page but
@@ -174,15 +160,15 @@ void kernel_main() {
     }
 
 #ifdef AFFINE_TILE_ROW_MAP
-    const auto tile_row_map_accessor = TensorAccessor(tile_row_map_args, tile_row_map_addr);
-    CircularBuffer cb_tile_row_map(tile_row_map_cb);
+    const auto tile_row_map_accessor = TensorAccessor(tensor::affine_tile_row_map);
+    Scratchpad<uint32_t> tile_row_map_scratch(scratch::tile_row_map);
     if (tile_row_start < tile_row_end) {
         // The accessor's page size is the compiling launch's; read the live entries (16 B rounded).
         const uint32_t map_bytes = (total_tile_rows * sizeof(uint32_t) + 15u) & ~15u;
-        noc.async_read(tile_row_map_accessor, cb_tile_row_map, map_bytes, {.page_id = 0}, {});
+        noc.async_read(tile_row_map_accessor, tile_row_map_scratch.local_mem(), map_bytes, {.page_id = 0}, {});
     }
-    volatile tt_l1_ptr uint32_t* tile_row_map =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_tile_row_map.get_write_ptr());
+    volatile tt_l1_ptr uint32_t* tile_row_map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        local_mem::detail::AddressAccess::address(tile_row_map_scratch.local_mem()));
 #endif
 
     // Row-broadcast weight / bias live in a TILE-layout [1, H] tensor where
