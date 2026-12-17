@@ -42,10 +42,11 @@ Tensor softmax(
         rank - 1,
         dim);
     TT_FATAL(
-        dim_calculated == rank - 1,
-        "Quasar softmax only implements the last dimension (dim={} of rank {}); transpose first.",
+        dim_calculated == rank - 1 || dim_calculated == rank - 2,
+        "Quasar softmax only implements the last two dimensions (dim={} of rank {}); transpose first.",
         dim,
         rank);
+    const bool dim_h = dim_calculated == rank - 2;
 
     const auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
                                                                          : ttnn::GetDefaultDevice()->arch();
@@ -53,7 +54,13 @@ Tensor softmax(
 
     const auto threads = ttnn::prim::qsr::thread_plan_from_env("TTNN_QSR_SOFTMAX_THREADS", "softmax");
     return ttnn::prim::qsr::softmax(
-        input_tensor, output_memory_config, kernel_config_val, numeric_stable, fast_and_approximate_mode, threads);
+        input_tensor,
+        output_memory_config,
+        kernel_config_val,
+        numeric_stable,
+        fast_and_approximate_mode,
+        threads,
+        dim_h);
 }
 
 }  // namespace ttnn::operations::experimental::quasar
