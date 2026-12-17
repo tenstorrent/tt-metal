@@ -6,8 +6,13 @@
 
 import pytest
 import torch
+from tokenizers import Tokenizer
 
-from models.demos.deepseek_v3_d_p.tests.v4.test_engram import checkpoint  # noqa: F401 (pytest fixture)
+from models.demos.common.prefill.checkpoints import resolve_checkpoint
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
+from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
+from models.demos.deepseek_v3_d_p.tests.v4.engram_fixtures import checkpoint  # noqa: F401 (pytest fixture)
 from models.demos.deepseek_v3_d_p.tt.v4.engram import EngramInputs
 
 
@@ -66,3 +71,46 @@ def test_engram_work_full_chunk():
     assert work["weight_bytes"] == work["dequant_multiplies"] == 60 * 2**20
     assert work["scale_bytes"] == 1966080
     assert work["output_bytes"] == 120 * 2**20
+
+
+def test_engram_host_performance(capsys):
+    """Repeat one full request on real tables. A 128-token period bounds first-touch I/O in CI."""
+    root = resolve_checkpoint("deepseek-v4.1-flash", "1017")
+    prepare = EngramInputs(root)
+    vocab = Tokenizer.from_file(str(root / "tokenizer.json")).get_vocab_size()
+    ids = torch.randint(vocab, (128,), generator=torch.Generator().manual_seed(41)).repeat(40)
+    work = engram_work(len(ids), len(ids))
+
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        # Host calls are synchronous. The timer excludes checkpoint setup and warms the same rows.
+        samples, (rows, history) = time_untraced(lambda: prepare(ids, valid=len(ids)), lambda: None)
+        left, carry = prepare(ids[:2560], valid=2560)
+        right, end = prepare(ids[2560:], valid=2560, history=carry)
+        assert_equal(end, history, name="final history")
+        assert sum(t.nbytes for t in rows.values()) == work["output_bytes"]
+        for layer in (1, 14):
+            assert_equal(torch.cat((left[layer], right[layer])), rows[layer], name=f"L{layer} resumed rows")
+        sequence = torch.cat((torch.full((3,), -1), prepare._token_map[ids]))
+        distinct = sum(column.unique().numel() for column in prepare._hashes(sequence).unbind(1))
+        # A contiguous copy reads and writes half the logical payload each. This is a
+        # same-run reference for equal logical bytes, not a measurement of DRAM traffic.
+        payload = work["weight_bytes"] + work["scale_bytes"] + work["output_bytes"]
+        src = torch.ones(payload // 2, dtype=torch.uint8)
+        dst = torch.empty_like(src)
+        copy_ms, _ = time_untraced(lambda: dst.copy_(src), lambda: None)
+    finally:
+        torch.set_num_threads(previous_threads)
+
+    best_ms, model_ms = min(samples), min(copy_ms)
+    with capsys.disabled():
+        print(
+            f"Engram 5120, 4 CPU threads, {distinct} distinct table rows, {payload} logical bytes: "
+            f"warm min {best_ms:.3f} ms, "
+            f"{payload / best_ms / 1e6:.2f} logical GB/s, "
+            f"copy model {model_ms:.3f} ms at {payload / model_ms / 1e6:.2f} GB/s, "
+            f"{model_ms / best_ms:.2%} of same-run copy throughput for equal logical bytes"
+        )
+        # Collect the runner baseline before enabling the time band. Utilization is diagnostic.
+        gate("Engram host 5120, 4 threads", {"untraced": (samples, best_ms, None, MARGIN["untraced"])})
