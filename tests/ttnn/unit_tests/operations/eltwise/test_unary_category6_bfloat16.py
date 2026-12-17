@@ -13,7 +13,7 @@ Category 6: Ops with multiple/special parameters
 94. ttnn.unary_chain      - ops_chain (list of UnaryWithParam)
 95. ttnn.clamp            - min, max (float/int scalar, or Tensor)
 96. ttnn.clip             - min, max (float scalar, or Tensor)
-97. ttnn.selu             - scale (default 1.0507), alpha (default 1.67326)
+97. ttnn.selu             - scale (default 1.050700987), alpha (default 1.673263242)
 98. ttnn.hardtanh         - min_val (default -1.0), max_val (default 1.0)
 99. ttnn.threshold        - threshold, value
 100. ttnn.tril            - diagonal (default 0)
@@ -543,7 +543,7 @@ def test_selu_op(device, scale, alpha):
 @pytest.mark.parametrize(
     "scale, alpha",
     [
-        (1.0507, 1.67326),  # ttnn.selu's kernel defaults (unary_nanobind.cpp); closed-form path
+        (1.0507, 1.67326),  # rounded SELU constants; closed-form path
         (3.0, 2.0),  # non-default: regression for #57116
         (0.5, 0.1),
     ],
