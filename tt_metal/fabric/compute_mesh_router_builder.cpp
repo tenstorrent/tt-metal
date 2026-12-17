@@ -17,7 +17,9 @@
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/builder/injection_policy.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_router.hpp"
 #include "impl/kernels/kernel.hpp"
+#include "impl/program/program_impl.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
@@ -588,8 +590,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
 
     if (cluster.arch() == tt::ARCH::BLACKHOLE && fabric_context.get_rtoptions().get_enable_2_erisc_mode()) {
         // Enable updates at a fixed interval for link stability and link status updates
-        constexpr uint32_t k_BlackholeFabricRouterContextSwitchInterval = 32;
+        constexpr uint32_t k_BlackholeFabricRouterContextSwitchInterval = 0;  // keeps ~1000 idle passes per switch
         edm_builder->set_firmware_context_switch_interval(k_BlackholeFabricRouterContextSwitchInterval);
+        for (auto& risc_config : edm_builder->config.risc_configs) {
+            risc_config.set_iterations_between_ctx_switch_and_teardown_checks(
+                FabricEriscDatamoverConfig::blackhole_iterations_between_ctx_switch_and_teardown_checks);
+        }
         edm_builder->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::WAIT_FOR_IDLE);
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
@@ -598,6 +604,14 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
         if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
             edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+            // EXPERIMENTAL, off by default (TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS): bypass the RX FEC decoder, about
+            // 110 ns per link crossed. Errors are then only detected (bad FCS) and recovered by the TX queue's resend,
+            // so the resend timeout drops from the firmware's 40000 cycles (~30 us) to 4000: it must exceed the
+            // keepalive above plus the link's ack round trip (up to ~1500 cycles on Galaxy links with retimers).
+            if (fabric_context.get_rtoptions().get_fabric_eth_fec_decoder_bypass()) {
+                constexpr uint32_t k_BlackholeEthTxqResendTimeout = 4000;
+                edm_builder->set_eth_fec_decoder_bypass(true, k_BlackholeEthTxqResendTimeout);
+            }
         }
     }
 
@@ -865,7 +879,9 @@ void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouter
                     .dest_direction = downstream_router.location_.direction,
                     .dest_eth_chan = downstream_router.location_.eth_chan,
                     .dest_vc = vc,
-                    .dest_sender_channel = absolute_channel_id};
+                    .dest_sender_channel = absolute_channel_id,
+                    .dest_vc_sender_channel = vc_relative_channel_id,
+                    .dest_is_tensix = downstream_builder != downstream_router.erisc_builder_.get()};
                 connection_registry_->record_connection(record);
             }
 
@@ -943,6 +959,10 @@ void ComputeMeshRouterBuilder::configure_for_dispatch() {
     // Dispatch requires higher context switching frequency to service slow dispatch / UMD / debug tools
     constexpr uint32_t k_DispatchFabricRouterContextSwitchInterval = 16;
     erisc_builder_->set_firmware_context_switch_interval(k_DispatchFabricRouterContextSwitchInterval);
+    for (auto& risc_config : erisc_builder_->config.risc_configs) {
+        risc_config.set_iterations_between_ctx_switch_and_teardown_checks(
+            FabricEriscDatamoverConfig::default_iterations_between_ctx_switch_and_teardown_checks);
+    }
     erisc_builder_->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::INTERVAL);
 }
 
@@ -1028,6 +1048,7 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         }
 
         auto opt_level = erisc_builder_->get_kernel_opt_level();
+        const auto noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc();
 
         // Create the kernel
         auto kernel = tt::tt_metal::CreateKernel(
@@ -1035,14 +1056,27 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             "tt_metal/fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp",
             eth_logical_core,
             tt::tt_metal::EthernetConfig{
-                .noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc(),
+                .noc = noc,
                 .processor = proc,
                 .compile_args = {},
                 .defines = defines,
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});
 
-        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, erisc_builder_->get_runtime_args(risc_id));
+        const std::vector<uint32_t> rt_args = erisc_builder_->get_runtime_args(risc_id);
+        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, rt_args);
+
+        if (fabric_context_.get_rtoptions().get_generate_fabric_manifest()) {
+            kernel_inputs_by_erisc_.push_back({
+                .processor = proc,
+                .noc = noc,
+                .opt_level = opt_level,
+                .compile_args = {},
+                .named_compile_args = named_ct_args,
+                .defines = program.impl().get_kernel(kernel)->defines(),
+                .runtime_args = rt_args,
+            });
+        }
     }
 
     log_debug(
@@ -1051,6 +1085,11 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         eth_chan,
         get_eth_direction(),
         eth_chan == ctx.master_router_chan);
+}
+
+manifest::Router ComputeMeshRouterBuilder::describe_for_manifest(
+    const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const {
+    return tt::tt_fabric::describe_router(*this, chip_facts, manifest_context);
 }
 
 FabricDatamoverBuilderBase* ComputeMeshRouterBuilder::get_builder_for_vc_channel(
