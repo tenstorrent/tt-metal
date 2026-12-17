@@ -5,6 +5,7 @@
 
 import os
 import runpy
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -768,22 +769,36 @@ def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_erro
         runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
 
 
-def test_host_rdma_stops_before_mesh_close_on_runner_failure(monkeypatch, tmp_path, expect_error):
+@pytest.mark.parametrize(
+    "rdma_enabled, startup_fails, expected_events",
+    [
+        (False, False, ["disable", "close"]),
+        (True, False, ["stop", "disable", "close"]),
+        (False, True, []),
+        (True, True, ["stop"]),
+    ],
+)
+def test_runner_mesh_teardown(monkeypatch, tmp_path, expect_error, rdma_enabled, startup_fails, expected_events):
     events = []
     mesh = object()
     handle = SimpleNamespace(chips=lambda: [], describe=lambda: "", stop=lambda: events.append("stop"))
-    monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", str(tmp_path))
-    monkeypatch.setenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", "1")
+    if rdma_enabled:
+        monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", str(tmp_path))
+        monkeypatch.setenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", "1")
+    else:
+        monkeypatch.delenv("TT_METAL_HOST_RDMA_MAP_DIR", raising=False)
+        monkeypatch.delenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", raising=False)
     monkeypatch.setattr(runner, "open_mesh_device", lambda *args, **kwargs: mesh)
     monkeypatch.setattr(runner.ttnn._ttnn.fabric, "start_host_rdma_services", lambda *args: handle)
     monkeypatch.setattr(runner.ttnn, "set_fabric_config", lambda config: events.append("disable"))
     monkeypatch.setattr(runner.ttnn, "close_mesh_device", lambda device: events.append("close"))
-    with expect_error(ValueError, "model startup failed"):
+    with expect_error(ValueError, "model startup failed") if startup_fails else nullcontext():
         with runner._runner_mesh(0, 2) as opened:
             assert opened is mesh
-            assert list(tmp_path.glob("*.r0.json"))
-            raise ValueError("model startup failed")
-    assert events == ["stop", "disable", "close"]
+            assert bool(list(tmp_path.glob("*.r0.json"))) == rdma_enabled
+            if startup_fails:
+                raise ValueError("model startup failed")
+    assert events == expected_events
     assert not list(tmp_path.iterdir())
 
 

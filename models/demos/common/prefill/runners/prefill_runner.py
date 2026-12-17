@@ -1714,12 +1714,12 @@ def _runner_mesh(rank: int, num_ranks: int):
         l1_small_size=_L1_SMALL_SIZE,
         trace_region_size=_TRACE_REGION_SIZE,
     )
-    try:
-        with HostRdmaServices(mesh_device, rank=rank if num_ranks > 1 else None):
-            yield mesh_device
-    finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-        ttnn.close_mesh_device(mesh_device)
+    with HostRdmaServices(mesh_device, rank=rank if num_ranks > 1 else None):
+        yield mesh_device
+
+    # Mesh close is collective. On failure, let the rank report its exception without waiting for peers.
+    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    ttnn.close_mesh_device(mesh_device)
 
 
 def main() -> None:
