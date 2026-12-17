@@ -42,7 +42,9 @@ struct Formats {
     bool in_bfp8 = false;
     bool aff_bfp8 = false;
     uint32_t in_tile = 0;  // tt::tt_metal::tile_size(in_dtype)
-    uint32_t in_elem = 0;  // bf16 2 / f32 4 (0 for bfloat8_b: TILE interleaved only)
+    // bf16 2 / f32 4; 0 for bfloat8_b, which is TILE interleaved only, so the sharded and RM sizes that read this
+    // never see 0 (the solve refuses a sharded bfloat8_b input).
+    uint32_t in_elem = 0;
     tt::tt_metal::DataType amap_dtype = tt::tt_metal::DataType::BFLOAT16;  // bf16 for bfloat8_b gamma / beta
     uint32_t amap_tile = 0;                                                // tile_size(amap_dtype)
     uint32_t aff_elem = 0;                                                 // element bytes of amap_dtype
