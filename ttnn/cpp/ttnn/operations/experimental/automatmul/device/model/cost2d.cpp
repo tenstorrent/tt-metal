@@ -1252,8 +1252,14 @@ double tra_pass_cycles(double n) {
 // The launch around the span (us): the traced launch floor of an empty program_2d-shaped program or the span plus the
 // per-op overhead, whichever is larger (FLOOR_*, OVH_*: MEAS_dm s6; DESIGN §1.10). estimate() also floors it by the
 // dispatch with binaries (FLR, DESIGN §2.27).
-double period(double span, uint32_t cores) {
-    return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
+// PIN-1 (DESIGN.md 2.48): the launch floor and the per-op overhead are the dispatcher's and the kernels' RISC work
+// (AICLK), measured at 1.35 GHz: scaled to the call's clock f (noc::at_clock_us, no fixed part inside a trace)
+double period(double span, uint32_t cores, double f) {
+    if (!noc::pin1_enabled()) {  // held (PIN1=1 opts in): the measured times, bit for bit as before
+        return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
+    }
+    return std::max(noc::at_clock_us(C::FLOOR_A + C::FLOOR_B * cores, 0.0, f),
+                    span + noc::at_clock_us(C::OVH_A + C::OVH_B * cores, 0.0, f));
 }
 
 namespace {
@@ -1468,6 +1474,10 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     Blk b = p.b;
     const double fk = f * 1e3;
     b.fk = fk;
+    // PIN-1 (DESIGN.md 2.48): the first-response latencies at f (blk_pre holds their 1.35 GHz values); a DRAM access's
+    // GDDR part (noc::G_DOOR_NS) is fixed in time
+    b.L0 = noc::at_clock_us(p.b.L0, b.din ? noc::G_DOOR_NS : 0.0, f);
+    b.L1 = noc::at_clock_us(p.b.L1, noc::G_DOOR_NS, f);
     const int64_t nby = b.nby, n0s = b.n0s;
     const double atb = b.atb, B0 = p.B0;
     double agg = 0, r0;
@@ -3232,7 +3242,7 @@ double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dt
                          const Cfg& cfg, double act_cyc, double thr) {
     const Blk b = blk_at(pre, C::F_MAX, 0.0);
     const uint32_t cores = uint32_t(b.cores);
-    const double T0 = period(simple_lb(b, cfg, act_cyc), cores);
+    const double T0 = period(simple_lb(b, cfg, act_cyc), cores, C::F_MAX);
     if (T0 >= thr) {
         return T0;
     }
@@ -3245,7 +3255,7 @@ double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dt
     busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
     auto h = [&](double T) {
         const double f = clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16);
-        return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores);
+        return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores, f);
     };
     double lo = T0, hi = h(T0);
     if (hi > T0) {
@@ -3292,7 +3302,7 @@ std::pair<double, Terms> estimate(
         const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
         auto run = [&](double f) {
             auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);
-            return std::make_pair(std::max(period(span, tm.cores), bin / (f * 1e3)), tm);
+            return std::make_pair(std::max(period(span, tm.cores, f), bin / (f * 1e3)), tm);
         };
         if (f_at) {
             auto r = run(*f_at);
@@ -3322,7 +3332,7 @@ std::pair<double, Terms> estimate(
     // FLR (DESIGN.md 2.27): the period's floor is the launch's dispatch with binaries (a model's trace re-sends them)
     const auto [n_cfg_, n_kg_] = dispatch_rects_2d(Mt, Nt, cfg);
     const double bin_cyc = dispatch::dispatch_cyc(n_cfg_, n_kg_, true);
-    auto per = [&](double span, uint32_t cores, double f) { return std::max(period(span, cores), bin_cyc / (f * 1e3)); };
+    auto per = [&](double span, uint32_t cores, double f) { return std::max(period(span, cores, f), bin_cyc / (f * 1e3)); };
     auto run = [&](double f) {
         double rho = 1.0;
         if (din) {  // IN0_CONC
@@ -3594,7 +3604,7 @@ double lb_span(const LbGrid& G, const LbCfg& c, const LbFt& t, double f) {
 }
 
 double lb_unclocked(const LbGrid& G, const LbCfg& c) {
-    return period(lb_span(G, c, c.q->fmax, C::F_MAX), uint32_t(G.cores));
+    return period(lb_span(G, c, c.q->fmax, C::F_MAX), uint32_t(G.cores), C::F_MAX);
 }
 
 std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double T0) {
@@ -3611,10 +3621,13 @@ std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg&
     const uint32_t cores = uint32_t(G.cores);
     if (const auto& cv = clk::curve_cached(G.dtype, *G.fid, cfg.dst16); cv.monotone) {
         const auto [f, T] = clk::fixed_clock(
-            [&](double f) { return f == C::F_MAX ? T0 : period(span_at(f), cores); }, busy, cv);
+            [&](double f) { return f == C::F_MAX ? T0 : period(span_at(f), cores, f); }, busy, cv);
         return {T, f};
     }
-    auto h = [&](double T) { return period(span_at(clk::clock(G.dtype, *G.fid, busy / (T * 1e3), cfg.dst16)), cores); };
+    auto h = [&](double T) {
+        const double f = clk::clock(G.dtype, *G.fid, busy / (T * 1e3), cfg.dst16);
+        return period(span_at(f), cores, f);
+    };
     double hi = h(T0);
     double lo = T0;
     if (hi > T0) {
@@ -3950,19 +3963,19 @@ struct GridLB {
         return std::max(first + comp / fk, std::max(s0, s1) + blk / fk);
     }
     double unclocked() const {
-        return none ? std::numeric_limits<double>::infinity() : period(span(C::F_MAX), uint32_t(cores)) * (1.0 - 1e-9);
+        return none ? std::numeric_limits<double>::infinity() : period(span(C::F_MAX), uint32_t(cores), C::F_MAX) * (1.0 - 1e-9);
     }
     double clocked() const {
         if (none) {
             return std::numeric_limits<double>::infinity();
         }
-        const double T0 = period(span(C::F_MAX), uint32_t(cores));
+        const double T0 = period(span(C::F_MAX), uint32_t(cores), C::F_MAX);
         const auto& cv = clk::curve_cached(*dt, *fid, dst16);
         if (!cv.monotone) {
             return T0 * (1.0 - 1e-9);
         }
         // the configurations' clocked bounds are the exact fixed points (fixed_clock): the grid's is below each
-        const auto [f, T] = clk::fixed_clock([&](double f) { return period(span(f), uint32_t(cores)); }, busy_lo, cv);
+        const auto [f, T] = clk::fixed_clock([&](double f) { return period(span(f), uint32_t(cores), f); }, busy_lo, cv);
         (void)f;
         return std::max(T0, T) * (1.0 - 1e-9);
     }
@@ -5180,7 +5193,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     //  out: Mt pcn tiles injected (wr_flits each); acked per subblock (L_PAGE_L1 round trip each)
                     //    unless WFLUSH.
                     auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf) -> double {
-                        const double lat = C::L_PAGE_L1 * fk;
+                        const double lat = noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3) * fk;
                         const double fw = double(noc::flits(double(w_tb)));
                         const double fo = noc::wr_flits(ocb);
                         const double nreq = double(ibw * pcn), nin0 = double(Mt * ibw);
@@ -5225,7 +5238,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double n0b = (v_split ? wb / 2 : wb) + ob, n1b = ab + (v_split ? wb / 2 : 0.0);
                         const double sat = lat + std::max(n0b, n1b) / L1_SAT_B_CLK + comp;
                         double tc = std::max({core, dram_c, sat});
-                        if (!best || period(tc / fk, uint32_t(cores)) < best->first * (1 - TIE)) {
+                        if (!best || period(tc / fk, uint32_t(cores), fk / 1e3) < best->first * (1 - TIE)) {
                             const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in);
                             auto it = link_cache.find(key);
                             if (it == link_cache.end()) {
@@ -5243,7 +5256,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                                  comp + lk.wr / double(q));
                             tc = std::max(tc, ph);
                         }
-                        return period(tc / fk, uint32_t(cores));
+                        return period(tc / fk, uint32_t(cores), fk / 1e3);
                     };
                     // NWT-3: an L1 weight is priced per variant (BL1_*): AMM_BL1 forces one; else every variant its
                     // layout admits (INPLACE only for a batch-sharded weight on its shard cores). A DRAM weight keeps
@@ -5304,7 +5317,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // in1 RISC writes it; the next batch's first block is already in flight); once per core the first
                         // block's read latency (in0 page or in1 block, whichever lands later)
                         const double tail = comp_us + act_us + out_us;
-                        const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, kw.l1b ? C::L_PAGE_L1 : C::L_RD_IN1);
+                        const double lat0 = std::max(io.din ? noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, fk / 1e3) : noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3), kw.l1b ? noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3) : noc::at_clock_us(C::L_RD_IN1, noc::G_DOOR_NS, fk / 1e3));
                         // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence (no ack per subblock)
                         const double fen = posted_out(io, io.dout) ? fence_cycles(Mt, pcn) / fk : 0.0;
                         const double core = lat0 + double(q) * (double(nb) * blk + tail) + fen;
@@ -5333,7 +5346,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                                       : 0.0;
                         t = period(std::max({core, dram_us + lat0 + tail, serve_us + lat0 + tail,
                                                           serve_w_us + lat0 + tail}),
-                                                uint32_t(cores));
+                                                uint32_t(cores), fk / 1e3);
                     }
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;
@@ -5397,7 +5410,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     }
     // startup: the mask pages (or the index row) and the scan
     const double pages = sp.mask_pages ? double(sp.mask_pages) : 1.0;
-    const double mask_us = C::L_PAGE_DRAM + (pages * double(sp.page_bytes) / C::LINK_B_CLK + double(T) * SP_SCAN) / fk;
+    const double mask_us = noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, fk / 1e3) + (pages * double(sp.page_bytes) / C::LINK_B_CLK + double(T) * SP_SCAN) / fk;
     std::optional<std::pair<double, Chunk>> best;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         if (Nt % pcn || pcn > 16) {  // (search limits as plan_batched)
@@ -5444,13 +5457,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
                     const double tail = comp_us + act_us + out_us;
-                    const double lat0 = mask_us + std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
+                    const double lat0 = mask_us + std::max(io.din ? noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, fk / 1e3) : noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3), noc::at_clock_us(C::L_RD_IN1, noc::G_DOOR_NS, fk / 1e3));
                     const double core = lat0 + double(q) * (double(nb) * blk + tail) + double(zq) * out_us;
                     const double dram_b = (io.din ? double(A) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(A + Z) * Mt * Nt * ocb : 0.0);
                     const double w_b = double(A) * Kt * Nt * w_tb;
                     const double dram_us = (w_b + dram_b) / (8.0 * C::CH_PG_GBPS * 1e3);
-                    const double t = period(std::max(core, dram_us + lat0 + tail), uint32_t(cores));
+                    const double t = period(std::max(core, dram_us + lat0 + tail), uint32_t(cores), fk / 1e3);
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);

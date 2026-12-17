@@ -706,7 +706,7 @@ struct Sim {
         st2.left = te;
         gs.left = te;
         // chunk ci in every member: the multicast's end + the valid word's latency
-        gs.chunk_arr[ci] = te + C::L_NOC_US;
+        gs.chunk_arr[ci] = te + noc::at_clock_us(C::L_NOC_US, 0.0, f);
         t = riss;
         t = read_ahead(gs, owner, st2, t, ci, true);  // RING_RA2
         st2.t = t;
@@ -751,7 +751,7 @@ struct Sim {
         const auto [te, riss] = mc_send(gi, ci, owner, t);
         SndState& st2 = sender_state(gs, owner);
         st2.mc_end = te;
-        gs.chunk_arr[ci] = te + C::L_NOC_US;
+        gs.chunk_arr[ci] = te + noc::at_clock_us(C::L_NOC_US, 0.0, f);
         gs.snd_mc_end[owner] = te;
         st2.t = riss;
         for (auto& o : gs.x) {
@@ -939,7 +939,7 @@ struct Sim {
                 mp = any ? std::max(mp, vv) : vv;
                 any = true;
             }
-            t = std::max(t, mp + C::L_NOC_US);
+            t = std::max(t, mp + noc::at_clock_us(C::L_NOC_US, 0.0, f));
         }
         const double nbytes = double(int64_t(k1 - k0) * r.blk);
         st.fwd_start = t;
@@ -952,7 +952,7 @@ struct Sim {
             t += us(C::FWD_CYC_16K * nbytes / C::PKT + 1 + C::UC_FIX);
             for (uint32_t bb = k0; bb < k1; ++bb) {
                 // BSM: the partner has the chunk when its forward has crossed the shared column links
-                w_av.at(p)[bb] = (t_link > t ? t_link : t) + C::L_NOC_US;
+                w_av.at(p)[bb] = (t_link > t ? t_link : t) + noc::at_clock_us(C::L_NOC_US, 0.0, f);
             }
         }
         st.fwd_end = t;
@@ -1291,7 +1291,7 @@ void Sim::closed() {
                 // per slots / Gw rounds: one round's mean link time, two small-message latencies and Gw blocks of the
                 // partners' slowest compute (DESIGN §2.38). The factor 2 on L_NOC_US: PROVENANCE UNKNOWN (DESIGN names
                 // only the round's arrival).
-                const double lam = (wbar + 2 * C::L_NOC_US + double(c.Gw) * cbp) / per;
+                const double lam = (wbar + 2 * noc::at_clock_us(C::L_NOC_US, 0.0, f) + double(c.Gw) * cbp) / per;
                 for (uint32_t j = 1; j < c.J; ++j) {
                     const double g = c.fs[0] + double(j) * lam;
                     if (g > c.fs[j]) {
@@ -1303,7 +1303,7 @@ void Sim::closed() {
             for (uint32_t j = 0; j < c.J; ++j) {
                 // a partner has round j once it has crossed the busiest link and the forward has ended, + the valid
                 // word's latency
-                c.pav[j] = std::max(c.fs[j] + wl[si][j], c.fe[j]) + C::L_NOC_US;
+                c.pav[j] = std::max(c.fs[j] + wl[si][j], c.fe[j]) + noc::at_clock_us(C::L_NOC_US, 0.0, f);
             }
         }
     }
@@ -1398,7 +1398,7 @@ void Sim::closed() {
         }
         const auto [mc0, riss0] = mc_cost(gi, std::min(Ga, NB), s0);
         a.mc_full = mc0;
-        a.A0 = std::max(start, wait) + mc0 + C::L_NOC_US;
+        a.A0 = std::max(start, wait) + mc0 + noc::at_clock_us(C::L_NOC_US, 0.0, f);
         auto period = [&](uint32_t ci) {
             const uint32_t nj = std::min<uint32_t>(Ga, NB - ci * Ga);
             const Core& s = g.senders[ci % S];
@@ -1416,7 +1416,7 @@ void Sim::closed() {
                 lam = std::max(lam, riss + us(C::C_RING_TOP) + q[0] +
                                         us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));
             } else {  // every sender waits for each chunk's arrival
-                lam = std::max(lam, mc + C::L_NOC_US + us(C::C_RING_TOP) +
+                lam = std::max(lam, mc + noc::at_clock_us(C::L_NOC_US, 0.0, f) + us(C::C_RING_TOP) +
                                         us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));
             }
             if (ring_c.has_value() && nrecv > 0) {  // the credits after the previous multicast
@@ -1443,7 +1443,7 @@ void Sim::closed() {
                     }
                     for (int hg : hi->second) {
                         ACh& a = ach[size_t(gi)];
-                        a.A0 = std::max(a.A0, a_at(hg, std::min<uint32_t>(ahead, nchunk - 1)) + a.mc_full + C::L_NOC_US);
+                        a.A0 = std::max(a.A0, a_at(hg, std::min<uint32_t>(ahead, nchunk - 1)) + a.mc_full + noc::at_clock_us(C::L_NOC_US, 0.0, f));
                         a.lam = std::max(a.lam, ach[size_t(hg)].lam);
                     }
                 }
@@ -1520,7 +1520,7 @@ void Sim::closed() {
                 for (int hg : hi->second) {
                     if (hg != gi) {
                         a = std::max(a, A(hg, std::min<uint32_t>(ci + ahead, nchunk - 1)) + ach[size_t(gi)].mc_full +
-                                            C::L_NOC_US);
+                                            noc::at_clock_us(C::L_NOC_US, 0.0, f));
                     }
                 }
             }
@@ -1642,7 +1642,7 @@ void Sim::closed() {
                     cred = std::max(cred, ach[size_t(gj)].mc_full + us(C::C_CRED_RET1 + C::C_CRED_SEEN));
                 }
             }
-            delta[size_t(gi)] = std::max(cred, land) + ach[size_t(gi)].mc_full + C::L_NOC_US;
+            delta[size_t(gi)] = std::max(cred, land) + ach[size_t(gi)].mc_full + noc::at_clock_us(C::L_NOC_US, 0.0, f);
             double cbm = 0.0;
             for (const auto& m : gmem[size_t(gi)]) {
                 cbm = std::max(cbm, mi.at(m).cb + mi.at(m).cp / double(step));
@@ -1762,7 +1762,7 @@ std::tuple<double, double, Detail> Sim::run() {
             member_grp[m] = gi;
         }
     }
-    lat = pl.in_l1 ? C::L_L1_US : C::L_PAGE_DRAM_US;
+    lat = pl.in_l1 ? noc::at_clock_us(C::L_L1_US, 0.0, f) : noc::at_clock_us(C::L_PAGE_DRAM_US, noc::G_DOOR_NS, f);  // PIN-1
     if (pl.ub.has_value()) {
         ub = *pl.ub;
     }
@@ -2137,7 +2137,7 @@ std::tuple<double, double, Detail> Sim::run() {
         // member's banks
         const int fence_nb =
             fence_early_astream() ? 1 : int(std::min<int64_t>(8, std::max<int64_t>(1, wpt * nt.at(m))));
-        const double lwr = pl.out_l1 ? C::L_L1_US : out_posted() ? us(noc::fence_cyc(fence_nb)) : C::L_WR_US;
+        const double lwr = pl.out_l1 ? noc::at_clock_us(C::L_L1_US, 0.0, f) : out_posted() ? us(noc::fence_cyc(fence_nb)) : noc::at_clock_us(C::L_WR_US, noc::G_DOOR_NS, f);
         set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;
@@ -2321,7 +2321,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         }
     }
     const double base = (C::T_LAUNCH_CYC + C::T_PRE_W_CYC) / (f * 1e3);  // cycles at F_MAX: the least time they take
-    const double disp = launch_floor(pl);
+    const double disp = launch_floor(pl, f);
     // 1.3 us, the old L_DRAM_US (CATALOG DRM-13), used only for a plan without readers; else the zero-hop lat_read of
     // the smallest piece (a floor on every first response)
     double l_dram = 1.3;
@@ -2394,7 +2394,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
 
 // The empty program's traced period with the plan's cores and CBs (BSM fit, constants in cost_bands_internal.hpp), less
 // the replay share that DISP_E includes; a call is never priced below it.
-double launch_floor(const Plan& pl, std::optional<uint32_t> ncb_) {
+double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
     const double n = double(pl.bbox.size());
     const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
     // PRV-8 (DESIGN §2.42): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
@@ -2402,7 +2402,7 @@ double launch_floor(const Plan& pl, std::optional<uint32_t> ncb_) {
         return n <= C::DISP_N[1] ? y[0] + (y[1] - y[0]) * (n - C::DISP_N[0]) / (C::DISP_N[1] - C::DISP_N[0])
                                  : y[1] + (y[2] - y[1]) * (n - C::DISP_N[1]) / (C::DISP_N[2] - C::DISP_N[1]);
     };
-    return pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0;
+    return noc::at_clock_us(pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0, 0.0, f);
 }
 
 dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls) {
@@ -2425,7 +2425,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     auto act = [&](double T, const Detail& det, double) { return clk::clock(wdt, fid, activity(det, T), d16); };
     // f = clock(activity(T(f))): regula falsi from F_MAX, tolerance 1e-3 GHz (DESIGN §2.0 Clock); each run is one pass
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
-    const double disp = launch_floor(pl);
+    const double disp = launch_floor(pl, r.f);
     r.state.clk = r.f;
     r.state.Da = pl.Da;
     r.state.NB = pl.NB;

@@ -134,6 +134,21 @@ inline double fence_cyc(int nbanks) {
 // writes); the stamps give 85 + 29 per read over 1 / 2 / 4-read rounds (116 / 147 / 202, 288412). It replaces the 45
 // read off one two-read early round against the BANDS round.
 inline constexpr double FE_ROUND_CYC = 114.0, FE_READ_CYC = C_ISS_FLOOR;
+// PIN-1 (DESIGN.md 2.48, §4 PIN-1): latencies and floors measured as times at AICLK F_MEAS_GHZ (1.35) whose mechanism
+// runs on AICLK (NoC hops, L1, RISC loops, the dispatcher) except a DRAM access's GDDR side (its AXI interface and
+// controller, on the DRAM clock; tt-isa-documentation "Clock domains"). at_clock_us: the AICLK part scaled to f, the
+// fixed part (ns) kept: (us_meas - fixed) x F_MEAS / f + fixed; = us_meas at 1.35 GHz, so a price at 1.35 does not move.
+// G_DOOR_NS: a DRAM access's fixed (GDDR-clock) part, held at its upper bound, the whole door latency DOOR_LAT_CYC at
+// 1.35 GHz (106.7 ns), until PIN-2 measures it (the one-reader DRAM vs L1 round trip at two pinned clocks; needs the
+// user's OK to force AICLK). The upper bound moves prices least at clocks below 1.35.
+inline constexpr double F_MEAS_GHZ = 1.35;
+inline constexpr double G_DOOR_NS = DOOR_LAT_CYC / F_MEAS_GHZ;
+// Held (DESIGN.md 2.48 PIN-1): off by default (the measured time, as before) until PIN-2's pinned-clock measurement and
+// the moved picks' device checks; debug hook PIN1=1 opts in (A / B only)
+bool pin1_enabled();
+inline double at_clock_us(double us_meas, double fixed_ns, double f) {
+    return pin1_enabled() ? (us_meas - fixed_ns * 1e-3) * (F_MEAS_GHZ / f) + fixed_ns * 1e-3 : us_meas;
+}
 inline double fence_early_round_cyc(int nbanks) {
     return nbanks <= 0 ? 0.0 : FE_ROUND_CYC + double(nbanks - 1) * FE_READ_CYC;
 }
