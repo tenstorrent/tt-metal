@@ -1177,9 +1177,9 @@ Next steps (a later wake):
 3. j21: read c21-j21.sound.txt, post 'VERDICT tx10 sound 45-50: pass|miss', touch c21-j21.read.
 4. The final table from TABLE-draft.md and the final hand-off.
 
-## State, run 8205 (17:40 PST 12-16): st10p4 closed, the final message prepared
+## State, run 8205 (17:28 PST 12-16, read from the clock): st10p4 closed, the final message prepared
 
-- Posted 17:25 PST: 'VERDICT st10p4 sound: pass' (nine seeds, worst -0.74 LU on seed 42, no clipping, picture keys 9 of 9
+- Posted 17:21 PST: 'VERDICT st10p4 sound: pass' (nine seeds, worst -0.74 LU on seed 42, no clipping, picture keys 9 of 9
   equal in both arms) and 'CELL st10p4: miss, not ready to land' (head shift frames 1-8 past the 0.12 bar on 3 of 9
   seeds, at most 2 allowed, seed 42 +0.22 = 1.83 times; background ratio seed 47 1.298 against 1.25). Note text:
   /home/smarton/fasth3/data/t1971/note-st10p4-cell.txt; `verdict-st10p4s.read` touched. The cell stays off.
