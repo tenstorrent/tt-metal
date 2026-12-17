@@ -11850,6 +11850,98 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
     830 x 2 bit-identical. 551 accuracy on the column model: stamped -0.011 / 0.065, solved +0.004 / 0.055 (die mode
     -0.009 / 0.065, +0.005 / 0.056: the harvest error, as above).
 
+### 2.56 R2D-1 / R2D-2 zoned; 2D_NATW + 2D_OWL1 (+ 2D_RXLAW) not landable yet; the in0 shard reads' routes (R2D2, 2026-12-17)
+
+Branch `tcheda/automatmul-r2d2` (R2D's successor). Tools: `scratchpad/r2d2/` (`h/`: harness with the column model
+(INT's pharn_hrv) + `nat=1` / `HAS_NATW` / `HAS_I0RT`; `zin0.py`: the tt in0 senders' per-block chain from
+r2d1_zones; `zcol.py` / `zrows.py` / `zovl.py` / `ztail.py`: per column / row block timelines, read overlaps, the last
+RISC; `in0hyp.py`: route hypotheses for the in0 shard reads; `dev/r2d2m.sh`: the device check). Device jobs (template
+v2, slot names, reset first, end reset served, host reset on exit rc 0): 290798 (Galaxy a08u20 die 10, tree
+a4d1828ecbd) and 290799 (QB2 p03t06 d0) zone the tt in0 sender (R2D's); 290919 (Galaxy a09u14 die 0) and 290920 (QB2,
+pending at this writing) run every pick the hook set moves, old (default) vs new (`AMM_DEBUG=2D_OWL1=1,2D_NATW=1,
+2D_RXLAW=1`), plus forced depth / orientation arms, on 5ae5e0daca8.
+
+**The hook set's moves (830 runs, on 5ae5e0daca8 and on 9e26fd386bd with FIT2) and their device verdicts.**
+- On 5ae5e0daca8 (10 release + 12 per-die moves; the per-die ones repeat the QB2 d0 cells): Galaxy bs_cm_m256 prep ibw 8
+  -> 16 (OWL1, RXLAW each), bs_rm_m256 prep ibw 8 -> 16 (RXLAW), bs_rm_m1024 in place and prep tr 3/7/16 -> 4/6/8
+  (OWL1), tra_m128_k4096 prep 1x3 pad -> 1x1 (RXLAW), ws_p512 in place -> natw (NATW + OWL1); QB2 bs_cm_m1024 prep ibw
+  8 -> 16 (OWL1), bs_cm_m256 prep -> GATHER (OWL1), ws_p512 in place -> natw, ws_p512 prep 1x3 pad -> 1x2 (OWL1).
+  w32_m1024 no longer moves (main picks 4/6/4 1x3 read-ahead on both platforms).
+- Galaxy 290919 (sustained us, a / b; die 0 of a09u14):
+
+  | cell | old | new | new / old |
+  |---|---|---|---|
+  | ws_p512 in place (natw) | 53.405 / 53.402 (0.96 GHz) | 50.563 / 50.663 (0.83) | **0.948** pass |
+  | bs_cm_m256 prep (ibw 16) | 29.529 / 29.546 (0.93) | 29.888 / 29.885 (0.98) | 1.012 fail |
+  | bs_rm_m256 prep (ibw 16) | 29.395 / 29.376 | 29.892 / 29.895 | 1.017 fail |
+  | tra_m128_k4096 prep (1x1) | 24.803 / 24.831 | 25.055 / 25.116 | 1.011 fail |
+  | bs_cm_m256 prep, GATHER (forced) | 29.54 (2D ibw 8) | 32.792 | 1.110 |
+  | bs_rm_m1024 prep 4/6/16 (forced) | 85.75 (4/6/8) | 85.908 / 85.924 | 1.002; transposed 81.16 (290798) |
+
+- bs_rm_m1024 (290798 Galaxy, 290799 QB2; forced, a / b): Galaxy prep tr 3/7/16 81.168 / 81.157 vs untransposed 4/6/8
+  85.755 / 85.757 (+5.7 %), in place 81.445 / 81.471 vs 93.702 / 93.706 (+15.0 %); QB2 prep 60.886 / 61.06 (1.07 GHz) vs
+  61.312 / 61.577 (1.12), in place 61.563 / 61.574 vs **64.641 / 64.613 (+5.0 %): QB2's pick today (4/6/8) is the
+  slower one**. Galaxy bs_cm_m1024 (290919): prep tr 75.270 / 75.274 vs 4/6/8 84.629 / 84.611, in place 78.534 / 78.533
+  vs 80.880 / 80.891 (Galaxy picks tr: right).
+- w32_m1024 in place ibw 8 1x2 vs ibw 16 1x3: QB2 89.83 / 89.88 vs 97.70 / 97.78 (+8.8 %), Galaxy 122.86 / 122.76 vs
+  133.55 / 133.65 (+8.8 %).
+- On 9e26fd386bd (FIT2 merged) the moves are the same cells; bs_cm_m256 / bs_rm_m256 Galaxy prep now go to GATHER
+  (priced 29.98 vs 2D 29.84; GATHER measured 11 % slower).
+- **Decision: 2D_NATW, 2D_OWL1 and 2D_RXLAW stay default off.** NATW's move passes on both platforms (QB2 0.815, §2.49;
+  Galaxy 0.948 here), but it is reachable only through OWL1's output-link term, and OWL1 brings failing moves that it does
+  not cause (its term moves the touched arms toward the device, §2.49): bs_rm_m1024 Galaxy (R2D-1 below), bs_cm_m256 /
+  bs_rm_m256 Galaxy prep (the clock solve, below), QB2 bs_cm_m256 -> GATHER (QB2 verdict in 290920). RXLAW's three
+  remaining moves all fail (bs_rm_m256 prep, tra_m128 prep on Galaxy; w32 +8.8 % where it still applies): held.
+
+**R2D-1: the untransposed tt in0 senders over a block-sharded input (zones 290798 / 290799, identical in cycles on both
+platforms).**
+- Per sender and K block (`zin0.py`: read = slot reserved -> barrier end; the issue loop takes 1.55 k cycles a block,
+  48 a page): the senders of shard rows 1 and 3 (r2, r3, r6, r7; physical y 4, 5, 8, 9) read 5.6-5.8 k at block 1, falling
+  to 4.1-4.5 k by block 4 as the rows desynchronize; r0, r1 2.2-3.0 k; r4 1.9 k; r5 2.7 k; block 0 5.8-7.7 k (r0's own
+  shard, read locally, 3.9 k). Their rows wait for in0 0.3-0.5 k a block for blocks 1-4, then compute-bound (6.3 k). The
+  slow rows' block-0 lag (~3.5 k) and that transient stay to the end: kernel span 67.6 k (QB2 prep) vs 62.7 k priced.
+- in0_shard_cap prices the shard core's port only (2 senders, 2.05 k a block). The routes: from shard (rb, cb) on core
+  (cb, rb) to sender r at (phys_x[0], r + 2) on the sender's NoC (untransposed: NoC1). With NoC1's documented north-first
+  order (§0, out_l1_link_cycles) 7 of the 8 senders' 64 KB cross one link a block (7392 flits), above the 6.3-6.6 k period
+  the device runs with no compute wait: refuted. With +y first, the busiest link carries 4 senders (4224 flits) = the slow
+  senders' steady 4.1-4.5 k. (The slow set the device shows is not the one +y routes with max-min sharing give, r4-r7:
+  arbitration, open.) The transposed program (NoC0, +x then +y) gives 4224 flits a 16-tile block against measured
+  3.0-5.4 k (Galaxy), compute-bound: priced right, as §2.49 found.
+- **Built, held: debug hook `2D_I0RT`** (cost2d.cpp in0_l1_link_cycles; Io::in_sg, the input's shard grid, through
+  native_matmul -> l1s_choice -> Planner, priced only with the hook): per K block the busiest link or port of every tt in0
+  sender's pages from its shard cores, a floor on the block read (blk_at: tpg_ / tpg_first). Default off: the 830 runs
+  and the 551 statistics bit-identical (9e26fd386bd + this). With it, QB2 bs_rm_m1024 prep priced 55.89 -> 57.84 us at
+  its stamped clock (measured 61.44: 0.910 -> 0.942), the transposed arms unchanged (0.995). Alone it moves QB2
+  bs_rm_m1024 (in place, prep) 4/6/8 -> tr 3/8/8 (the transposed family the device favours, that configuration not
+  measured); with the hook set, bs_rm_m1024 goes to 4/6/16 on both platforms, measured no better than 4/6/8 (Galaxy
+  85.92 vs 85.75; transposed 81.16): the remaining R2D-1 loss (block 0 and the desynchronizing blocks, ~4 k cycles) is
+  not in it. In place the untransposed loses another 6-8 k cycles in its write phase (Galaxy W_WR: the slow rows'
+  subblock writes take 2.5-4.4 k each against 0.6 k prepared; kernel 74.4 k vs 67.7 k) that OWL1's link term, timed from
+  the first packed subblock, leaves out (the slow rows write last).
+
+**R2D-2: the block-depth loss is share starvation (zones 289684 / 289685 dt_dn tr, 290799 / 290798 w32).**
+- dt_dn_bf16_bf4_m1024 in place, tr 3/7 1x4 amm (stock in1 sender, 10 row readers at x 1 on NoC1), per row reader
+  (read = issue start -> barrier end): ibw 8 linear (3.6-3.8 k on rows y 2, 5-9); ibw 16 rows y 2-5 linear (6.0-7.4 k), rows
+  y 6-9 7.3-8.7 k. The slow rows' reads overlap the other rows' **next** block reads by 8-16 k reader-cycles a block
+  (y 6) at ibw 16, 0 at ibw 8, at a lower read concurrency (~6 vs ~7): the lagging row is overtaken by the leaders' newer
+  blocks once its lag passes their idle gap (lam - their read), which happens only at the deeper block (§2.46 BLK-1b's
+  mechanism, W32B-1's). Galaxy (289685) the same (y 6-9 7.0-8.9 k, overlaps 1-3 k). Its slowest core then ends 5.9 k after
+  the median (TRISC (2, 6) 108.9 k vs 103.0 k).
+- Device decomposition, slowest core, ibw 16 vs 8: fill 14.8 vs 7.0 k; middle blocks 11.24 vs 5.47 k x 2 (the overtaken
+  row's chain 11.2 k binds above compute 10.85 k); last block + reload 15.35 vs 10.0 k. The price (5ae5e0daca8): fill
+  10.2 / 5.8 k, period 11237 / 5844 (compute over by ~380 a block: C_REM_SWITCH 180 + C_NOCW 100 + C_BLK 75 at 1 x 4;
+  FIT2 piece 7 since sets C_REM_SWITCH 0), reload 2666 vs ~3.7 k measured. With 2D_RESP the non-overtaken slowest read is
+  priced (rd1 3728 / 7456 against 3.6-3.8 / 7.3-7.4 k).
+- w32 (QB2, stock, ibw 16): the west reader x 1 is starved, its block reads end 25.8 / 60.0 / 84.6 / 101.3 k (block 1
+  ~27 k against ~15-20 k for the other columns).
+- bs_cm_m256 Galaxy prep (290919 zones, read-ahead both depths): kernel spans 27.9 k (ibw 8) / 28.4 k (ibw 16) against
+  priced 25.4 / 26.0 k: the cycle price orders the depths as the device (+0.53 k priced, +0.45 k measured). The move comes
+  from the clock solve: priced 0.887 / 0.964 GHz against 0.932 / 0.980 measured (the 75 W contour's map from activity,
+  CAL's domain, §2.49 C7); at the measured clocks the hook set still prices ibw 16 2.7 % cheaper (28.14 vs 28.92 us)
+  while it measures 1.2 % slower. Open.
+- Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
+  max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -13865,6 +13957,27 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   barrier (R_ISS / R_BAR, prvb2_zones.py) on q27_o_p512 prep ibw 12, then count the requests in flight at each issue
   stall. rd1_own's serial C_REQ1_ALONE chain does not bind on 0c6052e7798 (1 of 551 records moves without it).
   Q_RD 48 stays (F).
+- **R2D2-1 (§2.56): R2D-1's remaining loss, the untransposed in0 senders over a block-sharded input.** Steady blocks are
+  bounded by the busiest response link (4224 flits = the slow senders' 4.1-4.5 k; hook 2D_I0RT), but block 0 (5.8-7.7 k,
+  r0's own local read 3.9 k) and the next three blocks (5.6 -> 4.5 k, the rows desynchronizing) are slower and their lag
+  stays to the end (~4 k cycles; QB2 prep priced 0.942 with the hook). In place the slow rows' writes add 6-8 k (Galaxy).
+  Open too: the slow set is shard rows 1 and 3, not the routes' farthest senders, and the measured response direction of
+  NoC1 reads is +y (north-first predicts 7392 flits a block, refuted); check the NoC1 write model (out_l1_link_cycles,
+  north-first) against the same question. Today's QB2 pick for bs_rm_m1024 (4/6/8) is 5.0 % (in place) / 0.8 % (prep)
+  slower than the transposed 3/7/16. Next: the in0 senders' starvation per block (below) on the shard routes, then
+  2D_I0RT on, then OWL1 / NATW.
+- **R2D2-2 (§2.56): a 2D share-starvation price (W32B-1, R2D-2).** The lagging reader is overtaken by the leaders' newer
+  blocks once its lag exceeds their idle gap: dt_dn tr stock ibw 16 (rows y 6-9), w32 stock ibw 16 (x 1, ~27 k blocks),
+  and RA0's read-ahead block 0. Port §2.46's il_starve (per block in max-plus: F's blocks first in first out at the shared
+  resource, S served when the backlog falls to the queue's capacity, the slot windows) to the 2D stock / read-ahead in1
+  senders and to the in0 shard senders; validate on 289684 / 289685 (dt_dn), 290798 / 290799 (w32, bs_rm in0),
+  290919 (bs_cm_m256 read-ahead).
+- **R2D2-3 (§2.56): bs_cm_m256 / bs_rm_m256 Galaxy prep, the depth flip is the clock.** Cycles ordered right (zones), the
+  solved clocks 0.887 / 0.964 GHz against 0.932 / 0.980 measured; with OWL1 (or RXLAW) the ibw 16 pick (or GATHER after
+  FIT2) measures 1.2-1.7 % (11 %) slower. CAL's activity-to-clock map; OWL1 cannot land before it.
+- **R2D2-4: 290920 (QB2, the hook set's moves + bs_cm_m256 / m1024 depth zones + bs_cm_m1024 u / t + bs_rm_m1024
+  4/6/16) was pending at the end of R2D2.** Fetch `/data/tcheda/ibwx/out_290920` (scripts `scratchpad/r2d2/tab.py`,
+  `zcol.py`, `zin0.py`); then delete `/data/tcheda/dbkx/r2d2_5ae5e0daca8`.
 
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),

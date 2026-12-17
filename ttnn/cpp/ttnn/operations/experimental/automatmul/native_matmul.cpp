@@ -341,7 +341,7 @@ Entry plan_entry(
                 in_kw = w.Kt;
             }
         }
-        // R2D2 (DESIGN §2.54, R2D-1): the input's shard grid for the tt in0 senders' routed shard reads
+        // R2D2 (DESIGN §2.56, R2D-1): the input's shard grid for the tt in0 senders' routed shard reads
         // (cost2d::in0_l1_link_cycles); a grid not anchored at (0, 0): none
         uint64_t in_sg = 0;
         if (in_sh && th == 32 && a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&

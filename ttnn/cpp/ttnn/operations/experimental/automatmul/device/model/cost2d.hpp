@@ -94,7 +94,7 @@ struct Io {
     // KRN (DESIGN.md 2.41): a DRAM output written posted, completed by each writer's fence (the program's default);
     // false: acked writes (the collectives' programs, whose XRS signals wait for the acks)
     bool posted = true;
-    // R2D2 (DESIGN §2.54, R2D-1): an L1-sharded input's shard grid (out_sg_pack of [in_mh, in_kw], its grid width and
+    // R2D2 (DESIGN §2.56, R2D-1): an L1-sharded input's shard grid (out_sg_pack of [in_mh, in_kw], its grid width and
     // orientation; 0: interleaved or unknown), for the tt in0 senders' routed shard reads (in0_l1_link_cycles)
     uint64_t in_sg = 0;
 };
@@ -155,7 +155,7 @@ const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_lo
 // cycle) over every output page from its writer to its shard core (in place: out_perm's column map), cycles
 double out_l1_link_cycles(uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out,
                           uint32_t perm, const std::vector<int>& phys_x, uint64_t out_sg, double page_bytes);
-// R2D2 (DESIGN §2.54, R2D-1): the tt in0 senders' reads of an L1-sharded input on their routes, per K block: the
+// R2D2 (DESIGN §2.56, R2D-1): the tt in0 senders' reads of an L1-sharded input on their routes, per K block: the
 // busiest link or port in flits (one a cycle) over every sender's pages of that block from its shard cores. first:
 // block 0, second: the largest over the later blocks (cycles; 0: no known shard grid)
 std::pair<double, double> in0_l1_link_cycles(uint32_t Mt, uint32_t Kt, uint32_t pcm, uint32_t ibw, bool tr,

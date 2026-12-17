@@ -855,7 +855,7 @@ bool owl1_enabled() {
 // R2D (DESIGN §2.49): debug hook 2D_RXLAW ("1": MC_RX_S / MC_COL_RX replaced by FIT2's receiver-port law, a
 // multicast whose receivers also take another flow's packets lands at 1 + 0.5 f of its data time; default off until
 // its pick moves are measured). Read once per debug::set generation, per thread.
-// R2D2 (DESIGN §2.54, R2D-1): debug hook 2D_I0RT ("1": the tt in0 senders' shard reads of an L1-sharded input priced on
+// R2D2 (DESIGN §2.56, R2D-1): debug hook 2D_I0RT ("1": the tt in0 senders' shard reads of an L1-sharded input priced on
 // their routes, in0_l1_link_cycles). Read once per debug::set generation, per thread.
 bool i0rt_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
@@ -1796,7 +1796,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, io.out_sg,
                                    2048.0 * b.osc);
     }
-    // R2D2 (DESIGN §2.54, R2D-1): the tt in0 senders' reads of an L1-sharded input on their routes (in0_l1_link_cycles):
+    // R2D2 (DESIGN §2.56, R2D-1): the tt in0 senders' reads of an L1-sharded input on their routes (in0_l1_link_cycles):
     // the busiest link or port bounds every sender's block read (blk_at: its page time)
     if (!din && io.in_sg && !cfg.in0_amm && !cfg.out_px.empty() && i0rt_enabled()) {
         const auto [l0, l] = in0_l1_link_cycles(uint32_t(Mt), uint32_t(Kt), uint32_t(pcm), uint32_t(ibw), tr, cfg.out_px,
@@ -5159,7 +5159,7 @@ double out_l1_link_cycles(uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, 
     return cache.emplace(key, cyc).first->second;
 }
 
-// R2D2 (DESIGN §2.54, R2D-1): the tt in0 senders read an L1-sharded input page by page from its shard cores (the
+// R2D2 (DESIGN §2.56, R2D-1): the tt in0 senders read an L1-sharded input page by page from its shard cores (the
 // TensorAccessor; one barrier a block). In0 sender by (the pcm tile rows by x pcm ..): untransposed at (phys_x[0],
 // by + 2), reading on NoC1; transposed at (phys_x[by], 2), on NoC0 (mm2d_program: the in0 sender's NoC). K block k
 // covers tiles k x ibw ..; tile (m, kk) lies in shard (m / mh, kk / kw) on its core of the shard grid (out_sg_pack:

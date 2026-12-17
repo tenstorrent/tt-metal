@@ -108,7 +108,7 @@ ones this package applies (the ops' arguments):
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
   2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest link
-                      or port of every sender's shard pages of a K block bounds the block's read; DESIGN.md 2.54 R2D2;
+                      or port of every sender's shard pages of a K block bounds the block's read; DESIGN.md 2.56 R2D2;
                       held off: alone it moves QB2 bs_rm_m1024 to the transposed 3/8/8, not yet measured)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
