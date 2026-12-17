@@ -30,6 +30,7 @@ from helpers.llk_params import (
 from helpers.logger import logger
 from helpers.matmul_sweep import (
     MATMUL_CONFIG_AXES,
+    MATMUL_FLOAT16_FORMATS,
     MATMUL_MIXED_B_FIDELITIES,
     MATMUL_MIXED_B_FORMATS,
     MATMUL_TILE_SHAPE_PAIRS,
@@ -107,6 +108,8 @@ def generate_format_aware_matmul_combinations(
 
     for fmt in formats_list:
         for dest_acc in dest_acc_modes:
+            if is_dest_acc_needed(fmt) and dest_acc == DestAccumulation.No:
+                continue
             max_tiles = max_dest_tiles(
                 dest_acc == DestAccumulation.Yes or is_dest_acc_needed(fmt)
             )
@@ -138,6 +141,10 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
     MATMUL_FORMATS, DEST_ACC_MODES
 )
 
+# Float16 beside Float16_b (MATMUL_FLOAT16_FORMATS), at every fidelity like the main slice.
+FLOAT16_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
+    MATMUL_FLOAT16_FORMATS, DEST_ACC_MODES
+)
 
 # Block-float in1 beside a wider in0 (MATMUL_MIXED_B_FORMATS) at K=4, the deepest K this
 # sweep has; test_perf_matmul measures the same formats at its long K.
@@ -151,6 +158,7 @@ MATMUL_PARAMS = [
     (math_fidelity, *combination)
     for fidelities, combinations in (
         (ALL_MATH_FIDELITIES, ALL_MATMUL_COMBINATIONS),
+        (ALL_MATH_FIDELITIES, FLOAT16_MATMUL_COMBINATIONS),
         (MATMUL_MIXED_B_FIDELITIES, MIXED_B_MATMUL_COMBINATIONS),
     )
     for math_fidelity in fidelities
@@ -291,6 +299,20 @@ MATH_MATMUL_COMBINATIONS = sweep_matmul(
     DEST_SYNC_MODES,
     math_matmul=True,
 )
+# The Float16 slice (MATMUL_FLOAT16_FORMATS) at dest_sync=Half and throttle 0: the
+# format datapath does not depend on the dest section or the throttle level, which the
+# Float16_b rows cover.
+FLOAT16_MATH_MATMUL_COMBINATIONS = [
+    cfg
+    for cfg in sweep_matmul(
+        MATMUL_FLOAT16_FORMATS,
+        DEST_ACC_MODES,
+        STOCHASTIC_ROUNDING_MODES,
+        DEST_SYNC_MODES,
+        math_matmul=True,
+    )
+    if cfg.dest_sync == DestSync.Half
+]
 TINY_TILES_MATMUL_COMBINATIONS = sweep_tiny_tiles_matmul(
     MATH_MATMUL_FORMATS,
     DEST_ACC_MODES,
@@ -431,6 +453,7 @@ ALL_TEST_PARAMS = list(
         # is the configuration test_perf_math_matmul measures and Quasar always runs. Blackhole
         # skips the ids its row_mop twin checks (_BH_ROW_MOP_TWIN_KEYS).
         _rows(_all_fidelities([0, 1, 2, 3, 4, 5]), MATH_MATMUL_COMBINATIONS),
+        _rows(_all_fidelities([0]), FLOAT16_MATH_MATMUL_COMBINATIONS),
         # Tiny tiles at throttle 0: the full sweep, unchanged.
         _rows(_all_fidelities([0]), TINY_TILES_MATMUL_COMBINATIONS),
         # Tiny tiles at a throttled level <= 3: the fallback to the unthrottled MOP is taken

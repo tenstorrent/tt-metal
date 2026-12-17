@@ -225,6 +225,17 @@ MATMUL_MIXED_B_FORMATS = [
 ]
 MATMUL_MIXED_B_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
 
+# Float16 beside Float16_b: the {Float16, Float16_b} pairs with a Float16 side, since the
+# main format lists already hold Float16_b -> Float16_b. Float16_b -> Float16 needs
+# dest_acc=Yes (is_dest_acc_needed). test_matmul / test_perf_matmul sweep it with every
+# dest_sync; test_math_matmul / test_perf_math_matmul on the per-tile grid at throttle 0
+# and dest_sync=Half only.
+MATMUL_FLOAT16_FORMATS = [
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
+]
+
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
 # Filtered by dest capacity. Dest-fill vectors/square and mid-fill stay separate.
