@@ -55,9 +55,41 @@ def _groups(C):
     return G, NG
 
 
-def _reader_ct(IN0, LG, SCR, U, shard, cols, mode, V, T, step, pslot, sslot, src, embed_m, lrm, me_all, drafts, bufs):
+def dbg_bits():
+    """DSV41_DRAFTF_DBG (timing breakdown in the one-chip test only; changes the results): 1 no law, 2 no candidates, 4 argmax-only merges."""
+    return int(os.environ.get("DSV41_DRAFTF_DBG", "0"))
+
+
+def _blk(U):
+    return _up64(4 * U * 34)
+
+
+def _reader_ct(
+    IN0,
+    LG,
+    SCR,
+    U,
+    shard,
+    cols,
+    mode,
+    V,
+    T,
+    step,
+    pslot,
+    sslot,
+    src,
+    embed_m,
+    lrm,
+    me_all,
+    drafts,
+    bufs,
+    SUM=4,
+    PART=5,
+    s_rd=0,
+):
     return (
         [IN0, LG, SCR, U, int(shard), int(cols), mode, 512, V * 4, T, int(step), pslot, sslot]
+        + [SUM, PART, s_rd, _blk(U), dbg_bits()]
         + _acc(src)
         + _acc(embed_m)
         + _acc(lrm)
@@ -69,7 +101,7 @@ def _reader_ct(IN0, LG, SCR, U, shard, cols, mode, V, T, step, pslot, sslot, src
 
 
 def _scr_bytes(U, cols, pslot, sslot):
-    return 2 * cols * 2 * U * 64 + U * 64 + 2 * U * 512 + 1024 + U * pslot + sslot + _up64(4 + 8 * 32) + 64
+    return 2 * cols * 2 * U * 64 + U * 64 + 2 * U * 512 + 1024 + U * pslot + sslot + 320 + 64 + 64
 
 
 def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs, trid=True, max_cores=None):
@@ -95,23 +127,25 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     sslot = _up64(bufs.store.buffer_aligned_page_size())
     noc = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy)) for cx, cy in cores]
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    assert C >= U
+    lead_xy = [v for u in range(U) for v in (noc[u].x, noc[u].y)]
     for c, (cx, cy) in enumerate(cores):
         n0 = c * NT
         nt = min(NT, ntiles - n0)
         lead = (c // G) * G
         gsize = min(G, C - lead) if c == lead else 0
-        rt_r[cx][cy] = [n0, nt, int(c == 0), i * U, (i - 1) * U if i > 0 else 0]
+        rt_r[cx][cy] = [n0, nt, int(c == 0), i * U, (i - 1) * U if i > 0 else 0, c] + lead_xy
         rt_w[cx][cy] = [n0, nt, c, noc[lead].x, noc[lead].y, noc[0].x, noc[0].y, gsize]
         rt_c[cx][cy] = [nt]
     IN0, W, LG, MM, SUM, PART, OUT, SCR = 0, 1, 2, 3, 4, 5, 6, 7
-    blk = _up64(4 * (U * 32 + U * 2))
+    blk = _blk(U)
     cbs = [
         _cb(core_set, IN0, KT, 2048, ttnn.bfloat16),
         _cb(core_set, W, NT * KT, 2048, ttnn.bfloat16),
         _cb(core_set, LG, NT, 4096, ttnn.float32),
         _cb(core_set, MM, 2, 4096, ttnn.float32),
         _cb(core_set, SUM, NT, 4096, ttnn.float32),
-        _cb(core_set, PART, 1, _up64((G + NG + 2) * blk), ttnn.uint32),
+        _cb(core_set, PART, 1, (G + NG + 4) * blk, ttnn.uint32),
         _cb(core_set, OUT, 1, 8192, ttnn.float32),
         _cb(core_set, SCR, 1, _up64(_scr_bytes(U, cols, pslot, sslot)), ttnn.uint32),
     ]
@@ -137,6 +171,9 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
             me_all,
             drafts,
             bufs,
+            SUM=SUM,
+            PART=PART,
+            s_rd=G + NG + 3,
         ),
         rt_r,
         ttnn.ReaderConfigDescriptor(),
@@ -153,7 +190,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     writer = _kernel(
         f"{KDIR}/fstep_writer.cpp",
         core_set,
-        [W, SUM, PART, OUT, U, C, ntiles, KT, int(trid), G, NG] + _acc(head_m) + _acc(out),
+        [W, SUM, PART, OUT, U, C, ntiles, KT, int(trid), G, NG, dbg_bits()] + _acc(head_m) + _acc(out),
         rt_w,
         ttnn.WriterConfigDescriptor(),
         [head_m.buffer_address(), out.buffer_address()],
@@ -170,11 +207,14 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
         semaphores=[
             ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0),
             ttnn.SemaphoreDescriptor(id=1, core_ranges=core_set, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=2, core_ranges=core_set, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=3, core_ranges=core_set, initial_value=0),
         ],
         cbs=cbs,
     )
     prog.custom_program_hash = _hash(
         0xDF1,
+        dbg_bits(),
         i,
         U,
         T,
@@ -204,14 +244,18 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
 
 def ffinal(src, embed_m, shard, cols, U, T, drafts, bufs):
     """The last draft token (draft 4) from the gathered step tiles of step 4: argmax for greedy users, a draw for sampled users (store row
-    5 u + 4) -> ``drafts`` rows 4 U + u (one core)."""
+    5 u + 4) -> ``drafts`` rows 4 U + u (core u: user u)."""
     mesh = src.device()
-    core_set = _crs([(0, 0)])
+    from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dev import _cores
+
+    cores = _cores(mesh, U)
+    core_set = _crs(cores)
     SCR = 7
     pslot = _up64(bufs.par.buffer_aligned_page_size())
     sslot = _up64(bufs.store.buffer_aligned_page_size())
     rt = ttnn.RuntimeArgs()
-    rt[0][0] = [0, 0, 1, 0, 4 * U]
+    for u, (cx, cy) in enumerate(cores):
+        rt[cx][cy] = [0, 0, int(u == 0), 0, 4 * U, u]
     reader = _kernel(
         f"{KDIR}/fstep_reader.cpp",
         core_set,
@@ -235,6 +279,7 @@ def ffinal(src, embed_m, shard, cols, U, T, drafts, bufs):
     )
     prog.custom_program_hash = _hash(
         0xDF2,
+        dbg_bits(),
         U,
         T,
         int(shard),
@@ -261,5 +306,5 @@ def l1_bytes(U, cols, V, pslot=256, sslot=320, max_cores=None, grid=(13, 10)):
     KT = 8
     common = KT * 2048 + NT * KT * 2048 + NT * 4096 + 2 * 4096 + NT * 4096 + 8192
     stock = common + _up64(-(-C * U * 16 // 64) * 64) + (2 * cols * U * 64 + U * 64 + 2 * U * 512 + 1024)
-    fused = common + (G + NG + 2) * _up64(4 * (U * 32 + U * 2)) + _up64(_scr_bytes(U, cols, pslot, sslot))
+    fused = common + (G + NG + 4) * _blk(U) + _up64(_scr_bytes(U, cols, pslot, sslot))
     return dict(C=C, NT=NT, G=G, NG=NG, stock=stock, fused=fused)

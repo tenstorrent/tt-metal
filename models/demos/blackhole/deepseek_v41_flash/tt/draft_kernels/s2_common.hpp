@@ -92,8 +92,10 @@ template <typename FV, typename FI>
 inline void make_law_g(FV val, FI lid, uint32_t invT, uint32_t topp, uint32_t topk, Law& L) {
     const uint32_t k = (topk >= 1 && topk <= KC) ? topk : KC;
     uint32_t heads[NCOL] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t hk[NCOL];  // key of each column's head (-1: exhausted), recomputed only for the column that advanced
     for (uint32_t c = 0; c < NCOL; ++c) {
         heads[c] = 0;
+        hk[c] = (int32_t)bf16_key(val(c, 0));
     }
     int32_t v0 = 0;
     uint32_t e[KC] = {};
@@ -102,19 +104,16 @@ inline void make_law_g(FV val, FI lid, uint32_t invT, uint32_t topp, uint32_t to
         int32_t best = -1;
         int32_t bk = -1;
         for (uint32_t c = 0; c < NCOL; ++c) {
-            const uint32_t h = heads[c];
-            if (h < KC) {
-                const int32_t kk = (int32_t)bf16_key(val(c, h));
-                if (kk > bk) {
-                    best = (int32_t)c;
-                    bk = kk;
-                }
+            if (hk[c] > bk) {
+                best = (int32_t)c;
+                bk = hk[c];
             }
         }
         const uint32_t c = (uint32_t)best;
         const uint32_t b = val(c, heads[c]);
         L.id[i] = c * SHARD + lid(c, heads[c]);
         heads[c] += 1;
+        hk[c] = heads[c] < KC ? (int32_t)bf16_key(val(c, heads[c])) : -1;
         const int32_t v = bf16_q16(b);
         if (i == 0) {
             v0 = v;

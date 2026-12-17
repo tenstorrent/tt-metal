@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
-#include <ttnn/operations/reduction/argmax/device/kernels/argmax_common.hpp>
+#include "fstep_common.hpp"
 
 namespace {
 inline uint32_t u32_to_f32_bits(uint32_t v) {
@@ -22,80 +22,6 @@ inline uint32_t u32_to_f32_bits(uint32_t v) {
     }
     uint32_t e = 31 - __builtin_clz(v);
     return ((127 + e) << 23) | ((v << (23 - e)) & 0x7FFFFFu);
-}
-inline uint32_t key16(uint32_t b) { return (b & 0x8000u) ? ((~b) & 0xFFFFu) : (b | 0x8000u); }
-inline uint32_t unkey16(uint32_t k) { return (k & 0x8000u) ? (k & 0x7FFFu) : ((~k) & 0xFFFFu); }
-
-// min-heap of 32 words at h (root = the worst kept candidate)
-inline void sift_down(uint32_t* h, uint32_t i) {
-    const uint32_t x = h[i];
-    while (true) {
-        uint32_t c = 2 * i + 1;
-        if (c >= 32) {
-            break;
-        }
-        if (c + 1 < 32 && h[c + 1] < h[c]) {
-            ++c;
-        }
-        if (h[c] >= x) {
-            break;
-        }
-        h[i] = h[c];
-        i = c;
-    }
-    h[i] = x;
-}
-
-inline void sort_desc(uint32_t* a) {
-    for (uint32_t i = 1; i < 32; ++i) {
-        const uint32_t x = a[i];
-        uint32_t j = i;
-        while (j > 0 && a[j - 1] < x) {
-            a[j] = a[j - 1];
-            --j;
-        }
-        a[j] = x;
-    }
-}
-
-// block of one core / group: U x [32 sorted candidate words], then U x (max bits, index)
-template <uint32_t U>
-struct Blk {
-    static constexpr uint32_t W = U * 32 + U * 2;  // words
-};
-
-// merge n blocks (word pointers, in core order) into out: per user the best 32 of the sorted lists; argmax first max
-template <uint32_t U>
-inline void merge_blocks(uint32_t* const* src, uint32_t n, uint32_t* out) {
-    for (uint32_t u = 0; u < U; ++u) {
-        uint32_t hd[32];
-        uint32_t hv[32];
-        for (uint32_t k = 0; k < n; ++k) {
-            hd[k] = 0;
-            hv[k] = src[k][u * 32];
-        }
-        for (uint32_t o = 0; o < 32; ++o) {
-            uint32_t b = 0;
-            for (uint32_t k = 1; k < n; ++k) {
-                if (hv[k] > hv[b]) {
-                    b = k;
-                }
-            }
-            out[u * 32 + o] = hv[b];
-            const uint32_t nh = ++hd[b];
-            hv[b] = nh < 32 ? src[b][u * 32 + nh] : 0u;
-        }
-        uint32_t bv = NEG_INF_FLOAT32, bi = 0;
-        for (uint32_t k = 0; k < n; ++k) {
-            const uint32_t pv = src[k][U * 32 + 2 * u];
-            if (argmax_float32_greater(pv, bv)) {
-                bv = pv;
-                bi = src[k][U * 32 + 2 * u + 1];
-            }
-        }
-        out[U * 32 + 2 * u] = bv;
-        out[U * 32 + 2 * u + 1] = bi;
-    }
 }
 }  // namespace
 
@@ -111,13 +37,17 @@ void kernel_main() {
     constexpr uint32_t TRID = get_compile_time_arg_val(8);
     constexpr uint32_t G = get_compile_time_arg_val(9);    // cores per group
     constexpr uint32_t NG = get_compile_time_arg_val(10);  // groups
-    constexpr auto w_args = TensorAccessorArgs<11>();
+    constexpr uint32_t DBG =
+        get_compile_time_arg_val(11);  // timing breakdown only: 2 = no candidates in the scan, 4 = argmax-only merges
+    constexpr auto w_args = TensorAccessorArgs<12>();
     constexpr auto o_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     static_assert(U >= 1 && U <= 16 && G <= 32 && NG <= 32);
-    constexpr uint32_t BB = ((Blk<U>::W * 4 + 63) / 64) * 64;  // (NoC copies: 64 B aligned slots)
+    constexpr uint32_t BB = ((U * 34 * 4 + 63) / 64) * 64;  // (NoC copies: 64 B aligned slots)
     // part CB: slot 0 = own scan block, slots 1 .. G = the group's members (leader), slots G + 1 .. G + NG = the
     // group results (core 0), slot G + NG + 1 = this leader's merged group block
-    constexpr uint32_t S_MEM = 1, S_GRP = G + 1, S_OWN_G = G + NG + 1;
+    // slot G + NG + 2 / G + NG + 3 = this core's two half scans (writer: the first half of its column tiles, reader:
+    // the second)
+    constexpr uint32_t S_MEM = 1, S_GRP = G + 1, S_OWN_G = G + NG + 1, S_WR = G + NG + 2, S_RD = G + NG + 3;
 
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const uint32_t nt = get_arg_val<uint32_t>(1);
@@ -166,59 +96,44 @@ void kernel_main() {
     const uint32_t part_base = cbpart.get_write_ptr();
     auto slot = [&](uint32_t s) { return reinterpret_cast<uint32_t*>(part_base + s * BB); };
     uint32_t* own = slot(0);
-
-    // 2. scan
-    uint32_t max_val[U], max_idx[U], cnt[U];
-    uint32_t heap[U][32];  // (local memory: the scan's inner loop)
-    for (uint32_t u = 0; u < U; ++u) {
-        max_val[u] = NEG_INF_FLOAT32;
-        max_idx[u] = 0;
-        cnt[u] = 0;
-    }
-    for (uint32_t n = 0; n < nt; ++n) {
-        cbsum.wait_front(1);
-        volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbsum.get_read_ptr());
-        const uint32_t col0 = (n0 + n) * 32;
-        for (uint32_t u = 0; u < U; ++u) {
-            uint32_t* hp = heap[u];
-            for (uint32_t h = 0; h < 2; ++h) {
-                volatile tt_l1_ptr uint32_t* row = v + h * 256 + u * 16;
-                for (uint32_t j = 0; j < 16; ++j) {
-                    const uint32_t x = row[j];
-                    const uint32_t id = col0 + h * 16 + j;
-                    if (argmax_float32_greater(x, max_val[u])) {
-                        max_val[u] = x;
-                        max_idx[u] = id;
-                    }
-                    const uint32_t b16 = (x + 0x7FFFu + ((x >> 16) & 1u)) >> 16;
-                    const uint32_t e = (key16(b16) << 16) | (0xFFFFu - id);
-                    if (cnt[u] < 32) {
-                        hp[cnt[u]++] = e;
-                        if (cnt[u] == 32) {
-                            for (int32_t i = 15; i >= 0; --i) {
-                                sift_down(hp, (uint32_t)i);
-                            }
-                        }
-                    } else if (e > hp[0]) {
-                        hp[0] = e;
-                        sift_down(hp, 0);
+    auto merge = [&](const uint32_t* const* src, uint32_t n, uint32_t* out) {
+        if constexpr (DBG & 4) {  // (timing breakdown: argmax only)
+            for (uint32_t u = 0; u < U; ++u) {
+                uint32_t mv = NEG_INF_FLOAT32, mi = 0;
+                for (uint32_t k = 0; k < n; ++k) {
+                    if (argmax_float32_greater(src[k][U * 32 + 2 * u], mv)) {
+                        mv = src[k][U * 32 + 2 * u];
+                        mi = src[k][U * 32 + 2 * u + 1];
                     }
                 }
+                out[U * 32 + 2 * u] = mv;
+                out[U * 32 + 2 * u + 1] = mi;
             }
+        } else {
+            fstep::merge_blocks<U>(src, n, out);
         }
-        cbsum.pop_front(1);
+    };
+    auto merge2 = [&](const uint32_t* const* src, uint32_t* out) { merge(src, 2, out); };
+
+    // 2. scan of the first half of the column tiles (the reader scans the rest; cb_sum holds all nt tiles, nothing is
+    // popped)
+    const uint32_t half = nt - nt / 2;
+    {
+        fstep::Scan<U> sc;
+        sc.init();
+        const uint32_t base = cbsum.get_read_ptr();
+        for (uint32_t n = 0; n < half; ++n) {
+            cbsum.wait_front(n + 1);
+            sc.template tile<DBG>(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + n * 4096), (n0 + n) * 32);
+        }
+        sc.finish(slot(S_WR));
     }
-    for (uint32_t u = 0; u < U; ++u) {
-        uint32_t* hp = heap[u];
-        for (uint32_t i = cnt[u]; i < 32; ++i) {
-            hp[i] = 0;  // (fewer than 32 columns on this core: empty entries sort last)
-        }
-        sort_desc(hp);
-        for (uint32_t i = 0; i < 32; ++i) {
-            own[u * 32 + i] = hp[i];
-        }
-        own[U * 32 + 2 * u] = max_val[u];
-        own[U * 32 + 2 * u + 1] = max_idx[u];
+    {
+        volatile tt_l1_ptr uint32_t* sem3 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+        noc_semaphore_wait(sem3, 1);
+        invalidate_l1_cache();
+        const uint32_t* hs[2] = {slot(S_WR), slot(S_RD)};
+        merge2(hs, own);
     }
 
     // 3. tree: members -> leader (slot 1 + c - leader), leaders -> core 0 (slot G + 1 + group)
@@ -238,13 +153,13 @@ void kernel_main() {
     if (gsize > 1) {
         noc_semaphore_wait(sem0, gsize - 1);
         *sem0 = 0;
-        uint32_t* src[32];
+        const uint32_t* src[32];
         src[0] = own;
         for (uint32_t k = 1; k < gsize; ++k) {
             src[k] = slot(S_MEM + k);
         }
         gblk = slot(S_OWN_G);
-        merge_blocks<U>(src, gsize, gblk);
+        merge(src, gsize, gblk);
     }
     if (c != 0) {
         noc_async_write(
@@ -259,13 +174,13 @@ void kernel_main() {
     if constexpr (NG > 1) {
         noc_semaphore_wait(sem1, NG - 1);
         *sem1 = 0;
-        uint32_t* src[32];
+        const uint32_t* src[32];
         src[0] = gblk;
         for (uint32_t k = 1; k < NG; ++k) {
             src[k] = slot(S_GRP + k);
         }
         fin = slot(fbuf_slot);
-        merge_blocks<U>(src, NG, fin);
+        merge(src, NG, fin);
     }
 
     // 4. core 0: the step tile pair
@@ -279,7 +194,7 @@ void kernel_main() {
         o[1024 + u * 16] = u32_to_f32_bits(fin[U * 32 + 2 * u + 1]);
         for (uint32_t w = 0; w < 16; ++w) {
             const uint32_t a = fin[u * 32 + 2 * w], b = fin[u * 32 + 2 * w + 1];
-            o[256 + u * 16 + w] = unkey16(a >> 16) | (unkey16(b >> 16) << 16);
+            o[256 + u * 16 + w] = fstep::unkey16(a >> 16) | (fstep::unkey16(b >> 16) << 16);
             o[1024 + 256 + u * 16 + w] = (0xFFFFu - (a & 0xFFFFu)) | ((0xFFFFu - (b & 0xFFFFu)) << 16);
         }
     }

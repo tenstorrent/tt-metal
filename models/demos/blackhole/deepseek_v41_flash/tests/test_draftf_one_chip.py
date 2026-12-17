@@ -210,7 +210,7 @@ def case_chain(md):
                     else:
                         s_ok &= same and torch.equal(st_s[5 * u : 5 * u + 5], st_f[5 * u : 5 * u + 5])
                 # greedy users' (max, index) vs the markov_step chain; candidate sets vs local_cands; CPU law check
-                pair_bad = cand_diff = law_bad = 0
+                pair_bad = cand_diff = law_bad = val_diff = 0
                 for i in range(5):
                     un = _unpack(steps[i], U)
                     for u in range(U):
@@ -228,12 +228,16 @@ def case_chain(md):
                                     zip(hv[u, 32 * c : 32 * c + 32].tolist(), hi[u, 32 * c : 32 * c + 32].tolist())
                                 )
                                 cand_diff += len(sv ^ set(zip(vals[c], ids[c]))) // 2
+                                # (the values must agree as a list: only the ids of equal bf16 values may differ)
+                                val_diff += int(hv[u, 32 * c : 32 * c + 32].tolist() != vals[c])
                             t, row = S.draw_step(par[u].tolist(), vals, ids, 0, i)
                             law_bad += int(t != int(dr_f[i * U + u]))
                             law_bad += int(
                                 row is not None and [x & 0xFFFFFFFF for x in row] != st_f[5 * u + i].tolist()
                             )
-                ok = g_ok and pair_bad == 0 and law_bad == 0 and (s_ok or case != "random")
+                # sampled users: exact law (CPU reference on the fused candidates) and the same candidate values as ttnn.topk; the drafts /
+                # store rows themselves may differ only where equal bf16 values tie at the 32nd place (cand_set_diff > 0)
+                ok = g_ok and pair_bad == 0 and law_bad == 0 and val_diff == 0 and (s_ok or cand_diff > 0)
                 ok_all &= ok
                 _save(
                     "chain",
@@ -246,6 +250,7 @@ def case_chain(md):
                         sampled_exact=s_ok,
                         pair_bad=pair_bad,
                         cand_set_diff=cand_diff,
+                        cand_val_diff=val_diff,
                         law_bad=law_bad,
                         drafts_s=dr_s.tolist()[:10],
                         drafts_f=dr_f.tolist()[:10],
@@ -299,6 +304,20 @@ def case_time(md):
         row["stock_sampled_ms"], row["stock_sampled_progs"] = D2._trace_ms(md, stock_sampled)
         row["fstep_ms"], row["fstep_progs"] = D2._trace_ms(
             md, lambda: F.fstep(1, fg, lr, hd, em, SHARD, COLS, U, T, drafts, me_all, bufs)
+        )
+        # breakdown (DSV41_DRAFTF_DBG: 1 no law, 2 no candidates in the scan, 4 argmax-only merges); all-greedy params for comparison
+        for dbg in (1, 2, 4, 7):
+            os.environ["DSV41_DRAFTF_DBG"] = str(dbg)
+            try:
+                row[f"fstep_dbg{dbg}_ms"], _ = D2._trace_ms(
+                    md, lambda: F.fstep(1, fg, lr, hd, em, SHARD, COLS, U, T, drafts, me_all, bufs)
+                )
+            finally:
+                os.environ.pop("DSV41_DRAFTF_DBG", None)
+        bufs_g = S2D.Spec2Buffers(md, U)
+        bufs_g.upload(torch.tensor(_params(U, [0] * U, gen)))
+        row["fstep_greedy_ms"], _ = D2._trace_ms(
+            md, lambda: F.fstep(1, fg, lr, hd, em, SHARD, COLS, U, T, drafts, me_all, bufs_g)
         )
         row["ffinal_ms"], _ = D2._trace_ms(md, lambda: F.ffinal(fg, em, SHARD, COLS, U, T, drafts, bufs))
         row["markov_final_ms"], _ = D2._trace_ms(md, lambda: DF.markov_final(pg, em, SHARD, COLS, U, T, drafts))

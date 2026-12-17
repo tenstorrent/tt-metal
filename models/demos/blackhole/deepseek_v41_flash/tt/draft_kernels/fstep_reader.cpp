@@ -15,6 +15,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "s2_common.hpp"
+#include "fstep_common.hpp"
 
 static inline float as_f(uint32_t b) {
     union {
@@ -39,7 +40,13 @@ void kernel_main() {
     constexpr uint32_t STEP = get_compile_time_arg_val(10);  // draft index the token select draws (MODE 1 / 2)
     constexpr uint32_t PSLOT = get_compile_time_arg_val(11);
     constexpr uint32_t SSLOT = get_compile_time_arg_val(12);
-    constexpr auto s_args = TensorAccessorArgs<13>();
+    constexpr uint32_t CB_SUM = get_compile_time_arg_val(13);
+    constexpr uint32_t CB_PART = get_compile_time_arg_val(14);
+    constexpr uint32_t S_RD = get_compile_time_arg_val(15);  // part-CB slot of this reader's half scan
+    constexpr uint32_t BB = get_compile_time_arg_val(16);    // bytes per part-CB slot
+    constexpr uint32_t DBG =
+        get_compile_time_arg_val(17);  // timing breakdown only: 1 = no law (draws as greedy), 2 = no candidates
+    constexpr auto s_args = TensorAccessorArgs<18>();
     constexpr auto e_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto l_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<l_args.next_compile_time_args_offset()>();
@@ -59,12 +66,18 @@ void kernel_main() {
     constexpr uint32_t OFF_PAR = OFF_Z + 1024;
     constexpr uint32_t OFF_ST = OFF_PAR + U * PSLOT;
     constexpr uint32_t OFF_LAW = OFF_ST + SSLOT;
+    constexpr uint32_t OFF_PUB =
+        OFF_LAW + 320;  // a leader's published token (64 B) | remote reads of the leaders' flags / tokens
+    constexpr uint32_t OFF_RX = OFF_PUB + 64;
 
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const uint32_t nt = get_arg_val<uint32_t>(1);
     const uint32_t core0 = get_arg_val<uint32_t>(2);
     const uint32_t row0 = get_arg_val<uint32_t>(3);
     const uint32_t drow0 = get_arg_val<uint32_t>(4);
+    const uint32_t cidx =
+        get_arg_val<uint32_t>(5);  // this core's index: core u < U draws user u (MODE 2: the core's user)
+    // args 6 .. 6 + 2U: NoC x / y of the leader cores 0 .. U-1
 
     Noc noc;
     const auto s_acc = MODE == 0 ? TensorAccessor(s_args, get_common_arg_val<uint32_t>(0))
@@ -106,9 +119,18 @@ void kernel_main() {
             noc.async_read(p_acc, scr, PSLOT, {.page_id = u, .offset_bytes = 0}, {.offset_bytes = OFF_PAR + u * PSLOT});
         }
         noc.async_read_barrier();
+        // greedy users: every core takes the argmax rule; a sampled user u: core u draws (law + store row) and
+        // publishes the token (word at OFF_PUB, then its semaphore 2 = 1); the other cores read it once the flag is set
+        // (MODE 2: one core per user)
+        uint32_t need = 0;  // sampled users whose token comes from another core
         for (uint32_t u = 0; u < U; ++u) {
+            if constexpr (MODE == 2) {
+                if (u != cidx) {
+                    continue;
+                }
+            }
             const uint32_t* par = reinterpret_cast<const uint32_t*>(sbase + OFF_PAR + u * PSLOT);
-            if (par[s2::P_DRAFT] == 0) {
+            if (par[s2::P_DRAFT] == 0 || (DBG & 1)) {
                 uint32_t best = 0;
                 float bv = as_f(sw[(OFF_P + u * 64) / 4]);
                 for (uint32_t c = 1; c < COLS; ++c) {
@@ -120,6 +142,8 @@ void kernel_main() {
                 }
                 const uint32_t il = (uint32_t)as_f(sw[(OFF_P + (2 * (2 * best + 1)) * FB + u * 64) / 4]);
                 sw[(OFF_T + u * 64) / 4] = best * SHARD + il;
+            } else if (u != cidx) {
+                need |= 1u << u;
             } else {
                 // face 1 row u of column c's value tile (2c) / id tile (2c + 1): 32 halfwords each
                 const uint16_t* fv = reinterpret_cast<const uint16_t*>(sbase + OFF_P + u * 64);
@@ -133,32 +157,48 @@ void kernel_main() {
                     L);
                 const uint32_t tok = L.id[s2::draw(L.w, L.k, par[s2::P_DQ + STEP])];
                 sw[(OFF_T + u * 64) / 4] = tok;
-                if (core0) {
-                    uint32_t* row = reinterpret_cast<uint32_t*>(sbase + OFF_ST);
-                    for (uint32_t i = 0; i < s2::ST_W; ++i) {
-                        row[i] = 0;
-                    }
-                    for (uint32_t i = 0; i < L.k; ++i) {
-                        row[s2::ST_IDS + i] = L.id[i];
-                        row[s2::ST_WTS + i] = L.w[i];
-                    }
-                    row[s2::ST_TOK] = tok;
-                    row[s2::ST_K] = L.k;
-                    noc.async_write(
-                        scr,
-                        st_acc,
-                        s2::ST_W * 4,
-                        {.offset_bytes = OFF_ST},
-                        {.page_id = u * 5 + STEP, .offset_bytes = 0});
-                    noc.async_write_barrier();  // (the store row is reused by the next sampled user)
+                if constexpr (MODE == 1) {
+                    sw[OFF_PUB / 4] = tok;
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)) = 1;
                 }
+                uint32_t* row = reinterpret_cast<uint32_t*>(sbase + OFF_ST);
+                for (uint32_t i = 0; i < s2::ST_W; ++i) {
+                    row[i] = 0;
+                }
+                for (uint32_t i = 0; i < L.k; ++i) {
+                    row[s2::ST_IDS + i] = L.id[i];
+                    row[s2::ST_WTS + i] = L.w[i];
+                }
+                row[s2::ST_TOK] = tok;
+                row[s2::ST_K] = L.k;
+                noc.async_write(
+                    scr, st_acc, s2::ST_W * 4, {.offset_bytes = OFF_ST}, {.page_id = u * 5 + STEP, .offset_bytes = 0});
+            }
+        }
+        if constexpr (MODE == 1) {
+            // leaders' tokens: poll each one's semaphore 2 (set once its token word is in L1), then read the word
+            const uint32_t sem2 = get_semaphore(2);
+            volatile tt_l1_ptr uint32_t* rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbase + OFF_RX);
+            for (uint32_t u = 0; u < U; ++u) {
+                if (!(need & (1u << u))) {
+                    continue;
+                }
+                const uint32_t lx = get_arg_val<uint32_t>(6 + 2 * u), ly = get_arg_val<uint32_t>(7 + 2 * u);
+                do {
+                    noc_async_read(get_noc_addr(lx, ly, sem2), sbase + OFF_RX, 4);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                } while (rx[0] != 1);
+                noc_async_read(get_noc_addr(lx, ly, sbase + OFF_PUB), sbase + OFF_RX + 16, 4);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                sw[(OFF_T + u * 64) / 4] = rx[4];
             }
         }
     }
     if constexpr (MODE == 2) {
-        for (uint32_t u = 0; u < U; ++u) {
-            noc.async_write(scr, d_acc, 4, {.offset_bytes = OFF_T + u * 64}, {.page_id = drow0 + u, .offset_bytes = 0});
-        }
+        noc.async_write(
+            scr, d_acc, 4, {.offset_bytes = OFF_T + cidx * 64}, {.page_id = drow0 + cidx, .offset_bytes = 0});
         noc.async_write_barrier();
         return;
     }
@@ -256,7 +296,20 @@ void kernel_main() {
     }
     noc.async_read_barrier();
     lg.push_back(nt);
-    if (core0) {
-        noc.async_write_barrier();
+
+    // 5. scan of the second half of the column tiles (fstep_writer.cpp scans the first half and merges both)
+    {
+        experimental::CB sum(CB_SUM), part(CB_PART);
+        const uint32_t half = nt - nt / 2;
+        fstep::Scan<U> sc;
+        sc.init();
+        const uint32_t base = sum.get_read_ptr();
+        for (uint32_t n = half; n < nt; ++n) {
+            sum.wait_front(n + 1);
+            sc.template tile<DBG>(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + n * 4096), (n0 + n) * 32);
+        }
+        sc.finish(reinterpret_cast<uint32_t*>(part.get_write_ptr() + S_RD * BB));
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)) = 1;
     }
+    noc.async_write_barrier();
 }
