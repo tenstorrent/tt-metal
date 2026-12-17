@@ -15,11 +15,13 @@ pytest.importorskip("vllm")
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.gdn_block_state import GdnBlockState
-from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnBlockLayout, GdnDims
+from models.demos.blackhole.qwen36.tt.kv_cache_spec import FP32_PAGE_BYTES, GdnDims, plan_gdn_block_layout
 from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36ForCausalLM, Qwen36MTPContractForCausalLM
 
-_DIMS_TP4 = GdnDims(nv_local=12, k_dim=128, v_dim=128, conv_d=4, conv_ch_local=2560, kv_heads_local=1, head_dim=256)
-_DIMS_TP8 = GdnDims(nv_local=6, k_dim=128, v_dim=128, conv_d=4, conv_ch_local=1280, kv_heads_local=1, head_dim=256)
+_DIMS_TP4 = GdnDims(nk=4, nv=12, dk=128, dv=128, kconv=4)
+_DIMS_TP8 = GdnDims(nk=2, nv=6, dk=128, dv=128, kconv=4)
+_KV_HEADS_LOCAL = 1
+_HEAD_DIM = 256
 
 
 class _FakeDevice:
@@ -51,16 +53,21 @@ def _make_hybrid_layout_fixture(
 ):
     """Build a minimal 8-layer Qwen36-like hybrid (layers 3, 7 full attention; 0,1,2 -> slot 0, 4,5,6 -> slot 1)."""
     dims = _DIMS_TP4 if tp == 4 else _DIMS_TP8
-    tile_bytes = 2048 if dtype == ttnn.bfloat16 else 1088
-    gdn_layout = GdnBlockLayout(dims, block_size, tile_bytes)
+    gdn_layout = plan_gdn_block_layout(
+        block_size=block_size,
+        kv_heads=_KV_HEADS_LOCAL,
+        head_dim=_HEAD_DIM,
+        kv_bf8=(dtype == ttnn.bfloat8_b),
+        dims=dims,
+    )
 
     attn_indices = [3, 7]
     gdn_slot_map = {0: 0, 1: 0, 2: 0, 4: 1, 5: 1, 6: 1}
 
     kv_caches = [
         [
-            _FakeKVTensor((num_blocks, dims.kv_heads_local, block_size, dims.head_dim), dtype, tp),
-            _FakeKVTensor((num_blocks, dims.kv_heads_local, block_size, dims.head_dim), dtype, tp),
+            _FakeKVTensor((num_blocks, _KV_HEADS_LOCAL, block_size, _HEAD_DIM), dtype, tp),
+            _FakeKVTensor((num_blocks, _KV_HEADS_LOCAL, block_size, _HEAD_DIM), dtype, tp),
         ]
         for _ in attn_indices
     ]
@@ -430,7 +437,13 @@ def test_raw_block_copy_preserves_gdn_fp32_pages_across_arbitrary_block_ids():
     block B sits at the exact same bank-relative byte offset inside block B, so copying raw KV
     block bytes from block 3 on P to block 14 on D preserves every GDN float32 page identically.
     """
-    layout = GdnBlockLayout(_DIMS_TP4, block_size=1024, kv_tile_bytes=2048)
+    layout = plan_gdn_block_layout(
+        block_size=1024,
+        kv_heads=_KV_HEADS_LOCAL,
+        head_dim=_HEAD_DIM,
+        kv_bf8=False,
+        dims=_DIMS_TP4,
+    )
     assert layout.fp32_slices_are_blocks is True
 
     banks = layout.banks
@@ -442,8 +455,8 @@ def test_raw_block_copy_preserves_gdn_fp32_pages_across_arbitrary_block_ids():
     d_dram = torch.zeros((banks, num_blocks, bank_bytes), dtype=torch.uint8)
 
     # Stamp every float32 page of src_block on P with its unique logical page index.
-    fp32_per_block = layout.fp32_pages_per_block
-    page_bytes = 4096
+    fp32_per_block = banks * (bank_bytes // FP32_PAGE_BYTES)
+    page_bytes = FP32_PAGE_BYTES
     expected = {}
     for local_page in range(fp32_per_block):
         global_page = src_block * fp32_per_block + local_page
