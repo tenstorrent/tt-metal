@@ -843,8 +843,10 @@ def upsample(
     runtime_shape: bool = False,
 ) -> ttnn.Tensor:
     """Wrapper around ttnn.upsample that allows for padded tensors.
-    `runtime_shape` goes to its layout conversions and upsample."""
-    change_layout = x.layout == ttnn.TILE_LAYOUT and x.shape != x.padded_shape
+    `runtime_shape` is passed to the layout conversions and the upsample. Only the row-major upsample
+    serves all sizes, so with `runtime_shape` a tiled input is converted to row-major even when it is
+    not padded."""
+    change_layout = x.layout == ttnn.TILE_LAYOUT and (x.shape != x.padded_shape or runtime_shape)
 
     if change_layout:
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
