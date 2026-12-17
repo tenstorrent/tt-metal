@@ -42,7 +42,6 @@ from models.tt_dit.utils import tensor
 from models.tt_dit.utils.dbcache import DBCacheConfig
 from models.tt_dit.utils.dbcache_runner import DBCache, ResidualForecaster
 from models.tt_dit.utils.padding import torch_pad
-from models.tt_dit.utils.test import line_params
 from models.tt_dit.utils.tracing import Tracer
 
 _VAE_SCALE_FACTOR = 8
@@ -394,7 +393,7 @@ class QwenImagePipeline(PipelineAPIMixin):
             trace_region_size = (_WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES).get(shape, 0)
         if dbcache:
             trace_region_size = int(trace_region_size * 1.1)
-        return {**line_params, "trace_region_size": trace_region_size}
+        return {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": trace_region_size}
 
     @classmethod
     def create_pipeline(
