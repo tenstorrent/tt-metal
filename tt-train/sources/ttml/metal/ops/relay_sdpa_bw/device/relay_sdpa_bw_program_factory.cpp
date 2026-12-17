@@ -106,7 +106,7 @@ std::vector<uint32_t> reader_compile_args(const RelayPlan& plan, const tensor_ar
 }
 
 std::vector<uint32_t> writer_compile_args(
-    const RelayPlan& plan, const tensor_args_t& t, const ttnn::Tensor& dk, const ttnn::Tensor& dv) {
+    const RelayPlan& plan, const tensor_args_t& t, const ttnn::Tensor& dk, const ttnn::Tensor& dv, bool dual_column) {
     std::vector<uint32_t> args = {
         plan.cores,
         plan.head_dim_tiles,
@@ -121,7 +121,8 @@ std::vector<uint32_t> writer_compile_args(
         sequence_tiles(t),
         kPassReaderDoneSemId,
         kBarrierCountSemId,
-        kPassDoneSemId};
+        kPassDoneSemId,
+        dual_column ? 1U : 0U};
     for (const auto* tensor : {&t.key, &t.value, &dk, &dv}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -129,7 +130,11 @@ std::vector<uint32_t> writer_compile_args(
 }
 
 tt::tt_metal::KernelDescriptor compute_kernel(
-    const tt::tt_metal::CoreRangeSet& region, const RelayPlan& plan, uint32_t seq_tiles, uint32_t d) {
+    const tt::tt_metal::CoreRangeSet& region,
+    const RelayPlan& plan,
+    uint32_t seq_tiles,
+    uint32_t d,
+    bool dual_column) {
     const auto head_dim = static_cast<float>(d);
     const std::vector<uint32_t> args = {
         plan.cores,
@@ -139,13 +144,19 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim)),
         std::bit_cast<uint32_t>(std::sqrt(head_dim)),
         static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
-        seq_tiles};
+        seq_tiles,
+        dual_column ? 1U : 0U};
     // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
+    // In dual_column mode, dK accumulators (kGradKeyAccum / kGradKeyAccum1) are written directly from L1 without unpack.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     unpack_modes[cb::kGradQuerySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-    unpack_modes[cb::kGradKeyAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     unpack_modes[cb::kGradValueAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    if (dual_column) {
+        unpack_modes[cb::kGradValueAccum1] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    } else {
+        unpack_modes[cb::kGradKeyAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    }
     return make_compute_kernel_descriptor(
         region,
         args,
@@ -163,31 +174,36 @@ void add_kernels(
     const tt::tt_metal::CoreRangeSet& region,
     const RelayPlan& plan,
     const tensor_args_t& t,
-    const tensor_return_value_t& output) {
+    const tensor_return_value_t& output,
+    bool dual_column) {
     const auto& [dq, dk, dv] = output;
     const uint32_t d = t.query.logical_shape()[-1];
-    // Writer takes RISCV_0/NOC_0 so its loopback endpoint multicast uses the default NOC_0 coordinate order,
-    // while reader takes RISCV_1/NOC_1 to avoid sharing a NoC with writer traffic.
+    // Both dataflow kernels use DM_DYNAMIC_NOC for shortest-path DRAM routing; writer takes RISCV_0/NOC_0 so its
+    // loopback endpoint multicast uses the default NOC_0 coordinate order while reader defaults to RISCV_1/NOC_1.
     auto reader = make_kernel_descriptor(
         kReaderKernelPath,
         region,
         reader_compile_args(plan, t, dq),
         /*defines=*/{},
         tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::NOC_1});
+            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
+            .noc = tt::tt_metal::NOC::NOC_1,
+            .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
     reader.emplace_common_runtime_args(
         {t.query.buffer(), t.grad_output.buffer(), t.score_seed.buffer(), t.row_scalar.buffer(), dq.buffer()});
     auto writer = make_kernel_descriptor(
         kWriterKernelPath,
         region,
-        writer_compile_args(plan, t, dk, dv),
+        writer_compile_args(plan, t, dk, dv, dual_column),
         /*defines=*/{},
         tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_0});
+            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
+            .noc = tt::tt_metal::NOC::NOC_0,
+            .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
     writer.emplace_common_runtime_args({t.key.buffer(), t.value.buffer(), dk.buffer(), dv.buffer()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(compute_kernel(region, plan, sequence_tiles(t), d));
+    desc.kernels.push_back(compute_kernel(region, plan, sequence_tiles(t), d, dual_column));
 }
 
 uint32_t head_flags(const std::vector<RelayHeadSlot>& slots, size_t n, bool allow_carry) {
@@ -338,18 +354,19 @@ tt::tt_metal::ProgramDescriptor RelaySDPABackwardProgramFactory::create_descript
     const uint32_t Hk = tensor_args.key.logical_shape()[1];
     const RelayPlan plan =
         plan_relay_layout(device, S, d, args.block_tiles, B * H, args.mask_type, args.sub_core_grid, B * Hk);
+    const bool dual_column = relay_uses_dual_column(device, plan);
     const auto assignment = relay_assign_heads(plan.capacity, B, H, Hk);
     const auto groups = static_cast<uint32_t>(assignment.groups.size());
     const auto region = relay_plan_region(plan, groups);
 
     tt::tt_metal::ProgramDescriptor desc;
-    for_each_relay_cb(plan.block_tiles, plan.head_dim_tiles, [&](const RelayCbSpec& spec) {
+    for_each_relay_cb(plan.block_tiles, plan.head_dim_tiles, dual_column, [&](const RelayCbSpec& spec) {
         desc.cbs.push_back(make_cb(region, spec));
     });
     for (uint32_t id = 0U; id < kNumSemaphores; ++id) {
         desc.semaphores.push_back(make_semaphore_descriptor(id, region, 0U));
     }
-    add_kernels(desc, region, plan, tensor_args, output);
+    add_kernels(desc, region, plan, tensor_args, output, dual_column);
     for (uint32_t g = 0U; g < groups; ++g) {
         add_group_runtime_args(desc, device, plan, g, assignment.groups[g]);
     }

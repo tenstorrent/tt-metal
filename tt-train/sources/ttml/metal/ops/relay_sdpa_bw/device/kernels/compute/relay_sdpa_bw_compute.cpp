@@ -60,6 +60,7 @@ constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);
 constexpr uint32_t inv_scaler_bits = get_compile_time_arg_val(5);
 constexpr auto kMode = static_cast<RelayScheduleMode>(get_compile_time_arg_val(6));
 constexpr uint32_t kSeqTiles = get_compile_time_arg_val(7);
+constexpr bool kDualColumn = get_compile_time_arg_val(8) != 0U;
 constexpr uint32_t kTotalBlocks = (kSeqTiles + Bt - 1U) / Bt;
 constexpr RelayHeadPlan kHeadPlan(kCores, kTotalBlocks, kMode);
 constexpr bool kMultiPass = kHeadPlan.multi_pass();
@@ -107,6 +108,12 @@ constexpr uint32_t cb_grad_value_accum = cb::kGradValueAccum;
 constexpr uint32_t cb_grad_value_out = cb::kGradValueOut;
 constexpr uint32_t cb_neg_d_lo = cb::kNegDLo;
 
+constexpr uint32_t cb_key_slot[2] = {cb::kKey, cb::kKeySlot1};
+constexpr uint32_t cb_value_slot[2] = {cb::kValue, cb::kValueSlot1};
+constexpr uint32_t cb_key_t_slot[2] = {cb::kKeyT, cb::kKeyTSlot1};
+constexpr uint32_t cb_grad_key_accum_slot[2] = {cb::kGradKeyAccum, cb::kGradKeyAccum1};
+constexpr uint32_t cb_grad_value_accum_slot[2] = {cb::kGradValueAccum, cb::kGradValueAccum1};
+
 // Orders everything packed so far before the next unpack: packed sums must be in L1 before they are read back,
 // and a DST transpose must not overlap the next matmul's SrcB unpack.
 void unpacker_fence() {
@@ -135,24 +142,24 @@ void transpose_packet_in_place() {
 }
 
 // K_j^T packed in (e, b) order, tile e * Bt + b.
-void transpose_key_block() {
-    cb_wait_front(cb_key, kRowTiles);
-    cb_reserve_back(cb_key_t, kRowTiles);
-    pack_reconfig_data_format(cb_key_t);
-    reconfig_data_format_srca(cb_key);
-    transpose_init(cb_key);
+void transpose_key_block(const uint32_t cb_k = cb_key, const uint32_t cb_kt = cb_key_t) {
+    cb_wait_front(cb_k, kRowTiles);
+    cb_reserve_back(cb_kt, kRowTiles);
+    pack_reconfig_data_format(cb_kt);
+    reconfig_data_format_srca(cb_k);
+    transpose_init(cb_k);
     for (uint32_t e = 0; e < Wt; ++e) {
         for (uint32_t b = 0; b < Bt; ++b) {
             tile_regs_acquire();
-            transpose_tile(cb_key, b * Wt + e, 0);
+            transpose_tile(cb_k, b * Wt + e, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_key_t);
+            pack_tile(0, cb_kt);
             tile_regs_release();
         }
     }
-    cb_push_back(cb_key_t, kRowTiles);
-    cb_wait_front(cb_key_t, kRowTiles);
+    cb_push_back(cb_kt, kRowTiles);
+    cb_wait_front(cb_kt, kRowTiles);
 }
 
 void hand_over(const uint32_t cb_accum, const uint32_t cb_out, const bool scaled, const bool seeded) {
@@ -240,10 +247,16 @@ void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
     }
 }
 
-void score_group_matmuls(const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile) {
-    matmul_block_init<kRowMop>(cb_key, cb_query, /*transpose=*/1U, /*ct_dim=*/1U, /*rt_dim=*/n_live, /*kt_dim=*/Wt);
+void score_group_matmuls(
+    const uint32_t cb_k,
+    const uint32_t cb_v,
+    const uint32_t a,
+    const uint32_t b0,
+    const uint32_t n_live,
+    const bool masks_tile) {
+    matmul_block_init<kRowMop>(cb_k, cb_query, /*transpose=*/1U, /*ct_dim=*/1U, /*rt_dim=*/n_live, /*kt_dim=*/Wt);
     matmul_block_k<kRowMop>(
-        cb_key,
+        cb_k,
         cb_query,
         b0 * Wt,
         a * Wt,
@@ -255,7 +268,7 @@ void score_group_matmuls(const uint32_t a, const uint32_t b0, const uint32_t n_l
         Wt,
         /*in1_k_stride=*/1U);
     matmul_block_k<kRowMop>(
-        cb_value,
+        cb_v,
         cb_grad_output,
         b0 * Wt,
         a * Wt,
@@ -316,10 +329,16 @@ void softmax_grad(const uint32_t n_live) {
 }  // namespace pack_sfpu
 #endif
 
-void score_group(const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile) {
+void score_group(
+    const uint32_t cb_k,
+    const uint32_t cb_v,
+    const uint32_t a,
+    const uint32_t b0,
+    const uint32_t n_live,
+    const bool masks_tile) {
     tile_regs_acquire();
     broadcast_group_statistics(a, n_live);
-    score_group_matmuls(a, b0, n_live, masks_tile);
+    score_group_matmuls(cb_k, cb_v, a, b0, n_live, masks_tile);
     tile_regs_commit();
     tile_regs_wait();
     PACK((pack_sfpu::softmax_grad(n_live)));
@@ -341,11 +360,12 @@ uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked)
     return end - b0 < kGroup ? end - b0 : kGroup;
 }
 
-void compute_scores(const bool diagonal, const bool skip_masked) {
+void compute_scores(
+    const bool diagonal, const bool skip_masked, const uint32_t cb_k = cb_key, const uint32_t cb_v = cb_value) {
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
     pack_score_outputs_rounded();
-    reconfig_data_format(cb_query, cb_key);
+    reconfig_data_format(cb_query, cb_k);
     for (uint32_t a = 0; a < Bt; ++a) {
         for (uint32_t h = 0; h < kGroups; ++h) {
             const uint32_t b0 = h * kGroup;
@@ -353,7 +373,7 @@ void compute_scores(const bool diagonal, const bool skip_masked) {
             if (n_live == 0U) {
                 continue;
             }
-            score_group(a, b0, n_live, diagonal && b0 + n_live > a);
+            score_group(cb_k, cb_v, a, b0, n_live, diagonal && b0 + n_live > a);
         }
     }
     cb_push_back(cb_attention_weights, kScoreTiles);
@@ -364,20 +384,21 @@ void compute_scores(const bool diagonal, const bool skip_masked) {
 
 // The packet carries dQ^T tile-transposed. A row's first visit overwrites the slot (dQ starts at zero), and only its
 // final spill is transposed back to DRAM's layout; inter-streak spills stay tile-transposed.
-void update_grad_query(const bool row_seeded, const bool row_continues, const bool skip_masked) {
+void update_grad_query(
+    const bool row_seeded, const bool row_continues, const bool skip_masked, const uint32_t cb_kt = cb_key_t) {
     cb_wait_front(cb_grad_query_seed, kRowTiles);
     cb_reserve_back(cb_grad_query_out, kRowTiles);
     pack_reconfig_data_format(cb_grad_query_out);
-    reconfig_data_format(cb_grad_scores, cb_key_t);
+    reconfig_data_format(cb_grad_scores, cb_kt);
     matmul_block_init<kRowMop>(
-        cb_key_t, cb_grad_scores, /*transpose=*/0, /*ct_dim=*/1U, /*rt_dim=*/block_size, /*kt_dim=*/Bt);
+        cb_kt, cb_grad_scores, /*transpose=*/0, /*ct_dim=*/1U, /*rt_dim=*/block_size, /*kt_dim=*/Bt);
     pack_reconfig_l1_acc(row_seeded ? 1 : 0);
     for (uint32_t a = 0; a < Bt; ++a) {
         const uint32_t k_steps = skip_masked ? a + 1U : Bt;
         for (uint32_t k0 = 0; k0 < Wt; k0 += block_size) {
             tile_regs_acquire();
             matmul_block_k<kRowMop>(
-                cb_key_t, cb_grad_scores, k0 * Bt, a, /*idst=*/0U, /*transpose=*/0, 1U, block_size, Bt, k_steps, Bt);
+                cb_kt, cb_grad_scores, k0 * Bt, a, /*idst=*/0U, /*transpose=*/0, 1U, block_size, Bt, k_steps, Bt);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t bi = 0; bi < block_size; ++bi) {
@@ -467,9 +488,9 @@ void begin_column(const bool releases_previous) {
     transpose_key_block();
 }
 
-void wait_packet() {
+void wait_packet(const uint32_t cb_v = cb_value) {
     cb_wait_front(cb_query, kRowTiles);
-    cb_wait_front(cb_value, kRowTiles);
+    cb_wait_front(cb_v, kRowTiles);
     cb_wait_front(cb_grad_output, kRowTiles);
     cb_wait_front(cb_neg_lse_hi, Bt);
     cb_wait_front(cb_neg_d_hi, Bt);
@@ -490,6 +511,118 @@ void release_packet() {
     cb_pop_front(cb_grad_scores, kScoreTiles);
     cb_reserve_back(cb_slot_release, onetile);
     cb_push_back(cb_slot_release, onetile);
+}
+
+// Dual-column resident accumulation: reserves once on the first visit and packs in place with l1_acc on subsequent
+// visits; pushed only once when the GQA unit completes so BRISC reads dK directly without a copy handover.
+void accumulate_column_gradient_resident(
+    const uint32_t cb_scores,
+    const uint32_t cb_rows,
+    const uint32_t cb_accum,
+    const bool accumulate,
+    const bool skip_masked) {
+    if (accumulate) {
+        pack_reconfig_l1_acc(1);
+    } else {
+        cb_reserve_back(cb_accum, kRowTiles);
+    }
+    for (uint32_t b = 0; b < Bt; ++b) {
+        const uint32_t a0 = skip_masked ? b : 0U;
+        const uint32_t k_steps = Bt - a0;
+        for (uint32_t k0 = 0; k0 < Wt; k0 += block_size) {
+            tile_regs_acquire();
+            matmul_block_k<kRowMop>(
+                cb_scores,
+                cb_rows,
+                b * Bt + a0,
+                a0 * Wt + k0,
+                /*idst=*/0U,
+                /*transpose=*/0,
+                block_size,
+                1U,
+                Bt,
+                k_steps,
+                Wt);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t bi = 0; bi < block_size; ++bi) {
+                pack_tile</*out_of_order_output=*/true>(bi, cb_accum, b * Wt + k0 + bi);
+            }
+            tile_regs_release();
+        }
+    }
+    if (accumulate) {
+        pack_reconfig_l1_acc(0);
+    }
+}
+
+void update_column_gradients_resident(const uint32_t slot, const bool accumulate, const bool skip_masked) {
+    const uint32_t cb_dv_acc = cb_grad_value_accum_slot[slot];
+    const uint32_t cb_dk_acc = cb_grad_key_accum_slot[slot];
+    pack_reconfig_data_format(cb_grad_query_out, cb_dv_acc);
+    reconfig_data_format(cb_grad_output, cb_attention_weights);
+    matmul_block_init<kRowMop>(
+        cb_attention_weights, cb_grad_output, /*transpose=*/0, /*ct_dim=*/block_size, /*rt_dim=*/1U, /*kt_dim=*/Bt);
+    accumulate_column_gradient_resident(cb_attention_weights, cb_grad_output, cb_dv_acc, accumulate, skip_masked);
+
+    pack_reconfig_data_format(cb_dv_acc, cb_dk_acc);
+    reconfig_data_format_srca(cb_grad_output, cb_query);
+    matmul_block_init<kRowMop>(
+        cb_grad_scores, cb_query, /*transpose=*/0, /*ct_dim=*/block_size, /*rt_dim=*/1U, /*kt_dim=*/Bt);
+    accumulate_column_gradient_resident(cb_grad_scores, cb_query, cb_dk_acc, accumulate, skip_masked);
+}
+
+void handover_dual_column_gradients() {
+    for (uint32_t k = 0U; k < 2U; ++k) {
+        cb_pop_front(cb_key_slot[k], kRowTiles);
+        cb_pop_front(cb_value_slot[k], kRowTiles);
+        cb_pop_front(cb_key_t_slot[k], kRowTiles);
+    }
+    cb_push_back(cb_grad_key_accum_slot[0], kRowTiles);
+    cb_push_back(cb_grad_key_accum_slot[1], kRowTiles);
+    cb_push_back(cb_grad_value_accum_slot[0], kRowTiles);
+    cb_push_back(cb_grad_value_accum_slot[1], kRowTiles);
+    hand_over(cb_grad_value_accum_slot[0], cb_grad_value_out, /*scaled=*/true, /*seeded=*/false);
+    hand_over(cb_grad_value_accum_slot[1], cb_grad_value_out, /*scaled=*/true, /*seeded=*/false);
+}
+
+void run_dual_column_compute(const uint32_t core, const uint32_t heads) {
+    constexpr RelaySchedule sched(kCores, RelayScheduleMode::Causal);
+    const uint32_t j0 = sched.pair(core, 0U).j;
+    bool slot_loaded[2] = {false, false};
+    bool slot_seen[2] = {false, false};
+    for (uint32_t n = 0U; n < heads; ++n) {
+        const uint32_t flags = get_arg_val<uint32_t>(2U + n);
+        const bool carry_in = (flags & kHeadCarryIn) != 0U;
+        const bool carry_out = (flags & kHeadCarryOut) != 0U;
+        if (!carry_in) {
+            slot_loaded[0] = false;
+            slot_loaded[1] = false;
+            slot_seen[0] = false;
+            slot_seen[1] = false;
+        }
+        for (uint32_t t = 0U; t <= sched.last_step(); ++t) {
+            const auto pair = sched.pair(core, t);
+            const uint32_t slot = pair.j == j0 ? 0U : 1U;
+            const bool diagonal = sched.is_masked_diagonal(pair);
+            const bool skip_masked = Bt > 1U && diagonal;
+            if (!slot_loaded[slot]) {
+                transpose_key_block(cb_key_slot[slot], cb_key_t_slot[slot]);
+                slot_loaded[slot] = true;
+            }
+            wait_packet(cb_value_slot[slot]);
+            compute_scores(diagonal, skip_masked, cb_key_slot[slot], cb_value_slot[slot]);
+            const bool row_seeded = sched.prev_consumer(pair.i, t) != kNoCore || sched.is_later_streak_start(pair.i, t);
+            const bool row_continues = sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
+            update_grad_query(row_seeded, row_continues, skip_masked, cb_key_t_slot[slot]);
+            update_column_gradients_resident(slot, /*accumulate=*/slot_seen[slot], skip_masked);
+            slot_seen[slot] = true;
+            release_packet();
+            if (t == sched.last_step() && !carry_out) {
+                handover_dual_column_gradients();
+            }
+        }
+    }
 }
 
 void align_slot_parity() {
@@ -618,6 +751,11 @@ void kernel_main() {
 
     if constexpr (kMultiPass) {
         run_multi_pass_compute(core, heads);
+        return;
+    }
+
+    if constexpr (kDualColumn) {
+        run_dual_column_compute(core, heads);
         return;
     }
 

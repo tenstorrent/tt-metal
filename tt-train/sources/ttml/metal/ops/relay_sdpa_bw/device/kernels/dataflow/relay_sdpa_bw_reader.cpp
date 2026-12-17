@@ -86,6 +86,7 @@ struct Layout {
     uint32_t tile_bytes;
     uint32_t stat_tile_bytes;
     uint32_t grad_tile_bytes;
+    uint32_t dram_noc_mask;
 };
 
 struct Slot {
@@ -136,7 +137,8 @@ Layout capture_layout() {
         get_write_ptr(cb_grad_query_in),
         static_cast<uint32_t>(get_tile_size(cb_query)),
         static_cast<uint32_t>(get_tile_size(cb_stats)),
-        static_cast<uint32_t>(get_tile_size(cb_grad_query_in))};
+        static_cast<uint32_t>(get_tile_size(cb_grad_query_in)),
+        relay_dataflow::shortest_dram_noc_mask()};
 }
 
 // c_5 holds [L slot 0][L slot 1][D slot 0][D slot 1].
@@ -176,12 +178,22 @@ void load_immutable_fields(const Rows& rows, const Layout& layout, uint32_t bh, 
     const uint32_t first_stat_page = stat_page(bh, i);
     const uint32_t live_tiles = live_row_tiles(i);
     const uint32_t live_stats = live_tiles / kWt;
-    using relay_dataflow::read_pages_zero_padded;
-    read_pages_zero_padded(rows.query, first_row_page, slot.query, live_tiles, kRowTiles, layout.tile_bytes);
-    read_pages_zero_padded(rows.grad_output, first_row_page, slot.grad_output, live_tiles, kRowTiles, layout.tile_bytes);
-    read_pages_zero_padded(rows.lse, first_stat_page, slot.lse, live_stats, kBt, layout.stat_tile_bytes);
-    read_pages_zero_padded(rows.row_sum, first_stat_page, slot.row_sum, live_stats, kBt, layout.stat_tile_bytes);
-    noc_async_read_barrier();
+    using relay_dataflow::read_pages_zero_padded_dual_noc;
+    read_pages_zero_padded_dual_noc(
+        rows.query, first_row_page, slot.query, live_tiles, kRowTiles, layout.tile_bytes, layout.dram_noc_mask);
+    read_pages_zero_padded_dual_noc(
+        rows.grad_output,
+        first_row_page,
+        slot.grad_output,
+        live_tiles,
+        kRowTiles,
+        layout.tile_bytes,
+        layout.dram_noc_mask);
+    read_pages_zero_padded_dual_noc(
+        rows.lse, first_stat_page, slot.lse, live_stats, kBt, layout.stat_tile_bytes, layout.dram_noc_mask);
+    read_pages_zero_padded_dual_noc(
+        rows.row_sum, first_stat_page, slot.row_sum, live_stats, kBt, layout.stat_tile_bytes, layout.dram_noc_mask);
+    relay_dataflow::dual_noc_read_barrier();
     cb_reserve_back(cb_stats_ready, 1U);
     cb_push_back(cb_stats_ready, 1U);
 }
@@ -192,9 +204,15 @@ void reload_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint
     const uint32_t endpoint_sem = kSchedule.spill_endpoint(i, t) == 1U ? kEndpoint1Sem : kEndpoint2Sem;
     noc_semaphore_wait_min(get_sem_ptr(endpoint_sem), s - t + kSchedule.endpoint_threshold(i, t));
     const uint32_t dst = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::read_pages_zero_padded(
-        rows.grad_query, row_page(bh, i), dst, live_row_tiles(i), kRowTiles, layout.grad_tile_bytes);
-    noc_async_read_barrier();
+    relay_dataflow::read_pages_zero_padded_dual_noc(
+        rows.grad_query,
+        row_page(bh, i),
+        dst,
+        live_row_tiles(i),
+        kRowTiles,
+        layout.grad_tile_bytes,
+        layout.dram_noc_mask);
+    relay_dataflow::dual_noc_read_barrier();
 }
 
 // A row's first streak reads no dQ: compute overwrites the slot on the row's first visit.
@@ -305,8 +323,9 @@ void finish_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t
 template <typename Rows>
 void spill_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t i, uint32_t t, uint32_t s) {
     const uint32_t src = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::write_pages(rows.grad_query, row_page(bh, i), src, live_row_tiles(i), layout.grad_tile_bytes);
-    noc_async_write_barrier();
+    relay_dataflow::write_pages_dual_noc(
+        rows.grad_query, row_page(bh, i), src, live_row_tiles(i), layout.grad_tile_bytes, layout.dram_noc_mask);
+    relay_dataflow::dual_noc_write_barrier();
     if (kSchedule.has_later_active(i, t)) {
         noc_semaphore_set(get_sem_ptr(kSpillDoneSem), s + 1U);
     }
@@ -356,17 +375,24 @@ uint64_t dir_neighbor_addr(const Core& core, bool to_prev, uint32_t l1_addr) {
 template <typename Rows>
 void load_grad_query_dram(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t slot) {
     const uint32_t dst = slot_of(layout, slot).grad_query;
-    relay_dataflow::read_pages_zero_padded(
-        rows.grad_query, row_page(bh, gi), dst, live_row_tiles(gi), kRowTiles, layout.grad_tile_bytes);
-    noc_async_read_barrier();
+    relay_dataflow::read_pages_zero_padded_dual_noc(
+        rows.grad_query,
+        row_page(bh, gi),
+        dst,
+        live_row_tiles(gi),
+        kRowTiles,
+        layout.grad_tile_bytes,
+        layout.dram_noc_mask);
+    relay_dataflow::dual_noc_read_barrier();
 }
 
 template <typename Rows>
 void spill_grad_query_mp(
     const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t s, bool inter_streak) {
     const uint32_t src = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::write_pages(rows.grad_query, row_page(bh, gi), src, live_row_tiles(gi), layout.grad_tile_bytes);
-    noc_async_write_barrier();
+    relay_dataflow::write_pages_dual_noc(
+        rows.grad_query, row_page(bh, gi), src, live_row_tiles(gi), layout.grad_tile_bytes, layout.dram_noc_mask);
+    relay_dataflow::dual_noc_write_barrier();
     if (inter_streak) {
         noc_semaphore_set(get_sem_ptr(kSpillDoneSem), s + 1U);
     }
@@ -623,7 +649,7 @@ void run_multi_pass_reader(const Rows& rows, const Layout& layout) {
             }
         }
     }
-    noc_async_write_barrier();
+    relay_dataflow::dual_noc_write_barrier();
 }
 
 }  // namespace
@@ -656,5 +682,5 @@ void kernel_main() {
             release_slot(core, s);
         }
     }
-    noc_async_write_barrier();
+    relay_dataflow::dual_noc_write_barrier();
 }

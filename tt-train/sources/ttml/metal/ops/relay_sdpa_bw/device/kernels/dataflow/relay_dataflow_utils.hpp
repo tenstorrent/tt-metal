@@ -25,6 +25,77 @@ constexpr uint32_t kStatsReadyCb = ttml::metal::ops::relay_sdpa_bw::cb::kStatsRe
 // Per row tile of a packet: halves 0..31 score_seed hi, 32..63 -D hi, 64..95 score_seed lo, 96..127 -D lo (all bf16).
 constexpr uint32_t kStatBlockBytes = ttml::metal::ops::relay_sdpa_bw::kStatBlockBytes;
 
+// Bit b is 1 when NOC_1 (-x) is horizontally shorter than NOC_0 (+x) from this core to DRAM bank b.
+inline uint32_t shortest_dram_noc_mask() {
+    const uint32_t sx = my_x[0];
+    uint32_t mask = 0U;
+    for (uint32_t bank = 0U; bank < NUM_DRAM_BANKS; ++bank) {
+        const uint32_t bx = NOC_UNICAST_ADDR_X(get_noc_addr_from_bank_id<true>(bank, 0U, 0U));
+        const uint32_t dist_noc0 = bx >= sx ? bx - sx : noc_size_x - sx + bx;
+        const uint32_t dist_noc1 = noc_size_x - dist_noc0;
+        if (dist_noc1 < dist_noc0) {
+            mask |= (1U << bank);
+        }
+    }
+    return mask;
+}
+
+template <typename Accessor>
+inline uint8_t dram_noc_for_page(uint32_t page_id, uint32_t noc_mask) {
+    if constexpr (!Accessor::DSpec::is_dram || !Accessor::DSpec::is_interleaved) {
+        return noc_index;
+    } else {
+        const uint32_t bank_off = interleaved_addr_gen::get_bank_offset_index<true>(page_id);
+        const uint32_t bank = interleaved_addr_gen::get_bank_index<true>(page_id, bank_off);
+        return static_cast<uint8_t>((noc_mask >> bank) & 1U);
+    }
+}
+
+inline void dual_noc_read_barrier() {
+    noc_async_read_barrier(0U);
+    noc_async_read_barrier(1U);
+}
+
+inline void dual_noc_write_barrier() {
+    noc_async_write_barrier(0U);
+    noc_async_write_barrier(1U);
+}
+
+template <typename Accessor>
+void read_pages_dual_noc(
+    const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes, uint32_t noc_mask) {
+    for (uint32_t k = 0U; k < count; ++k) {
+        const uint32_t page = first + k;
+        noc_async_read_page(page, tensor, l1 + k * tile_bytes, 0U, dram_noc_for_page<Accessor>(page, noc_mask));
+    }
+}
+
+template <typename Accessor>
+void write_pages_dual_noc(
+    const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes, uint32_t noc_mask) {
+    for (uint32_t k = 0U; k < count; ++k) {
+        const uint32_t page = first + k;
+        noc_async_write_page(page, tensor, l1 + k * tile_bytes, 0U, 0U, dram_noc_for_page<Accessor>(page, noc_mask));
+    }
+}
+
+template <bool UseBarrier = true, typename Accessor>
+inline void write_tiles_by_row_dual_noc(
+    uint32_t cb_idx,
+    const Accessor& addr_gen,
+    uint32_t start_idx,
+    uint32_t num_tiles_to_write,
+    uint32_t tile_bytes,
+    uint32_t num_tiles_to_pop,
+    uint32_t noc_mask) {
+    cb_wait_front(cb_idx, num_tiles_to_pop);
+    write_pages_dual_noc(addr_gen, start_idx, get_read_ptr(cb_idx), num_tiles_to_write, tile_bytes, noc_mask);
+    if constexpr (UseBarrier) {
+        dual_noc_write_barrier();
+        cb_pop_front(cb_idx, num_tiles_to_pop);
+    }
+}
+
 // Sequence tiles of 1-based block i before the sequence end; the rest of the block reads as zero.
 constexpr uint32_t live_block_tiles(uint32_t i, uint32_t block_tiles, uint32_t seq_tiles) {
     const uint32_t first = (i - 1U) * block_tiles;
@@ -44,10 +115,16 @@ void read_pages_zero_padded(
 }
 
 template <typename Accessor>
-void write_pages(const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes) {
-    for (uint32_t k = 0; k < count; ++k) {
-        noc_async_write_page(first + k, tensor, l1 + k * tile_bytes);
-    }
+void read_pages_zero_padded_dual_noc(
+    const Accessor& tensor,
+    uint32_t first,
+    uint32_t l1,
+    uint32_t live,
+    uint32_t total,
+    uint32_t tile_bytes,
+    uint32_t noc_mask) {
+    read_pages_dual_noc(tensor, first, l1, live, tile_bytes, noc_mask);
+    fill_tile_zeros(l1 + live * tile_bytes, (total - live) * tile_bytes);
 }
 
 inline uint32_t column0_index(uint32_t r) {
