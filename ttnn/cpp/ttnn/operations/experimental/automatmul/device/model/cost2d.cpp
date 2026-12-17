@@ -1159,18 +1159,24 @@ double r0_bclk_c(double c) {
 struct R1Conc {
     bool on = false;  // untransposed strips with more than one reader (else every value is full)
     double own = 0, tot = 0, occ = 0, rl = 0, fk = 1, n = 1, full = 0;  // (In1Pre::Parts at f; tot in B, else us)
-    static R1Conc make(const In1Pre& q, double f, double req_us, bool resp, int64_t nbx, double full) {
+    // rd1 (In1Pre::eval's value: full) and its parts from one pass over the doors (untransposed, not generic: eval's
+    // terms are exactly own, the aggregate, occ and rl)
+    static R1Conc of(const In1Pre& q, double f, double req_us, bool tr, bool resp) {
         R1Conc r;
-        r.full = full;
-        if (!q.generic && !q.il && nbx > 1 && i1conc_enabled()) {
-            const In1Pre::Parts pt = q.parts(f, req_us, resp);
+        if (q.generic || tr) {
+            r.full = q.eval(f, req_us, tr, resp);
+            return r;
+        }
+        const In1Pre::Parts pt = q.parts(f, req_us, resp);
+        r.full = std::max({pt.own, pt.tot / (r0_bclk(q.nbx) * f * 1e3), pt.occ, pt.rl});
+        if (!q.il && q.nbx > 1 && i1conc_enabled()) {
             r.on = true;
             r.own = pt.own;
             r.tot = pt.tot;
             r.occ = pt.occ;
             r.rl = pt.rl;
             r.fk = f * 1e3;
-            r.n = double(nbx);
+            r.n = double(q.nbx);
         }
         return r;
     }
@@ -1182,41 +1188,92 @@ struct R1Conc {
         const double sh = c / n;
         return std::max({own, tot * sh / (r0_bclk_c(c) * fk), occ * sh, rl * sh});
     }
-    // the block read at a loop period lam: rho = rd / lam; rd(rho) rises with rho, so rho_{i+1} = min(1, rd(rho_i) /
-    // lam) from rho = 1 falls to the largest fixed point (a scalar fixed point, no stepping). Non-increasing in lam.
+    // The read at a period: the largest fixed point of rho = F(rho), F increasing (rd(c) rises with c = 1 + (nbx - 1)
+    // rho), which the falling iteration from rho = 1 reaches. It is sup{rho : F(rho) >= rho}; F is the max of the terms,
+    // so it is the largest of each term's sup, each in closed form in c: own (a constant), occ / rl (c / nbx of their
+    // work: linear), the aggregate (tot c / (nbx R0(c)), R0 linear on each segment between its entries: a quadratic per
+    // segment, segments scanned from the top). Two forms of the duty: at a given period lam, rho = rd / lam (cm = 0); in
+    // the stock chain's own period lam = D + rd, rho = rd / (D + rd) (cm = 1, D = L + mc).
+    double sup_c(bool cm, double M) const {
+        const double K = tot / (n * fk);  // the aggregate term at c: K c / R0(c)
+        const double ow = own, oc = std::max(occ, rl) / n;  // occ / rl at c: oc c
+        double best = 1.0;
+        // own: rho <= own / M (lam form) or own / (own + D) (chain form)
+        best = std::max(best, 1.0 + (n - 1.0) * (cm ? ow / (ow + M) : ow / M));
+        // occ / rl: lam form oc c (n - 1) >= M (c - 1); chain form oc c (n - c) >= M (c - 1)
+        if (oc > 0.0) {
+            if (!cm) {
+                const double d = M - oc * (n - 1.0);
+                best = std::max(best, d > 0.0 ? M / d : n);
+            } else {  // -oc c^2 + (oc n - M) c + M >= 0: its larger root
+                const double b = oc * n - M;
+                best = std::max(best, (b + std::sqrt(b * b + 4.0 * oc * M)) / (2.0 * oc));
+            }
+        }
+        // the aggregate: P(c) = K c g(c) - M (c - 1) R0(c) >= 0, g = n - 1 (lam form) or n - c (chain form)
+        if (K > 0.0 && best < n) {
+            const int top = int(std::min<double>(std::ceil(n), double(R0_BCLK.size())));
+            for (int i = top - 1; i >= 1; --i) {  // segment [i, i + 1] of c (R0_BCLK[i - 1] .. R0_BCLK[i])
+                const double lo = double(i), hi = std::min(double(i + 1), n);
+                if (hi <= best) {
+                    break;
+                }
+                const double B = R0_BCLK[size_t(i)] - R0_BCLK[size_t(i - 1)], A = R0_BCLK[size_t(i - 1)] - B * lo;
+                // R0(c) = A + B c on the segment; (c - 1)(A + B c) = B c^2 + (A - B) c - A
+                const double a2 = (cm ? -K : 0.0) - M * B;
+                const double a1 = K * (cm ? n : n - 1.0) - M * (A - B);
+                const double a0 = M * A;
+                auto P = [&](double c) { return (a2 * c + a1) * c + a0; };
+                if (P(hi) >= 0.0) {
+                    best = std::max(best, hi);
+                    break;
+                }
+                // the largest root in [lo, hi] with P >= 0 below it
+                double r[2];
+                int nr = 0;
+                if (std::abs(a2) < 1e-300) {
+                    if (a1 != 0.0) {
+                        r[nr++] = -a0 / a1;
+                    }
+                } else {
+                    const double disc = a1 * a1 - 4.0 * a2 * a0;
+                    if (disc >= 0.0) {
+                        const double sq = std::sqrt(disc);
+                        r[nr++] = (-a1 + sq) / (2.0 * a2);
+                        r[nr++] = (-a1 - sq) / (2.0 * a2);
+                    }
+                }
+                double found = -1.0;
+                for (int k = 0; k < nr; ++k) {
+                    if (r[k] >= lo && r[k] <= hi && r[k] > found && P(std::max(lo, r[k] - 1e-9)) >= 0.0) {
+                        found = r[k];
+                    }
+                }
+                if (found >= 0.0) {
+                    best = std::max(best, found);
+                    break;
+                }
+            }
+        }
+        return std::min(best, n);
+    }
+    // the block read at a loop period lam (rho = rd / lam); non-increasing in lam
     double at_lam(double lam) const {
         if (!on || !(lam > 0.0) || full >= lam) {
             return full;
         }
-        double rho = full / lam, r = full;
-        for (int i = 0; i < 100; ++i) {
-            r = at_c(1.0 + (n - 1.0) * rho);
-            const double nr = std::min(1.0, r / lam);
-            if (rho - nr <= 1e-7 * rho) {
-                break;
-            }
-            rho = nr;
-        }
-        return r;
+        return at_c(sup_c(false, lam));
     }
-    // the stock chain's own period: the root of lam = max(iss, L + rd(lam)) + mc (mc: at most its multicast window).
-    // With rho = r / chain(r), chain(r) = max(iss, L + r) + mc, increasing in r: the same falling iteration in rho.
+    // the stock chain's own period: the root of lam = max(iss, L + rd(lam)) + mc (mc: at most its multicast window)
     double chain_root(double iss, double L, double mc) const {
-        double r = full, lam = std::max(iss, L + r) + mc;
         if (!on) {
-            return lam;
+            return std::max(iss, L + full) + mc;
         }
-        double rho = std::min(1.0, r / lam);
-        for (int i = 0; i < 100; ++i) {
-            r = at_c(1.0 + (n - 1.0) * rho);
-            lam = std::max(iss, L + r) + mc;
-            const double nr = std::min(1.0, r / lam);
-            if (rho - nr <= 1e-7 * rho) {
-                break;
-            }
-            rho = nr;
+        const double r = at_c(sup_c(true, L + mc));
+        if (L + r >= iss) {
+            return L + r + mc;
         }
-        return lam;
+        return iss + mc;  // (the issue binds: the period iss + mc, its read below it)
     }
 };
 
@@ -1610,8 +1667,8 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
     const In1Pre& q = *p.in1;
-    b.rd1 = q.eval(f, req1, b.tr, true);
-    b.r1 = R1Conc::make(q, f, req1, true, b.tr ? 1 : b.nbx, b.rd1);  // W32B I1CONC (untransposed only)
+    b.r1 = R1Conc::of(q, f, req1, b.tr, true);  // W32B I1CONC (untransposed strips; full = In1Pre::eval)
+    b.rd1 = b.r1.full;
     const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
@@ -3595,8 +3652,8 @@ struct LbGrid {
         }
         o.rd0 = q.B0 / (r0 * 1e3);
         o.mc0 = mcast_us(q.B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
-        o.rd1 = q.in1p->eval(f, in1_req_us(f, 0.0, atb), tr);
-        o.r1 = R1Conc::make(*q.in1p, f, in1_req_us(f, 0.0, atb), false, tr ? 1 : nbx, o.rd1);  // W32B I1CONC
+        o.r1 = R1Conc::of(*q.in1p, f, in1_req_us(f, 0.0, atb), tr, false);  // W32B I1CONC (full = In1Pre::eval)
+        o.rd1 = o.r1.full;
         o.mc1 = tr ? mcast_us(q.B1, nby - 1, C::H_WRONG, f) : mcast_col_us(q.B1, nby - 1, f);
         return o;
     }
