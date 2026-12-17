@@ -14,6 +14,8 @@ TT_GLM54_WINDOW_LOCAL_HISTORY=1 reserves each entry on every chip and
 copies only the rows owned by that chip. Unset it for fixed-owner history.
 TT_GLM54_WINDOW_THREE_WAY=1 lets a fused chip-local transfer run beside
 bank A pre-send on a spare worker when overlap uses 160 query rows per chip.
+TT_GLM54_WINDOW_SDPA_HISTORY=1 instead puts the spare worker in the SDPA
+program on those boundaries. Leave THREE_WAY off for this experiment.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 

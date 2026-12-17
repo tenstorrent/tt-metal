@@ -461,3 +461,73 @@ def test_workspace_writer(mesh_device, monkeypatch):
             assert torch.equal(actual, _bytes(ref, mesh)), (s, n)
     finally:
         ttnn.release_trace(mesh, tid)
+
+
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+@pytest.mark.timeout(300)
+def test_sdpa_history_cache_hit(mesh_device, monkeypatch):
+    """Rebind both halves of a cached program, including the history layer and all addresses."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
+
+    mesh = mesh_device
+    monkeypatch.setenv("TT_GLM54_WINDOW_LOCAL_HISTORY", "1")
+    grid, _ = dispatch_grids(mesh.compute_with_storage_grid_size(), 160)
+    gen = torch.Generator().manual_seed(54)
+
+    def upload(x, dtype=ttnn.bfloat16):
+        return ttnn.from_torch(
+            x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+        )
+
+    # Keep both sets live so the allocator cannot hand the second call the first call's addresses.
+    live = []
+    for layer, (slot, start, end) in enumerate(((0, 0, 2048), (1, CHUNK, 2 * CHUNK))):
+        state = _state(mesh, "bf16", slots=2, layers=3)
+        if layer:
+            source = state.workspace
+            state.workspace = ttnn.allocate_tensor_on_device(source.spec, mesh)
+            state.workspace.update_tensor_topology(source.tensor_topology())
+        scratch = _poison_workspace(state, mesh, gen)
+        history = _bytes(state.history, mesh)
+        meta = [_scalar(mesh, value) for value in (slot, start, end)]
+        q = upload(torch.randn(1, 32, 160, 576, generator=gen))
+        kv = upload(torch.randn(1, 1, 64, 576, generator=gen))
+        idx = upload(torch.arange(32 * layer, 32 * layer + 32).repeat(1, 1, 160, 1).int(), ttnn.uint32)
+        kwargs = dict(v_dim=512, kv_format=WINDOW_FORMATS["bf16"].sparse_sdpa_format, scale=0.04, k_chunk_size=32)
+        expected = ttnn.transformer.sparse_sdpa(q, kv, idx, sub_core_grids=grid, **kwargs)
+        entries = mesh.num_program_cache_entries()
+        got = ttnn.experimental.sparse_sdpa_with_history(
+            q,
+            kv,
+            idx,
+            **kwargs,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            attention_grid=grid,
+            history_core=ttnn.CoreCoord(8, 9),
+            workspace=state.workspace,
+            history=state.history,
+            slot=meta[0],
+            start=meta[1],
+            end=meta[2],
+            layer=layer,
+            layers=3,
+            slots=2,
+            sp_axis=0,
+        )
+        ttnn.synchronize_device(mesh)
+        assert mesh.num_program_cache_entries() == entries + (1 if layer == 0 else 0)
+        buffers = (state.workspace, state.history, *meta, q, kv, idx, got)
+        if live:
+            assert all(a.buffer_address() != b.buffer_address() for a, b in zip(buffers, live[0], strict=True))
+        live.append(buffers)
+        for a, b in zip(ttnn.get_device_tensors(got), ttnn.get_device_tensors(expected), strict=True):
+            assert torch.equal(ttnn.to_torch(a), ttnn.to_torch(b))
+        if layer == 0:
+            history[12, :128] = scratch[12, :128]
+        else:
+            # Slot 1, layer 1 is entry 4. The previous 127 rows come from the zeroed successor.
+            history[31, 512:640] = scratch[31, 32:160]
+            scratch[31, 193:320] = 0
+        assert torch.equal(_bytes(state.history, mesh), history)
+        assert torch.equal(_bytes(state.workspace, mesh), scratch)

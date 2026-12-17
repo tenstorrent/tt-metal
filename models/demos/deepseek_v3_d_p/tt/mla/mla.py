@@ -3693,18 +3693,25 @@ class ttMLA:
             if self._early_q_reshard
             else ttnn.DRAM_MEMORY_CONFIG
         )
-        attention = lambda: ttnn.transformer.sparse_sdpa(
-            q_rm,
-            kvpe.storage,
-            idx,
-            v_dim=self.kv_lora_rank,
-            kv_format=kvpe.format.sparse_sdpa_format,
-            scale=self.scale,
-            k_chunk_size=k_chunk,
-            cache_batch_idx=cache_batch_idx,
-            memory_config=out_mem,
-            **block_cyclic,
-        )
+
+        def attention(op=None):
+            if op is None:
+                op = ttnn.transformer.sparse_sdpa
+            elif not compact or cache_batch_idx is not None:
+                raise ValueError("A custom attention program requires a compact, single-slot KV buffer")
+            return op(
+                q_rm,
+                kvpe.storage,
+                idx,
+                v_dim=self.kv_lora_rank,
+                kv_format=kvpe.format.sparse_sdpa_format,
+                scale=self.scale,
+                k_chunk_size=k_chunk,
+                memory_config=out_mem,
+                **({} if cache_batch_idx is None else {"cache_batch_idx": cache_batch_idx}),
+                **block_cyclic,
+            )
+
         if self._sdpa_out_slot is not None:
             assert out_mem.buffer_type == ttnn.BufferType.L1, "reserved an L1 output slot for a DRAM output"
             self._release_sdpa_out_slot()  # sparse_sdpa's output takes it (see _reserve_attention_l1)

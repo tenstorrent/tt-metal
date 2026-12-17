@@ -253,11 +253,13 @@ class SparseKvDispatchPlanner:
         """(attention, dispatch) core grids for sparse_sdpa beside the next layer's prefix dispatch (dispatch_grids)."""
         return dispatch_grids(self.mesh_device.compute_with_storage_grid_size(), query_rows)
 
-    def prefetch_manager(self, query_rows: int, *, history_core=None):
+    def prefetch_manager(self, query_rows: int, *, history_core=None, history_in_attention: bool = False):
         """Sub-device manager that runs attention (sub-device 0, whose cores sparse_sdpa takes by default) beside the
         next layer's prefix dispatch (sub-device 1), on grids(query_rows). Created at init, outside any trace capture.
         """
-        key = (query_rows, None if history_core is None else (history_core.x, history_core.y))
+        if history_in_attention and history_core is None:
+            raise ValueError("The combined attention program requires a history core")
+        key = (query_rows, None if history_core is None else (history_core.x, history_core.y), history_in_attention)
         if key not in self._managers:
             attention, dispatch = self.grids(query_rows)
             devices = [ttnn.SubDevice([attention]), ttnn.SubDevice([dispatch])]
@@ -265,7 +267,11 @@ class SparseKvDispatchPlanner:
                 if attention.contains(history_core) or dispatch.contains(history_core):
                     raise ValueError("History worker must be outside attention and dispatch")
                 worker = ttnn.CoreRange(history_core, history_core)
-                devices.append(ttnn.SubDevice([ttnn.CoreRangeSet([worker])]))
+                if history_in_attention:
+                    # Give the program one extra worker without changing SDPA's compute grid.
+                    devices[0] = ttnn.SubDevice([ttnn.CoreRangeSet([*attention.ranges(), worker])])
+                else:
+                    devices.append(ttnn.SubDevice([ttnn.CoreRangeSet([worker])]))
             self._managers[key] = self.mesh_device.create_sub_device_manager(devices, 0)
         if self._join_tile is None:
             self._join_tile = ttnn.from_torch(

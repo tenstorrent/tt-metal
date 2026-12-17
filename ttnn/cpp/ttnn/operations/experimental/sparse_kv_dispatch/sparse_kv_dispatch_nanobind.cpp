@@ -21,6 +21,32 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         .value("RESTORE", WindowTransfer::RESTORE)
         .value("SAVE", WindowTransfer::SAVE)
         .value("SAVE_RESTORE", WindowTransfer::SAVE_RESTORE);
+    ttnn::bind_function<"sparse_sdpa_with_history", "ttnn.experimental.">(
+        mod,
+        "Run compact sparse SDPA and a chip-local SAVE_RESTORE on disjoint cores in one program. "
+        "Returns the attention output. Mutates workspace and history for the given layer and its successor.",
+        &sparse_sdpa_with_history,
+        nb::arg("q"),
+        nb::arg("kv"),
+        nb::arg("indices"),
+        nb::kw_only(),
+        nb::arg("v_dim"),
+        nb::arg("kv_format"),
+        nb::arg("scale"),
+        nb::arg("k_chunk_size"),
+        nb::arg("memory_config"),
+        nb::arg("attention_grid"),
+        nb::arg("history_core"),
+        nb::arg("workspace"),
+        nb::arg("history"),
+        nb::arg("slot"),
+        nb::arg("start"),
+        nb::arg("end"),
+        nb::arg("layer"),
+        nb::arg("layers"),
+        nb::arg("slots"),
+        nb::arg("sp_axis"));
+
     ttnn::bind_function<"window_history_transfer", "ttnn.experimental.">(
         mod,
         "Restore or save a 128-row pass-2 history across a 32-chip mesh. "

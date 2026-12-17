@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -44,6 +45,13 @@ class _HistoryPrefetch:
             self.prefix()
 
 
+@dataclass(frozen=True)
+class _AttentionWithHistory:
+    attention: Callable
+    prefix: Callable
+    manager: ttnn.SubDeviceManagerId
+
+
 class TtGlm54LoopMLA(ttMLA):
     """A GLM-5.4 loop layer's MLA on a stage that runs loop pass 2 (one rank, or G2)."""
 
@@ -52,6 +60,7 @@ class TtGlm54LoopMLA(ttMLA):
         self._two_bank = self._build_two_bank_index()
         self._window = None
         self._history_core = None
+        self._sdpa_history_manager = None
         if self._two_bank.shared:
             # A separate history per transformer, even if two stages share a mesh.
             # Standalone MLA fixtures use the mesh's serial layer group.
@@ -71,16 +80,21 @@ class TtGlm54LoopMLA(ttMLA):
             if self._window.overlap:
                 self._history_manager = self._dispatch.history_prefetch_manager()
                 rows = self.indexer_indices_shape()[2]
-                if (
-                    os.getenv("TT_GLM54_WINDOW_THREE_WAY") == "1"
-                    and self._window.layout.local_history
-                    and self._window.fuse
-                    and rows == 160
-                ):
+                if self._window.layout.local_history and self._window.fuse and rows == 160:
                     # Overlap requires 12x10. Dispatch owns rows 0–2 and the
                     # 80 SDPA workers end at (7,9). Keep both grids intact.
-                    self._history_core = ttnn.CoreCoord(8, 9)
-                    self._three_way_manager = self._dispatch.prefetch_manager(rows, history_core=self._history_core)
+                    core = ttnn.CoreCoord(8, 9)
+                    if os.getenv("TT_GLM54_WINDOW_SDPA_HISTORY") == "1":
+                        if os.getenv("TT_GLM54_WINDOW_THREE_WAY") == "1":
+                            raise ValueError("Choose either SDPA history or three-way overlap")
+                        self._sdpa_history_core = core
+                        self._sdpa_grid = self._dispatch.grids(rows)[0]
+                        self._sdpa_history_manager = self._dispatch.prefetch_manager(
+                            rows, history_core=core, history_in_attention=True
+                        )
+                    elif os.getenv("TT_GLM54_WINDOW_THREE_WAY") == "1":
+                        self._history_core = core
+                        self._three_way_manager = self._dispatch.prefetch_manager(rows, history_core=core)
 
     def _pass2_distinct_rows(self) -> int:
         """Each pass-2 query can select its window in addition to the pass-1 top-k."""
@@ -163,6 +177,11 @@ class TtGlm54LoopMLA(ttMLA):
         return super()._kv_send(storage, output, plan, part, slot)
 
     def _beside_prefetch(self, prefetch, attention):
+        if isinstance(prefetch, _AttentionWithHistory):
+            with self._sub_device_manager(prefetch.manager):
+                out = attention(prefetch.attention)
+                prefetch.prefix()
+                return out
         if isinstance(prefetch, _HistoryPrefetch) and prefetch.manager is not None:
             with self._sub_device_manager(prefetch.manager):
                 out = attention()
@@ -283,7 +302,25 @@ class TtGlm54LoopMLA(ttMLA):
         # Only a scheduled successor can consume a prepared workspace. The
         # first restore, last save and standalone calls stay serial.
         overlap = prepare_next and self._window.overlap
-        if overlap:
+        if overlap and prefetch is not None and self._sdpa_history_manager is not None and self._window.fuse:
+            # The current dispatch has already compacted the KV rows. SDPA only
+            # reads the compact copy, so the spare worker may reuse the workspace.
+            op = partial(
+                ttnn.experimental.sparse_sdpa_with_history,
+                attention_grid=self._sdpa_grid,
+                history_core=self._sdpa_history_core,
+                workspace=self._window.workspace,
+                history=self._window.history,
+                slot=metadata[0],
+                start=metadata[1],
+                end=metadata[2],
+                layer=local_layer,
+                layers=self._window.layout.layers,
+                slots=self._window.layout.slots,
+                sp_axis=self._window.sp_axis,
+            )
+            prefetch = _AttentionWithHistory(op, prefetch, self._sdpa_history_manager)
+        elif overlap:
             core = self._history_core if prefetch is not None and self._window.fuse else None
             manager = self._history_manager if prefetch is None else None
             if core is not None:

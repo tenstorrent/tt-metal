@@ -41,6 +41,7 @@ target_link_libraries(
     PRIVATE
         TT::Metalium
         TTNN::Ops::Experimental::MoEBlock
+        TTNN::Ops::Transformer
     PUBLIC
         TTNN::Core
 )

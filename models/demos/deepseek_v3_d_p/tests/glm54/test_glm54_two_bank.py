@@ -783,6 +783,7 @@ def test_two_bank_traced(mesh_device, window_format):
 @pytest.mark.timeout(600)
 def test_three_way_traced(mesh_device, window_format, monkeypatch):
     """Replay SDPA, bank A dispatch and chip-local history on disjoint workers."""
+    monkeypatch.setenv("TT_GLM54_WINDOW_SDPA_HISTORY", "0")
     for flag in (
         "EXPERIMENTAL_SHARED_WINDOW",
         "WINDOW_LOCAL_HISTORY",
@@ -794,12 +795,45 @@ def test_three_way_traced(mesh_device, window_format, monkeypatch):
     _check_two_bank_trace(mesh_device, window_format, presend=True)
 
 
-def _check_two_bank_trace(mesh_device, window_format, *, presend: bool) -> None:
+@pytest.mark.parametrize("window_format", FORMATS)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops are Blackhole-only")
+@pytest.mark.timeout(600)
+def test_sdpa_history_traced(mesh_device, window_format, monkeypatch):
+    """Replay the combined program against the separate eager pair, including the receiving layer."""
+    monkeypatch.setenv("TT_GLM54_WINDOW_THREE_WAY", "0")
+    for flag in (
+        "EXPERIMENTAL_SHARED_WINDOW",
+        "WINDOW_LOCAL_HISTORY",
+        "WINDOW_FUSE",
+        "WINDOW_OVERLAP",
+        "WINDOW_SDPA_HISTORY",
+    ):
+        monkeypatch.setenv("TT_GLM54_" + flag, "1")
+    joint = ttnn.experimental.sparse_sdpa_with_history
+    layers = []
+
+    def record(*args, **kwargs):
+        layers.append(kwargs["layer"])
+        return joint(*args, **kwargs)
+
+    monkeypatch.setattr(ttnn.experimental, "sparse_sdpa_with_history", record)
+    _check_two_bank_trace(mesh_device, window_format, presend=True, joint=True)
+    assert layers == [0, 0]  # compile and capture, only on the sending layer
+
+
+def _check_two_bank_trace(mesh_device, window_format, *, presend: bool, joint: bool = False) -> None:
     stage = _Stage(mesh_device, window_format)
     if presend:
         sender = stage.pass2[LOOP_LAYERS[0]]
-        assert sender._history_core == ttnn.CoreCoord(8, 9)
-        assert sender._three_way_manager != sender._dispatch_prefetch_manager
+        if joint:
+            # Eager reference uses the same buffers with the existing two-op path.
+            joint_manager = sender._sdpa_history_manager
+            assert joint_manager is not None and joint_manager != sender._dispatch_prefetch_manager
+            sender._sdpa_history_manager = None
+        else:
+            assert sender._history_core == ttnn.CoreCoord(8, 9)
+            assert sender._three_way_manager != sender._dispatch_prefetch_manager
         sender._dispatch.presend = True
     # Keep the standalone capture for the ring and serial paths. Capture
     # the producer and its actual consumer together for a scheduled window.
@@ -831,6 +865,8 @@ def _check_two_bank_trace(mesh_device, window_format, *, presend: bool) -> None:
     eager_cache = _byte_rows(stage.persistent_cache())
     ring = torch.arange(eager_cache.shape[2]) >= RING_BASE
     assert (eager_cache[:, :, ring] != RING_SENTINEL_BYTE).any(), "the eager schedule wrote no ring row"
+    if joint:
+        sender._sdpa_history_manager = joint_manager
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
     p_meta = [_scalar(mesh_device, v) for v in (slot0, start0, end0)]
