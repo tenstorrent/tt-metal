@@ -8521,6 +8521,19 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     priced pick = FENCE_EARLY=1 on all 830 (the 1D writer always waits at its last subblock in the model, as on
     device). Audit: 858 release programs clean (doors, 0 lock exposures, fence check); coverage 268 clean + the 12 GCL
     refusals. Planning: median 5.4 ms, p99 55 ms, max 82 ms (q27_qkvg_p128 prep).
+  - Fresh-clone sandbox builds (krn7_build.sh / krn7o_build.sh, clang-20 Release -Werror, 1700 / 1700 steps): 5d15c1341ac
+    and ce00a59c296, 0 warnings in automatmul (3 third-party: tracy, emscripten).
+  - **Device check of 5d15c1341ac (exabox 288489, QB2 p01t01 die 0; krn7f.sh).** Reset first and last rc 0.
+    - Race (bands, d1, il, d2, rows; 100 k producer calls each, both consumer NoCs): comparator check 1, 0 mismatching
+      words, warm pass 0, every case.
+    - A / B against ce00a59c296, two ABBA rounds (new a, old a, old b, new b; new c, old c, old d, new d), tt from
+      job B's winners (ROWS: screened). Plans and PCC identical in both arms; no cell over tt; same-arm spread max
+      0.41 % (tra prep), median < 0.1 %. new / old over the four tags:
+      - 1D: sub84_m32 0.9973 / 0.9916, sub86o_m32 0.9961 / 0.9965, tra_m32 0.9982 / 0.9963, wl1ws_m32 in place 0.9967,
+        trb_m32 in place 0.9988, il_q27_inproj_m128 0.9966 / 0.9970; **wl1_m32 in place 1.0025** (rounds 1.0028 /
+        1.0023; the fifth job to show it, see the 1D zone probe above: not in the writer's tail).
+      - BANDS (l70_qkv / wo / ff1, th16 x 3, wl1 / wl1ws prep, dt_up, trb_m32 prep): 0.9999-1.0003. ROWS qsa_kv_m4096:
+        0.9999 / 0.9999. 2D dt_dn_bf8_bf8_m1024: 1.0003 / 0.9992 (288345's prep outlier did not repeat).
 - **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
   ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
   the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with
