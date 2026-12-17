@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "ckernel_ops.h"
+#include "nop.h"
 #include "sync.h"
 #include "t6_mop_config_map.h"
 #include "tt_t6_trisc_map.h"
@@ -84,29 +85,23 @@ constexpr bool fits_in_bits(const std::uint32_t value, const std::uint32_t width
     return (value >> width) == 0u;
 }
 
-constexpr bool is_valid(const Bank bank)
+template <Bank Selected>
+constexpr std::uint32_t bank_bit()
 {
-    return bank == Bank::Bank0 || bank == Bank::Bank1;
+    static_assert(Selected == Bank::Bank0 || Selected == Bank::Bank1, "MOP bank must be Bank0 or Bank1");
+    return hal::to_underlying(Selected);
 }
 
-constexpr bool is_valid(const BankAction action)
+template <BankAction Action>
+constexpr std::uint32_t bank_bit()
 {
-    return action == BankAction::Keep || action == BankAction::Release;
+    static_assert(Action == BankAction::Keep || Action == BankAction::Release, "MOP bank action must be Keep or Release");
+    return hal::to_underlying(Action);
 }
 
-constexpr bool is_count_word(const std::uint32_t word)
+constexpr bool is_nop(const Operation instruction)
 {
-    return word == OUTER_COUNT_WORD || word == INNER_COUNT_WORD;
-}
-
-constexpr bool is_updatable_word(const std::uint32_t word)
-{
-    return is_count_word(word) || word == LOOP0_LAST_WORD || word == LOOP1_LAST_WORD;
-}
-
-constexpr bool is_nop(const std::uint32_t instruction)
-{
-    return (instruction >> 24) == (TT_OP_NOP >> 24);
+    return (instruction.word >> 24) == (TT_OP_NOP >> 24);
 }
 
 constexpr bool is_valid_register_count(const std::uint32_t count)
@@ -114,9 +109,11 @@ constexpr bool is_valid_register_count(const std::uint32_t count)
     return count != 0u && fits_in_bits(count, REGISTER_LOOP_COUNT_WIDTH);
 }
 
-inline __attribute__((always_inline)) volatile std::uint32_t *bank_words_ptr(const Bank bank)
+template <Bank Selected>
+inline __attribute__((always_inline)) volatile std::uint32_t *bank_words_ptr()
 {
-    return reinterpret_cast<volatile std::uint32_t *>(MOP_CFG_BASE + static_cast<std::uint32_t>(hal::to_underlying(bank)) * BANK_STRIDE_BYTES);
+    constexpr auto base = MOP_CFG_BASE + bank_bit<Selected>() * BANK_STRIDE_BYTES;
+    return reinterpret_cast<volatile std::uint32_t *>(base);
 }
 
 inline __attribute__((always_inline)) volatile std::uint32_t *mop_config_ptr()
@@ -129,7 +126,7 @@ struct Template0Plan
 {
 };
 
-template <bool HasEndOp>
+template <std::uint32_t Outer, std::uint32_t Inner, bool HasEndOp>
 struct Template1Plan
 {
 };
@@ -144,8 +141,8 @@ struct Template1Plan
 template <typename Plan>
 struct cfg;
 
-template <typename Plan>
-inline __attribute__((always_inline)) void program(const cfg<Plan> &config, Bank bank = Bank::Bank0);
+template <Bank Selected = Bank::Bank0, typename Plan>
+inline __attribute__((always_inline)) void program(const cfg<Plan> &config);
 
 template <typename Plan>
 inline __attribute__((always_inline)) void program_queued(const cfg<Plan> &config);
@@ -161,11 +158,11 @@ inline __attribute__((always_inline)) void program_queued(const cfg<Plan> &confi
 template <bool HasA123, bool HasB>
 struct IfClear
 {
-    std::uint32_t a0;
-    std::uint32_t a1;
-    std::uint32_t a2;
-    std::uint32_t a3;
-    std::uint32_t b;
+    Operation a0;
+    Operation a1;
+    Operation a2;
+    Operation a3;
+    Operation b = nop::thread_operation();
 };
 
 /**
@@ -176,8 +173,8 @@ struct IfClear
 template <bool HasSkipB>
 struct Otherwise
 {
-    std::uint32_t skip_a0;
-    std::uint32_t skip_b;
+    Operation skip_a0;
+    Operation skip_b;
 };
 
 /**
@@ -191,34 +188,28 @@ struct Otherwise
  * @note The expander issues InsnA1-3 as a group, NOPs included.
  */
 template <typename... Instructions>
-constexpr auto if_clear(const std::uint32_t a0, const Instructions... rest)
+constexpr auto if_clear(const Operation a0, const Instructions... rest)
 {
     constexpr std::uint32_t count = 1 + sizeof...(Instructions);
     static_assert(count == 1 || count == 2 || count == 4 || count == 5, "Template 0 MOP if_clear takes {a0}, {a0, b}, {a0, a1, a2, a3} or {a0, a1, a2, a3, b}");
-    static_assert((std::is_convertible_v<Instructions, std::uint32_t> && ...), "Template 0 MOP if_clear takes encoded instructions");
+    static_assert((std::is_same_v<Instructions, Operation> && ...), "Template 0 MOP if_clear takes hal::Operation instructions");
 
-    constexpr bool has_a123            = count >= 4;
-    constexpr bool has_b               = count == 2 || count == 5;
-    const std::uint32_t instructions[] = {a0, static_cast<std::uint32_t>(rest)...};
-
-    IfClear<has_a123, has_b> clear = {a0, TT_OP_NOP, TT_OP_NOP, TT_OP_NOP, TT_OP_NOP};
-    if constexpr (has_a123)
+    // Initialize the selected shape directly; an intermediate Operation array spills live ops to the stack.
+    if constexpr (count <= 2)
     {
-        clear.a1 = instructions[1];
-        clear.a2 = instructions[2];
-        clear.a3 = instructions[3];
+        constexpr auto idle = nop::thread_operation();
+        return IfClear<false, count == 2> {a0, idle, idle, idle, rest...};
     }
-    if constexpr (has_b)
+    else
     {
-        clear.b = instructions[count - 1];
+        return IfClear<true, count == 5> {a0, rest...};
     }
-    return clear;
 }
 
 /** @brief Issue skip_a0 on a set mask bit. */
-constexpr Otherwise<false> otherwise(const std::uint32_t skip_a0)
+constexpr Otherwise<false> otherwise(const Operation skip_a0)
 {
-    return {skip_a0, TT_OP_NOP};
+    return {skip_a0, nop::thread_operation()};
 }
 
 /**
@@ -226,7 +217,7 @@ constexpr Otherwise<false> otherwise(const std::uint32_t skip_a0)
  *
  * @note Pair with an @ref if_clear that has a b op; the expander issues both or neither.
  */
-constexpr Otherwise<true> otherwise(const std::uint32_t skip_a0, const std::uint32_t skip_b)
+constexpr Otherwise<true> otherwise(const Operation skip_a0, const Operation skip_b)
 {
     return {skip_a0, skip_b};
 }
@@ -239,42 +230,29 @@ private:
     friend constexpr cfg<detail::Template0Plan<A, B>> foreach_mask_bit(IfClear<A, B>);
     template <bool A, bool B, bool SkipB>
     friend constexpr cfg<detail::Template0Plan<A, B>> foreach_mask_bit(IfClear<A, B>, Otherwise<SkipB>);
-    template <typename Plan>
-    friend void program(const cfg<Plan> &, Bank);
+    template <Bank Selected, typename Plan>
+    friend void program(const cfg<Plan> &);
     template <typename Plan>
     friend void program_queued(const cfg<Plan> &);
 
-    std::uint32_t a0_;
-    std::uint32_t a1_;
-    std::uint32_t a2_;
-    std::uint32_t a3_;
-    std::uint32_t b_;
-    std::uint32_t skip_a0_;
-    std::uint32_t skip_b_;
+    IfClear<HasA123, HasB> clear_;
+    Otherwise<HasB> set_;
 
-    constexpr cfg(
-        const std::uint32_t a0,
-        const std::uint32_t a1,
-        const std::uint32_t a2,
-        const std::uint32_t a3,
-        const std::uint32_t b,
-        const std::uint32_t skip_a0,
-        const std::uint32_t skip_b) :
-        a0_(a0), a1_(a1), a2_(a2), a3_(a3), b_(b), skip_a0_(skip_a0), skip_b_(skip_b)
+    constexpr cfg(IfClear<HasA123, HasB> clear, Otherwise<HasB> set) : clear_(clear), set_(set)
     {
     }
 
-    template <bool Queued>
-    inline __attribute__((always_inline)) void commit(const Bank bank) const
+    template <bool Queued, Bank Selected>
+    inline __attribute__((always_inline)) void commit() const
     {
         // Copy fields into scalars before any volatile access / sync so GCC keeps them in registers.
-        const std::uint32_t a0      = a0_;
-        const std::uint32_t a1      = a1_;
-        const std::uint32_t a2      = a2_;
-        const std::uint32_t a3      = a3_;
-        const std::uint32_t b       = b_;
-        const std::uint32_t skip_a0 = skip_a0_;
-        const std::uint32_t skip_b  = skip_b_;
+        const std::uint32_t a0      = clear_.a0.word;
+        const std::uint32_t a1      = clear_.a1.word;
+        const std::uint32_t a2      = clear_.a2.word;
+        const std::uint32_t a3      = clear_.a3.word;
+        const std::uint32_t b       = clear_.b.word;
+        const std::uint32_t skip_a0 = set_.skip_a0.word;
+        const std::uint32_t skip_b  = set_.skip_b.word;
 
         if constexpr (!Queued)
         {
@@ -282,7 +260,7 @@ private:
             *detail::mop_config_ptr() = detail::MOP_CONFIG_SW_CONTROL;
         }
 
-        volatile std::uint32_t *const bank_words = detail::bank_words_ptr(Queued ? Bank::Bank0 : bank);
+        volatile std::uint32_t *const bank_words = detail::bank_words_ptr<Selected>();
         constexpr std::uint32_t flags            = static_cast<std::uint32_t>(HasB) | (static_cast<std::uint32_t>(HasA123) << 1);
 
         bank_words[detail::INNER_COUNT_WORD] = flags;
@@ -310,8 +288,7 @@ private:
     }
 
 public:
-    constexpr cfg(const cfg &)            = default;
-    constexpr cfg &operator=(const cfg &) = default;
+    constexpr cfg(const cfg &) = default;
 };
 
 /**
@@ -323,7 +300,7 @@ public:
 template <bool HasA123, bool HasB>
 constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfClear<HasA123, HasB> clear)
 {
-    return cfg<detail::Template0Plan<HasA123, HasB>>(clear.a0, clear.a1, clear.a2, clear.a3, clear.b, TT_OP_NOP, TT_OP_NOP);
+    return cfg<detail::Template0Plan<HasA123, HasB>>(clear, {nop::thread_operation(), nop::thread_operation()});
 }
 
 /**
@@ -337,7 +314,7 @@ constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfCle
 {
     static_assert(HasB == HasSkipB, "Template 0 MOP issues InsnB and SkipB under one flag; give if_clear a b op exactly when otherwise has a skip_b op");
 
-    return cfg<detail::Template0Plan<HasA123, HasB>>(clear.a0, clear.a1, clear.a2, clear.a3, clear.b, set.skip_a0, set.skip_b);
+    return cfg<detail::Template0Plan<HasA123, HasB>>(clear, set);
 }
 
 // ---------------- Template 1 ----------------
@@ -345,105 +322,65 @@ constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfCle
 /**
  * @brief Hold the inner loop of a Template 1 configuration.
  */
+template <std::uint32_t Count>
 struct InnerLoop
 {
-    std::uint32_t count;
-    std::uint32_t op;                       // LoopOp
-    std::uint32_t alternate_op = TT_OP_NOP; // LoopOp1; a NOP disables it
+    static_assert(detail::is_valid_register_count(Count), "Template 1 MOP register loop count must be in [1, 1023]");
+
+    Operation op;                                     // LoopOp
+    Operation alternate_op = nop::thread_operation(); // LoopOp1; a NOP disables it
 };
 
-/**
- * @brief Hold one Template 1 MopCfg word written by @ref update.
- *
- * @tparam Word: MopCfg word, values = <0 (outer count)/1 (inner count)/7 (last outer op)/8 (last inner op)>.
- */
-template <std::uint32_t Word>
-struct Update
+/** @brief Select a last-iteration instruction when building a Template 1 configuration. */
+template <bool Outer>
+struct LastIteration
 {
-    std::uint32_t value;
 };
 
-/**
- * @brief Name one Template 1 MopCfg word; call it with a value to build an @ref Update.
- *
- * @tparam Word: MopCfg word, values = <0 (outer count)/1 (inner count)/7 (last outer op)/8 (last inner op)>.
- */
-template <std::uint32_t Word>
-struct Field
-{
-    constexpr Update<Word> operator()(const std::uint32_t value) const
-    {
-        return {value};
-    }
-};
-
-inline constexpr Field<detail::OUTER_COUNT_WORD> outer_count {};
-inline constexpr Field<detail::INNER_COUNT_WORD> inner_count {};
-inline constexpr Field<detail::LOOP0_LAST_WORD> last_outer {}; // Loop0Last: last inner iteration of the last outer iteration
-inline constexpr Field<detail::LOOP1_LAST_WORD> last_inner {}; // Loop1Last: last inner iteration of every other outer iteration
+inline constexpr LastIteration<true> last_outer {};  // Last inner iteration of the last outer iteration.
+inline constexpr LastIteration<false> last_inner {}; // Last inner iteration of every other outer iteration.
 
 namespace detail
 {
-template <bool HasEndOp>
-constexpr cfg<Template1Plan<HasEndOp>> make_loop(
-    std::uint32_t outer_count, std::uint32_t start_op, InnerLoop inner, std::uint32_t end_op, std::uint32_t second_end_op);
+template <std::uint32_t Outer, bool HasEndOp, std::uint32_t Inner>
+constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(Operation start_op, InnerLoop<Inner> inner, Operation end_op, Operation second_end_op);
 } // namespace detail
 
-template <bool HasEndOp>
-struct cfg<detail::Template1Plan<HasEndOp>>
+template <std::uint32_t Outer, std::uint32_t Inner, bool HasEndOp>
+struct cfg<detail::Template1Plan<Outer, Inner, HasEndOp>>
 {
+    static_assert(detail::is_valid_register_count(Outer), "Template 1 MOP register loop count must be in [1, 1023]");
+
 private:
-    template <bool EndOp>
-    friend constexpr cfg<detail::Template1Plan<EndOp>> detail::make_loop(std::uint32_t, std::uint32_t, InnerLoop, std::uint32_t, std::uint32_t);
-    template <typename Plan>
-    friend void program(const cfg<Plan> &, Bank);
+    template <std::uint32_t O, bool EndOp, std::uint32_t I>
+    friend constexpr cfg<detail::Template1Plan<O, I, EndOp>> detail::make_loop(Operation, InnerLoop<I>, Operation, Operation);
+    template <Bank Selected, typename Plan>
+    friend void program(const cfg<Plan> &);
     template <typename Plan>
     friend void program_queued(const cfg<Plan> &);
 
-    std::uint32_t outer_count_;
-    std::uint32_t inner_count_;
-    std::uint32_t start_op_;
-    std::uint32_t end_op_;
-    std::uint32_t second_end_op_;
-    std::uint32_t op_;
-    std::uint32_t alternate_op_;
-    std::uint32_t last_outer_op_;
-    std::uint32_t last_inner_op_;
+    Operation start_op_;
+    InnerLoop<Inner> inner_;
+    Operation end_op_;
+    Operation second_end_op_;
+    Operation last_outer_op_;
+    Operation last_inner_op_;
 
-    constexpr cfg(
-        const std::uint32_t outer_count,
-        const std::uint32_t inner_count,
-        const std::uint32_t start_op,
-        const std::uint32_t end_op,
-        const std::uint32_t second_end_op,
-        const std::uint32_t op,
-        const std::uint32_t alternate_op,
-        const std::uint32_t last_outer_op,
-        const std::uint32_t last_inner_op) :
-        outer_count_(outer_count),
-        inner_count_(inner_count),
-        start_op_(start_op),
-        end_op_(end_op),
-        second_end_op_(second_end_op),
-        op_(op),
-        alternate_op_(alternate_op),
-        last_outer_op_(last_outer_op),
-        last_inner_op_(last_inner_op)
+    constexpr cfg(Operation start_op, InnerLoop<Inner> inner, Operation end_op, Operation second_end_op, Operation last_outer_op, Operation last_inner_op) :
+        start_op_(start_op), inner_(inner), end_op_(end_op), second_end_op_(second_end_op), last_outer_op_(last_outer_op), last_inner_op_(last_inner_op)
     {
     }
 
-    template <bool Queued>
-    inline __attribute__((always_inline)) void commit(const Bank bank) const
+    template <bool Queued, Bank Selected>
+    inline __attribute__((always_inline)) void commit() const
     {
-        const std::uint32_t outer_count   = outer_count_;
-        const std::uint32_t inner_count   = inner_count_;
-        const std::uint32_t start_op      = start_op_;
-        const std::uint32_t end_op        = end_op_;
-        const std::uint32_t second_end_op = second_end_op_;
-        const std::uint32_t op            = op_;
-        const std::uint32_t alternate_op  = alternate_op_;
-        const std::uint32_t last_outer_op = last_outer_op_;
-        const std::uint32_t last_inner_op = last_inner_op_;
+        const std::uint32_t start_op      = start_op_.word;
+        const std::uint32_t end_op        = end_op_.word;
+        const std::uint32_t second_end_op = second_end_op_.word;
+        const std::uint32_t op            = inner_.op.word;
+        const std::uint32_t alternate_op  = inner_.alternate_op.word;
+        const std::uint32_t last_outer_op = last_outer_op_.word;
+        const std::uint32_t last_inner_op = last_inner_op_.word;
 
         if constexpr (!Queued)
         {
@@ -451,9 +388,9 @@ private:
             *detail::mop_config_ptr() = detail::MOP_CONFIG_SW_CONTROL;
         }
 
-        volatile std::uint32_t *const bank_words = detail::bank_words_ptr(Queued ? Bank::Bank0 : bank);
-        bank_words[detail::OUTER_COUNT_WORD]     = outer_count;
-        bank_words[detail::INNER_COUNT_WORD]     = inner_count;
+        volatile std::uint32_t *const bank_words = detail::bank_words_ptr<Selected>();
+        bank_words[detail::OUTER_COUNT_WORD]     = Outer;
+        bank_words[detail::INNER_COUNT_WORD]     = Inner;
         bank_words[detail::START_OP_WORD]        = start_op;
         bank_words[detail::END_OP0_WORD]         = end_op;
         if constexpr (HasEndOp)
@@ -472,120 +409,86 @@ private:
     }
 
 public:
-    constexpr cfg(const cfg &)            = default;
-    constexpr cfg &operator=(const cfg &) = default;
+    constexpr cfg(const cfg &) = default;
 
     /**
      * @brief Return a copy that issues instruction in place of the selected last-iteration op.
      *
-     * @param last: Iteration whose final inner op is replaced, values = <last_outer/last_inner>.
+     * @param last: Iteration selector, @ref last_outer or @ref last_inner.
      * @param instruction: Encoded instruction issued instead.
      * @note Without a patch, both last-iteration ops repeat the last op of the inner loop body.
-     *       With an outer count of 1, last_inner takes effect once an @ref update or issue-time
-     *       outer_count override raises the outer count above 1.
+     *       This only builds a configuration; it never modifies a programmed bank.
      */
-    template <std::uint32_t Word>
-    [[nodiscard]] constexpr cfg patch(const Field<Word> last, const std::uint32_t instruction) const
+    template <bool OuterLast>
+    [[nodiscard]] constexpr cfg patch([[maybe_unused]] LastIteration<OuterLast> last, const Operation instruction) const
     {
-        static_assert(Word == detail::LOOP0_LAST_WORD || Word == detail::LOOP1_LAST_WORD, "Template 1 MOP patch replaces last_outer or last_inner");
-
-        cfg patched = *this;
-        if constexpr (Word == detail::LOOP0_LAST_WORD)
-        {
-            patched.last_outer_op_ = last(instruction).value;
-        }
-        else
-        {
-            patched.last_inner_op_ = last(instruction).value;
-        }
-        return patched;
+        return cfg(start_op_, inner_, end_op_, second_end_op_, OuterLast ? instruction : last_outer_op_, OuterLast ? last_inner_op_ : instruction);
     }
 };
 
 /**
- * @brief Build a Template 1 inner loop that issues op count times.
+ * @brief Build a Template 1 inner loop that issues op and optionally alternate_op Count times.
  *
- * @param count: Programmed inner iteration count (register width = 10 bits, valid values = <1-1023>).
- * @param op: Op issued every iteration (LoopOp).
- */
-constexpr InnerLoop loop(const std::uint32_t count, const std::uint32_t op)
-{
-    return {count, op, TT_OP_NOP};
-}
-
-/**
- * @brief Build a Template 1 inner loop that issues op, then alternate_op, count times.
- *
- * @param count: Programmed inner iteration count (register width = 10 bits, valid values = <1-1023>).
+ * @tparam Count: Programmed inner iteration count (register width = 10 bits, valid values = <1-1023>).
  * @param op: First op of every iteration (LoopOp).
  * @param alternate_op: Second op of every iteration (LoopOp1); a NOP disables it.
  */
-constexpr InnerLoop loop(const std::uint32_t count, const std::uint32_t op, const std::uint32_t alternate_op)
+template <std::uint32_t Count>
+constexpr InnerLoop<Count> loop(const Operation op, const Operation alternate_op = nop::thread_operation())
 {
-    return {count, op, alternate_op};
+    return {op, alternate_op};
 }
 
 namespace detail
 {
-template <bool HasEndOp>
-constexpr cfg<Template1Plan<HasEndOp>> make_loop(
-    const std::uint32_t outer_count, const std::uint32_t start_op, const InnerLoop inner, const std::uint32_t end_op, const std::uint32_t second_end_op)
+template <std::uint32_t Outer, bool HasEndOp, std::uint32_t Inner>
+constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(
+    const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op)
 {
-    hal::detail::require(is_valid_register_count(outer_count), "Template 1 MOP register loop count must be in [1, 1023]");
-    hal::detail::require(is_valid_register_count(inner.count), "Template 1 MOP register loop count must be in [1, 1023]");
     hal::detail::require(!is_nop(end_op) || is_nop(second_end_op), "Template 1 MOP second end op is never issued without an end op");
 
     // The expander replaces the last op of the body, so repeating it keeps the issued sequence unchanged.
-    const std::uint32_t last_op = is_nop(inner.alternate_op) ? inner.op : inner.alternate_op;
+    const Operation last_op = is_nop(inner.alternate_op) ? inner.op : inner.alternate_op;
 
-    return cfg<Template1Plan<HasEndOp>>(outer_count, inner.count, start_op, end_op, second_end_op, inner.op, inner.alternate_op, last_op, last_op);
+    return cfg<Template1Plan<Outer, Inner, HasEndOp>>(start_op, inner, end_op, second_end_op, last_op, last_op);
 }
 } // namespace detail
 
 /**
  * @brief Build a Template 1 configuration around an inner loop.
  *
- * @param count: Programmed outer iteration count (register width = 10 bits, valid values = <1-1023>).
- * @param inner: Inner loop built by the two- or three-argument @ref loop.
+ * @tparam Outer: Programmed outer iteration count (register width = 10 bits, valid values = <1-1023>).
+ * @param inner: Inner loop, as in `mop::loop<2>(mop::loop<4>(op))`.
  * @note Overloads add a start op before the inner loop and up to two end ops after it.
  *       Both loop counts must be non-zero to avoid zero-length MOP hangs and empty-inner-loop
  *       hardware anomalies; issue-time overrides on @ref Runner<MopTemplate::Template1> still
  *       override the programmed counts when non-zero.
  */
-constexpr cfg<detail::Template1Plan<false>> loop(const std::uint32_t count, const InnerLoop inner)
+template <std::uint32_t Outer, std::uint32_t Inner>
+constexpr auto loop(const InnerLoop<Inner> inner)
 {
-    return detail::make_loop<false>(count, TT_OP_NOP, inner, TT_OP_NOP, TT_OP_NOP);
+    return detail::make_loop<Outer, false>(nop::thread_operation(), inner, nop::thread_operation(), nop::thread_operation());
 }
 
 /** @brief Build a Template 1 configuration that issues start_op before each inner loop. */
-constexpr cfg<detail::Template1Plan<false>> loop(const std::uint32_t count, const std::uint32_t start_op, const InnerLoop inner)
+template <std::uint32_t Outer, std::uint32_t Inner>
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner)
 {
-    return detail::make_loop<false>(count, start_op, inner, TT_OP_NOP, TT_OP_NOP);
+    return detail::make_loop<Outer, false>(start_op, inner, nop::thread_operation(), nop::thread_operation());
 }
 
-/** @brief Build a Template 1 configuration that issues end_op after each inner loop. */
-constexpr cfg<detail::Template1Plan<true>> loop(const std::uint32_t count, const InnerLoop inner, const std::uint32_t end_op)
+/** @brief Issue one or two end ops after each inner loop. */
+template <std::uint32_t Outer, std::uint32_t Inner>
+constexpr auto loop(const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::thread_operation())
 {
-    return detail::make_loop<true>(count, TT_OP_NOP, inner, end_op, TT_OP_NOP);
+    return detail::make_loop<Outer, true>(nop::thread_operation(), inner, end_op, second_end_op);
 }
 
-/** @brief Build a Template 1 configuration that issues end_op, then second_end_op, after each inner loop. */
-constexpr cfg<detail::Template1Plan<true>> loop(const std::uint32_t count, const InnerLoop inner, const std::uint32_t end_op, const std::uint32_t second_end_op)
+/** @brief Issue start_op before and one or two end ops after each inner loop. */
+template <std::uint32_t Outer, std::uint32_t Inner>
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::thread_operation())
 {
-    return detail::make_loop<true>(count, TT_OP_NOP, inner, end_op, second_end_op);
-}
-
-/** @brief Build a Template 1 configuration that issues start_op before and end_op after each inner loop. */
-constexpr cfg<detail::Template1Plan<true>> loop(const std::uint32_t count, const std::uint32_t start_op, const InnerLoop inner, const std::uint32_t end_op)
-{
-    return detail::make_loop<true>(count, start_op, inner, end_op, TT_OP_NOP);
-}
-
-/** @brief Build a Template 1 configuration that issues start_op before and two end ops after each inner loop. */
-constexpr cfg<detail::Template1Plan<true>> loop(
-    const std::uint32_t count, const std::uint32_t start_op, const InnerLoop inner, const std::uint32_t end_op, const std::uint32_t second_end_op)
-{
-    return detail::make_loop<true>(count, start_op, inner, end_op, second_end_op);
+    return detail::make_loop<Outer, true>(start_op, inner, end_op, second_end_op);
 }
 
 // ---------------- Programming ----------------
@@ -598,17 +501,17 @@ constexpr cfg<detail::Template1Plan<true>> loop(
  * Template 1 EndOp1 when unused).
  *
  * @param config: Configuration built by @ref foreach_mask_bit or @ref loop (optionally @ref cfg::patch).
- * @param bank: Destination bank, values = <Bank0/Bank1>.
- * @note Run with @ref Runner::run using the same @p bank. Wait for
+ * @tparam Selected: Destination bank, defaults to Bank0.
+ * @note Program a new configuration for persistent changes. Runner overrides apply to one expansion only.
+ * @note Run with @ref Runner::run using the same bank. Wait for
  *       @ref hal::sync::wait::mop_expander_idle before issuing a MOP for the other SW bank while
  *       one bank is still expanding. Do not mix SW-controlled programming with @ref program_queued
  *       within the same kernel without reconciling bank state.
  */
-template <typename Plan>
-inline __attribute__((always_inline)) void program(const cfg<Plan> &config, const Bank bank)
+template <Bank Selected, typename Plan>
+inline __attribute__((always_inline)) void program(const cfg<Plan> &config)
 {
-    hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-    config.template commit<false>(bank);
+    config.template commit<false, Selected>();
 }
 
 /**
@@ -627,77 +530,7 @@ inline __attribute__((always_inline)) void program(const cfg<Plan> &config, cons
 template <typename Plan>
 inline __attribute__((always_inline)) void program_queued(const cfg<Plan> &config)
 {
-    config.template commit<true>(Bank::Bank0);
-}
-
-// ---------------- Updates ----------------
-
-namespace detail
-{
-template <std::uint32_t Word, std::uint32_t... Words>
-inline constexpr std::uint32_t occurrences = (0u + ... + static_cast<std::uint32_t>(Word == Words));
-} // namespace detail
-
-/**
- * @brief Replace Template 1 MopCfg words in an explicit SW-controlled bank, waiting once.
- *
- * @param bank: Destination bank, values = <Bank0/Bank1>.
- * @param updates: Distinct words built with @ref outer_count, @ref inner_count, @ref last_outer or @ref last_inner.
- * @note Program a Template 1 configuration into @p bank with @ref program first.
- */
-template <std::uint32_t... Words>
-inline __attribute__((always_inline)) void update(const Bank bank, const Update<Words>... updates)
-{
-    static_assert(sizeof...(Words) >= 1, "Template 1 MOP update takes at least one word");
-    static_assert(((detail::occurrences<Words, Words...> == 1) && ...), "Template 1 MOP update takes each word at most once");
-    static_assert((detail::is_updatable_word(Words) && ...), "Template 1 MOP update takes outer_count/inner_count/last_outer/last_inner words");
-
-    hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-    (hal::detail::require(
-         !detail::is_count_word(Words) || detail::is_valid_register_count(updates.value), "Template 1 MOP register loop count must be in [1, 1023]"),
-     ...);
-
-    hal::sync::wait::mop_expander_idle();
-
-    *detail::mop_config_ptr()               = detail::MOP_CONFIG_SW_CONTROL;
-    volatile std::uint32_t *const bank_regs = detail::bank_words_ptr(bank);
-    ((bank_regs[Words] = updates.value), ...);
-}
-
-/**
- * @brief Replace Template 1 MopCfg words in SW Bank0, waiting once.
- *
- * @param updates: Distinct words built with @ref outer_count, @ref inner_count, @ref last_outer or @ref last_inner.
- */
-template <std::uint32_t... Words>
-inline __attribute__((always_inline)) void update(const Update<Words>... updates)
-{
-    update(Bank::Bank0, updates...);
-}
-
-/**
- * @brief Replace one Template 1 MopCfg word in an explicit SW-controlled bank.
- *
- * @param bank: Destination bank, values = <Bank0/Bank1>.
- * @param field: Word to replace, values = <outer_count/inner_count/last_outer/last_inner>.
- * @param value: New register count (valid values = <1-1023>) or encoded instruction.
- */
-template <std::uint32_t Word>
-inline __attribute__((always_inline)) void update(const Bank bank, const Field<Word> field, const std::uint32_t value)
-{
-    update(bank, field(value));
-}
-
-/**
- * @brief Replace one Template 1 MopCfg word in SW Bank0.
- *
- * @param field: Word to replace, values = <outer_count/inner_count/last_outer/last_inner>.
- * @param value: New register count (valid values = <1-1023>) or encoded instruction.
- */
-template <std::uint32_t Word>
-inline __attribute__((always_inline)) void update(const Field<Word> field, const std::uint32_t value)
-{
-    update(Bank::Bank0, field(value));
+    config.template commit<true, Bank::Bank0>();
 }
 
 // ---------------- Running ----------------
@@ -710,14 +543,6 @@ enum class MaskHigh : std::uint8_t
     Auto,   // run writes them with MOP_CFG when needed; operation rejects a run that reads them
     Preset, // the caller wrote them with configure_mask_high; nothing writes or checks them
 };
-
-namespace detail
-{
-constexpr bool is_valid(const MaskHigh mask_high)
-{
-    return mask_high == MaskHigh::Auto || mask_high == MaskHigh::Preset;
-}
-} // namespace detail
 
 /**
  * @brief Issue a MOP expansion for the selected template.
@@ -732,8 +557,9 @@ struct Runner;
  *
  * Quasar splits Template 0's 32-bit z-mask into 8 inline low bits in MOP and 24 high bits in MOP_CFG.
  *
- * `Runner<MopTemplate::Template0> {.count = 3, .mask = faces}.operation()` returns the SW-bank MOP
- * instruction; `.operation(BankAction::Release)` returns the HW automatic-handoff MOP instruction.
+ * `Runner<MopTemplate::Template0>::operation<3>(faces)` encodes a SW Bank0 MOP.
+ * `operation_queued<3>(faces)` encodes a HW automatic-handoff MOP with Release.
+ * The count (1-128) and mask policy are fixed; the mask can depend on the current tile.
  */
 template <>
 struct Runner<MopTemplate::Template0>
@@ -744,75 +570,45 @@ private:
     static constexpr std::uint32_t MASK_LO_WIDTH      = 8;
     static constexpr std::uint32_t MASK_LO            = (1u << MASK_LO_WIDTH) - 1u;
 
-    static constexpr bool is_valid_count(const std::uint32_t count)
+    template <std::uint32_t Count, MaskHigh High, auto Selection>
+    static constexpr hal::Operation encode(const std::uint32_t mask)
     {
-        return count != 0u && count <= (1u << INLINE_COUNT_WIDTH);
+        static_assert(Count != 0u && Count <= (1u << INLINE_COUNT_WIDTH), "Template 0 MOP inline count must be in [1, 128]");
+        static_assert(High == MaskHigh::Auto || High == MaskHigh::Preset, "Template 0 MOP MaskHigh must be Auto or Preset");
+        static_assert(
+            High != MaskHigh::Auto || Count <= MASK_LO_WIDTH,
+            "Template 0 MOP operation cannot write the high 24 mask bits; use configure_mask_high and MaskHigh::Preset");
+        constexpr auto done = detail::bank_bit<Selection>();
+        return hal::detail::make_operation(TT_OP_MOP(0 /*mop_type*/, done, Count - 1u, mask & MASK_LO));
     }
 
-    static constexpr bool reads_mask_high(const std::uint32_t count)
+    template <std::uint32_t Count, MaskHigh High, auto Selection>
+    inline __attribute__((always_inline)) static void execute(const std::uint32_t mask)
     {
-        return count > MASK_LO_WIDTH;
-    }
-
-    static constexpr hal::Operation encode(const std::uint32_t done, const std::uint32_t count, const std::uint32_t mask, const MaskHigh mask_high)
-    {
-        hal::detail::require(is_valid_count(count), "Template 0 MOP inline count must be in [1, 128]");
-        hal::detail::require(detail::is_valid(mask_high), "Template 0 MOP MaskHigh must be Auto or Preset");
-        if (mask_high == MaskHigh::Auto)
+        if constexpr (High == MaskHigh::Auto && Count > MASK_LO_WIDTH)
         {
-            hal::detail::require(
-                !reads_mask_high(count),
-                "Template 0 MOP operation cannot write the high 24 mask bits; write them with configure_mask_high and set mask_high to MaskHigh::Preset");
+            configure_mask_high(mask);
+            hal::run(encode<Count, MaskHigh::Preset, Selection>(mask));
         }
-        return hal::detail::make_operation(TT_OP_MOP(0 /*mop_type*/, done, count - 1u, mask & MASK_LO));
-    }
-
-    template <MaskHigh High>
-    inline __attribute__((always_inline)) static void execute(const std::uint32_t done, const std::uint32_t count, const std::uint32_t mask)
-    {
-        static_assert(detail::is_valid(High), "Template 0 MOP MaskHigh must be Auto or Preset");
-        hal::detail::require(is_valid_count(count), "Template 0 MOP inline count must be in [1, 128]");
-
-        if constexpr (High == MaskHigh::Auto)
+        else
         {
-            if (reads_mask_high(count))
-            {
-                configure_mask_high(mask);
-            }
+            hal::run(encode<Count, High, Selection>(mask));
         }
-        const std::uint32_t mop_word = TT_OP_MOP(0 /*mop_type*/, done, count - 1u, mask & MASK_LO);
-        hal::run(hal::detail::make_operation(mop_word));
     }
 
 public:
-    std::uint32_t count;    // number of expansion iterations, valid values = <1-128>
-    std::uint32_t mask = 0; // per-iteration selector mask, consumed least-significant bit first
-    MaskHigh mask_high = MaskHigh::Auto;
-    Bank bank          = Bank::Bank0; // SW-mode bank selected by operation()
-
-    /**
-     * @brief Encode this run as a SW-bank MOP instruction.
-     *
-     * @note With @ref MaskHigh::Auto, count must be at most 8, since runs of more than 8 iterations
-     *       read the high 24 mask bits that the single-instruction encoding cannot write with MOP_CFG.
-     */
-    constexpr hal::Operation operation() const
+    /** @brief Encode one SW-bank MOP. Counts above 8 require @ref MaskHigh::Preset. */
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
+    static constexpr hal::Operation operation(const std::uint32_t mask = 0)
     {
-        hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-        return encode(hal::to_underlying(bank), count, mask, mask_high);
+        return encode<Count, High, Selected>(mask);
     }
 
-    /**
-     * @brief Encode this run as a HW automatic-handoff MOP instruction.
-     *
-     * @param action: Handoff action, values = <Keep/Release>.
-     * @note With @ref MaskHigh::Auto, count must be at most 8, since runs of more than 8 iterations
-     *       read the high 24 mask bits that the single-instruction encoding cannot write with MOP_CFG.
-     */
-    constexpr hal::Operation operation(const BankAction action) const
+    /** @brief Encode one HW automatic-handoff MOP. Counts above 8 require @ref MaskHigh::Preset. */
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    static constexpr hal::Operation operation_queued(const std::uint32_t mask = 0)
     {
-        hal::detail::require(detail::is_valid(action), "MOP bank action must be Keep or Release");
-        return encode(hal::to_underlying(action), count, mask, mask_high);
+        return encode<Count, High, Action>(mask);
     }
 
     /**
@@ -828,34 +624,30 @@ public:
     /**
      * @brief Run a SW-bank Template 0 configuration.
      *
+     * @tparam Count: Number of expansion iterations, valid values = <1-128>.
      * @tparam High: Who writes the high 24 mask bits, values = <Auto/Preset>.
-     * @param count: Number of expansion iterations, valid values = <1-128>.
+     * @tparam Selected: Bank previously programmed with @ref program.
      * @param mask: Per-iteration selector mask, consumed least-significant bit first.
-     * @param bank: Bank to execute, values = <Bank0/Bank1>.
-     * @note Program @p bank with a Template 0 configuration via @ref program first.
      */
-    template <MaskHigh High = MaskHigh::Auto>
-    inline __attribute__((always_inline)) static void run(const std::uint32_t count, const std::uint32_t mask, const Bank bank = Bank::Bank0)
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
+    inline __attribute__((always_inline)) static void run(const std::uint32_t mask = 0)
     {
-        hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-        execute<High>(hal::to_underlying(bank), count, mask);
+        execute<Count, High, Selected>(mask);
     }
 
     /**
      * @brief Run the active HW automatic-handoff Template 0 configuration.
      *
+     * @tparam Count: Number of expansion iterations, valid values = <1-128>.
      * @tparam High: Who writes the high 24 mask bits, values = <Auto/Preset>.
-     * @param count: Number of expansion iterations, valid values = <1-128>.
+     * @tparam Action: Handoff action, values = <Keep/Release>.
      * @param mask: Per-iteration selector mask, consumed least-significant bit first.
-     * @param action: Handoff action, values = <Keep/Release>.
      * @note Stage and publish a Template 0 configuration via @ref program_queued first.
      */
-    template <MaskHigh High = MaskHigh::Auto>
-    inline __attribute__((always_inline)) static void run_queued(
-        const std::uint32_t count, const std::uint32_t mask, const BankAction action = BankAction::Release)
+    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) static void run_queued(const std::uint32_t mask = 0)
     {
-        hal::detail::require(detail::is_valid(action), "MOP bank action must be Keep or Release");
-        execute<High>(hal::to_underlying(action), count, mask);
+        execute<Count, High, Action>(mask);
     }
 };
 
@@ -874,8 +666,10 @@ private:
     static constexpr std::uint32_t INLINE_OUTER_OVERRIDE_WIDTH = 10;
     static constexpr std::uint32_t INLINE_INNER_OVERRIDE_WIDTH = 9;
 
-    static constexpr hal::Operation encode(const std::uint32_t done, const std::uint32_t outer_override, const std::uint32_t inner_override)
+    template <auto Selection>
+    static constexpr hal::Operation encode(const std::uint32_t outer_override, const std::uint32_t inner_override)
     {
+        constexpr auto done = detail::bank_bit<Selection>();
         hal::detail::require(
             detail::fits_in_bits(outer_override, INLINE_OUTER_OVERRIDE_WIDTH), "Template 1 MOP inline outer count override must fit in 10 bits");
         hal::detail::require(
@@ -888,67 +682,45 @@ private:
     }
 
 public:
-    std::uint32_t outer_count = 0; // inline outer override, [1, 1023] or 0 to use programmed LOOP0_LEN
-    std::uint32_t inner_count = 0; // inline inner override, [1, 511] or 0 to use programmed LOOP1_LEN
-    Bank bank                 = Bank::Bank0;
-
-    /** @brief Encode this run as a SW-bank MOP instruction. */
-    constexpr hal::Operation operation() const
+    /** @brief Encode a SW-bank MOP instruction with optional live overrides. */
+    template <Bank Selected = Bank::Bank0>
+    static constexpr hal::Operation operation(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
     {
-        hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-        return encode(hal::to_underlying(bank), outer_count, inner_count);
+        return encode<Selected>(outer_override, inner_override);
     }
 
-    /**
-     * @brief Encode this run as a HW automatic-handoff MOP instruction.
-     *
-     * @param action: Handoff action, values = <Keep/Release>.
-     */
-    constexpr hal::Operation operation(const BankAction action) const
+    /** @brief Encode a HW automatic-handoff MOP instruction with optional live overrides. */
+    template <BankAction Action = BankAction::Release>
+    static constexpr hal::Operation operation_queued(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
     {
-        hal::detail::require(detail::is_valid(action), "MOP bank action must be Keep or Release");
-        return encode(hal::to_underlying(action), outer_count, inner_count);
+        return encode<Action>(outer_override, inner_override);
     }
 
     /**
      * @brief Run a SW-bank Template 1 configuration with optional inline loop-count overrides.
      *
-     * @param bank: Bank to execute, values = <Bank0/Bank1>.
-     * @param outer_override: Issue-time outer count override ([1, 1023]), or 0 to use programmed LOOP0_LEN.
-     * @param inner_override: Issue-time inner count override ([1, 511]), or 0 to use programmed LOOP1_LEN.
-     * @note Program @p bank with a Template 1 configuration via @ref program first.
-     */
-    inline __attribute__((always_inline)) static void run(
-        const Bank bank = Bank::Bank0, const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
-    {
-        hal::detail::require(detail::is_valid(bank), "MOP bank must be Bank0 or Bank1");
-        hal::run(encode(hal::to_underlying(bank), outer_override, inner_override));
-    }
-
-    /**
-     * @brief Run SW Bank0's Template 1 configuration with issue-time loop-count overrides.
-     *
+     * @tparam Selected: Bank previously programmed with @ref program.
      * @param outer_override: Issue-time outer count override ([1, 1023]), or 0 to use programmed LOOP0_LEN.
      * @param inner_override: Issue-time inner count override ([1, 511]), or 0 to use programmed LOOP1_LEN.
      */
-    inline __attribute__((always_inline)) static void run(const std::uint32_t outer_override, const std::uint32_t inner_override = 0)
+    template <Bank Selected = Bank::Bank0>
+    inline __attribute__((always_inline)) static void run(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
     {
-        run(Bank::Bank0, outer_override, inner_override);
+        hal::run(operation<Selected>(outer_override, inner_override));
     }
 
     /**
      * @brief Run the active HW automatic-handoff Template 1 configuration with optional inline overrides.
      *
-     * @param action: Handoff action, values = <Keep/Release>.
+     * @tparam Action: Handoff action, values = <Keep/Release>.
      * @param outer_override: Issue-time outer count override ([1, 1023]), or 0 to use programmed LOOP0_LEN.
      * @param inner_override: Issue-time inner count override ([1, 511]), or 0 to use programmed LOOP1_LEN.
      * @note Stage and publish a Template 1 configuration via @ref program_queued first.
      */
-    inline __attribute__((always_inline)) static void run_queued(
-        const BankAction action = BankAction::Release, const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
+    template <BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) static void run_queued(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
     {
-        hal::detail::require(detail::is_valid(action), "MOP bank action must be Keep or Release");
-        hal::run(encode(hal::to_underlying(action), outer_override, inner_override));
+        hal::run(operation_queued<Action>(outer_override, inner_override));
     }
 };
 

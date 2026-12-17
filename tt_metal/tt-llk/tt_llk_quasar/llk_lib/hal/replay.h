@@ -10,12 +10,12 @@
 
 #include "ckernel.h"
 #include "ckernel_ops.h"
+#include "sequence.h"
 #include "sync.h"
 #include "t6_debug_map.h"
 #include "trisc.h"
 #include "tt_t6_trisc_map.h"
 #include "utils/helpers.h"
-#include "utils/operation.h"
 #include "utils/validate.h"
 
 namespace hal::replay
@@ -76,10 +76,20 @@ inline constexpr std::uint32_t BUFFER_SIZE = detail::buffer_size<T>();
  * Valid ranges satisfy count >= 1 and start + count <= BUFFER_SIZE<>, keeping accesses within the
  * active bank without wrapping or spilling into the alternate bank.
  */
-struct BufferRange
+template <std::uint32_t Start, std::uint32_t Count>
+struct Range
 {
-    std::uint32_t start; // ISA name: start_idx
-    std::uint32_t count; // ISA name: len
+    static_assert(Start < BUFFER_SIZE<> && Count > 0 && Count <= BUFFER_SIZE<> - Start, "Replay range must be nonempty and fit in the active bank");
+    static constexpr std::uint32_t start = Start;
+    static constexpr std::uint32_t count = Count;
+
+    /** @brief Select slots relative to this image, not the entire bank. */
+    template <std::uint32_t Offset, std::uint32_t Length>
+    constexpr auto subrange() const
+    {
+        static_assert(Offset < Count && Length > 0 && Length <= Count - Offset, "Replay subrange must fit in the recorded image");
+        return Range<Start + Offset, Length> {};
+    }
 };
 
 /**
@@ -107,11 +117,6 @@ enum class BankAction : std::uint8_t
 
 namespace detail
 {
-constexpr bool is_valid(const BufferRange range)
-{
-    return range.start < BUFFER_SIZE<> && range.count >= 1u && range.count <= BUFFER_SIZE<> - range.start;
-}
-
 constexpr std::uint32_t bank_last(const BankAction action)
 {
     return (hal::to_underlying(action) >> 1u) & 1u;
@@ -132,43 +137,51 @@ constexpr bool is_supported_on_current_thread(const BankAction action)
     return DOUBLE_BANKED<> || bank_last(action) == 0u;
 }
 
-template <BankAction Action>
-constexpr __attribute__((always_inline)) void validate(const BufferRange range)
+template <bool Load, BankAction Action, std::uint32_t Start, std::uint32_t Count>
+constexpr std::uint32_t encode(Range<Start, Count>)
 {
     static_assert(is_valid(Action), "Replay BankAction must be Keep, LockForMmio, Release, or ReleaseAndLockForMmio");
     static_assert(
         is_supported_on_current_thread(Action),
         "Replay BankAction::Release and BankAction::ReleaseAndLockForMmio require a double-banked TRISC (Math, Pack, or Sfpu)");
-    hal::detail::require(is_valid(range), "Replay range requires count >= 1 and start + count <= hal::replay::BUFFER_SIZE<>");
+    return TT_OP_REPLAY(Start, Count, bank_last(Action), bank_set_mutex(Action), 0 /*execute_while_loading*/, Load);
 }
 
-template <BankAction Action>
-constexpr std::uint32_t encode_replay(const BufferRange range)
+constexpr bool recordable(const hal::Operation op)
 {
-    return TT_OP_REPLAY(
-        range.start, range.count, bank_last(Action) /*last*/, bank_set_mutex(Action) /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-}
-
-template <bool LoadMode, BankAction Action>
-inline __attribute__((always_inline)) void emit_replay(const BufferRange range)
-{
-    TT_REPLAY(range.start, range.count, bank_last(Action) /*last*/, bank_set_mutex(Action) /*set_mutex*/, 0 /*execute_while_loading*/, LoadMode ? 1 : 0);
+    const auto opcode = op.word & 0xff000000u;
+    return opcode != TT_OP_REPLAY(0, 0, 0, 0, 0, 0) && opcode != TT_OP_MOP(0, 0, 0, 0) && opcode != TT_OP_MOP_CFG(0) &&
+           opcode != TT_OP_RV_WRCFG(0, 0, 0, 0, 0) && opcode != TT_OP_RV_UNPACR(0, 0, 0) && opcode != TT_OP_RV_PACR(0, 0, 0);
 }
 } // namespace detail
 
 /**
- * @brief Record an instruction sequence into this TRISC's active replay bank.
+ * @brief Record a static program from hal/sequence.h and return its exact playback range.
  *
- * Recording is always record-only (execute_while_loading = 0) on Quasar. Constant @p range lowers
- * to an immediate REPLAY instruction and is validated at compile time.
+ * Recording does not execute the body. The range describes slots in the active bank;
+ * it neither owns the bank nor changes the caller's bank handoff responsibilities.
+ */
+template <std::uint32_t Start, BankAction Action = BankAction::Keep, hal::Operation... Ops>
+inline __attribute__((always_inline)) auto record(hal::Sequence<Ops...> body)
+{
+    static_assert((detail::recordable(Ops) && ...), "Replay cannot record REPLAY, MOP, MOP_CFG, RV_WRCFG, RV_UNPACR or RV_PACR");
+    constexpr Range<Start, decltype(body)::count> image {};
+    hal::detail::run_immediate<detail::encode<true, Action>(image)>();
+    hal::run(body);
+    return image;
+}
+
+/**
+ * @brief Record a fixed-length body with live payloads (e.g. SFPU tile offsets).
  *
+ * @tparam Start: First slot in this TRISC's active bank.
+ * @tparam Count: Exact number of instructions emitted by the callback.
  * @tparam Action: Bank-switching and MMIO mutex handoff action when recording finishes.
- * @tparam Callable: Callable that emits exactly range.count instructions.
+ * @tparam Callable: Callable that emits exactly Count instructions.
  * @tparam Args: Arguments forwarded to callable.
- * @param range: Buffer range receiving the sequence.
  * @param callable: Instruction-emitting callable invoked immediately after recording begins.
  * @param args: Arguments forwarded to callable.
- * @note Ensure callable produces exactly range.count instructions. Recording starts immediately after
+ * @note Ensure callable produces exactly Count instructions. Recording starts immediately after
  *       the REPLAY and has no terminator: with fewer instructions, subsequent Tensix instructions are
  *       captured without executing; with more, surplus instructions execute immediately without being
  *       recorded.
@@ -179,29 +192,33 @@ inline __attribute__((always_inline)) void emit_replay(const BufferRange range)
  *       instructions inherit the parent REPLAY's TTSync resource class
  *       (hal::sync::InstructionClass::Replay).
  */
-template <BankAction Action = BankAction::Keep, typename Callable, typename... Args, std::enable_if_t<std::is_invocable_v<Callable, Args...>, int> = 0>
-inline __attribute__((always_inline, flatten)) void record(const BufferRange range, Callable &&callable, Args &&...args)
+template <
+    std::uint32_t Start,
+    std::uint32_t Count,
+    BankAction Action = BankAction::Keep,
+    typename Callable,
+    typename... Args,
+    std::enable_if_t<std::is_invocable_v<Callable, Args...>, int> = 0>
+inline __attribute__((always_inline, flatten)) Range<Start, Count> record_callback(Callable &&callable, Args &&...args)
 {
-    detail::validate<Action>(range);
-    detail::emit_replay<true, Action>(range);
+    constexpr Range<Start, Count> image {};
+    hal::detail::run_immediate<detail::encode<true, Action>(image)>();
     std::forward<Callable>(callable)(std::forward<Args>(args)...);
+    return image;
 }
 
 /**
  * @brief Replay a buffer range on the current TRISC.
- *
- * Constant @p range lowers to an immediate REPLAY instruction and is validated at compile time.
  *
  * @tparam Action: Bank-switching and MMIO mutex handoff action when replay finishes.
  * @param range: Buffer range to expand into the instruction stream.
  * @note Call @ref record or commit a bank via @ref mmio before the first replay after reset;
  *       hardware stalls execute-replay until a replay load has completed.
  */
-template <BankAction Action = BankAction::Keep>
-inline __attribute__((always_inline)) void run(const BufferRange range)
+template <BankAction Action = BankAction::Keep, std::uint32_t Start, std::uint32_t Count>
+inline __attribute__((always_inline)) void run(Range<Start, Count> range)
 {
-    detail::validate<Action>(range);
-    detail::emit_replay<false, Action>(range);
+    hal::detail::run_immediate<detail::encode<false, Action>(range)>();
 }
 
 /**
@@ -213,11 +230,10 @@ inline __attribute__((always_inline)) void run(const BufferRange range)
  *       issue it later with @ref hal::run.
  * @note Usable in constant expressions, where an invalid range is a compile error.
  */
-template <BankAction Action = BankAction::Keep>
-constexpr __attribute__((always_inline)) hal::Operation operation(const BufferRange range)
+template <BankAction Action = BankAction::Keep, std::uint32_t Start, std::uint32_t Count>
+constexpr hal::Operation operation(Range<Start, Count> range)
 {
-    detail::validate<Action>(range);
-    return hal::detail::make_operation(detail::encode_replay<Action>(range));
+    return hal::detail::make_operation(detail::encode<false, Action>(range));
 }
 
 /**
@@ -319,7 +335,7 @@ inline __attribute__((always_inline)) void exit()
         aperture[detail::MUTEX_1_WORD] = 0u;
         if (aperture[detail::REPLAY_WRITE_ID] != aperture[detail::REPLAY_READ_ID])
         {
-            record<BankAction::Release>({0u, 1u}, [] { TTI_NOP; });
+            record_callback<0u, 1u, BankAction::Release>([] { TTI_NOP; });
         }
     }
 }
@@ -346,7 +362,7 @@ inline __attribute__((always_inline)) void wait_bank_available()
  */
 inline __attribute__((always_inline)) void write(const std::uint32_t slot, const hal::Operation op)
 {
-    hal::detail::require(hal::replay::detail::is_valid({slot, 1u}), "Replay MMIO slot must be < hal::replay::BUFFER_SIZE<>");
+    hal::detail::require(slot < BUFFER_SIZE<>, "Replay MMIO slot must be < hal::replay::BUFFER_SIZE<>");
     detail::regs()[slot] = static_cast<std::uint32_t>(op);
 }
 
@@ -361,32 +377,25 @@ inline __attribute__((always_inline)) void commit_bank()
 }
 
 /**
- * @brief Wait for a bank, stage consecutive encoded operations starting at @p start_slot, and commit.
+ * @brief Wait for a bank, stage consecutive encoded operations at a fixed offset, and commit.
  *
- * @tparam RestOps: Must all be @ref hal::Operation.
- * @param start_slot: First slot index in the active bank.
- * @param first: First encoded Tensix operation.
- * @param rest: Subsequent encoded Tensix operations written to consecutive slots.
+ * @tparam Start: First slot in the active bank.
+ * @param ops: One or more encoded operations, which may contain live payloads.
+ * @return The exact playback range, checked against this thread's bank at compile time.
  */
-template <typename... RestOps, std::enable_if_t<(std::is_same_v<RestOps, hal::Operation> && ...), int> = 0>
-inline __attribute__((always_inline)) void load_bank(const std::uint32_t start_slot, const hal::Operation first, const RestOps... rest)
+template <auto Start, typename... Ops, std::enable_if_t<(sizeof...(Ops) > 0 && (std::is_same_v<Ops, hal::Operation> && ...)), int> = 0>
+inline __attribute__((always_inline)) auto load_bank(const Ops... ops)
 {
-    constexpr std::uint32_t op_count = 1u + static_cast<std::uint32_t>(sizeof...(RestOps));
-    hal::detail::require(
-        hal::replay::detail::is_valid({start_slot, op_count}), "Replay MMIO load_bank requires start_slot + count <= hal::replay::BUFFER_SIZE<>");
+    static_assert(std::is_integral_v<decltype(Start)> && !std::is_same_v<decltype(Start), bool>, "Replay MMIO start must be a non-bool integer");
+    constexpr Range<Start, sizeof...(Ops)> image {};
 
     wait_bank_available();
     volatile std::uint32_t *const aperture = detail::regs();
-    std::uint32_t slot                     = start_slot;
-    aperture[slot++]                       = static_cast<std::uint32_t>(first);
-    ((aperture[slot++] = static_cast<std::uint32_t>(rest)), ...);
+    std::uint32_t slot                     = image.start;
+    ((aperture[slot++] = static_cast<std::uint32_t>(ops)), ...);
     commit_bank();
+    return image;
 }
-
-template <typename... Ops>
-void load_bank(hal::Operation, Ops...) = delete;
-template <typename T, typename... Ops, std::enable_if_t<std::is_same_v<T, bool>, int> = 0>
-void load_bank(T, Ops...) = delete;
 
 } // namespace mmio
 

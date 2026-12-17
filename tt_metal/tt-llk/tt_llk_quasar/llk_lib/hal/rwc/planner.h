@@ -9,6 +9,9 @@
 #include <type_traits>
 #include <utility>
 
+#include "../sequence.h"
+#include "../utils/helpers.h"
+#include "ckernel_ops.h"
 #include "counters.h"
 
 /**
@@ -27,8 +30,8 @@
  * @note `Step(0)` normalizes to a no-op during construction (unlike `Rewind {}`, `Save(0)`, and
  *       `Clear {}`, which all have counter side effects): `Step(0)` alongside other updates is
  *       dropped instead of emitting an empty `INCRWC`, while a descriptor whose only entry is
- *       `Step(0)` is rejected as empty. Contrast with Layer 1 @ref hal::rwc::IncRwc, which permits
- *       explicit `Step(0)` for dynamic runtime strides.
+ *       `Step(0)` is rejected as empty. For loop-selected Dest rows, specialize the loop or
+ *       select a pre-encoded `operation<Descriptor>()` and issue it with `hal::run`.
  */
 namespace hal::rwc
 {
@@ -146,21 +149,32 @@ struct Counters
 namespace detail
 {
 
+struct SetInstruction
+{
+    std::uint32_t value      = 0u;
+    std::uint32_t mask       = 0u;
+    std::uint32_t cr         = 0u;
+    ClearDvalid clear_dvalid = ClearDvalid::None;
+};
+
+struct IncInstruction
+{
+    std::uint32_t cr    = 0u;
+    std::uint32_t src_a = 0u;
+    std::uint32_t src_b = 0u;
+    std::uint32_t dest  = 0u;
+};
+
 struct Plan
 {
-    SetRwc sets[MAX_PLAN_OPS] {};
+    SetInstruction sets[MAX_PLAN_OPS] {};
     std::uint32_t set_count = 0u;
-    IncRwc increment {};
+    IncInstruction increment {};
     bool has_increment = false;
 
     constexpr std::uint32_t total_instructions() const
     {
         return set_count + (has_increment ? 1u : 0u);
-    }
-
-    constexpr hal::Operation operation(const std::size_t index) const
-    {
-        return (index < set_count) ? sets[index].operation() : increment.operation();
     }
 };
 
@@ -189,73 +203,58 @@ constexpr bool is_valid(const SpUpdate update)
     return !update.set || update.value <= SETRWC_VAL_MAX;
 }
 
-constexpr SetRwc& add_to_setrwc(Plan& p, const std::uint32_t value, const bool add_save, const bool add_sp)
+constexpr void add_to_setrwc(Plan& p, const std::uint32_t value, const std::uint32_t mask, const std::uint32_t cr)
 {
     for (std::uint32_t i = 0u; i < p.set_count; ++i)
     {
         // Dest Save (C_TO_CR_MODE) cannot share a SETRWC with SfpuSp.
-        const bool compatible = !((p.sets[i].dest == DestSetMode::Save) && add_sp) && !(add_save && p.sets[i].sfpu_sp);
-        if (p.sets[i].value == value && compatible)
+        auto& slot      = p.sets[i];
+        const bool save = ((slot.cr | cr) & DEST_SAVE_CR_BITS) == DEST_SAVE_CR_BITS;
+        const bool sp   = ((slot.mask | mask) & SFPU_SP_BIT) != 0;
+        if (slot.value == value && !(save && sp))
         {
-            return p.sets[i];
+            slot.mask |= mask;
+            slot.cr |= cr;
+            return;
         }
     }
-    SetRwc& slot = p.sets[p.set_count++];
-    slot.value   = value;
-    return slot;
+    p.sets[p.set_count++] = {value, mask, cr};
 }
 
-template <typename SetModeT>
-constexpr SetModeT to_set_mode(const Op op)
-{
-    switch (op)
-    {
-        case Op::Set:
-            return SetModeT::Set;
-        case Op::AdvanceCr:
-            return SetModeT::AdvanceCr;
-        case Op::Save:
-            if constexpr (std::is_same_v<SetModeT, DestSetMode>)
-            {
-                return DestSetMode::Save;
-            }
-            __builtin_trap();
-        default:
-            __builtin_trap();
-    }
-}
-
-template <bool AllowSave, typename SetModeT>
+template <bool AllowSave>
 constexpr void route_counter(
     Plan& p,
     const CounterUpdate<AllowSave> update,
     const std::uint32_t inc_max,
     const bool allow_incrwc,
-    SetModeT SetRwc::* set_field,
-    IncStep IncRwc::* inc_field)
+    const std::uint32_t mask,
+    const std::uint32_t cr_bit,
+    std::uint32_t& step)
 {
     if (update.op == Op::None)
     {
         return;
     }
+    const auto cr = update.op == Op::AdvanceCr ? cr_bit : 0u;
     if (allow_incrwc && (update.op == Op::Step || (update.op == Op::AdvanceCr && update.value <= inc_max)))
     {
-        p.increment.*inc_field = (update.op == Op::AdvanceCr) ? IncStep(AdvanceCr(update.value)) : IncStep(Step(update.value));
-        p.has_increment        = true;
+        p.increment.cr |= cr;
+        step            = update.value;
+        p.has_increment = true;
         return;
     }
-    add_to_setrwc(p, update.value, update.op == Op::Save /*add_save*/, false /*add_sp*/).*set_field = to_set_mode<SetModeT>(update.op);
+    add_to_setrwc(p, update.value, mask, update.op == Op::Save ? DEST_SAVE_CR_BITS : cr);
 }
 
 constexpr Plan build_plan(const Counters& d, const bool allow_incrwc)
 {
     Plan p {};
-    route_counter(p, d.src_a, INCRWC_SRC_MAX, allow_incrwc, &SetRwc::src_a, &IncRwc::src_a);
-    route_counter(p, d.src_b, INCRWC_SRC_MAX, allow_incrwc, &SetRwc::src_b, &IncRwc::src_b);
-    route_counter(p, d.dest, INCRWC_DEST_MAX, allow_incrwc, &SetRwc::dest, &IncRwc::dest);
+    route_counter(p, d.src_a, INCRWC_SRC_MAX, allow_incrwc, SRCA_BIT, CR_A_BIT, p.increment.src_a);
+    route_counter(p, d.src_b, INCRWC_SRC_MAX, allow_incrwc, SRCB_BIT, CR_B_BIT, p.increment.src_b);
+    route_counter(p, d.dest, INCRWC_DEST_MAX, allow_incrwc, DEST_BIT, CR_D_BIT, p.increment.dest);
     if (d.sfpu_sp.set)
     {
-        add_to_setrwc(p, d.sfpu_sp.value, false /*add_save*/, true /*add_sp*/).sfpu_sp = true;
+        add_to_setrwc(p, d.sfpu_sp.value, SFPU_SP_BIT, 0u);
     }
     if (d.fidelity.clear || d.clear_dvalid != ClearDvalid::None)
     {
@@ -263,7 +262,7 @@ constexpr Plan build_plan(const Counters& d, const bool allow_incrwc)
         {
             p.set_count = 1u;
         }
-        p.sets[0].fidelity     = d.fidelity;
+        p.sets[0].mask |= d.fidelity.clear ? FIDELITY_BIT : 0u;
         p.sets[0].clear_dvalid = d.clear_dvalid;
     }
     return p;
@@ -285,7 +284,7 @@ constexpr Plan plan(const Counters& d)
 }
 
 template <Counters Descriptor>
-constexpr bool check_descriptor()
+inline constexpr Plan checked_plan = []
 {
     static_assert(is_valid(Descriptor.clear_dvalid), "Counters clear_dvalid must be None, SrcA, SrcB, or Both");
     static_assert(!Descriptor.empty(), "Counters descriptor must update at least one counter or clear a source bank");
@@ -293,18 +292,46 @@ constexpr bool check_descriptor()
     static_assert(is_valid(Descriptor.src_b, INCRWC_SRC_MAX), "Counters src_b operation or value is invalid (Step <= 31, Set/AdvanceCr <= 1023)");
     static_assert(is_valid(Descriptor.dest, INCRWC_DEST_MAX), "Counters dest operation or value is invalid (Step <= 255, Set/AdvanceCr/Save <= 1023)");
     static_assert(is_valid(Descriptor.sfpu_sp), "Counters sfpu_sp value must fit in 10 bits (<= 1023)");
-    return is_valid(Descriptor.clear_dvalid) && !Descriptor.empty() && is_valid(Descriptor.src_a, INCRWC_SRC_MAX) &&
-           is_valid(Descriptor.src_b, INCRWC_SRC_MAX) && is_valid(Descriptor.dest, INCRWC_DEST_MAX) && is_valid(Descriptor.sfpu_sp);
+    return plan(Descriptor);
+}();
+
+template <Counters Descriptor, std::size_t Index>
+constexpr hal::Operation plan_operation()
+{
+    constexpr auto& p = checked_plan<Descriptor>;
+    if constexpr (Index < p.set_count)
+    {
+        constexpr auto& op = p.sets[Index];
+        return hal::detail::make_operation(TT_OP_SETRWC(hal::to_underlying(op.clear_dvalid), op.cr, op.value, op.mask));
+    }
+    else
+    {
+        constexpr auto& op = p.increment;
+        return hal::detail::make_operation(TT_OP_INCRWC(op.cr, op.src_a, op.src_b, op.dest));
+    }
 }
 
 template <Counters Descriptor, std::size_t... Is>
-inline __attribute__((always_inline)) void emit_plan(std::index_sequence<Is...>)
+constexpr auto plan_sequence(std::index_sequence<Is...>)
 {
-    constexpr Plan p = plan(Descriptor);
-    (hal::detail::run_immediate<static_cast<std::uint32_t>(p.operation(Is))>(), ...);
+    return hal::Sequence<plan_operation<Descriptor, Is>()...> {};
 }
 
 } // namespace detail
+
+/** @brief Count the instructions emitted by `set<Descriptor>()`, including fusion and zero-step removal. */
+template <Counters Descriptor>
+[[nodiscard]] constexpr std::uint32_t instruction_count()
+{
+    return detail::checked_plan<Descriptor>.total_instructions();
+}
+
+/** @brief Lower the fused counter plan to its ordered SETRWC / INCRWC operations. */
+template <Counters Descriptor>
+constexpr auto as_sequence(std::integral_constant<Counters, Descriptor>)
+{
+    return detail::plan_sequence<Descriptor>(std::make_index_sequence<instruction_count<Descriptor>()> {});
+}
 
 /**
  * @brief Encode a compile-time @ref Counters descriptor as one `SETRWC` or `INCRWC` instruction for MOP/replay.
@@ -315,14 +342,11 @@ inline __attribute__((always_inline)) void emit_plan(std::index_sequence<Is...>)
 template <Counters Descriptor>
 [[nodiscard]] constexpr hal::Operation operation()
 {
-    if constexpr (detail::check_descriptor<Descriptor>())
+    constexpr auto count = instruction_count<Descriptor>();
+    static_assert(count <= 1u, "Expected a single RWC instruction; use set<Descriptor>() instead");
+    if constexpr (count == 1u)
     {
-        constexpr detail::Plan p = detail::plan(Descriptor);
-        static_assert(p.total_instructions() == 1u, "Expected a single RWC instruction; use set<Descriptor>() instead");
-        if constexpr (p.total_instructions() == 1u)
-        {
-            return p.operation(0u);
-        }
+        return detail::plan_operation<Descriptor, 0u>();
     }
     return hal::detail::make_operation(TT_OP_NOP);
 }
@@ -338,11 +362,7 @@ template <Counters Descriptor>
 template <Counters Descriptor>
 inline __attribute__((always_inline)) void set()
 {
-    if constexpr (detail::check_descriptor<Descriptor>())
-    {
-        constexpr std::size_t count = detail::plan(Descriptor).total_instructions();
-        detail::emit_plan<Descriptor>(std::make_index_sequence<count> {});
-    }
+    hal::run(hal::sequence<Descriptor>);
 }
 
 } // namespace hal::rwc

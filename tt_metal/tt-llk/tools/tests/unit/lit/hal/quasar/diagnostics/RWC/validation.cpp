@@ -3,46 +3,46 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // clang-format off
+// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT
 // RUN: %split-file %s %t
 //
-// Standalone inclusion of hal/rwc/counters.h (without planner.h) AND hal/rwc/planner.h independently:
-// RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/standalone-counters.cpp
-// RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/standalone-planner.cpp
+// RUN: %{diagnose} %t/standalone-counters.cpp
+// RUN: %{diagnose} %t/standalone-planner.cpp
 //
-// Layer 2 compile-time static_assert, consteval, & type rejections (-fsyntax-only):
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/empty-nttp.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/step-zero-only.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-clear-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_CLEAR_DVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/nttp-dest-oob.cpp 2>&1 | FileCheck %s --check-prefix=DEST_INVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/nttp-srca-step-oob.cpp 2>&1 | FileCheck %s --check-prefix=SRCA_INVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/nttp-sfpu-oob.cpp 2>&1 | FileCheck %s --check-prefix=SFPU_INVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-srca-save.cpp 2>&1 | FileCheck %s --check-prefix=SRCA_INVALID
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/multi-op-distinct-set.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/multi-op-mixed-step-set.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/multi-op-wide-cr-and-step.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/multi-op-save-and-sp.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/multi-op-save-zero-and-sp.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/empty-op.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/src-rejects-save.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/dest-rejects-step-back.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/fidelity-rejects-set.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sfpu-sp-rejects-step.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sfpu-sp-rejects-cr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sfpu-sp-rejects-rewind.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/sfpu-sp-rejects-save.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/incrwc-rejects-clear.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/incrwc-rejects-save.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// Counter planner, count and operation validation.
+// RUN: not %{diagnose} %t/empty-nttp.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
+// RUN: not %{diagnose} %t/step-zero-only.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
+// RUN: not %{diagnose} %t/forged-clear-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_CLEAR_DVALID
+// RUN: not %{diagnose} %t/nttp-dest-oob.cpp 2>&1 | FileCheck %s --check-prefix=DEST_INVALID
+// RUN: not %{diagnose} %t/nttp-srca-step-oob.cpp 2>&1 | FileCheck %s --check-prefix=SRCA_INVALID
+// RUN: not %{diagnose} %t/nttp-sfpu-oob.cpp 2>&1 | FileCheck %s --check-prefix=SFPU_INVALID
+// RUN: not %{diagnose} %t/forged-srca-save.cpp 2>&1 | FileCheck %s --check-prefix=SRCA_INVALID
+// RUN: not %{diagnose} %t/multi-op-distinct-set.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
+// RUN: not %{diagnose} %t/multi-op-mixed-step-set.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
+// RUN: not %{diagnose} %t/multi-op-wide-cr-and-step.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
+// RUN: not %{diagnose} %t/multi-op-save-and-sp.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
+// RUN: not %{diagnose} %t/multi-op-save-zero-and-sp.cpp 2>&1 | FileCheck %s --check-prefix=SINGLE_INSTR_ONLY
+// RUN: not %{diagnose} %t/empty-op.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
+// RUN: not %{diagnose} %t/empty-count.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
+// RUN: not %{diagnose} %t/invalid-count.cpp 2>&1 | FileCheck %s --check-prefix=DEST_INVALID
+// RUN: not %{diagnose} %t/src-rejects-save.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/dest-rejects-step-back.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/fidelity-rejects-set.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/sfpu-sp-rejects-step.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/sfpu-sp-rejects-cr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/sfpu-sp-rejects-rewind.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
+// RUN: not %{diagnose} %t/sfpu-sp-rejects-save.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
 //
-// Layer 1 SetRwc / IncRwc compile-time require rejections (with -UENABLE_LLK_ASSERT):
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/setrwc-empty.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/setrwc-unused-value-fidelity.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/setrwc-unused-value-dvalid.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/setrwc-save-and-sp.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/setrwc-val-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/incrwc-empty.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/incrwc-srca-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/incrwc-srcb-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/incrwc-dest-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// Both issue and encoding require static descriptors, including the increment values.
+// RUN: not %{diagnose} %t/runtime-issue.cpp 2>&1 | FileCheck %s --check-prefix=NONCONST
+// RUN: not %{diagnose} %t/runtime-encode.cpp 2>&1 | FileCheck %s --check-prefix=NONCONST
+// RUN: not %{diagnose} %t/runtime-mask.cpp 2>&1 | FileCheck %s --check-prefix=NONCONST
+// RUN: not %{diagnose} %t/retired-issue.cpp 2>&1 | FileCheck %s --check-prefix=NO_ISSUE
+// RUN: not %{diagnose} %t/retired-encode.cpp 2>&1 | FileCheck %s --check-prefix=NO_ENCODE
+// RUN: not %{diagnose} %t/retired-dest.cpp 2>&1 | FileCheck %s --check-prefix=NO_DEST
+// RUN: not %{diagnose} %t/runtime-dest.cpp 2>&1 | FileCheck %s --check-prefix=NONCONST
+// RUN: not %{diagnose} %t/incrwc-srcb-oob.cpp 2>&1 | FileCheck %s --check-prefix=SRCB_INVALID
+// RUN: not %{diagnose} %t/incrwc-dest-oob.cpp 2>&1 | FileCheck %s --check-prefix=DEST_INVALID
 
 // EMPTY_DESC: error: static assertion failed: Counters descriptor must update at least one counter or clear a source bank
 // EMPTY_DESC-NOT: Expected a single RWC instruction
@@ -54,29 +54,18 @@
 // SFPU_INVALID: error: static assertion failed: Counters sfpu_sp value must fit in 10 bits (<= 1023)
 // SINGLE_INSTR_ONLY: error: static assertion failed: Expected a single RWC instruction; use set<Descriptor>() instead
 // BAD_CONVERSION: {{error: could not convert|cannot convert}}
-// COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
+// SRCB_INVALID: error: static assertion failed: Counters src_b operation or value is invalid
+// NONCONST: '{{value|mask}}' is not a constant expression
+// NO_ISSUE: error: no matching function for call to {{.*}}set
+// NO_ENCODE: error: no matching function for call to {{.*}}operation
+// NO_DEST: error: 'set_dest' is not a member of
+// NO_DEST: error: 'set_dest_operation' is not a member of
 // clang-format on
 
 //--- standalone-counters.cpp
-#include <cstdint>
-
-#include "ckernel_ops.h"
 #include "hal/rwc/counters.h"
 
-namespace rwc = hal::rwc;
-
-// Layer 1 explicit single-instruction parity (independently of planner.h).
-static_assert(
-    static_cast<std::uint32_t>(rwc::SetRwc {.value = 16u, .src_a = rwc::SetMode::AdvanceCr, .dest = rwc::DestSetMode::AdvanceCr}.operation()) ==
-    TT_OP_SETRWC(0u, 0x5u, 16u, 0x05u));
-static_assert(
-    static_cast<std::uint32_t>(rwc::SetRwc {.value = 0x3ffu, .dest = rwc::DestSetMode::Save, .fidelity = rwc::Clear {}}.operation()) ==
-    TT_OP_SETRWC(0u, 0xcu, 0x3ffu, 0x0cu));
-static_assert(
-    static_cast<std::uint32_t>(rwc::IncRwc {.src_a = rwc::Step(31u), .src_b = rwc::AdvanceCr(31u), .dest = rwc::Step(255u)}.operation()) ==
-    TT_OP_INCRWC(0x2u, 31u, 31u, 255u));
-// Explicit zero-valued Step(0) is a permitted hardware no-op in Layer 1.
-static_assert(static_cast<std::uint32_t>(rwc::IncRwc {.dest = rwc::Step(0u)}.operation()) == TT_OP_INCRWC(0u, 0u, 0u, 0u));
+static_assert(hal::rwc::FidelityUpdate {hal::rwc::Clear {}}.clear);
 
 //--- standalone-planner.cpp
 #include <cstdint>
@@ -85,6 +74,13 @@ static_assert(static_cast<std::uint32_t>(rwc::IncRwc {.dest = rwc::Step(0u)}.ope
 #include "hal/rwc/planner.h"
 
 namespace rwc = hal::rwc;
+
+static_assert(rwc::instruction_count<rwc::reset_all_math()>() == 1u);
+static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>() == 1u);
+static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u)}>() == 1u);
+static_assert(rwc::instruction_count<rwc::Counters {.dest = rwc::Save(0u), .sfpu_sp = rwc::Clear {}}>() == 2u);
+static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Step(4u), .src_b = rwc::Set(16u), .dest = rwc::Set(64u)}>() == 3u);
+static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Set(1u), .src_b = rwc::Set(2u), .dest = rwc::Set(3u), .sfpu_sp = rwc::Set(4u)}>() == 4u);
 
 // Layer 2 single-instruction SETRWC (0x37) bit-exact parity via operation<Descriptor>().
 static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::reset_all_math()>()) == TT_OP_SETRWC(0u, 0u, 0u, 0x0fu));
@@ -263,6 +259,16 @@ void probe()
     (void)hal::rwc::operation<hal::rwc::Counters {}>();
 }
 
+//--- empty-count.cpp
+#include "hal/rwc/planner.h"
+
+constexpr auto count = hal::rwc::instruction_count<hal::rwc::Counters {}>();
+
+//--- invalid-count.cpp
+#include "hal/rwc/planner.h"
+
+constexpr auto count = hal::rwc::instruction_count<hal::rwc::Counters {.dest = hal::rwc::Step(256u)}>();
+
 //--- src-rejects-save.cpp
 #include "hal/rwc/planner.h"
 
@@ -326,92 +332,81 @@ void probe()
     (void)c;
 }
 
-//--- incrwc-rejects-clear.cpp
-#include "hal/rwc/counters.h"
+//--- runtime-issue.cpp
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-void probe()
+void probe(std::uint32_t value)
 {
-    const hal::rwc::IncRwc inc {.dest = hal::rwc::Clear {}};
-    (void)inc;
+    rwc::set<rwc::Counters {.src_a = rwc::Step(value)}>();
 }
 
-//--- incrwc-rejects-save.cpp
-#include "hal/rwc/counters.h"
+//--- runtime-encode.cpp
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-void probe()
+void probe(std::uint32_t value)
 {
-    const hal::rwc::IncRwc inc {.dest = hal::rwc::Save(8u)};
-    (void)inc;
+    (void)rwc::operation<rwc::Counters {.dest = rwc::AdvanceCr(value)}>();
 }
 
-//--- setrwc-empty.cpp
-#include "hal/rwc/counters.h"
+//--- runtime-mask.cpp
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-extern "C" void probe()
+void probe(rwc::ClearDvalid mask)
 {
-    hal::rwc::set(hal::rwc::SetRwc {});
+    rwc::set<rwc::reset_all_math(mask)>();
 }
 
-//--- setrwc-unused-value-fidelity.cpp
-#include "hal/rwc/counters.h"
+//--- retired-issue.cpp
+#include "hal/rwc.h"
 
-extern "C" void probe()
+void probe(hal::rwc::Counters counters)
 {
-    hal::rwc::set(hal::rwc::SetRwc {.value = 2u, .fidelity = hal::rwc::Clear {}});
+    hal::rwc::set(counters);
 }
 
-//--- setrwc-unused-value-dvalid.cpp
-#include "hal/rwc/counters.h"
+//--- retired-encode.cpp
+#include "hal/rwc.h"
 
-extern "C" void probe()
+void probe(hal::rwc::Counters counters)
 {
-    hal::rwc::set(hal::rwc::SetRwc {.value = 16u, .clear_dvalid = hal::rwc::ClearDvalid::SrcA});
+    (void)hal::rwc::operation(counters);
 }
 
-//--- setrwc-save-and-sp.cpp
-#include "hal/rwc/counters.h"
+//--- retired-dest.cpp
+#include "hal/rwc.h"
 
-extern "C" void probe()
+void probe(std::uint32_t value)
 {
-    hal::rwc::set(hal::rwc::SetRwc {.value = 8u, .dest = hal::rwc::DestSetMode::Save, .sfpu_sp = true});
+    hal::rwc::set_dest(value);
+    (void)hal::rwc::set_dest_operation(value);
 }
 
-//--- setrwc-val-oob.cpp
-#include "hal/rwc/counters.h"
+//--- runtime-dest.cpp
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-extern "C" void probe()
+void probe(std::uint32_t value)
 {
-    hal::rwc::set(hal::rwc::SetRwc {.value = 1024u, .dest = hal::rwc::DestSetMode::Set});
-}
-
-//--- incrwc-empty.cpp
-#include "hal/rwc/counters.h"
-
-extern "C" void probe()
-{
-    hal::rwc::set(hal::rwc::IncRwc {});
-}
-
-//--- incrwc-srca-oob.cpp
-#include "hal/rwc/counters.h"
-
-extern "C" void probe()
-{
-    hal::rwc::set(hal::rwc::IncRwc {.src_a = hal::rwc::Step(32u)});
+    rwc::set<rwc::Counters {.dest = rwc::Set(value)}>();
 }
 
 //--- incrwc-srcb-oob.cpp
-#include "hal/rwc/counters.h"
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-extern "C" void probe()
+void probe()
 {
-    hal::rwc::set(hal::rwc::IncRwc {.src_b = hal::rwc::AdvanceCr(32u)});
+    rwc::set<rwc::Counters {.src_b = rwc::Step(32u)}>();
 }
 
 //--- incrwc-dest-oob.cpp
-#include "hal/rwc/counters.h"
+#include "hal/rwc.h"
+namespace rwc = hal::rwc;
 
-extern "C" void probe()
+void probe()
 {
-    hal::rwc::set(hal::rwc::IncRwc {.dest = hal::rwc::Step(256u)});
+    (void)rwc::operation<rwc::Counters {.dest = rwc::Step(256u)}>();
 }

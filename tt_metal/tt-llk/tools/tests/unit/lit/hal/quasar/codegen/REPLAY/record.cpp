@@ -32,10 +32,23 @@
 namespace replay = hal::replay;
 namespace scalar = hal::scalar;
 
+// The payload varies per invocation, but the recording length does not.
+extern "C" __attribute__((noinline, used)) void record_live_payload(const std::uint16_t value)
+{
+    const auto image = replay::record_callback<2, 1>([value] { scalar::set(hal::gpr_low<1>(), value); });
+    replay::run(image);
+}
+
+extern "C" __attribute__((noinline, used)) void reference_record_live_payload(const std::uint16_t value)
+{
+    TTI_REPLAY(2, 1, 0, 0, 0, 1);
+    TT_SETGPR(0, value, 0, 2);
+    TTI_REPLAY(2, 1, 0, 0, 0, 0);
+}
+
 extern "C" __attribute__((noinline, used)) void record_only()
 {
-    replay::record(
-        {16, 2},
+    replay::record_callback<16, 2>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -53,8 +66,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_only()
 // The range ends at slot 31 (last slot of a 32-slot bank on Math).
 extern "C" __attribute__((noinline, used)) void record_last_slots()
 {
-    replay::record(
-        {28, 4},
+    replay::record_callback<28, 4>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -76,8 +88,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_last_slots()
 // BankAction::Release sets REPLAY.last = 1 to select the alternate write bank for the next record.
 extern "C" __attribute__((noinline, used)) void record_release_bank()
 {
-    replay::record<replay::BankAction::Release>(
-        {0, 2},
+    replay::record_callback<0, 2, replay::BankAction::Release>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -95,8 +106,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_release_bank()
 // BankAction::LockForMmio keeps the current bank (last = 0) and sets set_mutex = 1.
 extern "C" __attribute__((noinline, used)) void record_lock_for_mmio()
 {
-    replay::record<replay::BankAction::LockForMmio>(
-        {0, 2},
+    replay::record_callback<0, 2, replay::BankAction::LockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -114,8 +124,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_lock_for_mmio()
 // BankAction::ReleaseAndLockForMmio sets both last = 1 and set_mutex = 1.
 extern "C" __attribute__((noinline, used)) void record_release_and_lock_for_mmio()
 {
-    replay::record<replay::BankAction::ReleaseAndLockForMmio>(
-        {0, 2},
+    replay::record_callback<0, 2, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -132,8 +141,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_release_and_loc
 
 extern "C" __attribute__((noinline, used)) void record_forwarded_arguments()
 {
-    replay::record(
-        {0, 3},
+    replay::record_callback<0, 3>(
         [](const std::uint32_t count)
         {
             for (std::uint32_t i = 0; i < count; ++i)
@@ -154,8 +162,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_forwarded_argum
 
 extern "C" __attribute__((noinline, used)) void record_forwarded_arguments_release()
 {
-    replay::record<replay::BankAction::Release>(
-        {0, 2},
+    replay::record_callback<0, 2, replay::BankAction::Release>(
         [](const std::uint32_t count)
         {
             for (std::uint32_t i = 0; i < count; ++i)
@@ -173,89 +180,6 @@ extern "C" __attribute__((noinline, used)) void reference_record_forwarded_argum
     TTI_SETGPR(0 /*Payload_SigSelSize*/, 5 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
 }
 
-extern "C" __attribute__((noinline, used)) void record_selected_count(const bool partial_face)
-{
-    const std::uint32_t count = partial_face ? 3u : 2u;
-    replay::record(
-        {0, count},
-        [partial_face]
-        {
-            scalar::set(hal::gpr_low<1>(), 1u);
-            if (partial_face)
-            {
-                scalar::set(hal::gpr_low<2>(), 2u);
-            }
-            scalar::set(hal::gpr_low<3>(), 3u);
-        });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_selected_count(const bool partial_face)
-{
-    const std::uint32_t count = partial_face ? 3u : 2u;
-    TT_REPLAY(0 /*start_idx*/, count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-    if (partial_face)
-    {
-        TTI_SETGPR(0 /*Payload_SigSelSize*/, 2 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 4 /*RegIndex16b*/);
-    }
-    TTI_SETGPR(0 /*Payload_SigSelSize*/, 3 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 6 /*RegIndex16b*/);
-}
-
-extern "C" __attribute__((noinline, used)) void record_runtime_count(const std::uint32_t count)
-{
-    replay::record(
-        {4, count},
-        [count]
-        {
-            for (std::uint32_t i = 0; i < count; ++i)
-            {
-                scalar::set(hal::gpr_low<1>(), 1u);
-            }
-        });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_runtime_count(const std::uint32_t count)
-{
-    TT_REPLAY(4 /*start_idx*/, count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    for (std::uint32_t i = 0; i < count; ++i)
-    {
-        TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-    }
-}
-
-extern "C" __attribute__((noinline, used)) void record_runtime_count_release(const std::uint32_t count)
-{
-    replay::record<replay::BankAction::Release>(
-        {0, count},
-        [count]
-        {
-            for (std::uint32_t i = 0; i < count; ++i)
-            {
-                scalar::set(hal::gpr_low<1>(), 1u);
-            }
-        });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_runtime_count_release(const std::uint32_t count)
-{
-    TT_REPLAY(0 /*start_idx*/, count, 1 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    for (std::uint32_t i = 0; i < count; ++i)
-    {
-        TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-    }
-}
-
-extern "C" __attribute__((noinline, used)) void record_runtime_start(const std::uint32_t start)
-{
-    replay::record({start, 1}, [] { scalar::set(hal::gpr_low<1>(), 1u); });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_runtime_start(const std::uint32_t start)
-{
-    TT_REPLAY(start, 1 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-}
-
 //--- t0_unpack.cpp
 #include <cstdint>
 
@@ -268,8 +192,7 @@ namespace scalar = hal::scalar;
 // Unpack (TRISC0) is single-banked with 32 slots.
 extern "C" __attribute__((noinline, used)) void record_t0_last_slots()
 {
-    replay::record(
-        {28, 4},
+    replay::record_callback<28, 4>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -288,31 +211,9 @@ extern "C" __attribute__((noinline, used)) void reference_record_t0_last_slots()
     TTI_SETGPR(0 /*Payload_SigSelSize*/, 4 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 8 /*RegIndex16b*/);
 }
 
-extern "C" __attribute__((noinline, used)) void record_t0_runtime_count(const std::uint32_t count)
-{
-    replay::record(
-        {4, count},
-        [count]
-        {
-            for (std::uint32_t i = 0; i < count; ++i)
-            {
-                scalar::set(hal::gpr_low<1>(), 1u);
-            }
-        });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_t0_runtime_count(const std::uint32_t count)
-{
-    TT_REPLAY(4 /*start_idx*/, count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    for (std::uint32_t i = 0; i < count; ++i)
-    {
-        TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-    }
-}
-
 extern "C" __attribute__((noinline, used)) void record_t0_lock_for_mmio()
 {
-    replay::record<replay::BankAction::LockForMmio>({0, 1}, [] { scalar::set(hal::gpr_low<1>(), 1u); });
+    replay::record_callback<0, 1, replay::BankAction::LockForMmio>([] { scalar::set(hal::gpr_low<1>(), 1u); });
 }
 
 extern "C" __attribute__((noinline, used)) void reference_record_t0_lock_for_mmio()
@@ -333,8 +234,7 @@ namespace scalar = hal::scalar;
 // Pack (TRISC2) is double-banked with 16 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t2_last_slots_release()
 {
-    replay::record<replay::BankAction::Release>(
-        {12, 4},
+    replay::record_callback<12, 4, replay::BankAction::Release>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -353,32 +253,9 @@ extern "C" __attribute__((noinline, used)) void reference_record_t2_last_slots_r
     TTI_SETGPR(0 /*Payload_SigSelSize*/, 4 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 8 /*RegIndex16b*/);
 }
 
-extern "C" __attribute__((noinline, used)) void record_t2_runtime_count(const std::uint32_t count)
-{
-    replay::record(
-        {4, count},
-        [count]
-        {
-            for (std::uint32_t i = 0; i < count; ++i)
-            {
-                scalar::set(hal::gpr_low<1>(), 1u);
-            }
-        });
-}
-
-extern "C" __attribute__((noinline, used)) void reference_record_t2_runtime_count(const std::uint32_t count)
-{
-    TT_REPLAY(4 /*start_idx*/, count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
-    for (std::uint32_t i = 0; i < count; ++i)
-    {
-        TTI_SETGPR(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
-    }
-}
-
 extern "C" __attribute__((noinline, used)) void record_t2_release_and_lock_for_mmio()
 {
-    replay::record<replay::BankAction::ReleaseAndLockForMmio>(
-        {14, 2},
+    replay::record_callback<14, 2, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -402,11 +279,38 @@ extern "C" __attribute__((noinline, used)) void reference_record_t2_release_and_
 namespace replay = hal::replay;
 namespace scalar = hal::scalar;
 
+// ckernel_sfpu_where.h: the four operand offsets are live, the six-slot schedule is fixed.
+extern "C" __attribute__((noinline, used)) void record_where(unsigned cond, unsigned yes, unsigned no, unsigned out)
+{
+    const auto image = replay::record_callback<0, 6>(
+        [=]
+        {
+            TT_SFPLOAD(1, 0, 7, 0, no);
+            TT_SFPLOAD(0, 0, 7, 0, cond);
+            TTI_SFPSETCC(0, 0, 2 /* LREG_NE0 */);
+            TT_SFPLOAD(1, 0, 7, 0, yes);
+            TTI_SFPENCC(0, 0);
+            TT_SFPSTORE(1, 0, 6, 0, out);
+        });
+    replay::run(image);
+}
+
+extern "C" __attribute__((noinline, used)) void reference_record_where(unsigned cond, unsigned yes, unsigned no, unsigned out)
+{
+    TTI_REPLAY(0, 6, 0, 0, 0, 1);
+    TT_SFPLOAD(1, 0, 7, 0, no);
+    TT_SFPLOAD(0, 0, 7, 0, cond);
+    TTI_SFPSETCC(0, 0, 2);
+    TT_SFPLOAD(1, 0, 7, 0, yes);
+    TTI_SFPENCC(0, 0);
+    TT_SFPSTORE(1, 0, 6, 0, out);
+    TTI_REPLAY(0, 6, 0, 0, 0, 0);
+}
+
 // Sfpu (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t3_last_slots_release_and_lock()
 {
-    replay::record<replay::BankAction::ReleaseAndLockForMmio>(
-        {30, 2},
+    replay::record_callback<30, 2, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);

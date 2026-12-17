@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "ckernel.h"
 #include "ckernel_instr_params.h"
@@ -172,43 +173,24 @@ extern "C" __attribute__((noinline, used)) void reference_incrwc_and_multi_plans
 }
 
 // -----------------------------------------------------------------------------
-// Layer 1: Explicit runtime SetRwc and IncRwc (exact parity, zero branches)
+// Strided matmul: specialize only the subsequence boundaries, not the inner loop.
 // -----------------------------------------------------------------------------
-extern "C" __attribute__((noinline, used)) void setrwc_runtime(const std::uint32_t dest_row, const std::uint32_t delta, const std::uint32_t sp)
+template <std::uint32_t RowsPerTile, std::uint32_t... T>
+inline __attribute__((always_inline)) void reposition_dest(std::integer_sequence<std::uint32_t, T...>)
 {
-    rwc::set(rwc::SetRwc {.value = dest_row, .dest = rwc::DestSetMode::Set});
-    rwc::set(rwc::SetRwc {.value = delta, .src_a = rwc::SetMode::AdvanceCr, .dest = rwc::DestSetMode::AdvanceCr});
-    rwc::set(rwc::SetRwc {.value = delta, .dest = rwc::DestSetMode::Save});
-    rwc::set(rwc::SetRwc {.value = sp, .sfpu_sp = true});
+    (rwc::set<rwc::Counters {.dest = rwc::Set(RowsPerTile * (T + 1u))}>(), ...);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_setrwc_runtime(const std::uint32_t dest_row, const std::uint32_t delta, const std::uint32_t sp)
+extern "C" __attribute__((noinline, used)) void strided_dest()
 {
-    TT_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, dest_row, ckernel::p_setrwc::SET_D);
-    TT_SETRWC(ckernel::p_setrwc::CLR_NONE, ckernel::p_setrwc::CR_A | ckernel::p_setrwc::CR_D, delta, ckernel::p_setrwc::SET_AD);
-    TT_SETRWC(ckernel::p_setrwc::CLR_NONE, ckernel::p_setrwc::CR_D | ckernel::p_setrwc::C_TO_CR_MODE, delta, ckernel::p_setrwc::SET_D);
-    TT_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, sp, 0x10u);
+    reposition_dest<64u>(std::make_integer_sequence<std::uint32_t, 3u> {});
 }
 
-extern "C" __attribute__((noinline, used)) void incrwc_runtime(const std::uint32_t a, const std::uint32_t b, const std::uint32_t d)
+extern "C" __attribute__((noinline, used)) void reference_strided_dest()
 {
-    rwc::set(rwc::IncRwc {.src_a = rwc::Step(a), .src_b = rwc::AdvanceCr(b), .dest = rwc::Step(d)});
-}
-
-extern "C" __attribute__((noinline, used)) void reference_incrwc_runtime(const std::uint32_t a, const std::uint32_t b, const std::uint32_t d)
-{
-    TT_INCRWC(ckernel::p_setrwc::CR_B, a, b, d);
-}
-
-// Runtime .operation() must produce the exact encoded word without dropping operands.
-extern "C" __attribute__((noinline, used)) std::uint32_t runtime_operation_shared(const std::uint32_t x)
-{
-    return static_cast<std::uint32_t>(rwc::SetRwc {.value = x, .src_a = rwc::SetMode::AdvanceCr, .dest = rwc::DestSetMode::AdvanceCr}.operation());
-}
-
-extern "C" __attribute__((noinline, used)) std::uint32_t reference_runtime_operation_shared(const std::uint32_t x)
-{
-    return TT_OP_SETRWC(ckernel::p_setrwc::CLR_NONE, ckernel::p_setrwc::CR_A | ckernel::p_setrwc::CR_D, x, ckernel::p_setrwc::SET_AD);
+    TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 64u, ckernel::p_setrwc::SET_D);
+    TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 128u, ckernel::p_setrwc::SET_D);
+    TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 192u, ckernel::p_setrwc::SET_D);
 }
 
 // -----------------------------------------------------------------------------
@@ -216,10 +198,9 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_runtime_opera
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_rwc()
 {
-    hal::mop::program(hal::mop::loop(
-        1u,
+    hal::mop::program(hal::mop::loop<1u>(
         rwc::operation<rwc::reset_all_math()>(),
-        hal::mop::loop(4u, rwc::operation<rwc::Counters {.src_a = rwc::Step(8u), .dest = rwc::Step(8u)}>()),
+        hal::mop::loop<4u>(rwc::operation<rwc::Counters {.src_a = rwc::Step(8u), .dest = rwc::Step(8u)}>()),
         rwc::operation<rwc::Counters {
             .src_a        = rwc::Clear {},
             .src_b        = rwc::Clear {},
@@ -264,33 +245,5 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constants()
     rwc::set<rwc::Counters {.dest = rwc::Save(rwc::SETRWC_VAL_MAX)}>();
     rwc::set<rwc::Counters {.sfpu_sp = rwc::Set(rwc::SETRWC_VAL_MAX)}>();
     rwc::set<rwc::Counters {.src_a = rwc::Step(rwc::INCRWC_SRC_MAX), .src_b = rwc::AdvanceCr(rwc::INCRWC_SRC_MAX), .dest = rwc::Step(rwc::INCRWC_DEST_MAX)}>();
-    // Layer 1 allows explicit Step(0) as a hardware no-op without trapping.
-    rwc::set(rwc::IncRwc {.dest = rwc::Step(0u)});
-}
-
-// ASSERT-LABEL: <checked_runtime_setrwc>:
-// ASSERT-NOT: addi sp,sp,
-// ASSERT-NOT: memset
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_setrwc(const std::uint32_t value)
-{
-    rwc::set(rwc::SetRwc {.value = value, .dest = rwc::DestSetMode::Set});
-}
-
-// ASSERT-LABEL: <checked_runtime_incrwc>:
-// ASSERT-NOT: addi sp,sp,
-// ASSERT-NOT: memset
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_incrwc(const std::uint32_t dest)
-{
-    rwc::set(rwc::IncRwc {.dest = rwc::Step(dest)});
-}
-
-// ASSERT-LABEL: <checked_runtime_incrwc_cr>:
-// ASSERT-NOT: addi sp,sp,
-// ASSERT-NOT: memset
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_incrwc_cr(const std::uint32_t b)
-{
-    rwc::set(rwc::IncRwc {.src_a = rwc::Step(1u), .src_b = rwc::AdvanceCr(b)});
+    rwc::set<rwc::Counters {.dest = rwc::Set(0u)}>();
 }

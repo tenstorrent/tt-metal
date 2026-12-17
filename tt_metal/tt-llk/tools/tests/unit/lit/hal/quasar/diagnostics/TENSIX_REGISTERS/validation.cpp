@@ -27,11 +27,13 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-forged-mode.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_DEST_MODE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-forged-action.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ZF_ACTION
 //
-// ZEROACC where bounds rejections (per-DestMode 16b/32b ceilings):
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-row-16b-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-row-32b-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-face-16b-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-face-32b-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// ZEROACC row and face indices must be constant and in range for the selected DestMode:
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-row-16b-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ROW
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-row-32b-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ROW
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-face-16b-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FACE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-face-32b-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FACE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-nonconstant.cpp 2>&1 | FileCheck %s --check-prefix=NONCONST
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-runtime-args.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-half-enum-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 
 // INVALID_SOURCE_MASK: error: static assertion failed: SourceRegister mask must be non-zero and fit in five bits
@@ -48,6 +50,16 @@
 // INVALID_ADDRMOD: error: static assertion failed: ZEROACC AddrMod must be in [0, 7]
 // INVALID_DEST_MODE: error: static assertion failed: ZEROACC DestMode must be Bit16 or Bit32
 // INVALID_ZF_ACTION: error: static assertion failed: ZEROACC ZeroFlagAction must be SetZero or ClearZero
+// INVALID_ROW: error: static assertion failed: ZEROACC row offset must be < 1024 (Bit16) or < 512 (Bit32)
+// INVALID_FACE: error: static assertion failed: ZEROACC face index must be < 64 (Bit16) or < 32 (Bit32)
+// NONCONST-DAG: error: 'row' is not a constant expression
+// NONCONST-DAG: error: 'face' is not a constant expression
+// NONCONST-DAG: error: 'encoded_row' is not a constant expression
+// NONCONST-DAG: error: 'encoded_face' is not a constant expression
+// RUNTIME: error: no matching function for call to {{.*}}zero_row<
+// RUNTIME: error: no matching function for call to {{.*}}zero_face<
+// RUNTIME: error: no matching function for call to {{.*}}zero_row<
+// RUNTIME: error: no matching function for call to {{.*}}zero_face<
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // clang-format on
 
@@ -137,11 +149,11 @@ constexpr std::uint32_t expected_zeroacc(
     return (0x10u << 24u) | (mode << 19u) | (is_32b << 18u) | (clr_zf << 17u) | (addr_mod << 14u) | where;
 }
 
-constexpr std::uint32_t z_row_16b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit16, hal::rwc::AddrModId {5u}>(1023u));
-constexpr std::uint32_t z_row_32b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit32, hal::rwc::AddrModId {2u}>(511u));
-constexpr std::uint32_t z_face_16b = static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::AddrModId {3u}>(63u));
+constexpr std::uint32_t z_row_16b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit16, hal::rwc::AddrModId {5u}, 1023u>());
+constexpr std::uint32_t z_row_32b  = static_cast<std::uint32_t>(tr::Dest.operation().zero_row<tr::DestMode::Bit32, hal::rwc::AddrModId {2u}, 511u>());
+constexpr std::uint32_t z_face_16b = static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::AddrModId {3u}, 63u>());
 constexpr std::uint32_t z_face_32b =
-    static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit32, hal::rwc::AddrModId {7u}, tr::ZeroFlagAction::ClearZero>(31u));
+    static_cast<std::uint32_t>(tr::Dest.operation().zero_face<tr::DestMode::Bit32, hal::rwc::AddrModId {7u}, 31u, tr::ZeroFlagAction::ClearZero>());
 constexpr std::uint32_t z_half = static_cast<std::uint32_t>(tr::Dest.operation().zero_half(tr::DestHalf::Upper));
 constexpr std::uint32_t z_all  = static_cast<std::uint32_t>(tr::Dest.operation().zero_all<tr::ZeroFlagAction::ClearZero>());
 
@@ -275,7 +287,7 @@ void probe()
 
 void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, static_cast<hal::rwc::AddrModId>(8u)>(0u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, static_cast<hal::rwc::AddrModId>(8u), 0u>();
 }
 
 //--- zeroacc-forged-mode.cpp
@@ -283,7 +295,7 @@ void probe()
 
 void probe()
 {
-    hal::tensix_registers::Dest.zero_row<static_cast<hal::tensix_registers::DestMode>(2u), hal::rwc::AddrModId {0u}>(0u);
+    hal::tensix_registers::Dest.zero_row<static_cast<hal::tensix_registers::DestMode>(2u), hal::rwc::AddrModId {0u}, 0u>();
 }
 
 //--- zeroacc-forged-action.cpp
@@ -299,7 +311,7 @@ void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}>(1024u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}, 1024u>();
 }
 
 //--- zeroacc-row-32b-oob.cpp
@@ -307,7 +319,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}>(512u);
+    hal::tensix_registers::Dest.zero_row<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}, 512u>();
 }
 
 //--- zeroacc-face-16b-oob.cpp
@@ -315,7 +327,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}>(64u);
+    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit16, hal::rwc::AddrModId {0u}, 64u>();
 }
 
 //--- zeroacc-face-32b-oob.cpp
@@ -323,7 +335,31 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}>(32u);
+    hal::tensix_registers::Dest.zero_face<hal::tensix_registers::DestMode::Bit32, hal::rwc::AddrModId {0u}, 32u>();
+}
+
+//--- zeroacc-nonconstant.cpp
+#include "hal/tensix_registers.h"
+
+void probe(std::uint32_t row, std::uint32_t face, std::uint32_t encoded_row, std::uint32_t encoded_face)
+{
+    using namespace hal::tensix_registers;
+    Dest.zero_row<DestMode::Bit16, hal::rwc::AddrModId {0u}, row>();
+    Dest.zero_face<DestMode::Bit32, hal::rwc::AddrModId {0u}, face>();
+    (void)Dest.operation().zero_row<DestMode::Bit16, hal::rwc::AddrModId {0u}, encoded_row>();
+    (void)Dest.operation().zero_face<DestMode::Bit32, hal::rwc::AddrModId {0u}, encoded_face>();
+}
+
+//--- zeroacc-runtime-args.cpp
+#include "hal/tensix_registers.h"
+
+void probe(std::uint32_t row, std::uint32_t face)
+{
+    using namespace hal::tensix_registers;
+    Dest.zero_row<DestMode::Bit16, hal::rwc::AddrModId {0u}>(row);
+    Dest.zero_face<DestMode::Bit32, hal::rwc::AddrModId {0u}>(face);
+    (void)Dest.operation().zero_row<DestMode::Bit16, hal::rwc::AddrModId {0u}>(row);
+    (void)Dest.operation().zero_face<DestMode::Bit32, hal::rwc::AddrModId {0u}>(face);
 }
 
 //--- zeroacc-half-enum-oob.cpp

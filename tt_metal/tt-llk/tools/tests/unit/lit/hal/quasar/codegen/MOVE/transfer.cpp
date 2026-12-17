@@ -29,6 +29,7 @@
 #include "hal/move.h"
 #include "hal/replay.h"
 #include "hal/rwc.h"
+#include "hal/sequence.h"
 
 //--- codegen.cpp
 #include "common.h"
@@ -44,12 +45,12 @@ extern "C" __attribute__((noinline, used)) void single_transfers()
     mv::transfer<mv::Transfer<mv::SrcA, mv::Dest> {.from = {3u}, .to = {12u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<0>}>();
     mv::transfer<mv::Transfer<mv::SrcA, mv::Dest> {
         .from             = {4u},
-        .to               = {mv::face(2u), mv::DestAccess::Low32},
+        .to               = {mv::face<2>(), mv::DestAccess::Low32},
         .rows             = mv::rows::Four,
         .address_modifier = rwc::addr_mod<1>,
     }>();
     mv::transfer<mv::Transfer<mv::SrcA, mv::Dest> {
-        .from             = {mv::face(1u)},
+        .from             = {mv::face<1>()},
         .to               = {64u, mv::DestAccess::Normal32},
         .rows             = mv::rows::Eight,
         .address_modifier = rwc::addr_mod<2>,
@@ -66,7 +67,7 @@ extern "C" __attribute__((noinline, used)) void single_transfers()
     }>();
     mv::transfer<mv::Transfer<mv::SrcB, mv::Dest> {
         .from             = {17u},
-        .to               = {mv::face(1u)},
+        .to               = {mv::face<1>()},
         .rows             = mv::rows::Eight,
         .address_modifier = rwc::addr_mod<5>,
         .options          = {.broadcast = mv::Broadcast::Scalar},
@@ -90,7 +91,7 @@ extern "C" __attribute__((noinline, used)) void single_transfers()
     }>();
 
     mv::transfer<mv::Transfer<mv::SrcB, mv::SrcA> {
-        .from = {mv::face(2u)}, .to = {mv::face(1u)}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<7>}>();
+        .from = {mv::face<2>()}, .to = {mv::face<1>()}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<7>}>();
 
     mv::debug::transfer<mv::Transfer<mv::SrcA, mv::Dest> {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>}>();
     mv::debug::transfer<mv::Transfer<mv::SrcB, mv::Dest> {
@@ -124,76 +125,89 @@ extern "C" __attribute__((noinline, used)) void reference_single_transfers()
 }
 
 // -----------------------------------------------------------------------------
-// Layer 1: Runtime transfers across all routes (exact TT_* parity, zero branches)
+// Layer 1: Pre-encoded operations issued via hal::run (exact TT_* parity)
 // -----------------------------------------------------------------------------
-extern "C" __attribute__((noinline, used)) void runtime_mova2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+constexpr std::uint32_t src_row   = 24u;
+constexpr std::uint32_t dst_row   = 40u;
+constexpr std::uint32_t from_dest = 64u;
+constexpr std::uint32_t to_srca   = 32u;
+constexpr std::uint32_t to_srcb   = 48u;
+constexpr std::uint32_t from_srcb = 5u;
+
+extern "C" __attribute__((noinline, used)) void encoded_mova2d()
 {
-    mv::transfer(mv::Transfer<mv::SrcA, mv::Dest> {.from = {src_row}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>});
-    mv::transfer(mv::Transfer<mv::SrcA, mv::Dest> {.from = {8u}, .to = {dst_row}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>});
+    hal::run(mv::operation<mv::Transfer<mv::SrcA, mv::Dest> {.from = {src_row}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>}>());
+    hal::run(mv::operation<mv::Transfer<mv::SrcA, mv::Dest> {.from = {8u}, .to = {dst_row}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_mova2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+extern "C" __attribute__((noinline, used)) void reference_encoded_mova2d()
 {
     TT_MOVA2D(0u, src_row, 0u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 16u);
     TT_MOVA2D(0u, 8u, 0u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, dst_row);
 }
 
-extern "C" __attribute__((noinline, used)) void runtime_movb2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+extern "C" __attribute__((noinline, used)) void encoded_movb2d()
 {
-    mv::transfer(mv::Transfer<mv::SrcB, mv::Dest> {
-        .from = {src_row}, .to = {dst_row}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<1>, .options = {.broadcast = mv::Broadcast::Row}});
+    hal::run(mv::operation<mv::Transfer<mv::SrcB, mv::Dest> {
+                 .from             = {src_row},
+                 .to               = {dst_row},
+                 .rows             = mv::rows::Eight,
+                 .address_modifier = rwc::addr_mod<1>,
+                 .options          = {.broadcast = mv::Broadcast::Row}}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_movb2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+extern "C" __attribute__((noinline, used)) void reference_encoded_movb2d()
 {
     TT_MOVB2D(0u, src_row, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_OFF, dst_row | 1u);
 }
 
-extern "C" __attribute__((noinline, used)) void runtime_movd2a(const std::uint32_t from_dest, const std::uint32_t to_srca)
+extern "C" __attribute__((noinline, used)) void encoded_movd2a()
 {
-    mv::transfer(mv::Transfer<mv::Dest, mv::SrcA> {.from = {from_dest}, .to = {8u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<2>});
-    mv::transfer(mv::Transfer<mv::Dest, mv::SrcA> {.from = {16u}, .to = {to_srca}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<2>});
+    hal::run(mv::operation<mv::Transfer<mv::Dest, mv::SrcA> {.from = {from_dest}, .to = {8u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<2>}>());
+    hal::run(mv::operation<mv::Transfer<mv::Dest, mv::SrcA> {.from = {16u}, .to = {to_srca}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<2>}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_movd2a(const std::uint32_t from_dest, const std::uint32_t to_srca)
+extern "C" __attribute__((noinline, used)) void reference_encoded_movd2a()
 {
     TT_MOVD2A(0u, 8u, 2u, ckernel::p_movd2a::MOV_4_ROWS, from_dest);
     TT_MOVD2A(0u, to_srca, 2u, ckernel::p_movd2a::MOV_4_ROWS, 16u);
 }
 
-extern "C" __attribute__((noinline, used)) void runtime_movd2b(const std::uint32_t from_dest, const std::uint32_t to_srcb)
+extern "C" __attribute__((noinline, used)) void encoded_movd2b()
 {
-    mv::transfer(mv::Transfer<mv::Dest, mv::SrcB> {
-        .from = {from_dest}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<3>, .options = {.transpose = true}});
-    mv::transfer(mv::Transfer<mv::Dest, mv::SrcB> {
-        .from = {16u}, .to = {to_srcb}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<3>, .options = {.transpose = true}});
+    hal::run(mv::operation<mv::Transfer<mv::Dest, mv::SrcB> {
+                 .from = {from_dest}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<3>, .options = {.transpose = true}}>());
+    hal::run(mv::operation<mv::Transfer<mv::Dest, mv::SrcB> {
+                 .from = {16u}, .to = {to_srcb}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<3>, .options = {.transpose = true}}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_movd2b(const std::uint32_t from_dest, const std::uint32_t to_srcb)
+extern "C" __attribute__((noinline, used)) void reference_encoded_movd2b()
 {
     TT_MOVD2B(0u, 0u, 3u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, from_dest);
     TT_MOVD2B(0u, to_srcb, 3u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 16u);
 }
 
-extern "C" __attribute__((noinline, used)) void runtime_movb2a(const std::uint32_t from_srcb, const std::uint32_t to_srca)
+extern "C" __attribute__((noinline, used)) void encoded_movb2a()
 {
-    mv::transfer(mv::Transfer<mv::SrcB, mv::SrcA> {.from = {from_srcb}, .to = {0u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<4>});
-    mv::transfer(mv::Transfer<mv::SrcB, mv::SrcA> {.from = {16u}, .to = {to_srca}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<4>});
+    hal::run(mv::operation<mv::Transfer<mv::SrcB, mv::SrcA> {.from = {from_srcb}, .to = {0u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<4>}>());
+    hal::run(mv::operation<mv::Transfer<mv::SrcB, mv::SrcA> {.from = {16u}, .to = {to_srca}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<4>}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_movb2a(const std::uint32_t from_srcb, const std::uint32_t to_srca)
+extern "C" __attribute__((noinline, used)) void reference_encoded_movb2a()
 {
     TT_MOVB2A(0u, 4u, ckernel::p_movb2a::MOV_1_ROW, from_srcb);
     TT_MOVB2A(to_srca, 4u, ckernel::p_movb2a::MOV_1_ROW, 16u);
 }
 
-extern "C" __attribute__((noinline, used)) void runtime_debug_mova2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+extern "C" __attribute__((noinline, used)) void encoded_debug_mova2d()
 {
-    mv::debug::transfer(mv::Transfer<mv::SrcA, mv::Dest> {.from = {src_row}, .to = {0u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<5>});
-    mv::debug::transfer(mv::Transfer<mv::SrcA, mv::Dest> {.from = {0u}, .to = {dst_row}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<5>});
+    hal::run(
+        mv::debug::operation<mv::Transfer<mv::SrcA, mv::Dest> {.from = {src_row}, .to = {0u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<5>}>());
+    hal::run(
+        mv::debug::operation<mv::Transfer<mv::SrcA, mv::Dest> {.from = {0u}, .to = {dst_row}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<5>}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_runtime_debug_mova2d(const std::uint32_t src_row, const std::uint32_t dst_row)
+extern "C" __attribute__((noinline, used)) void reference_encoded_debug_mova2d()
 {
     TT_MOVDBGA2D(0u, src_row, 5u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, 0u);
     TT_MOVDBGA2D(0u, 0u, 5u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, dst_row);
@@ -302,7 +316,7 @@ extern "C" __attribute__((noinline, used)) void transpose_and_broadcast_spans()
     }>();
     mv::transfer<mv::Span<mv::Dest, mv::SrcB> {
         .from                   = {0u, mv::DestAccess::Low32},
-        .to                     = {mv::face(1u)},
+        .to                     = {mv::face<1>()},
         .rows                   = mv::rows::Face,
         .address_modifier       = rwc::addr_mod<1>,
         .final_address_modifier = rwc::addr_mod<0>,
@@ -356,28 +370,24 @@ extern "C" __attribute__((noinline, used)) void reference_transpose_and_broadcas
 }
 
 // -----------------------------------------------------------------------------
-// Replay composition via instruction_count<Span>() & MOP composition via .operation()
+// Replay composition via instruction_count<Span>() & MOP composition via operation<Transfer>()
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void replay_and_mop_composition()
 {
     constexpr auto copy = mv::Span<mv::SrcA, mv::Dest> {
         .from                   = {0u},
-        .to                     = {mv::face(2u)},
+        .to                     = {mv::face<2>()},
         .rows                   = mv::rows::Face,
         .address_modifier       = rwc::addr_mod<1>,
         .final_address_modifier = rwc::addr_mod<0>,
     };
-    hal::replay::record({0u, mv::instruction_count<copy>()}, [] { mv::transfer<copy>(); });
+    hal::replay::record<0>(hal::sequence<copy>);
 
-    hal::mop::program(hal::mop::loop(
-        1u,
-        mv::Transfer<mv::SrcA, mv::Dest> {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>}.operation(),
-        hal::mop::loop(
-            4u,
-            mv::Transfer<mv::SrcB, mv::Dest> {
-                .from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<1>, .options = {.broadcast = mv::Broadcast::Row}}
-                .operation()),
-        rwc::operation<rwc::reset_all_math(rwc::ClearDvalid::Both)>()));
+    constexpr mv::Transfer<mv::SrcA, mv::Dest> start {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>};
+    constexpr mv::Transfer<mv::SrcB, mv::Dest> body {
+        .from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<1>, .options = {.broadcast = mv::Broadcast::Row}};
+    hal::mop::program(
+        hal::mop::loop<1>(mv::operation<start>(), hal::mop::loop<4>(mv::operation<body>()), rwc::operation<rwc::reset_all_math(rwc::ClearDvalid::Both)>()));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_replay_and_mop_composition()
@@ -417,7 +427,7 @@ extern "C" __attribute__((noinline, used)) void semantic_factories()
     constexpr auto c_b2a  = mv::copy_face(mv::SrcB {16}, mv::SrcA {0}, hold);
     constexpr auto b_row  = mv::broadcast_row(mv::SrcB {3}, mv::Dest {mv::relative_row<-8>()}, mv::rows::Face, {rwc::addr_mod<1>, rwc::addr_mod<0>});
     constexpr auto b_col0 = mv::broadcast_column0(mv::SrcB {0}, mv::Dest {0, mv::DestAccess::Normal32}, mv::rows::Face, hold);
-    constexpr auto b_scal = mv::broadcast_scalar(mv::SrcB {5}, mv::Dest {mv::face(2u), mv::DestAccess::Low32}, mv::rows::Face, hold);
+    constexpr auto b_scal = mv::broadcast_scalar(mv::SrcB {5}, mv::Dest {mv::face<2>(), mv::DestAccess::Low32}, mv::rows::Face, hold);
     constexpr auto t_norm = mv::transpose_face(mv::Dest {0, mv::DestAccess::Normal32}, mv::SrcB {0}, hold);
     constexpr auto t_low  = mv::transpose_face(mv::Dest {0, mv::DestAccess::Low32}, mv::SrcB {16}, advance);
     constexpr auto t_part = mv::transpose_rows(mv::Dest {4}, mv::SrcB {4}, mv::rows::Eight, hold);
@@ -468,15 +478,13 @@ extern "C" __attribute__((noinline, used)) void variadic_composition()
 {
     constexpr auto hold = rwc::addr_mod<1>;
 
-    constexpr auto read_faces = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces(4u), hold);
+    constexpr auto read_faces = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold);
     constexpr auto write_f0   = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
     constexpr auto write_f1   = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
     constexpr auto write_f2   = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
     constexpr auto write_f3   = mv::copy_face(mv::SrcB {48}, mv::Dest {48}, hold);
 
-    hal::replay::record(
-        {0u, mv::instruction_count<read_faces, write_f0, write_f1, write_f2, write_f3>()},
-        [] { mv::transfer<read_faces, write_f0, write_f1, write_f2, write_f3>(); });
+    hal::replay::record<0>(hal::sequence<read_faces, write_f0, write_f1, write_f2, write_f3>);
 
     constexpr mv::Transfer<mv::SrcA, mv::Dest> op0 {.from = {0u}, .to = {0u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<0>};
     constexpr auto op1 = mv::copy_rows(mv::SrcB {0}, mv::SrcA {0}, mv::rows::Eight, rwc::addr_mod<2>);
@@ -532,22 +540,4 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constants()
     mv::transfer<mv::Transfer<mv::SrcB, mv::Dest> {
         .from = {63u}, .to = {1016u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<7>, .options = {.broadcast = mv::Broadcast::Scalar}}>();
     mv::transfer<mv::Transfer<mv::SrcB, mv::SrcA> {.from = {63u}, .to = {63u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<0>}>();
-}
-
-// ASSERT-LABEL: <checked_runtime_mova2d>:
-// ASSERT-NOT: addi sp,sp,
-// ASSERT-NOT: memset
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_mova2d(const std::uint32_t src_row)
-{
-    mv::transfer(mv::Transfer<mv::SrcA, mv::Dest> {.from = {src_row}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>});
-}
-
-// ASSERT-LABEL: <checked_runtime_movb2d_dst>:
-// ASSERT-NOT: addi sp,sp,
-// ASSERT-NOT: memset
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_movb2d_dst(const std::uint32_t dst_row)
-{
-    mv::transfer(mv::Transfer<mv::SrcB, mv::Dest> {.from = {0u}, .to = {dst_row}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<0>});
 }

@@ -165,7 +165,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_stage_bank(const 
 
 extern "C" __attribute__((noinline, used)) void mmio_load_bank_ops()
 {
-    mmio::load_bank(0u, hal::nop::thread_operation(), hal::nop::scalar_operation(), hal::nop::thread_operation());
+    mmio::load_bank<0u>(hal::nop::thread_operation(), hal::nop::scalar_operation(), hal::nop::thread_operation());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_ops()
@@ -180,22 +180,22 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_ops()
     regs[ckernel::replay_live_mutex] = 0u;
 }
 
-extern "C" __attribute__((noinline, used)) void mmio_load_bank_runtime_start(const std::uint32_t start, const hal::Operation op0, const hal::Operation op1)
+extern "C" __attribute__((noinline, used)) void mmio_load_bank_live_ops(const hal::Operation op0, const hal::Operation op1)
 {
-    mmio::load_bank(start, op0, op1);
+    const auto image = mmio::load_bank<5u>(op0, op1);
+    replay::run(image);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_runtime_start(
-    const std::uint32_t start, const hal::Operation op0, const hal::Operation op1)
+extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_live_ops(const hal::Operation op0, const hal::Operation op1)
 {
     auto *const regs = reinterpret_cast<volatile std::uint32_t *>(IBUFFER_BASE + 0x400u);
     while (regs[ckernel::replay_live_mutex] == 0u)
     {
     }
-    std::uint32_t slot               = start;
-    regs[slot++]                     = static_cast<std::uint32_t>(op0);
-    regs[slot++]                     = static_cast<std::uint32_t>(op1);
+    regs[5u]                         = static_cast<std::uint32_t>(op0);
+    regs[6u]                         = static_cast<std::uint32_t>(op1);
     regs[ckernel::replay_live_mutex] = 0u;
+    TTI_REPLAY(5u, 2u, 0u, 0u, 0u, 0u);
 }
 
 //--- t0_unpack.cpp
@@ -389,20 +389,12 @@ extern "C" __attribute__((noinline, used)) void assert_t0_runtime_write(const st
 
 extern "C" __attribute__((noinline, used)) void assert_t0_valid_constant_load_bank()
 {
-    mmio::load_bank(30u, hal::nop::thread_operation(), hal::nop::scalar_operation());
+    mmio::load_bank<30u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
 }
 
 // ASSERT_T0-LABEL: <assert_t0_valid_constant_load_bank>:
 // ASSERT_T0-NOT: ebreak
 // ASSERT_T0: ret
-
-extern "C" __attribute__((noinline, used)) void assert_t0_runtime_load_bank(const std::uint32_t start)
-{
-    mmio::load_bank(start, hal::nop::thread_operation(), hal::nop::scalar_operation());
-}
-
-// ASSERT_T0-LABEL: <assert_t0_runtime_load_bank>:
-// ASSERT_T0: ebreak
 
 //--- asserts_t1.cpp
 #include "common.h"
@@ -424,13 +416,14 @@ extern "C" __attribute__((noinline, used)) void assert_t1_runtime_write(const st
 // ASSERT_T1-LABEL: <assert_t1_runtime_write>:
 // ASSERT_T1: ebreak
 
-extern "C" __attribute__((noinline, used)) void assert_t1_runtime_load_bank(const std::uint32_t start)
+extern "C" __attribute__((noinline, used)) void assert_t1_last_slot_load_bank(const hal::Operation op)
 {
-    mmio::load_bank(start, hal::nop::thread_operation(), hal::nop::scalar_operation());
+    mmio::load_bank<31u>(op);
 }
 
-// ASSERT_T1-LABEL: <assert_t1_runtime_load_bank>:
-// ASSERT_T1: ebreak
+// ASSERT_T1-LABEL: <assert_t1_last_slot_load_bank>:
+// ASSERT_T1-NOT: ebreak
+// ASSERT_T1: ret
 
 //--- asserts_t2.cpp
 #include "common.h"
@@ -446,7 +439,7 @@ extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_write()
 
 extern "C" __attribute__((noinline, used)) void assert_t2_valid_constant_load_bank()
 {
-    mmio::load_bank(14u, hal::nop::thread_operation(), hal::nop::scalar_operation());
+    mmio::load_bank<14u>(hal::nop::thread_operation(), hal::nop::scalar_operation());
 }
 
 // ASSERT_T2-LABEL: <assert_t2_valid_constant_load_bank>:

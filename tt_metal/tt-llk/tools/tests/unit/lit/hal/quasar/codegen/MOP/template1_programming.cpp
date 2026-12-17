@@ -13,9 +13,13 @@
 
 #include <cstdint>
 
+#include "hal/math/mvmul.h"
 #include "hal/mop.h"
+#include "hal/replay.h"
 
 namespace mop = hal::mop;
+namespace rwc = hal::rwc;
+using hal::math::operation::mvmul;
 
 // Template 1 bank words: 0 = outer count, 1 = inner count, 2 = StartOp,
 // 3 = EndOp0, 4 = EndOp1, 5 = LoopOp, 6 = LoopOp1, 7 = Loop0Last, 8 = Loop1Last.
@@ -25,15 +29,19 @@ inline volatile mop_config_regs_t *reference_mop_regs()
     return reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 }
 
-inline constexpr std::uint32_t OP_START      = 0x10001000;
-inline constexpr std::uint32_t OP_END        = 0x10002000;
-inline constexpr std::uint32_t OP_SECOND_END = 0x10003000;
-inline constexpr std::uint32_t OP_BODY       = 0x10004000;
-inline constexpr std::uint32_t OP_ALTERNATE  = 0x10005000;
-inline constexpr std::uint32_t OP_LAST_OUTER = 0x10006000;
-inline constexpr std::uint32_t OP_LAST_INNER = 0x10007000;
+inline constexpr auto OP_START      = mvmul<rwc::addr_mod<0>>();
+inline constexpr auto OP_END        = mvmul<rwc::addr_mod<1>>();
+inline constexpr auto OP_SECOND_END = mvmul<rwc::addr_mod<2>>();
+inline constexpr auto OP_BODY       = hal::replay::operation(hal::replay::Range<0, 15> {});
+inline constexpr auto OP_ALTERNATE  = mvmul<rwc::addr_mod<4>>();
+inline constexpr auto OP_LAST_OUTER = mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcA>();
+inline constexpr auto OP_LAST_INNER = mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcB>();
 
-inline constexpr auto complete = mop::loop(4, OP_START, mop::loop(8, OP_BODY, OP_ALTERNATE), OP_END, OP_SECOND_END)
+static_assert(OP_ALTERNATE == TT_OP_MVMUL(0, 0, 4, 0));
+static_assert(OP_LAST_OUTER == TT_OP_MVMUL(1, 0, 5, 0));
+static_assert(OP_LAST_INNER == TT_OP_MVMUL(2, 0, 5, 0));
+
+inline constexpr auto complete = mop::loop<4>(OP_START, mop::loop<8>(OP_BODY, OP_ALTERNATE), OP_END, OP_SECOND_END)
                                      .patch(mop::last_outer, OP_LAST_OUTER)
                                      .patch(mop::last_inner, OP_LAST_INNER);
 
@@ -51,18 +59,18 @@ extern "C" __attribute__((noinline, used)) void reference_program_complete_bank0
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP0_LEN         = 4;
     regs->BANK0_LOOP1_LEN         = 8;
-    regs->BANK0_LOOP_START_INSTR0 = OP_START;
-    regs->BANK0_LOOP_END_INSTR0   = OP_END;
-    regs->BANK0_LOOP_END_INSTR1   = OP_SECOND_END;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
-    regs->BANK0_LOOP_INSTR1       = OP_ALTERNATE;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_LAST_OUTER;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_LAST_INNER;
+    regs->BANK0_LOOP_START_INSTR0 = OP_START.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_END.word;
+    regs->BANK0_LOOP_END_INSTR1   = OP_SECOND_END.word;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
+    regs->BANK0_LOOP_INSTR1       = OP_ALTERNATE.word;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_LAST_OUTER.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_LAST_INNER.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_body_only()
 {
-    mop::program(mop::loop(2, mop::loop(3, OP_BODY)));
+    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_body_only()
@@ -74,15 +82,15 @@ extern "C" __attribute__((noinline, used)) void reference_program_body_only()
     regs->BANK0_LOOP1_LEN         = 3;
     regs->BANK0_LOOP_START_INSTR0 = TT_OP_NOP;
     regs->BANK0_LOOP_END_INSTR0   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_alternate()
 {
-    mop::program(mop::loop(1, OP_START, mop::loop(2, OP_BODY, OP_ALTERNATE)));
+    mop::program(mop::loop<1>(OP_START, mop::loop<2>(OP_BODY, OP_ALTERNATE)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_alternate()
@@ -92,17 +100,17 @@ extern "C" __attribute__((noinline, used)) void reference_program_alternate()
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP0_LEN         = 1;
     regs->BANK0_LOOP1_LEN         = 2;
-    regs->BANK0_LOOP_START_INSTR0 = OP_START;
+    regs->BANK0_LOOP_START_INSTR0 = OP_START.word;
     regs->BANK0_LOOP_END_INSTR0   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
-    regs->BANK0_LOOP_INSTR1       = OP_ALTERNATE;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_ALTERNATE;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_ALTERNATE;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
+    regs->BANK0_LOOP_INSTR1       = OP_ALTERNATE.word;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_ALTERNATE.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_ALTERNATE.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_end()
 {
-    mop::program(mop::loop(2, mop::loop(3, OP_BODY), OP_END));
+    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY), OP_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_end()
@@ -113,17 +121,17 @@ extern "C" __attribute__((noinline, used)) void reference_program_end()
     regs->BANK0_LOOP0_LEN         = 2;
     regs->BANK0_LOOP1_LEN         = 3;
     regs->BANK0_LOOP_START_INSTR0 = TT_OP_NOP;
-    regs->BANK0_LOOP_END_INSTR0   = OP_END;
+    regs->BANK0_LOOP_END_INSTR0   = OP_END.word;
     regs->BANK0_LOOP_END_INSTR1   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_two_ends()
 {
-    mop::program(mop::loop(2, mop::loop(3, OP_BODY), OP_END, OP_SECOND_END));
+    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY), OP_END, OP_SECOND_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_two_ends()
@@ -134,17 +142,17 @@ extern "C" __attribute__((noinline, used)) void reference_program_two_ends()
     regs->BANK0_LOOP0_LEN         = 2;
     regs->BANK0_LOOP1_LEN         = 3;
     regs->BANK0_LOOP_START_INSTR0 = TT_OP_NOP;
-    regs->BANK0_LOOP_END_INSTR0   = OP_END;
-    regs->BANK0_LOOP_END_INSTR1   = OP_SECOND_END;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
+    regs->BANK0_LOOP_END_INSTR0   = OP_END.word;
+    regs->BANK0_LOOP_END_INSTR1   = OP_SECOND_END.word;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_start_end()
 {
-    mop::program(mop::loop(2, OP_START, mop::loop(3, OP_BODY), OP_END));
+    mop::program(mop::loop<2>(OP_START, mop::loop<3>(OP_BODY), OP_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_start_end()
@@ -154,18 +162,18 @@ extern "C" __attribute__((noinline, used)) void reference_program_start_end()
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP0_LEN         = 2;
     regs->BANK0_LOOP1_LEN         = 3;
-    regs->BANK0_LOOP_START_INSTR0 = OP_START;
-    regs->BANK0_LOOP_END_INSTR0   = OP_END;
+    regs->BANK0_LOOP_START_INSTR0 = OP_START.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_END.word;
     regs->BANK0_LOOP_END_INSTR1   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_patch_last_outer()
 {
-    mop::program(mop::loop(2, mop::loop(3, OP_BODY)).patch(mop::last_outer, OP_LAST_OUTER));
+    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY)).patch(mop::last_outer, OP_LAST_OUTER));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_patch_last_outer()
@@ -177,17 +185,17 @@ extern "C" __attribute__((noinline, used)) void reference_program_patch_last_out
     regs->BANK0_LOOP1_LEN         = 3;
     regs->BANK0_LOOP_START_INSTR0 = TT_OP_NOP;
     regs->BANK0_LOOP_END_INSTR0   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
+    regs->BANK0_LOOP_INSTR0       = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_LAST_OUTER;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_LAST_OUTER.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
 // ---- SW Bank1 ----
 
 extern "C" __attribute__((noinline, used)) void program_complete_bank1()
 {
-    mop::program(complete, mop::Bank::Bank1);
+    mop::program<mop::Bank::Bank1>(complete);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1()
@@ -197,13 +205,13 @@ extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK1_LOOP0_LEN         = 4;
     regs->BANK1_LOOP1_LEN         = 8;
-    regs->BANK1_LOOP_START_INSTR0 = OP_START;
-    regs->BANK1_LOOP_END_INSTR0   = OP_END;
-    regs->BANK1_LOOP_END_INSTR1   = OP_SECOND_END;
-    regs->BANK1_LOOP_INSTR0       = OP_BODY;
-    regs->BANK1_LOOP_INSTR1       = OP_ALTERNATE;
-    regs->BANK1_LOOP0_LAST_INSTR  = OP_LAST_OUTER;
-    regs->BANK1_LOOP1_LAST_INSTR  = OP_LAST_INNER;
+    regs->BANK1_LOOP_START_INSTR0 = OP_START.word;
+    regs->BANK1_LOOP_END_INSTR0   = OP_END.word;
+    regs->BANK1_LOOP_END_INSTR1   = OP_SECOND_END.word;
+    regs->BANK1_LOOP_INSTR0       = OP_BODY.word;
+    regs->BANK1_LOOP_INSTR1       = OP_ALTERNATE.word;
+    regs->BANK1_LOOP0_LAST_INSTR  = OP_LAST_OUTER.word;
+    regs->BANK1_LOOP1_LAST_INSTR  = OP_LAST_INNER.word;
 }
 
 // ---- HW automatic handoff (program_queued) ----
@@ -218,19 +226,19 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_complet
     volatile mop_config_regs_t *regs = reference_mop_regs();
     regs->BANK0_LOOP0_LEN            = 4;
     regs->BANK0_LOOP1_LEN            = 8;
-    regs->BANK0_LOOP_START_INSTR0    = OP_START;
-    regs->BANK0_LOOP_END_INSTR0      = OP_END;
-    regs->BANK0_LOOP_END_INSTR1      = OP_SECOND_END;
-    regs->BANK0_LOOP_INSTR0          = OP_BODY;
-    regs->BANK0_LOOP_INSTR1          = OP_ALTERNATE;
-    regs->BANK0_LOOP0_LAST_INSTR     = OP_LAST_OUTER;
-    regs->BANK0_LOOP1_LAST_INSTR     = OP_LAST_INNER;
+    regs->BANK0_LOOP_START_INSTR0    = OP_START.word;
+    regs->BANK0_LOOP_END_INSTR0      = OP_END.word;
+    regs->BANK0_LOOP_END_INSTR1      = OP_SECOND_END.word;
+    regs->BANK0_LOOP_INSTR0          = OP_BODY.word;
+    regs->BANK0_LOOP_INSTR1          = OP_ALTERNATE.word;
+    regs->BANK0_LOOP0_LAST_INSTR     = OP_LAST_OUTER.word;
+    regs->BANK0_LOOP1_LAST_INSTR     = OP_LAST_INNER.word;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
 
 extern "C" __attribute__((noinline, used)) void program_queued_body_only()
 {
-    mop::program_queued(mop::loop(1023, mop::loop(1023, OP_BODY)));
+    mop::program_queued(mop::loop<1023>(mop::loop<1023>(OP_BODY)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_queued_body_only()
@@ -240,39 +248,42 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_body_on
     regs->BANK0_LOOP1_LEN            = 1023;
     regs->BANK0_LOOP_START_INSTR0    = TT_OP_NOP;
     regs->BANK0_LOOP_END_INSTR0      = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0          = OP_BODY;
+    regs->BANK0_LOOP_INSTR0          = OP_BODY.word;
     regs->BANK0_LOOP_INSTR1          = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR     = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR     = OP_BODY;
+    regs->BANK0_LOOP0_LAST_INSTR     = OP_BODY.word;
+    regs->BANK0_LOOP1_LAST_INSTR     = OP_BODY.word;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
 
-// ---- Runtime counts & operations ----
+// ---- Reuse a queued program with live overrides, then release it ----
 
-extern "C" __attribute__((noinline, used)) void program_runtime_counts(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reuse_queued(hal::Operation body, const std::uint32_t inner)
 {
-    mop::program(mop::loop(outer, OP_START, mop::loop(inner, OP_BODY), OP_END));
+    using T1 = mop::Runner<mop::MopTemplate::Template1>;
+    mop::program_queued(mop::loop<2>(mop::loop<4>(body)));
+    T1::run_queued<mop::BankAction::Keep>(0, inner);
+    T1::run_queued();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_program_runtime_counts(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reference_reuse_queued(const std::uint32_t body, const std::uint32_t inner)
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
-    hal::sync::wait::mop_expander_idle();
-    regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
-    regs->BANK0_LOOP0_LEN         = outer;
-    regs->BANK0_LOOP1_LEN         = inner;
-    regs->BANK0_LOOP_START_INSTR0 = OP_START;
-    regs->BANK0_LOOP_END_INSTR0   = OP_END;
-    regs->BANK0_LOOP_END_INSTR1   = TT_OP_NOP;
-    regs->BANK0_LOOP_INSTR0       = OP_BODY;
-    regs->BANK0_LOOP_INSTR1       = TT_OP_NOP;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_BODY;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY;
+    regs->BANK0_LOOP0_LEN            = 2;
+    regs->BANK0_LOOP1_LEN            = 4;
+    regs->BANK0_LOOP_START_INSTR0    = TT_OP_NOP;
+    regs->BANK0_LOOP_END_INSTR0      = TT_OP_NOP;
+    regs->BANK0_LOOP_INSTR0          = body;
+    regs->BANK0_LOOP_INSTR1          = TT_OP_NOP;
+    regs->BANK0_LOOP0_LAST_INSTR     = body;
+    regs->BANK0_LOOP1_LAST_INSTR     = body;
+    regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
+    TT_MOP(1, 0, 0, inner);
+    TTI_MOP(1, 1, 0, 0);
 }
 
-extern "C" __attribute__((noinline, used)) void program_runtime_operations(const std::uint32_t body, const std::uint32_t last_inner)
+extern "C" __attribute__((noinline, used)) void program_runtime_operations(hal::Operation body, hal::Operation last_inner)
 {
-    mop::program(mop::loop(2, mop::loop(4, body)).patch(mop::last_inner, last_inner));
+    mop::program(mop::loop<2>(mop::loop<4>(body)).patch(mop::last_inner, last_inner));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_runtime_operations(const std::uint32_t body, const std::uint32_t last_inner)
@@ -290,58 +301,26 @@ extern "C" __attribute__((noinline, used)) void reference_program_runtime_operat
     regs->BANK0_LOOP1_LAST_INSTR  = last_inner;
 }
 
-// ---- Updates (Bank0 & Bank1) ----
-
-extern "C" __attribute__((noinline, used)) void update_inner_count_bank0(const std::uint32_t count)
+// Matmul with static reuse: the final MVMUL clears SrcA instead of advancing the fidelity phase.
+extern "C" __attribute__((noinline, used)) void program_matmul()
 {
-    mop::update(mop::inner_count, count);
+    constexpr auto image = hal::replay::Range<0, 15> {};
+    constexpr auto body  = mop::loop<1>(mop::loop<2>(hal::replay::operation(image), mvmul<rwc::addr_mod<4>>()))
+                              .patch(mop::last_outer, mvmul<rwc::addr_mod<5>, rwc::ClearDvalid::SrcA>());
+    mop::program(body);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_update_inner_count_bank0(const std::uint32_t count)
+extern "C" __attribute__((noinline, used)) void reference_program_matmul()
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     hal::sync::wait::mop_expander_idle();
-    regs->MOP_CONFIG      = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
-    regs->BANK0_LOOP1_LEN = count;
-}
-
-extern "C" __attribute__((noinline, used)) void update_last_inner_bank1(const std::uint32_t operation)
-{
-    mop::update(mop::Bank::Bank1, mop::last_inner, operation);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_update_last_inner_bank1(const std::uint32_t operation)
-{
-    volatile mop_config_regs_t *regs = reference_mop_regs();
-    hal::sync::wait::mop_expander_idle();
-    regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
-    regs->BANK1_LOOP1_LAST_INSTR = operation;
-}
-
-extern "C" __attribute__((noinline, used)) void update_several_bank0(const std::uint32_t outer, const std::uint32_t operation)
-{
-    mop::update(mop::last_outer(operation), mop::outer_count(outer));
-}
-
-extern "C" __attribute__((noinline, used)) void reference_update_several_bank0(const std::uint32_t outer, const std::uint32_t operation)
-{
-    volatile mop_config_regs_t *regs = reference_mop_regs();
-    hal::sync::wait::mop_expander_idle();
-    regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
-    regs->BANK0_LOOP0_LAST_INSTR = operation;
-    regs->BANK0_LOOP0_LEN        = outer;
-}
-
-extern "C" __attribute__((noinline, used)) void update_several_bank1(const std::uint32_t outer, const std::uint32_t inner)
-{
-    mop::update(mop::Bank::Bank1, mop::outer_count(outer), mop::inner_count(inner));
-}
-
-extern "C" __attribute__((noinline, used)) void reference_update_several_bank1(const std::uint32_t outer, const std::uint32_t inner)
-{
-    volatile mop_config_regs_t *regs = reference_mop_regs();
-    hal::sync::wait::mop_expander_idle();
-    regs->MOP_CONFIG      = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
-    regs->BANK1_LOOP0_LEN = outer;
-    regs->BANK1_LOOP1_LEN = inner;
+    regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
+    regs->BANK0_LOOP0_LEN         = 1;
+    regs->BANK0_LOOP1_LEN         = 2;
+    regs->BANK0_LOOP_START_INSTR0 = TT_OP_NOP;
+    regs->BANK0_LOOP_END_INSTR0   = TT_OP_NOP;
+    regs->BANK0_LOOP_INSTR0       = TT_OP_REPLAY(0, 15, 0, 0, 0, 0);
+    regs->BANK0_LOOP_INSTR1       = TT_OP_MVMUL(0, 0, 4, 0);
+    regs->BANK0_LOOP0_LAST_INSTR  = TT_OP_MVMUL(1, 0, 5, 0);
+    regs->BANK0_LOOP1_LAST_INSTR  = TT_OP_MVMUL(0, 0, 4, 0);
 }

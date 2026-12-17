@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "hal/mop.h"
+#include "hal/replay.h"
 
 namespace mop = hal::mop;
 
@@ -26,13 +27,13 @@ inline volatile mop_config_regs_t *reference_mop_regs()
     return reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 }
 
-inline constexpr std::uint32_t OP_A0     = 0x10001000;
-inline constexpr std::uint32_t OP_A1     = 0x10002000;
-inline constexpr std::uint32_t OP_A2     = 0x10003000;
-inline constexpr std::uint32_t OP_A3     = 0x10004000;
-inline constexpr std::uint32_t OP_B      = 0x10005000;
-inline constexpr std::uint32_t OP_SKIP_A = 0x10006000;
-inline constexpr std::uint32_t OP_SKIP_B = 0x10007000;
+inline constexpr auto OP_A0     = hal::replay::operation(hal::replay::Range<0, 2> {});
+inline constexpr auto OP_A1     = hal::replay::operation(hal::replay::Range<2, 2> {});
+inline constexpr auto OP_A2     = hal::replay::operation(hal::replay::Range<4, 2> {});
+inline constexpr auto OP_A3     = hal::replay::operation(hal::replay::Range<6, 2> {});
+inline constexpr auto OP_B      = hal::replay::operation(hal::replay::Range<8, 2> {});
+inline constexpr auto OP_SKIP_A = hal::replay::operation(hal::replay::Range<10, 2> {});
+inline constexpr auto OP_SKIP_B = hal::replay::operation(hal::replay::Range<12, 2> {});
 
 // ---- SW Bank0 (default) ----
 
@@ -47,7 +48,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_bank0()
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN        = 0;
-    regs->BANK0_LOOP_END_INSTR0  = OP_A0;
+    regs->BANK0_LOOP_END_INSTR0  = OP_A0.word;
     regs->BANK0_LOOP0_LAST_INSTR = TT_OP_NOP;
 }
 
@@ -62,8 +63,8 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_otherwise_b
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN        = 0;
-    regs->BANK0_LOOP_END_INSTR0  = OP_A0;
-    regs->BANK0_LOOP0_LAST_INSTR = OP_SKIP_A;
+    regs->BANK0_LOOP_END_INSTR0  = OP_A0.word;
+    regs->BANK0_LOOP0_LAST_INSTR = OP_SKIP_A.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_a0_b_bank0()
@@ -77,8 +78,8 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_b_bank0()
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN         = 1;
-    regs->BANK0_LOOP_START_INSTR0 = OP_B;
-    regs->BANK0_LOOP_END_INSTR0   = OP_A0;
+    regs->BANK0_LOOP_START_INSTR0 = OP_B.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_A0.word;
     regs->BANK0_LOOP0_LAST_INSTR  = TT_OP_NOP;
     regs->BANK0_LOOP1_LAST_INSTR  = TT_OP_NOP;
 }
@@ -94,10 +95,10 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_b_otherwise
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN         = 1;
-    regs->BANK0_LOOP_START_INSTR0 = OP_B;
-    regs->BANK0_LOOP_END_INSTR0   = OP_A0;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_SKIP_A;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_SKIP_B;
+    regs->BANK0_LOOP_START_INSTR0 = OP_B.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_A0.word;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_SKIP_A.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_SKIP_B.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_bank0()
@@ -111,10 +112,10 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_bank0()
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN        = 2;
-    regs->BANK0_LOOP_END_INSTR0  = OP_A0;
-    regs->BANK0_LOOP_END_INSTR1  = OP_A1;
-    regs->BANK0_LOOP_INSTR0      = OP_A2;
-    regs->BANK0_LOOP_INSTR1      = OP_A3;
+    regs->BANK0_LOOP_END_INSTR0  = OP_A0.word;
+    regs->BANK0_LOOP_END_INSTR1  = OP_A1.word;
+    regs->BANK0_LOOP_INSTR0      = OP_A2.word;
+    regs->BANK0_LOOP_INSTR1      = OP_A3.word;
     regs->BANK0_LOOP0_LAST_INSTR = TT_OP_NOP;
 }
 
@@ -129,11 +130,11 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_otherwis
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG             = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN        = 2;
-    regs->BANK0_LOOP_END_INSTR0  = OP_A0;
-    regs->BANK0_LOOP_END_INSTR1  = OP_A1;
-    regs->BANK0_LOOP_INSTR0      = OP_A2;
-    regs->BANK0_LOOP_INSTR1      = OP_A3;
-    regs->BANK0_LOOP0_LAST_INSTR = OP_SKIP_A;
+    regs->BANK0_LOOP_END_INSTR0  = OP_A0.word;
+    regs->BANK0_LOOP_END_INSTR1  = OP_A1.word;
+    regs->BANK0_LOOP_INSTR0      = OP_A2.word;
+    regs->BANK0_LOOP_INSTR1      = OP_A3.word;
+    regs->BANK0_LOOP0_LAST_INSTR = OP_SKIP_A.word;
 }
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_bank0()
@@ -147,11 +148,11 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_bank0(
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN         = 3;
-    regs->BANK0_LOOP_START_INSTR0 = OP_B;
-    regs->BANK0_LOOP_END_INSTR0   = OP_A0;
-    regs->BANK0_LOOP_END_INSTR1   = OP_A1;
-    regs->BANK0_LOOP_INSTR0       = OP_A2;
-    regs->BANK0_LOOP_INSTR1       = OP_A3;
+    regs->BANK0_LOOP_START_INSTR0 = OP_B.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_A0.word;
+    regs->BANK0_LOOP_END_INSTR1   = OP_A1.word;
+    regs->BANK0_LOOP_INSTR0       = OP_A2.word;
+    regs->BANK0_LOOP_INSTR1       = OP_A3.word;
     regs->BANK0_LOOP0_LAST_INSTR  = TT_OP_NOP;
     regs->BANK0_LOOP1_LAST_INSTR  = TT_OP_NOP;
 }
@@ -167,20 +168,20 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP1_LEN         = 3;
-    regs->BANK0_LOOP_START_INSTR0 = OP_B;
-    regs->BANK0_LOOP_END_INSTR0   = OP_A0;
-    regs->BANK0_LOOP_END_INSTR1   = OP_A1;
-    regs->BANK0_LOOP_INSTR0       = OP_A2;
-    regs->BANK0_LOOP_INSTR1       = OP_A3;
-    regs->BANK0_LOOP0_LAST_INSTR  = OP_SKIP_A;
-    regs->BANK0_LOOP1_LAST_INSTR  = OP_SKIP_B;
+    regs->BANK0_LOOP_START_INSTR0 = OP_B.word;
+    regs->BANK0_LOOP_END_INSTR0   = OP_A0.word;
+    regs->BANK0_LOOP_END_INSTR1   = OP_A1.word;
+    regs->BANK0_LOOP_INSTR0       = OP_A2.word;
+    regs->BANK0_LOOP_INSTR1       = OP_A3.word;
+    regs->BANK0_LOOP0_LAST_INSTR  = OP_SKIP_A.word;
+    regs->BANK0_LOOP1_LAST_INSTR  = OP_SKIP_B.word;
 }
 
 // ---- SW Bank1 ----
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank1()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)), mop::Bank::Bank1);
+    mop::program<mop::Bank::Bank1>(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherwise_bank1()
@@ -189,13 +190,13 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
     hal::sync::wait::mop_expander_idle();
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK1_LOOP1_LEN         = 3;
-    regs->BANK1_LOOP_START_INSTR0 = OP_B;
-    regs->BANK1_LOOP_END_INSTR0   = OP_A0;
-    regs->BANK1_LOOP_END_INSTR1   = OP_A1;
-    regs->BANK1_LOOP_INSTR0       = OP_A2;
-    regs->BANK1_LOOP_INSTR1       = OP_A3;
-    regs->BANK1_LOOP0_LAST_INSTR  = OP_SKIP_A;
-    regs->BANK1_LOOP1_LAST_INSTR  = OP_SKIP_B;
+    regs->BANK1_LOOP_START_INSTR0 = OP_B.word;
+    regs->BANK1_LOOP_END_INSTR0   = OP_A0.word;
+    regs->BANK1_LOOP_END_INSTR1   = OP_A1.word;
+    regs->BANK1_LOOP_INSTR0       = OP_A2.word;
+    regs->BANK1_LOOP_INSTR1       = OP_A3.word;
+    regs->BANK1_LOOP0_LAST_INSTR  = OP_SKIP_A.word;
+    regs->BANK1_LOOP1_LAST_INSTR  = OP_SKIP_B.word;
 }
 
 // ---- HW automatic handoff (program_queued) ----
@@ -209,7 +210,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_a0()
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     regs->BANK0_LOOP1_LEN            = 0;
-    regs->BANK0_LOOP_END_INSTR0      = OP_A0;
+    regs->BANK0_LOOP_END_INSTR0      = OP_A0.word;
     regs->BANK0_LOOP0_LAST_INSTR     = TT_OP_NOP;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
@@ -223,19 +224,19 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_a0_a3_b
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     regs->BANK0_LOOP1_LEN            = 3;
-    regs->BANK0_LOOP_START_INSTR0    = OP_B;
-    regs->BANK0_LOOP_END_INSTR0      = OP_A0;
-    regs->BANK0_LOOP_END_INSTR1      = OP_A1;
-    regs->BANK0_LOOP_INSTR0          = OP_A2;
-    regs->BANK0_LOOP_INSTR1          = OP_A3;
-    regs->BANK0_LOOP0_LAST_INSTR     = OP_SKIP_A;
-    regs->BANK0_LOOP1_LAST_INSTR     = OP_SKIP_B;
+    regs->BANK0_LOOP_START_INSTR0    = OP_B.word;
+    regs->BANK0_LOOP_END_INSTR0      = OP_A0.word;
+    regs->BANK0_LOOP_END_INSTR1      = OP_A1.word;
+    regs->BANK0_LOOP_INSTR0          = OP_A2.word;
+    regs->BANK0_LOOP_INSTR1          = OP_A3.word;
+    regs->BANK0_LOOP0_LAST_INSTR     = OP_SKIP_A.word;
+    regs->BANK0_LOOP1_LAST_INSTR     = OP_SKIP_B.word;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
 
 // ---- Runtime operations ----
 
-extern "C" __attribute__((noinline, used)) void program_runtime_operations(const std::uint32_t a0, const std::uint32_t mid, const std::uint32_t skip_a0)
+extern "C" __attribute__((noinline, used)) void program_runtime_operations(hal::Operation a0, hal::Operation mid, hal::Operation skip_a0)
 {
     mop::program(mop::foreach_mask_bit(mop::if_clear(a0, mid, mid, mid), mop::otherwise(skip_a0)));
 }

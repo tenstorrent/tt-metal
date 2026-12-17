@@ -64,7 +64,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_encoded_halt()
 
 extern "C" __attribute__((noinline, used)) void store_encoded_halt(std::uint32_t *words)
 {
-    words[0] = debug::halt_operation();
+    words[0] = debug::halt_operation().word;
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_halt(std::uint32_t *words)
