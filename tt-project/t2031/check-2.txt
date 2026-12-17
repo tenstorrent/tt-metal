@@ -1,0 +1,16 @@
+RM START mode=check want_mib=300000 free_mib=236776 2026-12-17 02:05:19 UTC load=3.77 4.95 6.32
+  A /mnt/raid/smarton/fasth3-t1932 mib=4 entries=59
+  5106 /mnt/raid/smarton/fasth3-t1932 notours=0 outlinks=15 mounts=0 open=0 procs=0 fresh30=0
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/hyperparams.yaml -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/classifier.ckpt -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/label_encoder.ckpt -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt
+RM REFUSE /mnt/raid/smarton/fasth3-t1932
+RM GONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00013-of-00014.safetensors
+RM GONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00012-of-00014.safetensors
+RM GONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00011-of-00014.safetensors
+RM GONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00010-of-00014.safetensors
+RM GONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00009-of-00014.safetensors
+  5106 /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=1
+RM REFUSE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00008-of-00014.safetensors
+RM_END mode=check free_mib=236776 shards_left=9 te_mib=40384 2026-12-17 02:05:19 UTC
+DFH /dev/nvme5n1    880G  648G  232G  74% /mnt/raid

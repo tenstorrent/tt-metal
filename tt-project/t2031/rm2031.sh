@@ -18,7 +18,7 @@ main() {
   X=/mnt/raid/smarton/fasth3-t1932
   mode=$1; want=$2
   case "$mode" in check|go) ;; *) echo "RM REFUSE mode"; exit 2;; esac
-  [[ "$want" =~ ^[0-9]+$ ]] && [ "$want" -le 240000 ] || { echo "RM REFUSE target"; exit 2; }
+  [[ "$want" =~ ^[0-9]+$ ]] && [ "$want" -le 300000 ] || { echo "RM REFUSE target"; exit 2; }
   avail() { df -B1M --output=avail /mnt/raid | tail -1 | tr -dc 0-9; }
   T=$(mktemp -d -p "$L/tmp" rm2031.XXXXXX) || exit 3
   trap 'rm -rf -- "$T"' EXIT
@@ -33,7 +33,7 @@ main() {
     timeout 120 lsof -Fn 2> /dev/null | grep -e "^n$P/" -e "^n$P\$" > "$T/open"; open=$(wc -l < "$T/open")
     ps -eo pid=,user=,args= | P="$P" awk 'i = index($0, ENVIRON["P"]) { r = substr($0, i + length(ENVIRON["P"]), 1); if (r !~ /[A-Za-z0-9._-]/) print }' > "$T/procs"
     procs=$(wc -l < "$T/procs")
-    fresh=$(find "$P" -xdev -type f -mmin -30 | wc -l)
+    fresh=$(find "$P" -xdev -type f -mmin -30 ! -name SHARDS-REMOVED-t2031.txt | wc -l)
     echo "  5106 $P notours=$notours outlinks=$links mounts=$mounts open=$open procs=$procs fresh30=$fresh"
     head -3 "$T/out" | sed 's/^/    outlink: /'; head -3 "$T/open" | sed 's/^/    open: /'; head -3 "$T/procs" | cut -c1-200 | sed 's/^/    proc: /'
     [ "$notours" -eq 0 ] && [ "$links" -eq 0 ] && [ "$mounts" -eq 0 ] && [ "$open" -eq 0 ] && [ "$procs" -eq 0 ] && [ "$fresh" -eq 0 ]

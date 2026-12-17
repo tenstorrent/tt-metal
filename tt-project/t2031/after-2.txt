@@ -1,0 +1,11 @@
+AFTER free_mib=274022 2026-12-17 02:05:57 UTC files=11 shards=1
+KEPT 3270697008 1796795718 model-00014-of-00014.safetensors
+KEPT 97831 1796795712 model.safetensors.index.json
+KEPT 1474 1796795630 config.json
+KEPT 390 1796795712 preprocessor_config.json
+KEPT 385 1796795713 video_preprocessor_config.json
+SHARDS-REMOVED-t2031.txt chat_template.json config.json merges.txt model-00014-of-00014.safetensors model.safetensors.index.json preprocessor_config.json tokenizer.json tokenizer_config.json video_preprocessor_config.json vocab.json 
+
+JOBLOG t1971/out/j21/run-j21-c1-1216-175752.log age_s=234 err=0
+3140488       5 rsync --server -logDtpre.iLsfxCIvu --bwlimit=2000 --partial . /mnt/raid/smarton/fasth3-c21u08/t2028/tmp-rate/
+3140647       5 rsync --server -logDtpre.iLsfxCIvu --bwlimit=2000 --partial . /mnt/raid/smarton/fasth3-c21u08/t2028/tmp-rate/

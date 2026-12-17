@@ -1,0 +1,15 @@
+RM START mode=check want_mib=235520 free_mib=213369 2026-12-17 02:01:30 UTC load=7.06 6.43 7.05
+  lane-proc: 3059323     217 /bin/bash -c  _ttdev_record_exit() { printf '%s' "$?" > '/run/tt-device-broker/jobexit/359.exit' 2>/dev/null || true; } trap _ttdev_re
+  lane-proc: 3059325     217 bash /mnt/raid/smarton/fasth3-c21u08/t1971/job.sh run j21-c1 570 /mnt/raid/smarton/fasth3-c21u08/t1971 -- bash /mnt/raid/smarton/fasth
+  lane-proc: 3059340     217 bash /mnt/raid/smarton/fasth3-c21u08/t1971/job/run1971-box.sh 570 j21-c1
+  lane-proc: 3059359     217 timeout --foreground -k 5 555 env -i PATH=/mnt/raid/smarton/fasth3-c21u08/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=/mnt/raid/smarton
+  A /mnt/raid/smarton/fasth3-t1932 mib=4 entries=59
+  5106 /mnt/raid/smarton/fasth3-t1932 notours=0 outlinks=15 mounts=0 open=0 procs=0 fresh30=0
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/hyperparams.yaml -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/classifier.ckpt -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt
+    outlink: /mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run/label_encoder.ckpt -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt
+RM REFUSE /mnt/raid/smarton/fasth3-t1932
+  5106 /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder notours=0 outlinks=0 mounts=0 open=0 procs=0 fresh30=0
+RM WOULD /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder/model-00013-of-00014.safetensors free_mib=213361 (one check shown; go repeats it before each file)
+RM_END mode=check free_mib=213346 shards_left=14 te_mib=63635 2026-12-17 02:02:01 UTC
+DFH /dev/nvme5n1    880G  671G  209G  77% /mnt/raid
