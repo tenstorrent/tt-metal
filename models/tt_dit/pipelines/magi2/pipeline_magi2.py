@@ -112,8 +112,9 @@ class Magi2Config:
     text_max_length: int = 7000
     ref_image_type: str = "original"  # reference images: long edge = the clip's long side ("original") or 320 x 320
     # The most reference-image tokens (latent tokens + one special token per image) a call takes: measured at full size,
-    # lossless, all models resident, 4 square-aspect "original" images (56 x 56 latents) fit the preview, 5 do not.
-    ref_max_tokens: int = 4 * (1 + 56 * 56)
+    # lossless, all models resident, the whole pipeline with a ~2,000-token prompt: 4 square-aspect "original" images
+    # (56 x 56 latents) do not fit the preview (job 289076), 3 are the limit set here.
+    ref_max_tokens: int = 3 * (1 + 56 * 56)
 
 
 @dataclass
