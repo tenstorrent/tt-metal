@@ -19,13 +19,7 @@ from helpers.golden_generator.heavyweight.operations import (
     PackEffects,
     get_golden,
 )
-from helpers.golden_generators import (
-    DataCopyGolden,
-    PackGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
-    saturate_integer,
-)
+from helpers.golden_generators import PackGolden
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
     DataCopyType,
@@ -238,16 +232,6 @@ DEST_ROWS_SYNC_FULL = 1024
 MIN_DEST_ROWS_PER_FACE = 8
 
 
-# L1 input formats the heavyweight golden cannot read yet. Their variants stay on
-# the old golden.
-OLD_GOLDEN_INPUT_FORMATS = (DataFormat.Int4, DataFormat.UInt4)
-
-
-def heavyweight_golden_applies(formats: FormatConfig) -> bool:
-    """Whether the heavyweight golden models this format pair."""
-    return formats.input_format not in OLD_GOLDEN_INPUT_FORMATS
-
-
 @dataclass
 class PackBlockTest(TemplateParameter):
     def convert_to_cpp(self):
@@ -313,16 +297,15 @@ def test_pack_quasar(
         intermediate_format=data_formats.pack_src,
     )
 
-    use_heavyweight = heavyweight_golden_applies(formats)
     # What the StimuliConfig below writes to L1: the tensors, unless the golden
     # has already packed them.
     stimuli_A, stimuli_B = src_A, src_B
     # Bound either way, so a run mode that reaches the comparison without a
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
-    if not is_perf and use_heavyweight:
+    if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
-    if not is_perf and use_heavyweight and should_compute_direct_golden():
+    if not is_perf and should_compute_direct_golden():
         # The kernel copies through SrcA unless it unpacks straight to Dest.
         golden = get_golden(
             DataCopySpec(None if unpack_to_dest else DataCopyType.A2D), QUASAR
@@ -360,61 +343,6 @@ def test_pack_quasar(
             layout=FoldLayout(),
             pack=PackEffects(relu_type=relu_type, relu_threshold=tensor_average),
         )
-    if not is_perf and not use_heavyweight:
-        # HW flow with relu: unpack input -> dest -> apply relu in pack_src
-        # space -> pack to output (one MX quantization, block scale derived at pack
-        # time from post-relu values). DataCopyGolden, given an MX output format,
-        # does a pre-relu MxInt4 quantization that HW doesn't do. That extra
-        # quantization can shift values across the relu threshold, producing
-        # divergence from HW that grows with threshold-relu (most visible for
-        # MxFp4 -> MxInt4 + MaxThresholdRelu). For MX outputs we route through
-        # pack_src instead and apply the single output MX quantization ourselves
-        # after relu. Signed integer -> UInt8 outputs also route through pack_src and
-        # apply the UInt8 conversion after relu, which runs before the packer format
-        # conversion.
-
-        generate_golden = get_golden_generator(DataCopyGolden)
-        signed_integer_to_uint8 = (
-            formats.output_format == DataFormat.UInt8
-            and data_formats.pack_src in (DataFormat.Int8, DataFormat.Int32)
-        )
-        datacopy_out_format = (
-            data_formats.pack_src
-            if formats.output_format.is_mx_format() or signed_integer_to_uint8
-            else formats.output_format
-        )
-        golden_tensor = generate_golden(
-            src_A,
-            datacopy_out_format,
-            num_faces=num_faces,
-            face_r_dim=tile_shape.face_r_dim,
-            input_dimensions=input_dimensions,
-            input_format=formats.input_format,
-            tile_shape=tile_shape,
-        )
-
-        # THCON_PACKER<n>_RELU_THRESHOLD has to be a +ve number, so use the mean magnitude
-        tensor_average = (
-            torch.mean(torch.abs(golden_tensor)).item()
-            if not formats.output_format.is_integer()
-            else 0.0
-        )
-
-        relu_config = PackGolden.generate_relu_config(
-            relu_type,
-            relu_threshold=tensor_average,
-            intermediate_format=data_formats.pack_src,
-        )
-
-        golden_tensor = PackGolden.apply_relu(
-            golden_tensor,
-            relu_config,
-            data_formats.pack_src,
-        )
-
-        if signed_integer_to_uint8:
-            golden_tensor = saturate_integer(golden_tensor, formats.output_format)
-
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
@@ -457,13 +385,6 @@ def test_pack_quasar(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
-
-    # Single output MX quantization, after relu — matches HW's pack-time
-    # block-scale derivation from post-relu values.
-    if not is_perf and not use_heavyweight and formats.output_format.is_mx_format():
-        golden_tensor = quantize_mx_tensor_chunked(
-            golden_tensor.to(torch.bfloat16), formats.output_format
-        )
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
