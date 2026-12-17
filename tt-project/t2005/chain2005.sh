@@ -20,7 +20,7 @@ for step in "$@"; do
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec
     printf '%s\n' "ID=erosmax-t2005-$L-$t" TASK=t2005 "CONFIG=erosmax-t2005-$L-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env1995.yaml \
-      "CMD=bash $D/run2005.sh 570 $L-$t $MODE ${FIFO:-32}" \
+      "CMD=bash $D/run2005.sh 570 $L-$t $MODE ${FIFO:-32} ${T2005_CELLS:-es10,fl10}" \
       "# blx04 reason: task 1995's kit and tree build are on blx04, and the profile needs the same box as job 158's rows." > $SPEC
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true
     echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L try $t: job ${CHAIN_JOB_ID:-none} exit ${CHAIN_JOB_EXIT:-none}" | tee -a $Q/chain-steps.log

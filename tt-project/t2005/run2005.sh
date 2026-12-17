@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task 2005, body of one blx04 broker job: bash run2005.sh <budget s> <label p<N>-<try>> <prime|prof> [fifo MiB, default 32]
+# Task 2005, body of one blx04 broker job: bash run2005.sh <budget s> <label p<N>-<try>> <prime|prof> [fifo MiB, default 32] [cells, default es10,fl10]
 # The decode-only op profile of drive2005.py (ErosMax two-pass 10 s 1344x768 clips es10 + fl10, saved latents), on the tree
 # and build task 1995 used (tree 43af2ee2c2d5, build 91b739f8f40b), env block of run1995.sh.
 #   prime: the streaming profiler with a 1 MiB FIFO and no CSV, so the profiled kernels compile into $Q/jit_prof (the profiled
@@ -39,7 +39,7 @@ export TT_METAL_CACHE=$PJ TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFI
 CLOSE_S=$((4 * FIFO + 25)); [ "$MODE" = prime ] && CLOSE_S=40
 DL=$((START + BUDGET - 30)); DDL=$((DL - CLOSE_S))  # the driver's own deadline leaves the mesh close its time
 export PYTHONPATH=$W:$B/ttnn:$B/tools:$B T1971_IN=$IN T1971_ROOT=$O T1971_DEADLINE=$DDL T1971_JOB=$L T1971_LABEL=$L T1971_EXPORT=0
-export T2005_PROF=$Q/job/prof1637.py T2005_CELLS=${T2005_CELLS:-es10,fl10} T2005_REPS=${T2005_REPS:-1} T2005_WARM=${T2005_WARM:-1} T2005_SEED=44
+export T2005_PROF=$Q/job/prof1637.py T2005_CELLS=${5:-${T2005_CELLS:-es10,fl10}} T2005_REPS=${T2005_REPS:-1} T2005_WARM=${T2005_WARM:-1} T2005_SEED=44
 [ "$MODE" = prime ] && export T2005_PRIME=1
 PYT="python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t2005"
 rm -f $O/stop $O/failed $O/done $CSV
