@@ -277,6 +277,8 @@ class Magi2Pipeline:
             max_len = GDN_CHUNK * -(-self.config.text_max_length // GDN_CHUNK)
             self.text_encoder = Qwen35TextEncoderMagi2(self.mesh_device, skip_layer=self.config.text_skip_layer,
                                                        max_seq_len=max_len)  # fmt: skip
+            # its lasting state made now, before the other models load, not between a call's buffers
+            self.text_encoder.warm_up()
         finally:
             if hf_model is None:
                 del os.environ["HF_MODEL"]

@@ -196,13 +196,20 @@ class Qwen35TextEncoderMagi2:
         self._release_prefill_buffers()
         return full[0, :, :T]
 
-    # qwen36's per-shape prefill buffers, cached on its TT_CCL: the gather buffers of the all-gather matmuls and the
-    # fused out-projection's outputs, about 0.2 GiB per chip for a 4,096-token bucket
-    _PREFILL_CACHES = ("_agmm_gather_buffers", "_qwen36_mmrs_prefill_bufs")
+    # qwen36's per-shape prefill state, cached on its TT_CCL: the gather buffers of the all-gather matmuls, the fused
+    # out-projection's outputs (about 0.2 GiB per chip for a 4,096-token bucket) and the fused norms' stats buffers
+    # and semaphores
+    _PREFILL_CACHES = ("_agmm_gather_buffers", "_qwen36_mmrs_prefill_bufs", "_fused_norm_resources")
+
+    def warm_up(self) -> None:
+        """One short encode: the state an encode keeps whatever the prompt (the DeltaNet layers' zero histories)
+        made now, at load, not by the first prompt's encode between its per-shape buffers."""
+        self.encode(torch.zeros(1, 1, dtype=torch.int64))
 
     def _release_prefill_buffers(self) -> None:
-        """Frees the prefill's per-shape buffers after an encode (the device is idle: the output was read): kept, they
-        stay beside the DiTs for the whole call, more for a longer prompt. The next encode makes them again."""
+        """Frees the prefill's per-shape state after an encode (the device is idle: the output was read), and the
+        bucket's RoPE tables: kept, they stay beside the DiTs for the whole call, more for a longer prompt, and split
+        the free DRAM the DiTs' activations need. The next encode makes them again."""
         ccl = getattr(self.model, "tt_ccl", None)
         if ccl is None:
             return
@@ -218,3 +225,6 @@ class Qwen35TextEncoderMagi2:
         for name in self._PREFILL_CACHES:
             for entry in ccl.__dict__.pop(name, {}).values():
                 free(entry)
+        for tables in self._rope.values():
+            free(tables)
+        self._rope = {}
