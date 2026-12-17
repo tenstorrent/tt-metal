@@ -28,7 +28,6 @@ from ...parallel.manager import CCLManager
 from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
-from ...utils.test import line_params, ring_params
 from ...utils.tracing import StateTensor, Tracer
 from ..pipeline_api import PipelineAPIMixin
 from .prompt_encoder import PromptEncoder
@@ -141,8 +140,9 @@ class Flux2Pipeline(PipelineAPIMixin):
         if preset is None:
             msg = f"there is no FLUX.2 preset for mesh shape {mesh_shape}"
             raise ValueError(msg)
-        fabric = ring_params if preset["topology"] == ttnn.Topology.Ring else line_params
-        params = {**fabric, "l1_small_size": _L1_SMALL_SIZE}
+        ring = preset["topology"] == ttnn.Topology.Ring
+        fabric_config = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+        params = {"fabric_config": fabric_config, "l1_small_size": _L1_SMALL_SIZE}
         if trace_every_size:
             params["trace_region_size"] = _EVERY_SIZE_TRACE_REGION_SIZE
         return params
