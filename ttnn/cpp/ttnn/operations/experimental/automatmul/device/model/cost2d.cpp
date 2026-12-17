@@ -829,6 +829,18 @@ bool rapcm_enabled() {
     }
     return on;
 }
+// W32B (DESIGN §2.46): the in1 strip readers' read concurrency (I1CONC). Debug hook 2D_I1CONC=0: every row-0 reader's
+// block read priced at all nbx readers reading at once, as before (A / B only). Read once per debug::set generation,
+// per thread.
+bool i1conc_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_I1CONC", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 // W32 (DESIGN §2.46 BLK-2): debug hook 2D_SHN=1 adds subblocks taller than one row at pcn > 1 (grid_subs). Read once
 // per debug::set generation, per thread.
 bool shn_enabled() {
@@ -1061,35 +1073,36 @@ struct In1Pre {
             agg = c1_bclk(nbx) * f;
             per = s.link / (agg / double(nbx) * 1e3);
         }
-        double occ = s.occ;
-        if (door) {
-            double t = 0.0;
-            for (int c = 0; c < 2; ++c) {
-                int k = 0;
-                for (int b = 4 * c; b < 4 * c + 4; ++b) {
-                    k += reqs[b].empty() ? 0 : 1;
-                }
-                // P7: noc::door_read_cycles(sz, f, k) term by term, its rate and flit floor hoisted (the same values)
-                const double den = noc::ch_bclk(f) * noc::door_hol_frac(k);
-                for (int b = 4 * c; b < 4 * c + 4; ++b) {
-                    double sm = 0.0;
-                    const auto& rq = reqs[b];
-                    const auto& fl = req_fl[b];
-                    const auto& ef = req_ef[b];  // (FAB: 1 unless split)
-                    for (size_t i = 0; i < rq.size(); ++i) {
-                        sm += std::max({double(rq[i]) / (den * ef[i]), noc::T_REQ_MIN, fl[i]});
-                    }
-                    t = std::max(t, double(ibw) * sm);
-                }
-            }
-            occ = t / (f * 1e3);
-        }
+        double occ = door ? door_occ(f) : s.occ;
         const double rl = (resp && has_paths && resp_enabled()) ? paths.resp_fl / (f * 1e3) : 0.0;  // PRV-2
         if (sp && il) {
             occ = occ_sp;
         }
         return std::max({s.link / (C::LINK_B_CLK * f * 1e3), chain_us(f, req_us), agg ? s.tot / (agg * 1e3) : 0.0,
                          occ, per, rl});
+    }
+    // the busiest door's time for one K block of every reader's requests (us at f; in1_door_us' door model)
+    double door_occ(double f) const {
+        double t = 0.0;
+        for (int c = 0; c < 2; ++c) {
+            int k = 0;
+            for (int b = 4 * c; b < 4 * c + 4; ++b) {
+                k += reqs[b].empty() ? 0 : 1;
+            }
+            // P7: noc::door_read_cycles(sz, f, k) term by term, its rate and flit floor hoisted (the same values)
+            const double den = noc::ch_bclk(f) * noc::door_hol_frac(k);
+            for (int b = 4 * c; b < 4 * c + 4; ++b) {
+                double sm = 0.0;
+                const auto& rq = reqs[b];
+                const auto& fl = req_fl[b];
+                const auto& ef = req_ef[b];  // (FAB: 1 unless split)
+                for (size_t i = 0; i < rq.size(); ++i) {
+                    sm += std::max({double(rq[i]) / (den * ef[i]), noc::T_REQ_MIN, fl[i]});
+                }
+                t = std::max(t, double(ibw) * sm);
+            }
+        }
+        return t / (f * 1e3);
     }
     // the widest reader's requests one after another (req_us each); FAB: each extra piece its plain issue
     // (RD1_WS_PLAIN) and the channel residual req_us carries beyond C_REQ1_ALONE
@@ -1114,6 +1127,96 @@ struct In1Pre {
             t = std::max(t, C::C_ISS1_BLK + nr * C::C_ISS1_REQ + ex * rd1_ws());
         }
         return t;
+    }
+    // W32B I1CONC (untransposed strips only): eval's terms split by whether they are shared by the readers reading at
+    // the same time (the row-0 aggregate's bytes, the busiest door's and response link's work of one block of every
+    // reader) or the reader's own (its column link, its requests one after another). own: max of the own terms; tot:
+    // every reader's bytes (B); occ / rl: the busiest door's / response link's time for all readers' block (us).
+    struct Parts {
+        double own, tot, occ, rl;
+    };
+    Parts parts(double f, double req_us, bool resp) const {
+        double occ = door ? door_occ(f) : s.occ;
+        const double rl = (resp && has_paths && resp_enabled()) ? paths.resp_fl / (f * 1e3) : 0.0;
+        if (sp && il) {
+            occ = occ_sp;
+        }
+        return {std::max(s.link / (C::LINK_B_CLK * f * 1e3), chain_us(f, req_us)), s.tot, occ, rl};
+    }
+};
+
+// W32B I1CONC (DESIGN §2.46): the row-0 in1 strip readers' block read when c of the nbx readers read at the same time.
+// rd1's shared terms are one block of every reader at once (all nbx); with c reading, a reader's read shares the row-0
+// aggregate with the c - 1 others only (R0_BCLK at c readers, linear between its entries: the same _noc.Sim table) and
+// the busiest door / response link carries c / nbx of their block's work while it reads; its own terms (column link,
+// requests) are unchanged. At c = nbx: rd1 itself (full). Each reader reads a share rho = rd / lam of a period lam (its
+// read duty), so on average c = 1 + (nbx - 1) rho read at once: IN0_CONC's form for the in0 rows (DESIGN §2.4 W7).
+double r0_bclk_c(double c) {
+    const double cc = std::min(std::max(c, 1.0), double(R0_BCLK.size()));
+    const size_t i = std::min(size_t(cc) - 1, R0_BCLK.size() - 2);
+    return R0_BCLK[i] + (R0_BCLK[i + 1] - R0_BCLK[i]) * (cc - double(i + 1));
+}
+struct R1Conc {
+    bool on = false;  // untransposed strips with more than one reader (else every value is full)
+    double own = 0, tot = 0, occ = 0, rl = 0, fk = 1, n = 1, full = 0;  // (In1Pre::Parts at f; tot in B, else us)
+    static R1Conc make(const In1Pre& q, double f, double req_us, bool resp, int64_t nbx, double full) {
+        R1Conc r;
+        r.full = full;
+        if (!q.generic && !q.il && nbx > 1 && i1conc_enabled()) {
+            const In1Pre::Parts pt = q.parts(f, req_us, resp);
+            r.on = true;
+            r.own = pt.own;
+            r.tot = pt.tot;
+            r.occ = pt.occ;
+            r.rl = pt.rl;
+            r.fk = f * 1e3;
+            r.n = double(nbx);
+        }
+        return r;
+    }
+    // the block read with c readers reading at once
+    double at_c(double c) const {
+        if (!on || c >= n) {
+            return full;
+        }
+        const double sh = c / n;
+        return std::max({own, tot * sh / (r0_bclk_c(c) * fk), occ * sh, rl * sh});
+    }
+    // the block read at a loop period lam: rho = rd / lam; rd(rho) rises with rho, so rho_{i+1} = min(1, rd(rho_i) /
+    // lam) from rho = 1 falls to the largest fixed point (a scalar fixed point, no stepping). Non-increasing in lam.
+    double at_lam(double lam) const {
+        if (!on || !(lam > 0.0) || full >= lam) {
+            return full;
+        }
+        double rho = full / lam, r = full;
+        for (int i = 0; i < 100; ++i) {
+            r = at_c(1.0 + (n - 1.0) * rho);
+            const double nr = std::min(1.0, r / lam);
+            if (rho - nr <= 1e-7 * rho) {
+                break;
+            }
+            rho = nr;
+        }
+        return r;
+    }
+    // the stock chain's own period: the root of lam = max(iss, L + rd(lam)) + mc (mc: at most its multicast window).
+    // With rho = r / chain(r), chain(r) = max(iss, L + r) + mc, increasing in r: the same falling iteration in rho.
+    double chain_root(double iss, double L, double mc) const {
+        double r = full, lam = std::max(iss, L + r) + mc;
+        if (!on) {
+            return lam;
+        }
+        double rho = std::min(1.0, r / lam);
+        for (int i = 0; i < 100; ++i) {
+            r = at_c(1.0 + (n - 1.0) * rho);
+            lam = std::max(iss, L + r) + mc;
+            const double nr = std::min(1.0, r / lam);
+            if (rho - nr <= 1e-7 * rho) {
+                break;
+            }
+            rho = nr;
+        }
+        return lam;
     }
 };
 
@@ -1295,6 +1398,7 @@ struct Blk {
     double fk, atb, tpg0, tpg_first, tpg_, L0, L1, rd1, rd1_own, q1, iss1, mc1, fl1, sem, resp1, ovP, rx_s0, rx_s1;
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
     double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
+    R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1507,6 +1611,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     const double req1 = in1_req_us(f, in0_gbps, atb);
     const In1Pre& q = *p.in1;
     b.rd1 = q.eval(f, req1, b.tr, true);
+    b.r1 = R1Conc::make(q, f, req1, true, b.tr ? 1 : b.nbx, b.rd1);  // W32B I1CONC (untransposed only)
     const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
@@ -1550,6 +1655,7 @@ Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
                double f, const std::string& dtype_in, double rho) {
     return blk_at(blk_pre(Mt_, Kt_, Nt_, w_tb, fid, cfg, io, dtype_in), f, rho);
 }
+
 
 // AMM_2D_SCHED (compile-time, off in the op): PSF step 5's symbolic max-plus step (period matrix, Howard's algorithm),
 // an offline check against simulate; superseded on the price path by P6's simple_span (DESIGN §2.36, §2.37).
@@ -2960,19 +3066,21 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         up((tb + b.sem + dz + b.fl0) / nslot0, 9);  // the receivers' slots
         // ---- in1 sender (read-ahead: its stream, its RISC loop iss1 + multicast window, the pacing by Q_RD, the
         // two-block path; no read-ahead: read then multicast; then its slot loops)
+        // (W32B I1CONC: the block read at this period's read duty, rd1_lam)
+        const double r1 = b.r1.at_lam(lam);
         if (ra) {
-            up(b.rd1, 10);
+            up(r1, 10);
             if (ra_) {
                 up(b.iss1 + D1 + lp1, 11);
-                up(D1 + lp1 + b.L1 + b.rd1_own - b.q1 * b.rd1, 12);
+                up(D1 + lp1 + b.L1 + b.rd1_own - b.q1 * r1, 12);
                 up(0.5 * (D1 + lp1 + b.L1 + b.rd1_own), 13);
             } else {
                 up(D1 + lp1, 11);
             }
             up((tb + b.L1 + b.rd1_own + D1 + b.fl1) / nslot1, 14);
         } else {
-            up(std::max(b.iss1, b.L1 + b.rd1) + D1 + lp1, 15);
-            up((tb + b.L1 + b.rd1 + D1 + b.fl1) / nslot1, 16);
+            up(std::max(b.iss1, b.L1 + r1) + D1 + lp1, 15);
+            up((tb + b.L1 + r1 + D1 + b.fl1) / nslot1, 16);
         }
         up((tb + b.sem + D1 + b.fl1) / nslot1, 17);
         // ---- compute with the reload once per output block; the writer of an output block before the next one's
@@ -3050,7 +3158,8 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         }
         // in1 (early read): block n - 1's read was issued at iteration n - 2's start; no PF4 term on its multicast
         if (ra) {
-            cl_last[2] = b.rd1 >= cl[2] * (1.0 - 1e-12) ? b.rd1 - m : std::max(w1 + lp1, b.L1 + b.rd1_own - b.iss1 - m);
+            const double r1 = b.r1.at_lam(lam);  // (W32B I1CONC)
+            cl_last[2] = r1 >= cl[2] * (1.0 - 1e-12) ? r1 - m : std::max(w1 + lp1, b.L1 + b.rd1_own - b.iss1 - m);
         } else {
             cl_last[2] = cl[2];
         }
@@ -3157,19 +3266,32 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
         // a block's compute
         const double tp = b.tpg_;
         const bool ra = b.nslot1 > 2;
-        const double cl1 = n * tp, cl2 = ra ? b.rd1 : std::max(b.iss1, b.L1 + b.rd1) + b.mc1;
+        // (W32B I1CONC: the read at one reader reading, at most the read at any period)
+        const double r1 = b.r1.at_c(1.0);
+        const double cl1 = n * tp, cl2 = ra ? r1 : std::max(b.iss1, b.L1 + r1) + b.mc1;
         c_last = std::max({c_last, A0 + (nbt - 2.0) * cl1 + 2.0 * tb + rl, B0 + (nbt - 2.0) * cl2 + 2.0 * tb + rl});
         // the slot loops (simple_span's, each term at least its rho-free or all-reading value)
         const double ns0 = double(b.nslot0), ns1 = double(b.nslot1);
         const std::array<std::pair<double, int64_t>, 4> loops{
             std::pair{(tb + std::max(c0 + b.L0 + n * tp, C::C_ISS0_BLK / fk + n * ipg) + b.mc0) / ns0, b.nslot0},
             std::pair{(tb + b.sem + b.mc0 + b.fl0) / ns0, b.nslot0},
-            std::pair{(tb + b.L1 + (ra ? b.rd1_own : b.rd1) + b.mc1 + b.fl1) / ns1, b.nslot1},
+            std::pair{(tb + b.L1 + (ra ? b.rd1_own : r1) + b.mc1 + b.fl1) / ns1, b.nslot1},
             std::pair{(tb + b.sem + b.mc1 + b.fl1) / ns1, b.nslot1}};
         for (const auto& [mu, sl] : loops) {
             const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, sl));
             c_last = std::max(c_last, fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + rl);
         }
+        // W32B I1CONC: simple_span's period lam is at least compute's t_blk and the in1 sender's own period (stock: its
+        // chain's root with the multicast alone, R1Conc::chain_root; read-ahead: its read stream rd1, at which rho = 1),
+        // and its binding loop's chain enters C_last as min(A0, B0) + (nbt - 2) lam + 2 t_blk (a sender's or compute's
+        // chain) or fill + (j0 + 1) t_blk + (nbt - 1 - j0) lam (a slot loop's): the smallest of these at that lam
+        const double lam = std::max(tb, ra ? b.rd1 : b.r1.chain_root(b.iss1, b.L1, b.mc1));
+        double t = std::min(A0, B0) + (nbt - 2.0) * lam + 2.0 * tb;
+        for (const int64_t sl : {b.nslot0, b.nslot1}) {
+            const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, sl));
+            t = std::min(t, fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * lam);
+        }
+        c_last = std::max(c_last, t + rl);
     }
     const double ns = double(b.nsub), per_sub = (tb + rl) / ns;
     const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
@@ -3399,6 +3521,7 @@ namespace {
 // the per-configuration lower_bound before: the same values, bit for bit.
 struct LbFt {  // the clock-dependent stream terms of one K block at an AICLK f
     double rd0, mc0, agg, rd1, mc1;
+    R1Conc r1;  // W32B I1CONC: rd1 (without the response link) at a read concurrency
 };
 struct LbIbw {
     int64_t ibw, nb, nbt;
@@ -3473,6 +3596,7 @@ struct LbGrid {
         o.rd0 = q.B0 / (r0 * 1e3);
         o.mc0 = mcast_us(q.B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
         o.rd1 = q.in1p->eval(f, in1_req_us(f, 0.0, atb), tr);
+        o.r1 = R1Conc::make(*q.in1p, f, in1_req_us(f, 0.0, atb), false, tr ? 1 : nbx, o.rd1);  // W32B I1CONC
         o.mc1 = tr ? mcast_us(q.B1, nby - 1, C::H_WRONG, f) : mcast_col_us(q.B1, nby - 1, f);
         return o;
     }
@@ -3587,13 +3711,20 @@ double lb_span(const LbGrid& G, const LbCfg& c, const LbFt& t, double f) {
         s0 = std::max(s0, L0 + double(G.nby * q.nbt) * q.B0 / (t.agg * 1e3));
     }
     const double L1b = C::L_RD_IN1;
-    double s1 = c.nslot1 > 2 ? L1b + nbt * t.rd1 : nbt * (L1b + t.rd1 + t.mc1);
+    // (W32B I1CONC: each block's read at least one reader's, at any read concurrency; and the period at least the in1
+    // sender's own (stock: its chain's root; read-ahead: rd1) and a block's compute: of the nbt blocks, at most the
+    // slots' first ones run at compute's pace (simple_lb's forms, every start term dropped))
+    const double r1c = t.r1.at_c(1.0);
+    double s1 = c.nslot1 > 2 ? L1b + nbt * r1c : nbt * (L1b + r1c + t.mc1);
     s1 = std::max(s1, nbt * t.mc1);
+    const double tbk = s.blk_cyc / fk, nsl = double(std::max<int64_t>({c.nslot0, c.nslot1, 2}));
+    const double lam = std::max(tbk, c.nslot1 > 2 ? t.rd1 : t.r1.chain_root(0.0, L1b, t.mc1));
+    const double tl = nbt > nsl ? (nbt - nsl) * lam + nsl * tbk : 0.0;
     double first = 0.0;
     if (G.din) {
         first = L0 + double(G.nby) * q.B0 / (t.agg * 1e3);
     }
-    return std::max({first + s.comp_cyc / fk, s.out_cyc / fk, std::max(s0, s1) + s.blk_cyc / fk});
+    return std::max({first + s.comp_cyc / fk, s.out_cyc / fk, std::max(s0, s1) + s.blk_cyc / fk, tl});
 }
 
 double lb_unclocked(const LbGrid& G, const LbCfg& c) {
